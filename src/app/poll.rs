@@ -468,14 +468,15 @@ impl App {
         let mut reported = Vec::new();
         let mut waiting = Vec::new();
         // The footer's limits as they stand, to tell whether what's read below changes them. A
-        // change that comes with time alone (a reset, a reading growing old) shows at the next
-        // frame, which comes at least once a second.
+        // change that comes with time alone (a reset, a reading growing old) shows with the
+        // once-a-second frame, which comes with the status poll after it: up to 1.3 s late.
         let now = crate::util::now();
         let limits_before = self.limits.line(now, usize::MAX);
-        // A closed ticket's reading goes with it, as its file does.
+        // A ticket that has left the list (closed, an agent renamed) lets go of its session; its
+        // reading is kept as gone (`limits::Readings`).
         let tickets: Vec<PathBuf> =
             self.tickets.iter().map(|tv| store::status_file(&tv.t.repo, &tv.t.key)).collect();
-        self.limits.retain(|session| tickets.iter().any(|t| t == session));
+        self.limits.retain(|session| tickets.iter().any(|t| t == session), now);
         for (i, tv) in self.tickets.iter_mut().enumerate() {
             if let Some(Away::Leaving(at)) = tv.away {
                 if tv.session.as_mut().is_none_or(Session::ended) || at.elapsed() >= HAND_OFF_WAIT {
@@ -546,7 +547,7 @@ impl App {
             let stamp = std::fs::metadata(&limits_file).and_then(|m| m.modified()).ok();
             if stamp != tv.limits_stamp {
                 tv.limits_stamp = stamp;
-                self.limits.set(&path, limits::read(&limits_file));
+                self.limits.set(&path, limits::read(&limits_file), now);
             }
             // Whether Codex's reviewer or the user answers an approval request, from the screen.
             // Read only while one is held. A session running outside has no screen here, so no

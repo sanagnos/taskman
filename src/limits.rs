@@ -318,56 +318,89 @@ pub fn save(status: &Path, reading: Reading) -> std::io::Result<()> {
 /// account's. Kept whole rather than as the newest alone, which is worked out again each time it's
 /// shown, with the time then: so the answer never depends on the order the records were read in,
 /// and a reading passed over while the clock was wrong is chosen again once it's right.
+///
+/// A reading whose session goes (its ticket closed, an agent renamed, its record gone) is kept,
+/// the best of those gone for each CLI (`gone`): use only grows within a window, so it's still
+/// the best fact about the account, and showing an older one instead would understate the use. It
+/// takes part by the same rule until a newer reading outranks it or its windows reset. It lives in
+/// memory only, so a restart of taskman forgets it.
 #[derive(Default)]
-pub struct Readings(Vec<(PathBuf, Reading)>);
+pub struct Readings {
+    sessions: Vec<(PathBuf, Reading)>,
+    gone: Vec<Reading>,
+}
 
 impl Readings {
-    /// `reading` as the latest of the session whose status file is `session`, or none. Returns
-    /// whether that changed anything.
-    pub fn set(&mut self, session: &Path, reading: Option<Reading>) -> bool {
-        let at = self.0.iter().position(|(s, _)| s == session);
+    /// `reading` as the latest of the session whose status file is `session`, at `now`, or none,
+    /// when its record is gone or unreadable. Returns whether that changed anything.
+    pub fn set(&mut self, session: &Path, reading: Option<Reading>, now: i64) -> bool {
+        let at = self.sessions.iter().position(|(s, _)| s == session);
         match (at, reading) {
-            (Some(i), Some(r)) if self.0[i].1 == r => false,
+            (Some(i), Some(r)) if self.sessions[i].1 == r => false,
             (Some(i), Some(r)) => {
-                self.0[i].1 = r;
+                self.sessions[i].1 = r;
                 true
             }
             (None, Some(r)) => {
-                self.0.push((session.to_path_buf(), r));
+                self.sessions.push((session.to_path_buf(), r));
                 true
             }
             (Some(i), None) => {
-                self.0.remove(i);
+                let (_, r) = self.sessions.remove(i);
+                self.keep_gone(r, now);
                 true
             }
             (None, None) => false,
         }
     }
 
-    /// Drops the readings of sessions `keep` doesn't name, as when their ticket is closed: the
-    /// footer then shows the newest of the others', with its age. Returns whether any went.
-    pub fn retain(&mut self, keep: impl Fn(&Path) -> bool) -> bool {
-        let before = self.0.len();
-        self.0.retain(|(s, _)| keep(s));
-        self.0.len() != before
+    /// Lets go of the sessions `keep` doesn't name, at `now`, as when their ticket is closed:
+    /// their readings are kept as gone. Returns whether any went.
+    pub fn retain(&mut self, keep: impl Fn(&Path) -> bool, now: i64) -> bool {
+        let (stay, go): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.sessions).into_iter().partition(|(s, _)| keep(s));
+        self.sessions = stay;
+        let went = !go.is_empty();
+        for (_, r) in go {
+            self.keep_gone(r, now);
+        }
+        went
     }
 
-    /// The newest reading for each CLI at `now`. One dated more than a few seconds after now is
-    /// from a clock that has since been put back (`FUTURE`): every reading on one machine is
-    /// dated by the same clock. It ranks below any reading that isn't, whatever its date;
-    /// otherwise the later date wins. Of two from the same second, the one with more of its
-    /// longest window used (use only grows within a window), then the session's file, so the
-    /// answer is the same whatever the order.
+    /// Keeps `r`, whose session has gone, if it outranks the reading kept for its CLI at `now`.
+    fn keep_gone(&mut self, r: Reading, now: i64) {
+        match self.gone.iter_mut().find(|g| g.cli == r.cli) {
+            Some(g) if rank(g, now) >= rank(&r, now) => {}
+            Some(g) => *g = r,
+            None => self.gone.push(r),
+        }
+    }
+
+    /// The newest reading for each CLI at `now`, of those with a window that still says
+    /// anything (`Window::live`). One dated more than a few seconds after now is from a clock
+    /// that has since been put back (`FUTURE`): every reading on one machine is dated by the same
+    /// clock. It ranks below any reading that isn't, whatever its date; otherwise the later date
+    /// wins. Of two from the same second, the one ahead of every other by the window they share
+    /// (`ahead`); failing that, the session's file, last. So the answer is the same whatever the
+    /// order.
     fn newest(&self, now: i64) -> Vec<&Reading> {
-        let rank = |(s, r): &&(PathBuf, Reading)| {
-            let used = r.windows.last().map_or(0.0, |w| w.used);
-            (r.at <= now.saturating_add(FUTURE), r.at, ordered_float(used), s.clone())
-        };
         Cli::ALL
             .into_iter()
             .filter_map(|cli| {
-                let mine = self.0.iter().filter(|(_, r)| r.cli() == Some(cli));
-                mine.max_by_key(rank).map(|(_, r)| r)
+                let all = self.sessions.iter().map(|(s, r)| (Some(s.as_path()), r));
+                let all = all.chain(self.gone.iter().map(|r| (None, r)));
+                let mine: Vec<(Option<&Path>, &Reading)> = all
+                    .filter(|(_, r)| r.cli() == Some(cli))
+                    .filter(|(_, r)| r.windows.iter().any(|w| w.live(r.at, now)))
+                    .collect();
+                let top = mine.iter().map(|(_, r)| rank(r, now)).max()?;
+                let tied: Vec<&(Option<&Path>, &Reading)> =
+                    mine.iter().filter(|(_, r)| rank(r, now) == top).collect();
+                let ahead_of_all = tied
+                    .iter()
+                    .find(|(_, a)| tied.iter().all(|(_, b)| std::ptr::eq(*a, *b) || ahead(a, b)));
+                let (_, r) = ahead_of_all.or_else(|| tied.iter().max_by_key(|(s, _)| *s))?;
+                Some(*r)
             })
             .collect()
     }
@@ -379,10 +412,22 @@ impl Readings {
     }
 }
 
-/// A percent as a key that sorts: `total_cmp`'s order, as bits.
-fn ordered_float(f: f64) -> i64 {
-    let bits = f.to_bits().cast_signed();
-    bits ^ (((bits >> 63).cast_unsigned() >> 1).cast_signed())
+/// Where a reading ranks at `now`: dated by a clock since put back last, then by date.
+fn rank(r: &Reading, now: i64) -> (bool, i64) {
+    (r.at <= now.saturating_add(FUTURE), r.at)
+}
+
+/// Whether `a` is the later of two readings from the same second, as their windows tell: use only
+/// grows within a window, so of two readings of the same window with the same reset, the one with
+/// more used. Compared by the longest window they share; with none, or different resets (just
+/// after a reset the lower percent is the fresh one), neither is.
+fn ahead(a: &Reading, b: &Reading) -> bool {
+    let shared = a.windows.iter().filter_map(|wa| {
+        let wb = b.windows.iter().find(|wb| wb.minutes == wa.minutes)?;
+        Some((wa, wb))
+    });
+    let Some((wa, wb)) = shared.max_by_key(|(wa, _)| wa.minutes) else { return false };
+    wa.resets_at.is_some() && wa.resets_at == wb.resets_at && wa.used > wb.used
 }
 
 /// What a window is called by its length.
@@ -501,7 +546,8 @@ mod tests {
     fn readings(set: &[(&str, &Reading)]) -> Readings {
         let mut all = Readings::default();
         for (session, r) in set {
-            all.set(Path::new(&format!("/state/status/acme/{session}.json")), Some((*r).clone()));
+            let path = format!("/state/status/acme/{session}.json");
+            all.set(Path::new(&path), Some((*r).clone()), NOW);
         }
         all
     }
@@ -823,6 +869,13 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(r.windows, [Window { minutes: WEEK, resets_at: None, used: 5.0 }]);
+        // So are windows held that can't be, which would otherwise make a window's return no news.
+        let r = parse_record(&format!(
+            r#"{{"at":{NOW},"cli":"Claude","windows":[{{"minutes":10080,"used":5}}],"held":[{{"minutes":300,"used":5,"resets_at":{}}},{{"minutes":300,"used":7}}]}}"#,
+            NOW * 1000
+        ))
+        .unwrap();
+        assert_eq!(r.held, [Window { minutes: FIVE_HOURS, resets_at: None, used: 7.0 }]);
         for none in [r#"{"cli":"Claude","windows":[]}"#, r#"{"windows":7}"#, "[1]", "{", ""] {
             assert_eq!(parse_record(none), None, "{none}");
         }
@@ -852,34 +905,79 @@ mod tests {
         let mut all = Readings::default();
         assert_eq!(all.line(NOW, 200), None);
         let session = |key: &str| PathBuf::from(format!("/state/status/acme/{key}.json"));
-        assert!(all.set(&session("ENG-52"), Some(claude(NOW - 60, vec![week(24.0, 7200)]))));
+        let set = |all: &mut Readings, key: &str, r: Reading| all.set(&session(key), Some(r), NOW);
+        assert!(set(&mut all, "ENG-52", claude(NOW - 60, vec![week(24.0, 7200)])));
         // Another session's older reading doesn't show; nor is the same one set again a change.
-        assert!(all.set(&session("ENG-53"), Some(claude(NOW - 600, vec![week(23.0, 7200)]))));
-        assert!(!all.set(&session("ENG-52"), Some(claude(NOW - 60, vec![week(24.0, 7200)]))));
+        assert!(set(&mut all, "ENG-53", claude(NOW - 600, vec![week(23.0, 7200)])));
+        assert!(!set(&mut all, "ENG-52", claude(NOW - 60, vec![week(24.0, 7200)])));
         assert_eq!(all.line(NOW, 200).unwrap(), "week 24% used, resets in 2h");
-        assert!(all.set(&session("ENG-70"), Some(claude(NOW, vec![week(25.0, 7200)]))));
+        assert!(set(&mut all, "ENG-70", claude(NOW, vec![week(25.0, 7200)])));
         assert_eq!(all.line(NOW, 200).unwrap(), "week 25% used, resets in 2h");
         // Codex's is its own account's.
-        assert!(all.set(&session("ENG-61"), Some(codex(NOW - 30, vec![week(5.0, 90000)]))));
+        assert!(set(&mut all, "ENG-61", codex(NOW - 30, vec![week(5.0, 90000)])));
         assert_eq!(
             all.line(NOW, 200).unwrap(),
             "Claude week 25% used, resets in 2h · Codex week 5% used, resets in 1d 1h"
         );
-        // A session's reading gone (its ticket closed, its record unreadable): the newest of the
-        // others' shows, with its age.
-        assert!(all.set(&session("ENG-70"), None));
-        assert!(!all.set(&session("ENG-70"), None));
-        assert!(all.retain(|s| s != session("ENG-61")));
-        assert!(!all.retain(|_| true));
-        assert_eq!(all.line(NOW + 900, 200).unwrap(), "week 24% used, resets in 1h 45m (16m ago)");
+    }
+
+    #[test]
+    fn a_reading_whose_session_goes_still_counts() {
+        let session = |key: &str| PathBuf::from(format!("/state/status/acme/{key}.json"));
+        // ENG-52 read 80% 30 s ago, ENG-53 60% 40 minutes ago; ENG-52's ticket is closed.
+        let mut all = readings(&[
+            ("ENG-52", &claude(NOW - 30, vec![week(80.0, 86400)])),
+            ("ENG-53", &claude(NOW - 2400, vec![week(60.0, 86400)])),
+        ]);
+        assert!(all.retain(|s| s != session("ENG-52"), NOW));
+        assert!(!all.retain(|s| s != session("ENG-52"), NOW));
+        // The line stays at 80%, the best fact about the account, and says how old it is.
+        assert_eq!(all.line(NOW + 900, 200).unwrap(), "week 80% used, resets in 23h 45m (15m ago)");
+        // A newer reading from a session still there shows over it.
+        all.set(&session("ENG-53"), Some(claude(NOW + 60, vec![week(81.0, 86400)])), NOW);
+        assert_eq!(all.line(NOW + 60, 200).unwrap(), "week 81% used, resets in 23h 59m");
+        // The only reading's ticket closed, or its record gone: the line stays.
+        let mut one = readings(&[("ENG-52", &claude(NOW - 30, vec![week(80.0, 86400)]))]);
+        assert!(one.set(&session("ENG-52"), None, NOW));
+        assert!(!one.set(&session("ENG-52"), None, NOW));
+        assert_eq!(one.line(NOW, 200).unwrap(), "week 80% used, resets in 1d");
+        // Until its window resets.
+        assert_eq!(one.line(NOW + 86400, 200), None);
+        // Of two gone, the newer is kept, in either order.
+        for order in [[0, 1], [1, 0]] {
+            let pair = [
+                ("ENG-52", claude(NOW - 30, vec![week(80.0, 86400)])),
+                ("ENG-53", claude(NOW - 2400, vec![week(60.0, 86400)])),
+            ];
+            let mut all = readings(&order.map(|i| (pair[i].0, &pair[i].1)));
+            all.retain(|_| false, NOW);
+            assert_eq!(all.line(NOW, 200).unwrap(), "week 80% used, resets in 1d");
+        }
+        // One gone whose windows have reset doesn't stand in for a session's that hasn't.
+        let mut all = readings(&[
+            (
+                "ENG-52",
+                &claude(
+                    NOW - 30,
+                    vec![Window { minutes: FIVE_HOURS, resets_at: Some(NOW + 60), used: 90.0 }],
+                ),
+            ),
+            ("ENG-53", &claude(NOW - 2400, vec![week(60.0, 86400)])),
+        ]);
+        all.retain(|s| s != session("ENG-52"), NOW);
+        assert_eq!(all.line(NOW + 120, 200).unwrap(), "week 60% used, resets in 23h 58m (42m ago)");
     }
 
     #[test]
     fn the_same_readings_give_the_same_line_in_any_order() {
         let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-        // One from a clock that was ahead, one a day old, one a minute old; then two from the
-        // same second, and one older.
+        let five = |used: f64, resets_in: i64| Window {
+            minutes: FIVE_HOURS,
+            resets_at: Some(NOW + resets_in),
+            used,
+        };
         let sets = [
+            // One from a clock that was ahead, one a day old, one a minute old.
             (
                 [
                     ("ENG-52", claude(NOW + 7200, vec![week(30.0, 86400)])),
@@ -888,6 +986,7 @@ mod tests {
                 ],
                 "week 25% used, resets in 1d",
             ),
+            // Two from the same second with the same reset: more used is the later.
             (
                 [
                     ("ENG-52", claude(NOW - 60, vec![week(26.0, 86400)])),
@@ -895,6 +994,33 @@ mod tests {
                     ("ENG-70", claude(NOW - 600, vec![week(24.0, 86400)])),
                 ],
                 "week 26% used, resets in 1d",
+            ),
+            // Compared by the longest window they share, not each one's first.
+            (
+                [
+                    ("ENG-52", claude(NOW - 60, vec![five(40.0, 3600), week(20.0, 86400)])),
+                    ("ENG-53", claude(NOW - 60, vec![five(50.0, 3600), week(10.0, 86400)])),
+                    ("ENG-70", claude(NOW - 600, vec![week(24.0, 86400)])),
+                ],
+                "5h 40% used, resets in 1h · week 20% used, resets in 1d",
+            ),
+            // Different resets, as just after one: the percents say nothing, so the file.
+            (
+                [
+                    ("ENG-52", claude(NOW - 60, vec![week(90.0, 86400)])),
+                    ("ENG-53", claude(NOW - 60, vec![week(1.0, 86400 * 7)])),
+                    ("ENG-70", claude(NOW - 600, vec![week(24.0, 86400)])),
+                ],
+                "week 1% used, resets in 7d",
+            ),
+            // No window in common: the file.
+            (
+                [
+                    ("ENG-53", claude(NOW - 60, vec![week(20.0, 86400)])),
+                    ("ENG-52", claude(NOW - 60, vec![five(70.0, 3600)])),
+                    ("ENG-70", claude(NOW - 600, vec![week(24.0, 86400)])),
+                ],
+                "week 20% used, resets in 1d",
             ),
         ];
         for (set, expected) in &sets {

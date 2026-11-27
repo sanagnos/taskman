@@ -330,27 +330,57 @@ fn the_newest_reading_of_the_usage_limits_shows_whichever_session_saved_it() {
 }
 
 #[test]
-fn a_closed_tickets_reading_goes_with_it_and_the_line_falls_back() {
+fn a_closed_tickets_reading_still_counts() {
     let mut app = acme_app();
-    reads(&app, "ENG-53", Cli::Claude, 23.0, 1200);
-    reads(&app, "ENG-52", Cli::Claude, 24.0, 30);
+    reads(&app, "ENG-53", Cli::Claude, 60.0, 2400);
+    reads(&app, "ENG-52", Cli::Claude, 80.0, 30);
     app.poll_status();
-    assert_eq!(limits_line(&app).unwrap(), "week 24% used, resets in 2d 12h");
+    assert_eq!(limits_line(&app).unwrap(), "week 80% used, resets in 2d 12h");
     let t = app.tickets[index(&app, "ENG-52")].t.clone();
     let file = limits::file(&store::status_file(&t.repo, &t.key));
     // A start of the session, or of taskman, clears the status file and keeps the reading.
     remove_status_at(&store::status_file(&t.repo, &t.key));
     assert!(file.exists());
-    // Closing removes it: the footer falls back to the newest other session's, with its age.
+    // Closed: its files go and its ticket leaves the list, and the line stays at 80%, as use
+    // only grows within a window.
     remove_status_files(&t);
     assert!(!file.exists());
+    let i = index(&app, "ENG-52");
+    app.tickets.remove(i);
     app.dirty.store(false, Ordering::Relaxed);
     app.poll_status();
-    assert!(app.dirty.load(Ordering::Relaxed));
-    assert_eq!(limits_line(&app).unwrap(), "week 23% used, resets in 2d 12h (20m ago)");
-    // A ticket that's gone takes its reading with it, file or not.
+    assert!(!app.dirty.load(Ordering::Relaxed));
+    assert_eq!(limits_line(&app).unwrap(), "week 80% used, resets in 2d 12h");
+    // The only other session's ticket closed too: still there.
     let i = index(&app, "ENG-53");
     app.tickets.remove(i);
     app.poll_status();
-    assert_eq!(limits_line(&app), None);
+    assert_eq!(limits_line(&app).unwrap(), "week 80% used, resets in 2d 12h");
+}
+
+#[test]
+fn two_projects_tickets_with_one_key_have_a_reading_each() {
+    // ENG-52 in acme, and an ENG-52 in notes, after it in the list.
+    let mut saved = crate::app::test_support::acme();
+    let other: store::Ticket = serde_json::from_value(serde_json::json!({
+        "key": "ENG-52", "repo": "/src/notes", "cwd": "/src/notes" }))
+    .unwrap();
+    saved.tickets.push(other);
+    let mut app = crate::app::test_support::offline(saved);
+    let now = crate::util::now();
+    let save = |repo: &str, used: f64, ago: i64| {
+        let week = limits::Window { minutes: 10080, resets_at: Some(now + 216_000), used };
+        let reading = limits::Reading {
+            at: now - ago,
+            cli: "Claude".into(),
+            windows: vec![week],
+            ..Default::default()
+        };
+        let status = store::status_file(std::path::Path::new(repo), "ENG-52");
+        limits::save(&status, reading).unwrap();
+    };
+    save("/src/acme", 80.0, 30);
+    save("/src/notes", 60.0, 2400);
+    app.poll_status();
+    assert_eq!(limits_line(&app).unwrap(), "week 80% used, resets in 2d 12h");
 }

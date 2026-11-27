@@ -1626,7 +1626,7 @@ fn limits_app(clis: &[crate::store::Cli]) -> crate::app::App {
         let reading =
             Reading { at: now - ago, cli: cli.label().into(), windows, ..Default::default() };
         let session = std::path::PathBuf::from(format!("/s/{}.json", reading.cli));
-        assert!(app.limits.set(&session, Some(reading)));
+        assert!(app.limits.set(&session, Some(reading), now));
     }
     app
 }
@@ -1670,7 +1670,7 @@ fn footer_usage_limits_end_the_row_with_no_count() {
     let reading =
         Reading { at: now, cli: "Claude".into(), windows: vec![week], ..Default::default() };
     let session = std::path::PathBuf::from(format!("/s/{}.json", reading.cli));
-    assert!(app.limits.set(&session, Some(reading)));
+    assert!(app.limits.set(&session, Some(reading), now));
     let screen = draw(&mut app, 100, 24);
     let footer = screen.lines().last().unwrap();
     assert!(footer.ends_with("   week 25% used, resets in 2d \""), "{footer}");
