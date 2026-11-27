@@ -860,7 +860,7 @@ fn move_command(args: &[String]) -> Result<String, String> {
     let me = session
         .as_deref()
         .and_then(|s| crate::store::session_ticket(&saved.tickets, s, session_repo.as_deref()));
-    let here = crate::status::Here::current();
+    let here = crate::status::Here::current(&saved.projects);
     let own = crate::cli::session_project(&saved, session_repo.as_deref())?;
     let named = project.as_deref().map(|n| crate::cli::own_named(&saved, n, own)).transpose()?;
     let p = crate::cli::pick_project(

@@ -49,7 +49,7 @@ fn title(args: &[String]) -> Result<bool, String> {
         .and_then(|s| store::session_ticket(&saved.tickets, s, session_repo.as_deref()));
     let own = cli::session_project(&saved, session_repo.as_deref())
         .map_err(|_| "this session's project is no longer in taskman".to_string())?;
-    let (p, key) = target(&a, &saved, me, own, Here::current().as_ref())?;
+    let (p, key) = target(&a, &saved, me, own, Here::current(&saved.projects).as_ref())?;
     let codex = std::env::var(status::CODEX_NO_NETWORK).is_ok_and(|v| v == "1");
     let req = Request {
         repo: saved.projects[p].repo.clone(),

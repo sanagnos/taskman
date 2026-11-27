@@ -710,7 +710,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 /// refused); outside one, the one named, else the folder's, else the only one.
 fn project(a: &Args, saved: &Saved, own: Option<usize>) -> Result<usize, String> {
     let named = a.project.as_deref().map(|n| cli::own_named(saved, n, own)).transpose()?;
-    let here = if named.or(own).is_none() { status::Here::current() } else { None };
+    let here = if named.or(own).is_none() { status::Here::current(&saved.projects) } else { None };
     let p = cli::pick_project(named, &[], None, saved, here.as_ref(), own)?;
     cli::confine(p, own, saved)?;
     Ok(p)

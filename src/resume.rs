@@ -521,7 +521,7 @@ fn resume(args: &[String]) -> Result<i32, String> {
     let a = parse_args(args)?;
     let saved = store::load()?;
     let config = store::load_config()?;
-    let here = Here::current();
+    let here = Here::current(&saved.projects);
     let session_repo = store::session_env().1;
     let scope = scope_of(&a, &saved, session_repo.as_deref(), here.as_ref())?;
     let session = session_repo.is_some();

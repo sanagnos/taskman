@@ -40,7 +40,7 @@ fn wake(args: &[String]) -> Result<bool, String> {
         .as_deref()
         .and_then(|s| store::session_ticket(&saved.tickets, s, session_repo.as_deref()));
     let own = cli::session_project(&saved, session_repo.as_deref())?;
-    let (repo, key) = target(&a, &saved, me, own, Here::current().as_ref())?;
+    let (repo, key) = target(&a, &saved, me, own, Here::current(&saved.projects).as_ref())?;
     // Queued, it would wake a session at taskman's next start that nobody is waiting for.
     if !add::tui_running() {
         return Err("taskman isn't running, so no session is either; start taskman first".into());

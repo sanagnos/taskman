@@ -601,7 +601,8 @@ fn add(args: &[String]) -> Result<bool, String> {
     // In a session no answer names another project (`cli::confine`).
     let quiet = own.is_some();
     let named = a.project.as_deref().map(|n| cli::own_named(&saved, n, own)).transpose()?;
-    let p = pick_project(named, &a.inputs, me, &saved, Here::current().as_ref(), own)?;
+    let p =
+        pick_project(named, &a.inputs, me, &saved, Here::current(&saved.projects).as_ref(), own)?;
     cli::confine(p, own, &saved)?;
     let project = &saved.projects[p];
     let base = a.on.as_deref().map(|on| base_key(on, p, &saved, quiet)).transpose()?;

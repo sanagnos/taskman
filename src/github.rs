@@ -384,7 +384,9 @@ enum Token {
 }
 
 fn token(host: &str) -> Token {
-    match proc::run(Command::new("gh").args(["auth", "token", "--hostname", host]), GH_LIMIT) {
+    let mut gh = Command::new("gh");
+    gh.args(["auth", "token", "--hostname", host]).current_dir("/");
+    match proc::run(&mut gh, GH_LIMIT) {
         Ok(o) if o.status.success() => Token::Yes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Token::NoGh,
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Token::TimedOut,
@@ -515,16 +517,29 @@ pub struct DefaultRepo {
     pub several: bool,
 }
 
-/// Which repository gh uses in `folder`, read from git alone: the remotes and the default
+/// Which repository gh would use in `folder`, read from git alone: the remotes and the default
 /// `gh repo set-default` keeps in git config. None when no remote names a repository.
 pub fn default_repo(folder: &Path) -> Option<DefaultRepo> {
-    let git = |args: &[&str]| git(folder, args).ok();
-    let out = git(&["remote", "-v"]).filter(|o| o.status.success())?;
+    repo_here(folder).ok().flatten()
+}
+
+/// [`default_repo`], or why git couldn't say.
+fn repo_here(folder: &Path) -> Result<Option<DefaultRepo>, String> {
+    let out = match git(folder, &["remote", "-v"]) {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let line = err.lines().next().unwrap_or("git remote failed");
+            return Err(line.strip_prefix("fatal: ").unwrap_or(line).to_string());
+        }
+        Err(e) => return Err(crate::git::why(&e)),
+    };
     // Exits 1 when nothing is set.
-    let set = git(&["config", "--get-regexp", r"^remote\..*\.gh-resolved$"])
+    let set = git(folder, &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"])
         .map(|o| o.stdout)
         .unwrap_or_default();
-    pick_repo(&remotes(&String::from_utf8_lossy(&out.stdout)), &String::from_utf8_lossy(&set))
+    let remotes = remotes(&String::from_utf8_lossy(&out.stdout));
+    Ok(pick_repo(&remotes, &String::from_utf8_lossy(&set)))
 }
 
 /// gh's choice among `remotes`, given `git config --get-regexp` lines like
@@ -565,15 +580,18 @@ fn pick_repo(remotes: &[Remote], resolved: &str) -> Option<DefaultRepo> {
     Some(DefaultRepo { name, host, several })
 }
 
+/// Runs gh for the project whose folder is `dir`, which must still be there. Never in that
+/// folder: there gh would ask git which repository it's in, and git would go by whatever the
+/// folder's `.git` says. Every call names its repository and host in `args` instead (`list_args`,
+/// the queries by owner and name), so gh runs where there is none to find.
 pub(crate) fn gh(dir: &Path, args: &[&str]) -> Result<String, String> {
+    // Moved or deleted: not a reason to say gh is missing, which sticks until taskman restarts.
+    if !dir.is_dir() {
+        return Err(format!("{} is gone", untrusted::path(dir)));
+    }
     let out =
-        proc::run(Command::new("gh").args(args).current_dir(dir).env("NO_COLOR", "1"), GH_LIMIT)
+        proc::run(Command::new("gh").args(args).current_dir("/").env("NO_COLOR", "1"), GH_LIMIT)
             .map_err(|e| match e.kind() {
-                // Its folder, moved or deleted, isn't found either: not a reason to say gh is
-                // missing, which sticks until taskman restarts.
-                std::io::ErrorKind::NotFound if !dir.is_dir() => {
-                    format!("{} is gone", untrusted::path(dir))
-                }
                 std::io::ErrorKind::NotFound => Gh::Missing.why().to_string(),
                 std::io::ErrorKind::TimedOut => {
                     format!("gh {}: {e}; the next refresh tries again", args[..2].join(" "))
@@ -614,9 +632,9 @@ pub struct Lookup {
     /// place (an open one that mentions the key, an older merged one).
     pub weighed: Weighed,
     /// Whether `pr` and `weighed` can't be taken as PRs of the checkout's own repository: the
-    /// issue's (`Closes::repo`) is another, whose numbers name other PRs, or the checkout's
-    /// couldn't be told (`default_repo`). `taskman events` tells nothing of such a lookup, as an
-    /// event's PR number must be one `gh pr view` finds in the checkout.
+    /// issue's (`Closes::repo`) is another, whose numbers name other PRs. `taskman events` tells
+    /// nothing of such a lookup, as an event's PR number must be one `gh pr view` finds in the
+    /// checkout.
     pub elsewhere: bool,
     /// The remembered branch exists neither locally nor on the remote and has no open PR.
     pub branch_gone: bool,
@@ -661,21 +679,21 @@ const LISTED: &str = "fragment pr on PullRequest { number title url headRefName 
     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }";
 
 /// The PR list query for `asked` and its gh arguments: per ticket, the PRs on its branch (`bN`,
-/// as `gh pr list --head`) and the search for its key (`qN`, as `gh pr list --search`). The
-/// repository is gh's choice, as for `gh pr view`: gh fills in `{owner}` and `{repo}` in `-F`
-/// values. Branches go as `-f`, plain text: `-F` would read a file for one starting with `@`, so
-/// the search starts with its qualifiers, not the key. `ISSUE` searches work on GitHub Enterprise
-/// Server too, and for one word find what gh's `ISSUE_ADVANCED` does.
-fn list_args(host: Option<&str>, asked: &[&Wanted]) -> Vec<String> {
-    let mut args: Vec<String> = vec!["api".into(), "graphql".into()];
-    if let Some(h) = host {
-        args.extend(["--hostname".into(), h.into()]);
-    }
+/// as `gh pr list --head`) and the search for its key (`qN`, as `gh pr list --search`). In
+/// `here`, the checkout's repository as taskman read it from git (`default_repo`), named in the
+/// arguments: with gh's own `{owner}` and `{repo}` gh would ask git in the folder it runs in.
+/// Everything goes as `-f`, plain text: `-F` would read a file for a value starting with `@`.
+/// `ISSUE` searches work on GitHub Enterprise Server too, and for one word find what gh's
+/// `ISSUE_ADVANCED` does.
+fn list_args(here: &DefaultRepo, asked: &[&Wanted]) -> Vec<String> {
+    let mut args: Vec<String> =
+        vec!["api".into(), "graphql".into(), "--hostname".into(), here.host.clone()];
+    let (owner, name) = here.name.split_once('/').unwrap_or((here.name.as_str(), ""));
     let (mut vars, mut branches, mut searches) = (Vec::new(), String::new(), String::new());
     let branched = asked.iter().any(|w| w.branch.is_some());
     if branched {
         vars.extend(["$owner: String!".to_string(), "$name: String!".into()]);
-        args.extend(["-F", "owner={owner}", "-F", "name={repo}"].map(String::from));
+        args.extend(["-f".into(), format!("owner={owner}"), "-f".into(), format!("name={name}")]);
     }
     for (i, w) in asked.iter().enumerate() {
         if let Some(b) = &w.branch {
@@ -687,7 +705,7 @@ fn list_args(host: Option<&str>, asked: &[&Wanted]) -> Vec<String> {
             ));
         }
         vars.push(format!("$q{i}: String!"));
-        args.extend(["-F".into(), format!("q{i}=repo:{{owner}}/{{repo}} type:pr {}", w.key)]);
+        args.extend(["-f".into(), format!("q{i}=repo:{} type:pr {}", here.name, w.key)]);
         searches.push_str(&format!(
             "  q{i}: search(query: $q{i}, type: ISSUE, first: 20) {{ nodes {{ ...pr }} }}\n"
         ));
@@ -840,20 +858,29 @@ pub fn fetch(
 /// listed for all of them in one query (`BATCH` at a time). A PR closed without merging isn't
 /// shown, so abandoned work doesn't look live. The PR found is fetched in full, with its review
 /// threads, unless it's the one the ticket shows and hasn't changed (`Wanted::shown`). `gh` runs
-/// gh with the given arguments in `repo`
-/// (`|args| github::gh(repo, args)`); git reads `repo` itself.
+/// gh with the given arguments (`|args| github::gh(repo, args)`); which repository `repo` is, git
+/// says (`default_repo`), and with none to name no lookup runs.
 pub fn fetch_all(
     repo: &Path,
     wanted: &[Wanted],
     gh: impl Fn(&[&str]) -> Result<String, String> + Sync,
 ) -> Vec<Result<Lookup, String>> {
-    lookups(repo, default_repo(repo).as_ref(), wanted, gh)
+    let all = |e: String| -> Vec<Result<Lookup, String>> {
+        wanted.iter().map(|_| Err(e.clone())).collect()
+    };
+    match repo_here(repo) {
+        Ok(Some(here)) => lookups(repo, &here, wanted, gh),
+        // What gh says of such a folder. It isn't asked: with no repository to name, it would
+        // ask git in the folder for one.
+        Ok(None) => all(NO_REMOTE.into()),
+        Err(e) => all(e),
+    }
 }
 
 /// `fetch_all`, the checkout's repository being `here`.
 fn lookups(
     repo: &Path,
-    here: Option<&DefaultRepo>,
+    here: &DefaultRepo,
     wanted: &[Wanted],
     gh: impl Fn(&[&str]) -> Result<String, String> + Sync,
 ) -> Vec<Result<Lookup, String>> {
@@ -876,11 +903,9 @@ fn lookups(
         }
     }
     let rest: Vec<usize> = (0..wanted.len()).filter(|&i| out[i].is_none()).collect();
-    // gh picks the repository, but `gh api` takes its host from `--hostname`, not the remote.
-    let host = here.map(|d| d.host.clone());
     for chunk in rest.chunks(BATCH) {
         let asked: Vec<&Wanted> = chunk.iter().map(|&i| &wanted[i]).collect();
-        let args = list_args(host.as_deref(), &asked);
+        let args = list_args(here, &asked);
         let listed = gh(&args.iter().map(String::as_str).collect::<Vec<_>>())
             .and_then(|json| parse_listed(&json, &asked));
         let tickets: Vec<(usize, usize)> = chunk.iter().copied().enumerate().collect();
@@ -894,7 +919,6 @@ fn lookups(
             out[i] = found.map(|res| {
                 res.map(|mut l| {
                     weigh_too(&mut l.weighed, std::mem::take(&mut also[i]));
-                    l.elsewhere = here.is_none();
                     l
                 })
             });
@@ -932,12 +956,10 @@ fn linked(
 }
 
 /// Whether the issue repository `c` is `here`, the checkout's: else its PR numbers name other PRs
-/// than the checkout's. Not when the checkout's can't be told (`Lookup::elsewhere`).
-fn same_repo(here: Option<&DefaultRepo>, c: &crate::github_issues::Repo) -> bool {
-    here.is_some_and(|d| {
-        d.host.eq_ignore_ascii_case(&c.host)
-            && d.name.eq_ignore_ascii_case(&format!("{}/{}", c.owner, c.name))
-    })
+/// than the checkout's.
+fn same_repo(here: &DefaultRepo, c: &crate::github_issues::Repo) -> bool {
+    here.host.eq_ignore_ascii_case(&c.host)
+        && here.name.eq_ignore_ascii_case(&format!("{}/{}", c.owner, c.name))
 }
 
 /// `more` added to `weighed`, but for PRs it already has.
@@ -1325,9 +1347,11 @@ pub(crate) fn parse_worktrees(text: &str) -> Worktrees {
     out
 }
 
-/// Resolves any path inside a repository (including a worktree) to its main checkout.
+/// Resolves any path inside a repository (including a worktree) to its main checkout. For a
+/// folder that is no project's yet, so the repository is found from the folder itself
+/// (`git::top_of`); a command run in a session's folder goes by `status::Here`.
 pub fn main_checkout(path: &Path) -> Option<PathBuf> {
-    worktrees(path)?.into_iter().next().map(|w| w.path)
+    worktrees(&crate::git::top_of(path)?)?.into_iter().next().map(|w| w.path)
 }
 
 /// Finds the worktree whose branch belongs to the ticket: one ending in `/<KEY>`, as workflows that
@@ -1798,8 +1822,8 @@ mod tests {
         }
     }
 
-    /// Runs `fetch` in `repo` with gh answering each call from `replies`, and returns the lookup
-    /// and the calls, in order.
+    /// Looks up ENG-52's PR in `repo`, a checkout of `acme_web`, with gh answering each call from
+    /// `replies`, and returns the lookup and the calls, in order.
     fn lookup(
         repo: &Path,
         branch: Option<&str>,
@@ -1813,8 +1837,14 @@ mod tests {
             let reply = replies.iter().find(|(name, _)| *name == c).map(|(_, r)| *r);
             reply.unwrap_or(Err("no reply")).map(String::from).map_err(String::from)
         };
-        let res = fetch(repo, branch, "ENG-52", closes, gh);
-        (res, calls.into_inner().unwrap())
+        let wanted = Wanted {
+            key: "ENG-52".into(),
+            branch: branch.map(String::from),
+            closes: closes.cloned(),
+            shown: None,
+        };
+        let mut found = lookups(repo, &acme_web(), &[wanted], gh);
+        (found.pop().unwrap(), calls.into_inner().unwrap())
     }
 
     fn names(calls: &[String]) -> Vec<&str> {
@@ -1823,7 +1853,7 @@ mod tests {
 
     /// As `lookup` for an issue a PR closes, the checkout's repository being `here`.
     fn lookup_in(
-        here: Option<&DefaultRepo>,
+        here: &DefaultRepo,
         closes: &Closes,
         replies: &[(&str, Result<&str, &str>)],
     ) -> (Result<Lookup, String>, Vec<String>) {
@@ -1856,7 +1886,7 @@ mod tests {
     fn takes_the_pr_github_links_as_closing_the_issue() {
         let replies =
             [("closing", Ok(CLOSING_JSON)), ("details", Ok(PR_DETAILS)), ("list", Ok(PR_SEARCH))];
-        let (res, calls) = lookup_in(Some(&acme_web()), &acme_web_12(), &replies);
+        let (res, calls) = lookup_in(&acme_web(), &acme_web_12(), &replies);
         let found = res.unwrap();
         // The open one in the issue's repository, fetched there; no list.
         assert_eq!(names(&calls), ["closing", "details"]);
@@ -1871,10 +1901,8 @@ mod tests {
         assert!(!found.elsewhere);
         let api =
             DefaultRepo { name: "acme/api".into(), host: "github.com".into(), several: false };
-        let (res, _) = lookup_in(Some(&api), &acme_web_12(), &replies);
+        let (res, _) = lookup_in(&api, &acme_web_12(), &replies);
         assert!(res.unwrap().elsewhere, "acme/web's PRs, from acme/api's checkout");
-        let (res, _) = lookup_in(None, &acme_web_12(), &replies);
-        assert!(res.unwrap().elsewhere, "the checkout's repository not known");
         // The threads came with it, and the review its page.
         assert_eq!(pr.threads.as_ref().unwrap().list[0].path, "src/auth/link.rs");
         assert_eq!(pr.reviews[0].url, "https://github.com/acme/web/pull/45#pullrequestreview-1");
@@ -1899,7 +1927,7 @@ mod tests {
             {"number":77,"state":"CLOSED","updatedAt":"t","repository":{"nameWithOwner":"acme/web"}}]}}}}}"#;
         let replies =
             [("closing", Ok(closed)), ("list", Ok(PR_SEARCH)), ("details", Ok(PR_DETAILS))];
-        let (res, calls) = lookup_in(Some(&acme_web()), &acme_web_12(), &replies);
+        let (res, calls) = lookup_in(&acme_web(), &acme_web_12(), &replies);
         assert_eq!(names(&calls), ["closing", "list", "details"]);
         let found = res.unwrap();
         assert_eq!(found.pr.as_ref().unwrap().number, 45);
@@ -1911,15 +1939,10 @@ mod tests {
         // than the checkout's #40 and #77, so they aren't weighed with the list's.
         let api =
             DefaultRepo { name: "acme/api".into(), host: "github.com".into(), several: false };
-        let (res, _) = lookup_in(Some(&api), &acme_web_12(), &replies);
+        let (res, _) = lookup_in(&api, &acme_web_12(), &replies);
         let found = res.unwrap();
         assert!(!found.weighed.contains(&(77, PrState::Closed)), "{:?}", found.weighed);
         assert!(!found.elsewhere, "the list's PRs are the checkout's");
-        // The checkout's repository not known: nothing can be taken as its PRs.
-        let (res, _) = lookup_in(None, &acme_web_12(), &replies);
-        let found = res.unwrap();
-        assert!(!found.weighed.contains(&(77, PrState::Closed)), "{:?}", found.weighed);
-        assert!(found.elsewhere);
     }
 
     #[test]
@@ -2044,8 +2067,8 @@ mod tests {
         Wanted { key: key.into(), branch: branch.map(String::from), ..Wanted::default() }
     }
 
-    /// Runs `fetch_all` with gh answering each call from `replies`, and returns the lookups and
-    /// every call's arguments, in order.
+    /// Looks up `wanted` in a checkout of `acme_web` with gh answering each call from `replies`,
+    /// and returns the lookups and every call's arguments, in order.
     fn lookup_all(
         wanted: &[Wanted],
         replies: &[(&str, Result<&str, &str>)],
@@ -2056,7 +2079,7 @@ mod tests {
             let reply = replies.iter().find(|(name, _)| *name == call(args)).map(|(_, r)| *r);
             reply.unwrap_or(Err("no reply")).map(String::from).map_err(String::from)
         };
-        let found = fetch_all(Path::new("/src/acme"), wanted, gh);
+        let found = lookups(Path::new("/src/acme"), &acme_web(), wanted, gh);
         (found, calls.into_inner().unwrap())
     }
 
@@ -2097,19 +2120,23 @@ mod tests {
     }
 
     #[test]
-    fn lists_prs_in_the_repository_gh_picks() {
+    fn lists_prs_in_the_repository_taskman_names() {
         let some = wanted("ENG-52", Some("@notes"));
         let none = wanted("ENG-61", None);
-        let args = list_args(Some("git.example.com"), &[&some, &none]);
+        let here =
+            DefaultRepo { name: "acme/web".into(), host: "git.example.com".into(), several: false };
+        let args = list_args(&here, &[&some, &none]);
         let after =
             |flag: &str, value: &str| args.windows(2).any(|w| w[0] == flag && w[1] == value);
         assert_eq!(args[..4], ["api", "graphql", "--hostname", "git.example.com"]);
-        // gh fills in the repository; a branch is plain text, so `@notes` reads no file.
-        assert!(after("-F", "owner={owner}") && after("-F", "name={repo}"), "{args:?}");
+        // The repository is written in, so gh has none to look for where it runs; all of it is
+        // plain text, so `@notes` reads no file.
+        assert!(after("-f", "owner=acme") && after("-f", "name=web"), "{args:?}");
         assert!(after("-f", "b0=@notes"), "{args:?}");
-        assert!(after("-F", "q0=repo:{owner}/{repo} type:pr ENG-52"), "{args:?}");
-        assert!(after("-F", "q1=repo:{owner}/{repo} type:pr ENG-61"), "{args:?}");
+        assert!(after("-f", "q0=repo:acme/web type:pr ENG-52"), "{args:?}");
+        assert!(after("-f", "q1=repo:acme/web type:pr ENG-61"), "{args:?}");
         assert!(!args.iter().any(|a| a.starts_with("b1=")), "ENG-61 has no branch: {args:?}");
+        assert!(!args.iter().any(|a| a == "-F" || a.contains("{owner}") || a.contains("{repo}")));
         let query = args.last().unwrap();
         let vars = "$owner: String!, $name: String!, $b0: String!, $q0: String!, $q1: String!";
         assert!(query.starts_with(&format!("query=query({vars})")), "{query}");
@@ -2117,12 +2144,38 @@ mod tests {
             query.contains("b0: pullRequests(headRefName: $b0, states: [OPEN, CLOSED, MERGED]")
         );
         assert!(query.contains("q1: search(query: $q1, type: ISSUE, first: 20)"));
-        // Without a branch there's no repository to ask, nor its variables.
-        let args = list_args(None, &[&none]);
-        assert_eq!(args[..2], ["api", "graphql"]);
+        // Without a branch there's no repository to ask, nor its variables: the search names it.
+        let args = list_args(&here, &[&none]);
+        assert_eq!(args[..4], ["api", "graphql", "--hostname", "git.example.com"]);
         let query = args.last().unwrap();
         assert!(!query.contains("repository") && !query.contains("$owner"), "{query}");
-        assert!(!args.iter().any(|a| a.contains("owner={owner}")));
+        assert!(!args.iter().any(|a| a.starts_with("owner=")), "{args:?}");
+        assert!(after("-f", "q0=repo:acme/web type:pr ENG-61"), "{args:?}");
+    }
+
+    /// gh is never left to find the repository: with none to name, or git not saying, no lookup
+    /// runs and the answer is what gh would have given.
+    #[test]
+    fn no_lookup_runs_without_a_repository_to_name() {
+        let dir = crate::store::scratch::dir().join("github-unnamed");
+        let (lone, plain) = (dir.join("no-remote"), dir.join("no-repository"));
+        std::fs::create_dir_all(&plain).unwrap();
+        let init = Command::new("git").args(["init", "-q"]).arg(&lone).status().unwrap();
+        assert!(init.success());
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let gh = |_: &[&str]| -> Result<String, String> {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err("gh was asked".into())
+        };
+        let wanted = [wanted("ENG-52", Some("eng-52-login")), wanted("ENG-61", None)];
+        let found = fetch_all(&lone, &wanted, gh);
+        let said: Vec<Option<&str>> =
+            found.iter().map(|l| l.as_ref().err().map(String::as_str)).collect();
+        assert_eq!(said, [Some(NO_REMOTE), Some(NO_REMOTE)]);
+        let found = fetch_all(&plain, &wanted[..1], gh);
+        let said = found[0].as_ref().err().unwrap();
+        assert!(said.ends_with("it isn't a git repository"), "{said}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -2130,7 +2183,7 @@ mod tests {
         let many: Vec<Wanted> = (1..=25).map(|n| wanted(&format!("ENG-{n}"), None)).collect();
         let (found, calls) = lookup_all(&many, &[("list", Ok(r#"{"data":{}}"#))]);
         assert_eq!(calls.len(), 2);
-        assert!(calls[1].iter().any(|a| a == "q4=repo:{owner}/{repo} type:pr ENG-25"));
+        assert!(calls[1].iter().any(|a| a == "q4=repo:Acme/Web type:pr ENG-25"));
         assert!(found.iter().all(|l| l.as_ref().is_ok_and(|l| l.pr.is_none())));
         // A failed query fails every ticket it asked about, with what gh said.
         let (found, _) = lookup_all(&many[..3], &[("list", Err("HTTP 502: Bad Gateway"))]);
@@ -2155,7 +2208,7 @@ mod tests {
         let (found, calls) = lookup_all(&[linked, wanted("ENG-61", None)], &replies);
         let list: Vec<&Vec<String>> = calls.iter().filter(|c| call(&strs(c)) == "list").collect();
         assert_eq!(list.len(), 1);
-        assert!(list[0].iter().any(|a| a == "q0=repo:{owner}/{repo} type:pr ENG-61"));
+        assert!(list[0].iter().any(|a| a == "q0=repo:Acme/Web type:pr ENG-61"));
         assert!(!list[0].iter().any(|a| a.contains("ENG-52") || a.starts_with("b0=")));
         assert_eq!(found[0].as_ref().unwrap().pr.as_ref().unwrap().number, 45);
         assert!(found[1].as_ref().unwrap().pr.is_none());
