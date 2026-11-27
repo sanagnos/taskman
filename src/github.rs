@@ -384,9 +384,7 @@ enum Token {
 }
 
 fn token(host: &str) -> Token {
-    let mut gh = Command::new("gh");
-    gh.args(["auth", "token", "--hostname", host]).current_dir("/");
-    match proc::run(&mut gh, GH_LIMIT) {
+    match proc::run(&mut gh_command(&["auth", "token", "--hostname", host]), GH_LIMIT) {
         Ok(o) if o.status.success() => Token::Yes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Token::NoGh,
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Token::TimedOut,
@@ -587,22 +585,33 @@ fn pick_repo(remotes: &[Remote], resolved: &str) -> Option<DefaultRepo> {
 pub(crate) fn gh(dir: &Path, args: &[&str]) -> Result<String, String> {
     // Moved or deleted: not a reason to say gh is missing, which sticks until taskman restarts.
     if !dir.is_dir() {
-        return Err(format!("{} is gone", untrusted::path(dir)));
+        return Err(gone(dir));
     }
     let out =
-        proc::run(Command::new("gh").args(args).current_dir("/").env("NO_COLOR", "1"), GH_LIMIT)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => Gh::Missing.why().to_string(),
-                std::io::ErrorKind::TimedOut => {
-                    format!("gh {}: {e}; the next refresh tries again", args[..2].join(" "))
-                }
-                _ => format!("could not run gh: {e}"),
-            })?;
+        proc::run(gh_command(args).env("NO_COLOR", "1"), GH_LIMIT).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Gh::Missing.why().to_string(),
+            std::io::ErrorKind::TimedOut => {
+                format!("gh {}: {e}; the next refresh tries again", args[..2].join(" "))
+            }
+            _ => format!("could not run gh: {e}"),
+        })?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(gh_error(String::from_utf8_lossy(&out.stderr).trim()))
     }
+}
+
+/// `gh args`, run where there is no repository for it to find (`gh`).
+fn gh_command(args: &[&str]) -> Command {
+    let mut gh = Command::new("gh");
+    gh.args(args).current_dir("/");
+    gh
+}
+
+/// What's said of a project folder that isn't there.
+fn gone(dir: &Path) -> String {
+    format!("{} is gone", untrusted::path(dir))
 }
 
 /// What gh's error output says: the setup's problem in taskman's words when it's about the setup,
@@ -868,6 +877,10 @@ pub fn fetch_all(
     let all = |e: String| -> Vec<Result<Lookup, String>> {
         wanted.iter().map(|_| Err(e.clone())).collect()
     };
+    // As `gh` says of it, before git is asked about a folder that isn't there.
+    if !repo.is_dir() {
+        return all(gone(repo));
+    }
     match repo_here(repo) {
         Ok(Some(here)) => lookups(repo, &here, wanted, gh),
         // What gh says of such a folder. It isn't asked: with no repository to name, it would
@@ -2175,7 +2188,21 @@ mod tests {
         let found = fetch_all(&plain, &wanted[..1], gh);
         let said = found[0].as_ref().err().unwrap();
         assert!(said.ends_with("it isn't a git repository"), "{said}");
+        // A project folder that was moved or deleted is said to be gone, as gh said of it.
+        let found = fetch_all(&dir.join("acme-moved"), &wanted[..1], gh);
+        let said = found[0].as_ref().err().unwrap();
+        assert!(said.ends_with("acme-moved is gone"), "{said}");
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// gh is run where there's no repository for it to find, whatever it's asked: in a
+    /// checkout it would ask git which repository that is.
+    #[test]
+    fn gh_never_runs_in_a_checkout() {
+        let api = gh_command(&["api", "graphql", "--hostname", "github.com"]);
+        assert_eq!(api.get_current_dir(), Some(Path::new("/")));
+        let args: Vec<_> = api.get_args().collect();
+        assert_eq!(args, ["api", "graphql", "--hostname", "github.com"]);
     }
 
     #[test]
