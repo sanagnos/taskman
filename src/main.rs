@@ -381,7 +381,7 @@ fn main() -> anyhow::Result<()> {
         // Run by Claude Code as a session's status line (`hook::settings_json`). No signal
         // handler: Claude Code ends a run with SIGTERM, and what this has become by then is the
         // user's own command.
-        Some("statusline") => std::process::exit(statusline::run()),
+        Some("statusline") => std::process::exit(statusline::run(&args[2..])),
         Some("-V" | "--version") => {
             cli::out!("taskman {}", env!("CARGO_PKG_VERSION"));
             return Ok(());

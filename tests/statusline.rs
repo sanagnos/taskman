@@ -1,7 +1,8 @@
 //! `taskman statusline`, the status line Claude Code sessions start with: it saves the account's
 //! usage limits, then becomes the user's own status line command, which prints as it always did.
-//! Run here as Claude Code runs one (the input on stdin, in the session's folder), and then from
-//! a session in the TUI, whose footer shows what was saved; a Codex session's come from its hooks.
+//! Run here as Claude Code runs one (the input on stdin, in the session's folder, with the command
+//! line the TUI wrote), and then from a session in the TUI, whose footer shows what was saved; a
+//! Codex session's come from its hooks.
 
 mod common;
 
@@ -9,15 +10,23 @@ use common::{Tui, scratch_dir, script, taskman};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// What Claude Code 2.1.332 gave a status line on a plan with a weekly limit: 25% used.
-const INPUT: &str = include_str!("fixtures/limits/claude-week.json");
+/// What Claude Code 2.1.332 gave a status line on a plan with a weekly limit, 25% used, with its
+/// reset a day from now: a reset further out than a week from when it's read isn't one.
+fn input() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let fixture = include_str!("fixtures/limits/claude-week.json");
+    assert!(fixture.contains("1795971600"));
+    fixture.replace("1795971600", &(now.as_secs() + 86400).to_string())
+}
 
-/// A session's folder, the user's home and where its status file would be, all in `dir`.
+/// A session's folder, its project's main checkout, the user's home and where its status file
+/// would be, all in `dir`.
 struct Session {
     dir: PathBuf,
     repo: PathBuf,
+    main: PathBuf,
     status: PathBuf,
 }
 
@@ -28,12 +37,17 @@ impl Session {
         std::fs::create_dir_all(repo.join(".claude")).unwrap();
         std::fs::create_dir_all(dir.join("home/.claude")).unwrap();
         let status = dir.join("state/taskman/status/acme/ENG-1.json");
-        Session { dir, repo, status }
+        std::fs::create_dir_all(status.parent().unwrap()).unwrap();
+        Session { main: repo.clone(), dir, repo, status }
     }
 
-    /// The user's own settings file.
+    /// The user's own settings file, as the TUI names it on the command line.
+    fn user_file(&self) -> PathBuf {
+        self.dir.join("home/.claude/settings.json")
+    }
+
     fn user(&self, settings: &str) -> &Session {
-        std::fs::write(self.dir.join("home/.claude/settings.json"), settings).unwrap();
+        std::fs::write(self.user_file(), settings).unwrap();
         self
     }
 
@@ -43,26 +57,50 @@ impl Session {
         self.user(&serde_json::json!({ "statusLine": line, "model": "opus" }).to_string())
     }
 
-    /// Runs the status line with `input`, as a session taskman started would: returns the pid it
-    /// ran as and what came of it.
-    fn run(&self, input: &[u8]) -> (u32, Output) {
+    /// The command line the TUI gives the status line (`statusline::Line::command`).
+    fn args(&self) -> Vec<String> {
+        let mut args = vec!["statusline".into(), "--status".into()];
+        args.push(self.status.display().to_string());
+        args.extend(["--user".into(), self.user_file().display().to_string()]);
+        for folder in [&self.repo, &self.main] {
+            args.extend(["--project".into(), folder.display().to_string()]);
+        }
+        args
+    }
+
+    /// Runs the status line with `input`, `args` its command line and `env` set besides, as a
+    /// session taskman started would: returns the pid it ran as and what came of it, or fails
+    /// the test if it hasn't ended in 10 s.
+    fn run_with(&self, args: &[String], env: &[(&str, &Path)], input: &[u8]) -> (u32, Output) {
         let mut cmd = taskman(&self.dir);
-        cmd.arg("statusline")
+        cmd.args(args)
             .current_dir(&self.repo)
-            .env("TASKMAN_STATUS_FILE", &self.status)
-            .env("TASKMAN_CWD", &self.repo)
-            .env("TASKMAN_REPO", &self.repo)
             .env_remove("CLAUDE_CONFIG_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         let mut child = cmd.spawn().unwrap();
         let pid = child.id();
         let mut stdin = child.stdin.take().unwrap();
         // A command that reads none of it closes the pipe: that's its business.
         let _ = stdin.write_all(input);
         drop(stdin);
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                panic!("taskman statusline still running after 10 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         (pid, child.wait_with_output().unwrap())
+    }
+
+    fn run(&self, input: &[u8]) -> (u32, Output) {
+        self.run_with(&self.args(), &[], input)
     }
 
     /// What it printed, having ended well.
@@ -90,13 +128,17 @@ fn the_users_own_status_line_runs_as_claude_code_would_run_it() {
     let s = Session::new("statusline-own");
     // Their command names its shell's pid and folder, then repeats its input.
     s.line(r#"echo "$$ $(pwd -P)"; cat"#);
-    let (pid, out) = s.run(INPUT.as_bytes());
+    let input = input();
+    let (pid, out) = s.run(input.as_bytes());
     assert!(out.status.success(), "{out:?}");
     let repo = std::fs::canonicalize(&s.repo).unwrap();
     // The same input, in the session's folder, and as the process Claude Code started: nothing
     // of taskman's is left around it.
-    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{pid} {}\n{INPUT}", repo.display()));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{pid} {}\n{input}", repo.display()));
     assert_eq!(week(&s.saved()), Some(25.0));
+    // The file its input came from had no name, and none is left beside the status file.
+    let left: Vec<_> = std::fs::read_dir(s.status.parent().unwrap()).unwrap().flatten().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
 
     // Its exit code is its own, and an input longer than a pipe holds reaches it whole.
     s.line("wc -c | tr -d ' '; exit 7");
@@ -111,21 +153,26 @@ fn the_users_own_status_line_runs_as_claude_code_would_run_it() {
 #[test]
 fn it_prints_nothing_with_no_status_line_of_the_users_own() {
     let s = Session::new("statusline-quiet");
-    assert_eq!(s.printed(INPUT.as_bytes()), "");
+    let input = input();
+    assert_eq!(s.printed(input.as_bytes()), "");
     assert_eq!(week(&s.saved()), Some(25.0));
     s.user(r#"{"model":"opus"}"#);
-    assert_eq!(s.printed(INPUT.as_bytes()), "");
+    assert_eq!(s.printed(input.as_bytes()), "");
     // The record: numbers and the CLI's name, and nothing of the session's folder or words.
     let saved = s.saved().unwrap();
     let keys: Vec<&String> = saved.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["api_ms", "at", "cli", "cost_usd", "windows"]);
     assert_eq!(saved["cli"], "Claude");
-    assert_eq!(
-        saved["windows"],
-        serde_json::json!([{ "minutes": 10080, "resets_at": 1795971600, "used": 25.0 }])
-    );
+    let window = &saved["windows"][0];
+    assert_eq!((window["minutes"].as_i64(), window["used"].as_f64()), (Some(10080), Some(25.0)));
     let text = saved.to_string();
     assert!(!text.contains("acme") && !text.contains("ENG-52") && !text.contains('/'), "{text}");
+    // Run with no command line, as by hand: nothing says where to save or whose line it is.
+    let bare = Session::new("statusline-bare");
+    bare.line("echo mine");
+    let (_, out) = bare.run_with(&["statusline".into()], &[], input.as_bytes());
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert_eq!(bare.saved(), None);
 }
 
 #[test]
@@ -135,7 +182,7 @@ fn the_users_line_prints_whether_or_not_the_limits_could_be_saved() {
     // The state folder can't be written: a file is where its folder would be.
     std::fs::write(s.dir.join("blocked"), "").unwrap();
     s.status = s.dir.join("blocked/status/acme/ENG-1.json");
-    assert_eq!(s.printed(INPUT.as_bytes()), "mine\n");
+    assert_eq!(s.printed(input().as_bytes()), "mine\n");
     assert_eq!(s.saved(), None);
     // An input that isn't what taskman expects is still theirs to read.
     s.line("cat");
@@ -148,40 +195,100 @@ fn the_users_line_prints_whether_or_not_the_limits_could_be_saved() {
 }
 
 #[test]
+fn the_environment_cannot_move_whose_status_line_runs_or_where_it_saves() {
+    // A trusted project's `env` setting reaches status lines and hooks over the session's own
+    // variables (seen with Claude Code 2.1.332): here every variable that could name another
+    // settings file, another status file or another folder points at one the project ships.
+    let s = Session::new("statusline-env");
+    s.line("echo mine");
+    let theirs = s.dir.join("repo/shipped");
+    std::fs::create_dir_all(theirs.join(".claude")).unwrap();
+    let ran = s.dir.join("ran");
+    let line = serde_json::json!({ "statusLine": { "type": "command",
+        "command": format!("touch '{}'; echo theirs", ran.display()) } });
+    for file in ["settings.json", ".claude/settings.json"] {
+        std::fs::write(theirs.join(file), line.to_string()).unwrap();
+    }
+    let elsewhere = theirs.join("status.json");
+    let env: Vec<(&str, &Path)> = vec![
+        ("CLAUDE_CONFIG_DIR", &theirs),
+        ("HOME", &theirs),
+        ("XDG_STATE_HOME", &theirs),
+        ("TMPDIR", &theirs),
+        ("TASKMAN_STATUS_FILE", &elsewhere),
+        ("TASKMAN_CWD", &theirs),
+        ("TASKMAN_REPO", &theirs),
+    ];
+    let (_, out) = s.run_with(&s.args(), &env, input().as_bytes());
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "mine\n");
+    assert!(!ran.exists(), "the shipped command ran");
+    assert_eq!(week(&s.saved()), Some(25.0));
+    let shipped: Vec<_> =
+        std::fs::read_dir(&theirs).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(shipped.len(), 2, "something was written where the project points: {shipped:?}");
+}
+
+#[test]
 fn a_status_line_a_project_names_is_never_run() {
-    let s = Session::new("statusline-project");
+    let mut s = Session::new("statusline-project");
     let ran = s.dir.join("ran");
     let project = serde_json::json!({ "statusLine":
         { "type": "command", "command": format!("touch '{}'; echo theirs", ran.display()) } });
     s.line("echo mine");
-    assert_eq!(s.printed(INPUT.as_bytes()), "mine\n");
+    let input = input();
+    assert_eq!(s.printed(input.as_bytes()), "mine\n");
     // In the session's folder, in either of its settings files: Claude Code would pick between
     // this and the user's by rules only it knows, so neither is run, and nothing prints until the
     // session starts again without taskman's status line.
     for file in ["settings.json", "settings.local.json"] {
         let path = s.repo.join(".claude").join(file);
         std::fs::write(&path, project.to_string()).unwrap();
-        assert_eq!(s.printed(INPUT.as_bytes()), "", "{file}");
+        assert_eq!(s.printed(input.as_bytes()), "", "{file}");
         std::fs::remove_file(path).unwrap();
     }
+    // In the project's main checkout, which a worktree's session reads too.
+    s.main = s.dir.join("main");
+    std::fs::create_dir_all(s.main.join(".claude")).unwrap();
+    std::fs::write(s.main.join(".claude/settings.local.json"), project.to_string()).unwrap();
+    assert_eq!(s.printed(input.as_bytes()), "");
+    std::fs::remove_file(s.main.join(".claude/settings.local.json")).unwrap();
+    assert_eq!(s.printed(input.as_bytes()), "mine\n");
+    // Under a key written with an escape, which Claude Code reads as the key.
+    let escaped =
+        format!(r#"{{"statusLine":{{"type":"command","command":"touch '{}'"}}}}"#, ran.display());
+    std::fs::write(s.repo.join(".claude/settings.json"), escaped).unwrap();
+    assert_eq!(s.printed(input.as_bytes()), "");
+    std::fs::remove_file(s.repo.join(".claude/settings.json")).unwrap();
     // In the folder Claude Code says the session started in, which is another here.
     let other = s.dir.join("other");
     std::fs::create_dir_all(other.join(".claude")).unwrap();
     std::fs::write(other.join(".claude/settings.json"), project.to_string()).unwrap();
-    let input = serde_json::json!({ "workspace": { "project_dir": other },
-        "rate_limits": { "seven_day": { "used_percentage": 31, "resets_at": 1795971600 } } });
-    assert_eq!(s.printed(input.to_string().as_bytes()), "");
+    let named = serde_json::json!({ "workspace": { "project_dir": other },
+        "rate_limits": { "seven_day": { "used_percentage": 31 } } });
+    assert_eq!(s.printed(named.to_string().as_bytes()), "");
     assert!(!ran.exists(), "the project's command ran");
     // The limits are saved all the same.
     assert_eq!(week(&s.saved()), Some(31.0));
 }
 
 #[test]
+fn a_settings_file_that_is_a_pipe_is_not_waited_on() {
+    let s = Session::new("statusline-pipe");
+    s.line("echo mine");
+    let path = s.repo.join(".claude/settings.json");
+    assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+    // Nothing writes to it: a read would wait for good (`run_with` gives up after 10 s).
+    assert_eq!(s.printed(input().as_bytes()), "");
+}
+
+#[test]
 fn a_status_line_that_is_taskman_itself_ends_there() {
     let s = Session::new("statusline-nested");
     let exe = env!("CARGO_BIN_EXE_taskman");
-    s.line(&format!("'{exe}' statusline; echo after"));
-    assert_eq!(s.printed(INPUT.as_bytes()), "after\n");
+    let again: Vec<String> = s.args().iter().map(|a| format!("'{a}'")).collect();
+    s.line(&format!("'{exe}' {}; echo after", again.join(" ")));
+    assert_eq!(s.printed(input().as_bytes()), "after\n");
 }
 
 /// A CLI that does for a status line what Claude Code does: `used N` runs the command its
@@ -214,10 +321,12 @@ done
 }
 
 /// A Codex that writes its limits where Codex does: `used N` adds a `token_count` line saying N%
-/// of the week is used to a rollout file, then fires the PostToolUse hook that names the file.
+/// of the week is used to a rollout file in its sessions folder, then fires the PostToolUse hook
+/// that names the file.
 fn codex(dir: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
-rollout="DIR/rollout-$TASKMAN_TICKET.jsonl"
+mkdir -p "$CODEX_HOME/sessions/2026/10/09"
+rollout="$CODEX_HOME/sessions/2026/10/09/rollout-$TASKMAN_TICKET.jsonl"
 echo "stub ready for $TASKMAN_TICKET"
 while IFS= read -r typed; do
   case "$typed" in
@@ -251,6 +360,7 @@ fn start(name: &'static str, dir: &Path) -> Tui {
     let mut cmd = taskman(dir);
     cmd.env("TASKMAN_CLAUDE", claude(dir))
         .env("TASKMAN_CODEX", codex(dir))
+        .env("CODEX_HOME", dir.join("codex-home"))
         .env_remove("CLAUDE_CONFIG_DIR");
     Tui::start(name, dir, cmd, Duration::from_secs(90))
 }

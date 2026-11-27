@@ -437,8 +437,8 @@ pub(super) fn remove_status_files(t: &Ticket) {
     let status = store::status_file(&t.repo, &t.key);
     remove_status_at(&status);
     remove_log_at(&status);
-    // Its reading of the usage limits outlives a start of the session or of taskman, as the log
-    // does: the account's limits are the same after either.
+    // Its reading of the usage limits goes with the ticket. A start of the session or of taskman
+    // keeps it, as it keeps the log: the account's limits are the same after either.
     let _ = std::fs::remove_file(limits::file(&status));
     if !resume::remove(&resume::owner_file(&t.repo, &t.key)).elsewhere() {
         let _ = std::fs::remove_file(store::history_file(&t.repo, &t.key));
@@ -536,7 +536,8 @@ impl App {
             let stamp = std::fs::metadata(&limits_file).and_then(|m| m.modified()).ok();
             if stamp.is_some() && stamp != tv.limits_stamp {
                 tv.limits_stamp = stamp;
-                if limits::read(&limits_file).is_some_and(|r| self.limits.take(r)) {
+                let now = crate::util::now();
+                if limits::read(&limits_file).is_some_and(|r| self.limits.take(r, now)) {
                     self.dirty.store(true, Ordering::Relaxed);
                 }
             }

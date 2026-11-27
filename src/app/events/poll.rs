@@ -301,15 +301,24 @@ fn the_newest_reading_of_the_usage_limits_shows_whichever_session_saved_it() {
     // Another session's reading is of the same account: the newer one stands, whichever file
     // is read later.
     reads(&app, "ENG-53", Cli::Claude, 23.0, 600);
+    app.dirty.store(false, Ordering::Relaxed);
     app.poll_status();
     assert_eq!(limits_line(&app).unwrap(), "week 24% used, resets in 2d 12h");
+    assert!(!app.dirty.load(Ordering::Relaxed), "an older reading changes nothing on screen");
     reads(&app, "ENG-70", Cli::Claude, 25.0, 5);
     app.poll_status();
     assert_eq!(limits_line(&app).unwrap(), "week 25% used, resets in 2d 12h");
-    // A file read once isn't read again until it's written again.
+    // A file read once isn't read again until it's written again: a newer reading put in its
+    // place with the old time on the file isn't seen.
+    let t = &app.tickets[index(&app, "ENG-70")].t;
+    let file = limits::file(&store::status_file(&t.repo, &t.key));
+    let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+    reads(&app, "ENG-70", Cli::Claude, 26.0, 1);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(stamp).unwrap();
     app.dirty.store(false, Ordering::Relaxed);
     app.poll_status();
     assert!(!app.dirty.load(Ordering::Relaxed));
+    assert_eq!(limits_line(&app).unwrap(), "week 25% used, resets in 2d 12h");
 
     // Codex's sessions read their own account's.
     reads(&app, "ENG-61", Cli::Codex, 5.0, 3600);
