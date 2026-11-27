@@ -329,7 +329,10 @@ fn git_call(dir: &Path, args: &[&str], until: Instant) -> Git {
     if limit.is_zero() {
         return Git::NoAnswer;
     }
-    match git::run(dir, args, limit) {
+    // Pinned to the project's git folders (`git::command_in`), which the session's environment
+    // names: its folder may be a worktree, whose pointer files git would otherwise follow.
+    let repo = std::env::var_os("TASKMAN_REPO").map(PathBuf::from);
+    match git::run_in(repo.as_deref().unwrap_or(dir), dir, args, limit) {
         Ok(out) if out.status.success() => {
             Git::Out(String::from_utf8_lossy(&out.stdout).into_owned())
         }
@@ -955,6 +958,24 @@ mod tests {
         // The trap was live: a status that looks inside runs both commands.
         crate::git::trap::spring(&repo);
         assert_eq!(crate::git::trap::sprung(&dir), ["ran-filter", "ran-fsmonitor"]);
+    }
+
+    /// A turn's end in the main checkout (an agent's folder) runs git there, outside any sandbox:
+    /// a `commondir` the session wrote into its git folder points it nowhere (`git::command_in`).
+    #[test]
+    fn a_turns_git_calls_never_follow_a_redirected_git_folder() {
+        let dir = crate::store::scratch::dir().join("hook-redirected");
+        let repo = cloned(&dir);
+        let status = scratch_status("hook-redirected-status");
+        let on_origin = turn_on_origin(&status, &repo, &|| {
+            git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+            git_in(&repo, &["push", "-q", "origin", "eng-52"]);
+            crate::git::trap::redirect(&repo, &dir);
+        });
+        assert!(on_origin && turns(&status)[0].commits.len() == 1, "{:?}", turns(&status));
+        assert_eq!(crate::git::trap::sprung(&dir), [] as [&str; 0]);
+        crate::git::trap::follow(&repo);
+        assert!(crate::git::trap::sprung(&dir).contains(&"ran-redirected-fsmonitor".to_string()));
     }
 
     /// A turn in `repo` that began a few seconds ago, for what `run` does in it to count as after

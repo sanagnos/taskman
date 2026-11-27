@@ -358,18 +358,18 @@ pub fn removal_check(
     let Some(listed) = list.iter().skip(1).find(|w| same_path(&w.path, path)) else {
         return Ok(None);
     };
-    let head = checked(path, &["rev-parse", "--verify", "HEAD"])?;
+    let head = checked_in(repo, path, &["rev-parse", "--verify", "HEAD"])?;
     let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
     // Asked for outright, since the repository's settings can hide work from `git status`:
     // `status.showUntrackedFiles=no` (common in big monorepos) leaves new files out, and
     // `diff.ignoreSubmodules` a submodule's new commit. `ls-files` and `rev-list` below read no
     // such setting.
-    let status = checked(path, &STATUS)?;
+    let status = checked_in(repo, path, &STATUS)?;
     let status = String::from_utf8_lossy(&status.stdout);
     let untracked = status.lines().filter(|l| l.starts_with("??")).count();
     let changed = status.lines().count() - untracked;
-    let Unseen { hidden, nested } = unseen(path)?;
-    let ignored = ignored(path)?;
+    let Unseen { hidden, nested } = unseen(repo, path)?;
+    let ignored = ignored(repo, path)?;
     // A PR head this clone never fetched proves nothing: count against the remotes alone.
     let pr_head = merged
         .filter(|oid| !oid.is_empty() && oid.chars().all(|c| c.is_ascii_hexdigit()))
@@ -388,7 +388,7 @@ pub fn removal_check(
         (true, None) => args.extend(own.as_deref().into_iter().chain(["--branches"])),
     }
     args.extend(pr_head.as_deref());
-    let o = checked(path, &args)?;
+    let o = checked_in(repo, path, &args)?;
     let unpushed: usize = String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(1);
     let plural = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let mut problems = Vec::new();
@@ -431,7 +431,12 @@ pub fn removal_check(
 /// Runs git in `dir` for the removal check. Err says what went wrong, as the reply shows it:
 /// git couldn't be run, or refused (`git_error`).
 fn checked(dir: &Path, args: &[&str]) -> Result<Output, String> {
-    match git(dir, args) {
+    checked_in(dir, dir, args)
+}
+
+/// [`checked`] in `dir`, `repo`'s main checkout or one of its worktrees (`git::command_in`).
+fn checked_in(repo: &Path, dir: &Path, args: &[&str]) -> Result<Output, String> {
+    match git::run_in(repo, dir, args, GIT_LIMIT) {
         Ok(o) if o.status.success() => Ok(o),
         Ok(o) => Err(format!("git {} failed: {}", args[0], git_error(&o))),
         Err(e) => Err(format!("could not run git: {e}")),
@@ -467,9 +472,9 @@ struct Unseen {
 /// most skip-worktree files out) holds nothing to lose. A nested repository counts once it has a
 /// `.git` of its own; one that was never checked out holds nothing either. Err when git fails,
 /// with why.
-fn unseen(path: &Path) -> Result<Unseen, String> {
+fn unseen(repo: &Path, path: &Path) -> Result<Unseen, String> {
     use std::os::unix::ffi::OsStrExt;
-    let o = checked(path, &["ls-files", "-z", "-v", "-s"])?;
+    let o = checked_in(repo, path, &["ls-files", "-z", "-v", "-s"])?;
     // `h 100644 <blob> 0\t<file>`: a lowercase tag is assume-unchanged, `S` skip-worktree.
     let mut flagged = Vec::new();
     let mut nested = Vec::new();
@@ -506,7 +511,7 @@ fn unseen(path: &Path) -> Result<Unseen, String> {
                     changed.push((file, kind));
                     continue;
                 };
-                if hash_object(path, target.as_os_str().as_bytes())? != blob {
+                if hash_object(repo, path, target.as_os_str().as_bytes())? != blob {
                     changed.push((file, kind));
                 }
             }
@@ -524,7 +529,7 @@ fn unseen(path: &Path) -> Result<Unseen, String> {
             input.extend_from_slice(file.as_os_str().as_bytes());
             input.push(b'\n');
         }
-        let o = hashed(git::command(path).args(["hash-object", "--stdin-paths"]), input)?;
+        let o = hashed(git::command_in(repo, path).args(["hash-object", "--stdin-paths"]), input)?;
         let hashes = String::from_utf8_lossy(&o.stdout);
         let hashes: Vec<&str> = hashes.lines().collect();
         if hashes.len() != files.len() {
@@ -544,8 +549,8 @@ fn unseen(path: &Path) -> Result<Unseen, String> {
 }
 
 /// The id git gives `content` as a blob, in the repository's own hash.
-fn hash_object(repo: &Path, content: &[u8]) -> Result<String, String> {
-    let o = hashed(git::command(repo).args(["hash-object", "--stdin"]), content.to_vec())?;
+fn hash_object(repo: &Path, dir: &Path, content: &[u8]) -> Result<String, String> {
+    let o = hashed(git::command_in(repo, dir).args(["hash-object", "--stdin"]), content.to_vec())?;
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
@@ -563,7 +568,7 @@ fn hashed(cmd: &mut Command, input: Vec<u8>) -> Result<Output, String> {
 /// no content, and git deletes the link, never what it points to, so the notes maintainers link
 /// into every worktree don't keep it. A folder holding nothing but ignored files is one `name/`,
 /// so a cache reports at its top, where its tag is. Err when git fails, with why.
-fn ignored(path: &Path) -> Result<Vec<String>, String> {
+fn ignored(repo: &Path, path: &Path) -> Result<Vec<String>, String> {
     let args = [
         "ls-files",
         "-z",
@@ -573,7 +578,7 @@ fn ignored(path: &Path) -> Result<Vec<String>, String> {
         "--directory",
         "--no-empty-directory",
     ];
-    let o = checked(path, &args)?;
+    let o = checked_in(repo, path, &args)?;
     let list = o
         .stdout
         .split(|&b| b == 0)
@@ -1561,6 +1566,45 @@ mod tests {
         git::trap::spring(&wt);
         assert_eq!(git::trap::sprung(&root), ["ran-filter", "ran-fsmonitor"]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A sandboxed session can write a `commondir` into the main checkout's git folder, pointing git
+    /// at a folder whose configuration names commands. taskman's own git names the git folders
+    /// outright (`git::command_in`), so creating a worktree, fetching, listing worktrees, reading
+    /// the remotes and checking a worktree before removing it run none of them.
+    #[test]
+    fn never_follows_a_redirected_git_folder() {
+        let (root, repo) = scratch_repo("redirected");
+        let lock = hold(&root);
+        let wt =
+            create(&repo, &folder_path(BESIDE, &repo, "ENG-9"), "ENG-9", None, false).unwrap().path;
+        git::trap::redirect(&repo, &root);
+        fetch(&repo).unwrap();
+        create(&repo, &folder_path(BESIDE, &repo, "ENG-10"), "ENG-10", None, false).unwrap();
+        assert_eq!(github::worktrees(&repo).map(|w| w.len()), Some(3));
+        let _ = github::default_repo(&repo);
+        let check = removal_check(&repo, &wt, None).unwrap().unwrap();
+        assert!(check.safe(), "{check:?}");
+        remove(&repo, &check, None, &lock).unwrap();
+        assert!(!wt.exists());
+        assert_eq!(git::trap::sprung(&root), [] as [&str; 0]);
+        // The trap was live: git as a user runs it follows the pointer.
+        git::trap::follow(&repo);
+        let ran = git::trap::sprung(&root);
+        assert!(ran.contains(&"ran-redirected-fsmonitor".to_string()), "{ran:?}");
+        assert!(ran.contains(&"ran-redirected-upload-pack".to_string()), "{ran:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Git inherits where a repository is from variables taskman may have been started with; its
+    /// own calls name their folders instead, so a stray `GIT_DIR` points them nowhere else.
+    #[test]
+    fn ignores_inherited_repository_variables() {
+        let cmd = git::command_in(Path::new("/src/acme"), Path::new("/src/acme-ENG-1"));
+        let removed: Vec<_> = cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k).collect();
+        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
+            assert!(removed.contains(&std::ffi::OsStr::new(var)), "{var} inherited");
+        }
     }
 
     /// Fetching a submodule runs git in its folder under `.git/modules`, under the configuration
