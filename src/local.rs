@@ -137,14 +137,20 @@ pub fn ensure_columns(board: &Path) -> std::io::Result<bool> {
     if !empty {
         return Ok(false);
     }
-    // The board itself, when it isn't there yet, in the project's folder; opened as a folder, never
-    // through a link, before its columns are made in it.
+    make_columns(board)?;
+    Ok(true)
+}
+
+/// Makes the usual columns in `board`, and the board itself when it isn't there yet, in the
+/// project's folder. The board is opened as a folder, never through a link, before its columns
+/// are made in it: one swapped for a link after `linked` looked is refused here.
+fn make_columns(board: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(board)?;
     let dir = beneath::board(board)?;
     for c in COLUMNS {
         beneath::mkdir(&dir, OsStr::new(c))?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// A column: its shown name and its folder.
@@ -921,12 +927,14 @@ mod tests {
         swap("todo");
         assert!(read_no_follow(&board.join("todo/WP-1-fix.md")).is_err());
         std::fs::remove_file(outside.join("WP-1-fix.md")).unwrap();
-        // The board itself a link: no columns are made through it.
+        // The board itself swapped for a link after it was seen to be a folder (`linked` looks
+        // before this, and would refuse one that was a link already): no columns are made
+        // through it.
         let other = dir.join("other-board");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::rename(&board, dir.join("board-was")).unwrap();
         std::os::unix::fs::symlink(&other, &board).unwrap();
-        assert!(ensure_columns(&board).is_err());
+        assert!(make_columns(&board).is_err());
         assert!(std::fs::read_dir(&other).unwrap().next().is_none());
         // The swap was live: a move by path follows the link out of the board.
         std::fs::write(dir.join("todo-was/WP-1-fix.md"), "# Fix\n").unwrap();

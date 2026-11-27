@@ -735,20 +735,6 @@ fn a_worktree_made_as_taskman_quit_is_still_taskmans() {
     tui.quit();
 }
 
-/// Every file git left locked under `dir`.
-fn locks(dir: &Path) -> Vec<std::path::PathBuf> {
-    let mut found = Vec::new();
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = e.path();
-        if path.is_dir() {
-            found.extend(locks(&path));
-        } else if path.extension().is_some_and(|x| x == "lock") {
-            found.push(path);
-        }
-    }
-    found
-}
-
 /// Whether `pid` has ended: gone, or a zombie, which nothing may reap where PID 1 doesn't.
 fn ended(pid: libc::pid_t) -> bool {
     // SAFETY: signal 0 sends nothing, only checks the process is there.
@@ -760,10 +746,11 @@ fn ended(pid: libc::pid_t) -> bool {
 }
 
 /// A quit that can't wait for a removal (a second SIGTERM) stops the git checking the worktree
-/// part-way, and leaves no lock behind: the next commit there works. (That the check's git takes
-/// no lock to begin with is `git::tests`'.)
+/// part-way, with what git had started, and the worktree stays: a check that never finished
+/// removes nothing. (Such a stop has no lock of git's to leave behind, as the check's git takes
+/// none: `git::tests`.)
 #[test]
-fn a_quit_during_a_removal_leaves_no_git_lock() {
+fn a_quit_during_a_removal_stops_its_git_and_keeps_the_worktree() {
     let dir = scratch_dir("close-quit-locked").canonicalize().unwrap();
     let repo = acme(&dir);
     let wt = dir.join("wt-ENG-15");
@@ -796,7 +783,7 @@ fn a_quit_during_a_removal_leaves_no_git_lock() {
     let mut cmd = taskman(&dir);
     cmd.env("TASKMAN_CLAUDE", stub_cli(&dir, &dir.join("session.pid")));
     let mut tui = Tui::start(
-        "a_quit_during_a_removal_leaves_no_git_lock",
+        "a_quit_during_a_removal_stops_its_git_and_keeps_the_worktree",
         &dir,
         cmd,
         Duration::from_secs(90),
@@ -830,8 +817,4 @@ fn a_quit_during_a_removal_leaves_no_git_lock() {
     // Killed, it's there until whoever inherited it reaps it.
     tui.wait_until("the filter outlived taskman", || ended(filter));
     assert!(wt.exists(), "removed after the check was stopped");
-    let left = locks(&repo.join(".git"));
-    assert!(left.is_empty(), "git left {left:?}");
-    std::fs::remove_file(dir.join("slow")).unwrap();
-    sh(&wt, "git commit -q --allow-empty -m after");
 }

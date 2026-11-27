@@ -142,7 +142,10 @@ struct Pin {
     git_dir: PathBuf,
     /// The repository's common folder, when git given `git_dir` wouldn't find it for itself
     /// (`finds_common`): a `commondir` added to a `.git` folder, or a worktree record's naming
-    /// another folder. None otherwise, which is nearly always.
+    /// another folder. None otherwise, which is nearly always. Named, it decides whose
+    /// configuration, hooks and objects git uses. Not whose branches: git's ref store goes by the
+    /// `commondir` file whatever the variable says (git 2.43), so with such a file an answer about
+    /// a branch can be the other folder's, though nothing of that folder's runs.
     common: Option<PathBuf>,
 }
 

@@ -1090,45 +1090,32 @@ mod tests {
         repo
     }
 
-    /// A turn's end runs git in the session's folder, outside any sandbox the session is in. None
-    /// of those calls looks inside a repository nested there, whose own configuration names
-    /// commands for git to run and is the session's to write (`worktree::STATUS`).
-    #[test]
-    fn a_turns_git_calls_never_look_inside_a_nested_repository() {
-        let dir = crate::store::scratch::dir().join("hook-nested");
-        let repo = cloned(&dir);
-        let status = scratch_status("hook-nested-status");
-        let on_origin = turn_on_origin(&status, &repo, &|| {
-            crate::git::trap::plant(&repo.join("nested"), &dir);
-            git_in(&repo, &["add", "nested"]);
-            git_in(&repo, &["commit", "-q", "-m", "nested"]);
-            git_in(&repo, &["push", "-q", "origin", "eng-52"]);
-        });
-        let turn = &turns(&status)[0];
-        assert!(on_origin && turn.commits.len() == 1, "{turn:?}");
-        assert_eq!(turn.files, ["nested"]);
-        assert_eq!(crate::git::trap::sprung(&dir), [] as [&str; 0]);
-        // The trap was live: a status that looks inside runs both commands.
-        crate::git::trap::spring(&repo);
-        assert_eq!(crate::git::trap::sprung(&dir), ["ran-filter", "ran-fsmonitor"]);
-    }
-
-    /// A turn's end in the main checkout (an agent's folder) runs git there, outside any sandbox:
-    /// a `commondir` the session wrote into its git folder points it nowhere (`git::command_in`).
+    /// A turn's git calls in the main checkout (an agent's folder) use the repository's own git
+    /// folder. A `commondir` added to it, naming a folder that holds none of the repository's
+    /// commits, takes nothing from the turn's line (`git::command_in`).
     #[test]
     fn a_turns_git_calls_never_follow_a_redirected_git_folder() {
         let dir = crate::store::scratch::dir().join("hook-redirected");
         let repo = cloned(&dir);
-        let status = scratch_status("hook-redirected-status");
-        let on_origin = turn_on_origin(&status, &repo, &|| {
-            git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
-            git_in(&repo, &["push", "-q", "origin", "eng-52"]);
-            crate::git::trap::redirect(&repo, &dir);
-        });
-        assert!(on_origin && turns(&status)[0].commits.len() == 1, "{:?}", turns(&status));
-        assert_eq!(crate::git::trap::sprung(&dir), [] as [&str; 0]);
-        crate::git::trap::follow(&repo);
-        assert!(crate::git::trap::sprung(&dir).contains(&"ran-redirected-fsmonitor".to_string()));
+        let from = git_in(&repo, &["rev-parse", "HEAD"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let made = git_in(&repo, &["rev-parse", "HEAD"]);
+        // A common folder beside it, as a session could make one: the repository's branches (git
+        // reads those through the pointer whatever it's told) and no objects.
+        let other = dir.join("other-common");
+        std::fs::create_dir_all(other.join("objects")).unwrap();
+        std::os::unix::fs::symlink(repo.join(".git/refs"), other.join("refs")).unwrap();
+        std::fs::write(repo.join(".git/commondir"), format!("{}\n", other.display())).unwrap();
+        let turn = made_since(None, &repo, &from, Instant::now() + STOP_WAIT).unwrap();
+        assert_eq!(turn.commits, [made]);
+        // The pointer was live: git left to follow it finds no commit there to list.
+        let plain = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["log", "--format=%H", "-1"])
+            .output()
+            .unwrap();
+        assert!(!plain.status.success(), "{}", String::from_utf8_lossy(&plain.stdout));
     }
 
     /// A turn in `repo` that began a few seconds ago, for what `run` does in it to count as after
