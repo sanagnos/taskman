@@ -27,7 +27,7 @@ perl -e 'print map { "$_\0" } @ARGV' -- "$@" > "$d/$t.part" && mv "$d/$t.part" "
 echo $$ > "$d/$t.pid"
 named() {
   e=$1; shift
-  perl -MJSON::PP -e 'my $e = shift; while (@ARGV) { if (shift eq "--settings") { print decode_json(shift)->{hooks}{$e}[0]{hooks}[0]{command}; last } }' "$e" "$@"
+  perl -e 'my $e = shift; my $s = ""; while (@ARGV) { if (shift eq "--settings") { $s = shift; last } } if ($s =~ /"\Q$e\E":.*?"command":"((?:[^"\\]|\\.)*)"/s) { my $c = $1; $c =~ s/\\(.)/$1/g; print $c }' "$e" "$@"
 }
 started=$(named SessionStart "$@"); ending=$(named SessionEnd "$@")
 unset TASKMAN_STATUS_FILE TASKMAN_SESSION_NAME TASKMAN_LAUNCH TASKMAN_CWD TASKMAN_CLI
