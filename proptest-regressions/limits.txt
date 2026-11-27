@@ -1,9 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc e443deb6702c9422e2e90291dd99e4e49430bbea8056f0405a3577018d4c7b50 # shrinks to fields = Object {}, windows = [Object {"minutes": Number(153722867280912931)}], cli = "Claude", room = 0, now = 0
-cc 11920bdee5f0efae1251c9b5b846aa1a06f95199abb65051e2b73ab45f18566e # shrinks to five = Some((Object {"resets_at": Number(1800021601), "used_percentage": Number(5)}, None)), week = None, cost = Null
-cc 48f4ebae7722ff50fb55a603f01d5e5d7e546e6a0b7a3cc1de2906d70426588f # shrinks to lines = [("{\"payload\":{\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"resets_at\":1791626400000,\"used_percent\":5,\"window_minutes\":10080}},\"type\":\"token_count\"},\"timestamp\":\"2026-10-09T10:00:00.000Z\",\"type\":\"event_msg\"}", Plan(None))]

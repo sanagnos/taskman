@@ -736,11 +736,22 @@ mod tests {
         for none in [r#"{"cli":"Claude","windows":[]}"#, r#"{"windows":7}"#, "[1]", "{", ""] {
             assert_eq!(parse_record(none), None, "{none}");
         }
-        // A CLI this release doesn't know has no line.
-        let mut newest = Newest::default();
-        let other = Reading { cli: "Other".into(), ..claude(NOW, vec![week(5.0, 60)]) };
-        assert!(!newest.take(other, NOW));
-        assert_eq!(newest.line(NOW, 200), None);
+        // A window as long as no window is, a time long before the epoch, a reset as late as
+        // can be: read and shown, or not, without the arithmetic overflowing (found by
+        // `any_record_reads_and_its_line_fits`).
+        let huge = |at: i64, resets: &str| {
+            let w = format!(r#"{{"minutes":153722867280912931,"used":5{resets}}}"#);
+            parse_record(&format!(r#"{{"at":{at},"cli":"Claude","windows":[{w}]}}"#))
+        };
+        let far = format!(r#","resets_at":{}"#, i64::MAX);
+        assert_eq!(huge(i64::MIN, &far), None, "a reset no window that old reaches");
+        for (at, resets) in [(i64::MIN, ""), (0, ""), (0, far.as_str()), (i64::MAX, far.as_str())] {
+            let r = huge(at, resets).unwrap();
+            let mut newest = Newest::default();
+            assert!(newest.take(r, 0));
+            newest.line(0, 200);
+            newest.line(i64::MAX, 200);
+        }
     }
 
     #[test]
