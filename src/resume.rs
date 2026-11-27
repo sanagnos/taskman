@@ -562,7 +562,7 @@ fn resume(args: &[String]) -> Result<i32, String> {
     };
     let exe =
         std::env::current_exe().map_err(|e| format!("couldn't find taskman's own binary: {e}"))?;
-    let Some(launch) = app::App::resume_launch(&exe, saved, config, &t) else {
+    let Some(launch) = app::App::resume_launch(&exe, saved, config, &t, &app::launch_id()) else {
         return Err(format!(
             "{name}'s session hasn't started yet, so there's nothing to resume: start it in taskman, then hand it off with {} t",
             crate::keys::prefix()
@@ -578,7 +578,6 @@ fn resume(args: &[String]) -> Result<i32, String> {
     for (k, v) in &launch.env {
         cmd.env(k, v);
     }
-    cmd.env("TASKMAN_LAUNCH", app::launch_id());
     for k in app::NESTED_ENV {
         cmd.env_remove(k);
     }

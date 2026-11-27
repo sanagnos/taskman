@@ -6,7 +6,9 @@
 use crate::events_log;
 use crate::git;
 use crate::status_file::{self, HookState, Reason, Record};
+use crate::store::Cli;
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -111,18 +113,74 @@ fn pattern(p: &Path, folder: bool) -> Option<String> {
     Some(content)
 }
 
-/// The `--settings` JSON that wires every relevant hook event to `taskman hook`, lets
-/// `taskman status`, `taskman events`, `taskman add`, `taskman move` and `taskman wake` run without
-/// a prompt, and keeps the session's file tools off `guarded`.
-pub fn settings_json(exe: &Path, guarded: &Guarded) -> String {
+/// What the TUI decides of a session when it starts it, for its hooks and the commands it runs.
+/// Each hook's command carries it as arguments (`words`), which is what `taskman hook` goes by
+/// (`Told`): where the session's record goes and where its git runs are fixed at its start, and
+/// don't depend on the environment the CLI runs a hook with.
+#[derive(Debug, Clone, Copy)]
+pub struct Session<'a> {
+    /// The ticket's key, or the agent's: with `repo`, which session a command run in it is in
+    /// (`store::session_env`).
+    pub ticket: &'a str,
+    /// Its status file (`store::status_file`).
+    pub status: &'a Path,
+    /// The folder it's started in.
+    pub cwd: &'a Path,
+    /// Its project's folder.
+    pub repo: &'a Path,
+    /// Its name, as other sessions message it.
+    pub name: &'a str,
+    /// Which start of it this is (`app::launch_id`).
+    pub launch: &'a str,
+    pub cli: Cli,
+}
+
+impl Session<'_> {
+    /// What follows `hook <state>` in each hook's command, as shell words. Empty when a path
+    /// isn't UTF-8, which neither the settings' JSON nor taskman's own arguments can carry: that
+    /// session's hooks go by its environment, as one an older taskman started.
+    fn words(&self) -> String {
+        let path = |p: &Path| p.to_str().map(quote);
+        let (Some(status), Some(cwd), Some(repo)) =
+            (path(self.status), path(self.cwd), path(self.repo))
+        else {
+            return String::new();
+        };
+        format!(
+            " --status {status} --cwd {cwd} --repo {repo} --name {} --launch {} --cli {}",
+            quote(self.name),
+            quote(self.launch),
+            quote(self.cli.label())
+        )
+    }
+
+    /// The variables that name the session to the commands it runs (`taskman status`, `add`,
+    /// `move`, `wake`, `events`), as the settings' `env`. Those can't be told on a command line,
+    /// as the model types them. The session's process has the variables too (`App::launch`);
+    /// the settings taskman passes say them again, so a command sees them however the CLI makes
+    /// up its environment.
+    fn env(&self) -> Value {
+        let mut env = json!({ "TASKMAN_TICKET": self.ticket });
+        if let Some(repo) = self.repo.to_str() {
+            env["TASKMAN_REPO"] = json!(repo);
+        }
+        env
+    }
+}
+
+/// The `--settings` JSON that wires every relevant hook event to `taskman hook`, telling it of
+/// `session`, lets `taskman status`, `taskman events`, `taskman add`, `taskman move` and
+/// `taskman wake` run without a prompt, and keeps the session's file tools off `guarded`.
+pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session) -> String {
+    let told = session.words();
     let cmd = |state: &str| {
         json!([{ "matcher": "*", "hooks": [{
             "type": "command",
-            "command": format!("{} hook {state}", shell_quote(exe)),
+            "command": format!("{} hook {state}{told}", shell_quote(exe)),
             "timeout": 5
         }]}])
     };
-    json!({ "hooks": {
+    json!({ "env": session.env(), "hooks": {
         "SessionStart": cmd("idle"),
         "UserPromptSubmit": cmd("working"),
         "PreToolUse": cmd("working"),
@@ -157,7 +215,12 @@ pub fn settings_json(exe: &Path, guarded: &Guarded) -> String {
 
 /// `p` as one shell word: hooks run their command through a shell, and a path can hold a quote.
 fn shell_quote(p: &Path) -> String {
-    format!("'{}'", p.display().to_string().replace('\'', r"'\''"))
+    quote(&p.display().to_string())
+}
+
+/// `s` as one shell word.
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// Codex hook events and the state each reports. Codex has no Notification event: approvals
@@ -183,12 +246,15 @@ const CODEX_HOOK_TIMEOUT: u64 = 3;
 /// hash, and Codex reads those from `-c` too, so taskman trusts its own hooks for the session
 /// without editing `~/.codex/config.toml` or bypassing trust for the user's other hooks. The key
 /// and hash follow Codex's `hook_key` and `hook_hash` (codex-rs/hooks); if Codex changes them,
-/// the hooks stop running and the sidebar no longer follows the session.
-pub fn codex_config(exe: &Path) -> Vec<String> {
+/// the hooks stop running and the sidebar no longer follows the session. Each command tells the
+/// hook of `session`, as a Claude session's does (`Session::words`), and its hash is of the
+/// command as it then is.
+pub fn codex_config(exe: &Path, session: &Session) -> Vec<String> {
     let mut out = Vec::new();
     let mut state = serde_json::Map::new();
+    let told = session.words();
     for (event, label, st) in CODEX_HOOKS {
-        let command = format!("{} hook {st}", shell_quote(exe));
+        let command = format!("{} hook {st}{told}", shell_quote(exe));
         out.push(format!(
             "hooks.{event}=[{{hooks=[{{type=\"command\",command={},timeout={CODEX_HOOK_TIMEOUT}}}]}}]",
             json!(command)
@@ -216,13 +282,79 @@ fn codex_hook_hash(event_label: &str, command: &str) -> String {
     format!("sha256:{}", hash.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
-pub fn run(state_arg: &str) {
-    let Some(path) = std::env::var_os("TASKMAN_STATUS_FILE") else { return };
+/// What a hook goes by besides its input: where its session's record goes, and what the TUI
+/// decided of the session when it started it.
+#[derive(Debug, Default, PartialEq)]
+struct Told {
+    /// The session's status file.
+    status: PathBuf,
+    /// The folder taskman started it in (`session_dir`).
+    cwd: Option<PathBuf>,
+    /// Its project's folder, whose git folders its git calls are given (`git::command_in`).
+    repo: Option<PathBuf>,
+    /// Its name, for the record.
+    name: Option<String>,
+    /// Which start of the session the hook belongs to, so the TUI can tell a record of an
+    /// earlier one, written late (see `app::TicketView::takes`).
+    launch: Option<String>,
+    /// Its CLI's label (`logs_messages`).
+    cli: Option<String>,
+}
+
+impl Told {
+    /// From the hook's own command line (`parse`), which the TUI wrote when it started the
+    /// session (`Session::words`): then nothing is taken from the environment, looked up with
+    /// `env`. A command line that names no status file is one an older taskman wrote, whose
+    /// sessions an update leaves running under the new binary: those say all of it in their
+    /// environment, as they always did. None when neither does, outside a session of taskman's.
+    fn read(args: &[String], env: impl Fn(&'static str) -> Option<OsString>) -> Option<Told> {
+        if let Some(told) = Told::parse(args) {
+            return Some(told);
+        }
+        let text = |name| env(name).and_then(|v| v.into_string().ok());
+        let path = |name| env(name).map(PathBuf::from);
+        Some(Told {
+            status: path("TASKMAN_STATUS_FILE")?,
+            cwd: path("TASKMAN_CWD"),
+            repo: path("TASKMAN_REPO"),
+            name: text("TASKMAN_SESSION_NAME"),
+            launch: text("TASKMAN_LAUNCH"),
+            cli: text("TASKMAN_CLI"),
+        })
+    }
+
+    /// What `args`, the command line after `hook <state>`, says: `--status FILE`, `--cwd FOLDER`,
+    /// `--repo FOLDER`, `--name NAME`, `--launch ID` and `--cli LABEL`, in any order. None when
+    /// it names no status file. A folder or file that isn't an absolute path is left out, and
+    /// anything else is skipped, so a later taskman can say more to this one.
+    fn parse(args: &[String]) -> Option<Told> {
+        let path = |arg: Option<&String>| arg.map(PathBuf::from).filter(|p| p.is_absolute());
+        let mut told = Told::default();
+        let mut status = None;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--status" => status = path(args.next()),
+                "--cwd" => told.cwd = path(args.next()),
+                "--repo" => told.repo = path(args.next()),
+                "--name" => told.name = args.next().cloned(),
+                "--launch" => told.launch = args.next().cloned(),
+                "--cli" => told.cli = args.next().cloned(),
+                _ => {}
+            }
+        }
+        Some(Told { status: status?, ..told })
+    }
+}
+
+/// `taskman hook <state> <args>`, with the CLI's hook input on stdin.
+pub fn run(state_arg: &str, args: &[String]) {
+    let Some(told) = Told::read(args, std::env::var_os) else { return };
     let mut input = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
     let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
 
-    let path = Path::new(&path);
+    let path = told.status.as_path();
     if v["hook_event_name"] == "PostToolUse" {
         // Tell the TUI to refresh a panel right away when Claude may have changed what it shows.
         let tool = v["tool_name"].as_str().unwrap_or("");
@@ -236,42 +368,39 @@ pub fn run(state_arg: &str) {
     }
     let prev = status_file::read(path).unwrap_or_default();
     let Some(entry) = entry_for(HookState::from_word(state_arg), &v, &prev) else { return };
-    let name = std::env::var("TASKMAN_SESSION_NAME").ok();
     let mut out = status_record(
         entry.state,
         v["session_id"].as_str(),
-        name.as_deref(),
+        told.name.as_deref(),
         &entry.message,
         crate::util::now(),
     );
     out.reason = entry.reason;
     out.tool = entry.tool;
     out.input = entry.input;
-    // Which start of the session this hook belongs to, so the TUI can tell a record of an
-    // earlier one, written late (see `app::TicketView::takes`).
-    out.launch = std::env::var("TASKMAN_LAUNCH").ok().filter(|l| !l.is_empty());
+    out.launch = told.launch.clone().filter(|l| !l.is_empty());
     let _ = status_file::write(path, &out);
     // After the status record, so the git calls a turn's end makes never hold up "done": nothing
     // reads the log for it, and a CLI ends a hook that takes too long (Codex after 3 s).
-    if logs_messages(std::env::var("TASKMAN_CLI").ok().as_deref()) {
+    if logs_messages(told.cli.as_deref()) {
         log_message(path, &v);
     }
-    log_turn(path, &v, session_dir(std::env::var_os("TASKMAN_CWD"), &v).as_deref());
+    let dir = session_dir(told.cwd.clone(), &v);
+    log_turn(path, &v, told.repo.as_deref(), dir.as_deref());
 }
 
-/// Whether the session's CLI, from `TASKMAN_CLI` (a session an older taskman started has none),
+/// Whether the session's CLI, by its label (a session a much older taskman started has none),
 /// has messages to log. So a Codex prompt that merely starts as one stays out of the log.
 fn logs_messages(cli: Option<&str>) -> bool {
-    cli.is_none_or(|c| crate::store::Cli::from_label(c).messages_agents())
+    cli.is_none_or(|c| Cli::from_label(c).messages_agents())
 }
 
-/// The session's own folder: the one taskman started it in (`TASKMAN_CWD`, given as `started`),
-/// not where its shell has `cd`'d to, so a look into another worktree doesn't credit that branch's
-/// commits to it. A session an older taskman started has only the hook's `cwd`.
-fn session_dir(started: Option<std::ffi::OsString>, v: &Value) -> Option<PathBuf> {
+/// The session's own folder: the one taskman started it in (`started`), not where its shell has
+/// `cd`'d to, so a look into another worktree doesn't credit that branch's commits to it. A
+/// session a much older taskman started has only the hook's `cwd`.
+fn session_dir(started: Option<PathBuf>, v: &Value) -> Option<PathBuf> {
     started
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
+        .filter(|d| !d.as_os_str().is_empty())
         .or_else(|| v["cwd"].as_str().map(PathBuf::from))
         .or_else(|| std::env::current_dir().ok())
 }
@@ -322,17 +451,17 @@ fn git_limit(left: Duration, wait: Duration) -> Duration {
     if limit < GIT_FLOOR { Duration::ZERO } else { limit }
 }
 
-/// Runs `git args` in `dir`, over by the time `until` at the latest, the stopping of a git that
-/// hangs included, and asked to end after `GIT_WAIT` at most ([`git_limit`]).
-fn git_call(dir: &Path, args: &[&str], until: Instant) -> Git {
+/// Runs `git args` in `dir`, a checkout of the project at `repo`, over by the time `until` at the
+/// latest, the stopping of a git that hangs included, and asked to end after `GIT_WAIT` at most
+/// ([`git_limit`]). Given the project's git folders (`git::command_in`): `dir` may be a worktree,
+/// whose own `.git` file git would otherwise go by. With no `repo`, as in a session a much older
+/// taskman started, `dir` is taken for a project's own folder.
+fn git_call(repo: Option<&Path>, dir: &Path, args: &[&str], until: Instant) -> Git {
     let limit = git_limit(until.saturating_duration_since(Instant::now()), GIT_WAIT);
     if limit.is_zero() {
         return Git::NoAnswer;
     }
-    // Pinned to the project's git folders (`git::command_in`), which the session's environment
-    // names: its folder may be a worktree, whose pointer files git would otherwise follow.
-    let repo = std::env::var_os("TASKMAN_REPO").map(PathBuf::from);
-    match git::run_in(repo.as_deref().unwrap_or(dir), dir, args, limit) {
+    match git::run_in(repo.unwrap_or(dir), dir, args, limit) {
         Ok(out) if out.status.success() => {
             Git::Out(String::from_utf8_lossy(&out.stdout).into_owned())
         }
@@ -342,8 +471,8 @@ fn git_call(dir: &Path, args: &[&str], until: Instant) -> Git {
 }
 
 /// What `git args` printed in `dir`; None when it failed or gave no answer.
-fn git_out(dir: &Path, args: &[&str], until: Instant) -> Option<String> {
-    match git_call(dir, args, until) {
+fn git_out(repo: Option<&Path>, dir: &Path, args: &[&str], until: Instant) -> Option<String> {
+    match git_call(repo, dir, args, until) {
         Git::Out(out) => Some(out),
         Git::Failed | Git::NoAnswer => None,
     }
@@ -380,17 +509,17 @@ fn log_message(status: &Path, v: &Value) {
     }
 }
 
-/// Adds to the session's log (`events_log`) for a hook event in the session working in `dir`: a
-/// prompt notes the commit the turn starts on, an edit the files, and the turn's end writes its
-/// line from those and the CLI's last message. From the hooks' own input only, never the CLI's
-/// transcript, whose format is its own.
-fn log_turn(status: &Path, v: &Value, dir: Option<&Path>) {
+/// Adds to the session's log (`events_log`) for a hook event in the session working in `dir`, a
+/// checkout of the project at `repo`: a prompt notes the commit the turn starts on, an edit the
+/// files, and the turn's end writes its line from those and the CLI's last message. From the
+/// hooks' own input only, never the CLI's transcript, whose format is its own.
+fn log_turn(status: &Path, v: &Value, repo: Option<&Path>, dir: Option<&Path>) {
     let pending = events_log::pending_path(status);
     let log = events_log::log_path(status);
     let now = crate::util::now();
     match v["hook_event_name"].as_str().unwrap_or("") {
         "UserPromptSubmit" => {
-            if let Some(h) = dir.and_then(head) {
+            if let Some(h) = dir.and_then(|d| head(repo, d)) {
                 let _ = events_log::note_start(&pending, &h, now);
             }
         }
@@ -404,13 +533,13 @@ fn log_turn(status: &Path, v: &Value, dir: Option<&Path>) {
             let until = Instant::now() + STOP_WAIT;
             // First, as it's two quick calls where a big repository's log can take all the time.
             let on_origin = match (noted.since, dir) {
-                (Some(since), Some(dir)) => reached_origin_since(dir, since, until),
+                (Some(since), Some(dir)) => reached_origin_since(repo, dir, since, until),
                 _ => false,
             };
             let mut files = noted.files;
             let mut commits = Vec::new();
             if let (Some(from), Some(dir)) = (noted.head, dir)
-                && let Some(made) = made_since(dir, &from, until)
+                && let Some(made) = made_since(repo, dir, &from, until)
             {
                 // What the commits changed, so files a shell command or formatter wrote count
                 // too once they're committed.
@@ -431,7 +560,7 @@ fn log_turn(status: &Path, v: &Value, dir: Option<&Path>) {
                 // (`stop_hook_active`): the commit it ends on starts what follows, until a prompt
                 // starts a turn of its own.
                 let _ = std::fs::remove_file(&pending);
-                if let Some(h) = dir.and_then(|d| head_by(d, until)) {
+                if let Some(h) = dir.and_then(|d| head_by(repo, d, until)) {
                     let _ = events_log::note_stop(&pending, &h, now);
                 }
             }
@@ -441,13 +570,14 @@ fn log_turn(status: &Path, v: &Value, dir: Option<&Path>) {
 }
 
 /// The commit checked out in `dir`; None outside a repository or before its first commit.
-fn head(dir: &Path) -> Option<String> {
-    head_by(dir, Instant::now() + GIT_WAIT)
+fn head(repo: Option<&Path>, dir: &Path) -> Option<String> {
+    head_by(repo, dir, Instant::now() + GIT_WAIT)
 }
 
 /// `head`, by the time `until`.
-fn head_by(dir: &Path, until: Instant) -> Option<String> {
-    let id = git_out(dir, &["rev-parse", "--verify", "-q", "HEAD"], until)?.trim().to_string();
+fn head_by(repo: Option<&Path>, dir: &Path, until: Instant) -> Option<String> {
+    let head = ["rev-parse", "--verify", "-q", "HEAD"];
+    let id = git_out(repo, dir, &head, until)?.trim().to_string();
     (!id.is_empty()).then_some(id)
 }
 
@@ -462,14 +592,16 @@ fn head_by(dir: &Path, until: Instant) -> Option<String> {
 /// `since` at its start. It can also miss one, as the branch must still be this ref when the turn
 /// ends. A second is the reflog's finest, so one in the very second `since` counts for neither side
 /// of it, rather than for both turns.
-fn reached_origin_since(dir: &Path, since: i64, until: Instant) -> bool {
-    let Some(branch) = git_out(dir, &["symbolic-ref", "-q", "HEAD"], until) else { return false };
+fn reached_origin_since(repo: Option<&Path>, dir: &Path, since: i64, until: Instant) -> bool {
+    let Some(branch) = git_out(repo, dir, &["symbolic-ref", "-q", "HEAD"], until) else {
+        return false;
+    };
     let Some(branch) = branch.trim().strip_prefix("refs/heads/").map(str::to_string) else {
         return false;
     };
     let remote = format!("refs/remotes/origin/{branch}");
     let log = ["reflog", "show", "--date=unix", "--format=%gd%x09%gs", "-n", "20", &remote];
-    git_out(dir, &log, until).is_some_and(|out| pushes_after(&out, since))
+    git_out(repo, dir, &log, until).is_some_and(|out| pushes_after(&out, since))
 }
 
 /// Whether `git reflog show --date=unix --format=%gd%x09%gs`'s output has a push after `since`.
@@ -495,8 +627,8 @@ struct Made {
 /// that rebases or merges onto main brings main's commits into `from..HEAD`, and they aren't the
 /// turn's. The default branch is the remote's (`origin/HEAD`), else a local main or master; on that
 /// branch itself, nothing is left out, or a session committing there would show nothing.
-fn made_since(dir: &Path, from: &str, until: Instant) -> Option<Made> {
-    let run = |args: &[&str]| git_out(dir, args, until);
+fn made_since(repo: Option<&Path>, dir: &Path, from: &str, until: Instant) -> Option<Made> {
+    let run = |args: &[&str]| git_out(repo, dir, args, until);
     // One call for where the session is, its branch and the default branch.
     let format = "--format=%(HEAD)%09%(refname)%09%(symref)";
     let refs = run(&["for-each-ref", format, "refs/remotes/origin/HEAD", "refs/heads/"])?;
@@ -506,7 +638,7 @@ fn made_since(dir: &Path, from: &str, until: Instant) -> Option<Made> {
         let mut args = vec!["log", "--format=%x00%H", "--name-only", "-z", &range];
         args.extend(not);
         args.push("--");
-        git_call(dir, &args, until)
+        git_call(repo, dir, &args, until)
     };
     let not_base = base_ref(&refs).map(|b| format!("^{b}"));
     let out = commits_log(log(not_base.as_deref()), || match &not_base {
@@ -761,6 +893,27 @@ fn touches_github(tool: &str, command: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// ENG-52's session in acme, as the TUI tells its hooks of it.
+    fn eng_52(cli: Cli) -> Session<'static> {
+        Session {
+            ticket: "ENG-52",
+            status: Path::new("/state/taskman/status/acme-1f/ENG-52.json"),
+            cwd: Path::new("/src/acme-ENG-52"),
+            repo: Path::new("/src/acme"),
+            name: "ENG-52",
+            launch: "41-7",
+            cli,
+        }
+    }
+
+    /// What `eng_52`'s hooks are told after `hook <state>`, but for the CLI.
+    const TOLD: &str = " --status '/state/taskman/status/acme-1f/ENG-52.json' \
+                        --cwd '/src/acme-ENG-52' --repo '/src/acme' --name 'ENG-52' --launch '41-7'";
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
     /// `git args` in `dir`, as a user who commits.
     fn git_in(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
@@ -776,7 +929,7 @@ mod tests {
     /// A hook event as `run` gives it to a Claude session: its message, then its turn.
     fn hook_in(status: &Path, v: &Value, dir: Option<&Path>) {
         log_message(status, v);
-        log_turn(status, v, dir);
+        log_turn(status, v, None, dir);
     }
 
     /// The turns in the log beside the status file `status`, newest first.
@@ -983,9 +1136,9 @@ mod tests {
     fn turn_on_origin(status: &Path, repo: &Path, run: &dyn Fn()) -> bool {
         let pending = events_log::pending_path(status);
         let start = crate::util::now() - 5;
-        events_log::note_start(&pending, &head(repo).unwrap(), start).unwrap();
+        events_log::note_start(&pending, &head(None, repo).unwrap(), start).unwrap();
         run();
-        log_turn(status, &json!({ "hook_event_name": "Stop" }), Some(repo));
+        log_turn(status, &json!({ "hook_event_name": "Stop" }), None, Some(repo));
         turns(status)[0].on_origin
     }
 
@@ -1056,12 +1209,12 @@ mod tests {
         let status = dir.join("status/acme/ENG-52.json");
         let pending = events_log::pending_path(&status);
         let long_ago = crate::util::now() - 3600;
-        events_log::note_start(&pending, &head(&repo).unwrap(), long_ago).unwrap();
+        events_log::note_start(&pending, &head(None, &repo).unwrap(), long_ago).unwrap();
         // Interrupted; then a push; then the next prompt, which keeps the older start.
         git_in(&repo, &["push", "-q", "origin", "eng-52"]);
-        log_turn(&status, &json!({ "hook_event_name": "UserPromptSubmit" }), Some(&repo));
+        log_turn(&status, &json!({ "hook_event_name": "UserPromptSubmit" }), None, Some(&repo));
         assert_eq!(events_log::read_pending(&pending).since, Some(long_ago));
-        log_turn(&status, &json!({ "hook_event_name": "Stop" }), Some(&repo));
+        log_turn(&status, &json!({ "hook_event_name": "Stop" }), None, Some(&repo));
         assert!(turns(&status)[0].on_origin);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1085,17 +1238,17 @@ mod tests {
     fn a_turns_end_stops_asking_git_at_its_limit() {
         let dir = crate::store::scratch::dir().join("hook-limit");
         let repo = cloned(&dir);
-        let from = head(&repo).unwrap();
+        let from = head(None, &repo).unwrap();
         let later = Instant::now() + STOP_WAIT;
         git_in(&repo, &["push", "-q", "origin", "eng-52"]);
-        assert!(reached_origin_since(&repo, 0, later));
-        assert!(made_since(&repo, &from, later).is_some());
+        assert!(reached_origin_since(None, &repo, 0, later));
+        assert!(made_since(None, &repo, &from, later).is_some());
         // No time left: no call, nothing claimed, and the line goes in without it.
         let gone = Instant::now();
-        assert!(git_out(&repo, &["status"], gone).is_none());
-        assert!(!reached_origin_since(&repo, 0, gone));
-        assert!(made_since(&repo, &from, gone).is_none());
-        assert!(head_by(&repo, gone).is_none());
+        assert!(git_out(None, &repo, &["status"], gone).is_none());
+        assert!(!reached_origin_since(None, &repo, 0, gone));
+        assert!(made_since(None, &repo, &from, gone).is_none());
+        assert!(head_by(None, &repo, gone).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1124,12 +1277,12 @@ mod tests {
         let dir = crate::store::scratch::dir().join("hook-no-remote");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(!reached_origin_since(&dir, 0, later()), "not a repository");
+        assert!(!reached_origin_since(None, &dir, 0, later()), "not a repository");
         git_in(&dir, &["init", "-q"]);
         git_in(&dir, &["commit", "-q", "--allow-empty", "-m", "start"]);
-        assert!(!reached_origin_since(&dir, 0, later()), "no remote");
+        assert!(!reached_origin_since(None, &dir, 0, later()), "no remote");
         git_in(&dir, &["checkout", "-q", "--detach"]);
-        assert!(!reached_origin_since(&dir, 0, later()), "no branch");
+        assert!(!reached_origin_since(None, &dir, 0, later()), "no branch");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1143,7 +1296,7 @@ mod tests {
         git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "start"]);
         let status = dir.join("status/acme/ENG-52.json");
         let cwd = repo.display().to_string();
-        let hook = |v: Value| log_turn(&status, &v, v["cwd"].as_str().map(Path::new));
+        let hook = |v: Value| log_turn(&status, &v, None, v["cwd"].as_str().map(Path::new));
         let edit = |file: &str| {
             json!({ "hook_event_name": "PostToolUse", "cwd": cwd, "tool_name": "Edit",
                 "tool_input": { "file_path": repo.join(file).display().to_string() } })
@@ -1237,7 +1390,7 @@ mod tests {
         git_in(&repo, &["checkout", "-q", "eng-52"]);
         // The session works in its worktree; its shell's `cd` elsewhere doesn't move the range.
         let elsewhere = dir.join("elsewhere").display().to_string();
-        let hook = |v: Value| log_turn(&status, &v, Some(&repo));
+        let hook = |v: Value| log_turn(&status, &v, None, Some(&repo));
         let turn = |run: &dyn Fn()| {
             hook(json!({ "hook_event_name": "UserPromptSubmit", "cwd": elsewhere }));
             run();
@@ -1506,6 +1659,7 @@ mod tests {
         let v: Value = serde_json::from_str(&settings_json(
             Path::new("/usr/local/bin/taskman"),
             &Guarded::default(),
+            &eng_52(Cli::Claude),
         ))
         .unwrap();
         assert_eq!(
@@ -1535,9 +1689,12 @@ mod tests {
             files: vec!["/srv/cfg/config.json".into()],
             secret: vec!["/srv/cfg/tokens".into()],
         };
-        let v: Value =
-            serde_json::from_str(&settings_json(Path::new("/usr/local/bin/taskman"), &guarded))
-                .unwrap();
+        let v: Value = serde_json::from_str(&settings_json(
+            Path::new("/usr/local/bin/taskman"),
+            &guarded,
+            &eng_52(Cli::Claude),
+        ))
+        .unwrap();
         // `//` is the root; one `/` would be the settings' folder. Edit covers Write, and a
         // `Write(...)` rule would match nothing.
         assert_eq!(
@@ -1675,16 +1832,190 @@ mod tests {
         let v: Value = serde_json::from_str(&settings_json(
             Path::new("/home/o'neil/bin/taskman"),
             &Guarded::default(),
+            &eng_52(Cli::Claude),
         ))
         .unwrap();
         assert_eq!(
             v["hooks"]["Stop"][0]["hooks"][0]["command"],
-            r"'/home/o'\''neil/bin/taskman' hook done"
+            format!(r"'/home/o'\''neil/bin/taskman' hook done{TOLD} --cli 'Claude'")
         );
         assert!(
-            codex_config(Path::new("/a b/taskman"))[0]
-                .contains(r#"command="'/a b/taskman' hook idle""#)
+            codex_config(Path::new("/a b/taskman"), &eng_52(Cli::Codex))[0]
+                .contains(r#"command="'/a b/taskman' hook idle --status '"#)
         );
+    }
+
+    #[test]
+    fn every_hook_is_told_of_its_session_on_its_command_line() {
+        let session = eng_52(Cli::Claude);
+        assert_eq!(session.words(), format!("{TOLD} --cli 'Claude'"));
+        let json = settings_json(Path::new("/opt/taskman"), &Guarded::default(), &session);
+        let v: Value = serde_json::from_str(&json).unwrap();
+        let hooks = [
+            ("SessionStart", "idle"),
+            ("UserPromptSubmit", "working"),
+            ("PreToolUse", "working"),
+            ("PostToolUse", "working"),
+            ("Notification", "needs"),
+            ("PermissionRequest", "needs"),
+            ("Stop", "done"),
+            ("SessionEnd", "ended"),
+        ];
+        assert_eq!(v["hooks"].as_object().unwrap().len(), hooks.len());
+        for (event, state) in hooks {
+            assert_eq!(
+                v["hooks"][event][0]["hooks"][0]["command"],
+                format!("'/opt/taskman' hook {state}{TOLD} --cli 'Claude'"),
+                "{event}"
+            );
+        }
+        // The variables that name the session to its commands are the settings' own too.
+        assert_eq!(v["env"], json!({ "TASKMAN_TICKET": "ENG-52", "TASKMAN_REPO": "/src/acme" }));
+        for hook in codex_config(Path::new("/opt/taskman"), &eng_52(Cli::Codex)) {
+            assert!(hook.starts_with("hooks.state=") || hook.contains(" --cli 'Codex'"), "{hook}");
+        }
+    }
+
+    /// The words a session's settings carry are what the hook reads back, through the shell a
+    /// CLI runs a hook's command with: spaces and quotes included.
+    #[test]
+    fn what_a_hook_is_told_survives_the_shell() {
+        let odd = Session {
+            status: Path::new("/st ate/o'neil/ENG-52.json"),
+            name: "acme lead/ENG-52",
+            ..eng_52(Cli::Codex)
+        };
+        let print = format!("printf '%s\\0'{}", odd.words());
+        let out = std::process::Command::new("sh").arg("-c").arg(print).output().unwrap();
+        let args: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            Told::parse(&args),
+            Some(Told {
+                status: "/st ate/o'neil/ENG-52.json".into(),
+                cwd: Some("/src/acme-ENG-52".into()),
+                repo: Some("/src/acme".into()),
+                name: Some("acme lead/ENG-52".into()),
+                launch: Some("41-7".into()),
+                cli: Some("Codex".into()),
+            })
+        );
+        // A path that isn't UTF-8 can't be written in the settings: such a session's hooks are
+        // told nothing, and go by their environment.
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"/state/\xff/ENG-52.json");
+        assert_eq!(Session { status: Path::new(raw), ..odd }.words(), "");
+    }
+
+    #[test]
+    fn a_hook_told_its_status_file_reads_nothing_from_its_environment() {
+        let never = |name: &'static str| -> Option<OsString> {
+            panic!("{name} was read from the environment")
+        };
+        let all = [
+            "--status",
+            "/state/ENG-52.json",
+            "--cwd",
+            "/src/acme-ENG-52",
+            "--repo",
+            "/src/acme",
+            "--name",
+            "ENG-52",
+            "--launch",
+            "41-7",
+            "--cli",
+            "Codex",
+        ];
+        let told = Told::read(&strings(&all), never).unwrap();
+        assert_eq!(
+            told,
+            Told {
+                status: "/state/ENG-52.json".into(),
+                cwd: Some("/src/acme-ENG-52".into()),
+                repo: Some("/src/acme".into()),
+                name: Some("ENG-52".into()),
+                launch: Some("41-7".into()),
+                cli: Some("Codex".into()),
+            }
+        );
+        // What the command line leaves out stays out: nothing fills it in.
+        let told = Told::read(&strings(&["--status", "/state/ENG-52.json"]), never).unwrap();
+        assert_eq!(told, Told { status: "/state/ENG-52.json".into(), ..Told::default() });
+        // A later taskman's flags are skipped with their values, and a folder that isn't an
+        // absolute path is left out.
+        let later = strings(&["--later", "x", "--cwd", "acme", "--status", "/s.json", "--name"]);
+        assert_eq!(
+            Told::read(&later, never),
+            Some(Told { status: "/s.json".into(), ..Told::default() })
+        );
+        // Naming no status file, the command line says nothing at all.
+        assert_eq!(Told::parse(&strings(&["--cwd", "/src/acme", "--status", "s.json"])), None);
+        assert_eq!(Told::parse(&[]), None);
+    }
+
+    /// An update puts the new binary under sessions the older taskman started, whose hooks'
+    /// commands have no arguments: they still say it all in their environment.
+    #[test]
+    fn a_session_an_older_taskman_started_says_it_in_its_environment() {
+        let env = |name: &'static str| -> Option<OsString> {
+            let value = match name {
+                "TASKMAN_STATUS_FILE" => "/state/ENG-52.json",
+                "TASKMAN_CWD" => "/src/acme-ENG-52",
+                "TASKMAN_REPO" => "/src/acme",
+                "TASKMAN_SESSION_NAME" => "ENG-52",
+                "TASKMAN_LAUNCH" => "41-7",
+                "TASKMAN_CLI" => "Claude",
+                _ => return None,
+            };
+            Some(value.into())
+        };
+        assert_eq!(
+            Told::read(&[], env),
+            Some(Told {
+                status: "/state/ENG-52.json".into(),
+                cwd: Some("/src/acme-ENG-52".into()),
+                repo: Some("/src/acme".into()),
+                name: Some("ENG-52".into()),
+                launch: Some("41-7".into()),
+                cli: Some("Claude".into()),
+            })
+        );
+        // Outside a session of taskman's there's nothing to go by, and the hook does nothing.
+        assert_eq!(Told::read(&[], |_| None), None);
+    }
+
+    /// A turn's git calls in a ticket's worktree are given the project's git folders, from its
+    /// own records. The worktree's `.git` file, rewritten to name another repository, changes no
+    /// answer.
+    #[test]
+    fn a_turns_git_calls_in_a_worktree_go_by_the_projects_records() {
+        let dir = crate::store::scratch::dir().join("hook-worktree-pointer");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let (main, wt) = (dir.join("acme"), dir.join("acme-ENG-53"));
+        std::fs::create_dir_all(&main).unwrap();
+        git_in(&main, &["init", "-q", "-b", "main"]);
+        git_in(&main, &["commit", "-q", "--allow-empty", "-m", "start"]);
+        git_in(&main, &["worktree", "add", "-q", "-b", "eng-53", wt.to_str().unwrap()]);
+        let from = git_in(&wt, &["rev-parse", "HEAD"]);
+        std::fs::write(wt.join("a.rs"), "a").unwrap();
+        git_in(&wt, &["add", "a.rs"]);
+        git_in(&wt, &["commit", "-q", "-m", "work"]);
+        let made = git_in(&wt, &["rev-parse", "HEAD"]);
+        git::trap::point(&wt, &dir);
+        let repo = Some(main.as_path());
+        let until = Instant::now() + STOP_WAIT;
+        assert_eq!(head(repo, &wt), Some(made.clone()));
+        let turn = made_since(repo, &wt, &from, until).unwrap();
+        assert_eq!(turn, Made { commits: vec![made.clone()], files: vec!["a.rs".into()] });
+        assert!(git::trap::sprung(&dir).is_empty(), "{:?}", git::trap::sprung(&dir));
+        // Taken for a project's own folder, as with no project named, the same folder answers
+        // for the repository its `.git` file names.
+        let other = head(None, &wt);
+        assert!(other.is_some() && other != Some(made), "{other:?}");
     }
 
     #[test]
@@ -1698,16 +2029,19 @@ mod tests {
 
     #[test]
     fn codex_config_trusts_every_hook() {
-        let args = codex_config(Path::new("/usr/local/bin/taskman"));
+        let args = codex_config(Path::new("/usr/local/bin/taskman"), &eng_52(Cli::Codex));
         assert_eq!(args.len(), CODEX_HOOKS.len() + 1);
+        let command = format!("'/usr/local/bin/taskman' hook done{TOLD} --cli 'Codex'");
         assert_eq!(
             args[5],
-            r#"hooks.Stop=[{hooks=[{type="command",command="'/usr/local/bin/taskman' hook done",timeout=3}]}]"#
+            format!(r#"hooks.Stop=[{{hooks=[{{type="command",command="{command}",timeout=3}}]}}]"#)
         );
         let state = args.last().unwrap();
         assert!(state.starts_with("hooks.state={"));
+        // The hash is of the command as the session has it, arguments included: computed with
+        // Codex's formula outside this code, like `codex_trust_hash_matches_codex`'s.
         assert!(state.contains(
-            r#""/<session-flags>/config.toml:stop:0:0"={trusted_hash="sha256:2a1ea95d0889e9ae2c4b8a730a664ca38e62e54d157d2793d44062ff7e62d03d"}"#
+            r#""/<session-flags>/config.toml:stop:0:0"={trusted_hash="sha256:f9ac74b2a8280c9ec5780b6ce036d23d146c7b96ad91a4caac56cc0ca3aec805"}"#
         ));
         assert_eq!(state.matches("trusted_hash").count(), CODEX_HOOKS.len());
     }

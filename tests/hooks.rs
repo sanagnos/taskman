@@ -12,10 +12,12 @@ use std::time::Duration;
 
 /// A CLI that reports a conversation of its own through the real hooks, as Claude does: a
 /// SessionStart as it starts, with the id it was told to resume or a new one, and a SessionEnd on
-/// the hangup. The SessionEnd hook is a process of its own, as Claude's is, so it outlives the
-/// kill that follows the hangup a moment later when taskman drops a session; it writes once the
-/// test lets it (`<KEY>.release`), or gives up. The CLI notes its arguments, then its pid, in
-/// `dir`.
+/// the hangup. Each is the command its settings name for that event, run through a shell with
+/// none of the variables a hook once went by: where a record goes, and which start it's of, is
+/// what the command says. The SessionEnd hook is a process of its own, as Claude's is, so it
+/// outlives the kill that follows the hangup a moment later when taskman drops a session; it
+/// writes once the test lets it (`<KEY>.release`), or gives up. The CLI notes its arguments, then
+/// its pid, in `dir`.
 fn hooked_cli(dir: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
 d='DIR'; t="$TASKMAN_TICKET"
@@ -23,7 +25,13 @@ sid="sid-$$"; prev=
 for a in "$@"; do [ "$prev" = --resume ] && sid=$a; prev=$a; done
 perl -e 'print map { "$_\0" } @ARGV' -- "$@" > "$d/$t.part" && mv "$d/$t.part" "$d/$t.args"
 echo $$ > "$d/$t.pid"
-printf '{"hook_event_name":"SessionStart","source":"startup","session_id":"%s"}' "$sid" | taskman hook idle
+named() {
+  e=$1; shift
+  perl -MJSON::PP -e 'my $e = shift; while (@ARGV) { if (shift eq "--settings") { print decode_json(shift)->{hooks}{$e}[0]{hooks}[0]{command}; last } }' "$e" "$@"
+}
+started=$(named SessionStart "$@"); ending=$(named SessionEnd "$@")
+unset TASKMAN_STATUS_FILE TASKMAN_SESSION_NAME TASKMAN_LAUNCH TASKMAN_CWD TASKMAN_CLI
+printf '{"hook_event_name":"SessionStart","source":"startup","session_id":"%s"}' "$sid" | sh -c "$started"
 ended() {
   # Ignored before the fork, so the hook inherits that: the shell exits at once, and the hangup
   # that sends to its process group would end a child that hadn't set it yet.
@@ -31,7 +39,7 @@ ended() {
   (
     i=0; while [ ! -e "$d/$t.release" ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i + 1)); done
     [ -e "$d/$t.release" ] || exit 0
-    printf '{"hook_event_name":"SessionEnd","reason":"other","session_id":"%s"}' "$sid" | taskman hook ended
+    printf '{"hook_event_name":"SessionEnd","reason":"other","session_id":"%s"}' "$sid" | sh -c "$ending"
   ) &
   exit 0
 }
@@ -265,6 +273,47 @@ fn a_codex_session_logs_no_message() {
     assert!(logged("Claude"));
 }
 
+/// The real command, told of its session on its command line as a session's settings have it,
+/// with variables that say otherwise in every one: it goes by its command line alone.
+#[test]
+fn the_hook_goes_by_its_command_line_not_its_environment() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let dir = scratch_dir("hook-told");
+    let status = dir.join("status/acme/ENG-52.json");
+    let other = dir.join("elsewhere/ENG-52.json");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    let mut child = taskman(&dir)
+        .args(["hook", "done", "--status"])
+        .arg(&status)
+        .arg("--cwd")
+        .arg(&dir)
+        .arg("--repo")
+        .arg(&dir)
+        .args(["--name", "ENG-52", "--launch", "41-7", "--cli", "Claude", "--later", "x"])
+        .env("TASKMAN_STATUS_FILE", &other)
+        .env("TASKMAN_CWD", dir.join("elsewhere"))
+        .env("TASKMAN_REPO", dir.join("elsewhere"))
+        .env("TASKMAN_SESSION_NAME", "another")
+        .env("TASKMAN_LAUNCH", "9-9")
+        .env("TASKMAN_CLI", "Codex")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"Done."}"#;
+    child.stdin.take().unwrap().write_all(stop.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+    let record = std::fs::read_to_string(&status).unwrap();
+    assert!(record.contains(r#""name":"ENG-52""#), "{record}");
+    assert!(record.contains(r#""launch":"41-7""#), "{record}");
+    let log = std::fs::read_to_string(status.with_extension("events.jsonl")).unwrap();
+    assert!(log.contains(r#""message":"Done.""#), "{log}");
+    // Nothing went where the variables point.
+    let left: Vec<_> = std::fs::read_dir(other.parent().unwrap()).unwrap().flatten().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 /// The real command with its real limits, started and given a Stop in the session at `repo`, whose
 /// turn began at `head`, with `git` first on PATH. Returns it and its status file.
 fn start_stop(dir: &Path, repo: &Path, head: &str, git: &str) -> (std::process::Child, PathBuf) {
@@ -275,6 +324,8 @@ fn start_stop(dir: &Path, repo: &Path, head: &str, git: &str) -> (std::process::
     script(&bin, "git", git);
     let status = dir.join("status/acme/ENG-52.json");
     std::fs::create_dir_all(status.parent().unwrap()).unwrap();
+    // The hook runs git only where there's a repository to name to it.
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
     let begun = format!("{{\"head\":\"{head}\",\"ts\":1}}\n");
     std::fs::write(status.with_extension("turn.jsonl"), begun).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());

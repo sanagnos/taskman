@@ -373,7 +373,8 @@ fn main() -> anyhow::Result<()> {
             // SIGKILL; Codex only SIGKILL) has it stop its git first, which is in a session of its
             // own and might otherwise run on, if the CLI's own cleanup misses it.
             proc::stop_on_signals();
-            hook::run(args.get(2).map(String::as_str).unwrap_or("idle"));
+            let state = args.get(2).map(String::as_str).unwrap_or("idle");
+            hook::run(state, args.get(3..).unwrap_or(&[]));
             return Ok(());
         }
         Some("-V" | "--version") => {

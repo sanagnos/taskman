@@ -212,13 +212,14 @@ impl Cli {
         }
     }
 
-    /// What a session is started with to report its state through `taskman hook`, run as `exe`:
-    /// the `--settings` JSON for Claude, with the allow-list and the rules that keep its file tools
-    /// off taskman's own files; the `-c` overrides for Codex.
-    pub fn hooks(self, exe: &Path) -> Vec<String> {
+    /// What `session` is started with to report its state through `taskman hook`, run as `exe`
+    /// and told of the session on its command line: the `--settings` JSON for Claude, with the
+    /// allow-list and the rules that keep its file tools off taskman's own files; the `-c`
+    /// overrides for Codex.
+    pub fn hooks(self, exe: &Path, session: &hook::Session) -> Vec<String> {
         match self {
-            Cli::Claude => vec![hook::settings_json(exe, &hook::Guarded::current())],
-            Cli::Codex => hook::codex_config(exe),
+            Cli::Claude => vec![hook::settings_json(exe, &hook::Guarded::current(), session)],
+            Cli::Codex => hook::codex_config(exe, session),
         }
     }
 
@@ -584,16 +585,26 @@ mod tests {
     #[test]
     fn claude_gets_its_hooks_as_settings_and_codex_as_overrides() {
         let exe = Path::new("/opt/taskman");
-        let claude = Cli::Claude.hooks(exe);
-        assert_eq!(claude, [hook::settings_json(exe, &hook::Guarded::current())]);
+        let session = |cli| hook::Session {
+            ticket: "ENG-52",
+            status: Path::new("/state/taskman/status/acme-1f/ENG-52.json"),
+            cwd: Path::new("/src/acme-ENG-52"),
+            repo: Path::new("/src/acme"),
+            name: "ENG-52",
+            launch: "41-7",
+            cli,
+        };
+        let claude = Cli::Claude.hooks(exe, &session(Cli::Claude));
+        let settings = hook::settings_json(exe, &hook::Guarded::current(), &session(Cli::Claude));
+        assert_eq!(claude, [settings]);
         let settings: Value = serde_json::from_str(&claude[0]).unwrap();
         assert!(settings["hooks"].is_object() && settings["permissions"].is_object());
         // The unit tests' state folder, where their config is too.
         let state = store::state_dir().display().to_string();
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         assert!(deny.iter().any(|r| *r == format!("Edit(/{state}/**)")), "{deny:?}");
-        let codex = Cli::Codex.hooks(exe);
-        assert_eq!(codex, hook::codex_config(exe));
+        let codex = Cli::Codex.hooks(exe, &session(Cli::Codex));
+        assert_eq!(codex, hook::codex_config(exe, &session(Cli::Codex)));
         assert!(codex.iter().all(|h| h.starts_with("hooks.")), "{codex:?}");
     }
 

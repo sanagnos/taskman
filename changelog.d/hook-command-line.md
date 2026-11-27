@@ -1,0 +1,1 @@
+- A session's hooks are told which session they're for on their command line, written when taskman starts it: where its status goes, its folder and project, its name and which start it is. Sessions that were already running when taskman updated keep reporting as they did.
