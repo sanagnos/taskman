@@ -1,17 +1,17 @@
 //! Running git: every call goes through `proc::run`, so a git stuck on a lock or an unreachable
-//! remote gives up at its caller's limit. Each call names its git folders outright (`pinned`): a
-//! project's own are found as git finds them, and a ticket's worktree only in the repository's
-//! own records, so a pointer file a session can write never decides which configuration git
-//! reads. Where the folders can't be named, git isn't run at all (`refused`).
+//! remote gives up at its caller's limit. Each call names its git folder outright (`pinned`): a
+//! project's own is found as git finds it, and a ticket's worktree only in the repository's own
+//! records, so a pointer file a session can write never decides which configuration git reads.
+//! Where the folder can't be named, git isn't run at all (`refused`).
 
 use crate::{proc, untrusted};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The variables that say where a repository is, which a git taskman runs never inherits: its
-/// folders are named by `pinned`.
+/// folder is named by `pinned`.
 const LOCATION_VARS: [&str; 7] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -31,7 +31,8 @@ const LOCATION_VARS: [&str; 7] = [
 /// checkouts follow (see "taskman's own git calls" in docs/design.md).
 const OVERRIDES: [&str; 2] = ["core.fsmonitor=false", "log.showSignature=false"];
 
-/// How long git gets to say whether it trusts a repository (`trusted`).
+/// How long git gets to say whether it trusts a repository (`trusted`), where the caller has no
+/// limit of its own.
 const ASK_LIMIT: Duration = Duration::from_secs(10);
 
 /// `git -C dir`, for a call that needs more than [`run`] gives it (an environment, stdin, a lock
@@ -43,19 +44,31 @@ pub fn command(dir: &Path) -> io::Result<Command> {
 }
 
 /// `git -C dir` for `dir`, the checkout of the project at `repo` or one of the worktrees its
-/// records name, with the git folders named outright (`pinned`) and `OVERRIDES` before the
+/// records name, with the git folder named outright (`pinned`) and `OVERRIDES` before the
 /// caller's arguments. Err when git isn't run there (`refused`).
 pub fn command_in(repo: &Path, dir: &Path) -> io::Result<Command> {
+    command_within(repo, dir, ASK_LIMIT)
+}
+
+/// [`command_in`], with `limit` for whatever git has to be asked first (`trusted`).
+///
+/// Only `GIT_DIR` is named as a rule, which is what keeps git from going by a `.git` file in
+/// `dir`; the checkout is the folder git runs in. The common folder is named too
+/// (`GIT_COMMON_DIR`) only where git wouldn't find it for itself (`Pin::common`). Everything
+/// named here reaches what git starts in turn, the repository's hooks among them, and a hook
+/// that works in another repository (a `post-checkout` installing a tool from one) fails with a
+/// common folder named for it, though it clears the variables git itself sets.
+fn command_within(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Command> {
     allowed(repo, dir)?;
-    let pin = pinned(repo, dir)?;
+    let pin = pinned(repo, dir, limit)?;
     let mut cmd = plain();
     cmd.arg("-C").arg(dir);
     for setting in OVERRIDES {
         cmd.args(["-c", setting]);
     }
-    cmd.env("GIT_DIR", &pin.git_dir).env("GIT_COMMON_DIR", &pin.common);
-    if let Some(tree) = &pin.work_tree {
-        cmd.env("GIT_WORK_TREE", tree);
+    cmd.env("GIT_DIR", &pin.git_dir);
+    if let Some(common) = &pin.common {
+        cmd.env("GIT_COMMON_DIR", common);
     }
     Ok(cmd)
 }
@@ -81,12 +94,20 @@ fn allowed(_repo: &Path, _dir: &Path) -> io::Result<()> {
 
 /// `git -C dir args`, given up after `limit`.
 pub fn run(dir: &Path, args: &[&str], limit: Duration) -> io::Result<Output> {
-    proc::run(command(dir)?.args(args), limit)
+    run_in(dir, dir, args, limit)
 }
 
-/// [`run`] in `dir`, `repo`'s checkout or one of its worktrees.
+/// [`run`] in `dir`, `repo`'s checkout or one of its worktrees. `limit` is for all of it, what
+/// git is asked first included (`trusted`): a caller with a time of its own to keep, as a hook
+/// has, gave it for the call as a whole.
 pub fn run_in(repo: &Path, dir: &Path, args: &[&str], limit: Duration) -> io::Result<Output> {
-    proc::run(command_in(repo, dir)?.args(args), limit)
+    let started = Instant::now();
+    let mut cmd = command_within(repo, dir, limit)?;
+    let left = limit.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    proc::run(cmd.args(args), left)
 }
 
 /// Whether `e` is git not having been run at all (`command_in`'s refusal), rather than a git
@@ -106,13 +127,23 @@ fn refusal(dir: &Path, why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, text)
 }
 
-/// The folders one git call is given.
+/// A checkout's git folders, as taskman found them.
+#[derive(Debug, Clone, PartialEq)]
+struct Found {
+    git_dir: PathBuf,
+    common: PathBuf,
+    /// The checkout itself; None in a repository with none of its own (a bare one).
+    checkout: Option<PathBuf>,
+}
+
+/// What one git call is given.
 #[derive(Debug, Clone, PartialEq)]
 struct Pin {
     git_dir: PathBuf,
-    common: PathBuf,
-    /// None in a repository with no checkout of its own (a bare one).
-    work_tree: Option<PathBuf>,
+    /// The repository's common folder, when git given `git_dir` wouldn't find it for itself
+    /// (`finds_common`): a `commondir` added to a `.git` folder, or a worktree record's naming
+    /// another folder. None otherwise, which is nearly always.
+    common: Option<PathBuf>,
 }
 
 fn absolute(p: &Path) -> PathBuf {
@@ -127,11 +158,14 @@ fn absolute(p: &Path) -> PathBuf {
 /// project), the folder it names and that folder's `commondir`: the pointer is the user's own,
 /// and there is no other record of where such a repository is. A folder that is itself a git
 /// folder (a bare repository, which worktrees are still made from) has no checkout.
-fn own_folders(repo: &Path) -> io::Result<Pin> {
+fn own_folders(repo: &Path) -> io::Result<Found> {
     let repo = absolute(repo);
+    if !repo.is_dir() {
+        return Err(refusal(&repo, "the folder is gone"));
+    }
     let dot = repo.join(".git");
     if dot.is_dir() {
-        return Ok(Pin { git_dir: dot.clone(), common: dot, work_tree: Some(repo) });
+        return Ok(Found { git_dir: dot.clone(), common: dot, checkout: Some(repo) });
     }
     if let Some(named) = named_in(&dot, "gitdir: ") {
         let git_dir = repo.join(named);
@@ -139,12 +173,26 @@ fn own_folders(repo: &Path) -> io::Result<Pin> {
             Some(common) => git_dir.join(common),
             None => git_dir.clone(),
         };
-        return Ok(Pin { git_dir, common, work_tree: Some(repo) });
+        return Ok(Found { git_dir, common, checkout: Some(repo) });
     }
     if is_git_dir(&repo) {
-        return Ok(Pin { git_dir: repo.clone(), common: repo, work_tree: None });
+        return Ok(Found { git_dir: repo.clone(), common: repo, checkout: None });
     }
     Err(refusal(&repo, "it isn't a git repository"))
+}
+
+/// Whether git, given `git_dir`, takes `common` for the repository's common folder by itself: by
+/// the `commondir` file there, or with none the git folder itself.
+fn finds_common(git_dir: &Path, common: &Path) -> bool {
+    let pointer = git_dir.join("commondir");
+    let found = match named_in(&pointer, "") {
+        Some(named) => git_dir.join(named),
+        // Something is there that names no folder: whatever git makes of it isn't `common`.
+        None if pointer.symlink_metadata().is_ok() => return false,
+        None => git_dir.to_path_buf(),
+    };
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    real(&found).is_some_and(|found| Some(found) == real(common))
 }
 
 /// Whether `dir` is a git folder itself, by what git looks for in one.
@@ -185,16 +233,17 @@ fn records(common: &Path) -> Vec<(PathBuf, PathBuf)> {
     records.into_iter().filter_map(named).collect()
 }
 
-/// The folders git is given for `dir`: the project's own (`own_folders`) when `dir` is the
+/// What git is given for `dir`: the project's own git folder (`own_folders`) when `dir` is the
 /// project's folder `repo`; for a linked worktree, its record in the repository's `worktrees/`,
 /// found by the record's `gitdir` naming the worktree. Never from the worktree's own `.git` file,
 /// which is in its session's reach: a worktree no record names gets no git at all, rather than
-/// whichever repository that file points at.
-fn pinned(repo: &Path, dir: &Path) -> io::Result<Pin> {
+/// whichever repository that file points at. `limit` is for asking git, where it has to be
+/// (`trusted`).
+fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
     let own = own_folders(repo)?;
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let Some(here) = real(dir) else { return Err(refusal(dir, "the folder is gone")) };
-    let pin = if real(repo).as_ref() == Some(&here) {
+    let found = if real(repo).as_ref() == Some(&here) {
         own
     } else {
         let recorded = records(&own.common).into_iter().find(|(root, _)| *root == here);
@@ -205,10 +254,11 @@ fn pinned(repo: &Path, dir: &Path) -> io::Result<Pin> {
             );
             return Err(refusal(dir, &why));
         };
-        Pin { git_dir: record, common: own.common, work_tree: Some(absolute(dir)) }
+        Found { git_dir: record, common: own.common, checkout: Some(absolute(dir)) }
     };
-    trusted(&pin)?;
-    Ok(pin)
+    trusted(&found, limit)?;
+    let common = (!finds_common(&found.git_dir, &found.common)).then_some(found.common);
+    Ok(Pin { git_dir: found.git_dir, common })
 }
 
 /// Whether `path` belongs to the user taskman runs as, by git's own rule for a repository it
@@ -230,18 +280,21 @@ fn ours(path: &Path) -> bool {
 }
 
 /// git asks who owns a repository before it trusts one it finds (`safe.directory`), and doesn't
-/// ask when the folders are named for it, as they are here. So where the folders aren't the
-/// user's own, git is asked first with nothing named: it must agree to run there, and find the
-/// folders the call is about to name. `rev-parse` runs nothing a configuration names.
-fn trusted(pin: &Pin) -> io::Result<()> {
-    let at = pin.work_tree.as_deref().unwrap_or(&pin.git_dir);
+/// ask when its folder is named for it, as it is here. So where the folders aren't the user's
+/// own, git is asked first with nothing named, within `limit`: it must agree to run there, and
+/// find the folders taskman found. `rev-parse` runs nothing a configuration names.
+fn trusted(found: &Found, limit: Duration) -> io::Result<()> {
+    let at = found.checkout.as_deref().unwrap_or(&found.git_dir);
     // What git looks at: the checkout, its `.git` and the git folder.
     let dot = at.join(".git");
     let dot = dot.symlink_metadata().is_ok().then_some(dot.as_path());
-    if [Some(at), dot, Some(pin.git_dir.as_path())].into_iter().flatten().all(ours) {
+    if [Some(at), dot, Some(found.git_dir.as_path())].into_iter().flatten().all(ours) {
         return Ok(());
     }
+    #[cfg(not(test))]
     let mut ask = plain();
+    #[cfg(test)]
+    let mut ask = tests::asker().unwrap_or_else(plain);
     ask.arg("-C").arg(at).args(["rev-parse", "--path-format=absolute", "--git-dir"]);
     ask.arg("--git-common-dir");
     #[cfg(test)]
@@ -249,7 +302,7 @@ fn trusted(pin: &Pin) -> io::Result<()> {
         ask.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
         ask.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
     }
-    let out = proc::run(&mut ask, ASK_LIMIT)?;
+    let out = proc::run(&mut ask, limit)?;
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         let said = said.lines().next().unwrap_or("it gave no reason");
@@ -258,9 +311,10 @@ fn trusted(pin: &Pin) -> io::Result<()> {
         return Err(refusal(at, &why));
     }
     let real = |p: &Path| std::fs::canonicalize(p).ok();
-    let found = String::from_utf8_lossy(&out.stdout);
-    let found: Vec<Option<PathBuf>> = found.lines().map(|l| real(Path::new(l))).collect();
-    if found == [real(&pin.git_dir), real(&pin.common)] && found.iter().all(Option::is_some) {
+    let answer = String::from_utf8_lossy(&out.stdout);
+    let answer: Vec<Option<PathBuf>> = answer.lines().map(|l| real(Path::new(l))).collect();
+    let named = [real(&found.git_dir), real(&found.common)];
+    if answer == named && answer.iter().all(Option::is_some) {
         return Ok(());
     }
     let why =
@@ -276,7 +330,7 @@ pub fn checkout_holding(repo: &Path, path: &Path) -> Option<PathBuf> {
     let own = own_folders(repo).ok()?;
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let here = real(path)?;
-    let main = own.work_tree.as_deref().and_then(real);
+    let main = own.checkout.as_deref().and_then(real);
     let linked = records(&own.common).into_iter().map(|(root, _)| root);
     let holding = main.into_iter().chain(linked).filter(|root| here.starts_with(root));
     holding.max_by_key(|root| root.components().count())
@@ -302,6 +356,17 @@ mod tests {
         /// has git assume so when it's asked (`trusted`), as git's own tests do, whatever the
         /// machine's `safe.directory` says.
         pub(super) static OTHER_OWNER: Cell<Option<bool>> = const { Cell::new(None) };
+        /// A shell script this thread asks in git's place whether it trusts a repository
+        /// (`asker`).
+        static ASK_WITH: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    /// What a test has put in git's place for `trusted`'s question, if it has: `sh -c`, which
+    /// takes the arguments git would have got as the script's own and ignores them.
+    pub(super) fn asker() -> Option<Command> {
+        let mut sh = Command::new("sh");
+        sh.args(["-c", ASK_WITH.get()?]);
+        Some(sh)
     }
 
     const LIMIT: Duration = Duration::from_secs(60);
@@ -443,16 +508,28 @@ mod tests {
         assert_eq!(ran, ["ran-linked-fsmonitor", "ran-linked-gpg", "ran-main-fsmonitor"]);
     }
 
-    /// Naming git's folders skips its question of who owns the repository, so taskman asks it.
+    /// Naming git's folder skips its question of who owns the repository, so taskman asks it.
     #[test]
     fn folders_that_arent_the_users_need_gits_own_yes() {
         let (root, repo, wt) = with_worktree("git-owner");
-        // Another user's, by git's own reckoning: it refuses, so taskman's call does.
-        OTHER_OWNER.set(Some(true));
-        let e = run_in(&repo, &wt, &["status"], LIMIT).unwrap_err();
-        assert!(refused(&e), "{e}");
-        assert!(e.to_string().contains("git won't run there (detected dubious ownership"), "{e}");
-        assert!(refused(&run(&repo, &["status"], LIMIT).unwrap_err()));
+        // Another user's, by git's own reckoning: it refuses, so taskman's call does. A git from
+        // before it asked the question (2.35.2) has nothing to refuse with, and none to skip.
+        let asks = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--git-dir"])
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        if !asks.status.success() {
+            OTHER_OWNER.set(Some(true));
+            let e = run_in(&repo, &wt, &["status"], LIMIT).unwrap_err();
+            assert!(refused(&e), "{e}");
+            assert!(e.to_string().contains("isn't yours, and git won't run there ("), "{e}");
+            assert!(refused(&run(&repo, &["status"], LIMIT).unwrap_err()));
+        }
         // Where git agrees, as with a `safe.directory` of the user's, the call goes ahead.
         OTHER_OWNER.set(Some(false));
         assert_eq!(out(run_in(&repo, &wt, &BRANCH, LIMIT)), "eng-1");
@@ -464,6 +541,22 @@ mod tests {
         assert!(refused(&e) && e.to_string().contains("leads somewhere"), "{e}");
         assert!(trap::sprung(&root).is_empty(), "{:?}", trap::sprung(&root));
         OTHER_OWNER.set(None);
+    }
+
+    /// A caller's limit is for the whole call, the question to git included: a hook has a few
+    /// seconds for everything it does.
+    #[test]
+    fn asking_git_counts_against_the_callers_time() {
+        let (_, repo, wt) = with_worktree("git-ask-limit");
+        OTHER_OWNER.set(Some(false));
+        ASK_WITH.set(Some("exec sleep 30"));
+        let started = Instant::now();
+        let e = run_in(&repo, &wt, &["status"], Duration::from_millis(300)).unwrap_err();
+        let took = started.elapsed();
+        ASK_WITH.set(None);
+        OTHER_OWNER.set(None);
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
@@ -490,24 +583,43 @@ mod tests {
     }
 
     /// Git inherits where a repository is from variables taskman may have been started with; its
-    /// own calls name their folders instead, so a stray `GIT_DIR` points them nowhere else.
+    /// own calls name the git folder instead, so a stray `GIT_DIR` points them nowhere else. The
+    /// common folder is named only when the record's own pointer leads elsewhere, and the
+    /// checkout never: what's named reaches the repository's hooks.
     #[test]
-    fn names_its_folders_and_inherits_none() {
-        let (_, repo, wt) = with_worktree("git-env");
-        let cmd = command_in(&repo, &wt).unwrap();
-        let get = |name: &str| {
+    fn names_the_git_folder_and_no_more_than_git_needs() {
+        let (root, repo, wt) = with_worktree("git-env");
+        let record = repo.join(".git/worktrees/acme-eng-1");
+        let env = |name: &str| {
+            let cmd = command_in(&repo, &wt).unwrap();
             let var = cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name));
             var.map(|(_, v)| v.map(PathBuf::from))
         };
-        assert_eq!(get("GIT_DIR"), Some(Some(repo.join(".git/worktrees/acme-eng-1"))));
-        assert_eq!(get("GIT_COMMON_DIR"), Some(Some(repo.join(".git"))));
-        assert_eq!(get("GIT_WORK_TREE"), Some(Some(wt.clone())));
-        for var in ["GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"] {
-            assert_eq!(get(var), Some(None), "{var} inherited");
+        assert_eq!(env("GIT_DIR"), Some(Some(record.clone())));
+        let unset = ["GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE"];
+        for var in unset {
+            assert_eq!(env(var), Some(None), "{var} named or inherited");
         }
         // Before whatever the caller adds, so no configuration file has the last word on them.
+        let cmd = command_in(&repo, &wt).unwrap();
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[2..], ["-c", "core.fsmonitor=false", "-c", "log.showSignature=false"]);
+        // The record's `commondir` naming another folder, or gone: then git is told.
+        let elsewhere = format!("{}\n", root.join("elsewhere").display());
+        std::fs::write(record.join("commondir"), elsewhere).unwrap();
+        assert_eq!(env("GIT_COMMON_DIR"), Some(Some(repo.join(".git"))));
+        std::fs::remove_file(record.join("commondir")).unwrap();
+        assert_eq!(env("GIT_COMMON_DIR"), Some(Some(repo.join(".git"))));
+        // And one added to the project's own `.git` folder, which has none.
+        let own = |name: &str| {
+            let cmd = command(&repo).unwrap();
+            let var = cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name));
+            var.map(|(_, v)| v.map(PathBuf::from))
+        };
+        assert_eq!(own("GIT_COMMON_DIR"), Some(None));
+        std::fs::write(repo.join(".git/commondir"), format!("{}\n", root.display())).unwrap();
+        assert_eq!(own("GIT_COMMON_DIR"), Some(Some(repo.join(".git"))));
+        assert_eq!(own("GIT_DIR"), Some(Some(repo.join(".git"))));
     }
 
     /// `git status` refreshes the index and, left to itself, writes it back under `index.lock`:

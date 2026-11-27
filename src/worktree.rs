@@ -1659,6 +1659,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The repository's hooks run as they did. A `post-checkout` that sets a new worktree up by
+    /// working in another repository is told nothing of the project's git folders, which would
+    /// send its own git to the wrong one.
+    #[test]
+    fn a_post_checkout_hook_can_still_work_in_another_repository() {
+        let (root, repo) = scratch_repo("hook-env");
+        let sh = |dir: &Path, cmd: &str| {
+            let o = Command::new("sh").arg("-c").arg(cmd).current_dir(dir).output().unwrap();
+            assert!(o.status.success(), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        // Written by the shell, so no thread of the tests holds the file open when git runs it.
+        let hook = format!(
+            "mkdir -p .git/hooks && cat > .git/hooks/post-checkout <<'HOOK' && chmod +x .git/hooks/post-checkout\n\
+             #!/bin/sh\n\
+             env | grep '^GIT_' > '{root}/hook.env'\n\
+             git init -q '{root}/tool' || exit 0\n\
+             git -C '{root}/tool' -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m tool || exit 0\n\
+             touch '{root}/hook.ok'\n\
+             HOOK\n",
+            root = root.display()
+        );
+        sh(&repo, &hook);
+        create(&repo, &folder_path(BESIDE, &repo, "ENG-9"), "ENG-9", None, false).unwrap();
+        let env = std::fs::read_to_string(root.join("hook.env")).unwrap();
+        assert!(root.join("hook.ok").exists(), "the hook's own git failed, given:\n{env}");
+        for var in ["GIT_DIR=", "GIT_COMMON_DIR=", "GIT_WORK_TREE="] {
+            assert!(!env.lines().any(|l| l.starts_with(var)), "{env}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// The removal check runs git in a ticket's worktree. Its record's `commondir`, rewritten to
     /// name a folder with a configuration of its own, decides nothing: that configuration's file
     /// monitor never runs, nor the filter it defines for a file the check has to read.
