@@ -134,6 +134,8 @@ pub fn create(
     let done = |note, stacked, made| {
         Ok(Created { path: folder.to_path_buf(), branch: branch.to_string(), note, stacked, made })
     };
+    // Where the worktree's folder is, before the fetch, which takes a while (`not_plain`).
+    let led = folder.parent().map(leads_to);
     let list = github::worktrees(repo).unwrap_or_default();
     let listed = list.iter().find(|w| same_path(&w.path, folder));
     if !folder.exists()
@@ -187,9 +189,10 @@ pub fn create(
     let mut note = None;
     let mut stacked = false;
     // Checked again here, after the fetch, as git creates the folder: one that appeared meanwhile,
-    // or a link on the way to it, would have git check the branch out wherever the link leads. A
-    // session can write the main checkout, `.claude/worktrees/` included, where inside worktrees go.
-    if let Some(why) = not_plain(repo, folder) {
+    // or a link put on the way to it, would have git check the branch out wherever the link leads.
+    // A session can write the main checkout, `.claude/worktrees/` included, where inside worktrees
+    // go.
+    if let Some(why) = not_plain(folder, led.as_deref()) {
         return Err(why);
     }
     let out = if local {
@@ -235,24 +238,37 @@ pub fn create(
     Err(err)
 }
 
-/// Why a worktree can't be created at `folder` now: something is there, or a folder on the way
-/// to it inside the repository is a link. None when it can.
-fn not_plain(repo: &Path, folder: &Path) -> Option<String> {
+/// Why a worktree can't be created at `folder` now: something is there, or its folder is no
+/// longer where it was when the making began (`led`, from `leads_to`), as when a folder on the way
+/// became a link meanwhile. None when it can. A link that was there all along is the user's own
+/// (a `.claude` kept elsewhere), and the worktree goes where it leads, as git puts it.
+fn not_plain(folder: &Path, led: Option<&Path>) -> Option<String> {
     if std::fs::symlink_metadata(folder).is_ok() {
         return Some(format!(
             "{} appeared while the worktree was being made; move it, then add the ticket again",
             untrusted::path(folder)
         ));
     }
-    let linked = folder
-        .ancestors()
-        .skip(1)
-        .take_while(|a| a.starts_with(repo) && *a != repo)
-        .find(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.is_symlink()))?;
-    Some(format!(
-        "{} is a link, so the worktree would be made wherever it leads; make it a folder, or change Folder in Project settings",
-        untrusted::path(linked)
-    ))
+    let now = folder.parent().map(leads_to);
+    (now.as_deref() != led).then(|| {
+        format!(
+            "the way to {} changed while the worktree was being made (a folder on it became a link, or was moved), so nothing was made; add the ticket again",
+            untrusted::path(folder)
+        )
+    })
+}
+
+/// Where `path` leads: its links followed as far as it exists, and the rest as written, so a
+/// folder not made yet is the same place once it's made as a folder.
+fn leads_to(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    for at in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(real, |path, name| path.join(name));
+        }
+        rest.extend(at.file_name());
+    }
+    path.to_path_buf()
 }
 
 /// `git worktree add` with `args`. In English, as git locks the worktree with "initializing" in
@@ -1609,25 +1625,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A session can write the main checkout, `.claude/worktrees/` included: a link there, or in
-    /// the worktree's place, is refused rather than followed by `git worktree add`.
+    /// A session can write the main checkout, `.claude/worktrees/` included. A link put on the way
+    /// to a worktree's folder while it's being made, or in its place, is refused rather than
+    /// followed by `git worktree add`. One that was there before is the user's own, and the
+    /// worktree goes where it leads, as it always did.
     #[test]
-    fn never_makes_a_worktree_through_a_link() {
+    fn never_makes_a_worktree_through_a_link_put_there_meanwhile() {
         let (root, repo) = scratch_repo("linked-folder");
         let away = root.join("away");
         std::fs::create_dir_all(&away).unwrap();
-        std::fs::create_dir_all(repo.join(".claude")).unwrap();
-        std::os::unix::fs::symlink(&away, repo.join(".claude/worktrees")).unwrap();
         let inside = folder_path(INSIDE, &repo, "ENG-11");
-        let e = create(&repo, &inside, "ENG-11", None, false).unwrap_err();
-        assert!(e.contains("is a link"), "{e}");
-        assert!(std::fs::read_dir(&away).unwrap().next().is_none());
-        assert_eq!(not_plain(&repo, &folder_path(BESIDE, &repo, "ENG-12")), None);
-        // A link where the worktree goes, seen after the first check.
-        std::fs::remove_file(repo.join(".claude/worktrees")).unwrap();
-        std::fs::create_dir_all(repo.join(".claude/worktrees")).unwrap();
+        let worktrees = inside.parent().unwrap();
+        // As `create` sees it before it fetches: the folder for inside worktrees isn't made yet.
+        let led = inside.parent().map(leads_to);
+        assert_eq!(not_plain(&inside, led.as_deref()), None);
+        // Made as a folder meanwhile, as by another ticket's worktree: still the same place.
+        std::fs::create_dir_all(worktrees).unwrap();
+        assert_eq!(not_plain(&inside, led.as_deref()), None);
+        // Swapped for a link meanwhile: nothing is made where it leads.
+        std::fs::remove_dir(worktrees).unwrap();
+        std::os::unix::fs::symlink(&away, worktrees).unwrap();
+        let why = not_plain(&inside, led.as_deref()).unwrap();
+        assert!(why.contains("changed while the worktree was being made"), "{why}");
+        // A link where the worktree itself goes.
+        std::fs::remove_file(worktrees).unwrap();
+        std::fs::create_dir_all(worktrees).unwrap();
         std::os::unix::fs::symlink(&away, &inside).unwrap();
-        assert!(not_plain(&repo, &inside).unwrap().contains("appeared"));
+        assert!(not_plain(&inside, led.as_deref()).unwrap().contains("appeared"));
+        assert!(std::fs::read_dir(&away).unwrap().next().is_none());
+        // A link that was there all along: the worktree is made where it leads.
+        std::fs::remove_file(&inside).unwrap();
+        std::fs::remove_dir(worktrees).unwrap();
+        std::os::unix::fs::symlink(&away, worktrees).unwrap();
+        let made = create(&repo, &inside, "ENG-11", None, false).unwrap();
+        assert!(made.made && away.join(inside.file_name().unwrap()).join(".git").exists());
+        let beside = folder_path(BESIDE, &repo, "ENG-12");
+        assert_eq!(not_plain(&beside, beside.parent().map(leads_to).as_deref()), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
