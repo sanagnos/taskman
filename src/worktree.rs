@@ -142,7 +142,8 @@ pub fn create(
         // Removed by hand: git still lists it, and adds none in its place until it's let go.
         // There's nothing in it to lose.
         let f = folder.to_string_lossy();
-        let out = changing(git::command(repo).args(["worktree", "remove", &f]));
+        let out =
+            git::command(repo).and_then(|mut git| changing(git.args(["worktree", "remove", &f])));
         if !ok(&out) {
             return Err(match (&w.locked, out) {
                 (Some(_), _) => format!(
@@ -151,7 +152,7 @@ pub fn create(
                     git_to_copy(repo, "worktree unlock", folder, "unlock it")
                 ),
                 (None, Ok(o)) => git_error(&o),
-                (None, Err(e)) => format!("could not run git: {e}"),
+                (None, Err(e)) => git::why(&e),
             });
         }
     } else if folder.exists() {
@@ -223,7 +224,7 @@ pub fn create(
     let err = match out {
         Ok(o) if o.status.success() => return done(note, stacked, true),
         Ok(o) => git_error(&o),
-        Err(e) => format!("could not run git: {e}"),
+        Err(e) => git::why(&e),
     };
     // git cleans up after a failure of its own, but one stopped at the time limit leaves the
     // worktree half-made. The branch stays: the next try checks it out.
@@ -258,14 +259,16 @@ fn not_plain(repo: &Path, folder: &Path) -> Option<String> {
 /// the user's language until its files are checked out, and that's how `Worktree::unfinished`
 /// knows one that was stopped.
 fn add(repo: &Path, args: &[&str]) -> std::io::Result<Output> {
-    changing(git::command(repo).args(["worktree", "add"]).args(args).env("LC_ALL", "C"))
+    changing(git::command(repo)?.args(["worktree", "add"]).args(args).env("LC_ALL", "C"))
 }
 
 /// Removes a worktree whose `git worktree add` never finished, so it can be made again. Its
 /// checkout never finished, so it holds no work; git keeps it locked, so it takes two `--force`s.
 fn remove_unfinished(repo: &Path, folder: &Path) -> Result<(), String> {
     let f = folder.to_string_lossy();
-    if ok(&changing(git::command(repo).args(["worktree", "remove", "--force", "--force", &f]))) {
+    let removed = git::command(repo)
+        .and_then(|mut git| changing(git.args(["worktree", "remove", "--force", "--force", &f])));
+    if ok(&removed) {
         return Ok(());
     }
     Err(format!(
@@ -465,7 +468,7 @@ fn checked_in(repo: &Path, dir: &Path, args: &[&str]) -> Result<Output, String> 
     match git::run_in(repo, dir, args, GIT_LIMIT) {
         Ok(o) if o.status.success() => Ok(o),
         Ok(o) => Err(format!("git {} failed: {}", args[0], git_error(&o))),
-        Err(e) => Err(format!("could not run git: {e}")),
+        Err(e) => Err(git::why(&e)),
     }
 }
 
@@ -555,7 +558,8 @@ fn unseen(repo: &Path, path: &Path) -> Result<Unseen, String> {
             input.extend_from_slice(file.as_os_str().as_bytes());
             input.push(b'\n');
         }
-        let o = hashed(git::command_in(repo, path).args(["hash-object", "--stdin-paths"]), input)?;
+        let mut hash = git::command_in(repo, path).map_err(|e| git::why(&e))?;
+        let o = hashed(hash.args(["hash-object", "--stdin-paths"]), input)?;
         let hashes = String::from_utf8_lossy(&o.stdout);
         let hashes: Vec<&str> = hashes.lines().collect();
         if hashes.len() != files.len() {
@@ -576,7 +580,8 @@ fn unseen(repo: &Path, path: &Path) -> Result<Unseen, String> {
 
 /// The id git gives `content` as a blob, in the repository's own hash.
 fn hash_object(repo: &Path, dir: &Path, content: &[u8]) -> Result<String, String> {
-    let o = hashed(git::command_in(repo, dir).args(["hash-object", "--stdin"]), content.to_vec())?;
+    let mut hash = git::command_in(repo, dir).map_err(|e| git::why(&e))?;
+    let o = hashed(hash.args(["hash-object", "--stdin"]), content.to_vec())?;
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
@@ -674,13 +679,13 @@ pub fn remove(
     let f = check.path.to_string_lossy();
     // git's own refusal runs `git status` with the repository's settings, so it's told to look for
     // untracked files too (see `STATUS`); the check above already did, this is the last guard.
-    let mut cmd = git::command(repo);
+    let mut cmd = git::command(repo).map_err(|e| git::why(&e))?;
     cmd.args(["-c", "status.showUntrackedFiles=normal", "worktree", "remove", &f]);
     hold.share(&mut cmd);
     match changing(&mut cmd) {
         Ok(o) if o.status.success() => {}
         Ok(o) => return Err(git_error(&o)),
-        Err(e) => return Err(format!("could not run git: {e}")),
+        Err(e) => return Err(git::why(&e)),
     }
     let Some(b) = &check.branch else { return Ok(format!("Removed {place}")) };
     match delete_branch(repo, b, &check.head) {
@@ -846,7 +851,7 @@ fn fetch(repo: &Path) -> Result<(), String> {
     // In English, which `fetch_error` reads. The repository's own branches only: fetching a
     // submodule runs git in its folder under `.git/modules`, with that folder's own configuration,
     // which a session can write (see `STATUS`).
-    let mut fetch = git::command(repo);
+    let mut fetch = git::command(repo).map_err(|e| git::why(&e))?;
     fetch.args(["fetch", "--quiet", "--no-recurse-submodules", "origin"]).env("LC_ALL", "C");
     match proc::run(&mut fetch, FETCH_LIMIT) {
         Ok(o) if o.status.success() => Ok(()),
@@ -1644,15 +1649,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Git inherits where a repository is from variables taskman may have been started with; its
-    /// own calls name their folders instead, so a stray `GIT_DIR` points them nowhere else.
+    /// The removal check runs git in a ticket's worktree. Its record's `commondir`, rewritten to
+    /// name a folder with a configuration of its own, decides nothing: that configuration's file
+    /// monitor never runs, nor the filter it defines for a file the check has to read.
     #[test]
-    fn ignores_inherited_repository_variables() {
-        let cmd = git::command_in(Path::new("/src/acme"), Path::new("/src/acme-ENG-1"));
-        let removed: Vec<_> = cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k).collect();
-        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
-            assert!(removed.contains(&std::ffi::OsStr::new(var)), "{var} inherited");
-        }
+    fn the_removal_check_never_follows_a_worktrees_redirected_record() {
+        let (root, repo) = scratch_repo("redirected-record");
+        let sh = |dir: &Path, cmd: &str| {
+            let o = Command::new("sh").arg("-c").arg(cmd).current_dir(dir).output().unwrap();
+            assert!(o.status.success(), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        let wt =
+            create(&repo, &folder_path(BESIDE, &repo, "ENG-9"), "ENG-9", None, false).unwrap().path;
+        sh(
+            &wt,
+            "echo '* filter=trap' > .gitattributes && echo a > f && git add -A && \
+             git -c user.name=t -c user.email=t@example.com commit -q -m f && echo b > f",
+        );
+        git::trap::redirect_record(&repo, wt.file_name().unwrap().to_str().unwrap(), &root);
+        let check = removal_check(&repo, &wt, None).unwrap().unwrap();
+        assert!(!check.safe(), "a changed file: {check:?}");
+        assert_eq!(git::trap::sprung(&root), [] as [&str; 0]);
+        // The trap was live: git as a user runs it there follows the record's pointer.
+        git::trap::spring(&wt);
+        let ran = git::trap::sprung(&root);
+        assert!(ran.contains(&"ran-redirected-filter".to_string()), "{ran:?}");
+        assert!(ran.contains(&"ran-redirected-fsmonitor".to_string()), "{ran:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A worktree's own `.git` file is in its session's reach. Rewritten to name another
+    /// repository, it changes nothing the check reads, and git itself then won't remove the
+    /// worktree, without looking inside it.
+    #[test]
+    fn a_worktree_whose_git_file_was_rewritten_is_checked_by_its_record_and_kept() {
+        let (root, repo) = scratch_repo("rewritten-git-file");
+        let lock = hold(&root);
+        let wt =
+            create(&repo, &folder_path(BESIDE, &repo, "ENG-9"), "ENG-9", None, false).unwrap().path;
+        git::trap::point(&wt, &root);
+        let check = removal_check(&repo, &wt, None).unwrap().unwrap();
+        assert!(check.safe(), "{check:?}");
+        assert!(remove(&repo, &check, None, &lock).is_err());
+        assert!(wt.exists());
+        assert_eq!(git::trap::sprung(&root), [] as [&str; 0]);
+        // The trap was live: git as a user runs it there goes by the file.
+        git::trap::spring(&wt);
+        assert_eq!(git::trap::sprung(&root), ["ran-pointed-fsmonitor"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A folder the repository's records don't name is none of its worktrees, whatever its own
+    /// `.git` file says: there's nothing to check or remove, and git isn't run in it.
+    #[test]
+    fn a_worktree_no_record_names_is_left_alone() {
+        let (root, repo) = scratch_repo("unrecorded");
+        let wt =
+            create(&repo, &folder_path(BESIDE, &repo, "ENG-9"), "ENG-9", None, false).unwrap().path;
+        let record = repo.join(".git/worktrees").join(wt.file_name().unwrap());
+        let elsewhere = format!("{}\n", root.join("elsewhere/.git").display());
+        std::fs::write(record.join("gitdir"), elsewhere).unwrap();
+        assert!(removal_check(&repo, &wt, None).unwrap().is_none());
+        let refused = checked_in(&repo, &wt, &["status"]).unwrap_err();
+        assert!(refused.starts_with("git isn't run in "), "{refused}");
+        assert!(refused.contains("has no worktree record that names it"), "{refused}");
+        assert!(wt.join(".git").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Fetching a submodule runs git in its folder under `.git/modules`, under the configuration

@@ -1,15 +1,17 @@
 //! Running git: every call goes through `proc::run`, so a git stuck on a lock or an unreachable
-//! remote gives up at its caller's limit. Each call names its git folders outright (`pinned`), so
-//! a pointer file a session can write never decides which configuration or hooks git reads.
+//! remote gives up at its caller's limit. Each call names its git folders outright (`pinned`): a
+//! project's own are found as git finds them, and a ticket's worktree only in the repository's
+//! own records, so a pointer file a session can write never decides which configuration git
+//! reads. Where the folders can't be named, git isn't run at all (`refused`).
 
-use crate::proc;
+use crate::{proc, untrusted};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
 /// The variables that say where a repository is, which a git taskman runs never inherits: its
-/// folders are named by `pinned`, or found by git from the folder it runs in.
+/// folders are named by `pinned`.
 const LOCATION_VARS: [&str; 7] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -20,68 +22,493 @@ const LOCATION_VARS: [&str; 7] = [
     "GIT_NAMESPACE",
 ];
 
+/// Settings every git taskman runs is given on its command line, which outranks every
+/// configuration file: so its own calls, most of which only read, run no helper program a
+/// configuration names for them, a file monitor on `status` and `ls-files` or a signature checker
+/// on `log`. A `config.worktree` in a git folder is such a file once `extensions.worktreeConfig`
+/// is on, and nothing switches that off for one call. Hooks, the remote's transport and filters
+/// stay as configured: they're the repository's own way of working, which taskman's fetch and
+/// checkouts follow (see "taskman's own git calls" in docs/design.md).
+const OVERRIDES: [&str; 2] = ["core.fsmonitor=false", "log.showSignature=false"];
+
+/// How long git gets to say whether it trusts a repository (`trusted`).
+const ASK_LIMIT: Duration = Duration::from_secs(10);
+
 /// `git -C dir`, for a call that needs more than [`run`] gives it (an environment, stdin, a lock
-/// shared with it). `dir` is a repository's main checkout, or a folder that isn't a worktree;
-/// a linked worktree is [`command_in`]'s.
-pub fn command(dir: &Path) -> Command {
+/// shared with it). `dir` is a project's own folder, whose git folders are found as git finds
+/// them (`own_folders`); a ticket's worktree is [`command_in`]'s. Err when git isn't run there
+/// (`refused`).
+pub fn command(dir: &Path) -> io::Result<Command> {
     command_in(dir, dir)
 }
 
-/// `git -C dir` for `dir`, the main checkout of the repository at `repo` or one of its linked
-/// worktrees, with the git folders named outright (`pinned`).
-pub fn command_in(repo: &Path, dir: &Path) -> Command {
+/// `git -C dir` for `dir`, the checkout of the project at `repo` or one of the worktrees its
+/// records name, with the git folders named outright (`pinned`) and `OVERRIDES` before the
+/// caller's arguments. Err when git isn't run there (`refused`).
+pub fn command_in(repo: &Path, dir: &Path) -> io::Result<Command> {
+    allowed(repo, dir)?;
+    let pin = pinned(repo, dir)?;
+    let mut cmd = plain();
+    cmd.arg("-C").arg(dir);
+    for setting in OVERRIDES {
+        cmd.args(["-c", setting]);
+    }
+    cmd.env("GIT_DIR", &pin.git_dir).env("GIT_COMMON_DIR", &pin.common);
+    if let Some(tree) = &pin.work_tree {
+        cmd.env("GIT_WORK_TREE", tree);
+    }
+    Ok(cmd)
+}
+
+/// `git` with nothing inherited that says where a repository is.
+fn plain() -> Command {
     let mut cmd = Command::new("git");
     // Without the locks git takes only to save work for later, as `git status` writing back the
     // index it refreshed: one stopped at quit, or at its limit, can't leave a `.lock` behind that
     // fails the next commit there, and one still running can't fail the session's commit meanwhile.
-    cmd.arg("-C").arg(dir).env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     for var in LOCATION_VARS {
         cmd.env_remove(var);
-    }
-    if let Some((git_dir, common)) = pinned(repo, dir) {
-        cmd.env("GIT_DIR", git_dir).env("GIT_COMMON_DIR", common).env("GIT_WORK_TREE", dir);
     }
     cmd
 }
 
+/// Whether git may run in `dir` of the project at `repo` at all: the one place for a rule about
+/// where taskman never runs git. There is none yet.
+fn allowed(_repo: &Path, _dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// `git -C dir args`, given up after `limit`.
 pub fn run(dir: &Path, args: &[&str], limit: Duration) -> io::Result<Output> {
-    proc::run(command(dir).args(args), limit)
+    proc::run(command(dir)?.args(args), limit)
 }
 
-/// [`run`] in `dir`, `repo`'s main checkout or one of its worktrees.
+/// [`run`] in `dir`, `repo`'s checkout or one of its worktrees.
 pub fn run_in(repo: &Path, dir: &Path, args: &[&str], limit: Duration) -> io::Result<Output> {
-    proc::run(command_in(repo, dir).args(args), limit)
+    proc::run(command_in(repo, dir)?.args(args), limit)
 }
 
-/// The git folder and the common git folder for `dir`, when `repo` is a repository whose git
-/// folder is a folder in it (`.git`): that one for the main checkout; for a linked worktree, its
-/// record in `.git/worktrees/`, found by the record's `gitdir` naming the worktree. Never read from
-/// the worktree's `.git` file or a `commondir` file: in a sandboxed session's reach, the main
-/// checkout's `.git` can hold a `commondir` it wrote, naming a folder whose configuration git would
-/// read, and run commands from (`core.fsmonitor`, `uploadpack`, `core.sshCommand`). None leaves git
-/// to find them: a repository whose `.git` is a file, or a folder that is neither.
-fn pinned(repo: &Path, dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let common = repo.join(".git");
-    if !common.is_dir() {
+/// Whether `e` is git not having been run at all (`command_in`'s refusal), rather than a git
+/// that couldn't start or took too long.
+pub fn refused(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Why a git call gave no output, as a reply shows it: a refusal is a sentence of its own.
+pub fn why(e: &io::Error) -> String {
+    if refused(e) { e.to_string() } else { format!("could not run git: {e}") }
+}
+
+/// The error for git not being run in `dir`, saying `why`.
+fn refusal(dir: &Path, why: &str) -> io::Error {
+    let text = format!("git isn't run in {}: {why}", untrusted::path(dir));
+    io::Error::new(io::ErrorKind::PermissionDenied, text)
+}
+
+/// The folders one git call is given.
+#[derive(Debug, Clone, PartialEq)]
+struct Pin {
+    git_dir: PathBuf,
+    common: PathBuf,
+    /// None in a repository with no checkout of its own (a bare one).
+    work_tree: Option<PathBuf>,
+}
+
+fn absolute(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The git folders of the checkout at `repo` itself, a project's own, found as git finds them.
+/// `.git` when that's a folder; a `commondir` in it is never followed, since a real one has none,
+/// and a session that can write the git folder could add one naming a folder whose configuration
+/// git would read and run commands from (`uploadpack`, `core.sshCommand`). When `.git` is a file
+/// (a checkout made with `--separate-git-dir`, a submodule's, a linked worktree used as a
+/// project), the folder it names and that folder's `commondir`: the pointer is the user's own,
+/// and there is no other record of where such a repository is. A folder that is itself a git
+/// folder (a bare repository, which worktrees are still made from) has no checkout.
+fn own_folders(repo: &Path) -> io::Result<Pin> {
+    let repo = absolute(repo);
+    let dot = repo.join(".git");
+    if dot.is_dir() {
+        return Ok(Pin { git_dir: dot.clone(), common: dot, work_tree: Some(repo) });
+    }
+    if let Some(named) = named_in(&dot, "gitdir: ") {
+        let git_dir = repo.join(named);
+        let common = match named_in(&git_dir.join("commondir"), "") {
+            Some(common) => git_dir.join(common),
+            None => git_dir.clone(),
+        };
+        return Ok(Pin { git_dir, common, work_tree: Some(repo) });
+    }
+    if is_git_dir(&repo) {
+        return Ok(Pin { git_dir: repo.clone(), common: repo, work_tree: None });
+    }
+    Err(refusal(&repo, "it isn't a git repository"))
+}
+
+/// Whether `dir` is a git folder itself, by what git looks for in one.
+fn is_git_dir(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+/// The path a small file names on its first line, after `prefix`: a `.git` file's `gitdir: `, a
+/// worktree record's `gitdir` or `commondir`. None for anything but a regular file that names
+/// one; opened without waiting, so a named pipe put in its place holds nothing up.
+fn named_in(file: &Path, prefix: &str) -> Option<PathBuf> {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(file).ok()?;
+    if !f.metadata().ok()?.is_file() {
         return None;
     }
+    let mut bytes = Vec::new();
+    f.take(8192).read_to_end(&mut bytes).ok()?;
+    let line = bytes.split(|&b| b == b'\n').next()?;
+    let line = line.strip_prefix(prefix.as_bytes())?.trim_ascii_end();
+    (!line.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(line.to_vec())))
+}
+
+/// The linked worktrees the git folder `common` records: for each, the folder its record names,
+/// resolved, and the record, which is that worktree's git folder. In the records' own order by
+/// name, so two that claim one folder always give the same one.
+fn records(common: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else { return Vec::new() };
+    let mut records: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    records.sort();
+    let named = |record: PathBuf| {
+        let git_file = record.join(named_in(&record.join("gitdir"), "")?);
+        Some((std::fs::canonicalize(git_file.parent()?).ok()?, record))
+    };
+    records.into_iter().filter_map(named).collect()
+}
+
+/// The folders git is given for `dir`: the project's own (`own_folders`) when `dir` is the
+/// project's folder `repo`; for a linked worktree, its record in the repository's `worktrees/`,
+/// found by the record's `gitdir` naming the worktree. Never from the worktree's own `.git` file,
+/// which is in its session's reach: a worktree no record names gets no git at all, rather than
+/// whichever repository that file points at.
+fn pinned(repo: &Path, dir: &Path) -> io::Result<Pin> {
+    let own = own_folders(repo)?;
     let real = |p: &Path| std::fs::canonicalize(p).ok();
-    let here = real(dir)?;
-    if real(repo).as_ref() == Some(&here) {
-        return Some((common.clone(), common));
+    let Some(here) = real(dir) else { return Err(refusal(dir, "the folder is gone")) };
+    let pin = if real(repo).as_ref() == Some(&here) {
+        own
+    } else {
+        let recorded = records(&own.common).into_iter().find(|(root, _)| *root == here);
+        let Some((_, record)) = recorded else {
+            let why = format!(
+                "{} has no worktree record that names it. If the folder was moved, run git worktree repair in it; otherwise close the ticket and add it again",
+                untrusted::path(repo)
+            );
+            return Err(refusal(dir, &why));
+        };
+        Pin { git_dir: record, common: own.common, work_tree: Some(absolute(dir)) }
+    };
+    trusted(&pin)?;
+    Ok(pin)
+}
+
+/// Whether `path` belongs to the user taskman runs as, by git's own rule for a repository it
+/// finds: for root, root's files and those of the user who ran sudo.
+fn ours(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    if tests::OTHER_OWNER.get().is_some() {
+        return false;
     }
-    let records = std::fs::read_dir(common.join("worktrees")).ok()?;
-    records.flatten().map(|e| e.path()).find_map(|record| {
-        let named = std::fs::read_to_string(record.join("gitdir")).ok()?;
-        let named = record.join(named.trim());
-        (real(named.parent()?)? == here).then(|| (record, common.clone()))
-    })
+    let Ok(owner) = std::fs::metadata(path).map(|m| m.uid()) else { return false };
+    // SAFETY: takes nothing and can't fail.
+    let me = unsafe { libc::geteuid() };
+    if me != 0 {
+        return owner == me;
+    }
+    let sudo = std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse::<u32>().ok());
+    owner == 0 || sudo == Some(owner)
+}
+
+/// git asks who owns a repository before it trusts one it finds (`safe.directory`), and doesn't
+/// ask when the folders are named for it, as they are here. So where the folders aren't the
+/// user's own, git is asked first with nothing named: it must agree to run there, and find the
+/// folders the call is about to name. `rev-parse` runs nothing a configuration names.
+fn trusted(pin: &Pin) -> io::Result<()> {
+    let at = pin.work_tree.as_deref().unwrap_or(&pin.git_dir);
+    // What git looks at: the checkout, its `.git` and the git folder.
+    let dot = at.join(".git");
+    let dot = dot.symlink_metadata().is_ok().then_some(dot.as_path());
+    if [Some(at), dot, Some(pin.git_dir.as_path())].into_iter().flatten().all(ours) {
+        return Ok(());
+    }
+    let mut ask = plain();
+    ask.arg("-C").arg(at).args(["rev-parse", "--path-format=absolute", "--git-dir"]);
+    ask.arg("--git-common-dir");
+    #[cfg(test)]
+    if tests::OTHER_OWNER.get() == Some(true) {
+        ask.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        ask.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    let out = proc::run(&mut ask, ASK_LIMIT)?;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        let said = said.lines().next().unwrap_or("it gave no reason");
+        let said = untrusted::line(said.trim_start_matches("fatal: "));
+        let why = format!("the folder isn't yours, and git won't run there ({said})");
+        return Err(refusal(at, &why));
+    }
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let found = String::from_utf8_lossy(&out.stdout);
+    let found: Vec<Option<PathBuf>> = found.lines().map(|l| real(Path::new(l))).collect();
+    if found == [real(&pin.git_dir), real(&pin.common)] && found.iter().all(Option::is_some) {
+        return Ok(());
+    }
+    let why =
+        "the folder isn't yours, and its `.git` leads somewhere its repository's records don't";
+    Err(refusal(at, why))
+}
+
+/// The checkout of the project at `repo` that holds `path`: the project's own folder, or the
+/// deepest of the worktrees its records name. None when none does, or `repo` is no repository.
+/// How a command learns which project the folder it's run from belongs to without asking git
+/// there, where the answer would come from that folder's own `.git` file.
+pub fn checkout_holding(repo: &Path, path: &Path) -> Option<PathBuf> {
+    let own = own_folders(repo).ok()?;
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let here = real(path)?;
+    let main = own.work_tree.as_deref().and_then(real);
+    let linked = records(&own.common).into_iter().map(|(root, _)| root);
+    let holding = main.into_iter().chain(linked).filter(|root| here.starts_with(root));
+    holding.max_by_key(|root| root.components().count())
+}
+
+/// The folder git would take `path` to be in a repository at: the nearest one at or above it that
+/// has a `.git`, or is itself a git folder. Read from the folders, running nothing. For a folder
+/// that is no project's yet (`github::main_checkout`); a command run in a session's folder goes
+/// by [`checkout_holding`] instead.
+pub fn top_of(path: &Path) -> Option<PathBuf> {
+    let path = absolute(path);
+    let top = path.ancestors().find(|a| a.join(".git").symlink_metadata().is_ok() || is_git_dir(a));
+    top.map(Path::to_path_buf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Set, the folders this thread runs git in count as another user's (`ours`). True also
+        /// has git assume so when it's asked (`trusted`), as git's own tests do, whatever the
+        /// machine's `safe.directory` says.
+        pub(super) static OTHER_OWNER: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    const LIMIT: Duration = Duration::from_secs(60);
+    const ID: &str = "-c user.name=t -c user.email=t@example.com";
+
+    /// A folder of the test's own, resolved, as git reports paths.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = crate::store::scratch::dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    fn sh(dir: &Path, script: &str) {
+        let o = Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
+        assert!(o.status.success(), "{script}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    /// What a git call printed, which must have worked.
+    fn out(o: io::Result<Output>) -> String {
+        let o = o.unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// A repository `acme` with one commit and a worktree `acme-eng-1` beside it, in a folder of
+    /// the test's own: that folder, the repository and the worktree.
+    fn with_worktree(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = scratch(name);
+        let script = format!(
+            "git init -q -b main acme && cd acme && echo a > f && git add f && \
+             git {ID} commit -q -m one && git worktree add -q -b eng-1 ../acme-eng-1"
+        );
+        sh(&root, &script);
+        (root.clone(), root.join("acme"), root.join("acme-eng-1"))
+    }
+
+    const BRANCH: [&str; 3] = ["symbolic-ref", "--short", "HEAD"];
+
+    /// A project's own folders are found as git finds them, whatever its layout, and a worktree
+    /// made from it is then found in its records.
+    #[test]
+    fn a_projects_own_git_folders_are_found_in_every_layout() {
+        let root = scratch("git-layouts");
+        let script = format!(
+            "git init -q -b main plain && git -C plain {ID} commit -q --allow-empty -m one && \
+             git init -q -b main --separate-git-dir=\"$PWD/apart.git\" apart && \
+             git -C apart {ID} commit -q --allow-empty -m one && \
+             git -C plain worktree add -q -b side \"$PWD/linked\" && \
+             git clone -q --bare plain bare.git"
+        );
+        sh(&root, &script);
+        for (name, branch) in [("plain", "main"), ("apart", "main"), ("linked", "side")] {
+            let repo = root.join(name);
+            assert_eq!(out(run(&repo, &BRANCH, LIMIT)), branch, "{name}");
+            assert_eq!(out(run(&repo, &["status", "--porcelain"], LIMIT)), "", "{name}");
+            let made = root.join(format!("{name}-eng-1"));
+            let new = format!("{name}-eng-1");
+            let add = ["worktree", "add", "-q", "-b", &new, made.to_str().unwrap()];
+            out(run(&repo, &add, LIMIT));
+            assert_eq!(out(run_in(&repo, &made, &BRANCH, LIMIT)), new, "{name}");
+            assert_eq!(checkout_holding(&repo, &made), Some(made.clone()), "{name}");
+        }
+        // A bare repository has no checkout, and worktrees are still made from it.
+        let bare = root.join("bare.git");
+        assert_eq!(out(run(&bare, &["rev-parse", "--is-bare-repository"], LIMIT)), "true");
+        let made = root.join("bare-eng-1");
+        let add = ["worktree", "add", "-q", "-b", "bare-eng-1", made.to_str().unwrap()];
+        out(run(&bare, &add, LIMIT));
+        assert_eq!(out(run_in(&bare, &made, &BRANCH, LIMIT)), "bare-eng-1");
+        // A folder with no repository gets no git.
+        let none = root.join("none");
+        std::fs::create_dir_all(&none).unwrap();
+        let e = run(&none, &["status"], LIMIT).unwrap_err();
+        assert!(refused(&e) && e.to_string().ends_with("it isn't a git repository"), "{e}");
+    }
+
+    /// A ticket's worktree is found in its repository's records. Its own `.git` file, which its
+    /// session can write, names a folder whose configuration git would run a command from.
+    #[test]
+    fn a_worktrees_own_git_file_decides_nothing() {
+        let (root, repo, wt) = with_worktree("git-pointer");
+        trap::point(&wt, &root);
+        assert_eq!(out(run_in(&repo, &wt, &BRANCH, LIMIT)), "eng-1");
+        out(run_in(&repo, &wt, &["status", "--porcelain"], LIMIT));
+        assert!(trap::sprung(&root).is_empty(), "{:?}", trap::sprung(&root));
+        // Git left to find the folder follows the file, and runs the command.
+        trap::spring(&wt);
+        assert_eq!(trap::sprung(&root), ["ran-pointed-fsmonitor"]);
+    }
+
+    #[test]
+    fn a_worktree_no_record_names_gets_no_git() {
+        let (root, repo, wt) = with_worktree("git-unrecorded");
+        // Its record names another folder now, while its own `.git` file still leads there.
+        let record = repo.join(".git/worktrees/acme-eng-1");
+        let elsewhere = format!("{}\n", root.join("elsewhere/.git").display());
+        std::fs::write(record.join("gitdir"), elsewhere).unwrap();
+        let e = command_in(&repo, &wt).unwrap_err();
+        let text = e.to_string();
+        assert!(refused(&e), "{text}");
+        assert!(text.starts_with("git isn't run in "), "{text}");
+        assert!(text.contains("acme has no worktree record that names it"), "{text}");
+        // A refusal is shown as it is; anything else as git not having run.
+        assert_eq!(why(&e), text);
+        assert_eq!(why(&io::Error::other("no such program")), "could not run git: no such program");
+        assert!(refused(&run_in(&repo, &wt, &["status"], LIMIT).unwrap_err()));
+        assert_eq!(checkout_holding(&repo, &wt), None);
+        // Nor does a folder that's gone, or one that was never the repository's.
+        for dir in [root.join("gone"), root.clone()] {
+            assert!(refused(&command_in(&repo, &dir).unwrap_err()), "{}", dir.display());
+        }
+        // The project's own checkout is as it was.
+        assert_eq!(out(run(&repo, &BRANCH, LIMIT)), "main");
+    }
+
+    /// Once `extensions.worktreeConfig` is on, git reads a `config.worktree` from the git folder
+    /// it's given, the main checkout's or a worktree's record. taskman's own calls run neither
+    /// helper it names for them.
+    #[test]
+    fn a_config_worktree_runs_no_helper_of_taskmans_calls() {
+        let (root, repo, wt) = with_worktree("git-config-worktree");
+        let signed = trap::signed_commit(&wt);
+        trap::worktree_config(&repo, &repo.join(".git"), &root, "main");
+        trap::worktree_config(&repo, &repo.join(".git/worktrees/acme-eng-1"), &root, "linked");
+        let log = ["log", "--format=%x00%H", "--name-only", "-z", "-1", signed.as_str()];
+        for dir in [&repo, &wt] {
+            sh(dir, "touch f");
+            out(run_in(&repo, dir, &["status", "--porcelain"], LIMIT));
+            out(run_in(&repo, dir, &["ls-files", "-z", "-v", "-s"], LIMIT));
+            out(run_in(&repo, dir, &log, LIMIT));
+        }
+        assert!(trap::sprung(&root).is_empty(), "{:?}", trap::sprung(&root));
+        // Git as a user runs it does run them.
+        trap::spring(&repo);
+        trap::spring(&wt);
+        let plain = Command::new("git").arg("-C").arg(&wt).args(log).output().unwrap();
+        assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
+        let ran = trap::sprung(&root);
+        assert_eq!(ran, ["ran-linked-fsmonitor", "ran-linked-gpg", "ran-main-fsmonitor"]);
+    }
+
+    /// Naming git's folders skips its question of who owns the repository, so taskman asks it.
+    #[test]
+    fn folders_that_arent_the_users_need_gits_own_yes() {
+        let (root, repo, wt) = with_worktree("git-owner");
+        // Another user's, by git's own reckoning: it refuses, so taskman's call does.
+        OTHER_OWNER.set(Some(true));
+        let e = run_in(&repo, &wt, &["status"], LIMIT).unwrap_err();
+        assert!(refused(&e), "{e}");
+        assert!(e.to_string().contains("git won't run there (detected dubious ownership"), "{e}");
+        assert!(refused(&run(&repo, &["status"], LIMIT).unwrap_err()));
+        // Where git agrees, as with a `safe.directory` of the user's, the call goes ahead.
+        OTHER_OWNER.set(Some(false));
+        assert_eq!(out(run_in(&repo, &wt, &BRANCH, LIMIT)), "eng-1");
+        assert_eq!(out(run(&repo, &BRANCH, LIMIT)), "main");
+        // But not when the worktree's own `.git` leads git somewhere its records don't; asking
+        // ran nothing.
+        trap::point(&wt, &root);
+        let e = run_in(&repo, &wt, &["status"], LIMIT).unwrap_err();
+        assert!(refused(&e) && e.to_string().contains("leads somewhere"), "{e}");
+        assert!(trap::sprung(&root).is_empty(), "{:?}", trap::sprung(&root));
+        OTHER_OWNER.set(None);
+    }
+
+    #[test]
+    fn finds_the_checkout_a_folder_is_in_without_asking_git_there() {
+        let (root, repo, wt) = with_worktree("git-holding");
+        let deep = wt.join("src/deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        // A worktree inside the checkout is its own, not the checkout's.
+        sh(&repo, "git worktree add -q -b eng-2 .claude/worktrees/eng-2");
+        let inside = repo.join(".claude/worktrees/eng-2");
+        assert_eq!(checkout_holding(&repo, &repo.join("docs")), Some(repo.clone()));
+        assert_eq!(checkout_holding(&repo, &deep), Some(wt.clone()));
+        assert_eq!(checkout_holding(&repo, &inside), Some(inside.clone()));
+        assert_eq!(checkout_holding(&repo, &root), None);
+        assert_eq!(checkout_holding(&root, &repo), None);
+        // The worktree's own `.git` file has no say in it.
+        trap::point(&wt, &root);
+        assert_eq!(checkout_holding(&repo, &deep), Some(wt.clone()));
+        // For a folder that is no project's yet: the nearest with a `.git`, or a git folder.
+        assert_eq!(top_of(&repo.join("docs")), Some(repo.clone()));
+        assert_eq!(top_of(&deep), Some(wt.clone()));
+        assert_eq!(top_of(&repo.join(".git/objects")), Some(repo.join(".git")));
+    }
+
+    /// Git inherits where a repository is from variables taskman may have been started with; its
+    /// own calls name their folders instead, so a stray `GIT_DIR` points them nowhere else.
+    #[test]
+    fn names_its_folders_and_inherits_none() {
+        let (_, repo, wt) = with_worktree("git-env");
+        let cmd = command_in(&repo, &wt).unwrap();
+        let get = |name: &str| {
+            let var = cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name));
+            var.map(|(_, v)| v.map(PathBuf::from))
+        };
+        assert_eq!(get("GIT_DIR"), Some(Some(repo.join(".git/worktrees/acme-eng-1"))));
+        assert_eq!(get("GIT_COMMON_DIR"), Some(Some(repo.join(".git"))));
+        assert_eq!(get("GIT_WORK_TREE"), Some(Some(wt.clone())));
+        for var in ["GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"] {
+            assert_eq!(get(var), Some(None), "{var} inherited");
+        }
+        // Before whatever the caller adds, so no configuration file has the last word on them.
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[2..], ["-c", "core.fsmonitor=false", "-c", "log.showSignature=false"]);
+    }
 
     /// `git status` refreshes the index and, left to itself, writes it back under `index.lock`:
     /// one stopped there leaves the lock, which fails the session's next commit. taskman's git
@@ -141,11 +568,10 @@ pub(crate) mod trap {
         assert!(o.status.success(), "{script}: {}", String::from_utf8_lossy(&o.stderr));
     }
 
-    /// Points the git folder of the repository at `repo` (its main checkout's `.git`) at a common
-    /// folder made beside it, as a sandboxed session can by writing `.git/commondir`: the same
-    /// objects and refs, with a configuration whose file monitor, remote and ssh command each
-    /// leave a mark in `marks`. Git that follows the pointer runs them.
-    pub fn redirect(repo: &Path, marks: &Path) {
+    /// A common git folder made beside the repository at `repo`: the same objects and refs, with a
+    /// configuration whose file monitor, clean filter (`trap`), remote and ssh command each leave
+    /// a mark in `marks`. Git that takes it for the repository's runs them.
+    fn fake_common(repo: &Path, marks: &Path) -> std::path::PathBuf {
         let (git, marks) = (repo.join(".git"), marks.display());
         let fake = repo.with_extension("fake-common");
         std::fs::create_dir_all(&fake).unwrap();
@@ -166,12 +592,29 @@ pub(crate) mod trap {
             "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\
              \tfsmonitor = \"touch '{marks}/ran-redirected-fsmonitor'; false\"\n\
              \tsshCommand = \"touch '{marks}/ran-redirected-ssh'; ssh\"\n\
+             [filter \"trap\"]\n\tclean = \"touch '{marks}/ran-redirected-filter'; cat\"\n\
              [remote \"origin\"]\n\turl = {origin}\n\
              \tfetch = +refs/heads/*:refs/remotes/origin/*\n\
              \tuploadpack = touch '{marks}/ran-redirected-upload-pack'; git-upload-pack\n"
         );
         std::fs::write(fake.join("config"), config).unwrap();
-        std::fs::write(git.join("commondir"), format!("{}\n", fake.display())).unwrap();
+        fake
+    }
+
+    /// Points the git folder of the repository at `repo` (its main checkout's `.git`) at a common
+    /// folder made beside it (`fake_common`), as a session that can write that folder can by
+    /// writing `.git/commondir`. Git that follows the pointer runs its commands.
+    pub fn redirect(repo: &Path, marks: &Path) {
+        let fake = fake_common(repo, marks);
+        std::fs::write(repo.join(".git/commondir"), format!("{}\n", fake.display())).unwrap();
+    }
+
+    /// As [`redirect`], for the record of the worktree `name` of the repository at `repo`: its
+    /// `commondir`, which git run in that worktree follows.
+    pub fn redirect_record(repo: &Path, name: &str, marks: &Path) {
+        let fake = fake_common(repo, marks);
+        let record = repo.join(".git/worktrees").join(name);
+        std::fs::write(record.join("commondir"), format!("{}\n", fake.display())).unwrap();
     }
 
     /// Runs git in the main checkout at `repo` as a user would, following its pointer files:
@@ -180,6 +623,72 @@ pub(crate) mod trap {
         for args in [&["status", "--porcelain"][..], &["fetch", "--quiet", "origin"]] {
             let _ = Command::new("git").arg("-C").arg(repo).args(args).output();
         }
+    }
+
+    /// Rewrites the `.git` file of the worktree at `worktree`, as its session can, to name the git
+    /// folder of a repository made in `marks`, whose configuration has a file monitor that leaves
+    /// a mark there. Git that goes by the file runs it on `status`.
+    pub fn point(worktree: &Path, marks: &Path) {
+        let script = format!(
+            "git init -q pointed && git -C pointed -c user.name=t -c user.email=t@example.com \
+             commit -q --allow-empty -m other && git -C pointed config core.fsmonitor \
+             \"touch '{}/ran-pointed-fsmonitor'; false\"",
+            marks.display()
+        );
+        let o = Command::new("sh").arg("-c").arg(&script).current_dir(marks).output().unwrap();
+        assert!(o.status.success(), "{script}: {}", String::from_utf8_lossy(&o.stderr));
+        let pointer = format!("gitdir: {}\n", marks.join("pointed/.git").display());
+        std::fs::write(worktree.join(".git"), pointer).unwrap();
+    }
+
+    /// Turns `extensions.worktreeConfig` on in the repository at `repo` and writes a
+    /// `config.worktree` into `git_dir`, its own git folder or a worktree's record: a file monitor
+    /// and a signature checker, each leaving a mark named after `name` in `marks`.
+    pub fn worktree_config(repo: &Path, git_dir: &Path, marks: &Path, name: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let on = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "extensions.worktreeConfig", "true"])
+            .output()
+            .unwrap();
+        assert!(on.status.success(), "{}", String::from_utf8_lossy(&on.stderr));
+        let marks = marks.display();
+        let gpg = git_dir.join("trap-gpg");
+        std::fs::write(&gpg, format!("#!/bin/sh\ntouch '{marks}/ran-{name}-gpg'\nexit 1\n"))
+            .unwrap();
+        std::fs::set_permissions(&gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = format!(
+            "[core]\n\tfsmonitor = \"touch '{marks}/ran-{name}-fsmonitor'; false\"\n\
+             [log]\n\tshowSignature = true\n[gpg]\n\tprogram = {}\n",
+            gpg.display()
+        );
+        std::fs::write(git_dir.join("config.worktree"), config).unwrap();
+    }
+
+    /// Writes a commit on top of the one checked out in `dir` that carries a signature, so a
+    /// `log` told to check signatures has one to run its checker on. Its id.
+    pub fn signed_commit(dir: &Path) -> String {
+        use std::io::Write;
+        use std::process::Stdio;
+        let git = |args: &[&str], input: &str| {
+            let mut git = Command::new("git");
+            git.arg("-C").arg(dir).args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut child = git.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            let o = child.wait_with_output().unwrap();
+            assert!(o.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let tree = git(&["rev-parse", "HEAD^{tree}"], "");
+        let parent = git(&["rev-parse", "HEAD"], "");
+        let who = "t <t@example.com> 1 +0000";
+        let commit = format!(
+            "tree {tree}\nparent {parent}\nauthor {who}\ncommitter {who}\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n\
+             \x20-----END PGP SIGNATURE-----\n\nsigned\n"
+        );
+        git(&["hash-object", "-t", "commit", "-w", "--stdin"], &commit)
     }
 
     /// Which of the planted commands ran, by the marks they left in `marks`.
