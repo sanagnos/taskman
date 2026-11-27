@@ -934,6 +934,29 @@ mod tests {
         repo
     }
 
+    /// A turn's end runs git in the session's folder, outside any sandbox the session is in. None
+    /// of those calls looks inside a repository nested there, whose own configuration names
+    /// commands for git to run and is the session's to write (`worktree::STATUS`).
+    #[test]
+    fn a_turns_git_calls_never_look_inside_a_nested_repository() {
+        let dir = crate::store::scratch::dir().join("hook-nested");
+        let repo = cloned(&dir);
+        let status = scratch_status("hook-nested-status");
+        let on_origin = turn_on_origin(&status, &repo, &|| {
+            crate::git::trap::plant(&repo.join("nested"), &dir);
+            git_in(&repo, &["add", "nested"]);
+            git_in(&repo, &["commit", "-q", "-m", "nested"]);
+            git_in(&repo, &["push", "-q", "origin", "eng-52"]);
+        });
+        let turn = &turns(&status)[0];
+        assert!(on_origin && turn.commits.len() == 1, "{turn:?}");
+        assert_eq!(turn.files, ["nested"]);
+        assert_eq!(crate::git::trap::sprung(&dir), [] as [&str; 0]);
+        // The trap was live: a status that looks inside runs both commands.
+        crate::git::trap::spring(&repo);
+        assert_eq!(crate::git::trap::sprung(&dir), ["ran-filter", "ran-fsmonitor"]);
+    }
+
     /// A turn in `repo` that began a few seconds ago, for what `run` does in it to count as after
     /// its start, as a second is all the reflog tells apart. Says whether it came out on origin.
     fn turn_on_origin(status: &Path, repo: &Path, run: &dyn Fn()) -> bool {

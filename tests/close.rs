@@ -760,24 +760,20 @@ fn ended(pid: libc::pid_t) -> bool {
 }
 
 /// A quit that can't wait for a removal (a second SIGTERM) stops the git checking the worktree
-/// part-way, and leaves no lock behind: the next commit there works.
+/// part-way, and leaves no lock behind: the next commit there works. (That the check's git takes
+/// no lock to begin with is `git::tests`'.)
 #[test]
 fn a_quit_during_a_removal_leaves_no_git_lock() {
     let dir = scratch_dir("close-quit-locked").canonicalize().unwrap();
-    // A submodule whose clean filter waits once `dir/slow` exists: `git status` in the worktree
-    // checks the submodule, whose file looks changed, while it holds the worktree's index.
-    sh(
-        &dir,
-        "git init -q -b main sub && cd sub && echo a > f && echo 'f filter=slow' > .gitattributes \
-         && git add -A && git commit -q -m sub",
-    );
     let repo = acme(&dir);
     let wt = dir.join("wt-ENG-15");
+    // A file whose clean filter, in the repository's own configuration, waits once `dir/slow`
+    // exists: `git status` in the worktree runs it for the file once it looks changed. Not a
+    // submodule's filter: the check never has git look inside one.
     sh(
         &repo,
-        "git -c protocol.file.allow=always submodule -q add ../sub sub && git commit -q -m sub \
-         && git push -q origin main && git worktree add -q -b ENG-15 ../wt-ENG-15 origin/main \
-         && cd ../wt-ENG-15 && git -c protocol.file.allow=always submodule -q update --init",
+        "echo a > f && echo 'f filter=slow' > .gitattributes && git add -A && git commit -q -m f \
+         && git push -q origin main && git worktree add -q -b ENG-15 ../wt-ENG-15 origin/main",
     );
     let filter = format!(
         "if [ -e '{d}/slow' ]; then echo $$ > '{d}/filtering'; sleep 60; fi; cat",
@@ -785,7 +781,7 @@ fn a_quit_during_a_removal_leaves_no_git_lock() {
     );
     let set = Command::new("git")
         .args(["config", "filter.slow.clean", &filter])
-        .current_dir(wt.join("sub"))
+        .current_dir(&repo)
         .status()
         .unwrap();
     assert!(set.success());
@@ -809,7 +805,7 @@ fn a_quit_during_a_removal_leaves_no_git_lock() {
 
     tui.step("close ENG-15, its removal check held up in git status");
     std::fs::write(dir.join("slow"), "").unwrap();
-    sh(&wt, "touch sub/f");
+    sh(&wt, "touch f");
     let mut closer = taskman(&dir)
         .args(["close", "ENG-15"])
         .current_dir(&repo)

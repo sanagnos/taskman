@@ -2172,6 +2172,42 @@ mod tests {
         assert!(found.weighed.contains(&(40, PrState::Closed)), "{:?}", found.weighed);
     }
 
+    /// What this module asks git in a session's folder (its remotes, gh's default among them, its
+    /// branch, its worktrees) never has git look inside a repository nested there, whose own
+    /// configuration names commands for git to run (`worktree::STATUS`).
+    #[test]
+    fn reading_a_folders_remotes_never_looks_inside_a_nested_repository() {
+        let root =
+            std::env::temp_dir().join(format!("taskman-github-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let sh = |dir: &Path, cmd: &str| {
+            let o = Command::new("sh").arg("-c").arg(cmd).current_dir(dir).output().unwrap();
+            assert!(o.status.success(), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        sh(
+            &root,
+            "git init -q -b main acme && cd acme && \
+             git remote add origin git@github.com:acme/web.git",
+        );
+        let repo = root.join("acme");
+        crate::git::trap::plant(&repo.join("nested"), &root);
+        sh(
+            &repo,
+            "git add nested 2>/dev/null && \
+             git -c user.name=t -c user.email=t@example.com commit -q -m nested",
+        );
+        assert_eq!(default_repo(&repo).map(|r| r.name), Some("acme/web".into()));
+        assert_eq!(folder_hosts(&repo), Some(vec!["github.com".to_string()]));
+        assert!(branch_exists(&repo, "main"));
+        assert_eq!(worktrees(&repo).map(|w| w.len()), Some(1));
+        assert_eq!(crate::git::trap::sprung(&root), [] as [&str; 0]);
+        // The trap was live: a status that looks inside runs both commands.
+        crate::git::trap::spring(&repo);
+        assert_eq!(crate::git::trap::sprung(&root), ["ran-filter", "ran-fsmonitor"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn flags_a_branch_that_is_gone() {
         let root = std::env::temp_dir().join(format!("taskman-github-gone-{}", std::process::id()));
