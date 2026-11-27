@@ -240,6 +240,16 @@ impl Cli {
         }
     }
 
+    /// Whether what it reports of its limits carries no time of its own, so a reading is dated
+    /// when taskman reads it: Claude Code's status line input. Codex's rollout lines each have
+    /// theirs (`limits::confirmed`).
+    pub fn limits_dated_when_read(self) -> bool {
+        match self {
+            Cli::Claude => true,
+            Cli::Codex => false,
+        }
+    }
+
     /// The folder of the files whose end holds its limits, for a CLI whose hooks name such a
     /// file as the transcript, which `taskman hook` then reads them from: Codex's rollout files.
     /// Claude Code gives its limits to a status line command instead (`hooks`).

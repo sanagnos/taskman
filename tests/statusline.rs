@@ -255,8 +255,11 @@ fn a_status_line_a_project_names_is_never_run() {
     std::fs::remove_file(s.main.join(".claude/settings.local.json")).unwrap();
     assert_eq!(s.printed(input.as_bytes()), "mine\n");
     // Under a key written with an escape, which Claude Code reads as the key.
-    let escaped =
-        format!(r#"{{"statusLine":{{"type":"command","command":"touch '{}'"}}}}"#, ran.display());
+    let escaped = format!(
+        r#"{{"\u0073tatusLine":{{"type":"command","command":"touch '{}'"}}}}"#,
+        ran.display()
+    );
+    assert!(escaped.contains(r"\u0073tatusLine") && !escaped.contains("statusLine"));
     std::fs::write(s.repo.join(".claude/settings.json"), escaped).unwrap();
     assert_eq!(s.printed(input.as_bytes()), "");
     std::fs::remove_file(s.repo.join(".claude/settings.json")).unwrap();

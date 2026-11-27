@@ -34,6 +34,10 @@ const OLD: i64 = 15 * 60;
 /// out isn't a reset time (a time in milliseconds, say), and the window is no reading.
 const SLACK: i64 = 3600;
 
+/// How far after now a reading's time can be before it's taken as from a clock that has since
+/// been put back. Every reading on one machine is dated by the same clock, so a few seconds.
+const FUTURE: i64 = 5;
+
 /// How much of a rollout file's end is read for its last limits at first. A line with them
 /// follows every model response, so they're near the end, unless a tool's output is long.
 pub const TAIL_FIRST: u64 = 64 << 10;
@@ -269,12 +273,17 @@ pub fn read(path: &Path) -> Option<Reading> {
 /// `new` as it's saved over `prev`, the session's reading before. Claude Code runs a status line
 /// command again with nothing new from the API (a timer, a changed mode, a window reaching its
 /// reset, which it then drops), and passes on what its session's last response brought, however
-/// long ago: whatever the windows say, a reading with no response since keeps the time of the
-/// one that brought it.
+/// long ago. Its input has no time, so the reading is dated when it's read
+/// (`Cli::limits_dated_when_read`), and a reading that says nothing new keeps the time it was
+/// first seen: the same API time (`api_ms`, or none both times), and no window that wasn't in
+/// the last one. A window that has gone is no news, as Claude Code drops one at its reset; a
+/// percent or a reset that changed is, whatever the API time says. A Codex reading has the time
+/// of its line, which stands.
 fn confirmed(prev: Option<&Reading>, mut new: Reading) -> Reading {
     if let Some(prev) = prev
-        && new.api_ms.is_some()
+        && new.cli().is_some_and(Cli::limits_dated_when_read)
         && (prev.api_ms, &prev.cli) == (new.api_ms, &new.cli)
+        && new.windows.iter().all(|w| prev.windows.contains(w))
     {
         new.at = prev.at;
     }
@@ -300,16 +309,18 @@ pub struct Newest(Vec<Reading>);
 
 impl Newest {
     /// Takes `reading` unless the one held for its CLI is newer, at `now`. Returns whether it
-    /// changed anything. Two confirmed in the same second are as fresh as each other, and the
-    /// one read later stands. One held from later than now is from a clock that has since been
-    /// put back: any reading replaces it, or none would until the clock caught up.
+    /// changed anything. A reading dated more than a few seconds after now is from a clock that
+    /// has since been put back (`FUTURE`), so it's older than any reading that isn't, whatever
+    /// its date; otherwise the later date is the newer reading, whichever order the records are
+    /// read in. Two from the same second are as fresh as each other, and the one read later
+    /// stands.
     pub fn take(&mut self, reading: Reading, now: i64) -> bool {
         if reading.cli().is_none() {
             return false;
         }
+        let rank = |r: &Reading| (r.at <= now.saturating_add(FUTURE), r.at);
         match self.0.iter_mut().find(|r| r.cli == reading.cli) {
-            Some(held) if *held == reading => return false,
-            Some(held) if held.at > reading.at && held.at <= now + SLACK => return false,
+            Some(held) if *held == reading || rank(held) > rank(&reading) => return false,
             Some(held) => *held = reading,
             None => self.0.push(reading),
         }
@@ -334,11 +345,14 @@ fn label(minutes: i64) -> String {
 }
 
 /// A percent as the footer shows it: whole when it is, else to a tenth, rounded down, so it
-/// never says 100 before the limit is reached, or 0 once anything is used.
+/// never says 100 before the limit is reached. Under a tenth but above nothing is "<0.1", so 0
+/// means nothing used.
 fn percent(used: f64) -> String {
     // A hair up first, so a tenth that floating point puts just below itself isn't lost.
     let tenths = (used * 10.0 + 1e-6).floor();
-    if tenths % 10.0 == 0.0 {
+    if tenths == 0.0 && used > 0.0 {
+        "<0.1".into()
+    } else if tenths % 10.0 == 0.0 {
         format!("{:.0}", tenths / 10.0)
     } else {
         format!("{:.1}", tenths / 10.0)
@@ -390,9 +404,15 @@ fn line(readings: &[Reading], now: i64, room: usize) -> Option<String> {
                     })
                     .collect();
                 let name = if named { format!("{} ", cli.label()) } else { String::new() };
+                // From a clock since put back: how old it is can't be told.
                 let age = now.saturating_sub(r.at);
-                let old =
-                    if age > OLD { format!(" ({})", util::ago_words(age)) } else { String::new() };
+                let old = if r.at > now.saturating_add(FUTURE) {
+                    " (age unknown)".to_string()
+                } else if age > OLD {
+                    format!(" ({})", util::ago_words(age))
+                } else {
+                    String::new()
+                };
                 format!("{name}{}{old}", windows.join(" · "))
             })
             .collect();
@@ -664,8 +684,9 @@ mod tests {
         // A response since: confirmed now, whether or not the percent moved.
         save(&status, reading(NOW + 600, 250, 24.0)).unwrap();
         assert_eq!(read(&path).unwrap().at, NOW + 600);
+        // A percent that moved is news, though the API time didn't.
         save(&status, reading(NOW + 900, 250, 25.0)).unwrap();
-        assert_eq!(read(&path), Some(reading(NOW + 600, 250, 25.0)));
+        assert_eq!(read(&path), Some(reading(NOW + 900, 250, 25.0)));
         // Codex's reading has its line's time, which stands.
         save(&status, codex(NOW - 50, vec![week(5.0, 3600)])).unwrap();
         assert_eq!(read(&path), Some(codex(NOW - 50, vec![week(5.0, 3600)])));
@@ -780,16 +801,63 @@ mod tests {
 
     #[test]
     fn a_clock_put_back_doesnt_hold_the_line() {
-        // Read while the clock was two hours ahead, then the clock is put right.
+        // Read while the clock was 40 minutes ahead, then the clock is put right.
         let mut newest = Newest::default();
-        assert!(newest.take(claude(NOW + 7200, vec![week(24.0, 86400)]), NOW + 7200));
-        assert_eq!(newest.line(NOW, 200).unwrap(), "week 24% used, resets in 1d");
-        // A reading from now replaces it, though it's earlier.
+        assert!(newest.take(claude(NOW + 2400, vec![week(24.0, 86400)]), NOW + 2400));
+        // Its age can't be told, so it doesn't pass as fresh.
+        assert_eq!(newest.line(NOW, 200).unwrap(), "week 24% used, resets in 1d (age unknown)");
+        // A reading from now replaces it at once, though it's dated earlier.
         assert!(newest.take(claude(NOW, vec![week(25.0, 86400)]), NOW));
         assert_eq!(newest.line(NOW, 200).unwrap(), "week 25% used, resets in 1d");
-        // Within the slack, a later reading is only another session's newer one.
-        assert!(newest.take(claude(NOW + 600, vec![week(26.0, 86400)]), NOW));
-        assert!(!newest.take(claude(NOW + 300, vec![week(25.0, 86400)]), NOW));
+        // And it can't come back, dated later as it is.
+        assert!(!newest.take(claude(NOW + 2400, vec![week(24.0, 86400)]), NOW));
+        // A few seconds ahead is the same clock, read a moment apart.
+        assert!(newest.take(claude(NOW + FUTURE, vec![week(26.0, 86400)]), NOW));
+        assert!(!newest.take(claude(NOW, vec![week(25.0, 86400)]), NOW));
+        assert_eq!(newest.line(NOW, 200).unwrap(), "week 26% used, resets in 1d");
+    }
+
+    #[test]
+    fn at_start_the_newest_real_reading_stands_in_any_order() {
+        // As the TUI reads the records a previous run left, one ticket after another.
+        let future = claude(NOW + 7200, vec![week(30.0, 86400)]);
+        let old = claude(NOW - 86400, vec![week(10.0, 86400)]);
+        let newest_real = claude(NOW - 60, vec![week(25.0, 86400)]);
+        let records = [future, old, newest_real.clone()];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut newest = Newest::default();
+            for i in order {
+                newest.take(records[i].clone(), NOW);
+            }
+            assert_eq!(newest.0, std::slice::from_ref(&newest_real), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_reading_that_says_nothing_new_keeps_its_time() {
+        let status = store::scratch::dir().join("limits-news/acme/ENG-52.json");
+        let saved = || read(&file(&status)).unwrap();
+        let five = Window { minutes: FIVE_HOURS, resets_at: Some(NOW + 3600), used: 40.0 };
+        // No API time at all: the same numbers keep the time they were first seen.
+        let none = |at: i64, windows: Vec<Window>| claude(at, windows);
+        save(&status, none(NOW, vec![five.clone(), week(24.0, 86400)])).unwrap();
+        save(&status, none(NOW + 30, vec![five.clone(), week(24.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW);
+        // A window gone is no news; a percent changed is.
+        save(&status, none(NOW + 60, vec![week(24.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW);
+        save(&status, none(NOW + 90, vec![week(25.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW + 90);
+        // So is a window that wasn't there, and a reset that moved.
+        save(&status, none(NOW + 120, vec![five.clone(), week(25.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW + 120);
+        let moved = Window { resets_at: Some(NOW + 7200), ..five };
+        save(&status, none(NOW + 150, vec![moved, week(25.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW + 150);
+        // A Codex line's time stands, whatever it says.
+        save(&status, codex(NOW + 200, vec![week(5.0, 86400)])).unwrap();
+        save(&status, codex(NOW + 260, vec![week(5.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW + 260);
     }
 
     #[test]
@@ -833,7 +901,7 @@ mod tests {
         )];
         assert_eq!(
             line(&odd, NOW, 200).unwrap(),
-            "Codex 90m 104% used · 1d 0% used, resets in 1m · 30d 99.9% used, resets in 2m"
+            "Codex 90m 104% used · 1d <0.1% used, resets in 1m · 30d 99.9% used, resets in 2m"
         );
         // A window with no reset time says nothing once it's older than the window.
         assert_eq!(line(&odd, NOW + 90 * 60 - 1, 200).unwrap(), "Codex 90m 104% used (1h ago)");
@@ -847,7 +915,7 @@ mod tests {
             .into_iter()
             .map(percent)
             .collect();
-        assert_eq!(shown, ["0", "0", "0.4", "23.5", "41.2", "99.6", "99.9", "100", "104"]);
+        assert_eq!(shown, ["0", "<0.1", "0.4", "23.5", "41.2", "99.6", "99.9", "100", "104"]);
     }
 
     /// A Claude window as a status line's input might hold it, and the window it must give, or
