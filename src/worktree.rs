@@ -185,6 +185,12 @@ pub fn create(
         ));
     let mut note = None;
     let mut stacked = false;
+    // Checked again here, after the fetch, as git creates the folder: one that appeared meanwhile,
+    // or a link on the way to it, would have git check the branch out wherever the link leads. A
+    // session can write the main checkout, `.claude/worktrees/` included, where inside worktrees go.
+    if let Some(why) = not_plain(repo, folder) {
+        return Err(why);
+    }
     let out = if local {
         add(repo, &[&f, branch])
     } else if remote {
@@ -226,6 +232,26 @@ pub fn create(
         let _ = remove_unfinished(repo, folder);
     }
     Err(err)
+}
+
+/// Why a worktree can't be created at `folder` now: something is there, or a folder on the way
+/// to it inside the repository is a link. None when it can.
+fn not_plain(repo: &Path, folder: &Path) -> Option<String> {
+    if std::fs::symlink_metadata(folder).is_ok() {
+        return Some(format!(
+            "{} appeared while the worktree was being made; move it, then add the ticket again",
+            untrusted::path(folder)
+        ));
+    }
+    let linked = folder
+        .ancestors()
+        .skip(1)
+        .take_while(|a| a.starts_with(repo) && *a != repo)
+        .find(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.is_symlink()))?;
+    Some(format!(
+        "{} is a link, so the worktree would be made wherever it leads; make it a folder, or change Folder in Project settings",
+        untrusted::path(linked)
+    ))
 }
 
 /// `git worktree add` with `args`. In English, as git locks the worktree with "initializing" in
@@ -1565,6 +1591,28 @@ mod tests {
         // The trap was live all along: a status that looks inside runs both commands.
         git::trap::spring(&wt);
         assert_eq!(git::trap::sprung(&root), ["ran-filter", "ran-fsmonitor"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A session can write the main checkout, `.claude/worktrees/` included: a link there, or in
+    /// the worktree's place, is refused rather than followed by `git worktree add`.
+    #[test]
+    fn never_makes_a_worktree_through_a_link() {
+        let (root, repo) = scratch_repo("linked-folder");
+        let away = root.join("away");
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&away, repo.join(".claude/worktrees")).unwrap();
+        let inside = folder_path(INSIDE, &repo, "ENG-11");
+        let e = create(&repo, &inside, "ENG-11", None, false).unwrap_err();
+        assert!(e.contains("is a link"), "{e}");
+        assert!(std::fs::read_dir(&away).unwrap().next().is_none());
+        assert_eq!(not_plain(&repo, &folder_path(BESIDE, &repo, "ENG-12")), None);
+        // A link where the worktree goes, seen after the first check.
+        std::fs::remove_file(repo.join(".claude/worktrees")).unwrap();
+        std::fs::create_dir_all(repo.join(".claude/worktrees")).unwrap();
+        std::os::unix::fs::symlink(&away, &inside).unwrap();
+        assert!(not_plain(&repo, &inside).unwrap().contains("appeared"));
         let _ = std::fs::remove_dir_all(root);
     }
 
