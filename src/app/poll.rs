@@ -467,6 +467,15 @@ impl App {
         let mut handed_off = Vec::new();
         let mut reported = Vec::new();
         let mut waiting = Vec::new();
+        // The footer's limits as they stand, to tell whether what's read below changes them. A
+        // change that comes with time alone (a reset, a reading growing old) shows at the next
+        // frame, which comes at least once a second.
+        let now = crate::util::now();
+        let limits_before = self.limits.line(now, usize::MAX);
+        // A closed ticket's reading goes with it, as its file does.
+        let tickets: Vec<PathBuf> =
+            self.tickets.iter().map(|tv| store::status_file(&tv.t.repo, &tv.t.key)).collect();
+        self.limits.retain(|session| tickets.iter().any(|t| t == session));
         for (i, tv) in self.tickets.iter_mut().enumerate() {
             if let Some(Away::Leaving(at)) = tv.away {
                 if tv.session.as_mut().is_none_or(Session::ended) || at.elapsed() >= HAND_OFF_WAIT {
@@ -531,15 +540,13 @@ impl App {
                 tv.pr.request(true);
             }
             // The account's usage limits as this session last read them: its status line saves
-            // them, or its hooks (`limits`). The newest across sessions is the account's.
+            // them, or its hooks (`limits`). Each session's is kept, read again only when its file
+            // changes; which to show is worked out when the footer is drawn (`Readings`).
             let limits_file = limits::file(&path);
             let stamp = std::fs::metadata(&limits_file).and_then(|m| m.modified()).ok();
-            if stamp.is_some() && stamp != tv.limits_stamp {
+            if stamp != tv.limits_stamp {
                 tv.limits_stamp = stamp;
-                let now = crate::util::now();
-                if limits::read(&limits_file).is_some_and(|r| self.limits.take(r, now)) {
-                    self.dirty.store(true, Ordering::Relaxed);
-                }
+                self.limits.set(&path, limits::read(&limits_file));
             }
             // Whether Codex's reviewer or the user answers an approval request, from the screen.
             // Read only while one is held. A session running outside has no screen here, so no
@@ -640,6 +647,9 @@ impl App {
                 }
                 Claim::Conflict { .. } => {}
             }
+        }
+        if self.limits.line(now, usize::MAX) != limits_before {
+            self.dirty.store(true, Ordering::Relaxed);
         }
         changed |= self.poll_local();
         if changed {

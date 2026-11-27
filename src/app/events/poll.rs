@@ -330,19 +330,27 @@ fn the_newest_reading_of_the_usage_limits_shows_whichever_session_saved_it() {
 }
 
 #[test]
-fn a_closed_tickets_reading_goes_with_its_files_and_stays_on_screen() {
+fn a_closed_tickets_reading_goes_with_it_and_the_line_falls_back() {
     let mut app = acme_app();
+    reads(&app, "ENG-53", Cli::Claude, 23.0, 1200);
     reads(&app, "ENG-52", Cli::Claude, 24.0, 30);
     app.poll_status();
+    assert_eq!(limits_line(&app).unwrap(), "week 24% used, resets in 2d 12h");
     let t = app.tickets[index(&app, "ENG-52")].t.clone();
     let file = limits::file(&store::status_file(&t.repo, &t.key));
-    assert!(file.exists());
     // A start of the session, or of taskman, clears the status file and keeps the reading.
     remove_status_at(&store::status_file(&t.repo, &t.key));
     assert!(file.exists());
+    // Closing removes it: the footer falls back to the newest other session's, with its age.
     remove_status_files(&t);
     assert!(!file.exists());
-    // The account's limits are what they were: the line stays until a newer reading.
+    app.dirty.store(false, Ordering::Relaxed);
     app.poll_status();
-    assert_eq!(limits_line(&app).unwrap(), "week 24% used, resets in 2d 12h");
+    assert!(app.dirty.load(Ordering::Relaxed));
+    assert_eq!(limits_line(&app).unwrap(), "week 23% used, resets in 2d 12h (20m ago)");
+    // A ticket that's gone takes its reading with it, file or not.
+    let i = index(&app, "ENG-53");
+    app.tickets.remove(i);
+    app.poll_status();
+    assert_eq!(limits_line(&app), None);
 }
