@@ -8,6 +8,7 @@ use super::{App, Away, Blocked};
 use crate::background;
 use crate::coding_cli::Approver;
 use crate::events_log;
+use crate::limits;
 use crate::session::Session;
 use crate::session_ids::{self, Claim};
 use crate::status_file::{self, HookState};
@@ -436,6 +437,9 @@ pub(super) fn remove_status_files(t: &Ticket) {
     let status = store::status_file(&t.repo, &t.key);
     remove_status_at(&status);
     remove_log_at(&status);
+    // Its reading of the usage limits outlives a start of the session or of taskman, as the log
+    // does: the account's limits are the same after either.
+    let _ = std::fs::remove_file(limits::file(&status));
     if !resume::remove(&resume::owner_file(&t.repo, &t.key)).elsewhere() {
         let _ = std::fs::remove_file(store::history_file(&t.repo, &t.key));
     }
@@ -525,6 +529,16 @@ impl App {
             if gh_sig.is_some() && gh_sig != tv.gh_signal {
                 tv.gh_signal = gh_sig;
                 tv.pr.request(true);
+            }
+            // The account's usage limits as this session last read them: its status line saves
+            // them, or its hooks (`limits`). The newest across sessions is the account's.
+            let limits_file = limits::file(&path);
+            let stamp = std::fs::metadata(&limits_file).and_then(|m| m.modified()).ok();
+            if stamp.is_some() && stamp != tv.limits_stamp {
+                tv.limits_stamp = stamp;
+                if limits::read(&limits_file).is_some_and(|r| self.limits.take(r)) {
+                    self.dirty.store(true, Ordering::Relaxed);
+                }
             }
             // Whether Codex's reviewer or the user answers an approval request, from the screen.
             // Read only while one is held. A session running outside has no screen here, so no

@@ -234,6 +234,9 @@ pub struct App {
     pub toast: Option<Toast>,
     /// Every toast shown, newest first, up to `toasts::LOG_CAP`; see `prefix ~`.
     pub toast_log: toasts::Log,
+    /// Each CLI's account's usage limits, as its sessions last read them (`poll_status`), for
+    /// the footer.
+    pub limits: crate::limits::Newest,
     pub quit: bool,
     /// A file to open in the user's editor; the event loop hands it the terminal meanwhile.
     pub edit: Option<PathBuf>,
@@ -409,6 +412,7 @@ impl App {
             header_project: None,
             toast: None,
             toast_log: Default::default(),
+            limits: Default::default(),
             quit: false,
             edit: None,
             bell: false,

@@ -1,0 +1,837 @@
+//! The subscription's usage limits as the coding CLIs report them: how much of each window (five
+//! hours, a week) the account has used, and when the window resets.
+//!
+//! Neither CLI has a command that prints them. Claude Code passes them to a status line command, so
+//! its sessions start with one that saves them (`statusline`); Codex writes them with its token
+//! counts into the session's rollout file, whose end its hooks read (`hook::run`). Both leave one
+//! record beside the session's status file, and the TUI's poll shows the newest for each CLI
+//! (`App::poll_status`, `line`). See "Usage limits" in docs/design.md.
+//!
+//! Both parsers read text another program wrote: anything odd or missing gives no reading, never
+//! a wrong one. The record holds numbers and the CLI's name only: no prompt, message or path.
+
+use crate::status_file::{lenient, lenient_value, write_whole};
+use crate::store::Cli;
+use crate::util;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+/// The windows' lengths in minutes, as Codex gives them; Claude Code names its two.
+const FIVE_HOURS: i64 = 300;
+const WEEK: i64 = 10080;
+
+/// A percent used above this is no reading: both CLIs' can pass 100, by a little.
+const MOST_USED: f64 = 1000.0;
+
+/// How old a reading gets before the screen says its age: what Codex's own `/status` calls stale.
+const OLD: i64 = 15 * 60;
+
+/// How much of a rollout file's end is read for its last limits. A line with them follows every
+/// model response, so they're within a tool's output of the end.
+const TAIL: u64 = 1 << 20;
+
+/// One limit: how much of a window is used.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct Window {
+    /// The window's length: 300 for the five hours, 10080 for the week.
+    #[serde(default, deserialize_with = "lenient")]
+    pub minutes: i64,
+    /// When it resets, in seconds since the epoch, where the CLI said.
+    #[serde(default, deserialize_with = "lenient")]
+    pub resets_at: Option<i64>,
+    /// Percent used. Both CLIs report whole numbers.
+    #[serde(default, deserialize_with = "lenient")]
+    pub used: f64,
+}
+
+/// What a Codex session has used so far, from the line its limits are in. Kept for a budget to
+/// measure a session by: a point of the week is too coarse for one.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+pub struct Tokens {
+    #[serde(default, deserialize_with = "lenient")]
+    pub cached_input: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub input: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub output: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub reasoning_output: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub total: u64,
+}
+
+/// A session's latest reading of its account's limits (`<KEY>.limits` beside its status file).
+///
+/// Sessions run the installed binary, which can be newer or older than the TUI reading the file,
+/// as with status files: add fields, never rename or remove them, and every field may be missing
+/// or hold something else.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct Reading {
+    /// Claude Code's `cost.total_api_duration_ms`, which moves only when the session gets a
+    /// response: what tells a new reading from the last one repeated (`confirmed`).
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub api_ms: Option<u64>,
+    /// When a response last brought it, in seconds since the epoch.
+    #[serde(default, deserialize_with = "lenient")]
+    pub at: i64,
+    /// The CLI's label (`Cli::label`), as limits belong to its account.
+    #[serde(default, deserialize_with = "lenient")]
+    pub cli: String,
+    /// Claude Code's `cost.total_cost_usd`: what the session has used at list prices, its
+    /// subagents included. Shown nowhere yet; kept for a budget, as `Tokens` is.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<Tokens>,
+    /// Shortest first.
+    #[serde(default, deserialize_with = "lenient")]
+    pub windows: Vec<Window>,
+}
+
+impl Reading {
+    /// The CLI whose account it's of; None for a label this release doesn't know.
+    pub fn cli(&self) -> Option<Cli> {
+        Cli::ALL.into_iter().find(|c| c.label() == self.cli)
+    }
+}
+
+/// A window from what a CLI wrote: its percent under `used`, and `resets_at`. None when the
+/// percent isn't a number a limit can be.
+fn window(v: &Value, used: &str, minutes: i64) -> Option<Window> {
+    let used = v.get(used)?.as_f64().filter(|u| (0.0..=MOST_USED).contains(u))?;
+    let resets_at = v.get("resets_at").and_then(Value::as_i64).filter(|r| *r > 0);
+    (minutes > 0).then_some(Window { minutes, resets_at, used })
+}
+
+/// The limits in the input Claude Code gives a status line command, read at `now`: the input has
+/// no time of its own. None for a session with no subscription, and before a session's first
+/// response, which have no `rate_limits`.
+pub fn parse_claude(input: &str, now: i64) -> Option<Reading> {
+    let v: Value = serde_json::from_str(input).ok()?;
+    let limits = v.get("rate_limits")?;
+    // By name: a gateway's `spend_limit` counts dollars, not a share of the plan.
+    let windows: Vec<Window> = [("five_hour", FIVE_HOURS), ("seven_day", WEEK)]
+        .into_iter()
+        .filter_map(|(name, minutes)| window(limits.get(name)?, "used_percentage", minutes))
+        .collect();
+    let cost = &v["cost"];
+    (!windows.is_empty()).then(|| Reading {
+        api_ms: cost["total_api_duration_ms"].as_u64(),
+        at: now,
+        cli: Cli::Claude.label().into(),
+        cost_usd: cost["total_cost_usd"].as_f64().filter(|c| (0.0..1e9).contains(c)),
+        tokens: None,
+        windows,
+    })
+}
+
+/// The limits in the last `token_count` line of `tail`, the end of a Codex rollout file, at the
+/// time that line was written. Only the limits and the token totals are read from the line, and
+/// nothing from any other.
+///
+/// A line can carry another limit's numbers (a model's own, by `limit_id`), which say nothing of
+/// the plan's, and a session's first lines have none: both are passed over for the line before. A
+/// line of the plan's with no window is a session on an API key, which has no limits.
+pub fn parse_codex(tail: &str) -> Option<Reading> {
+    for line in tail.lines().rev() {
+        // Most lines are a tool's output or a message, and long: don't parse them.
+        if !line.contains("token_count") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let payload = &v["payload"];
+        if v["type"] != "event_msg" || payload["type"] != "token_count" {
+            continue;
+        }
+        let Some(limits) = payload["rate_limits"].as_object() else { continue };
+        match limits.get("limit_id") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(id)) if id == "codex" => {}
+            Some(_) => continue,
+        }
+        let mut windows: Vec<Window> = ["primary", "secondary"]
+            .into_iter()
+            .filter_map(|name| {
+                let w = limits.get(name)?;
+                window(w, "used_percent", w.get("window_minutes")?.as_i64()?)
+            })
+            .collect();
+        windows.sort_by_key(|w| w.minutes);
+        let at = v["timestamp"].as_str().and_then(util::parse_ts).filter(|at| *at > 0)?;
+        let total = &payload["info"]["total_token_usage"];
+        let count = |name: &str| total[name].as_u64().unwrap_or(0);
+        let tokens = total.is_object().then(|| Tokens {
+            cached_input: count("cached_input_tokens"),
+            input: count("input_tokens"),
+            output: count("output_tokens"),
+            reasoning_output: count("reasoning_output_tokens"),
+            total: count("total_tokens"),
+        });
+        return (!windows.is_empty()).then(|| Reading {
+            api_ms: None,
+            at,
+            cli: Cli::Codex.label().into(),
+            cost_usd: None,
+            tokens,
+            windows,
+        });
+    }
+    None
+}
+
+/// The end of the file at `path` as text, from its first whole line: at most `TAIL` bytes.
+pub fn tail(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let from = len.saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    Some(match text.split_once('\n') {
+        Some((_, rest)) if from > 0 => rest.to_string(),
+        _ if from > 0 => String::new(),
+        _ => text.into_owned(),
+    })
+}
+
+/// Where the session whose status file is `status` keeps its reading.
+pub fn file(status: &Path) -> PathBuf {
+    status.with_extension("limits")
+}
+
+/// A reading from a record's text. None when it isn't a JSON object, or names no window.
+fn parse_record(text: &str) -> Option<Reading> {
+    let v @ Value::Object(_) = serde_json::from_str::<Value>(text).ok()? else { return None };
+    let mut reading: Reading = lenient_value(v);
+    reading.windows.retain(|w| w.minutes > 0 && (0.0..=MOST_USED).contains(&w.used));
+    for w in &mut reading.windows {
+        w.resets_at = w.resets_at.filter(|at| *at > 0);
+    }
+    reading.windows.sort_by_key(|w| w.minutes);
+    (!reading.windows.is_empty()).then_some(reading)
+}
+
+/// The reading at `path`, if there's one to read.
+pub fn read(path: &Path) -> Option<Reading> {
+    parse_record(&std::fs::read_to_string(path).ok()?)
+}
+
+/// `new` as it's saved over `prev`, the session's reading before. Claude Code runs a status line
+/// command again with nothing new from the API (a timer, a changed mode), and then repeats the
+/// limits its session's last response brought, however long ago: a reading that says nothing new
+/// keeps the time it was confirmed.
+fn confirmed(prev: Option<&Reading>, mut new: Reading) -> Reading {
+    if let Some(prev) = prev
+        && new.api_ms.is_some()
+        && (prev.api_ms, &prev.windows, &prev.cli) == (new.api_ms, &new.windows, &new.cli)
+    {
+        new.at = prev.at;
+    }
+    new
+}
+
+/// Saves `reading` as the latest of the session whose status file is `status`, written whole. A
+/// reading that changes nothing isn't written, so the TUI doesn't read it again.
+pub fn save(status: &Path, reading: Reading) -> std::io::Result<()> {
+    let path = file(status);
+    let prev = read(&path);
+    let reading = confirmed(prev.as_ref(), reading);
+    if prev.as_ref() == Some(&reading) {
+        return Ok(());
+    }
+    write_whole(&path, &serde_json::to_string(&reading)?)
+}
+
+/// The newest reading for each CLI, which is its account's: every session of one taskman runs its
+/// CLI with the same login, and a reading is only as fresh as its session's last response.
+#[derive(Default)]
+pub struct Newest(Vec<Reading>);
+
+impl Newest {
+    /// Takes `reading` unless the one held for its CLI is newer. Returns whether it changed
+    /// anything. Of two confirmed in the same second, the one read later stands: a file is read
+    /// when it's written, so that is the later one written.
+    pub fn take(&mut self, reading: Reading) -> bool {
+        if reading.cli().is_none() {
+            return false;
+        }
+        match self.0.iter_mut().find(|r| r.cli == reading.cli) {
+            Some(held) if held.at > reading.at || *held == reading => return false,
+            Some(held) => *held = reading,
+            None => self.0.push(reading),
+        }
+        true
+    }
+
+    /// The limits as the footer shows them at `now`, in the longest form `room` columns hold. None
+    /// with no reading, or once every window read has reset.
+    pub fn line(&self, now: i64, room: usize) -> Option<String> {
+        line(&self.0, now, room)
+    }
+}
+
+/// What a window is called by its length.
+fn label(minutes: i64) -> String {
+    match minutes {
+        WEEK => "week".into(),
+        m if m % 1440 == 0 => format!("{}d", m / 1440),
+        m if m % 60 == 0 => format!("{}h", m / 60),
+        m => format!("{m}m"),
+    }
+}
+
+/// "2d 4h", "3h 20m", "12m": `secs` from now, in its two largest units.
+fn until(secs: i64) -> String {
+    let mins = (secs.max(0) + 59) / 60;
+    let (d, h, m) = (mins / 1440, mins % 1440 / 60, mins % 60);
+    match (d, h, m) {
+        (0, 0, m) => format!("{}m", m.max(1)),
+        (0, h, 0) => format!("{h}h"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, 0, _) => format!("{d}d"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
+}
+
+fn line(readings: &[Reading], now: i64, room: usize) -> Option<String> {
+    // A window past its reset says how much of the last one was used.
+    let live = |r: &Reading| -> Vec<Window> {
+        r.windows.iter().filter(|w| w.resets_at.is_none_or(|at| at > now)).cloned().collect()
+    };
+    let shown: Vec<(Cli, &Reading, Vec<Window>)> = Cli::ALL
+        .into_iter()
+        .filter_map(|cli| {
+            let r = readings.iter().find(|r| r.cli() == Some(cli))?;
+            Some((cli, r, live(r))).filter(|(_, _, windows)| !windows.is_empty())
+        })
+        .collect();
+    // The CLI is named unless it's the only one and the default, as in the pane's header.
+    let named = shown.len() > 1 || shown.iter().any(|(cli, ..)| !cli.is_default());
+    let text = |long: bool| -> String {
+        let parts: Vec<String> = shown
+            .iter()
+            .map(|(cli, r, windows)| {
+                let windows: Vec<String> = windows
+                    .iter()
+                    .map(|w| {
+                        let used = format!("{} {:.0}%", label(w.minutes), w.used);
+                        match w.resets_at {
+                            Some(at) if long => {
+                                format!("{used} used, resets in {}", until(at - now))
+                            }
+                            _ if long => format!("{used} used"),
+                            _ => used,
+                        }
+                    })
+                    .collect();
+                let name = if named { format!("{} ", cli.label()) } else { String::new() };
+                let age = now.saturating_sub(r.at);
+                let old =
+                    if age > OLD { format!(" ({})", util::ago_words(age)) } else { String::new() };
+                format!("{name}{}{old}", windows.join(" · "))
+            })
+            .collect();
+        parts.join(" · ")
+    };
+    if shown.is_empty() {
+        return None;
+    }
+    [true, false].into_iter().map(text).find(|t| util::width(t) <= room)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store;
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!("tests/fixtures/limits/{name}")).unwrap()
+    }
+
+    fn week(used: f64, resets_in: i64) -> Window {
+        Window { minutes: WEEK, resets_at: Some(NOW + resets_in), used }
+    }
+
+    fn claude(at: i64, windows: Vec<Window>) -> Reading {
+        Reading { at, cli: "Claude".into(), windows, ..Reading::default() }
+    }
+
+    fn codex(at: i64, windows: Vec<Window>) -> Reading {
+        Reading { at, cli: "Codex".into(), windows, ..Reading::default() }
+    }
+
+    #[test]
+    fn reads_a_claude_status_line() {
+        // As Claude Code 2.1.332 gave it on a plan with a weekly limit only.
+        let r = parse_claude(&fixture("claude-week.json"), NOW).unwrap();
+        assert_eq!(
+            r,
+            Reading {
+                api_ms: Some(3408),
+                at: NOW,
+                cli: "Claude".into(),
+                cost_usd: Some(0.01094117),
+                tokens: None,
+                windows: vec![Window { minutes: WEEK, resets_at: Some(1795971600), used: 25.0 }],
+            }
+        );
+        assert_eq!(r.cli(), Some(Cli::Claude));
+        // The docs' example: both windows, a fraction of a percent.
+        let r = parse_claude(&fixture("claude-both.json"), NOW).unwrap();
+        assert_eq!(
+            r.windows,
+            [
+                Window { minutes: FIVE_HOURS, resets_at: Some(1738425600), used: 23.5 },
+                Window { minutes: WEEK, resets_at: Some(1738857600), used: 41.2 },
+            ]
+        );
+        // Before the first response, and with no subscription: no limits.
+        assert_eq!(parse_claude(&fixture("claude-start.json"), NOW), None);
+    }
+
+    #[test]
+    fn a_claude_window_that_is_not_a_limit_is_left_out() {
+        let limits = |v: Value| parse_claude(&json!({ "rate_limits": v }).to_string(), NOW);
+        let week = |v: Value| limits(json!({ "seven_day": v })).map(|r| r.windows[0].clone());
+        assert_eq!(
+            week(json!({ "used_percentage": 7 })),
+            Some(Window { minutes: WEEK, resets_at: None, used: 7.0 })
+        );
+        for odd in [
+            json!({ "used_percentage": "7" }),
+            json!({ "used_percentage": -1 }),
+            json!({ "used_percentage": 1e300 }),
+            json!({ "resets_at": 5 }),
+            json!(null),
+            json!(7),
+        ] {
+            assert_eq!(week(odd.clone()), None, "{odd}");
+        }
+        // A gateway's spend limit counts dollars; an unknown window has no known length.
+        assert_eq!(limits(json!({ "spend_limit": { "used_percentage": 50 } })), None);
+        assert_eq!(limits(json!({ "seven_day_fast": { "used_percentage": 50 } })), None);
+        assert_eq!(limits(json!(null)), None);
+        assert_eq!(parse_claude("", NOW), None);
+        assert_eq!(parse_claude("[1]", NOW), None);
+    }
+
+    #[test]
+    fn reads_the_last_limits_of_a_codex_rollout() {
+        // As Codex 0.171 wrote it on a plan with a weekly limit only: the first window is the week.
+        let r = parse_codex(&fixture("codex-week.jsonl")).unwrap();
+        assert_eq!(
+            r,
+            Reading {
+                api_ms: None,
+                at: util::parse_ts("2026-10-09T10:33:24.233Z").unwrap(),
+                cli: "Codex".into(),
+                cost_usd: None,
+                tokens: Some(Tokens {
+                    cached_input: 1280,
+                    input: 1500,
+                    output: 300,
+                    reasoning_output: 120,
+                    total: 1800,
+                }),
+                windows: vec![Window { minutes: WEEK, resets_at: Some(1795971192), used: 5.0 }],
+            }
+        );
+        // As Codex 0.130 wrote it: five hours first, then the week; an older line is passed over.
+        let r = parse_codex(&fixture("codex-both.jsonl")).unwrap();
+        assert_eq!(
+            r.windows,
+            [
+                Window { minutes: FIVE_HOURS, resets_at: Some(1780000000), used: 12.0 },
+                Window { minutes: WEEK, resets_at: Some(1780500000), used: 40.0 },
+            ]
+        );
+        // A session on an API key: the plan's line, with no window.
+        assert_eq!(parse_codex(&fixture("codex-api-key.jsonl")), None);
+    }
+
+    fn token_count(at: &str, limits: &Value) -> String {
+        json!({ "timestamp": at, "type": "event_msg",
+            "payload": { "type": "token_count", "info": null, "rate_limits": limits } })
+        .to_string()
+    }
+
+    fn primary(used: f64, id: &Value) -> Value {
+        json!({ "limit_id": id,
+            "primary": { "used_percent": used, "window_minutes": 10080, "resets_at": 1795971192 },
+            "secondary": null })
+    }
+
+    #[test]
+    fn codex_lines_that_are_not_the_plans_are_passed_over() {
+        let at = "2026-10-09T10:00:00.000Z";
+        let later = "2026-10-09T10:05:00.000Z";
+        let used = |tail: String| parse_codex(&tail).map(|r| r.windows[0].used);
+        let plan = token_count(at, &primary(5.0, &json!("codex")));
+        // Another limit's numbers, a line with none yet and a line cut short come after it.
+        for after in [
+            token_count(later, &primary(90.0, &json!("codex_other"))),
+            token_count(later, &Value::Null),
+            token_count(later, &primary(90.0, &json!(7))),
+            r#"{"timestamp":"2026-10-09T10:05:00.000Z","type":"event_msg","payload":{"type":"token_count","#.into(),
+            json!({ "timestamp": later, "type": "response_item",
+                "payload": { "type": "message", "text": "token_count" } })
+            .to_string(),
+        ] {
+            assert_eq!(used(format!("{plan}\n{after}\n")), Some(5.0), "{after}");
+        }
+        // Older files have no `limit_id`.
+        let mut old = primary(6.0, &Value::Null);
+        old.as_object_mut().unwrap().remove("limit_id");
+        assert_eq!(used(token_count(at, &old)), Some(6.0));
+        // The newest line of the plan's decides, even when it can't be read as a reading.
+        let undated = token_count("soon", &primary(7.0, &json!("codex")));
+        assert_eq!(used(format!("{plan}\n{undated}\n")), None);
+        let no_length = json!({ "limit_id": "codex", "primary": { "used_percent": 7.0 } });
+        assert_eq!(used(format!("{plan}\n{}\n", token_count(later, &no_length))), None);
+        assert_eq!(parse_codex(""), None);
+    }
+
+    #[test]
+    fn reads_the_end_of_a_file_from_a_whole_line() {
+        let dir = store::scratch::dir().join("limits-tail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        assert_eq!(tail(&path).as_deref(), Some("one\ntwo\n"));
+        // Longer than is read: the line the read starts inside is dropped.
+        let long = "x".repeat(usize::try_from(TAIL).unwrap());
+        std::fs::write(&path, format!("{long}\nlast\n")).unwrap();
+        assert_eq!(tail(&path).as_deref(), Some("last\n"));
+        std::fs::write(&path, format!("{long}{long}")).unwrap();
+        assert_eq!(tail(&path).as_deref(), Some(""));
+        assert_eq!(tail(&dir.join("missing")), None);
+    }
+
+    #[test]
+    fn saves_a_reading_whole_and_keeps_the_time_of_one_repeated() {
+        let status = store::scratch::dir().join("limits-save/acme/ENG-52.json");
+        let reading = |at: i64, api_ms: u64, used: f64| Reading {
+            api_ms: Some(api_ms),
+            cost_usd: Some(0.25),
+            ..claude(at, vec![week(used, 3600)])
+        };
+        save(&status, reading(NOW, 100, 24.0)).unwrap();
+        let path = file(&status);
+        assert!(path.ends_with("ENG-52.limits"));
+        assert_eq!(read(&path), Some(reading(NOW, 100, 24.0)));
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no temp file");
+        // A timer runs the status line again five minutes on, with nothing new from the API.
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        save(&status, reading(NOW + 300, 100, 24.0)).unwrap();
+        assert_eq!(read(&path).unwrap().at, NOW);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), written, "not rewritten");
+        // A response since: confirmed now, whether or not the percent moved.
+        save(&status, reading(NOW + 600, 250, 24.0)).unwrap();
+        assert_eq!(read(&path).unwrap().at, NOW + 600);
+        save(&status, reading(NOW + 900, 250, 25.0)).unwrap();
+        assert_eq!(read(&path), Some(reading(NOW + 900, 250, 25.0)));
+        // Codex's reading has its line's time, which stands.
+        save(&status, codex(NOW - 50, vec![week(5.0, 3600)])).unwrap();
+        assert_eq!(read(&path), Some(codex(NOW - 50, vec![week(5.0, 3600)])));
+    }
+
+    #[test]
+    fn the_record_holds_numbers_and_the_clis_name_only() {
+        let r = parse_claude(&fixture("claude-week.json"), NOW).unwrap();
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"api_ms":3408,"at":1800000000,"cli":"Claude","cost_usd":0.01094117,"windows":[{"minutes":10080,"resets_at":1795971600,"used":25.0}]}"#
+        );
+        let r = parse_codex(&fixture("codex-week.jsonl")).unwrap();
+        let text = serde_json::to_string(&r).unwrap();
+        assert_eq!(
+            text,
+            r#"{"at":1791542004,"cli":"Codex","tokens":{"cached_input":1280,"input":1500,"output":300,"reasoning_output":120,"total":1800},"windows":[{"minutes":10080,"resets_at":1795971192,"used":5.0}]}"#
+        );
+        // Nothing of what was said, and no path: every value is a number but the CLI's name.
+        fn strings(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::String(s) => out.push(s.clone()),
+                Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+                Value::Object(o) => o.values().for_each(|v| strings(v, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        strings(&serde_json::from_str(&text).unwrap(), &mut found);
+        assert_eq!(found, ["Codex"]);
+    }
+
+    #[test]
+    fn reads_records_other_releases_wrote() {
+        // A newer release's fields, and odd values, which read as none.
+        let r = parse_record(
+            r#"{"at":"soon","cli":"Claude","plan":"max","cost_usd":"lots","windows":[{"minutes":10080,"used":25,"label":"week"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r, claude(0, vec![Window { minutes: WEEK, resets_at: None, used: 25.0 }]));
+        // Windows that can't be limits are dropped; with none left there's no reading.
+        let r = parse_record(
+            r#"{"cli":"Codex","windows":[{"minutes":10080,"used":5},{"minutes":0,"used":5},{"minutes":300,"used":-2}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.windows, [Window { minutes: WEEK, resets_at: None, used: 5.0 }]);
+        for none in [r#"{"cli":"Claude","windows":[]}"#, r#"{"windows":7}"#, "[1]", "{", ""] {
+            assert_eq!(parse_record(none), None, "{none}");
+        }
+        // A CLI this release doesn't know has no line.
+        let mut newest = Newest::default();
+        assert!(!newest.take(Reading { cli: "Other".into(), ..claude(NOW, vec![week(5.0, 60)]) }));
+        assert_eq!(newest.line(NOW, 200), None);
+    }
+
+    #[test]
+    fn the_newest_reading_of_each_cli_stands() {
+        let mut newest = Newest::default();
+        assert_eq!(newest.line(NOW, 200), None);
+        assert!(newest.take(claude(NOW - 60, vec![week(24.0, 7200)])));
+        // Another session's older reading, read later, doesn't replace it; nor is the same one
+        // read again a change.
+        assert!(!newest.take(claude(NOW - 600, vec![week(23.0, 7200)])));
+        assert!(!newest.take(claude(NOW - 60, vec![week(24.0, 7200)])));
+        assert_eq!(newest.line(NOW, 200).unwrap(), "week 24% used, resets in 2h");
+        assert!(newest.take(claude(NOW, vec![week(25.0, 7200)])));
+        assert_eq!(newest.line(NOW, 200).unwrap(), "week 25% used, resets in 2h");
+        // Two responses within a second: the reading written later is the one read later.
+        assert!(newest.take(claude(NOW, vec![week(26.0, 7200)])));
+        assert_eq!(newest.line(NOW, 200).unwrap(), "week 26% used, resets in 2h");
+        assert!(newest.take(claude(NOW, vec![week(25.0, 7200)])));
+        // Codex's is its own account's.
+        assert!(newest.take(codex(NOW - 30, vec![week(5.0, 90000)])));
+        assert_eq!(
+            newest.line(NOW, 200).unwrap(),
+            "Claude week 25% used, resets in 2h · Codex week 5% used, resets in 1d 1h"
+        );
+    }
+
+    #[test]
+    fn the_line_says_each_window_its_reset_and_its_age() {
+        let five =
+            Window { minutes: FIVE_HOURS, resets_at: Some(NOW + 3 * 3600 + 20 * 60), used: 40.4 };
+        let both = [claude(NOW, vec![five.clone(), week(25.0, 2 * 86400 + 4 * 3600)])];
+        assert_eq!(
+            line(&both, NOW, 200).unwrap(),
+            "5h 40% used, resets in 3h 20m · week 25% used, resets in 2d 4h"
+        );
+        // Short of room, the percents alone; shorter still, nothing.
+        assert_eq!(line(&both, NOW, 61).unwrap(), "5h 40% · week 25%");
+        assert_eq!(line(&both, NOW, 17).unwrap(), "5h 40% · week 25%");
+        assert_eq!(line(&both, NOW, 16), None);
+        // A window past its reset is left out: its percent is the last window's.
+        assert_eq!(
+            line(&both, NOW + 4 * 3600, 200).unwrap(),
+            "week 25% used, resets in 2d (4h ago)"
+        );
+        assert_eq!(line(&both, NOW + 3 * 86400, 200), None);
+        // Old once it's over a quarter of an hour since a response brought it.
+        let one = [claude(NOW, vec![week(25.0, 86400)])];
+        assert_eq!(line(&one, NOW + 900, 200).unwrap(), "week 25% used, resets in 23h 45m");
+        assert_eq!(
+            line(&one, NOW + 901, 200).unwrap(),
+            "week 25% used, resets in 23h 45m (15m ago)"
+        );
+        assert_eq!(line(&one, NOW + 901, 20).unwrap(), "week 25% (15m ago)");
+        // No reset time, other lengths, and more than all of it.
+        let odd = [codex(
+            NOW,
+            vec![
+                Window { minutes: 90, resets_at: None, used: 104.0 },
+                Window { minutes: 1440, resets_at: Some(NOW + 30), used: 0.4 },
+                Window { minutes: 43200, resets_at: Some(NOW + 61), used: 9.5 },
+            ],
+        )];
+        assert_eq!(
+            line(&odd, NOW, 200).unwrap(),
+            "Codex 90m 104% used · 1d 0% used, resets in 1m · 30d 10% used, resets in 2m"
+        );
+        assert_eq!(label(600), "10h");
+        assert_eq!(
+            (until(3600), until(86400), until(90061)),
+            ("1h".into(), "1d".into(), "1d 1h".into())
+        );
+    }
+
+    fn value() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            any::<i64>().prop_map(Value::from),
+            any::<f64>().prop_map(Value::from),
+            (0.0..150.0f64).prop_map(Value::from),
+            (0..100i64).prop_map(Value::from),
+            "\\PC{0,8}".prop_map(Value::from),
+            Just(json!("codex")),
+            Just(json!([1, "a"])),
+            Just(json!({ "used_percent": 5, "used_percentage": 5, "window_minutes": 300 })),
+        ]
+    }
+
+    fn object(keys: &'static [&'static str]) -> impl Strategy<Value = Value> {
+        prop::collection::btree_map(prop::sample::select(keys), value(), 0..keys.len())
+            .prop_map(|m| Value::Object(m.into_iter().map(|(k, v)| (k.to_string(), v)).collect()))
+    }
+
+    /// A window as either CLI might write it: most often whole, else with each field anything,
+    /// or not a window at all.
+    fn any_window() -> impl Strategy<Value = Value> {
+        let whole = (
+            0.0..150.0f64,
+            prop::sample::select(vec![300i64, 1440, 10080, 0, -5]),
+            prop::option::of(0..2_000_000_000i64),
+        )
+            .prop_map(|(used, minutes, resets_at)| {
+                json!({ "used_percentage": used, "used_percent": used,
+                    "window_minutes": minutes, "resets_at": resets_at })
+            });
+        prop_oneof![
+            3 => whole,
+            2 => object(&["used_percentage", "used_percent", "window_minutes", "resets_at"]),
+            1 => value(),
+        ]
+    }
+
+    /// What every reading must be, whatever it was read from.
+    fn sound(r: &Reading) -> Result<(), TestCaseError> {
+        prop_assert!(!r.windows.is_empty());
+        prop_assert!(r.cli().is_some());
+        for w in &r.windows {
+            prop_assert!(w.minutes > 0 && (0.0..=MOST_USED).contains(&w.used), "{w:?}");
+            prop_assert!(w.resets_at.is_none_or(|at| at > 0));
+        }
+        prop_assert!(r.windows.is_sorted_by_key(|w| w.minutes));
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn both_parsers_and_the_record_take_any_text(s in "\\PC{0,80}") {
+            prop_assert_eq!(parse_claude(&s, NOW), None);
+            parse_codex(&s);
+            parse_record(&s);
+        }
+
+        /// Whatever the status line's input holds, a reading has the percents it gave and no other.
+        #[test]
+        fn a_claude_reading_is_what_the_input_says(
+            five in prop::option::of(any_window()),
+            week in prop::option::of(any_window()),
+            cost in value(),
+            limits_is in prop::option::of(value()),
+        ) {
+            let mut limits = serde_json::Map::new();
+            for (name, w) in [("five_hour", &five), ("seven_day", &week)] {
+                if let Some(w) = w {
+                    limits.insert(name.into(), w.clone());
+                }
+            }
+            let limits = limits_is.unwrap_or(Value::Object(limits));
+            let input = json!({ "rate_limits": limits, "cost": cost, "cwd": "/src/acme" });
+            let used = |name: &str| {
+                let used = limits.get(name)?.get("used_percentage")?.as_f64();
+                used.filter(|u| (0.0..=MOST_USED).contains(u))
+            };
+            let expected: Vec<(i64, f64)> = [("five_hour", FIVE_HOURS), ("seven_day", WEEK)]
+                .into_iter()
+                .filter_map(|(name, minutes)| Some((minutes, used(name)?)))
+                .collect();
+            match parse_claude(&input.to_string(), NOW) {
+                Some(r) => {
+                    sound(&r)?;
+                    let got: Vec<(i64, f64)> =
+                        r.windows.iter().map(|w| (w.minutes, w.used)).collect();
+                    prop_assert_eq!(got, expected);
+                    prop_assert_eq!(r.at, NOW);
+                }
+                None => prop_assert!(expected.is_empty()),
+            }
+        }
+
+        /// Whatever a rollout's lines hold, a reading comes from one `token_count` line of the
+        /// plan's, and is the same when read back from its record.
+        #[test]
+        fn a_codex_reading_is_sound_and_survives_its_record(
+            lines in prop::collection::vec(
+                (
+                    prop_oneof![3 => Just("event_msg"), 1 => Just("response_item")],
+                    prop_oneof![2 => Just("token_count"), 1 => Just("agent_message")],
+                    prop_oneof![3 => Just(json!("2026-10-09T10:00:00.000Z")), 1 => value()],
+                    prop::option::of((
+                        prop::option::of(prop_oneof![Just(json!("codex")), value()]),
+                        any_window(),
+                        any_window(),
+                    )),
+                    "\\PC{0,12}",
+                ),
+                0..6,
+            ),
+        ) {
+            let tail: String = lines
+                .iter()
+                .map(|(kind, payload, at, limits, text)| {
+                    let limits = match limits {
+                        Some((id, primary, secondary)) => {
+                            let mut l = json!({ "primary": primary, "secondary": secondary });
+                            if let Some(id) = id {
+                                l["limit_id"] = id.clone();
+                            }
+                            l
+                        }
+                        None => Value::Null,
+                    };
+                    json!({ "timestamp": at, "type": kind,
+                        "payload": { "type": payload, "rate_limits": limits, "text": text } })
+                    .to_string() + "\n"
+                })
+                .collect();
+            if let Some(r) = parse_codex(&tail) {
+                sound(&r)?;
+                let from_a_limits_line = lines.iter().any(|(kind, payload, _, limits, _)| {
+                    (*kind, *payload) == ("event_msg", "token_count") && limits.is_some()
+                });
+                prop_assert!(from_a_limits_line);
+                prop_assert_eq!(parse_record(&serde_json::to_string(&r).unwrap()), Some(r.clone()));
+                prop_assert!(line(&[r], NOW, 400).is_none_or(|l| l.starts_with("Codex ")));
+            }
+        }
+
+        /// A record is other processes' text too: any object reads, and what it shows fits.
+        #[test]
+        fn any_record_reads_and_its_line_fits(
+            fields in object(&["api_ms", "at", "cli", "cost_usd", "tokens", "windows", "plan"]),
+            windows in prop::collection::vec(object(&["minutes", "resets_at", "used"]), 0..4),
+            cli in prop::sample::select(vec!["Claude", "Codex", "Other"]),
+            room in 0..120usize,
+        ) {
+            let mut v = fields;
+            if v.get("windows").is_none() {
+                v["windows"] = Value::Array(windows);
+            }
+            if v.get("cli").is_none() {
+                v["cli"] = json!(cli);
+            }
+            if let Some(r) = parse_record(&v.to_string()) {
+                let mut newest = Newest::default();
+                if newest.take(r.clone()) {
+                    sound(&r)?;
+                }
+                if let Some(l) = newest.line(NOW, room) {
+                    prop_assert!(util::width(&l) <= room, "{l}");
+                }
+            }
+        }
+    }
+}

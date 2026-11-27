@@ -1,6 +1,10 @@
 use super::*;
+use crate::app::poll::{remove_status_at, remove_status_files};
 use crate::app::test_support::notifications;
+use crate::limits;
 use crate::notify;
+use crate::store::Cli;
+use std::sync::atomic::Ordering;
 
 // ---- a session that starts waiting on you (`App::started_waiting`) ------------------------------
 
@@ -259,4 +263,77 @@ fn once_a_hook_fires_the_screen_is_not_read_for_the_trust_question() {
     app.poll_status();
     let status = &app.tickets[i].status;
     assert_eq!((status.state, status.message.as_str()), (AgentState::Idle, ""));
+}
+
+// ---- the account's usage limits (`limits`, `App::poll_status`) ----------------------------------
+
+/// A reading of the week's limit, confirmed `ago` seconds ago and resetting in two days and a
+/// half: saved as the latest of `key`'s session, as its status line or its hooks save it.
+fn reads(app: &App, key: &str, cli: Cli, used: f64, ago: i64) {
+    let now = crate::util::now();
+    let week = limits::Window { minutes: 10080, resets_at: Some(now + 216_000), used };
+    let reading = limits::Reading {
+        at: now - ago,
+        cli: cli.label().into(),
+        windows: vec![week],
+        ..Default::default()
+    };
+    let t = &app.tickets[index(app, key)].t;
+    limits::save(&store::status_file(&t.repo, &t.key), reading).unwrap();
+}
+
+/// The footer's limits, with all the room they could want.
+fn limits_line(app: &App) -> Option<String> {
+    app.limits.line(crate::util::now(), 200)
+}
+
+#[test]
+fn the_newest_reading_of_the_usage_limits_shows_whichever_session_saved_it() {
+    let mut app = acme_app();
+    app.poll_status();
+    assert_eq!(limits_line(&app), None);
+
+    reads(&app, "ENG-52", Cli::Claude, 24.0, 30);
+    app.dirty.store(false, Ordering::Relaxed);
+    app.poll_status();
+    assert!(app.dirty.load(Ordering::Relaxed), "the footer changes outside a key");
+    assert_eq!(limits_line(&app).unwrap(), "week 24% used, resets in 2d 12h");
+    // Another session's reading is of the same account: the newer one stands, whichever file
+    // is read later.
+    reads(&app, "ENG-53", Cli::Claude, 23.0, 600);
+    app.poll_status();
+    assert_eq!(limits_line(&app).unwrap(), "week 24% used, resets in 2d 12h");
+    reads(&app, "ENG-70", Cli::Claude, 25.0, 5);
+    app.poll_status();
+    assert_eq!(limits_line(&app).unwrap(), "week 25% used, resets in 2d 12h");
+    // A file read once isn't read again until it's written again.
+    app.dirty.store(false, Ordering::Relaxed);
+    app.poll_status();
+    assert!(!app.dirty.load(Ordering::Relaxed));
+
+    // Codex's sessions read their own account's.
+    reads(&app, "ENG-61", Cli::Codex, 5.0, 3600);
+    app.poll_status();
+    assert_eq!(
+        limits_line(&app).unwrap(),
+        "Claude week 25% used, resets in 2d 12h · Codex week 5% used, resets in 2d 12h (1h ago)"
+    );
+}
+
+#[test]
+fn a_closed_tickets_reading_goes_with_its_files_and_stays_on_screen() {
+    let mut app = acme_app();
+    reads(&app, "ENG-52", Cli::Claude, 24.0, 30);
+    app.poll_status();
+    let t = app.tickets[index(&app, "ENG-52")].t.clone();
+    let file = limits::file(&store::status_file(&t.repo, &t.key));
+    assert!(file.exists());
+    // A start of the session, or of taskman, clears the status file and keeps the reading.
+    remove_status_at(&store::status_file(&t.repo, &t.key));
+    assert!(file.exists());
+    remove_status_files(&t);
+    assert!(!file.exists());
+    // The account's limits are what they were: the line stays until a newer reading.
+    app.poll_status();
+    assert_eq!(limits_line(&app).unwrap(), "week 24% used, resets in 2d 12h");
 }

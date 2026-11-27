@@ -3,6 +3,8 @@
 //! answer its prompts, and what its sessions can do.
 
 use crate::hook;
+use crate::limits;
+use crate::statusline;
 use crate::store::{self, Cli};
 use crossterm::event::KeyCode;
 use std::path::{Path, PathBuf};
@@ -213,12 +215,37 @@ impl Cli {
     }
 
     /// What a session is started with to report its state through `taskman hook`, run as `exe`:
-    /// the `--settings` JSON for Claude, with the allow-list and the rules that keep its file tools
-    /// off taskman's own files; the `-c` overrides for Codex.
-    pub fn hooks(self, exe: &Path) -> Vec<String> {
+    /// the `--settings` JSON for Claude, with the allow-list, the rules that keep its file tools
+    /// off taskman's own files, and the status line that reads its usage limits, unless the
+    /// settings of `cwd`, the session's folder, or of `repo`, its project's main checkout, have
+    /// a say in which status line runs (`statusline::at_start`); the `-c` overrides for Codex.
+    pub fn hooks(self, exe: &Path, cwd: &Path, repo: &Path) -> Vec<String> {
         match self {
-            Cli::Claude => vec![hook::settings_json(exe, &hook::Guarded::current())],
+            Cli::Claude => {
+                let own = statusline::at_start(cwd, repo);
+                vec![hook::settings_json(exe, &hook::Guarded::current(), &own)]
+            }
             Cli::Codex => hook::codex_config(exe),
+        }
+    }
+
+    /// The account's usage limits as it last reported them in `text`: the input Claude Code
+    /// gives a status line command, read at `now` as it carries no time, or the end of the
+    /// rollout file Codex writes, whose lines have their own.
+    pub fn limits(self, text: &str, now: i64) -> Option<limits::Reading> {
+        match self {
+            Cli::Claude => limits::parse_claude(text, now),
+            Cli::Codex => limits::parse_codex(text),
+        }
+    }
+
+    /// Whether its limits are at the end of the file its hooks name as the transcript, which
+    /// `taskman hook` then reads them from: Codex's rollout file. Claude Code gives them to a
+    /// status line command instead (`hooks`).
+    pub fn limits_in_transcript(self) -> bool {
+        match self {
+            Cli::Claude => false,
+            Cli::Codex => true,
         }
     }
 
@@ -584,16 +611,21 @@ mod tests {
     #[test]
     fn claude_gets_its_hooks_as_settings_and_codex_as_overrides() {
         let exe = Path::new("/opt/taskman");
-        let claude = Cli::Claude.hooks(exe);
-        assert_eq!(claude, [hook::settings_json(exe, &hook::Guarded::current())]);
+        let (cwd, repo) = (Path::new("/src/acme-wt"), Path::new("/src/acme"));
+        let claude = Cli::Claude.hooks(exe, cwd, repo);
+        let quiet = statusline::Own::Quiet;
+        assert_eq!(claude, [hook::settings_json(exe, &hook::Guarded::current(), &quiet)]);
         let settings: Value = serde_json::from_str(&claude[0]).unwrap();
         assert!(settings["hooks"].is_object() && settings["permissions"].is_object());
+        // The status line that reads the usage limits: the tests' home has no settings of its own.
+        assert_eq!(settings["statusLine"]["command"], "'/opt/taskman' statusline");
         // The unit tests' state folder, where their config is too.
         let state = store::state_dir().display().to_string();
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         assert!(deny.iter().any(|r| *r == format!("Edit(/{state}/**)")), "{deny:?}");
-        let codex = Cli::Codex.hooks(exe);
+        let codex = Cli::Codex.hooks(exe, cwd, repo);
         assert_eq!(codex, hook::codex_config(exe));
+        assert!(Cli::Codex.limits_in_transcript() && !Cli::Claude.limits_in_transcript());
         assert!(codex.iter().all(|h| h.starts_with("hooks.")), "{codex:?}");
     }
 

@@ -42,6 +42,10 @@ The same `--settings` deny Claude sessions edits to taskman's own files: the sta
 
 This is hardening, not a boundary. Claude applies the rules to its file tools and, in a shell command, to redirects and the file commands it recognises (`cat`, `head`, `tail`, `sed`, `tee`), not to commands it doesn't recognise (`cp`, `mv`, a script, `python3`). Unless your organization manages Claude (managed settings, or a Team or Enterprise login), an installed mod can approve some calls a deny refuses. Codex sessions get no such rules, as Codex has no stable way to deny paths from the command line. With Codex's default `workspace-write` sandbox, a session's writes stay in its folder and the temporary folders unless you approve more; a `danger-full-access` sandbox in your Codex config lifts that. Codex sessions can still read the tokens.
 
+### The status line taskman adds
+
+To read your subscription's usage limits, taskman starts Claude sessions with a status line of its own (through `--settings`, for that session only). It saves the limits, then runs the status line command from your own settings file (`~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR`). That's the only command it runs: never one from a project's `.claude/settings.json` or `.claude/settings.local.json`, which are the repository's authors' text. In a project whose settings mention a status line, sessions start without taskman's, and Claude Code decides what runs by its own rules and its trust dialog, as it does without taskman. Claude Code runs no status line, taskman's included, until you've accepted its trust dialog for the folder. What's saved is numbers only: the percents, the reset times and what the session has used so far. For Codex the limits are read from the end of the session's own file under `~/.codex/sessions`, and nothing else is.
+
 ### Tokens are never stored
 
 An account's token field says where to read the token, never the token itself:
