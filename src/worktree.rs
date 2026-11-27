@@ -642,9 +642,19 @@ const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55"
 /// file's name, so a stray `CACHEDIR.TAG` doesn't make a folder of real work deletable. No list of
 /// names like `node_modules`: what isn't tagged counts as work.
 fn tagged_cache(dir: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
     let mut head = [0; CACHEDIR_SIGNATURE.len()];
-    std::fs::File::open(dir.join("CACHEDIR.TAG"))
-        .and_then(|mut f| f.read_exact(&mut head))
+    // The tag itself, a regular file as the spec has it: never what a link in its place leads
+    // to, and opened without waiting, as a named pipe there would hold the check up for good.
+    let mut tag = std::fs::OpenOptions::new();
+    tag.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    tag.open(dir.join("CACHEDIR.TAG"))
+        .and_then(|mut f| {
+            if !f.metadata()?.is_file() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            f.read_exact(&mut head)
+        })
         .is_ok_and(|()| head == CACHEDIR_SIGNATURE)
 }
 
@@ -1715,6 +1725,30 @@ mod tests {
         assert!(refused.contains("has no worktree record that names it"), "{refused}");
         assert!(wt.join(".git").exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A cache's tag is read as the file it is: a link in its place isn't followed, and a named
+    /// pipe there doesn't hold the check up.
+    #[test]
+    fn a_cache_tag_is_a_regular_file_or_no_tag() {
+        let dir = crate::store::scratch::dir().join("cache-tag");
+        let (real, linked, piped) = (dir.join("real"), dir.join("linked"), dir.join("piped"));
+        for d in [&real, &linked, &piped] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let tag = [CACHEDIR_SIGNATURE, &b"\n# made by a test\n"[..]].concat();
+        std::fs::write(real.join("CACHEDIR.TAG"), tag).unwrap();
+        std::os::unix::fs::symlink(real.join("CACHEDIR.TAG"), linked.join("CACHEDIR.TAG")).unwrap();
+        let fifo = std::ffi::CString::new(piped.join("CACHEDIR.TAG").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path of the test's own.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // On a thread, so a check that waits on the pipe fails the test rather than hang it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send([&real, &linked, &piped].map(|d| tagged_cache(d)));
+        });
+        let found = rx.recv_timeout(Duration::from_secs(20)).expect("the check waited on a pipe");
+        assert_eq!(found, [true, false, false]);
     }
 
     /// Fetching a submodule runs git in its folder under `.git/modules`, under the configuration
