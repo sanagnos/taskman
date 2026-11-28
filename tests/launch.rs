@@ -255,7 +255,17 @@ fn a_cli_that_cannot_start_says_so() {
     let dir = scratch_dir("launch-missing");
     fixture(&dir);
     let mut cmd = stubbed(&dir);
-    // Looked for on PATH, which starts with the stub tools' folder.
+    // Looked for on PATH, which starts with the stub tools' folder. Without WSL's Windows folders
+    // (`/mnt/c/...`): a CLI that isn't there is looked for in every folder on PATH, on the UI
+    // thread before the first frame, and each of those is a call to the Windows side, which a
+    // busy machine can hold up past this test's wait (docs/roadmap.md).
+    let path = cmd.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v).map(PathBuf::from);
+    let path = path
+        .map(|p| p.into_os_string())
+        .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
+    let kept: Vec<PathBuf> =
+        std::env::split_paths(&path).filter(|p| !p.starts_with("/mnt/")).collect();
+    cmd.env("PATH", std::env::join_paths(kept).unwrap());
     cmd.env("TASKMAN_CLAUDE", "acme-cli");
     let mut tui = Tui::start("launch-missing", &dir, cmd, Duration::from_secs(60));
     tui.wait_text("The Claude session for ENG-1 didn't start.");
