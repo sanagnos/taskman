@@ -330,11 +330,13 @@ pub struct Fact {
     pub used: f64,
     /// When a response last confirmed it: the latest of its readings' times, with no clock in it.
     pub at: i64,
-    /// The latest of those times that wasn't after the clock when it was merged, nor at any merge
-    /// since: the age shown while `at` is from a clock since put back (`FUTURE`), so correctly
-    /// dated readings still give an age. Which readings count here depends on the clock when
-    /// each was merged, so after a clock step the age label, and nothing else, can depend on the
-    /// order.
+    /// The time of the latest reading that was correctly dated (not after the clock) when it was
+    /// merged, dropped at any later merge that finds it after the clock: the age shown, and what
+    /// retires the fact by age, while `at` is from a clock since put back (`FUTURE`). It's one
+    /// value, so after a clock step the line can show `(age unknown)`, or an age too young by the
+    /// step, until the next correctly dated reading. Which readings count depends on the clock
+    /// when each was merged, so after a clock step the age label and when the fact expires, never
+    /// the number, can depend on the order.
     pub dated: Option<i64>,
 }
 
@@ -411,9 +413,10 @@ impl Slot {
         let bare_now = self.bare.filter(after_reset);
         let bare_ahead = self.bare_ahead.filter(after_reset);
         let dated = later(bare_now.filter(|b| real(b.0)), bare_ahead.filter(|b| real(b.0)));
-        match dated {
-            Some(b) => Some((bare(b), Some(b.0))).filter(|(w, _)| w.live(b.0, now)),
-            None => later(bare_now, bare_ahead).map(|b| (bare(b), None)),
+        match dated.filter(|b| bare(*b).live(b.0, now)) {
+            Some(b) => Some((bare(b), Some(b.0))),
+            // None correctly dated and live: one dated after the clock, if there is one.
+            None => later(bare_now, bare_ahead).filter(|b| !real(b.0)).map(|b| (bare(b), None)),
         }
     }
 }
@@ -1084,6 +1087,19 @@ mod tests {
         all.fold(&bare(NOW + 3600, 99.0), NOW + 3600);
         all.fold(&bare(NOW, 30.0), NOW);
         assert_eq!(all.line(NOW, 200).unwrap(), "Codex week 30% used");
+        // Once the correctly dated one has expired, an ahead one shows, of unknown age.
+        let mut all = Facts::default();
+        all.fold(&bare(NOW - 86400 * 8, 10.0), NOW);
+        all.fold(&bare(NOW + 3600, 99.0), NOW);
+        assert_eq!(all.line(NOW, 200).unwrap(), "Codex week 99% used (age unknown)");
+        // Since a reset is from the second of the reset on.
+        let at_reset = |at: i64| {
+            let mut all = facts(&[&placed]);
+            all.fold(&bare(at, 0.0), NOW + 86400 + 60);
+            all.line(NOW + 86400 + 60, 200)
+        };
+        assert_eq!(at_reset(NOW + 86400).unwrap(), "Codex week 0% used");
+        assert_eq!(at_reset(NOW + 86400 - 1), None);
     }
 
     #[test]
@@ -1110,9 +1126,20 @@ mod tests {
         assert_eq!(all.line(NOW, 200).unwrap(), "week 26% used, resets in 1d (16m ago)");
         // Once the clock reaches the ahead reading's date, that's the latest.
         assert_eq!(all.line(NOW + 2400, 200).unwrap(), "week 26% used, resets in 23h 20m");
-        // A few seconds ahead is the same clock read a moment apart.
+        // A few seconds ahead is the same clock read a moment apart, when merged and when shown;
+        // a second more is a clock ahead.
         let soon = facts(&[&claude(NOW + FUTURE, vec![week(25.0, 86400)])]);
         assert_eq!(soon.line(NOW, 200).unwrap(), "week 25% used, resets in 1d");
+        assert_eq!(fact(&soon, "Claude", WEEK).dated, Some(NOW + FUTURE));
+        let past = facts(&[&claude(NOW + FUTURE + 1, vec![week(25.0, 86400)])]);
+        assert_eq!(fact(&past, "Claude", WEEK).dated, None);
+        assert_eq!(past.line(NOW, 200).unwrap(), "week 25% used, resets in 1d (age unknown)");
+        let bare = |at: i64| codex(at, vec![Window { minutes: WEEK, resets_at: None, used: 5.0 }]);
+        let slot = |all: Facts| all.0[&("Codex".to_string(), WEEK)].clone();
+        let soon = slot(facts(&[&bare(NOW + FUTURE)]));
+        assert_eq!((soon.bare, soon.bare_ahead), (Some((NOW + FUTURE, 5.0)), None));
+        let past = slot(facts(&[&bare(NOW + FUTURE + 1)]));
+        assert_eq!((past.bare, past.bare_ahead), (None, Some((NOW + FUTURE + 1, 5.0))));
         // With two windows, either one's age unknown makes the line's.
         let mut two = facts(&[&claude(NOW, vec![week(20.0, 86400)])]);
         two.fold(&claude(NOW + 2400, vec![five(10.0, 3600 * 4)]), NOW + 2400);
@@ -1205,6 +1232,36 @@ mod tests {
             for now in [NOW, NOW + 3600, NOW + 86400 * 2] {
                 prop_assert_eq!(all.line(now, 400), facts(&shuffled).line(now, 400));
             }
+        }
+
+        /// Merged at clocks that step ahead and back, the readings give the same numbers, once
+        /// the clock has passed every reading's date, as merged at one clock: the clock decides
+        /// only ages and expiry.
+        #[test]
+        fn the_number_doesnt_depend_on_the_clock_it_was_merged_at(
+            readings in prop::collection::vec(any_reading(), 1..8),
+            clocks in prop::collection::vec(
+                prop_oneof![
+                    3 => prop::sample::select(vec![NOW - 7200, NOW, NOW + FUTURE, NOW + 7200]),
+                    1 => NOW - 86400..NOW + 86400,
+                ],
+                8,
+            ),
+        ) {
+            let past = readings.iter().map(|r| r.at).max().unwrap() + FUTURE + 1;
+            let mut stepping = Facts::default();
+            let mut fixed = Facts::default();
+            for (r, clock) in readings.iter().zip(&clocks) {
+                stepping.fold(r, *clock);
+                fixed.fold(r, past);
+            }
+            // The numbers alone: the age in brackets can differ.
+            let numbers = |all: &Facts| {
+                all.line(past, 400).map(|l| {
+                    l.split(" (").map(|p| p.split_once(')').map_or(p, |(_, rest)| rest)).collect::<String>()
+                })
+            };
+            prop_assert_eq!(numbers(&stepping), numbers(&fixed));
         }
 
         /// As readings are merged in, a period's percent never goes down, and a later period
