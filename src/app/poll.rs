@@ -544,7 +544,7 @@ impl App {
             if stamp != tv.limits_stamp {
                 tv.limits_stamp = stamp;
                 if let Some(reading) = limits::read(&limits_file) {
-                    self.limits.fold(&reading);
+                    self.limits.fold(&reading, now);
                 }
             }
             // Whether Codex's reviewer or the user answers an approval request, from the screen.
