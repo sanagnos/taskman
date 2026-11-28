@@ -2163,7 +2163,8 @@ mod tests {
         let query = args.last().unwrap();
         assert!(!query.contains("repository") && !query.contains("$owner"), "{query}");
         assert!(!args.iter().any(|a| a.starts_with("owner=")), "{args:?}");
-        assert!(after("-f", "q0=repo:acme/web type:pr ENG-61"), "{args:?}");
+        let q0 = args.windows(2).any(|w| w[0] == "-f" && w[1] == "q0=repo:acme/web type:pr ENG-61");
+        assert!(q0, "{args:?}");
     }
 
     /// gh is never left to find the repository: with none to name, or git not saying, no lookup

@@ -236,7 +236,10 @@ fn a_session_starts_the_same_in_the_pane_and_outside_and_nothing_nested_reaches_
     assert!(said.contains("ENG-1 is back. Select it in taskman and press Enter"), "{said}");
     tui.wait_text("ENG-1 is back");
     tui.send(b"\r");
-    assert_eq!(args(&tui, 2), pane, "brought back with other arguments");
+    let back: Vec<String> =
+        args(&tui, 2).iter().map(|a| a.replace(&started(&env(&dir, 2)), &started(&vars))).collect();
+    assert_ne!(started(&env(&dir, 2)), started(&vars), "each start has an id of its own");
+    assert_eq!(back, pane, "brought back with other arguments");
 
     // Quit as a user would, so a coverage run counts what this binary ran.
     tui.send(b"\x01q");

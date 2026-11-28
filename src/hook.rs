@@ -1661,11 +1661,11 @@ mod tests {
         );
         assert_eq!(
             v["hooks"]["Stop"][0]["hooks"][0]["command"],
-            "'/usr/local/bin/taskman' hook done"
+            format!("'/usr/local/bin/taskman' hook done{TOLD} --cli 'Claude'")
         );
         assert_eq!(
             v["hooks"]["PermissionRequest"][0]["hooks"][0]["command"],
-            "'/usr/local/bin/taskman' hook needs"
+            format!("'/usr/local/bin/taskman' hook needs{TOLD} --cli 'Claude'")
         );
     }
 

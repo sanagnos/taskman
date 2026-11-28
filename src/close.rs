@@ -463,11 +463,14 @@ mod tests {
         std::fs::create_dir_all(&stray).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
         let hold = crate::resume::take(&dir.join("ENG-52.owner")).unwrap().unwrap();
-        // No repository to run git in: what git said, not "doesn't list it".
+        // No repository to run git in: why not, not "doesn't list it".
         let kept = remove_worktree(&dir.join("missing"), &stray, None, &hold);
         let Worktree::Kept(path, why) = &kept else { panic!("{kept:?}") };
         assert_eq!(path, &stray);
-        assert!(why.starts_with("git worktree failed: "), "{why}");
+        assert!(
+            why.starts_with("git isn't run in ") && why.ends_with("the folder is gone"),
+            "{why}"
+        );
         assert!(!why.contains("doesn't list"), "{why}");
         // git runs, and the folder isn't one of its worktrees.
         let init = std::process::Command::new("git")
