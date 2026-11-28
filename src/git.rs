@@ -28,7 +28,9 @@ const LOCATION_VARS: [&str; 7] = [
 /// on `log`. A `config.worktree` in a git folder is such a file once `extensions.worktreeConfig`
 /// is on, and nothing switches that off for one call. Hooks, the remote's transport and filters
 /// stay as configured: they're the repository's own way of working, which taskman's fetch and
-/// checkouts follow (see "taskman's own git calls" in docs/design.md).
+/// checkouts follow (see "taskman's own git calls" in docs/design.md). Before git 2.36,
+/// `core.fsmonitor=false` is read as a hook's path, which fails to run, and git then looks at
+/// every file itself: the same answer, as slowly as with no monitor.
 const OVERRIDES: [&str; 2] = ["core.fsmonitor=false", "log.showSignature=false"];
 
 /// How long git gets to say whether it trusts a repository (`trusted`), where the caller has no
@@ -203,12 +205,11 @@ fn is_git_dir(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
-/// The path a small file names on its first line, after `prefix`: a `.git` file's `gitdir: `, a
-/// worktree record's `gitdir` or `commondir`. None for anything but a regular file that names
-/// one; opened without waiting, so a named pipe put in its place holds nothing up.
-fn named_in(file: &Path, prefix: &str) -> Option<PathBuf> {
+/// The first 8 KiB of `file`, one of the small files git keeps beside a repository. None for
+/// anything but a regular file: opened without waiting, so a named pipe put in its place holds
+/// nothing up.
+fn small_file(file: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
-    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::OpenOptionsExt;
     let f =
         std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(file).ok()?;
@@ -217,6 +218,15 @@ fn named_in(file: &Path, prefix: &str) -> Option<PathBuf> {
     }
     let mut bytes = Vec::new();
     f.take(8192).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The path a small file names on its first line, after `prefix`: a `.git` file's `gitdir: `, a
+/// worktree record's `gitdir` or `commondir`, a git folder's `HEAD` (`ref: refs/heads/`). None
+/// when it isn't a regular file (`small_file`) or names none.
+fn named_in(file: &Path, prefix: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = small_file(file)?;
     let line = bytes.split(|&b| b == b'\n').next()?;
     let line = line.strip_prefix(prefix.as_bytes())?.trim_ascii_end();
     (!line.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(line.to_vec())))
@@ -236,8 +246,32 @@ fn records(common: &Path) -> Vec<(PathBuf, PathBuf)> {
     records.into_iter().filter_map(named).collect()
 }
 
+/// The repository's main checkout and its git folder, as found from `own`, the project's: the
+/// project's own folder when it is the main checkout; when the project is itself a linked
+/// worktree, the folder whose `.git` is the common folder. None for a bare repository, and for a
+/// linked worktree of one whose main checkout keeps its git folder elsewhere
+/// (`--separate-git-dir`), which nothing taskman reads records.
+fn main_checkout(own: &Found) -> Option<(PathBuf, PathBuf)> {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let common = real(&own.common)?;
+    if real(&own.git_dir)? == common {
+        return Some((real(own.checkout.as_deref()?)?, own.git_dir.clone()));
+    }
+    let parent = common.parent()?;
+    let theirs = common.file_name() == Some(std::ffi::OsStr::new(".git"))
+        && real(&parent.join(".git")).as_ref() == Some(&common);
+    theirs.then(|| (parent.to_path_buf(), own.common.clone()))
+}
+
+/// Every checkout of the repository `own` is the project's, each resolved, with its git folder:
+/// the main checkout first (`main_checkout`), then the linked worktrees its records name.
+fn checkouts(own: &Found) -> Vec<(PathBuf, PathBuf)> {
+    main_checkout(own).into_iter().chain(records(&own.common)).collect()
+}
+
 /// What git is given for `dir`: the project's own git folder (`own_folders`) when `dir` is the
-/// project's folder `repo`; for a linked worktree, its record in the repository's `worktrees/`,
+/// project's folder `repo`; for the repository's main checkout when the project is a linked
+/// worktree, its `.git`; for a linked worktree, its record in the repository's `worktrees/`,
 /// found by the record's `gitdir` naming the worktree. Never from the worktree's own `.git` file,
 /// which is in its session's reach: a worktree no record names gets no git at all, rather than
 /// whichever repository that file points at. `limit` is for asking git, where it has to be
@@ -249,7 +283,7 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
     let found = if real(repo).as_ref() == Some(&here) {
         own
     } else {
-        let recorded = records(&own.common).into_iter().find(|(root, _)| *root == here);
+        let recorded = checkouts(&own).into_iter().find(|(root, _)| *root == here);
         let Some((_, record)) = recorded else {
             let why = format!(
                 "{} has no worktree record that names it. If the folder was moved, run git worktree repair in it; otherwise close the ticket and add it again",
@@ -264,21 +298,28 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
     Ok(Pin { git_dir: found.git_dir, common })
 }
 
-/// Whether `path` belongs to the user taskman runs as, by git's own rule for a repository it
-/// finds: for root, root's files and those of the user who ran sudo.
+/// Whether `path` belongs to the user taskman runs as (`owned`), looked at as git does, without
+/// following a link.
 fn ours(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     #[cfg(test)]
     if tests::OTHER_OWNER.get().is_some() {
         return false;
     }
-    let Ok(owner) = std::fs::metadata(path).map(|m| m.uid()) else { return false };
+    let Ok(owner) = std::fs::symlink_metadata(path).map(|m| m.uid()) else { return false };
     // SAFETY: takes nothing and can't fail.
     let me = unsafe { libc::geteuid() };
+    let sudo = std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse::<u32>().ok());
+    owned(owner, me, sudo)
+}
+
+/// git's rule for whether a repository owned by `owner` is the user's, who is `me`: theirs only,
+/// except for root, to whom root's own count, and those of the user who ran sudo (`sudo`, from
+/// `SUDO_UID`).
+fn owned(owner: u32, me: u32, sudo: Option<u32>) -> bool {
     if me != 0 {
         return owner == me;
     }
-    let sudo = std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse::<u32>().ok());
     owner == 0 || sudo == Some(owner)
 }
 
@@ -298,8 +339,9 @@ fn trusted(found: &Found, limit: Duration) -> io::Result<()> {
     let mut ask = plain();
     #[cfg(test)]
     let mut ask = tests::asker().unwrap_or_else(plain);
-    ask.arg("-C").arg(at).args(["rev-parse", "--path-format=absolute", "--git-dir"]);
-    ask.arg("--git-common-dir");
+    // Without `--path-format=absolute`, which git before 2.31 doesn't know: the answers can be
+    // relative to the folder asked, and are resolved here.
+    ask.arg("-C").arg(at).args(["rev-parse", "--git-dir", "--git-common-dir"]);
     #[cfg(test)]
     if tests::OTHER_OWNER.get() == Some(true) {
         ask.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
@@ -315,7 +357,7 @@ fn trusted(found: &Found, limit: Duration) -> io::Result<()> {
     }
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let answer = String::from_utf8_lossy(&out.stdout);
-    let answer: Vec<Option<PathBuf>> = answer.lines().map(|l| real(Path::new(l))).collect();
+    let answer: Vec<Option<PathBuf>> = answer.lines().map(|l| real(&at.join(l))).collect();
     let named = [real(&found.git_dir), real(&found.common)];
     if answer == named && answer.iter().all(Option::is_some) {
         return Ok(());
@@ -333,10 +375,39 @@ pub fn checkout_holding(repo: &Path, path: &Path) -> Option<PathBuf> {
     let own = own_folders(repo).ok()?;
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let here = real(path)?;
-    let main = own.checkout.as_deref().and_then(real);
-    let linked = records(&own.common).into_iter().map(|(root, _)| root);
-    let holding = main.into_iter().chain(linked).filter(|root| here.starts_with(root));
+    let project = own.checkout.as_deref().and_then(real);
+    let all = checkouts(&own).into_iter().map(|(root, _)| root);
+    let holding = project.into_iter().chain(all).filter(|root| here.starts_with(root));
     holding.max_by_key(|root| root.components().count())
+}
+
+/// The checkouts of the project at `repo`, as `git worktree list` would give them but read from
+/// the repository's own folders, running nothing: the main checkout first (the project's folder
+/// when that can't be told, or a bare repository's own), then the linked worktrees its records
+/// name, each with the branch its `HEAD` names and whether its record is locked. Each file is read
+/// as `small_file` reads it, so a named pipe in place of a record's file holds nothing up, where
+/// git's own `worktree list` waits on it. None when `repo` is no repository.
+pub fn listed(repo: &Path) -> Option<crate::github::Worktrees> {
+    let own = own_folders(repo).ok()?;
+    let branch = |git_dir: &Path| {
+        let named = named_in(&git_dir.join("HEAD"), "ref: refs/heads/")?;
+        named.to_str().map(str::to_string)
+    };
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let main = main_checkout(&own).or_else(|| {
+        let at = own.checkout.as_deref().unwrap_or(&own.git_dir);
+        Some((real(at)?, own.git_dir.clone()))
+    });
+    let mut out: crate::github::Worktrees = Vec::new();
+    if let Some((path, git_dir)) = main {
+        out.push(crate::github::Worktree { branch: branch(&git_dir), path, locked: None });
+    }
+    for (path, record) in records(&own.common) {
+        let locked = small_file(&record.join("locked"))
+            .map(|why| String::from_utf8_lossy(&why).trim_end().to_string());
+        out.push(crate::github::Worktree { branch: branch(&record), path, locked });
+    }
+    Some(out)
 }
 
 /// The folder git would take `path` to be in a repository at: the nearest one at or above it that
@@ -560,6 +631,160 @@ mod tests {
         OTHER_OWNER.set(None);
         assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
         assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// A project can be a linked worktree itself, and a ticket's session can land in the
+    /// repository's main checkout, its branch being checked out there. That folder is in no
+    /// record under `worktrees/`, and is found as the one whose `.git` is the common folder.
+    #[test]
+    fn a_project_that_is_a_linked_worktree_reaches_the_main_checkout() {
+        let (_, repo, wt) = with_worktree("git-linked-project");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        // The worktree is the project; the main checkout is where a ticket's session runs.
+        assert_eq!(out(run_in(&wt, &repo, &BRANCH, LIMIT)), "main");
+        assert_eq!(out(run(&wt, &BRANCH, LIMIT)), "eng-1");
+        assert_eq!(checkout_holding(&wt, &repo.join("src")), Some(repo.clone()));
+        assert_eq!(checkout_holding(&wt, &wt), Some(wt.clone()));
+        let listed: Vec<PathBuf> = listed(&wt).unwrap().into_iter().map(|w| w.path).collect();
+        assert_eq!(listed, [repo, wt]);
+    }
+
+    /// What taskman reads of the repository's folders is what git would list, branches and
+    /// locks included.
+    #[test]
+    fn lists_the_checkouts_as_git_does() {
+        let (root, repo, wt) = with_worktree("git-listed");
+        let script = format!(
+            "git worktree add -q --detach '{root}/detached' && \
+             git worktree add -q -b eng-3 '{root}/locked' && \
+             git worktree lock --reason 'on a stick' '{root}/locked' && \
+             git worktree add -q -b eng-4 '{root}/plain-lock' && \
+             git worktree lock '{root}/plain-lock'",
+            root = root.display()
+        );
+        sh(&repo, &script);
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        let git = crate::github::parse_worktrees(&String::from_utf8_lossy(&git.stdout));
+        let ours = listed(&repo).unwrap();
+        let key = |w: &crate::github::Worktree| {
+            (std::fs::canonicalize(&w.path).unwrap(), w.branch.clone(), w.locked.clone())
+        };
+        let mut want: Vec<_> = git.iter().map(key).collect();
+        let mut got: Vec<_> = ours.iter().map(key).collect();
+        // The main checkout first, as git has it; the rest in any order.
+        assert_eq!(got[0], want[0]);
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
+        assert_eq!(ours.len(), 5, "{ours:?}");
+        assert!(ours.iter().any(|w| w.path == wt && w.branch.as_deref() == Some("eng-1")));
+        assert_eq!(listed(&root), None);
+    }
+
+    /// A named pipe put in place of a file git keeps beside a repository holds nothing up: a
+    /// record's `gitdir` or `commondir`, a project's `.git` file.
+    #[test]
+    fn a_pipe_in_place_of_a_pointer_holds_nothing_up() {
+        let (root, repo, wt) = with_worktree("git-pipes");
+        let record = repo.join(".git/worktrees/acme-eng-1");
+        let fifo = |at: &Path| {
+            let _ = std::fs::remove_file(at);
+            let path = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
+            // SAFETY: a NUL-terminated path of the test's own.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        };
+        let (other, plain) = (root.join("other"), root.join("plain"));
+        std::fs::create_dir_all(&other).unwrap();
+        sh(
+            &root,
+            &format!(
+                "git init -q -b main plain && git -C plain {ID} commit -q --allow-empty -m one"
+            ),
+        );
+        let looked = std::thread::spawn({
+            let (repo, wt, record, other, plain) =
+                (repo.clone(), wt.clone(), record.clone(), other.clone(), plain.clone());
+            move || {
+                // In place of the record's `commondir`: git is told the common folder.
+                fifo(&record.join("commondir"));
+                let cmd = command_in(&repo, &wt).unwrap();
+                let common =
+                    cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new("GIT_COMMON_DIR"));
+                let named = common.and_then(|(_, v)| v).map(PathBuf::from);
+                // In place of its `gitdir`, holding what the file held: still no record names the
+                // worktree, as only a regular file is read.
+                fifo(&record.join("gitdir"));
+                let mut held = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(record.join("gitdir"))
+                    .unwrap();
+                std::io::Write::write_all(
+                    &mut held,
+                    format!("{}\n", wt.join(".git").display()).as_bytes(),
+                )
+                .unwrap();
+                let no_record = command_in(&repo, &wt).map(|_| ()).map_err(|e| refused(&e));
+                let holding = checkout_holding(&repo, &wt);
+                let names: Vec<PathBuf> =
+                    listed(&repo).unwrap().into_iter().map(|w| w.path).collect();
+                // In place of a project's `.git` file.
+                fifo(&other.join(".git"));
+                let pipe_dot = command(&other).map(|_| ()).map_err(|e| refused(&e));
+                // A git folder's `HEAD`: no branch.
+                fifo(&plain.join(".git/HEAD"));
+                let branch = listed(&plain).unwrap()[0].branch.clone();
+                (named, no_record, holding, names, pipe_dot, branch)
+            }
+        });
+        let started = Instant::now();
+        while !looked.is_finished() {
+            assert!(started.elapsed() < Duration::from_secs(20), "waited on a pipe");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (named, no_record, holding, names, pipe_dot, branch) = looked.join().unwrap();
+        assert_eq!(named, Some(repo.join(".git")));
+        assert_eq!(no_record, Err(true));
+        assert_eq!(holding, None);
+        assert_eq!(names, [repo]);
+        assert_eq!(pipe_dot, Err(true));
+        assert_eq!(branch, None);
+    }
+
+    /// git's rule for whose a repository is, which `ours` applies to what it looks at.
+    #[test]
+    fn a_repository_is_its_owners_and_for_root_also_sudos_user() {
+        assert!(owned(1000, 1000, None));
+        assert!(!owned(1001, 1000, None));
+        // Another's, though their name is in SUDO_UID: only root goes by it.
+        assert!(!owned(1001, 1000, Some(1001)));
+        assert!(!owned(0, 1000, None));
+        assert!(owned(0, 0, None));
+        assert!(owned(1000, 0, Some(1000)));
+        assert!(!owned(1001, 0, Some(1000)));
+        assert!(!owned(1000, 0, None));
+    }
+
+    /// git's answer must name folders that are there: two that can't be resolved aren't the
+    /// folders taskman found, even if those can't be resolved either.
+    #[test]
+    fn an_answer_naming_no_folder_is_no_yes() {
+        let found = Found {
+            git_dir: "/nonexistent-git-dir".into(),
+            common: "/nonexistent-common".into(),
+            checkout: None,
+        };
+        OTHER_OWNER.set(Some(false));
+        ASK_WITH.set(Some("echo /nonexistent-git-dir; echo /nonexistent-common"));
+        let e = trusted(&found, LIMIT).unwrap_err();
+        ASK_WITH.set(None);
+        OTHER_OWNER.set(None);
+        assert!(refused(&e) && e.to_string().contains("leads somewhere"), "{e}");
     }
 
     #[test]

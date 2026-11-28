@@ -212,15 +212,16 @@ impl Here {
 
     /// `dir`, with the worktrees of the project whose repository it's in. Which project that is
     /// comes from taskman's own state, the projects' folders and the worktrees their
-    /// repositories record (`git::checkout_holding`), never from asking git in `dir`: there git
-    /// goes by the folder's own `.git` file, which in a ticket's worktree its session can write.
-    /// So a folder in a repository that is no project's has no worktrees here, and belongs to
-    /// none.
+    /// repositories record (`git::checkout_holding`), never from asking git in `dir`, where git
+    /// goes by the folder's own `.git` file; and its worktrees are read from the repository's
+    /// folders (`git::listed`) rather than by `git worktree list`, which waits on a named pipe
+    /// in place of a record's file. So a folder in a repository that is no project's has no
+    /// worktrees here, and belongs to none.
     fn at(dir: &Path, projects: &[Project]) -> Here {
         let holding =
             projects.iter().filter_map(|p| Some((crate::git::checkout_holding(&p.repo, dir)?, p)));
         let project = holding.max_by_key(|(root, _)| root.components().count()).map(|(_, p)| p);
-        let worktrees = project.and_then(|p| github::worktrees(&p.repo)).unwrap_or_default();
+        let worktrees = project.and_then(|p| crate::git::listed(&p.repo)).unwrap_or_default();
         Here { dir: real(dir), worktrees }
     }
 
@@ -1563,6 +1564,17 @@ mod tests {
         let here = Here::at(&deep, &s.projects);
         assert_eq!(listed(&here), ours);
         assert!(crate::git::trap::sprung(&root).is_empty());
+        // A named pipe in place of the worktree's record holds nothing up, where `git worktree
+        // list` would wait on it: the worktree is no longer listed.
+        let gitdir = repo.join(".git/worktrees/acme-ENG-52/gitdir");
+        std::fs::remove_file(&gitdir).unwrap();
+        let fifo = std::ffi::CString::new(gitdir.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path of the test's own.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let here = Here::at(&repo, &s.projects);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "waited on a pipe");
+        assert_eq!(listed(&here), ours[..1]);
         // A repository that is no project's: its folders belong to none.
         let other = Here::at(&root.join("pointed"), &s.projects);
         assert!(other.worktrees.is_empty());
