@@ -306,6 +306,21 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
     Ok(Pin { git_dir: found.git_dir, common })
 }
 
+/// The paths whose owner git looks at before it trusts the repository `found` (git's setup.c,
+/// `ensure_valid_ownership`, each with `lstat`): the folder it was found from, resolved; the
+/// `.git` there, itself, not where a link leads; and the git folder, resolved, which for a `.git`
+/// file is the folder it names. Empty when the folder isn't there.
+fn owners_looked_at(found: &Found) -> Vec<PathBuf> {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let Some(at) = real(found.checkout.as_deref().unwrap_or(&found.git_dir)) else {
+        return Vec::new();
+    };
+    let dot = at.join(".git");
+    let dot = dot.symlink_metadata().is_ok().then_some(dot);
+    let git_dir = real(&found.git_dir);
+    std::iter::once(at).chain(dot).chain(git_dir).collect()
+}
+
 /// Whether `path` belongs to the user taskman runs as (`ours_as`).
 fn ours(path: &Path) -> bool {
     #[cfg(test)]
@@ -318,12 +333,12 @@ fn ours(path: &Path) -> bool {
     ours_as(path, me, sudo)
 }
 
-/// Whether `path` belongs to user `me` (`owned`), with `sudo` the user who ran sudo: the folder
-/// it resolves to, as git looks at the real folder. A path that isn't there is no one's.
+/// Whether `path` itself belongs to user `me` (`owned`), with `sudo` the user who ran sudo: a
+/// link's own owner, as git's `lstat`; which paths to ask about is `owners_looked_at`'s. A path
+/// that isn't there is no one's.
 fn ours_as(path: &Path, me: u32, sudo: Option<u32>) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let Ok(real) = std::fs::canonicalize(path) else { return false };
-    let Ok(owner) = std::fs::symlink_metadata(real).map(|m| m.uid()) else { return false };
+    let Ok(owner) = std::fs::symlink_metadata(path).map(|m| m.uid()) else { return false };
     owned(owner, me, sudo)
 }
 
@@ -343,10 +358,8 @@ fn owned(owner: u32, me: u32, sudo: Option<u32>) -> bool {
 /// find the folders taskman found. `rev-parse` runs nothing a configuration names.
 fn trusted(found: &Found, limit: Duration) -> io::Result<()> {
     let at = found.checkout.as_deref().unwrap_or(&found.git_dir);
-    // What git looks at: the checkout, its `.git` and the git folder.
-    let dot = at.join(".git");
-    let dot = dot.symlink_metadata().is_ok().then_some(dot.as_path());
-    if [Some(at), dot, Some(found.git_dir.as_path())].into_iter().flatten().all(ours) {
+    let looked = owners_looked_at(found);
+    if !looked.is_empty() && looked.iter().all(|p| ours(p)) {
         return Ok(());
     }
     #[cfg(not(test))]
@@ -701,6 +714,42 @@ mod tests {
         assert_eq!(checkout_holding(&wt, &repo), Some(repo.clone()));
     }
 
+    /// A submodule's `.git` file names a folder under the outer repository's `.git/modules`,
+    /// which is no worktree's record: the submodule is its own repository, with no other common
+    /// folder, wherever it sits, also under a folder named `worktrees`.
+    #[test]
+    fn a_submodule_as_a_project_is_its_own_repository() {
+        let root = scratch("git-submodule-project");
+        let script = format!(
+            "git init -q -b main lib && git -C lib {ID} commit -q --allow-empty -m lib && \
+             git init -q -b main outer && cd outer && \
+             git -c protocol.file.allow=always submodule -q add ../lib sub && \
+             git -c protocol.file.allow=always submodule -q add ../lib worktrees/lib && \
+             git {ID} commit -q -m subs"
+        );
+        sh(&root, &script);
+        for at in ["outer/sub", "outer/worktrees/lib"] {
+            let sub = root.join(at);
+            let want = Command::new("git").arg("-C").arg(&sub).args(["rev-parse", "HEAD"]).output();
+            let want = String::from_utf8_lossy(&want.unwrap().stdout).trim().to_string();
+            assert_eq!(out(run(&sub, &["rev-parse", "HEAD"], LIMIT)), want, "{at}");
+            let cmd = command(&sub).unwrap();
+            let common = cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new("GIT_COMMON_DIR"));
+            assert_eq!(common.and_then(|(_, v)| v), None, "{at}");
+        }
+    }
+
+    /// A repository whose `.git` is a link to a folder beside it: from a linked-worktree
+    /// project, its folder is still the main checkout, as git has it.
+    #[test]
+    fn a_main_checkout_whose_git_is_a_link_is_found() {
+        let (_, repo, wt) = with_worktree("git-linked-dot-git");
+        sh(&repo, "mv .git .git-real && ln -s .git-real .git");
+        assert_eq!(out(run_in(&wt, &repo, &BRANCH, LIMIT)), "main");
+        assert_eq!(checkout_holding(&wt, &repo), Some(repo.clone()));
+        assert_eq!(listed(&wt).unwrap()[0].path, repo);
+    }
+
     /// The main checkout comes before the records: one planted to name its folder doesn't
     /// decide which git folder it gets.
     #[test]
@@ -716,30 +765,49 @@ mod tests {
         assert_eq!(listed(&wt).unwrap()[0].path, repo);
     }
 
-    /// `ours` with the user given: the folder a path resolves to, and git's rule for it.
+    /// `ours` with the user given: a path's own owner, by git's rule.
     #[test]
-    fn a_folder_is_looked_at_where_it_resolves_and_by_gits_rule() {
+    fn a_path_is_its_owners_by_gits_rule() {
         use std::os::unix::fs::MetadataExt;
         let dir = scratch("git-ours");
-        let mine = std::fs::metadata(&dir).unwrap().uid();
-        let link = dir.with_extension("link");
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&dir, &link).unwrap();
-        for at in [&dir, &link] {
-            assert!(ours_as(at, mine, None), "{}", at.display());
-            assert!(!ours_as(at, mine + 1, None));
-            assert!(!ours_as(at, mine + 1, Some(mine)), "only root goes by sudo's user");
-            if mine != 0 {
-                assert!(ours_as(at, 0, Some(mine)), "root, for the user who ran sudo");
-                assert!(!ours_as(at, 0, None));
-                assert!(!ours_as(at, 0, Some(mine + 1)));
-            }
+        let mine = std::fs::symlink_metadata(&dir).unwrap().uid();
+        assert!(ours_as(&dir, mine, None));
+        assert!(!ours_as(&dir, mine + 1, None));
+        assert!(!ours_as(&dir, mine + 1, Some(mine)), "only root goes by sudo's user");
+        if mine != 0 {
+            assert!(ours_as(&dir, 0, Some(mine)), "root, for the user who ran sudo");
+            assert!(!ours_as(&dir, 0, None));
+            assert!(!ours_as(&dir, 0, Some(mine + 1)));
         }
-        // A link to nothing is no one's.
-        let dangling = dir.with_extension("dangling");
-        let _ = std::fs::remove_file(&dangling);
-        std::os::unix::fs::symlink(dir.join("gone"), &dangling).unwrap();
-        assert!(!ours_as(&dangling, mine, None));
+        assert!(!ours_as(&dir.join("gone"), mine, None), "a path that isn't there is no one's");
+    }
+
+    /// The paths whose owner git looks at, as its setup.c does: the folder, resolved; its `.git`
+    /// itself, a link not followed; the git folder, resolved.
+    #[test]
+    fn looks_at_the_owners_git_looks_at() {
+        let (root, repo, wt) = with_worktree("git-owners");
+        // The project reached through a link, its `.git` a link to a folder beside it.
+        sh(&repo, "mv .git ../acme.git && ln -s ../acme.git .git");
+        let through = root.join("through");
+        std::os::unix::fs::symlink(&repo, &through).unwrap();
+        let own = own_folders(&through).unwrap();
+        assert_eq!(
+            owners_looked_at(&own),
+            [repo.clone(), repo.join(".git"), root.join("acme.git")],
+            "the checkout resolved, the link itself, where it leads"
+        );
+        // A worktree: its `.git` file, and the record it names.
+        let found = Found {
+            git_dir: root.join("acme.git/worktrees/acme-eng-1"),
+            common: root.join("acme.git"),
+            checkout: Some(wt.clone()),
+        };
+        assert_eq!(
+            owners_looked_at(&found),
+            [wt.clone(), wt.join(".git"), root.join("acme.git/worktrees/acme-eng-1")]
+        );
+        assert!(owners_looked_at(&Found { checkout: Some(root.join("gone")), ..found }).is_empty());
     }
 
     /// What taskman reads of the repository's folders is what git would list, branches and
