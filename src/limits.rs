@@ -4,8 +4,9 @@
 //! Neither CLI has a command that prints them. Claude Code passes them to a status line command, so
 //! its sessions start with one that saves them (`statusline`); Codex writes them with its token
 //! counts into the session's rollout file, whose end its hooks read (`hook::run`). Both leave one
-//! record beside the session's status file; the TUI's poll keeps each session's latest, and the
-//! footer shows the newest for each CLI (`App::poll_status`, `Readings`). See "Usage limits" in docs/design.md.
+//! record beside the session's status file; the TUI's poll merges each reading it reads, window by
+//! window, into one fact per window for each CLI, which the footer shows (`App::poll_status`,
+//! `Facts`). See "Usage limits" in docs/design.md.
 //!
 //! Both parsers read text another program wrote: anything odd or missing gives no reading, never
 //! a wrong one. The record holds numbers and the CLI's name only: no prompt, message or path.
@@ -313,121 +314,108 @@ pub fn save(status: &Path, reading: Reading) -> std::io::Result<()> {
     write_whole(&path, &serde_json::to_string(&reading)?)
 }
 
-/// Each session's latest reading, by its status file, from which the footer shows the newest for
-/// each CLI: every session of one taskman runs its CLI with the same login, so that's the
-/// account's. Kept whole rather than as the newest alone, which is worked out again each time it's
-/// shown, with the time then: so the answer never depends on the order the records were read in,
-/// and a reading passed over while the clock was wrong is chosen again once it's right.
-///
-/// A reading whose session goes (its ticket closed, an agent renamed, its record gone) is kept,
-/// the best of those gone for each CLI (`gone`): use only grows within a window, so it's still
-/// the best fact about the account, and showing an older one instead would understate the use. It
-/// takes part by the same rule until a newer reading outranks it or its windows reset. It lives in
-/// memory only, so a restart of taskman forgets it.
-#[derive(Default)]
-pub struct Readings {
-    sessions: Vec<(PathBuf, Reading)>,
-    gone: Vec<Reading>,
+/// How far apart, in seconds, the resets one window gives can be and still be the same period.
+/// Within a period they were seen to wobble by at most 36 s (Codex; Claude Code's fall on the
+/// hour); different periods' resets were days apart, the closest about 3 days. The merge rests on
+/// that: one period's resets lie within this of each other, and different periods' are further
+/// apart than this.
+const PERIOD: i64 = 600;
+
+/// What's known of one window of an account's limits, from every reading of it (`Facts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fact {
+    /// When its period resets: the latest of the resets its readings gave, or none.
+    pub resets_at: Option<i64>,
+    /// The most used any reading of this period gave.
+    pub used: f64,
+    /// When a response last confirmed it: the latest of its readings' times.
+    pub at: i64,
 }
 
-impl Readings {
-    /// `reading` as the latest of the session whose status file is `session`, at `now`, or none,
-    /// when its record is gone or unreadable. Returns whether that changed anything.
-    pub fn set(&mut self, session: &Path, reading: Option<Reading>, now: i64) -> bool {
-        let at = self.sessions.iter().position(|(s, _)| s == session);
-        match (at, reading) {
-            (Some(i), Some(r)) if self.sessions[i].1 == r => false,
-            (Some(i), Some(r)) => {
-                self.sessions[i].1 = r;
-                true
+impl Fact {
+    /// The two merged, for one window. Readings of a later period replace an earlier one's,
+    /// and readings of an earlier period say nothing. Within a period, the greater percent and
+    /// the later time: use only grows within a period. A window with no reset time can't be
+    /// placed in a period, so any with one outranks it, and among those with none the later
+    /// reading stands (of two from the same second, the greater percent). The merge is the same
+    /// in any order, any grouping, and with any reading given twice, so neither the order nor
+    /// which sessions are still open decides what shows, and nothing is ever chosen against.
+    ///
+    /// Data that breaks the assumption under `PERIOD` (resets drifting further than it within one
+    /// period) still merges to one of the facts given, or their mix, without looping or failing:
+    /// only the order of the merges may then decide which period stands.
+    fn merge(&self, other: &Fact) -> Fact {
+        match (self.resets_at, other.resets_at) {
+            (Some(a), Some(b)) if a.abs_diff(b) > PERIOD.unsigned_abs() => {
+                if a > b {
+                    self.clone()
+                } else {
+                    other.clone()
+                }
             }
-            (None, Some(r)) => {
-                self.sessions.push((session.to_path_buf(), r));
-                true
-            }
-            (Some(i), None) => {
-                let (_, r) = self.sessions.remove(i);
-                self.keep_gone(r, now);
-                true
-            }
-            (None, None) => false,
+            (Some(a), Some(b)) => Fact {
+                resets_at: Some(a.max(b)),
+                used: self.used.max(other.used),
+                at: self.at.max(other.at),
+            },
+            (Some(_), None) => self.clone(),
+            (None, Some(_)) => other.clone(),
+            (None, None) if (self.at, self.used) >= (other.at, other.used) => self.clone(),
+            (None, None) => other.clone(),
         }
     }
+}
 
-    /// Lets go of the sessions `keep` doesn't name, at `now`, as when their ticket is closed:
-    /// their readings are kept as gone. Returns whether any went.
-    pub fn retain(&mut self, keep: impl Fn(&Path) -> bool, now: i64) -> bool {
-        let (stay, go): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.sessions).into_iter().partition(|(s, _)| keep(s));
-        self.sessions = stay;
-        let went = !go.is_empty();
-        for (_, r) in go {
-            self.keep_gone(r, now);
+/// Every reading of the accounts' limits, merged window by window into one fact per window for
+/// each CLI: every session of one taskman runs its CLI with the same login, so they're its
+/// account's. A reading is merged in when it's read, and stays merged whatever becomes of its
+/// session (a ticket closed, an agent renamed): a fact goes only when its period resets or it's
+/// older than its window. It lives in memory only, so a restart of taskman starts again from the
+/// records there are.
+///
+/// Two costs, both towards "more used", the safe side for a budget: a percent a provider lowers
+/// within a period (a limit raised mid-week) shows higher until the reset, and sessions on two
+/// accounts of one CLI show the higher of the two.
+#[derive(Default, Debug, PartialEq)]
+pub struct Facts(std::collections::BTreeMap<(String, i64), Fact>);
+
+impl Facts {
+    /// Merges `reading` in, a window at a time.
+    pub fn fold(&mut self, reading: &Reading) {
+        if reading.cli().is_none() {
+            return;
         }
-        went
-    }
-
-    /// Keeps `r`, whose session has gone, if it outranks the reading kept for its CLI at `now`.
-    fn keep_gone(&mut self, r: Reading, now: i64) {
-        match self.gone.iter_mut().find(|g| g.cli == r.cli) {
-            Some(g) if rank(g, now) >= rank(&r, now) => {}
-            Some(g) => *g = r,
-            None => self.gone.push(r),
+        for w in &reading.windows {
+            let new = Fact { resets_at: w.resets_at, used: w.used, at: reading.at };
+            let key = (reading.cli.clone(), w.minutes);
+            let merged = match self.0.get(&key) {
+                Some(f) => f.merge(&new),
+                None => new,
+            };
+            self.0.insert(key, merged);
         }
-    }
-
-    /// The newest reading for each CLI at `now`, of those with a window that still says
-    /// anything (`Window::live`). One dated more than a few seconds after now is from a clock
-    /// that has since been put back (`FUTURE`): every reading on one machine is dated by the same
-    /// clock. It ranks below any reading that isn't, whatever its date; otherwise the later date
-    /// wins. Of two from the same second, the one ahead of every other by the window they share
-    /// (`ahead`); failing that, the session's file, last. So the answer is the same whatever the
-    /// order.
-    fn newest(&self, now: i64) -> Vec<&Reading> {
-        Cli::ALL
-            .into_iter()
-            .filter_map(|cli| {
-                let all = self.sessions.iter().map(|(s, r)| (Some(s.as_path()), r));
-                let all = all.chain(self.gone.iter().map(|r| (None, r)));
-                let mine: Vec<(Option<&Path>, &Reading)> = all
-                    .filter(|(_, r)| r.cli() == Some(cli))
-                    .filter(|(_, r)| r.windows.iter().any(|w| w.live(r.at, now)))
-                    .collect();
-                let top = mine.iter().map(|(_, r)| rank(r, now)).max()?;
-                let tied: Vec<&(Option<&Path>, &Reading)> =
-                    mine.iter().filter(|(_, r)| rank(r, now) == top).collect();
-                let ahead_of_all = tied
-                    .iter()
-                    .find(|(_, a)| tied.iter().all(|(_, b)| std::ptr::eq(*a, *b) || ahead(a, b)));
-                let (_, r) = ahead_of_all.or_else(|| tied.iter().max_by_key(|(s, _)| *s))?;
-                Some(*r)
-            })
-            .collect()
     }
 
     /// The limits as the footer shows them at `now`, in the longest form `room` columns hold. None
-    /// with no reading, or once every window read has reset.
+    /// with no fact, or once every window has reset or grown older than itself.
     pub fn line(&self, now: i64, room: usize) -> Option<String> {
-        line(&self.newest(now), now, room)
+        let shown: Vec<(Cli, Vec<(Window, i64)>)> = Cli::ALL
+            .into_iter()
+            .filter_map(|cli| {
+                let live: Vec<(Window, i64)> = self
+                    .0
+                    .iter()
+                    .filter(|((c, _), _)| *c == cli.label())
+                    .map(|((_, minutes), f)| {
+                        (Window { minutes: *minutes, resets_at: f.resets_at, used: f.used }, f.at)
+                    })
+                    .filter(|(w, at)| w.live(*at, now))
+                    .collect();
+                (!live.is_empty()).then_some((cli, live))
+            })
+            .collect();
+        line(&shown, now, room)
     }
-}
-
-/// Where a reading ranks at `now`: dated by a clock since put back last, then by date.
-fn rank(r: &Reading, now: i64) -> (bool, i64) {
-    (r.at <= now.saturating_add(FUTURE), r.at)
-}
-
-/// Whether `a` is the later of two readings from the same second, as their windows tell: use only
-/// grows within a window, so of two readings of the same window with the same reset, the one with
-/// more used. Compared by the longest window they share; with none, or different resets (just
-/// after a reset the lower percent is the fresh one), neither is.
-fn ahead(a: &Reading, b: &Reading) -> bool {
-    let shared = a.windows.iter().filter_map(|wa| {
-        let wb = b.windows.iter().find(|wb| wb.minutes == wa.minutes)?;
-        Some((wa, wb))
-    });
-    let Some((wa, wb)) = shared.max_by_key(|(wa, _)| wa.minutes) else { return false };
-    wa.resets_at.is_some() && wa.resets_at == wb.resets_at && wa.used > wb.used
 }
 
 /// What a window is called by its length.
@@ -468,27 +456,20 @@ fn until(secs: i64) -> String {
     }
 }
 
-fn line(readings: &[&Reading], now: i64, room: usize) -> Option<String> {
-    let shown: Vec<(Cli, &Reading, Vec<&Window>)> = Cli::ALL
-        .into_iter()
-        .filter_map(|cli| {
-            let r = readings.iter().copied().find(|r| r.cli() == Some(cli))?;
-            let live: Vec<&Window> = r.windows.iter().filter(|w| w.live(r.at, now)).collect();
-            (!live.is_empty()).then_some((cli, r, live))
-        })
-        .collect();
+/// The footer's text for each CLI's live windows, each with when it was last confirmed, at `now`.
+fn line(shown: &[(Cli, Vec<(Window, i64)>)], now: i64, room: usize) -> Option<String> {
     if shown.is_empty() {
         return None;
     }
     // The CLI is named unless it's the only one and the default, as in the pane's header.
-    let named = shown.len() > 1 || shown.iter().any(|(cli, ..)| !cli.is_default());
+    let named = shown.len() > 1 || shown.iter().any(|(cli, _)| !cli.is_default());
     let text = |long: bool| -> String {
         let parts: Vec<String> = shown
             .iter()
-            .map(|(cli, r, windows)| {
-                let windows: Vec<String> = windows
+            .map(|(cli, windows)| {
+                let text: Vec<String> = windows
                     .iter()
-                    .map(|w| {
+                    .map(|(w, _)| {
                         let used = format!("{} {}%", label(w.minutes), percent(w.used));
                         match w.resets_at {
                             Some(at) if long => {
@@ -500,16 +481,19 @@ fn line(readings: &[&Reading], now: i64, room: usize) -> Option<String> {
                     })
                     .collect();
                 let name = if named { format!("{} ", cli.label()) } else { String::new() };
-                // From a clock since put back: how old it is can't be told.
-                let age = now.saturating_sub(r.at);
-                let old = if r.at > now.saturating_add(FUTURE) {
+                // As old as the oldest number shown. One dated after now is from a clock since
+                // put back: how old it is can't be told.
+                let ahead = windows.iter().any(|(_, at)| *at > now.saturating_add(FUTURE));
+                let oldest = windows.iter().map(|(_, at)| *at).min().unwrap_or(now);
+                let age = now.saturating_sub(oldest);
+                let old = if ahead {
                     " (age unknown)".to_string()
                 } else if age > OLD {
                     format!(" ({})", util::ago_words(age))
                 } else {
                     String::new()
                 };
-                format!("{name}{}{old}", windows.join(" · "))
+                format!("{name}{}{old}", text.join(" · "))
             })
             .collect();
         parts.join(" · ")
@@ -542,14 +526,31 @@ mod tests {
         Reading { at, cli: "Codex".into(), windows, ..Reading::default() }
     }
 
-    /// The readings of sessions given as (status file's name, reading), set in that order.
-    fn readings(set: &[(&str, &Reading)]) -> Readings {
-        let mut all = Readings::default();
-        for (session, r) in set {
-            let path = format!("/state/status/acme/{session}.json");
-            all.set(Path::new(&path), Some((*r).clone()), NOW);
+    /// The facts of `readings`, merged in that order.
+    fn facts(readings: &[&Reading]) -> Facts {
+        let mut all = Facts::default();
+        for r in readings {
+            all.fold(r);
         }
         all
+    }
+
+    /// `line` for whole readings, each window as of its reading's time.
+    fn line_of(readings: &[Reading], now: i64, room: usize) -> Option<String> {
+        let shown: Vec<(Cli, Vec<(Window, i64)>)> = Cli::ALL
+            .into_iter()
+            .filter_map(|cli| {
+                let r = readings.iter().find(|r| r.cli() == Some(cli))?;
+                let live: Vec<(Window, i64)> = r
+                    .windows
+                    .iter()
+                    .filter(|w| w.live(r.at, now))
+                    .map(|w| (w.clone(), r.at))
+                    .collect();
+                (!live.is_empty()).then_some((cli, live))
+            })
+            .collect();
+        line(&shown, now, room)
     }
 
     /// When the fixtures were written: their resets are less than a week after.
@@ -815,7 +816,7 @@ mod tests {
         assert_eq!((saved.at, saved.windows.len()), (NOW, 1));
         // So another session's newer reading of the week still stands over it.
         let other = claude(NOW + 60, vec![week(25.0, 86400)]);
-        let all = readings(&[("ENG-53", &other), ("ENG-52", &saved)]);
+        let all = facts(&[&other, &saved]);
         assert_eq!(all.line(NOW + 3600, 200).unwrap(), "week 25% used, resets in 23h (59m ago)");
         // The five hours coming back, with the same numbers and no response since, is no news.
         let back = Reading {
@@ -890,180 +891,239 @@ mod tests {
         assert_eq!(huge(i64::MIN, &far), None, "a reset no window that old reaches");
         for (at, resets) in [(i64::MIN, ""), (0, ""), (0, far.as_str()), (i64::MAX, far.as_str())] {
             let r = huge(at, resets).unwrap();
-            let all = readings(&[("ENG-52", &r)]);
+            let all = facts(&[&r]);
             all.line(0, 200);
             all.line(i64::MAX, 200);
             all.line(i64::MIN, 200);
         }
         // A CLI this release doesn't know has no line.
         let other = Reading { cli: "Other".into(), ..claude(NOW, vec![week(5.0, 60)]) };
-        assert_eq!(readings(&[("ENG-52", &other)]).line(NOW, 200), None);
+        assert_eq!(facts(&[&other]).line(NOW, 200), None);
+    }
+
+    fn five(used: f64, resets_in: i64) -> Window {
+        Window { minutes: FIVE_HOURS, resets_at: Some(NOW + resets_in), used }
     }
 
     #[test]
-    fn the_newest_reading_of_each_cli_stands() {
-        let mut all = Readings::default();
-        assert_eq!(all.line(NOW, 200), None);
-        let session = |key: &str| PathBuf::from(format!("/state/status/acme/{key}.json"));
-        let set = |all: &mut Readings, key: &str, r: Reading| all.set(&session(key), Some(r), NOW);
-        assert!(set(&mut all, "ENG-52", claude(NOW - 60, vec![week(24.0, 7200)])));
-        // Another session's older reading doesn't show; nor is the same one set again a change.
-        assert!(set(&mut all, "ENG-53", claude(NOW - 600, vec![week(23.0, 7200)])));
-        assert!(!set(&mut all, "ENG-52", claude(NOW - 60, vec![week(24.0, 7200)])));
-        assert_eq!(all.line(NOW, 200).unwrap(), "week 24% used, resets in 2h");
-        assert!(set(&mut all, "ENG-70", claude(NOW, vec![week(25.0, 7200)])));
-        assert_eq!(all.line(NOW, 200).unwrap(), "week 25% used, resets in 2h");
-        // Codex's is its own account's.
-        assert!(set(&mut all, "ENG-61", codex(NOW - 30, vec![week(5.0, 90000)])));
+    fn each_window_shows_the_most_any_reading_of_its_period_gave() {
+        assert_eq!(Facts::default().line(NOW, 200), None);
+        // A five-hour reading from a session since closed, and an older week from another: each
+        // window has its own fact, and the week stays once the five hours reset.
+        let a = claude(NOW - 30, vec![five(90.0, 60)]);
+        let b = claude(NOW - 2400, vec![week(60.0, 86400)]);
+        for order in [[&a, &b], [&b, &a]] {
+            let all = facts(&order);
+            assert_eq!(
+                all.line(NOW, 200).unwrap(),
+                "5h 90% used, resets in 1m · week 60% used, resets in 1d (40m ago)"
+            );
+            assert_eq!(
+                all.line(NOW + 120, 200).unwrap(),
+                "week 60% used, resets in 23h 58m (42m ago)"
+            );
+        }
+        // Two readings of one period from the same second: the greater stands, in either order.
+        let c = claude(NOW, vec![week(80.0, 86400)]);
+        let d = claude(NOW, vec![week(81.0, 86400)]);
+        assert_eq!(facts(&[&c, &d]), facts(&[&d, &c]));
+        assert_eq!(facts(&[&c, &d]).line(NOW, 200).unwrap(), "week 81% used, resets in 1d");
+        // One reading names the week, another the same week lower, a third the five hours only.
+        let e = claude(NOW, vec![week(60.0, 86400)]);
+        let f = claude(NOW, vec![five(10.0, 3600)]);
         assert_eq!(
-            all.line(NOW, 200).unwrap(),
-            "Claude week 25% used, resets in 2h · Codex week 5% used, resets in 1d 1h"
+            facts(&[&c, &e, &f]).line(NOW, 200).unwrap(),
+            "5h 10% used, resets in 1h · week 80% used, resets in 1d"
+        );
+        // Two windows of one length in one record are merged like any two readings.
+        let twice = claude(NOW, vec![week(10.0, 86400), week(50.0, 86400)]);
+        let g = claude(NOW, vec![week(30.0, 86400)]);
+        assert_eq!(facts(&[&twice, &g]), facts(&[&g, &twice]));
+        assert_eq!(facts(&[&twice, &g]).line(NOW, 200).unwrap(), "week 50% used, resets in 1d");
+        // Codex's are its own account's.
+        let h = codex(NOW - 30, vec![week(5.0, 90000)]);
+        assert_eq!(
+            facts(&[&c, &h]).line(NOW, 200).unwrap(),
+            "Claude week 80% used, resets in 1d · Codex week 5% used, resets in 1d 1h"
+        );
+        // A CLI this release doesn't know has no fact.
+        let other = Reading { cli: "Other".into(), ..claude(NOW, vec![week(5.0, 60)]) };
+        assert_eq!(facts(&[&other]), Facts::default());
+    }
+
+    #[test]
+    fn a_later_period_replaces_an_earlier_one_and_never_the_reverse() {
+        // 90% of a week, then the week resets early: the new period's 5% stands...
+        let old = claude(NOW - 600, vec![week(90.0, 86400)]);
+        let new = claude(NOW, vec![week(5.0, 86400 * 4)]);
+        assert_eq!(facts(&[&old, &new]).line(NOW, 200).unwrap(), "week 5% used, resets in 4d");
+        // ...and a reading of the old period read afterwards says nothing.
+        let stale = claude(NOW + 60, vec![week(95.0, 86400)]);
+        assert_eq!(
+            facts(&[&old, &new, &stale]).line(NOW + 60, 200).unwrap(),
+            "week 5% used, resets in 3d 23h"
+        );
+        // Resets that wobble within a period are one period: the latest is kept.
+        let wobble = claude(NOW, vec![week(6.0, 86400 * 4 + PERIOD)]);
+        assert_eq!(
+            facts(&[&new, &wobble]).0.values().next().unwrap(),
+            &Fact { resets_at: Some(NOW + 86400 * 4 + PERIOD), used: 6.0, at: NOW }
         );
     }
 
     #[test]
-    fn a_reading_whose_session_goes_still_counts() {
-        let session = |key: &str| PathBuf::from(format!("/state/status/acme/{key}.json"));
-        // ENG-52 read 80% 30 s ago, ENG-53 60% 40 minutes ago; ENG-52's ticket is closed.
-        let mut all = readings(&[
-            ("ENG-52", &claude(NOW - 30, vec![week(80.0, 86400)])),
-            ("ENG-53", &claude(NOW - 2400, vec![week(60.0, 86400)])),
-        ]);
-        assert!(all.retain(|s| s != session("ENG-52"), NOW));
-        assert!(!all.retain(|s| s != session("ENG-52"), NOW));
-        // The line stays at 80%, the best fact about the account, and says how old it is.
-        assert_eq!(all.line(NOW + 900, 200).unwrap(), "week 80% used, resets in 23h 45m (15m ago)");
-        // A newer reading from a session still there shows over it.
-        all.set(&session("ENG-53"), Some(claude(NOW + 60, vec![week(81.0, 86400)])), NOW);
-        assert_eq!(all.line(NOW + 60, 200).unwrap(), "week 81% used, resets in 23h 59m");
-        // The only reading's ticket closed, or its record gone: the line stays.
-        let mut one = readings(&[("ENG-52", &claude(NOW - 30, vec![week(80.0, 86400)]))]);
-        assert!(one.set(&session("ENG-52"), None, NOW));
-        assert!(!one.set(&session("ENG-52"), None, NOW));
-        assert_eq!(one.line(NOW, 200).unwrap(), "week 80% used, resets in 1d");
-        // Until its window resets.
-        assert_eq!(one.line(NOW + 86400, 200), None);
-        // Of two gone, the newer is kept, in either order.
-        for order in [[0, 1], [1, 0]] {
-            let pair = [
-                ("ENG-52", claude(NOW - 30, vec![week(80.0, 86400)])),
-                ("ENG-53", claude(NOW - 2400, vec![week(60.0, 86400)])),
-            ];
-            let mut all = readings(&order.map(|i| (pair[i].0, &pair[i].1)));
-            all.retain(|_| false, NOW);
-            assert_eq!(all.line(NOW, 200).unwrap(), "week 80% used, resets in 1d");
-        }
-        // One gone whose windows have reset doesn't stand in for a session's that hasn't.
-        let mut all = readings(&[
-            (
-                "ENG-52",
-                &claude(
-                    NOW - 30,
-                    vec![Window { minutes: FIVE_HOURS, resets_at: Some(NOW + 60), used: 90.0 }],
-                ),
-            ),
-            ("ENG-53", &claude(NOW - 2400, vec![week(60.0, 86400)])),
-        ]);
-        all.retain(|s| s != session("ENG-52"), NOW);
-        assert_eq!(all.line(NOW + 120, 200).unwrap(), "week 60% used, resets in 23h 58m (42m ago)");
-    }
-
-    #[test]
-    fn the_same_readings_give_the_same_line_in_any_order() {
-        let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-        let five = |used: f64, resets_in: i64| Window {
-            minutes: FIVE_HOURS,
-            resets_at: Some(NOW + resets_in),
-            used,
-        };
-        let sets = [
-            // One from a clock that was ahead, one a day old, one a minute old.
-            (
-                [
-                    ("ENG-52", claude(NOW + 7200, vec![week(30.0, 86400)])),
-                    ("ENG-53", claude(NOW - 86400, vec![week(10.0, 186_400)])),
-                    ("ENG-70", claude(NOW - 60, vec![week(25.0, 86400)])),
-                ],
-                "week 25% used, resets in 1d",
-            ),
-            // Two from the same second with the same reset: more used is the later.
-            (
-                [
-                    ("ENG-52", claude(NOW - 60, vec![week(26.0, 86400)])),
-                    ("ENG-53", claude(NOW - 60, vec![week(25.0, 86400)])),
-                    ("ENG-70", claude(NOW - 600, vec![week(24.0, 86400)])),
-                ],
-                "week 26% used, resets in 1d",
-            ),
-            // Compared by the longest window they share, not each one's first.
-            (
-                [
-                    ("ENG-52", claude(NOW - 60, vec![five(40.0, 3600), week(20.0, 86400)])),
-                    ("ENG-53", claude(NOW - 60, vec![five(50.0, 3600), week(10.0, 86400)])),
-                    ("ENG-70", claude(NOW - 600, vec![week(24.0, 86400)])),
-                ],
-                "5h 40% used, resets in 1h · week 20% used, resets in 1d",
-            ),
-            // Different resets, as just after one: the percents say nothing, so the file.
-            (
-                [
-                    ("ENG-52", claude(NOW - 60, vec![week(90.0, 86400)])),
-                    ("ENG-53", claude(NOW - 60, vec![week(1.0, 86400 * 7)])),
-                    ("ENG-70", claude(NOW - 600, vec![week(24.0, 86400)])),
-                ],
-                "week 1% used, resets in 7d",
-            ),
-            // No window in common: the file.
-            (
-                [
-                    ("ENG-53", claude(NOW - 60, vec![week(20.0, 86400)])),
-                    ("ENG-52", claude(NOW - 60, vec![five(70.0, 3600)])),
-                    ("ENG-70", claude(NOW - 600, vec![week(24.0, 86400)])),
-                ],
-                "week 20% used, resets in 1d",
-            ),
-        ];
-        for (set, expected) in &sets {
-            for order in &orders {
-                let set: Vec<(&str, &Reading)> =
-                    order.iter().map(|&i| (set[i].0, &set[i].1)).collect();
-                assert_eq!(readings(&set).line(NOW, 200).unwrap(), *expected, "{order:?}");
-            }
+    fn a_window_with_no_reset_time_is_the_later_readings() {
+        let bare =
+            |at: i64, used: f64| codex(at, vec![Window { minutes: WEEK, resets_at: None, used }]);
+        // The later reading stands, lower or not; of one second, the greater.
+        assert_eq!(
+            facts(&[&bare(NOW, 30.0), &bare(NOW - 60, 40.0)]).line(NOW, 200).unwrap(),
+            "Codex week 30% used"
+        );
+        assert_eq!(
+            facts(&[&bare(NOW, 30.0), &bare(NOW, 40.0)]).line(NOW, 200).unwrap(),
+            "Codex week 40% used"
+        );
+        // One with a reset time can be placed in a period, and outranks it.
+        let placed = codex(NOW - 600, vec![week(20.0, 86400)]);
+        for order in [[&placed, &bare(NOW, 30.0)], [&bare(NOW, 30.0), &placed]] {
+            assert_eq!(facts(&order).line(NOW, 200).unwrap(), "Codex week 20% used, resets in 1d");
         }
     }
 
     #[test]
-    fn a_clock_put_back_doesnt_hold_the_line() {
-        // Session A reads H, then the clock steps back ten seconds, and session B's record is
-        // rewritten with an hour-old reading (its five hours reset, no response since).
-        let h = claude(NOW, vec![week(25.0, 86400)]);
-        let o = claude(NOW - 3600, vec![week(24.0, 86400)]);
-        let all = readings(&[("ENG-52", &h), ("ENG-53", &o)]);
-        // While the clock is behind, H looks to be from the future and doesn't show...
-        assert_eq!(all.line(NOW - 10, 200).unwrap(), "week 24% used, resets in 1d (59m ago)");
-        // ...a few seconds is the same clock read a moment apart...
-        assert_eq!(all.line(NOW - FUTURE, 200).unwrap(), "week 25% used, resets in 1d");
-        // ...and once the clock catches up it's H again, without its file being read again.
-        assert_eq!(all.line(NOW, 200).unwrap(), "week 25% used, resets in 1d");
-        // Read while the clock was 40 minutes ahead, then the clock is put right: its age can't
-        // be told, so it doesn't pass as fresh, and any reading from now shows over it.
+    fn the_age_is_the_oldest_numbers_and_unknown_from_a_clock_ahead() {
+        // The five hours confirmed now, the week an hour ago: the line is as old as the week.
+        let both = facts(&[
+            &claude(NOW, vec![five(10.0, 3600)]),
+            &claude(NOW - 3600, vec![week(20.0, 86400)]),
+        ]);
+        assert_eq!(
+            both.line(NOW, 200).unwrap(),
+            "5h 10% used, resets in 1h · week 20% used, resets in 1d (1h ago)"
+        );
+        // A reading from a clock 40 minutes ahead: its number counts, its age can't be told...
         let ahead = claude(NOW + 2400, vec![week(24.0, 86400)]);
-        let all = readings(&[("ENG-52", &ahead)]);
-        assert_eq!(all.line(NOW, 200).unwrap(), "week 24% used, resets in 1d (age unknown)");
-        assert_eq!(all.line(NOW, 22).unwrap(), "week 24% (age unknown)");
         let now = claude(NOW, vec![week(25.0, 86400)]);
-        let all = readings(&[("ENG-52", &ahead), ("ENG-53", &now)]);
-        assert_eq!(all.line(NOW, 200).unwrap(), "week 25% used, resets in 1d");
-        // Of two from the future, the later; and once the clock reaches it, it's a real one.
-        let further = claude(NOW + 3000, vec![week(23.0, 86400)]);
-        for set in
-            [[("ENG-52", &further), ("ENG-53", &ahead)], [("ENG-53", &ahead), ("ENG-52", &further)]]
-        {
-            let all = readings(&set);
-            assert_eq!(all.line(NOW, 200).unwrap(), "week 23% used, resets in 1d (age unknown)");
-            // Once the clock passes the earlier one's date it counts as real, and ranks first.
-            assert_eq!(all.line(NOW + 2400, 200).unwrap(), "week 24% used, resets in 23h 20m");
-            assert_eq!(all.line(NOW + 3000, 200).unwrap(), "week 23% used, resets in 23h 10m");
+        let all = facts(&[&ahead, &now]);
+        assert_eq!(all.line(NOW, 200).unwrap(), "week 25% used, resets in 1d (age unknown)");
+        assert_eq!(all.line(NOW, 22).unwrap(), "week 25% (age unknown)");
+        // ...until the clock reaches its date; a few seconds ahead is the same clock.
+        assert_eq!(all.line(NOW + 2400 - FUTURE, 200).unwrap(), "week 25% used, resets in 23h 21m");
+        assert_eq!(
+            all.line(NOW + 2400 + 901, 200).unwrap(),
+            "week 25% used, resets in 23h 5m (15m ago)"
+        );
+    }
+
+    #[test]
+    fn data_that_breaks_the_period_assumption_still_merges_sanely() {
+        // Resets drifting 8 minutes at a time, so the first and last are further apart than a
+        // period allows: whichever order, the answer is one of the readings' periods with a
+        // percent one of them gave, and nothing fails.
+        let drift: Vec<Reading> = (0..3)
+            .map(|i| {
+                claude(
+                    NOW + i,
+                    vec![week([50.0, 40.0, 30.0][usize::try_from(i).unwrap()], 86400 + 480 * i)],
+                )
+            })
+            .collect();
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [0, 2, 1]] {
+            let all = facts(&order.map(|i| &drift[i]));
+            let f = all.0.values().next().unwrap();
+            assert!(drift.iter().any(|r| r.windows[0].resets_at == f.resets_at));
+            assert!([50.0, 40.0, 30.0].contains(&f.used), "{f:?}");
+            assert!(all.line(NOW, 200).is_some());
+        }
+    }
+
+    /// A reading for the property tests: a CLI, a time, and up to three windows, each the five
+    /// hours or the week, in one of three periods (a day apart, each reset wobbling within
+    /// `PERIOD`), or with no reset time.
+    fn any_reading() -> impl Strategy<Value = Reading> {
+        let window = (
+            prop::sample::select(vec![FIVE_HOURS, WEEK]),
+            prop::option::weighted(0.9, (0..3i64, 0..=PERIOD)),
+            0u32..=1000,
+        )
+            .prop_map(|(minutes, period, tenths)| Window {
+                minutes,
+                resets_at: period.map(|(p, wobble)| NOW + 86400 * (p + 1) + wobble),
+                used: f64::from(tenths) / 10.0,
+            });
+        (
+            prop::sample::select(vec!["Claude", "Codex"]),
+            NOW - 3600..NOW + 60,
+            prop::collection::vec(window, 1..=3),
+        )
+            .prop_map(|(cli, at, windows)| Reading {
+                at,
+                cli: cli.into(),
+                windows,
+                ..Reading::default()
+            })
+    }
+
+    /// The period a fact's reset is in, as `any_reading` makes them.
+    fn period(reset: i64) -> i64 {
+        (reset - NOW) / 86400
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Any readings, in any order and with any given again, give the same facts.
+        #[test]
+        fn the_facts_are_the_same_in_any_order_and_with_repeats(
+            readings in prop::collection::vec(any_reading(), 0..8),
+            seed in any::<u64>(),
+            repeats in prop::collection::vec(any::<prop::sample::Index>(), 0..4),
+        ) {
+            let once: Vec<&Reading> = readings.iter().collect();
+            let mut shuffled = once.clone();
+            for i in (1..shuffled.len()).rev() {
+                let j = usize::try_from(seed.rotate_left(u32::try_from(i).unwrap()) % (i as u64 + 1)).unwrap();
+                shuffled.swap(i, j);
+            }
+            if !readings.is_empty() {
+                shuffled.extend(repeats.iter().map(|i| &readings[i.index(readings.len())]));
+            }
+            prop_assert_eq!(facts(&once), facts(&shuffled));
+        }
+
+        /// As readings are merged in, a period's percent never goes down, and a later period
+        /// always replaces an earlier one.
+        #[test]
+        fn a_periods_percent_never_falls_and_later_periods_replace(
+            readings in prop::collection::vec(any_reading(), 1..8),
+        ) {
+            let mut all = Facts::default();
+            for r in &readings {
+                let before = all.0.clone();
+                all.fold(r);
+                for (key, f) in &all.0 {
+                    if let (Some(b), Some(now)) = (before.get(key), f.resets_at)
+                        && let Some(was) = b.resets_at
+                    {
+                        prop_assert!(period(now) >= period(was), "{b:?} became {f:?}");
+                        if period(now) == period(was) {
+                            prop_assert!(f.used >= b.used, "{b:?} became {f:?}");
+                            prop_assert!(f.at >= b.at);
+                        }
+                    }
+                }
+                for w in &r.windows {
+                    let f = &all.0[&(r.cli.clone(), w.minutes)];
+                    if let Some(reset) = w.resets_at {
+                        let held = f.resets_at.expect("a window with a reset outranks one without");
+                        prop_assert!(period(held) >= period(reset));
+                        if period(held) == period(reset) {
+                            prop_assert!(f.used >= w.used);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1104,39 +1164,30 @@ mod tests {
             Window { minutes: FIVE_HOURS, resets_at: Some(NOW + 3 * 3600 + 20 * 60), used: 40.4 };
         let both = [claude(NOW, vec![five.clone(), week(25.0, 2 * 86400 + 4 * 3600)])];
         assert_eq!(
-            line(&both.iter().collect::<Vec<_>>(), NOW, 200).unwrap(),
+            line_of(&both, NOW, 200).unwrap(),
             "5h 40.4% used, resets in 3h 20m · week 25% used, resets in 2d 4h"
         );
         // Short of room, the percents alone; shorter still, nothing.
-        assert_eq!(line(&both.iter().collect::<Vec<_>>(), NOW, 63).unwrap(), "5h 40.4% · week 25%");
-        assert_eq!(line(&both.iter().collect::<Vec<_>>(), NOW, 19).unwrap(), "5h 40.4% · week 25%");
-        assert_eq!(line(&both.iter().collect::<Vec<_>>(), NOW, 18), None);
+        assert_eq!(line_of(&both, NOW, 63).unwrap(), "5h 40.4% · week 25%");
+        assert_eq!(line_of(&both, NOW, 19).unwrap(), "5h 40.4% · week 25%");
+        assert_eq!(line_of(&both, NOW, 18), None);
         // A window past its reset is left out: its percent is the last window's.
         assert_eq!(
-            line(&both.iter().collect::<Vec<_>>(), NOW + 4 * 3600, 200).unwrap(),
+            line_of(&both, NOW + 4 * 3600, 200).unwrap(),
             "week 25% used, resets in 2d (4h ago)"
         );
-        assert_eq!(line(&both.iter().collect::<Vec<_>>(), NOW + 3 * 86400, 200), None);
+        assert_eq!(line_of(&both, NOW + 3 * 86400, 200), None);
         // At the very second it resets, too.
         let at_reset = NOW + 3 * 3600 + 20 * 60;
-        assert_eq!(
-            line(&both.iter().collect::<Vec<_>>(), at_reset, 200).unwrap(),
-            "week 25% used, resets in 2d (3h ago)"
-        );
+        assert_eq!(line_of(&both, at_reset, 200).unwrap(), "week 25% used, resets in 2d (3h ago)");
         // Old once it's over a quarter of an hour since a response brought it.
         let one = [claude(NOW, vec![week(25.0, 86400)])];
+        assert_eq!(line_of(&one, NOW + 900, 200).unwrap(), "week 25% used, resets in 23h 45m");
         assert_eq!(
-            line(&one.iter().collect::<Vec<_>>(), NOW + 900, 200).unwrap(),
-            "week 25% used, resets in 23h 45m"
-        );
-        assert_eq!(
-            line(&one.iter().collect::<Vec<_>>(), NOW + 901, 200).unwrap(),
+            line_of(&one, NOW + 901, 200).unwrap(),
             "week 25% used, resets in 23h 45m (15m ago)"
         );
-        assert_eq!(
-            line(&one.iter().collect::<Vec<_>>(), NOW + 901, 20).unwrap(),
-            "week 25% (15m ago)"
-        );
+        assert_eq!(line_of(&one, NOW + 901, 20).unwrap(), "week 25% (15m ago)");
         // No reset time, other lengths, and more than all of it.
         let odd = [codex(
             NOW,
@@ -1147,20 +1198,14 @@ mod tests {
             ],
         )];
         assert_eq!(
-            line(&odd.iter().collect::<Vec<_>>(), NOW, 200).unwrap(),
+            line_of(&odd, NOW, 200).unwrap(),
             "Codex 90m 104% used · 1d <0.1% used, resets in 1m · 30d 99.9% used, resets in 2m"
         );
         // A window with no reset time says nothing once it's older than the window.
-        assert_eq!(
-            line(&odd.iter().collect::<Vec<_>>(), NOW + 90 * 60 - 1, 200).unwrap(),
-            "Codex 90m 104% used (1h ago)"
-        );
-        assert_eq!(line(&odd.iter().collect::<Vec<_>>(), NOW + 90 * 60, 200), None);
+        assert_eq!(line_of(&odd, NOW + 90 * 60 - 1, 200).unwrap(), "Codex 90m 104% used (1h ago)");
+        assert_eq!(line_of(&odd, NOW + 90 * 60, 200), None);
         let tiny = [codex(NOW - 1000, vec![week(0.04, 86400)])];
-        assert_eq!(
-            line(&tiny.iter().collect::<Vec<_>>(), NOW, 26).unwrap(),
-            "Codex week <0.1% (16m ago)"
-        );
+        assert_eq!(line_of(&tiny, NOW, 26).unwrap(), "Codex week <0.1% (16m ago)");
         assert_eq!(label(600), "10h");
         assert_eq!(
             (until(3600), until(86400), until(90061)),
@@ -1340,7 +1385,8 @@ mod tests {
             if let Some(r) = got {
                 sound(&r)?;
                 prop_assert_eq!(parse_record(&serde_json::to_string(&r).unwrap()), Some(r.clone()));
-                prop_assert!(line(&[&r], 1791540000, 400).is_some_and(|l| l.starts_with("Codex ")));
+                let codex = facts(&[&r]).line(1791540000, 400);
+                prop_assert!(codex.is_some_and(|l| l.starts_with("Codex ")));
             }
         }
 
@@ -1364,7 +1410,7 @@ mod tests {
                 if r.cli().is_some() {
                     sound(&r)?;
                 }
-                if let Some(l) = readings(&[("ENG-52", &r)]).line(now, room) {
+                if let Some(l) = facts(&[&r]).line(now, room) {
                     prop_assert!(util::width(&l) <= room, "{l}");
                 }
             }

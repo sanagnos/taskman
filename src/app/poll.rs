@@ -437,8 +437,8 @@ pub(super) fn remove_status_files(t: &Ticket) {
     let status = store::status_file(&t.repo, &t.key);
     remove_status_at(&status);
     remove_log_at(&status);
-    // Its reading of the usage limits goes with the ticket. A start of the session or of taskman
-    // keeps it, as it keeps the log: the account's limits are the same after either.
+    // Its record of the usage limits goes with the ticket; what it said stays merged into the
+    // footer's facts. A start of the session or of taskman keeps it, as it keeps the log.
     let _ = std::fs::remove_file(limits::file(&status));
     if !resume::remove(&resume::owner_file(&t.repo, &t.key)).elsewhere() {
         let _ = std::fs::remove_file(store::history_file(&t.repo, &t.key));
@@ -472,11 +472,6 @@ impl App {
         // once-a-second frame, which comes with the status poll after it: up to 1.3 s late.
         let now = crate::util::now();
         let limits_before = self.limits.line(now, usize::MAX);
-        // A ticket that has left the list (closed, an agent renamed) lets go of its session; its
-        // reading is kept as gone (`limits::Readings`).
-        let tickets: Vec<PathBuf> =
-            self.tickets.iter().map(|tv| store::status_file(&tv.t.repo, &tv.t.key)).collect();
-        self.limits.retain(|session| tickets.iter().any(|t| t == session), now);
         for (i, tv) in self.tickets.iter_mut().enumerate() {
             if let Some(Away::Leaving(at)) = tv.away {
                 if tv.session.as_mut().is_none_or(Session::ended) || at.elapsed() >= HAND_OFF_WAIT {
@@ -541,13 +536,16 @@ impl App {
                 tv.pr.request(true);
             }
             // The account's usage limits as this session last read them: its status line saves
-            // them, or its hooks (`limits`). Each session's is kept, read again only when its file
-            // changes; which to show is worked out when the footer is drawn (`Readings`).
+            // them, or its hooks (`limits`). Read again only when its file changes, and merged into
+            // the facts the footer shows (`limits::Facts`), where it stays whatever becomes of
+            // its session.
             let limits_file = limits::file(&path);
             let stamp = std::fs::metadata(&limits_file).and_then(|m| m.modified()).ok();
             if stamp != tv.limits_stamp {
                 tv.limits_stamp = stamp;
-                self.limits.set(&path, limits::read(&limits_file), now);
+                if let Some(reading) = limits::read(&limits_file) {
+                    self.limits.fold(&reading);
+                }
             }
             // Whether Codex's reviewer or the user answers an approval request, from the screen.
             // Read only while one is held. A session running outside has no screen here, so no
