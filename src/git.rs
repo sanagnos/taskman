@@ -174,16 +174,24 @@ fn own_folders(repo: &Path) -> io::Result<Found> {
     }
     if let Some(named) = named_in(&dot, "gitdir: ") {
         let git_dir = repo.join(named);
-        let common = match named_in(&git_dir.join("commondir"), "") {
-            Some(common) => git_dir.join(common),
-            None => git_dir.clone(),
-        };
+        let common = recorded_in(&git_dir).unwrap_or_else(|| git_dir.clone());
         return Ok(Found { git_dir, common, checkout: Some(repo) });
     }
     if is_git_dir(&repo) {
         return Ok(Found { git_dir: repo.clone(), common: repo, checkout: None });
     }
     Err(refusal(&repo, "it isn't a git repository"))
+}
+
+/// The repository whose worktree records hold `git_dir`, when it's one: git keeps each linked
+/// worktree's record at `<common>/worktrees/<name>`, so that's where its common folder is. Not the
+/// record's own `commondir` file, which sits beside every other record, where any of the
+/// repository's sessions can write it.
+fn recorded_in(git_dir: &Path) -> Option<PathBuf> {
+    let records = git_dir.parent()?;
+    let common = records.parent()?;
+    let held = records.file_name() == Some(std::ffi::OsStr::new("worktrees")) && is_git_dir(common);
+    held.then(|| common.to_path_buf())
 }
 
 /// Whether git, given `git_dir`, takes `common` for the repository's common folder by itself: by
@@ -249,8 +257,9 @@ fn records(common: &Path) -> Vec<(PathBuf, PathBuf)> {
 /// The repository's main checkout and its git folder, as found from `own`, the project's: the
 /// project's own folder when it is the main checkout; when the project is itself a linked
 /// worktree, the folder whose `.git` is the common folder. None for a bare repository, and for a
-/// linked worktree of one whose main checkout keeps its git folder elsewhere
-/// (`--separate-git-dir`), which nothing taskman reads records.
+/// linked worktree of one whose main checkout keeps its git folder elsewhere (made with
+/// `--separate-git-dir`, or a submodule's, under the outer repository's `.git/modules`), which
+/// nothing taskman reads records.
 fn main_checkout(own: &Found) -> Option<(PathBuf, PathBuf)> {
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let common = real(&own.common)?;
@@ -258,8 +267,7 @@ fn main_checkout(own: &Found) -> Option<(PathBuf, PathBuf)> {
         return Some((real(own.checkout.as_deref()?)?, own.git_dir.clone()));
     }
     let parent = common.parent()?;
-    let theirs = common.file_name() == Some(std::ffi::OsStr::new(".git"))
-        && real(&parent.join(".git")).as_ref() == Some(&common);
+    let theirs = real(&parent.join(".git")).as_ref() == Some(&common);
     theirs.then(|| (parent.to_path_buf(), own.common.clone()))
 }
 
@@ -298,18 +306,24 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
     Ok(Pin { git_dir: found.git_dir, common })
 }
 
-/// Whether `path` belongs to the user taskman runs as (`owned`), looked at as git does, without
-/// following a link.
+/// Whether `path` belongs to the user taskman runs as (`ours_as`).
 fn ours(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
     #[cfg(test)]
     if tests::OTHER_OWNER.get().is_some() {
         return false;
     }
-    let Ok(owner) = std::fs::symlink_metadata(path).map(|m| m.uid()) else { return false };
     // SAFETY: takes nothing and can't fail.
     let me = unsafe { libc::geteuid() };
     let sudo = std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse::<u32>().ok());
+    ours_as(path, me, sudo)
+}
+
+/// Whether `path` belongs to user `me` (`owned`), with `sudo` the user who ran sudo: the folder
+/// it resolves to, as git looks at the real folder. A path that isn't there is no one's.
+fn ours_as(path: &Path, me: u32, sudo: Option<u32>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(real) = std::fs::canonicalize(path) else { return false };
+    let Ok(owner) = std::fs::symlink_metadata(real).map(|m| m.uid()) else { return false };
     owned(owner, me, sudo)
 }
 
@@ -394,13 +408,21 @@ pub fn listed(repo: &Path) -> Option<crate::github::Worktrees> {
         named.to_str().map(str::to_string)
     };
     let real = |p: &Path| std::fs::canonicalize(p).ok();
-    let main = main_checkout(&own).or_else(|| {
-        let at = own.checkout.as_deref().unwrap_or(&own.git_dir);
-        Some((real(at)?, own.git_dir.clone()))
-    });
     let mut out: crate::github::Worktrees = Vec::new();
-    if let Some((path, git_dir)) = main {
-        out.push(crate::github::Worktree { branch: branch(&git_dir), path, locked: None });
+    match (main_checkout(&own), &own.checkout) {
+        (Some((path, git_dir)), _) => {
+            out.push(crate::github::Worktree { branch: branch(&git_dir), path, locked: None });
+        }
+        // The main checkout couldn't be told: the project's own folder stands for it.
+        (None, Some(at)) => {
+            let path = real(at)?;
+            out.push(crate::github::Worktree { branch: branch(&own.git_dir), path, locked: None });
+        }
+        // A bare repository, which git lists with no branch.
+        (None, None) => {
+            let path = real(&own.git_dir)?;
+            out.push(crate::github::Worktree { branch: None, path, locked: None });
+        }
     }
     for (path, record) in records(&own.common) {
         let locked = small_file(&record.join("locked"))
@@ -510,6 +532,10 @@ mod tests {
         let add = ["worktree", "add", "-q", "-b", "bare-eng-1", made.to_str().unwrap()];
         out(run(&bare, &add, LIMIT));
         assert_eq!(out(run_in(&bare, &made, &BRANCH, LIMIT)), "bare-eng-1");
+        // Listed with no branch for itself, as git lists it.
+        let listed = listed(&bare).unwrap();
+        assert_eq!((listed[0].path.clone(), listed[0].branch.clone()), (bare.clone(), None));
+        assert_eq!(listed[1].branch.as_deref(), Some("bare-eng-1"));
         // A folder with no repository gets no git.
         let none = root.join("none");
         std::fs::create_dir_all(&none).unwrap();
@@ -647,6 +673,73 @@ mod tests {
         assert_eq!(checkout_holding(&wt, &wt), Some(wt.clone()));
         let listed: Vec<PathBuf> = listed(&wt).unwrap().into_iter().map(|w| w.path).collect();
         assert_eq!(listed, [repo, wt]);
+    }
+
+    /// A linked-worktree project's common folder is where git keeps its record, not what the
+    /// record's own `commondir` says: that file sits beside every other record, where any of the
+    /// repository's sessions can write it.
+    #[test]
+    fn a_linked_worktree_projects_common_folder_is_where_its_record_is() {
+        let (root, repo, wt) = with_worktree("git-linked-common");
+        let record = repo.join(".git/worktrees/acme-eng-1");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(record.join("commondir"), format!("{}\n", elsewhere.display())).unwrap();
+        let env = |dir: &Path| {
+            let cmd = command_in(&wt, dir).unwrap();
+            let get = |name: &str| {
+                let var = cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name));
+                var.and_then(|(_, v)| v).map(PathBuf::from)
+            };
+            (get("GIT_DIR"), get("GIT_COMMON_DIR"))
+        };
+        // The project itself: its record, with the repository's own common folder named, as the
+        // record's pointer leads elsewhere.
+        assert_eq!(env(&wt), (Some(record.clone()), Some(repo.join(".git"))));
+        // And the main checkout is still found from it.
+        assert_eq!(env(&repo).0, Some(repo.join(".git")));
+        assert_eq!(checkout_holding(&wt, &repo), Some(repo.clone()));
+    }
+
+    /// The main checkout comes before the records: one planted to name its folder doesn't
+    /// decide which git folder it gets.
+    #[test]
+    fn the_main_checkout_comes_before_any_record_naming_it() {
+        let (_, repo, wt) = with_worktree("git-main-first");
+        let planted = repo.join(".git/worktrees/aaa-planted");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::write(planted.join("gitdir"), format!("{}\n", repo.join(".git").display()))
+            .unwrap();
+        let cmd = command_in(&wt, &repo).unwrap();
+        let dir = cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new("GIT_DIR"));
+        assert_eq!(dir.and_then(|(_, v)| v).map(PathBuf::from), Some(repo.join(".git")));
+        assert_eq!(listed(&wt).unwrap()[0].path, repo);
+    }
+
+    /// `ours` with the user given: the folder a path resolves to, and git's rule for it.
+    #[test]
+    fn a_folder_is_looked_at_where_it_resolves_and_by_gits_rule() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("git-ours");
+        let mine = std::fs::metadata(&dir).unwrap().uid();
+        let link = dir.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        for at in [&dir, &link] {
+            assert!(ours_as(at, mine, None), "{}", at.display());
+            assert!(!ours_as(at, mine + 1, None));
+            assert!(!ours_as(at, mine + 1, Some(mine)), "only root goes by sudo's user");
+            if mine != 0 {
+                assert!(ours_as(at, 0, Some(mine)), "root, for the user who ran sudo");
+                assert!(!ours_as(at, 0, None));
+                assert!(!ours_as(at, 0, Some(mine + 1)));
+            }
+        }
+        // A link to nothing is no one's.
+        let dangling = dir.with_extension("dangling");
+        let _ = std::fs::remove_file(&dangling);
+        std::os::unix::fs::symlink(dir.join("gone"), &dangling).unwrap();
+        assert!(!ours_as(&dangling, mine, None));
     }
 
     /// What taskman reads of the repository's folders is what git would list, branches and

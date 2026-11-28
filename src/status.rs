@@ -1581,6 +1581,37 @@ mod tests {
         assert_eq!(project_here(&s.projects, &other), None);
     }
 
+    /// A folder inside two projects' checkouts belongs to the deeper one: a repository of its own
+    /// kept inside another project's folder.
+    #[test]
+    fn a_folder_belongs_to_the_deepest_project_holding_it() {
+        let root = store::scratch::dir().join("status-deepest");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let id = "-c user.name=t -c user.email=t@example.com";
+        let script = format!(
+            "git init -q -b main acme && git -C acme {id} commit -q --allow-empty -m one && \
+             git init -q -b trunk acme/vendor/lib && \
+             git -C acme/vendor/lib {id} commit -q --allow-empty -m one"
+        );
+        let made =
+            std::process::Command::new("sh").arg("-c").arg(script).current_dir(&root).output();
+        assert!(made.unwrap().status.success());
+        let (outer, inner) = (root.join("acme"), root.join("acme/vendor/lib"));
+        let deep = inner.join("src");
+        std::fs::create_dir_all(&deep).unwrap();
+        let mut s = saved();
+        s.projects[0].repo = outer.clone();
+        s.projects[1].repo = inner.clone();
+        let here = Here::at(&deep, &s.projects);
+        assert_eq!(here.repo(), Some(inner.clone()));
+        assert_eq!(here.worktrees[0].branch.as_deref(), Some("trunk"));
+        assert_eq!(project_here(&s.projects, &here), Some(1));
+        // Listed the other way round, the same.
+        s.projects.swap(0, 1);
+        assert_eq!(Here::at(&deep, &s.projects).repo(), Some(inner));
+    }
+
     #[test]
     fn picks_from_the_folder_outside_sessions() {
         let mut s = saved();
