@@ -719,16 +719,22 @@ mod tests {
                 // In place of its `gitdir`, holding what the file held: still no record names the
                 // worktree, as only a regular file is read.
                 fifo(&record.join("gitdir"));
-                let mut held = std::fs::OpenOptions::new()
+                // The contents stay in the pipe, kept by a reader of the test's own, with no
+                // writer left: a read gets them, then the end.
+                let mut writer = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(record.join("gitdir"))
                     .unwrap();
-                std::io::Write::write_all(
-                    &mut held,
-                    format!("{}\n", wt.join(".git").display()).as_bytes(),
-                )
-                .unwrap();
+                let _keeps = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut keep = std::fs::OpenOptions::new();
+                    keep.read(true).custom_flags(libc::O_NONBLOCK);
+                    keep.open(record.join("gitdir")).unwrap()
+                };
+                let pointer = format!("{}\n", wt.join(".git").display());
+                std::io::Write::write_all(&mut writer, pointer.as_bytes()).unwrap();
+                drop(writer);
                 let no_record = command_in(&repo, &wt).map(|_| ()).map_err(|e| refused(&e));
                 let holding = checkout_holding(&repo, &wt);
                 let names: Vec<PathBuf> =
