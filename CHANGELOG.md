@@ -2,6 +2,13 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.46 - 2026-12-01
+
+- The footer shows how much of your subscription's usage limits is used and when each resets, as Claude Code and Codex report it: `week 25% used, resets in 2d 4h`, with the five-hour limit where your plan has one, each CLI's account named when sessions run on both, and the reading's age once it's over 15 minutes old. A status line of your own still shows in Claude sessions: taskman's saves the limits, then runs yours. In a project whose settings mention a status line, taskman leaves Claude Code's alone and those sessions report no limits; see "Usage limits" in the guide.
+- taskman's own git commands find a ticket's worktree in the repository's own records instead of going by the `.git` file in the worktree's folder, and name the repository's git folder on every call. A worktree no record names (one moved by hand, say) gets no git from taskman until `git worktree repair` is run there, and the message says so. `taskman status` and the other commands learn which project a folder belongs to the same way, without running git in it, and the PR lookup names the repository itself, so `gh` no longer runs in the checkout. Your hooks, ssh command, credential helper and filters apply as before; the file monitor and commit signature checks are off for taskman's own calls, which don't need them.
+- A session's hooks are told which session they're for on their command line, written when taskman starts it: where its status goes, its folder and project, its name and which start it is. Sessions that were already running when taskman updated keep reporting as they did.
+- Closing a ticket keeps a worktree that holds a repository of its own (a submodule that's checked out, or one a session made there and added), and says so: "it has 1 nested repository (not checked)". taskman's own git no longer looks inside one, and its fetch leaves submodules alone.
+
 ## 0.1.45 - 2026-11-25
 
 - `taskman events` no longer tells a PR closed a second time when a PR list still said it was open after the close; a PR that's reopened and merged while another is shown is told merged.
