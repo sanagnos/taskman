@@ -332,7 +332,7 @@ fn codex(dir: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
 mkdir -p "$CODEX_HOME/sessions/2026/10/09"
 rollout="$CODEX_HOME/sessions/2026/10/09/rollout-$TASKMAN_TICKET.jsonl"
-hook=$(perl -e 'for (@ARGV) { if (/^hooks\.PostToolUse=.*?command="((?:[^"\\]|\\.)*)"/) { my $c = $1; $c =~ s/\\(.)/$1/g; print $c; last } }' "$@")
+hook=$(perl -e 'for (@ARGV) { if (/^hooks\.PostToolUse=.*?command="((?:[^"\\]|\\.)*)"/) { my $c = $1; $c =~ s/\\(.)/$1/g; print $c; last } }' -- "$@")
 unset TASKMAN_STATUS_FILE TASKMAN_SESSION_NAME TASKMAN_LAUNCH TASKMAN_CWD TASKMAN_CLI
 echo "stub ready for $TASKMAN_TICKET"
 while IFS= read -r typed; do
