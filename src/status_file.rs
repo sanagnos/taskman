@@ -141,11 +141,17 @@ pub fn read(path: &Path) -> Option<Record> {
 /// process's own, since two hooks of one session can fire at once and a shared name lets one
 /// rename the other's half-written file.
 pub fn write(path: &Path, record: &Record) -> std::io::Result<()> {
+    write_whole(path, &record.to_string())
+}
+
+/// Writes `text` to `path` whole, as `write` does a record: the files beside a status file that
+/// other processes read while a session's commands write them (`limits::save`).
+pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, record.to_string())?;
+    std::fs::write(&tmp, text)?;
     std::fs::rename(tmp, path)
 }
 
