@@ -70,14 +70,16 @@ pub struct Record {
     /// PermissionRequest hook gave it, cut short. Untrusted text; written for "needs" only.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
-    /// Which start of the session wrote it (`TASKMAN_LAUNCH`), so the TUI can tell a record of an
-    /// earlier one written late (`app::TicketView::takes`).
+    /// Which start of the session wrote it (the hook's `--launch`, or `TASKMAN_LAUNCH` for a
+    /// session an older taskman started), so the TUI can tell a record of an earlier one written
+    /// late (`app::TicketView::takes`).
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub launch: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub message: String,
-    /// The session's `--name` (`TASKMAN_SESSION_NAME`), which `taskman status` shows agents;
-    /// sessions an older taskman started have none.
+    /// The session's name (the hook's `--name`, or `TASKMAN_SESSION_NAME` for a session an older
+    /// taskman started), which `taskman status` shows agents; sessions a much older taskman
+    /// started have none.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Written for "needs" only; older hooks write none, which reads as a question.

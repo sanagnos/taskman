@@ -256,10 +256,12 @@ fn records(common: &Path) -> Vec<(PathBuf, PathBuf)> {
 
 /// The repository's main checkout and its git folder, as found from `own`, the project's: the
 /// project's own folder when it is the main checkout; when the project is itself a linked
-/// worktree, the folder whose `.git` is the common folder. None for a bare repository, and for a
-/// linked worktree of one whose main checkout keeps its git folder elsewhere (made with
-/// `--separate-git-dir`, or a submodule's, under the outer repository's `.git/modules`), which
-/// nothing taskman reads records.
+/// worktree, the folder holding the common folder, when that folder's `.git` is the common folder
+/// (a `.git` folder, or a `.git` link to a folder beside it inside the checkout, such as
+/// `.git -> .git-real`). None for a bare repository, and for a linked worktree of one whose main
+/// checkout keeps its git folder elsewhere, which nothing taskman reads records: made with
+/// `--separate-git-dir`, a submodule's, under the outer repository's `.git/modules`, or a `.git`
+/// link to a folder outside the checkout (`.git -> ../acme.git`; docs/roadmap.md).
 fn main_checkout(own: &Found) -> Option<(PathBuf, PathBuf)> {
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let common = real(&own.common)?;
@@ -306,10 +308,13 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
     Ok(Pin { git_dir: found.git_dir, common })
 }
 
-/// The paths whose owner git looks at before it trusts the repository `found` (git's setup.c,
-/// `ensure_valid_ownership`, each with `lstat`): the folder it was found from, resolved; the
-/// `.git` there, itself, not where a link leads; and the git folder, resolved, which for a `.git`
-/// file is the folder it names. Empty when the folder isn't there.
+/// The paths whose owner is looked at before git is trusted with the repository `found`: at least
+/// those git's setup.c gives `ensure_valid_ownership`, each with `lstat`: the folder it was found
+/// from, resolved; the `.git` there, itself, not where a link leads; and the git folder,
+/// resolved, which for a `.git` file is the folder it names. For a `.git` that is a link to a
+/// folder, git looks at the link only, and this at where it leads too: stricter, so git may be
+/// asked (`trusted`) where it wouldn't have needed asking, never trusted where it would refuse.
+/// Empty when the folder isn't there.
 fn owners_looked_at(found: &Found) -> Vec<PathBuf> {
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let Some(at) = real(found.checkout.as_deref().unwrap_or(&found.git_dir)) else {
