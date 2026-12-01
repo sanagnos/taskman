@@ -134,11 +134,23 @@ fn a_session_starts_the_same_in_the_pane_and_outside_and_nothing_nested_reaches_
     assert_eq!(pane[2], "--settings");
     let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_taskman")).unwrap();
     let hook = settings["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
-    assert_eq!(hook, format!("'{}' hook done", exe.display()));
     assert_eq!(pane[4..6], ["--name", "ENG-1"]);
     assert_eq!(pane[6], "--append-system-prompt");
     assert!(pane[7].starts_with("This session is dedicated to ticket ENG-1."), "{}", pane[7]);
     let vars = env(&dir, 0);
+    // The hook is this binary, told of its session on its command line: its status file, its
+    // folder and project, its name, and which start of it this is.
+    let started =
+        |vars: &BTreeMap<String, String>| format!("--launch '{}'", vars["TASKMAN_LAUNCH"]);
+    let folder = repo.display();
+    let told = format!(
+        "' --cwd '{folder}' --repo '{folder}' --name 'ENG-1' {} --cli 'Claude'",
+        started(&vars)
+    );
+    let status = &vars["TASKMAN_STATUS_FILE"];
+    assert_eq!(hook, format!("'{}' hook done --status '{status}{told}", exe.display()));
+    assert_eq!(settings["env"]["TASKMAN_TICKET"], "ENG-1");
+    assert_eq!(settings["env"]["TASKMAN_REPO"], repo.to_str().unwrap());
     for (k, _) in NESTED {
         assert_eq!(vars.get(k), None, "{k} reached the session");
     }
@@ -197,8 +209,13 @@ fn a_session_starts_the_same_in_the_pane_and_outside_and_nothing_nested_reaches_
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let resume = resume.spawn().unwrap();
-    assert_eq!(args(&tui, 1), pane, "resumed outside with other arguments");
+    let resumed = args(&tui, 1);
     let outside = env(&dir, 1);
+    // The same arguments, but for which start it is, which its hooks are told.
+    assert_ne!(started(&outside), started(&vars), "each start has an id of its own");
+    let resumed: Vec<String> =
+        resumed.iter().map(|a| a.replace(&started(&outside), &started(&vars))).collect();
+    assert_eq!(resumed, pane, "resumed outside with other arguments");
     for k in ["TASKMAN_TICKET", "TASKMAN_REPO", "TASKMAN_SESSION_NAME", "TASKMAN_STATUS_FILE"] {
         assert_eq!(outside.get(k), vars.get(k), "{k}");
     }
@@ -219,7 +236,10 @@ fn a_session_starts_the_same_in_the_pane_and_outside_and_nothing_nested_reaches_
     assert!(said.contains("ENG-1 is back. Select it in taskman and press Enter"), "{said}");
     tui.wait_text("ENG-1 is back");
     tui.send(b"\r");
-    assert_eq!(args(&tui, 2), pane, "brought back with other arguments");
+    let back: Vec<String> =
+        args(&tui, 2).iter().map(|a| a.replace(&started(&env(&dir, 2)), &started(&vars))).collect();
+    assert_ne!(started(&env(&dir, 2)), started(&vars), "each start has an id of its own");
+    assert_eq!(back, pane, "brought back with other arguments");
 
     // Quit as a user would, so a coverage run counts what this binary ran.
     tui.send(b"\x01q");
@@ -235,7 +255,17 @@ fn a_cli_that_cannot_start_says_so() {
     let dir = scratch_dir("launch-missing");
     fixture(&dir);
     let mut cmd = stubbed(&dir);
-    // Looked for on PATH, which starts with the stub tools' folder.
+    // Looked for on PATH, which starts with the stub tools' folder. Without WSL's Windows folders
+    // (`/mnt/c/...`): a CLI that isn't there is looked for in every folder on PATH, on the UI
+    // thread before the first frame, and each of those is a call to the Windows side, which a
+    // busy machine can hold up past this test's wait (docs/roadmap.md).
+    let path = cmd.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v).map(PathBuf::from);
+    let path = path
+        .map(|p| p.into_os_string())
+        .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
+    let kept: Vec<PathBuf> =
+        std::env::split_paths(&path).filter(|p| !p.starts_with("/mnt/")).collect();
+    cmd.env("PATH", std::env::join_paths(kept).unwrap());
     cmd.env("TASKMAN_CLAUDE", "acme-cli");
     let mut tui = Tui::start("launch-missing", &dir, cmd, Duration::from_secs(60));
     tui.wait_text("The Claude session for ENG-1 didn't start.");

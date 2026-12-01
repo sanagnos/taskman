@@ -735,20 +735,6 @@ fn a_worktree_made_as_taskman_quit_is_still_taskmans() {
     tui.quit();
 }
 
-/// Every file git left locked under `dir`.
-fn locks(dir: &Path) -> Vec<std::path::PathBuf> {
-    let mut found = Vec::new();
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = e.path();
-        if path.is_dir() {
-            found.extend(locks(&path));
-        } else if path.extension().is_some_and(|x| x == "lock") {
-            found.push(path);
-        }
-    }
-    found
-}
-
 /// Whether `pid` has ended: gone, or a zombie, which nothing may reap where PID 1 doesn't.
 fn ended(pid: libc::pid_t) -> bool {
     // SAFETY: signal 0 sends nothing, only checks the process is there.
@@ -760,24 +746,21 @@ fn ended(pid: libc::pid_t) -> bool {
 }
 
 /// A quit that can't wait for a removal (a second SIGTERM) stops the git checking the worktree
-/// part-way, and leaves no lock behind: the next commit there works.
+/// part-way, with what git had started, and the worktree stays: a check that never finished
+/// removes nothing. (Such a stop has no lock of git's to leave behind, as the check's git takes
+/// none: `git::tests`.)
 #[test]
-fn a_quit_during_a_removal_leaves_no_git_lock() {
+fn a_quit_during_a_removal_stops_its_git_and_keeps_the_worktree() {
     let dir = scratch_dir("close-quit-locked").canonicalize().unwrap();
-    // A submodule whose clean filter waits once `dir/slow` exists: `git status` in the worktree
-    // checks the submodule, whose file looks changed, while it holds the worktree's index.
-    sh(
-        &dir,
-        "git init -q -b main sub && cd sub && echo a > f && echo 'f filter=slow' > .gitattributes \
-         && git add -A && git commit -q -m sub",
-    );
     let repo = acme(&dir);
     let wt = dir.join("wt-ENG-15");
+    // A file whose clean filter, in the repository's own configuration, waits once `dir/slow`
+    // exists: `git status` in the worktree runs it for the file once it looks changed. Not a
+    // submodule's filter: the check never has git look inside one.
     sh(
         &repo,
-        "git -c protocol.file.allow=always submodule -q add ../sub sub && git commit -q -m sub \
-         && git push -q origin main && git worktree add -q -b ENG-15 ../wt-ENG-15 origin/main \
-         && cd ../wt-ENG-15 && git -c protocol.file.allow=always submodule -q update --init",
+        "echo a > f && echo 'f filter=slow' > .gitattributes && git add -A && git commit -q -m f \
+         && git push -q origin main && git worktree add -q -b ENG-15 ../wt-ENG-15 origin/main",
     );
     let filter = format!(
         "if [ -e '{d}/slow' ]; then echo $$ > '{d}/filtering'; sleep 60; fi; cat",
@@ -785,7 +768,7 @@ fn a_quit_during_a_removal_leaves_no_git_lock() {
     );
     let set = Command::new("git")
         .args(["config", "filter.slow.clean", &filter])
-        .current_dir(wt.join("sub"))
+        .current_dir(&repo)
         .status()
         .unwrap();
     assert!(set.success());
@@ -800,7 +783,7 @@ fn a_quit_during_a_removal_leaves_no_git_lock() {
     let mut cmd = taskman(&dir);
     cmd.env("TASKMAN_CLAUDE", stub_cli(&dir, &dir.join("session.pid")));
     let mut tui = Tui::start(
-        "a_quit_during_a_removal_leaves_no_git_lock",
+        "a_quit_during_a_removal_stops_its_git_and_keeps_the_worktree",
         &dir,
         cmd,
         Duration::from_secs(90),
@@ -809,7 +792,7 @@ fn a_quit_during_a_removal_leaves_no_git_lock() {
 
     tui.step("close ENG-15, its removal check held up in git status");
     std::fs::write(dir.join("slow"), "").unwrap();
-    sh(&wt, "touch sub/f");
+    sh(&wt, "touch f");
     let mut closer = taskman(&dir)
         .args(["close", "ENG-15"])
         .current_dir(&repo)
@@ -834,8 +817,4 @@ fn a_quit_during_a_removal_leaves_no_git_lock() {
     // Killed, it's there until whoever inherited it reaps it.
     tui.wait_until("the filter outlived taskman", || ended(filter));
     assert!(wt.exists(), "removed after the check was stopped");
-    let left = locks(&repo.join(".git"));
-    assert!(left.is_empty(), "git left {left:?}");
-    std::fs::remove_file(dir.join("slow")).unwrap();
-    sh(&wt, "git commit -q --allow-empty -m after");
 }

@@ -1,0 +1,1 @@
+- Closing a ticket keeps a worktree that holds a repository of its own (a submodule that's checked out, or one a session made there and added), and says so: "it has 1 nested repository (not checked)". taskman's own git no longer looks inside one, and its fetch leaves submodules alone.

@@ -362,7 +362,8 @@ impl TicketView {
     /// that stops it, so a record of an earlier start can land after a restart's new session is
     /// running, or after the ticket closed and was added again; taken, it would show the new
     /// session as ended, or hand the new ticket the old conversation to resume. So the hooks
-    /// write the start they belong to (`TASKMAN_LAUNCH`), and the pane takes only its own start's
+    /// write the start they belong to (their `--launch`, or `TASKMAN_LAUNCH` for a session an older
+    /// taskman started), and the pane takes only its own start's
     /// records. Outside (`taskman resume`), or back from there, whatever the hooks write is the
     /// session's; with no session anywhere, nothing is.
     pub(super) fn takes(&self, rec: &Record) -> bool {

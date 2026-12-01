@@ -7,7 +7,7 @@ use super::sleep::Watch;
 use crate::coding_cli::ForkStart;
 use crate::session_ids::{self, Claim};
 use crate::store::{self, Cli, Config, Fork, Saved, Ticket};
-use crate::{github, local, resume, stack, status_file, untrusted, update};
+use crate::{github, hook, local, resume, stack, status_file, untrusted, update};
 use portable_pty::CommandBuilder;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -43,10 +43,10 @@ pub const NESTED_ENV: [&str; 12] = [
     "CODEX_SANDBOX_NETWORK_DISABLED",
 ];
 
-/// An id for one start of a session, passed to its CLI as `TASKMAN_LAUNCH` and written into its
-/// hooks' records, so the TUI takes a record only from the start it runs (`TicketView::takes`).
-/// The pane adds it in `build_command` and `taskman resume` in its own command, since each start
-/// is a new one; the pid keeps the two apart.
+/// An id for one start of a session, which its hooks are told on their command line
+/// (`hook::Session`) and write into their records, so the TUI takes a record only from the start
+/// it runs (`TicketView::takes`). The pane and `taskman resume` each make one, since each start is
+/// a new one; the pid keeps the two apart.
 pub fn launch_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -348,7 +348,7 @@ impl App {
         start: &str,
         resume: Option<&str>,
     ) -> CommandBuilder {
-        let launch = self.launch(t, session, resume);
+        let launch = self.launch(t, session, start, resume);
         let mut cmd = CommandBuilder::new(&launch.program);
         cmd.args(&launch.args);
         cmd.cwd(&launch.cwd);
@@ -362,7 +362,6 @@ impl App {
         for (k, v) in &launch.env {
             cmd.env(k, v);
         }
-        cmd.env("TASKMAN_LAUNCH", start);
         // Inherited from the terminal taskman runs in, these would make the CLI think it's nested
         // inside Claude Code or tmux; its terminal is taskman's emulator.
         for var in NESTED_ENV.iter().chain(&["TMUX", "TMUX_PANE"]) {
@@ -371,10 +370,10 @@ impl App {
         cmd
     }
 
-    /// How `t`'s session starts, named `session` and resuming `resume`: its CLI, folder, brief,
-    /// hooks and environment. Shared by the pane and `taskman resume`, so a session handed off to
-    /// another terminal keeps all of them.
-    fn launch(&self, t: &Ticket, session: &str, resume: Option<&str>) -> Launch {
+    /// How `t`'s session starts, named `session`, as start `start` (`launch_id`) and resuming
+    /// `resume`: its CLI, folder, brief, hooks and environment. Shared by the pane and `taskman
+    /// resume`, so a session handed off to another terminal keeps all of them.
+    fn launch(&self, t: &Ticket, session: &str, start: &str, resume: Option<&str>) -> Launch {
         let brief = match &t.agent {
             Some(name) => self.agent_brief(t, name, session),
             None => {
@@ -445,16 +444,30 @@ impl App {
                 brief
             }
         };
-        // Together they name the ticket, for `taskman status` and `taskman add` run in the session.
+        let status = store::status_file(&t.repo, &t.key);
+        // What the session's hooks go by, on their command line: the folder it works in, which
+        // they take a turn's commits in wherever its shell has gone since, and which CLI they run
+        // for, as a hook's input doesn't say.
+        let told = hook::Session {
+            ticket: &t.key,
+            status: &status,
+            cwd: &t.cwd,
+            repo: &t.repo,
+            name: session,
+            launch: start,
+            cli: t.cli,
+        };
+        let hooks = t.cli.hooks(&self.exe, &told);
+        // The first two name the ticket, for `taskman status` and `taskman add` run in the
+        // session. The rest say again what the hooks are told, for the hook of an older taskman
+        // put back under a running one, which reads only these (`hook::Told`).
         let mut env: Vec<(&'static str, OsString)> = vec![
             ("TASKMAN_TICKET", t.key.clone().into()),
             ("TASKMAN_REPO", t.repo.clone().into()),
             ("TASKMAN_SESSION_NAME", session.into()),
-            // The folder the session works in, which the hooks take a turn's commits in
-            // (`hook::session_dir`), wherever its shell has gone since.
             ("TASKMAN_CWD", t.cwd.clone().into()),
-            // Which CLI the hooks run for, as a hook's input doesn't say (`hook::logs_messages`).
             ("TASKMAN_CLI", t.cli.label().into()),
+            ("TASKMAN_LAUNCH", start.into()),
         ];
         // The briefs say `taskman status`; this makes it the running binary, even when taskman
         // isn't on PATH or another build of it is.
@@ -466,8 +479,6 @@ impl App {
                 env.push(("PATH", joined));
             }
         }
-        let status = store::status_file(&t.repo, &t.key);
-        let hooks = t.cli.hooks(&self.exe, &t.cwd, &t.repo, &status);
         env.push(("TASKMAN_STATUS_FILE", status.into()));
         // A fork with no conversation of its own yet starts as one, while the source's is there.
         let fork = t.fork.as_ref().filter(|f| resume.is_none() && t.cli.has_conversation(&f.from));
@@ -494,9 +505,16 @@ impl App {
         Launch { program: t.cli.program(), args, cwd: t.cwd.clone(), env }
     }
 
-    /// What `taskman resume` runs for ticket or agent `t`: what the TUI would start in its pane,
-    /// from the saved state alone. None when it has no conversation to resume.
-    pub fn resume_launch(exe: &Path, saved: Saved, config: Config, t: &Ticket) -> Option<Launch> {
+    /// What `taskman resume` runs for ticket or agent `t` as start `start` (`launch_id`): what
+    /// the TUI would start in its pane, from the saved state alone. None when it has no
+    /// conversation to resume.
+    pub fn resume_launch(
+        exe: &Path,
+        saved: Saved,
+        config: Config,
+        t: &Ticket,
+        start: &str,
+    ) -> Option<Launch> {
         // The hooks write the latest session id here first; the TUI saves it a moment later, or
         // takes it from here at its next start.
         let latest =
@@ -521,7 +539,7 @@ impl App {
         // A running TUI's link is to its own binary, which the sessions it started use too.
         let bin = store::state_dir().join("bin");
         app.bin_dir = if bin.join("taskman").exists() { Some(bin) } else { link_bin(exe) };
-        Some(app.launch(t, &name, Some(&sid)))
+        Some(app.launch(t, &name, start, Some(&sid)))
     }
 
     /// Startup instructions for a project agent: what it is, its role, how to reach the
@@ -586,7 +604,6 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::test_support::{acme, acme_app, agent, offline};
-    use crate::hook;
     use serde_json::{Value, json};
 
     /// The argument after `flag`.
@@ -614,7 +631,7 @@ mod tests {
     /// `key`'s launch in `app`, named as the pane would name it.
     fn launch_of(app: &App, key: &str) -> Launch {
         let t = ticket_in(app, key);
-        app.launch(&t, &app.qualified(&t), None)
+        app.launch(&t, &app.qualified(&t), "1-1", None)
     }
 
     #[test]
@@ -683,7 +700,7 @@ mod tests {
             l.env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string_lossy().into_owned())
         };
 
-        let l = offline(saved(&t)).launch(&t, "ENG-52", Some("abc"));
+        let l = offline(saved(&t)).launch(&t, "ENG-52", "1-1", Some("abc"));
         assert_eq!(l.cwd, Path::new("/src/acme-ENG-52"));
         assert_eq!(l.args[..2], ["--resume", "abc"]);
         assert!(l.args[3].contains("'/opt/taskman' hook working"), "the hooks run this binary");
@@ -703,7 +720,7 @@ mod tests {
         assert_eq!(cmd.get_cwd().map(Path::new), Some(Path::new("/src/acme-ENG-52")));
         let argv: Vec<String> =
             cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        let pane = app.launch(&t, "ENG-52", None);
+        let pane = app.launch(&t, "ENG-52", "1-1", None);
         assert_eq!(argv[1..], pane.args[..], "no transcript, so the pane starts it fresh");
         assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm-256color"));
         assert_eq!(
@@ -713,7 +730,7 @@ mod tests {
         );
 
         t.cli = Cli::Codex;
-        let l = offline(saved(&t)).launch(&t, "ENG-52", Some("abc"));
+        let l = offline(saved(&t)).launch(&t, "ENG-52", "1-1", Some("abc"));
         assert_eq!(l.program, std::env::var("TASKMAN_CODEX").unwrap_or_else(|_| "codex".into()));
         assert_eq!(l.args[l.args.len() - 2..], ["resume", "abc"]);
         assert!(
@@ -817,10 +834,23 @@ mod tests {
             ("SessionEnd", "ended"),
         ];
         assert_eq!(hooks.len(), states.len());
+        // Each hook is told of the session it's started for, this start of it included.
+        let t = ticket_in(&acme_app(), "ENG-52");
+        let told = format!(
+            " --status '{}' --cwd '{}' --repo '{}' --name 'ENG-52' --launch '1-1' --cli 'Claude'",
+            store::status_file(&t.repo, &t.key).display(),
+            t.cwd.display(),
+            t.repo.display()
+        );
         for (event, state) in states {
             let command = &hooks[event][0]["hooks"][0]["command"];
-            assert_eq!(*command, format!("'/opt/taskman' hook {state}"), "{event}");
+            assert_eq!(*command, format!("'/opt/taskman' hook {state}{told}"), "{event}");
         }
+        // And the two variables that name it to its commands are the settings' own.
+        assert_eq!(
+            settings["env"],
+            json!({ "TASKMAN_TICKET": "ENG-52", "TASKMAN_REPO": t.repo.to_str().unwrap() })
+        );
     }
 
     #[test]
@@ -832,12 +862,23 @@ mod tests {
         // approval setting, and no name: Codex sessions have none.
         assert!(l.args.chunks(2).all(|p| p[0] == "-c"), "{:?}", l.args);
         let values: Vec<&String> = l.args.iter().skip(1).step_by(2).collect();
-        let hooks = hook::codex_config(Path::new("/opt/taskman"));
+        let t = ticket_in(&app, "ENG-61");
+        let status = store::status_file(&t.repo, &t.key);
+        let told = hook::Session {
+            ticket: &t.key,
+            status: &status,
+            cwd: &t.cwd,
+            repo: &t.repo,
+            name: &app.qualified(&t),
+            launch: "1-1",
+            cli: Cli::Codex,
+        };
+        let hooks = hook::codex_config(Path::new("/opt/taskman"), &told);
         assert_eq!(values.len(), hooks.len() + 1);
         assert!(values.iter().zip(&hooks).all(|(v, h)| *v == h));
         assert!(brief(&l).ends_with(SANDBOX_STATUS_NOTE), "{}", brief(&l));
         // Resuming adds Codex's subcommand, after the overrides.
-        let resumed = app.launch(&ticket_in(&app, "ENG-61"), "ENG-61", Some("sid-61"));
+        let resumed = app.launch(&ticket_in(&app, "ENG-61"), "ENG-61", "1-1", Some("sid-61"));
         assert_eq!(resumed.args[..l.args.len()], l.args[..]);
         assert_eq!(resumed.args[l.args.len()..], ["resume", "sid-61"]);
     }
@@ -964,7 +1005,8 @@ mod tests {
             fork
         };
         Cli::Claude.leave_transcript("sid-52");
-        let message = |app: &App, t: &Ticket| app.launch(t, "acme-deep-dive", None).args.pop();
+        let message =
+            |app: &App, t: &Ticket| app.launch(t, "acme-deep-dive", "1-1", None).args.pop();
         let said = message(&app, &fork_of("eng-52-login")).unwrap();
         assert!(
             said.contains(
@@ -1010,11 +1052,11 @@ mod tests {
         std::fs::create_dir_all(status.parent().unwrap()).unwrap();
         std::fs::write(&status, r#"{"state":"done","session_id":"sid-lead"}"#).unwrap();
         let exe = Path::new("/opt/taskman");
-        assert!(App::resume_launch(exe, saved(), Config::default(), &fork).is_none());
+        assert!(App::resume_launch(exe, saved(), Config::default(), &fork, "1-1").is_none());
         // Its own, once it has one, is resumed.
         std::fs::write(&status, r#"{"state":"done","session_id":"sid-fork"}"#).unwrap();
         Cli::Claude.leave_transcript("sid-fork");
-        let l = App::resume_launch(exe, saved(), Config::default(), &fork).unwrap();
+        let l = App::resume_launch(exe, saved(), Config::default(), &fork, "1-1").unwrap();
         assert_eq!(l.args[..2], ["--resume", "sid-fork"]);
     }
 
@@ -1127,7 +1169,7 @@ mod tests {
             ),
             "{b}"
         );
-        let l = app.launch(&notes, &app.qualified(&notes), None);
+        let l = app.launch(&notes, &app.qualified(&notes), "1-1", None);
         assert_eq!(after(&l.args, "--name"), "notes/ENG-52");
         let b = brief(&l);
         assert!(b.starts_with("This session is dedicated to ticket ENG-52. "), "{b}");
@@ -1397,12 +1439,12 @@ mod tests {
         };
         let t = saved().tickets.into_iter().find(|t| t.key == "ENG-52").unwrap();
         let exe = Path::new("/opt/taskman");
-        let resume = || App::resume_launch(exe, saved(), Config::default(), &t);
+        let resume = || App::resume_launch(exe, saved(), Config::default(), &t, "1-1");
         assert!(resume().is_none(), "no transcript, so nothing to resume");
 
         Cli::Claude.leave_transcript("sid-52");
         let l = resume().unwrap();
-        let pane = offline(saved()).launch(&t, "ENG-52", Some("sid-52"));
+        let pane = offline(saved()).launch(&t, "ENG-52", "1-1", Some("sid-52"));
         assert_eq!((&l.program, &l.args, &l.cwd), (&pane.program, &pane.args, &pane.cwd));
         // The same variables, and `taskman` on PATH is the binary that resumed it.
         let without_path =

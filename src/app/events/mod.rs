@@ -40,6 +40,15 @@ mod wake;
 /// What a thread whose work panicked reports (`sync::Reporter`).
 const BUG: &str = "taskman hit a bug; details in ~/.local/state/taskman/panics.log";
 
+/// The text right of the sidebar on a screen `draw` gave, its rows joined with a space: a message
+/// the pane wraps reads as one line, wherever its words fall. What wraps depends on what it
+/// holds, as a scratch folder's path, which is longer under a TMPDIR than under /tmp.
+fn pane_text(screen: &str) -> String {
+    let rows = screen.lines().map(|row| row.trim().trim_matches('"'));
+    let pane = rows.filter_map(|row| Some(row.split_once('│')?.1.trim()));
+    pane.filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// Whether the toasts so far include `msg`, as an error.
 fn logged_error(app: &App, msg: &str) -> bool {
     app.toast_log.iter().any(|l| l.level == crate::app::Level::Error && l.msg == msg)

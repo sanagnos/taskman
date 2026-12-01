@@ -325,11 +325,15 @@ done
 
 /// A Codex that writes its limits where Codex does: `used N` adds a `token_count` line saying N%
 /// of the week is used to a rollout file in its sessions folder, then fires the PostToolUse hook
-/// that names the file.
+/// that names the file: the command its `-c` overrides give for that event, run through a shell
+/// with none of the variables a hook once went by, so the CLI it reads limits for is the one its
+/// command line names.
 fn codex(dir: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
 mkdir -p "$CODEX_HOME/sessions/2026/10/09"
 rollout="$CODEX_HOME/sessions/2026/10/09/rollout-$TASKMAN_TICKET.jsonl"
+hook=$(perl -e 'for (@ARGV) { if (/^hooks\.PostToolUse=.*?command="((?:[^"\\]|\\.)*)"/) { my $c = $1; $c =~ s/\\(.)/$1/g; print $c; last } }' -- "$@")
+unset TASKMAN_STATUS_FILE TASKMAN_SESSION_NAME TASKMAN_LAUNCH TASKMAN_CWD TASKMAN_CLI
 echo "stub ready for $TASKMAN_TICKET"
 while IFS= read -r typed; do
   case "$typed" in
@@ -344,7 +348,7 @@ while IFS= read -r typed; do
         "{\"type\":\"token_count\",\"info\":{\"total_token_usage\":$used},\"rate_limits\":$limits}" \
         >> "$rollout"
       printf '{"hook_event_name":"PostToolUse","tool_name":"shell","transcript_path":"%s"}' \
-        "$rollout" | taskman hook working
+        "$rollout" | sh -c "$hook"
       echo "done: $typed";;
   esac
 done

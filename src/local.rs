@@ -6,6 +6,7 @@ use crate::cli::{Arg, Lexer};
 use crate::ticket_key;
 use crate::tracker::{FetchError, Issue, Listed};
 use crate::untrusted;
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -29,6 +30,93 @@ fn is_folder(board: &Path) -> bool {
     std::fs::symlink_metadata(board).is_ok_and(|m| m.is_dir())
 }
 
+/// The board's own files, reached through folders opened one at a time and never through a link:
+/// a session that can write the board (an agent's, in the main checkout) could swap a column
+/// folder for a link between the listing and the move, and send a ticket file, which it wrote, into
+/// any folder the user can write. Each folder is opened with `O_NOFOLLOW`, and what's in it is
+/// reached relative to that opened folder (`openat`, `renameat`, `mkdirat`), so a link swapped in
+/// later is refused, not followed.
+mod beneath {
+    use std::ffi::{CString, OsStr};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    fn name(n: &OsStr) -> io::Result<CString> {
+        // One name, never a path: a `/` or `..` would leave the opened folder.
+        if n.is_empty() || n == ".." || n == "." || n.as_bytes().contains(&b'/') {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        CString::new(n.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    }
+
+    fn fd(raw: libc::c_int) -> io::Result<OwnedFd> {
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor just returned by the system, owned by nothing else.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    const DIR: libc::c_int =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+    /// The board folder itself, refused if it's a link.
+    pub fn board(path: &Path) -> io::Result<OwnedFd> {
+        let path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: a NUL-terminated path.
+        fd(unsafe { libc::open(path.as_ptr(), DIR) })
+    }
+
+    /// Folder `n` of `dir`, refused if it's a link.
+    pub fn folder(dir: &OwnedFd, n: &OsStr) -> io::Result<OwnedFd> {
+        let n = name(n)?;
+        // SAFETY: an open descriptor and a NUL-terminated name.
+        fd(unsafe { libc::openat(dir.as_raw_fd(), n.as_ptr(), DIR) })
+    }
+
+    /// File `n` of `dir`, refused if it's a link; `flags` besides.
+    pub fn file(dir: &OwnedFd, n: &OsStr, flags: libc::c_int) -> io::Result<std::fs::File> {
+        let n = name(n)?;
+        let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: an open descriptor and a NUL-terminated name.
+        fd(unsafe { libc::openat(dir.as_raw_fd(), n.as_ptr(), flags, 0o644 as libc::c_uint) })
+            .map(std::fs::File::from)
+    }
+
+    /// Moves `n` from folder `from` to folder `to`.
+    pub fn rename(from: &OwnedFd, n: &OsStr, to: &OwnedFd) -> io::Result<()> {
+        let n = name(n)?;
+        // SAFETY: open descriptors and a NUL-terminated name.
+        let r = unsafe { libc::renameat(from.as_raw_fd(), n.as_ptr(), to.as_raw_fd(), n.as_ptr()) };
+        if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Makes folder `n` in `dir`, unless it's there.
+    pub fn mkdir(dir: &OwnedFd, n: &OsStr) -> io::Result<()> {
+        let n = name(n)?;
+        // SAFETY: an open descriptor and a NUL-terminated name.
+        if unsafe { libc::mkdirat(dir.as_raw_fd(), n.as_ptr(), 0o755) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The board's folder and file names for `path`, a file in one of its columns.
+    pub fn parts(path: &Path) -> io::Result<(&Path, &OsStr, &OsStr)> {
+        let bad = || io::Error::from(io::ErrorKind::InvalidInput);
+        let file = path.file_name().ok_or_else(bad)?;
+        let column = path.parent().ok_or_else(bad)?;
+        let board = column.parent().ok_or_else(bad)?;
+        Ok((board, column.file_name().ok_or_else(bad)?, file))
+    }
+}
+
 /// Why the board can't be used, when it's a link rather than a folder.
 fn linked(board: &Path) -> Option<String> {
     let is_link = std::fs::symlink_metadata(board).is_ok_and(|m| m.is_symlink());
@@ -49,10 +137,20 @@ pub fn ensure_columns(board: &Path) -> std::io::Result<bool> {
     if !empty {
         return Ok(false);
     }
-    for c in COLUMNS {
-        std::fs::create_dir_all(board.join(c))?;
-    }
+    make_columns(board)?;
     Ok(true)
+}
+
+/// Makes the usual columns in `board`, and the board itself when it isn't there yet, in the
+/// project's folder. The board is opened as a folder, never through a link, before its columns
+/// are made in it: one swapped for a link after `linked` looked is refused here.
+fn make_columns(board: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(board)?;
+    let dir = beneath::board(board)?;
+    for c in COLUMNS {
+        beneath::mkdir(&dir, OsStr::new(c))?;
+    }
+    Ok(())
 }
 
 /// A column: its shown name and its folder.
@@ -497,16 +595,14 @@ pub fn open_issues(board: &Path) -> Vec<Listed> {
         .collect()
 }
 
-/// Reads a ticket file, refusing a link: it may have become one since the board was listed.
+/// Reads a ticket file, refusing a link, it or its column folder or board: any may have become one
+/// since the board was listed (`beneath`).
 pub fn read_no_follow(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
+    let (board, column, name) = beneath::parts(path)?;
+    let col = beneath::folder(&beneath::board(board)?, column)?;
     let mut s = String::new();
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?
-        .read_to_string(&mut s)?;
+    beneath::file(&col, name, libc::O_RDONLY)?.read_to_string(&mut s)?;
     Ok(s)
 }
 
@@ -542,14 +638,18 @@ pub fn create(
     let slug = crate::worktree::slug(title);
     let name = if slug.is_empty() { format!("{key}.md") } else { format!("{key}-{slug}.md") };
     let path = col.dir.join(&name);
-    // Never over a file that's there, whatever made it.
-    let write = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .and_then(|mut f| f.write_all(ticket_text(title, description).as_bytes()));
-    write.map_err(|e| WriteError::io(&format!("couldn't write {}", rel(board, &path)), &e))?;
+    write_new(&path, &ticket_text(title, description))
+        .map_err(|e| WriteError::io(&format!("couldn't write {}", rel(board, &path)), &e))?;
     Ok(File { key, slug, column: col.name.clone(), path })
+}
+
+/// Writes `text` to a new file at `path`, in a column of a board, through the folders as they were
+/// listed (`beneath`): never over a file that's there, whatever made it, and never through a link.
+fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
+    let (board, column, name) = beneath::parts(path)?;
+    let col = beneath::folder(&beneath::board(board)?, column)?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+    beneath::file(&col, name, flags)?.write_all(text.as_bytes())
 }
 
 /// A new ticket file's text: its title as the heading, then the description if there is one.
@@ -595,11 +695,23 @@ pub fn move_to(board: &Path, key: &str, column_name: &str) -> Result<(File, Stri
     let from = file.column.clone();
     let path = to.dir.join(file.path.file_name().unwrap_or_default());
     if path != file.path {
-        std::fs::rename(&file.path, &path).map_err(|e| {
+        move_file(&file.path, &path).map_err(|e| {
             WriteError::io(&format!("couldn't move {}", rel(board, &file.path)), &e)
         })?;
     }
     Ok((File { column: to.name.clone(), path, ..file }, from))
+}
+
+/// Moves the ticket file at `from` to `to`, another column of the same board, through the folders
+/// as they were listed (`beneath`).
+fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (board, from_col, name) = beneath::parts(from)?;
+    let (to_board, to_col, to_name) = beneath::parts(to)?;
+    if board != to_board || name != to_name {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let dir = beneath::board(board)?;
+    beneath::rename(&beneath::folder(&dir, from_col)?, name, &beneath::folder(&dir, to_col)?)
 }
 
 /// A default ticket prefix from a project's name: its words' initials (`acme-web` → `AW`), or the
@@ -754,7 +866,7 @@ fn move_command(args: &[String]) -> Result<String, String> {
     let me = session
         .as_deref()
         .and_then(|s| crate::store::session_ticket(&saved.tickets, s, session_repo.as_deref()));
-    let here = crate::status::Here::current();
+    let here = crate::status::Here::current(&saved.projects);
     let own = crate::cli::session_project(&saved, session_repo.as_deref())?;
     let named = project.as_deref().map(|n| crate::cli::own_named(&saved, n, own)).transpose()?;
     let p = crate::cli::pick_project(
@@ -787,6 +899,49 @@ fn moved(file: &File, from: &str) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// A session that can write the board (an agent's) can swap a column folder for a link after
+    /// the board is listed. Moving, creating and reading a ticket then refuse the link rather than
+    /// follow it out of the board, and a file stays where it was.
+    #[test]
+    fn a_column_swapped_for_a_link_is_never_followed() {
+        let dir = crate::store::state_dir().join("swapped-board");
+        let _ = std::fs::remove_dir_all(&dir);
+        let board = board(&dir, FOLDER);
+        ensure_columns(&board).unwrap();
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(board.join("todo/WP-1-fix.md"), "# Fix\n").unwrap();
+        let swap = |col: &str| {
+            std::fs::rename(board.join(col), dir.join(format!("{col}-was"))).unwrap();
+            std::os::unix::fs::symlink(&outside, board.join(col)).unwrap();
+        };
+        // Listed as folders, then `done` becomes a link: the move is refused.
+        let from = board.join("todo/WP-1-fix.md");
+        swap("done");
+        assert!(move_file(&from, &board.join("done/WP-1-fix.md")).is_err());
+        assert!(from.exists() && std::fs::read_dir(&outside).unwrap().next().is_none());
+        // A new ticket into a column that became a link, and a read through one.
+        assert!(write_new(&board.join("done/WP-2-new.md"), "# New\n").is_err());
+        std::fs::write(outside.join("WP-1-fix.md"), "outside").unwrap();
+        swap("todo");
+        assert!(read_no_follow(&board.join("todo/WP-1-fix.md")).is_err());
+        std::fs::remove_file(outside.join("WP-1-fix.md")).unwrap();
+        // The board itself swapped for a link after it was seen to be a folder (`linked` looks
+        // before this, and would refuse one that was a link already): no columns are made
+        // through it.
+        let other = dir.join("other-board");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::rename(&board, dir.join("board-was")).unwrap();
+        std::os::unix::fs::symlink(&other, &board).unwrap();
+        assert!(make_columns(&board).is_err());
+        assert!(std::fs::read_dir(&other).unwrap().next().is_none());
+        // The swap was live: a move by path follows the link out of the board.
+        std::fs::write(dir.join("todo-was/WP-1-fix.md"), "# Fix\n").unwrap();
+        std::fs::rename(dir.join("todo-was/WP-1-fix.md"), dir.join("board-was/done/WP-1-fix.md"))
+            .unwrap();
+        assert!(outside.join("WP-1-fix.md").exists());
+    }
 
     #[test]
     fn lists_the_tickets_not_done() {

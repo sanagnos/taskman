@@ -214,19 +214,19 @@ impl Cli {
         }
     }
 
-    /// What a session is started with to report its state through `taskman hook`, run as `exe`:
-    /// the `--settings` JSON for Claude, with the allow-list, the rules that keep its file tools
-    /// off taskman's own files, and the status line that reads its usage limits and saves them
-    /// beside `status`, its status file, unless the settings of `cwd`, the session's folder, or
-    /// of `repo`, its project's main checkout, have a say in which status line runs
-    /// (`statusline::Line`); the `-c` overrides for Codex.
-    pub fn hooks(self, exe: &Path, cwd: &Path, repo: &Path, status: &Path) -> Vec<String> {
+    /// What `session` is started with to report its state through `taskman hook`, run as `exe`
+    /// and told of the session on its command line: the `--settings` JSON for Claude, with the
+    /// allow-list, the rules that keep its file tools off taskman's own files, and the status line
+    /// that reads its usage limits and saves them beside the session's status file, unless the
+    /// settings of its folder or of its project's main checkout have a say in which status line
+    /// runs (`statusline::Line`); the `-c` overrides for Codex.
+    pub fn hooks(self, exe: &Path, session: &hook::Session) -> Vec<String> {
         match self {
             Cli::Claude => {
-                let line = statusline::Line::at_start(cwd, repo, status);
-                vec![hook::settings_json(exe, &hook::Guarded::current(), &line)]
+                let line = statusline::Line::at_start(session.cwd, session.repo, session.status);
+                vec![hook::settings_json(exe, &hook::Guarded::current(), session, &line)]
             }
-            Cli::Codex => hook::codex_config(exe),
+            Cli::Codex => hook::codex_config(exe, session),
         }
     }
 
@@ -624,10 +624,20 @@ mod tests {
         let exe = Path::new("/opt/taskman");
         let (cwd, repo) = (Path::new("/src/acme-wt"), Path::new("/src/acme"));
         let status = Path::new("/state/taskman/status/acme-1f/ENG-52.json");
-        let claude = Cli::Claude.hooks(exe, cwd, repo, status);
+        let session = |cli| hook::Session {
+            ticket: "ENG-52",
+            status,
+            cwd,
+            repo,
+            name: "ENG-52",
+            launch: "41-7",
+            cli,
+        };
+        let claude = Cli::Claude.hooks(exe, &session(Cli::Claude));
         let line = statusline::Line::at_start(cwd, repo, status);
         assert_eq!(line.own, statusline::Own::Quiet);
-        assert_eq!(claude, [hook::settings_json(exe, &hook::Guarded::current(), &line)]);
+        let guarded = hook::Guarded::current();
+        assert_eq!(claude, [hook::settings_json(exe, &guarded, &session(Cli::Claude), &line)]);
         let settings: Value = serde_json::from_str(&claude[0]).unwrap();
         assert!(settings["hooks"].is_object() && settings["permissions"].is_object());
         // The status line that reads the usage limits: the tests' home has no settings of its own.
@@ -638,8 +648,8 @@ mod tests {
         let state = store::state_dir().display().to_string();
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         assert!(deny.iter().any(|r| *r == format!("Edit(/{state}/**)")), "{deny:?}");
-        let codex = Cli::Codex.hooks(exe, cwd, repo, status);
-        assert_eq!(codex, hook::codex_config(exe));
+        let codex = Cli::Codex.hooks(exe, &session(Cli::Codex));
+        assert_eq!(codex, hook::codex_config(exe, &session(Cli::Codex)));
         assert_eq!(Cli::Codex.limits_folder(), Some(Cli::Codex.home().join("sessions")));
         assert_eq!(Cli::Claude.limits_folder(), None);
         assert!(codex.iter().all(|h| h.starts_with("hooks.")), "{codex:?}");

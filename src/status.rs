@@ -64,7 +64,7 @@ fn status(args: &[String]) -> Result<bool, String> {
         .as_deref()
         .and_then(|s| store::session_ticket(&saved.tickets, s, session_repo.as_deref()));
     let codex = std::env::var(CODEX_NO_NETWORK).is_ok_and(|v| v == "1");
-    let here = Here::current();
+    let here = Here::current(&saved.projects);
     let own = cli::session_project(&saved, session_repo.as_deref())?;
     // In a session, its own project or a refusal that doesn't say what else there is.
     let named = a.project.as_deref().map(|n| cli::own_named(&saved, n, own)).transpose()?;
@@ -205,10 +205,24 @@ pub(crate) struct Here {
 }
 
 impl Here {
-    pub fn current() -> Option<Here> {
-        let d = std::env::current_dir().ok()?;
-        let worktrees = github::worktrees(&d).unwrap_or_default();
-        Some(Here { dir: real(&d), worktrees })
+    /// Where the command is run, among `projects`.
+    pub fn current(projects: &[Project]) -> Option<Here> {
+        Some(Here::at(&std::env::current_dir().ok()?, projects))
+    }
+
+    /// `dir`, with the worktrees of the project whose repository it's in. Which project that is
+    /// comes from taskman's own state, the projects' folders and the worktrees their
+    /// repositories record (`git::checkout_holding`), never from asking git in `dir`, where git
+    /// goes by the folder's own `.git` file; and its worktrees are read from the repository's
+    /// folders (`git::listed`) rather than by `git worktree list`, which waits on a named pipe
+    /// in place of a record's file. So a folder in a repository that is no project's has no
+    /// worktrees here, and belongs to none.
+    fn at(dir: &Path, projects: &[Project]) -> Here {
+        let holding =
+            projects.iter().filter_map(|p| Some((crate::git::checkout_holding(&p.repo, dir)?, p)));
+        let project = holding.max_by_key(|(root, _)| root.components().count()).map(|(_, p)| p);
+        let worktrees = project.and_then(|p| crate::git::listed(&p.repo)).unwrap_or_default();
+        Here { dir: real(dir), worktrees }
     }
 
     /// The repository's main checkout, resolved.
@@ -1512,6 +1526,90 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// Which project a folder belongs to comes from the projects' own repositories and the
+    /// worktrees they record. A ticket's worktree whose `.git` file was rewritten to name another
+    /// repository is still its project's, and git is never asked there.
+    #[test]
+    fn a_folders_project_comes_from_its_repositorys_records_not_its_git_file() {
+        let root = store::scratch::dir().join("status-here");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let script = "git init -q -b main acme && cd acme && \
+                      git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m one \
+                      && git worktree add -q -b eng-52-login ../acme-ENG-52";
+        let made =
+            std::process::Command::new("sh").arg("-c").arg(script).current_dir(&root).output();
+        assert!(made.unwrap().status.success());
+        let (repo, wt) = (root.join("acme"), root.join("acme-ENG-52"));
+        let mut s = saved();
+        s.projects[0].repo = repo.clone();
+        let deep = wt.join("src/login");
+        std::fs::create_dir_all(&deep).unwrap();
+        let listed = |here: &Here| -> Vec<(PathBuf, Option<String>)> {
+            here.worktrees.iter().map(|w| (w.path.clone(), w.branch.clone())).collect()
+        };
+        let ours = vec![
+            (repo.clone(), Some("main".to_string())),
+            (wt.clone(), Some("eng-52-login".to_string())),
+        ];
+        let here = Here::at(&deep, &s.projects);
+        assert_eq!((here.dir.clone(), here.repo()), (deep.clone(), Some(repo.clone())));
+        assert_eq!(listed(&here), ours);
+        assert_eq!(project_here(&s.projects, &here), Some(0));
+        // Its own `.git` file now names another repository, whose configuration would run a
+        // command on `status`: the folder is still acme's, and nothing ran.
+        crate::git::trap::point(&wt, &root);
+        let here = Here::at(&deep, &s.projects);
+        assert_eq!(listed(&here), ours);
+        assert!(crate::git::trap::sprung(&root).is_empty());
+        // A named pipe in place of the worktree's record holds nothing up, where `git worktree
+        // list` would wait on it: the worktree is no longer listed.
+        let gitdir = repo.join(".git/worktrees/acme-ENG-52/gitdir");
+        std::fs::remove_file(&gitdir).unwrap();
+        let fifo = std::ffi::CString::new(gitdir.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path of the test's own.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let here = Here::at(&repo, &s.projects);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "waited on a pipe");
+        assert_eq!(listed(&here), ours[..1]);
+        // A repository that is no project's: its folders belong to none.
+        let other = Here::at(&root.join("pointed"), &s.projects);
+        assert!(other.worktrees.is_empty());
+        assert_eq!(project_here(&s.projects, &other), None);
+    }
+
+    /// A folder inside two projects' checkouts belongs to the deeper one: a repository of its own
+    /// kept inside another project's folder.
+    #[test]
+    fn a_folder_belongs_to_the_deepest_project_holding_it() {
+        let root = store::scratch::dir().join("status-deepest");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let id = "-c user.name=t -c user.email=t@example.com";
+        let script = format!(
+            "git init -q -b main acme && git -C acme {id} commit -q --allow-empty -m one && \
+             git init -q -b trunk acme/vendor/lib && \
+             git -C acme/vendor/lib {id} commit -q --allow-empty -m one"
+        );
+        let made =
+            std::process::Command::new("sh").arg("-c").arg(script).current_dir(&root).output();
+        assert!(made.unwrap().status.success());
+        let (outer, inner) = (root.join("acme"), root.join("acme/vendor/lib"));
+        let deep = inner.join("src");
+        std::fs::create_dir_all(&deep).unwrap();
+        let mut s = saved();
+        s.projects[0].repo = outer.clone();
+        s.projects[1].repo = inner.clone();
+        let here = Here::at(&deep, &s.projects);
+        assert_eq!(here.repo(), Some(inner.clone()));
+        assert_eq!(here.worktrees[0].branch.as_deref(), Some("trunk"));
+        assert_eq!(project_here(&s.projects, &here), Some(1));
+        // Listed the other way round, the same.
+        s.projects.swap(0, 1);
+        assert_eq!(Here::at(&deep, &s.projects).repo(), Some(inner));
     }
 
     #[test]

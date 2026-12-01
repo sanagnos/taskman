@@ -321,9 +321,10 @@ fn a_session_whose_worktree_is_gone_does_not_start_and_enter_makes_it_again() {
     );
     assert_eq!(toast(&app), Some(said.as_str()));
     let screen = draw(&mut app, 80, 24);
+    let pane = pane_text(&screen);
     assert!(
-        screen.contains("ENG-5's worktree is gone")
-            && screen.contains("Press Enter to make it again there, on ENG-5."),
+        pane.contains("ENG-5's worktree is gone")
+            && pane.contains("Press Enter to make it again there, on ENG-5."),
         "{screen}"
     );
     // The next tick leaves it alone.

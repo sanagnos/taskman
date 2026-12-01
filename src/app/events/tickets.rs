@@ -33,7 +33,7 @@ fn closing_asks_and_keeps_a_worktree_it_can_not_check() {
 /// close` says why in its reply.
 #[test]
 fn closing_says_when_the_worktree_could_not_be_checked() {
-    // A worktree whose repo isn't a git repository: `git worktree list` fails there.
+    // A worktree whose repo isn't a git repository: git isn't run there, and the dialog says why.
     let root = store::scratch::dir().join("nogit");
     let (repo, wt) = (root.join("acme"), root.join("acme-ENG-52"));
     std::fs::create_dir_all(&repo).unwrap();
@@ -44,15 +44,13 @@ fn closing_says_when_the_worktree_could_not_be_checked() {
     prefix(&mut app, KeyCode::Char('x'));
     assert!(matches!(app.mode, Mode::ConfirmClose));
     assert!(app.close_check.is_none());
-    assert_eq!(
-        app.close_unchecked.as_deref(),
-        Some("git worktree failed: not a git repository (or any of the parent directories): .git")
+    let why = app.close_unchecked.as_deref().unwrap();
+    assert!(
+        why.starts_with("git isn't run in ") && why.ends_with("/acme: it isn't a git repository"),
+        "{why}"
     );
     let screen = draw(&mut app, 80, 24);
-    assert!(
-        screen.contains("couldn't be checked (git worktree failed: not a git repository"),
-        "{screen}"
-    );
+    assert!(screen.contains("couldn't be checked (git isn't run in"), "{screen}");
     // Nothing is offered: `r` does nothing, Enter closes and keeps the folder.
     app.on_key(key(KeyCode::Char('r')));
     assert!(matches!(app.mode, Mode::ConfirmClose));

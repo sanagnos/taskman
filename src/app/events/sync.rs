@@ -452,10 +452,11 @@ fn a_session_whose_worktree_failed_waits_for_the_user() {
     assert!(tv.session.is_none() && tv.away.is_none(), "a session started without its worktree");
     assert_eq!(tv.status.state, AgentState::NotStarted);
     let screen = draw(&mut app, 120, 30);
+    let pane = pane_text(&screen);
     assert!(
-        screen.contains("Couldn't create a worktree for ENG-5")
-            && screen.contains("already exists; move it")
-            && screen.contains("Press Enter to try again once it's fixed."),
+        pane.contains("Couldn't create a worktree for ENG-5")
+            && pane.contains("already exists; move it")
+            && pane.contains("Press Enter to try again once it's fixed."),
         "{screen}"
     );
 }
@@ -666,9 +667,10 @@ fn a_worktree_creation_that_panics_fails_and_enter_tries_again() {
     assert_eq!(pending.error.as_deref(), Some(BUG));
     assert_eq!(toast(&app), Some(format!("Couldn't create ENG-70's worktree: {BUG}").as_str()));
     let screen = draw(&mut app, 120, 30);
+    let pane = pane_text(&screen);
     assert!(
-        screen.contains("Couldn't create a worktree for ENG-70")
-            && screen.contains("taskman hit a bug"),
+        pane.contains("Couldn't create a worktree for ENG-70")
+            && pane.contains("taskman hit a bug"),
         "{screen}"
     );
 

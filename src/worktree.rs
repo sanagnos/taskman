@@ -134,6 +134,8 @@ pub fn create(
     let done = |note, stacked, made| {
         Ok(Created { path: folder.to_path_buf(), branch: branch.to_string(), note, stacked, made })
     };
+    // Where the worktree's folder is, before the fetch, which takes a while (`not_plain`).
+    let led = folder.parent().map(leads_to);
     let list = github::worktrees(repo).unwrap_or_default();
     let listed = list.iter().find(|w| same_path(&w.path, folder));
     if !folder.exists()
@@ -142,7 +144,8 @@ pub fn create(
         // Removed by hand: git still lists it, and adds none in its place until it's let go.
         // There's nothing in it to lose.
         let f = folder.to_string_lossy();
-        let out = changing(git::command(repo).args(["worktree", "remove", &f]));
+        let out =
+            git::command(repo).and_then(|mut git| changing(git.args(["worktree", "remove", &f])));
         if !ok(&out) {
             return Err(match (&w.locked, out) {
                 (Some(_), _) => format!(
@@ -151,7 +154,7 @@ pub fn create(
                     git_to_copy(repo, "worktree unlock", folder, "unlock it")
                 ),
                 (None, Ok(o)) => git_error(&o),
-                (None, Err(e)) => format!("could not run git: {e}"),
+                (None, Err(e)) => git::why(&e),
             });
         }
     } else if folder.exists() {
@@ -185,6 +188,13 @@ pub fn create(
         ));
     let mut note = None;
     let mut stacked = false;
+    // Checked again here, after the fetch, as git creates the folder: one that appeared meanwhile,
+    // or a link put on the way to it, would have git check the branch out wherever the link leads.
+    // A session can write the main checkout, `.claude/worktrees/` included, where inside worktrees
+    // go.
+    if let Some(why) = not_plain(folder, led.as_deref()) {
+        return Err(why);
+    }
     let out = if local {
         add(repo, &[&f, branch])
     } else if remote {
@@ -217,7 +227,7 @@ pub fn create(
     let err = match out {
         Ok(o) if o.status.success() => return done(note, stacked, true),
         Ok(o) => git_error(&o),
-        Err(e) => format!("could not run git: {e}"),
+        Err(e) => git::why(&e),
     };
     // git cleans up after a failure of its own, but one stopped at the time limit leaves the
     // worktree half-made. The branch stays: the next try checks it out.
@@ -228,18 +238,53 @@ pub fn create(
     Err(err)
 }
 
+/// Why a worktree can't be created at `folder` now: something is there, or its folder is no
+/// longer where it was when the making began (`led`, from `leads_to`), as when a folder on the way
+/// became a link meanwhile. None when it can. A link that was there all along is the user's own
+/// (a `.claude` kept elsewhere), and the worktree goes where it leads, as git puts it.
+fn not_plain(folder: &Path, led: Option<&Path>) -> Option<String> {
+    if std::fs::symlink_metadata(folder).is_ok() {
+        return Some(format!(
+            "{} appeared while the worktree was being made; move it, then add the ticket again",
+            untrusted::path(folder)
+        ));
+    }
+    let now = folder.parent().map(leads_to);
+    (now.as_deref() != led).then(|| {
+        format!(
+            "the way to {} changed while the worktree was being made (a folder on it became a link, or was moved), so nothing was made; add the ticket again",
+            untrusted::path(folder)
+        )
+    })
+}
+
+/// Where `path` leads: its links followed as far as it exists, and the rest as written, so a
+/// folder not made yet is the same place once it's made as a folder.
+fn leads_to(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    for at in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(real, |path, name| path.join(name));
+        }
+        rest.extend(at.file_name());
+    }
+    path.to_path_buf()
+}
+
 /// `git worktree add` with `args`. In English, as git locks the worktree with "initializing" in
 /// the user's language until its files are checked out, and that's how `Worktree::unfinished`
 /// knows one that was stopped.
 fn add(repo: &Path, args: &[&str]) -> std::io::Result<Output> {
-    changing(git::command(repo).args(["worktree", "add"]).args(args).env("LC_ALL", "C"))
+    changing(git::command(repo)?.args(["worktree", "add"]).args(args).env("LC_ALL", "C"))
 }
 
 /// Removes a worktree whose `git worktree add` never finished, so it can be made again. Its
 /// checkout never finished, so it holds no work; git keeps it locked, so it takes two `--force`s.
 fn remove_unfinished(repo: &Path, folder: &Path) -> Result<(), String> {
     let f = folder.to_string_lossy();
-    if ok(&changing(git::command(repo).args(["worktree", "remove", "--force", "--force", &f]))) {
+    let removed = git::command(repo)
+        .and_then(|mut git| changing(git.args(["worktree", "remove", "--force", "--force", &f])));
+    if ok(&removed) {
         return Ok(());
     }
     Err(format!(
@@ -358,18 +403,18 @@ pub fn removal_check(
     let Some(listed) = list.iter().skip(1).find(|w| same_path(&w.path, path)) else {
         return Ok(None);
     };
-    let head = checked(path, &["rev-parse", "--verify", "HEAD"])?;
+    let head = checked_in(repo, path, &["rev-parse", "--verify", "HEAD"])?;
     let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
     // Asked for outright, since the repository's settings can hide work from `git status`:
     // `status.showUntrackedFiles=no` (common in big monorepos) leaves new files out, and
-    // `diff.ignoreSubmodules` a submodule's changes. `ls-files` and `rev-list` below read no such
-    // setting.
-    let status = checked(path, &STATUS)?;
+    // `diff.ignoreSubmodules` a submodule's new commit. `ls-files` and `rev-list` below read no
+    // such setting.
+    let status = checked_in(repo, path, &STATUS)?;
     let status = String::from_utf8_lossy(&status.stdout);
     let untracked = status.lines().filter(|l| l.starts_with("??")).count();
     let changed = status.lines().count() - untracked;
-    let hidden = hidden_changes(path)?;
-    let ignored = ignored(path)?;
+    let Unseen { hidden, nested } = unseen(repo, path)?;
+    let ignored = ignored(repo, path)?;
     // A PR head this clone never fetched proves nothing: count against the remotes alone.
     let pr_head = merged
         .filter(|oid| !oid.is_empty() && oid.chars().all(|c| c.is_ascii_hexdigit()))
@@ -388,7 +433,7 @@ pub fn removal_check(
         (true, None) => args.extend(own.as_deref().into_iter().chain(["--branches"])),
     }
     args.extend(pr_head.as_deref());
-    let o = checked(path, &args)?;
+    let o = checked_in(repo, path, &args)?;
     let unpushed: usize = String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(1);
     let plural = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let mut problems = Vec::new();
@@ -404,6 +449,12 @@ pub fn removal_check(
         kinds.dedup();
         let what = plural(hidden.len(), "changed file");
         problems.push(format!("{what} hidden from git status ({})", kinds.join(", ")));
+    }
+    // Never removed unasked: nothing here looked inside one, so its work would go unseen.
+    match nested.len() {
+        0 => {}
+        1 => problems.push("1 nested repository (not checked)".into()),
+        n => problems.push(format!("{n} nested repositories (not checked)")),
     }
     if unpushed > 0 {
         problems.push(match (local, &base) {
@@ -425,29 +476,53 @@ pub fn removal_check(
 /// Runs git in `dir` for the removal check. Err says what went wrong, as the reply shows it:
 /// git couldn't be run, or refused (`git_error`).
 fn checked(dir: &Path, args: &[&str]) -> Result<Output, String> {
-    match git(dir, args) {
+    checked_in(dir, dir, args)
+}
+
+/// [`checked`] in `dir`, `repo`'s main checkout or one of its worktrees (`git::command_in`).
+fn checked_in(repo: &Path, dir: &Path, args: &[&str]) -> Result<Output, String> {
+    match git::run_in(repo, dir, args, GIT_LIMIT) {
         Ok(o) if o.status.success() => Ok(o),
         Ok(o) => Err(format!("git {} failed: {}", args[0], git_error(&o))),
-        Err(e) => Err(format!("could not run git: {e}")),
+        Err(e) => Err(git::why(&e)),
     }
 }
 
-/// `git status` as the removal check reads it, whatever the repository's settings hide.
+/// `git status` as the removal check reads it, whatever the repository's settings hide. A
+/// repository inside the worktree (a submodule, or one a session made and added) is compared by
+/// its commit alone (`dirty`): to see what changed inside one, git runs there under that
+/// repository's own configuration, which names commands for it to run (a file monitor, a clean
+/// filter). A session can write such a configuration, so one its CLI confines to its folder would
+/// have its command run outside, as the user, when the ticket closes. What's inside one is
+/// reported unread (`Unseen::nested`).
 const STATUS: [&str; 4] =
-    ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"];
+    ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=dirty"];
 
-/// Tracked files in the worktree at `path` whose edits `git status` doesn't show, with what hides
-/// them: marked assume-unchanged (`git update-index --assume-unchanged`, or every file under
-/// `core.ignoreStat`) or skip-worktree (by hand, or by a sparse checkout), as people keep local
-/// edits to config files. git never looks at them, but `git worktree remove` deletes them like
-/// any other, so each one on disk is read and hashed against the index; one that isn't on disk
-/// (a sparse checkout leaves most skip-worktree files out) holds nothing to lose. Err when git
-/// fails, with why.
-fn hidden_changes(path: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
+/// What the index of a worktree says that `git status` (`STATUS`) doesn't show.
+struct Unseen {
+    /// Tracked files whose edits it doesn't show, with what hides them: marked assume-unchanged
+    /// (`git update-index --assume-unchanged`, or every file under `core.ignoreStat`) or
+    /// skip-worktree (by hand, or by a sparse checkout), as people keep local edits to config
+    /// files.
+    hidden: Vec<(PathBuf, &'static str)>,
+    /// Repositories inside it that the index records and that are there on disk: a submodule
+    /// that's checked out, or a repository made in the worktree and added. git wasn't asked
+    /// what's in them (`STATUS`), so they can't be called safe to remove.
+    nested: Vec<PathBuf>,
+}
+
+/// Reads the index of the worktree at `path` for what `git status` leaves out (`Unseen`). git never
+/// looks at a hidden file, but `git worktree remove` deletes it like any other, so each one on
+/// disk is read and hashed against the index; one that isn't on disk (a sparse checkout leaves
+/// most skip-worktree files out) holds nothing to lose. A nested repository counts once it has a
+/// `.git` of its own; one that was never checked out holds nothing either. Err when git fails,
+/// with why.
+fn unseen(repo: &Path, path: &Path) -> Result<Unseen, String> {
     use std::os::unix::ffi::OsStrExt;
-    let o = checked(path, &["ls-files", "-z", "-v", "-s"])?;
+    let o = checked_in(repo, path, &["ls-files", "-z", "-v", "-s"])?;
     // `h 100644 <blob> 0\t<file>`: a lowercase tag is assume-unchanged, `S` skip-worktree.
     let mut flagged = Vec::new();
+    let mut nested = Vec::new();
     for entry in o.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else { continue };
         let head = String::from_utf8_lossy(&entry[..tab]);
@@ -455,16 +530,19 @@ fn hidden_changes(path: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
         let (Some(tag), Some(mode), Some(blob)) = (words.next(), words.next(), words.next()) else {
             continue;
         };
+        let file = PathBuf::from(std::ffi::OsStr::from_bytes(&entry[tab + 1..]));
+        // A repository's entry, whatever its tag: never hashed, and never entered.
+        if mode == "160000" {
+            if path.join(&file).join(".git").symlink_metadata().is_ok() {
+                nested.push(file);
+            }
+            continue;
+        }
         let kind = match tag {
             "S" => "skip-worktree",
             t if t.chars().all(|c| c.is_ascii_lowercase()) => "assume-unchanged",
             _ => continue,
         };
-        // A submodule's changes are `git status`'s to report (`--ignore-submodules=none`).
-        if mode == "160000" {
-            continue;
-        }
-        let file = PathBuf::from(std::ffi::OsStr::from_bytes(&entry[tab + 1..]));
         flagged.push((file, mode == "120000", blob.to_string(), kind));
     }
     let mut changed = Vec::new();
@@ -478,7 +556,7 @@ fn hidden_changes(path: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
                     changed.push((file, kind));
                     continue;
                 };
-                if hash_object(path, target.as_os_str().as_bytes())? != blob {
+                if hash_object(repo, path, target.as_os_str().as_bytes())? != blob {
                     changed.push((file, kind));
                 }
             }
@@ -496,7 +574,8 @@ fn hidden_changes(path: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
             input.extend_from_slice(file.as_os_str().as_bytes());
             input.push(b'\n');
         }
-        let o = hashed(git::command(path).args(["hash-object", "--stdin-paths"]), input)?;
+        let mut hash = git::command_in(repo, path).map_err(|e| git::why(&e))?;
+        let o = hashed(hash.args(["hash-object", "--stdin-paths"]), input)?;
         let hashes = String::from_utf8_lossy(&o.stdout);
         let hashes: Vec<&str> = hashes.lines().collect();
         if hashes.len() != files.len() {
@@ -512,12 +591,13 @@ fn hidden_changes(path: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
             }
         }
     }
-    Ok(changed)
+    Ok(Unseen { hidden: changed, nested })
 }
 
 /// The id git gives `content` as a blob, in the repository's own hash.
-fn hash_object(repo: &Path, content: &[u8]) -> Result<String, String> {
-    let o = hashed(git::command(repo).args(["hash-object", "--stdin"]), content.to_vec())?;
+fn hash_object(repo: &Path, dir: &Path, content: &[u8]) -> Result<String, String> {
+    let mut hash = git::command_in(repo, dir).map_err(|e| git::why(&e))?;
+    let o = hashed(hash.args(["hash-object", "--stdin"]), content.to_vec())?;
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
@@ -535,7 +615,7 @@ fn hashed(cmd: &mut Command, input: Vec<u8>) -> Result<Output, String> {
 /// no content, and git deletes the link, never what it points to, so the notes maintainers link
 /// into every worktree don't keep it. A folder holding nothing but ignored files is one `name/`,
 /// so a cache reports at its top, where its tag is. Err when git fails, with why.
-fn ignored(path: &Path) -> Result<Vec<String>, String> {
+fn ignored(repo: &Path, path: &Path) -> Result<Vec<String>, String> {
     let args = [
         "ls-files",
         "-z",
@@ -545,7 +625,7 @@ fn ignored(path: &Path) -> Result<Vec<String>, String> {
         "--directory",
         "--no-empty-directory",
     ];
-    let o = checked(path, &args)?;
+    let o = checked_in(repo, path, &args)?;
     let list = o
         .stdout
         .split(|&b| b == 0)
@@ -578,9 +658,19 @@ const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55"
 /// file's name, so a stray `CACHEDIR.TAG` doesn't make a folder of real work deletable. No list of
 /// names like `node_modules`: what isn't tagged counts as work.
 fn tagged_cache(dir: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
     let mut head = [0; CACHEDIR_SIGNATURE.len()];
-    std::fs::File::open(dir.join("CACHEDIR.TAG"))
-        .and_then(|mut f| f.read_exact(&mut head))
+    // The tag itself, a regular file as the spec has it: never what a link in its place leads
+    // to, and opened without waiting, as a named pipe there would hold the check up for good.
+    let mut tag = std::fs::OpenOptions::new();
+    tag.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    tag.open(dir.join("CACHEDIR.TAG"))
+        .and_then(|mut f| {
+            if !f.metadata()?.is_file() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            f.read_exact(&mut head)
+        })
         .is_ok_and(|()| head == CACHEDIR_SIGNATURE)
 }
 
@@ -615,13 +705,13 @@ pub fn remove(
     let f = check.path.to_string_lossy();
     // git's own refusal runs `git status` with the repository's settings, so it's told to look for
     // untracked files too (see `STATUS`); the check above already did, this is the last guard.
-    let mut cmd = git::command(repo);
+    let mut cmd = git::command(repo).map_err(|e| git::why(&e))?;
     cmd.args(["-c", "status.showUntrackedFiles=normal", "worktree", "remove", &f]);
     hold.share(&mut cmd);
     match changing(&mut cmd) {
         Ok(o) if o.status.success() => {}
         Ok(o) => return Err(git_error(&o)),
-        Err(e) => return Err(format!("could not run git: {e}")),
+        Err(e) => return Err(git::why(&e)),
     }
     let Some(b) = &check.branch else { return Ok(format!("Removed {place}")) };
     match delete_branch(repo, b, &check.head) {
@@ -784,9 +874,11 @@ const GIT_LIMIT: Duration = Duration::from_secs(300);
 
 /// Fetches origin, or says why it couldn't and what to do about it.
 fn fetch(repo: &Path) -> Result<(), String> {
-    // In English, which `fetch_error` reads.
-    let mut fetch = git::command(repo);
-    fetch.args(["fetch", "--quiet", "origin"]).env("LC_ALL", "C");
+    // In English, which `fetch_error` reads. The repository's own branches only: fetching a
+    // submodule runs git in its folder under `.git/modules`, with that folder's own configuration,
+    // which a session can write (see `STATUS`).
+    let mut fetch = git::command(repo).map_err(|e| git::why(&e))?;
+    fetch.args(["fetch", "--quiet", "--no-recurse-submodules", "origin"]).env("LC_ALL", "C");
     match proc::run(&mut fetch, FETCH_LIMIT) {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(fetch_error(&String::from_utf8_lossy(&o.stderr))),
@@ -1477,6 +1569,319 @@ mod tests {
         assert!(!wt.exists());
         assert_eq!(std::fs::read_to_string(root.join("notes.md")).unwrap(), "notes\n");
         assert_eq!(std::fs::read_to_string(root.join("shared/a")).unwrap(), "a\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A repository inside the worktree brings its own configuration, and git run inside it runs
+    /// what that names. A session can make one, so the check has git look at none: the commands
+    /// stay unrun, and the worktree is kept, as nobody looked at what the repository holds. One
+    /// that's untracked or ignored is a file like any other; one the index names that was never
+    /// checked out holds nothing.
+    #[test]
+    fn never_looks_inside_a_nested_repository() {
+        let (root, repo) = scratch_repo("nested");
+        let lock = hold(&root);
+        let sh = |dir: &Path, cmd: &str| {
+            assert!(
+                Command::new("sh").arg("-c").arg(cmd).current_dir(dir).status().unwrap().success(),
+                "{cmd}"
+            );
+        };
+        let id = "-c user.name=t -c user.email=t@example.com";
+        let wt =
+            create(&repo, &folder_path(BESIDE, &repo, "ENG-6"), "ENG-6", None, false).unwrap().path;
+        for name in ["added", "loose", "ignored"] {
+            git::trap::plant(&wt.join(name), &root);
+        }
+        sh(
+            &wt,
+            &format!(
+                "echo ignored/ > .gitignore && git add .gitignore added 2>/dev/null && \
+                 mkdir absent && \
+                 git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),absent && \
+                 git {id} commit -q -m nested && git push -q origin ENG-6"
+            ),
+        );
+        let check = removal_check(&repo, &wt, None).unwrap().unwrap();
+        assert_eq!(check.problems, ["1 untracked file", "1 nested repository (not checked)"]);
+        assert_eq!(check.ignored, ["ignored/"]);
+        // A second one says how many.
+        git::trap::plant(&wt.join("second"), &root);
+        sh(&wt, &format!("git add second 2>/dev/null && git {id} commit -q -m second"));
+        let problems = removal_check(&repo, &wt, None).unwrap().unwrap().problems;
+        assert!(
+            problems.contains(&"2 nested repositories (not checked)".to_string()),
+            "{problems:?}"
+        );
+        // Removing checks again, and stops there too, whatever the dialog was shown.
+        let cleared = RemoveCheck { problems: vec![], ignored: vec![], ..check };
+        let err = remove(&repo, &cleared, None, &lock).unwrap_err();
+        assert!(err.contains("nested repositor"), "{err}");
+        assert!(wt.join("added/f").exists());
+        assert_eq!(git::trap::sprung(&root), [] as [&str; 0]);
+        // The trap was live all along: a status that looks inside runs both commands.
+        git::trap::spring(&wt);
+        assert_eq!(git::trap::sprung(&root), ["ran-filter", "ran-fsmonitor"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A session can write the main checkout, `.claude/worktrees/` included. A link put on the way
+    /// to a worktree's folder while it's being made, or in its place, is refused rather than
+    /// followed by `git worktree add`. One that was there before is the user's own, and the
+    /// worktree goes where it leads, as it always did.
+    #[test]
+    fn never_makes_a_worktree_through_a_link_put_there_meanwhile() {
+        let (root, repo) = scratch_repo("linked-folder");
+        let away = root.join("away");
+        std::fs::create_dir_all(&away).unwrap();
+        let inside = folder_path(INSIDE, &repo, "ENG-11");
+        let worktrees = inside.parent().unwrap();
+        // As `create` sees it before it fetches: the folder for inside worktrees isn't made yet.
+        let led = inside.parent().map(leads_to);
+        assert_eq!(not_plain(&inside, led.as_deref()), None);
+        // Made as a folder meanwhile, as by another ticket's worktree: still the same place.
+        std::fs::create_dir_all(worktrees).unwrap();
+        assert_eq!(not_plain(&inside, led.as_deref()), None);
+        // Swapped for a link meanwhile: nothing is made where it leads.
+        std::fs::remove_dir(worktrees).unwrap();
+        std::os::unix::fs::symlink(&away, worktrees).unwrap();
+        let why = not_plain(&inside, led.as_deref()).unwrap();
+        assert!(why.contains("changed while the worktree was being made"), "{why}");
+        // A link where the worktree itself goes.
+        std::fs::remove_file(worktrees).unwrap();
+        std::fs::create_dir_all(worktrees).unwrap();
+        std::os::unix::fs::symlink(&away, &inside).unwrap();
+        assert!(not_plain(&inside, led.as_deref()).unwrap().contains("appeared"));
+        assert!(std::fs::read_dir(&away).unwrap().next().is_none());
+        // A link that was there all along: the worktree is made where it leads.
+        std::fs::remove_file(&inside).unwrap();
+        std::fs::remove_dir(worktrees).unwrap();
+        std::os::unix::fs::symlink(&away, worktrees).unwrap();
+        let made = create(&repo, &inside, "ENG-11", None, false).unwrap();
+        assert!(made.made && away.join(inside.file_name().unwrap()).join(".git").exists());
+        let beside = folder_path(BESIDE, &repo, "ENG-12");
+        assert_eq!(not_plain(&beside, beside.parent().map(leads_to).as_deref()), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A sandboxed session can write a `commondir` into the main checkout's git folder, pointing git
+    /// at a folder whose configuration names commands. taskman's own git names the git folders
+    /// outright (`git::command_in`), so creating a worktree, fetching, listing worktrees, reading
+    /// the remotes and checking a worktree before removing it run none of them.
+    #[test]
+    fn never_follows_a_redirected_git_folder() {
+        let (root, repo) = scratch_repo("redirected");
+        let lock = hold(&root);
+        let wt =
+            create(&repo, &folder_path(BESIDE, &repo, "ENG-9"), "ENG-9", None, false).unwrap().path;
+        git::trap::redirect(&repo, &root);
+        fetch(&repo).unwrap();
+        create(&repo, &folder_path(BESIDE, &repo, "ENG-10"), "ENG-10", None, false).unwrap();
+        assert_eq!(github::worktrees(&repo).map(|w| w.len()), Some(3));
+        let _ = github::default_repo(&repo);
+        let check = removal_check(&repo, &wt, None).unwrap().unwrap();
+        assert!(check.safe(), "{check:?}");
+        remove(&repo, &check, None, &lock).unwrap();
+        assert!(!wt.exists());
+        assert_eq!(git::trap::sprung(&root), [] as [&str; 0]);
+        // The trap was live: git as a user runs it follows the pointer.
+        git::trap::follow(&repo);
+        let ran = git::trap::sprung(&root);
+        assert!(ran.contains(&"ran-redirected-fsmonitor".to_string()), "{ran:?}");
+        assert!(ran.contains(&"ran-redirected-upload-pack".to_string()), "{ran:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The repository's hooks run as they did. A `post-checkout` that sets a new worktree up by
+    /// working in another repository is told nothing of the project's git folders, which would
+    /// send its own git to the wrong one.
+    #[test]
+    fn a_post_checkout_hook_can_still_work_in_another_repository() {
+        let (root, repo) = scratch_repo("hook-env");
+        let sh = |dir: &Path, cmd: &str| {
+            let o = Command::new("sh").arg("-c").arg(cmd).current_dir(dir).output().unwrap();
+            assert!(o.status.success(), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        // Written by the shell, so no thread of the tests holds the file open when git runs it.
+        let hook = format!(
+            "mkdir -p .git/hooks && cat > .git/hooks/post-checkout <<'HOOK' && chmod +x .git/hooks/post-checkout\n\
+             #!/bin/sh\n\
+             env | grep '^GIT_' > '{root}/hook.env'\n\
+             git init -q '{root}/tool' || exit 0\n\
+             git -C '{root}/tool' -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m tool || exit 0\n\
+             touch '{root}/hook.ok'\n\
+             HOOK\n",
+            root = root.display()
+        );
+        sh(&repo, &hook);
+        create(&repo, &folder_path(BESIDE, &repo, "ENG-9"), "ENG-9", None, false).unwrap();
+        let env = std::fs::read_to_string(root.join("hook.env")).unwrap();
+        assert!(root.join("hook.ok").exists(), "the hook's own git failed, given:\n{env}");
+        for var in ["GIT_DIR=", "GIT_COMMON_DIR=", "GIT_WORK_TREE="] {
+            assert!(!env.lines().any(|l| l.starts_with(var)), "{env}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The removal check runs git in a ticket's worktree. Its record's `commondir`, rewritten to
+    /// name a folder with a configuration of its own, decides nothing: that configuration's file
+    /// monitor never runs, nor the filter it defines for a file the check has to read.
+    #[test]
+    fn the_removal_check_never_follows_a_worktrees_redirected_record() {
+        let (root, repo) = scratch_repo("redirected-record");
+        let sh = |dir: &Path, cmd: &str| {
+            let o = Command::new("sh").arg("-c").arg(cmd).current_dir(dir).output().unwrap();
+            assert!(o.status.success(), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        let wt =
+            create(&repo, &folder_path(BESIDE, &repo, "ENG-9"), "ENG-9", None, false).unwrap().path;
+        sh(
+            &wt,
+            "echo '* filter=trap' > .gitattributes && echo a > f && git add -A && \
+             git -c user.name=t -c user.email=t@example.com commit -q -m f && echo b > f",
+        );
+        git::trap::redirect_record(&repo, wt.file_name().unwrap().to_str().unwrap(), &root);
+        let check = removal_check(&repo, &wt, None).unwrap().unwrap();
+        assert!(!check.safe(), "a changed file: {check:?}");
+        assert_eq!(git::trap::sprung(&root), [] as [&str; 0]);
+        // The trap was live: git as a user runs it there follows the record's pointer.
+        git::trap::spring(&wt);
+        let ran = git::trap::sprung(&root);
+        assert!(ran.contains(&"ran-redirected-filter".to_string()), "{ran:?}");
+        assert!(ran.contains(&"ran-redirected-fsmonitor".to_string()), "{ran:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A worktree's own `.git` file is in its session's reach. Rewritten to name another
+    /// repository, it changes nothing the check reads, and git itself then won't remove the
+    /// worktree, without looking inside it.
+    #[test]
+    fn a_worktree_whose_git_file_was_rewritten_is_checked_by_its_record_and_kept() {
+        let (root, repo) = scratch_repo("rewritten-git-file");
+        let lock = hold(&root);
+        let wt =
+            create(&repo, &folder_path(BESIDE, &repo, "ENG-9"), "ENG-9", None, false).unwrap().path;
+        git::trap::point(&wt, &root);
+        let check = removal_check(&repo, &wt, None).unwrap().unwrap();
+        assert!(check.safe(), "{check:?}");
+        assert!(remove(&repo, &check, None, &lock).is_err());
+        assert!(wt.exists());
+        assert_eq!(git::trap::sprung(&root), [] as [&str; 0]);
+        // The trap was live: git as a user runs it there goes by the file.
+        git::trap::spring(&wt);
+        assert_eq!(git::trap::sprung(&root), ["ran-pointed-fsmonitor"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A folder the repository's records don't name is none of its worktrees, whatever its own
+    /// `.git` file says: there's nothing to check or remove, and git isn't run in it.
+    #[test]
+    fn a_worktree_no_record_names_is_left_alone() {
+        let (root, repo) = scratch_repo("unrecorded");
+        let wt =
+            create(&repo, &folder_path(BESIDE, &repo, "ENG-9"), "ENG-9", None, false).unwrap().path;
+        let record = repo.join(".git/worktrees").join(wt.file_name().unwrap());
+        let elsewhere = format!("{}\n", root.join("elsewhere/.git").display());
+        std::fs::write(record.join("gitdir"), elsewhere).unwrap();
+        assert!(removal_check(&repo, &wt, None).unwrap().is_none());
+        let refused = checked_in(&repo, &wt, &["status"]).unwrap_err();
+        assert!(refused.starts_with("git isn't run in "), "{refused}");
+        assert!(refused.contains("has no worktree record that names it"), "{refused}");
+        assert!(wt.join(".git").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A cache's tag is read as the file it is: a link in its place isn't followed, and a named
+    /// pipe there doesn't hold the check up.
+    #[test]
+    fn a_cache_tag_is_a_regular_file_or_no_tag() {
+        let dir = crate::store::scratch::dir().join("cache-tag");
+        let (real, linked, piped) = (dir.join("real"), dir.join("linked"), dir.join("piped"));
+        for d in [&real, &linked, &piped] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let tag = [CACHEDIR_SIGNATURE, &b"\n# made by a test\n"[..]].concat();
+        std::fs::write(real.join("CACHEDIR.TAG"), tag).unwrap();
+        std::os::unix::fs::symlink(real.join("CACHEDIR.TAG"), linked.join("CACHEDIR.TAG")).unwrap();
+        let fifo = std::ffi::CString::new(piped.join("CACHEDIR.TAG").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path of the test's own.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // On a thread, so a check that waits on the pipe fails the test rather than hang it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send([&real, &linked, &piped].map(|d| tagged_cache(d)));
+        });
+        let found = rx.recv_timeout(Duration::from_secs(20)).expect("the check waited on a pipe");
+        assert_eq!(found, [true, false, false]);
+    }
+
+    /// Fetching a submodule runs git in its folder under `.git/modules`, under the configuration
+    /// kept there, which a session can write as it can the rest of the shared git folder.
+    /// taskman's fetch takes the repository's own branches and leaves submodules alone.
+    #[test]
+    fn fetch_leaves_submodules_alone() {
+        let (root, repo) = scratch_repo("fetch-submodule");
+        let sh = |dir: &Path, cmd: &str| {
+            let o = Command::new("sh").arg("-c").arg(cmd).current_dir(dir).output().unwrap();
+            assert!(o.status.success(), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let id = "-c user.name=t -c user.email=t@example.com";
+        let file = "-c protocol.file.allow=always";
+        // A submodule checked out in the main checkout, from a remote beside origin.
+        sh(
+            &root,
+            &format!(
+                "git init -q --bare -b main sub.git && git clone -q sub.git sub 2>/dev/null && \
+                 cd sub && git {id} commit -q --allow-empty -m s1 && git push -q origin main"
+            ),
+        );
+        sh(
+            &repo,
+            &format!(
+                "git fetch -q origin && git merge -q --ff-only origin/main && \
+                 git {file} submodule add -q ../sub.git x 2>/dev/null && \
+                 git {id} commit -q -m 'add x' && git push -q origin main && \
+                 git config protocol.file.allow always"
+            ),
+        );
+        // Then both remotes move on: origin's main now wants a commit of the submodule's that
+        // this clone doesn't have, which is when a fetch goes into a submodule unasked.
+        let s2 = sh(
+            &root.join("sub"),
+            &format!(
+                "git {id} commit -q --allow-empty -m s2 && git push -q origin main && \
+                 git rev-parse HEAD"
+            ),
+        );
+        sh(
+            &root.join("other"),
+            &format!(
+                "git pull -q --ff-only origin main && \
+                 git update-index --cacheinfo 160000,{s2},x && \
+                 git {id} commit -q -m 'move x on' && git push -q origin main"
+            ),
+        );
+        // What a session can write: the submodule's own configuration, in the shared git folder.
+        let mark = root.join("ran-upload-pack");
+        sh(
+            &repo,
+            &format!(
+                "git -C .git/modules/x config remote.origin.uploadpack \
+                 \"touch '{}'; git-upload-pack\"",
+                mark.display()
+            ),
+        );
+        let before = rev(&repo, "refs/remotes/origin/main").unwrap();
+        fetch(&repo).unwrap();
+        assert_ne!(rev(&repo, "refs/remotes/origin/main").unwrap(), before);
+        assert!(!mark.exists());
+        // The trap was live: the same fetch as git runs it by default goes into the submodule.
+        sh(
+            &repo,
+            &format!("git update-ref refs/remotes/origin/main {before} && git fetch -q origin"),
+        );
+        assert!(mark.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
