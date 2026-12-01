@@ -1445,6 +1445,20 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_codex_reading_keeps_its_place_up_to_a_few_seconds_after_the_clock() {
+        let w = vec![week(5.0, 86400)];
+        let saved = |at: i64| codex(at, w.clone());
+        let older = codex(NOW - 600, vec![week(4.0, 86400)]);
+        // Dated up to `FUTURE` after now is the same clock: kept over an older reading.
+        assert_eq!(confirmed(Some(&saved(NOW + FUTURE)), older.clone(), NOW), saved(NOW + FUTURE));
+        // A second more is a clock since put back: the reading coming in is saved.
+        assert_eq!(confirmed(Some(&saved(NOW + FUTURE + 1)), older.clone(), NOW), older);
+        // One of the same date goes through: it's the latest line, or the same one.
+        let same = codex(NOW, vec![week(6.0, 86400)]);
+        assert_eq!(confirmed(Some(&saved(NOW)), same.clone(), NOW), same);
+    }
+
+    #[test]
     fn only_a_reading_that_says_nothing_new_keeps_its_time() {
         let status = store::scratch::dir().join("limits-news/acme/ENG-52.json");
         let saved = || read(&file(&status)).unwrap();

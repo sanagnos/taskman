@@ -434,6 +434,8 @@ impl App {
                 Msg::Turns(id, turns) => self.turns_read(&id, turns),
                 Msg::LatestMessages(read) => self.latest_messages_read(read),
                 Msg::Forked(ask, probe) => self.forked(&ask, probe),
+                // Redrawn like every message (above): one comes as a resumed session starts, so
+                // a frame drawn for nothing costs less than telling whether the line changed.
                 Msg::Limits(id, reading) => self.limits_read(&id, reading),
                 Msg::Scanned(id, launch, kind, found) => self.scanned(&id, &launch, kind, found),
                 Msg::BackgroundStopped(id, launch, res) => {

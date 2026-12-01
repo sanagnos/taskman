@@ -422,9 +422,9 @@ pub fn run(state_arg: &str, args: &[String]) {
 /// `limits::last_in` reads them; a file that holds none leaves the last reading as it was.
 ///
 /// Only at a hook that can follow a model response, which is what writes a new line: a tool's
-/// end and the turn's; and at a session's start, which Codex runs only as its first turn begins
-/// (the TUI reads a resumed session's file before that, `App::read_limits`), so a conversation
-/// switched inside the CLI shows its last reading a turn sooner.
+/// end and the turn's; and at a session's start, which Codex was seen to run only as its first
+/// turn begins (the TUI reads a resumed session's file before that, `App::read_limits`). That's
+/// expected to show a conversation switched inside the CLI (`/resume`) a turn sooner; not seen.
 fn save_limits(status: &Path, cli: Option<Cli>, v: &Value) {
     if !matches!(v["hook_event_name"].as_str(), Some("PostToolUse" | "Stop" | "SessionStart")) {
         return;

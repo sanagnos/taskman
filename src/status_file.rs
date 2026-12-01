@@ -9,7 +9,7 @@
 use crate::store::{self, Ticket};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What the session's last hook said it's doing.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -152,12 +152,17 @@ pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Its own name for each write, so two writes of one process at once can't share it.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+    let tmp = temp_beside(path);
     std::fs::write(&tmp, text)?;
     std::fs::rename(tmp, path)
+}
+
+/// A new name beside `path` for a file written whole: the process's, and its own for each write,
+/// so two writes of one process at once (the TUI and its threads) can't share it.
+fn temp_beside(path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_extension(format!("{}-{n}.tmp", std::process::id()))
 }
 
 /// The names of the sessions of `tickets` that run now, as their hooks recorded them, which
@@ -185,6 +190,26 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+
+    #[test]
+    fn each_whole_write_has_its_own_temporary_file() {
+        let path = Path::new("/state/acme/ENG-52.limits");
+        let (a, b) = (temp_beside(path), temp_beside(path));
+        assert_ne!(a, b);
+        for tmp in [&a, &b] {
+            assert_eq!(tmp.parent(), path.parent());
+            let name = tmp.file_name().unwrap().to_str().unwrap();
+            let pid = format!("ENG-52.{}-", std::process::id());
+            assert!(name.starts_with(&pid) && name.ends_with(".tmp"), "{name}");
+        }
+        // Written whole all the same.
+        let dir = crate::store::scratch::dir().join("whole");
+        let file = dir.join("ENG-52.limits");
+        write_whole(&file, "one").unwrap();
+        write_whole(&file, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+    }
 
     /// The record as releases up to v0.1.10 wrote it: a `Value` built field by field.
     fn as_v0_1_10(r: &Record) -> String {
