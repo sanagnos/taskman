@@ -167,6 +167,24 @@ fn temp_beside(path: &Path) -> PathBuf {
     path.with_extension(format!("{}-{n}.tmp", std::process::id()))
 }
 
+/// Removes the files `write_whole` writes first and renames into place that are still there and
+/// older than `older`, in each project's folder under `status_dir`: what a run that was ended
+/// between the two left (Claude Code ends a status line run still going when the next is due).
+/// Only old ones, as a session running in another terminal may be writing one now.
+pub fn remove_stale_temps(status_dir: &Path, older: std::time::Duration) {
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    for project in entries(status_dir).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+        for file in entries(&project.path()) {
+            let stale = file.metadata().is_ok_and(|m| {
+                m.is_file() && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|a| a > older))
+            });
+            if stale && file.path().extension().is_some_and(|e| e == "tmp") {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+}
+
 /// The names of the sessions of `tickets` that run now, as their hooks recorded them, which
 /// `store::session_name` mustn't give another session. `running` says which run: a command asks
 /// each one's owner file (`resume::runs`), as only a process holding it runs one. `dir` is the

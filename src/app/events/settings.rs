@@ -90,12 +90,21 @@ fn settings_take_a_spending_cap_and_the_day_it_resets() {
     assert_eq!(field(&app, "Monthly cap ($)"), "");
     assert_eq!(field(&app, "Resets on day"), "1");
     assert_eq!(field(&app, "Spent so far ($)"), "0.00");
-    // An amount that isn't one changes nothing, and says what one is.
-    for odd in ["five hundred", "1,200", "0", "-5", "12.345"] {
+    // An amount that isn't one changes nothing, and says what one is: digits, with no separator
+    // for thousands, as other countries write those the other way round.
+    let form = "The cap is an amount in dollars, like 2800 or 2800.50, with no separator for thousands; empty for none";
+    for (odd, said) in [
+        ("five hundred", form),
+        ("2.800,00", form),
+        ("2,800.00", form),
+        ("-5", form),
+        ("12.345", form),
+        ("0", "The cap is above zero; empty for none"),
+        ("5000000000", "The cap is at most 1000000000 dollars; empty for none"),
+    ] {
         fill(&mut app, "Monthly cap ($)", odd);
         submit(&mut app);
-        let error = form_error(&app).unwrap();
-        assert!(error.starts_with("The cap is an amount in dollars above zero"), "{odd}: {error}");
+        assert_eq!(form_error(&app).unwrap(), said, "{odd}");
         assert_eq!((app.config.claude_cap_usd, config_file().as_str()), (None, ""), "{odd}");
     }
     fill(&mut app, "Monthly cap ($)", "$499.50");
@@ -150,18 +159,28 @@ fn settings_correct_what_is_spent_so_far_and_taskman_counts_on_from_it() {
     general(&mut app);
     assert_eq!(field(&app, "Spent so far ($)"), "100.00");
     submit(&mut app);
-    assert_eq!((toast(&app), spend_file().as_str()), (Some("Saved"), ""));
+    assert_eq!(toast(&app), Some("Saved"));
+    assert!(!spend_file().contains(r#""correction""#), "{}", spend_file());
     // What `/usage` says: more than taskman saw, as some was spent outside it.
     general(&mut app);
-    fill(&mut app, "Spent so far ($)", "one eighty");
+    fill(&mut app, "Spent so far ($)", "2.800,00");
     submit(&mut app);
-    assert!(form_error(&app).unwrap().starts_with("Spent so far is an amount in dollars"));
+    assert_eq!(
+        form_error(&app).unwrap(),
+        "Spent so far is an amount in dollars, like 2800 or 2800.50, with no separator for thousands; empty to go by taskman's own count"
+    );
     assert_eq!(usage(&app).unwrap(), "Claude: ~20%");
     fill(&mut app, "Spent so far ($)", "180");
     submit(&mut app);
     assert_eq!(toast(&app), Some("Saved"));
     assert_eq!(usage(&app).unwrap(), "Claude: ~36%");
     assert_eq!(field(&app, "Spent so far ($)"), "180.00");
+    assert!(spend_file().contains(r#""correction""#), "{}", spend_file());
+    // Saving the form for something else keeps it.
+    general(&mut app);
+    choose(&mut app, "Scrollback", "5,000 rows");
+    submit(&mut app);
+    assert_eq!((toast(&app), usage(&app).unwrap().as_str()), (Some("Saved"), "Claude: ~36%"));
     assert!(spend_file().contains(r#""correction""#), "{}", spend_file());
     // It counts on from there.
     costs(&app, "ENG-52", "41-1", 110.0);
@@ -185,12 +204,17 @@ fn settings_correct_what_is_spent_so_far_and_taskman_counts_on_from_it() {
     general(&mut app);
     fill(&mut app, "Spent so far ($)", "$55.5");
     submit(&mut app);
-    assert_eq!(usage(&app).unwrap(), "Claude: ~11.1%");
-    // Another reset day is another period: the correction was of the old one, and goes.
+    assert_eq!(usage(&app).unwrap(), "Claude: ~11%");
+    // Another reset day is another period: the correction was of the old one, and goes, and the
+    // toast says so.
     general(&mut app);
     fill(&mut app, "Resets on day", &other.to_string());
     submit(&mut app);
     assert_eq!(app.config.claude_cap_day, other);
+    assert_eq!(
+        toast(&app),
+        Some("Saved · the correction to what's spent was for the old reset day, and is dropped")
+    );
     assert!(!spend_file().contains(r#""correction""#), "{}", spend_file());
     // Back on the day it was, the count is taskman's own again.
     general(&mut app);
@@ -203,6 +227,85 @@ fn settings_correct_what_is_spent_so_far_and_taskman_counts_on_from_it() {
     fill(&mut app, "Spent so far ($)", "250");
     submit(&mut app);
     assert_eq!(usage(&app).unwrap(), "Claude: ~50%");
+}
+
+/// A reset day set by hand outside 1 to 31 shows as the nearest, and saving the form isn't taken
+/// for a change of it: a correction stays.
+#[test]
+fn settings_keep_a_correction_with_a_reset_day_set_by_hand() {
+    let mut app = acme_app();
+    app.config.claude_cap_usd = Some(500.0);
+    app.config.claude_cap_day = 0;
+    costs(&app, "ENG-52", "41-1", 0.0);
+    costs(&app, "ENG-52", "41-1", 100.0);
+    app.poll_status();
+    // A correction made before, under that day.
+    let now = crate::util::now();
+    let period = crate::spend::Period::at(now, 0).unwrap();
+    assert_eq!(Some(period), crate::spend::Period::at(now, 1));
+    app.spend.correct(&period, 150_000_000, now);
+    app.open_settings(SettingsItem::General, false);
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(field(&app, "Resets on day"), "1");
+    assert_eq!(field(&app, "Spent so far ($)"), "150.00");
+    submit(&mut app);
+    assert_eq!(toast(&app), Some("Saved"));
+    assert_eq!((app.spend.spent(&period), app.config.claude_cap_day), (150_000_000, 1));
+}
+
+/// A correction that can't be saved says so: never just "Saved".
+#[test]
+fn settings_say_when_a_correction_is_not_saved() {
+    let mut app = acme_app();
+    cap(&mut app, 500.0);
+    costs(&app, "ENG-52", "41-1", 0.0);
+    costs(&app, "ENG-52", "41-1", 100.0);
+    let general = |app: &mut App| {
+        app.open_settings(SettingsItem::General, false);
+        app.on_key(key(KeyCode::Enter));
+    };
+    // A folder where the ledger goes: it can't be written.
+    let path = store::state_dir().join("spend.json");
+    std::fs::create_dir_all(path.join("in-the-way")).unwrap();
+    general(&mut app);
+    fill(&mut app, "Spent so far ($)", "180");
+    submit(&mut app);
+    let said = toast(&app).unwrap().to_string();
+    assert!(said.starts_with("Couldn't save ") && said.contains("spend.json"), "{said}");
+    assert!(
+        said.ends_with(
+            "; the correction is kept until taskman quits, and taskman tries again each minute"
+        ),
+        "{said}"
+    );
+    // It's in force meanwhile, and the next try, a minute on, saves it without a word.
+    assert_eq!(usage(&app).unwrap(), "Claude: ~36%");
+    std::fs::remove_dir_all(&path).unwrap();
+    app.toast = None;
+    a_minute_on(&mut app);
+    app.poll_status();
+    assert_eq!(toast(&app), None);
+    assert!(spend_file().contains(r#""correction""#), "{}", spend_file());
+
+    // A ledger a newer taskman saved: the correction is in force till taskman quits, and the
+    // file is left as it is.
+    let newer = r#"{"format":2,"counters":{}}"#;
+    std::fs::write(&path, newer).unwrap();
+    let mut app = crate::app::test_support::offline(crate::app::test_support::acme());
+    cap(&mut app, 500.0);
+    app.load_spend();
+    app.poll_status();
+    general(&mut app);
+    fill(&mut app, "Spent so far ($)", "90");
+    submit(&mut app);
+    let said = toast(&app).unwrap().to_string();
+    assert!(
+        said.starts_with("Saved; the correction is kept only until taskman quits: ")
+            && said.ends_with("spend.json couldn't be read, and isn't written over"),
+        "{said}"
+    );
+    assert_eq!(usage(&app).unwrap(), "Claude: ~18%");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
 }
 
 /// A number set by hand in the config file is kept, and offered among the presets.

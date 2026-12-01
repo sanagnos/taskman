@@ -16,7 +16,8 @@
 //! is in the merge; the month is applied when the amount is asked for (`Period`).
 //!
 //! The records are text another process wrote, maybe another version's: anything odd in one is
-//! passed over, never a wrong amount. They hold numbers only: a counter's key is a hash.
+//! passed over, never a wrong amount, and a record a newer taskman wrote is left to it. They hold
+//! numbers only: a counter's key is a hash.
 
 use crate::status_file::write_whole;
 use crate::store::{self, Cli};
@@ -28,9 +29,14 @@ use std::path::{Path, PathBuf};
 /// falls on one, so a month's start splits the readings exactly.
 const QUARTER: i64 = 900;
 
-/// How far back a counter's marks are kept, in quarter hours: 62 days, the current period and
-/// the one before. A period's start is never further back than its own length.
-const KEEP: i64 = 62 * 24 * 4;
+/// How far back a counter's marks are kept, in quarter hours: 63 days, the current period and
+/// the one before, each at most 31 days and an hour. A period's start is never further back than
+/// its own length.
+const KEEP: i64 = 63 * 24 * 4;
+
+// A period is at most 31 days and an hour (a month of 31 days with the clocks put back): what's
+// kept must reach back over two.
+const _: () = assert!(KEEP * QUARTER >= 2 * (31 * 86_400 + 3_600));
 
 /// The most an amount can be, in millionths of a dollar: a billion dollars. More is no amount.
 const MOST: u64 = 1_000_000_000_000_000;
@@ -38,9 +44,16 @@ const MOST: u64 = 1_000_000_000_000_000;
 /// The latest a reading can be dated: the year 3000. A time past it isn't one.
 const LATEST: i64 = 32_503_680_000;
 
-/// The format of `spend.json` this build writes, and the newest it reads (`store::FORMAT`'s
-/// rule: a new key doesn't raise it, a change older builds would misread does).
+/// The format of `spend.json` and of a session's record this build writes, and the newest it
+/// reads (`store::FORMAT`'s rule: a new key doesn't raise it, a change older builds would misread
+/// does).
 const FORMAT: u64 = 1;
+
+/// The format a saved file says it's in, when that's one this build can't read. A `format` that
+/// isn't a number says nothing, as in `store::read_json`.
+fn newer(all: &Map<String, Value>) -> Option<u64> {
+    all.get("format").and_then(Value::as_u64).filter(|f| *f > FORMAT)
+}
 
 /// The quarter hour `at` is in. None for a time that can't be a reading's.
 fn quarter(at: i64) -> Option<i64> {
@@ -67,24 +80,37 @@ pub fn usd(micros: u64) -> f64 {
     micros.min(MOST) as f64 / 1e6
 }
 
+/// Why typed text isn't an amount (`dollars`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotAmount {
+    /// Not digits with one or two more after a point, or none.
+    Form,
+    /// Over a billion dollars (`MOST`).
+    Large,
+}
+
+/// The most an amount can be, as the user types one.
+pub const MOST_DOLLARS: u64 = MOST / 1_000_000;
+
 /// An amount as the user types one, in millionths of a dollar: digits, with one or two more
-/// after a point or none, and a `$` before them or not. None for anything else: a guess at
-/// "1,200" or "1.200,50" could be a thousand times off.
-pub fn dollars(text: &str) -> Option<u64> {
+/// after a point or none, and a `$` before them or not. Nothing else: "1,200" and "1.200,50" mean
+/// other amounts in other countries, and a guess could be a thousand times off.
+pub fn dollars(text: &str) -> Result<u64, NotAmount> {
     let text = text.trim();
     let text = text.strip_prefix('$').unwrap_or(text).trim_start();
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let (whole, cents) = match text.split_once('.') {
         Some((whole, cents)) if digits(cents) && cents.len() <= 2 => (whole, cents),
-        Some(_) => return None,
+        Some(_) => return Err(NotAmount::Form),
         None => (text, ""),
     };
-    if !digits(whole) || whole.len() > 10 {
-        return None;
+    if !digits(whole) {
+        return Err(NotAmount::Form);
     }
-    let cents: u64 = format!("{cents:0<2}").parse().ok()?;
-    let whole: u64 = whole.parse().ok()?;
-    Some(whole * 1_000_000 + cents * 10_000).filter(|m| *m <= MOST)
+    let cents: u64 = format!("{cents:0<2}").parse().map_err(|_| NotAmount::Form)?;
+    // Past 10 digits it's past `MOST` whatever they are, and could be past what a u64 holds.
+    let whole: u64 = whole.parse().ok().filter(|_| whole.len() <= 10).ok_or(NotAmount::Large)?;
+    Some(whole * 1_000_000 + cents * 10_000).filter(|m| *m <= MOST).ok_or(NotAmount::Large)
 }
 
 /// An amount in dollars and cents, to the nearest cent, as `dollars` reads one.
@@ -196,16 +222,23 @@ impl Ledger {
 
     /// Merges `other` in, counter by counter. Commutative, associative and idempotent: the
     /// ledger is the same whatever order records are read in, and reading one twice, or a
-    /// record and a ledger it was already merged into, changes nothing.
-    pub fn merge(&mut self, other: &Ledger) {
+    /// record and a ledger it was already merged into, changes nothing. Whether it changed.
+    pub fn merge(&mut self, other: &Ledger) -> bool {
+        let mut changed = false;
         for (key, theirs) in &other.0 {
             match self.0.get_mut(key) {
-                Some(ours) => ours.merge(theirs),
+                Some(ours) => {
+                    let before = ours.clone();
+                    ours.merge(theirs);
+                    changed |= *ours != before;
+                }
                 None => {
                     self.0.insert(key.clone(), theirs.clone());
+                    changed = true;
                 }
             }
         }
+        changed
     }
 
     /// What every counter rose by since time `at`, in millionths of a dollar: for each, the most
@@ -213,6 +246,31 @@ impl Ledger {
     pub fn since(&self, at: i64) -> u64 {
         let at = at.clamp(0, LATEST) / QUARTER;
         self.0.values().fold(0u64, |sum, c| sum.saturating_add(c.since(at)))
+    }
+
+    /// What every counter rose by from quarter hour `at` on, each from no less than what `held`
+    /// says it had reached then: what was spent after a correction made in that quarter hour
+    /// (`Correction`). A reading dated before the quarter hour that's merged later raises what a
+    /// counter had reached before it with what it reached, so it adds nothing: the user's figure
+    /// had it.
+    fn since_held(&self, at: i64, held: &BTreeMap<String, u64>) -> u64 {
+        self.0.iter().fold(0u64, |sum, (key, c)| {
+            let top = c.marks.values().next_back().copied().unwrap_or(c.base);
+            let from = c.before(at).max(held.get(key).copied().unwrap_or(0));
+            sum.saturating_add(top.saturating_sub(from))
+        })
+    }
+
+    /// What each counter with a reading in quarter hour `at` or after had reached: what a
+    /// correction made in that quarter hour holds them to (`since_held`). The others had reached
+    /// what they had before it, which `since_held` reads from the ledger.
+    fn reached(&self, at: i64) -> BTreeMap<String, u64> {
+        (self.0.iter())
+            .filter_map(|(key, c)| {
+                let (newest, top) = c.marks.last_key_value()?;
+                (*newest >= at).then(|| (key.clone(), *top))
+            })
+            .collect()
     }
 
     /// Drops what no period can need at `now`: each counter's marks older than `KEEP` but for
@@ -285,22 +343,72 @@ pub fn file(status: &Path) -> PathBuf {
     status.with_extension("spend")
 }
 
-/// The ledger in a record's `text`. None when it isn't a JSON object.
-fn parse_record(text: &str) -> Option<Ledger> {
-    let v @ Value::Object(_) = serde_json::from_str::<Value>(text).ok()? else { return None };
-    Some(Ledger::parse(v.get("counters")))
+/// Where a record that wasn't one is set aside, beside the status file at `status`, rather than
+/// written over: something other than taskman wrote it, and whoever looks may want it.
+pub fn aside(status: &Path) -> PathBuf {
+    status.with_extension("spend-unreadable")
 }
 
-/// The record at `path`, if there's one to read.
+/// A session's record as read: its counters, and the keys a newer taskman added, kept.
+#[derive(Debug, Default, PartialEq)]
+struct Record {
+    ledger: Ledger,
+    extra: Map<String, Value>,
+}
+
+/// Why there's no record to read.
+#[derive(Debug)]
+enum NoRecord {
+    Missing,
+    /// A newer taskman's, in a format this build can't read: left to it.
+    Newer,
+    /// Not a JSON object.
+    Garbled,
+    Unreadable(std::io::Error),
+}
+
+/// The record in `text`.
+fn parse_record(text: &str) -> Result<Record, NoRecord> {
+    let Ok(Value::Object(mut all)) = serde_json::from_str::<Value>(text) else {
+        return Err(NoRecord::Garbled);
+    };
+    if newer(&all).is_some() {
+        return Err(NoRecord::Newer);
+    }
+    let ledger = Ledger::parse(all.get("counters"));
+    for known in ["format", "counters"] {
+        all.remove(known);
+    }
+    Ok(Record { ledger, extra: all })
+}
+
+fn record_at(path: &Path) -> Result<Record, NoRecord> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_record(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(NoRecord::Missing),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(NoRecord::Garbled),
+        Err(e) => Err(NoRecord::Unreadable(e)),
+    }
+}
+
+fn record_text(record: &Record) -> String {
+    let mut all = record.extra.clone();
+    all.insert("format".into(), json!(FORMAT));
+    all.insert("counters".into(), record.ledger.json());
+    Value::Object(all).to_string()
+}
+
+/// The counters of the record at `path`, if there's one this build can read.
 pub fn read(path: &Path) -> Option<Ledger> {
-    parse_record(&std::fs::read_to_string(path).ok()?)
+    record_at(path).ok().map(|r| r.ledger)
 }
 
 /// Notes in the record of the session whose status file is `status` that conversation
 /// `session`, in start `launch` of it, was at `cost` at `now`. The record is the session's own
 /// (only its status line writes it), read, merged and written whole; a reading that changes
 /// nothing isn't written, so an idle session's timer leaves the file alone and the TUI doesn't
-/// read it again.
+/// read it again. A record a newer taskman wrote is left to it; one that isn't a record is set
+/// aside (`aside`), never written over.
 pub fn save(
     status: &Path,
     launch: &str,
@@ -309,14 +417,23 @@ pub fn save(
     now: i64,
 ) -> std::io::Result<()> {
     let path = file(status);
-    let before = read(&path).unwrap_or_default();
-    let mut after = before.clone();
-    after.note(&key(launch, session), now, cost);
-    after.prune(now);
+    let before = match record_at(&path) {
+        Ok(record) => record,
+        Err(NoRecord::Missing) => Record::default(),
+        Err(NoRecord::Newer) => return Ok(()),
+        Err(NoRecord::Garbled) => {
+            std::fs::rename(&path, aside(status))?;
+            Record::default()
+        }
+        Err(NoRecord::Unreadable(e)) => return Err(e),
+    };
+    let mut after = Record { ledger: before.ledger.clone(), extra: before.extra.clone() };
+    after.ledger.note(&key(launch, session), now, cost);
+    after.ledger.prune(now);
     if after == before {
         return Ok(());
     }
-    write_whole(&path, &json!({ "counters": after.json() }).to_string())
+    write_whole(&path, &record_text(&after))
 }
 
 /// The records under `status_dir` (a folder for each project) that aren't in `owned`, the
@@ -344,7 +461,7 @@ pub fn strays(status_dir: &Path, owned: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// A date: year, month from 1, day from 1.
-type Date = (i32, u32, u32);
+pub(crate) type Date = (i32, u32, u32);
 
 fn days_in(year: i32, month: u32) -> u32 {
     match month {
@@ -368,7 +485,7 @@ fn span(today: Date, day: u32) -> (Date, Date) {
 
 /// The local date at time `at`, by the system's time zone. The one place, with
 /// `local_midnight`, that taskman asks for local time: only the TUI does, for the cap's month.
-fn local_date(at: i64) -> Option<Date> {
+pub(crate) fn local_date(at: i64) -> Option<Date> {
     let at = libc::time_t::try_from(at).ok()?;
     // SAFETY: `tm` is integers, and a pointer where it has the zone's name: all zeros is one.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -381,23 +498,49 @@ fn local_date(at: i64) -> Option<Date> {
     Some((year, u32::try_from(tm.tm_mon + 1).ok()?, u32::try_from(tm.tm_mday).ok()?))
 }
 
-/// When `date` starts, local time, in seconds since the epoch: on a night the clocks change at
-/// midnight, the first moment of the day there is.
+/// Noon on `date`, local time, in seconds since the epoch: an hour no zone's clocks skip or
+/// repeat.
 #[expect(
     clippy::useless_conversion,
     reason = "`time_t` is an i64 on the targets built today, and not on every one"
 )]
-fn local_midnight((year, month, day): Date) -> Option<i64> {
+fn local_noon((year, month, day): Date) -> Option<i64> {
     // SAFETY: as in `local_date`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_year = year.checked_sub(1900)?;
     tm.tm_mon = i32::try_from(month).ok()? - 1;
     tm.tm_mday = i32::try_from(day).ok()?;
+    tm.tm_hour = 12;
     // The system works out whether daylight saving is on.
     tm.tm_isdst = -1;
     // SAFETY: `tm` is this frame's; `mktime` reads it and writes it back normalised.
     let at = unsafe { libc::mktime(&mut tm) };
     (at != -1).then(|| i64::try_from(at).ok()).flatten()
+}
+
+/// When `date` starts, local time, in seconds since the epoch: the first second whose local date
+/// is `date`. Found from its noon rather than asked of `mktime` for its midnight, which a system
+/// may place an hour off on a night the clocks change at midnight (the midnight is skipped, or
+/// the hour before it comes twice): no zone moves its clocks by more than a few hours in a night,
+/// so the day began within 16 hours before its noon. It takes a zone's dates to go only forward,
+/// as they do where the clocks go back at midnight (the hour before midnight comes twice, the
+/// date doesn't go back); in a zone whose clocks went back across midnight, `Period::at` would
+/// give no period for that hour, and the footer no estimate.
+fn local_midnight(date: Date) -> Option<i64> {
+    let noon = local_noon(date)?;
+    let (mut before, mut on) = (noon.checked_sub(16 * 3600)?, noon);
+    if local_date(on)? != date || local_date(before)? >= date {
+        return None;
+    }
+    while on - before > 1 {
+        let mid = before + (on - before) / 2;
+        if local_date(mid)? >= date {
+            on = mid;
+        } else {
+            before = mid;
+        }
+    }
+    Some(on)
 }
 
 /// The cap's period that a time is in: from the reset day's local midnight to the next one's.
@@ -420,7 +563,7 @@ impl Period {
         let (from, to) = span(local_date(now)?, u32::from(day.clamp(1, 31)));
         let (start, end) = (local_midnight(from)?, local_midnight(to)?);
         let date = u32::try_from(from.0).ok()?.checked_mul(10_000)? + from.1 * 100 + from.2;
-        (start < end).then_some(Period { start, end, date })
+        (start <= now && now < end).then_some(Period { start, end, date })
     }
 }
 
@@ -443,14 +586,25 @@ pub struct Estimate {
     pub resets_at: i64,
 }
 
-/// "Spent so far" as the user set it from `/usage`: what to add to the ledger's own count of
-/// the period it was set in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// "Spent so far" as the user set it from `/usage`, for the period it was set in: that amount,
+/// and what the ledger's counters rose by since (`Ledger::since_held`).
+///
+/// Measured from the quarter hour it was made in, not from the ledger as it stood: a reading
+/// dated before that quarter hour, merged later (the last status line run of a session whose
+/// ticket closed, read at the next start), is in the user's figure already and adds nothing. What
+/// that quarter hour's readings had reached when it was made is held, so they aren't counted
+/// again. Left over: a reading dated in that quarter hour before the correction, not yet read
+/// when it was made, counts on top of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Correction {
     /// The period's start date (`Period::date`).
     period: u32,
-    /// What the user said was spent, less what the ledger counted then, in millionths.
-    by: i64,
+    /// What the user said was spent, in millionths.
+    to: u64,
+    /// The quarter hour it was made in.
+    at: i64,
+    /// What each counter with a reading in that quarter hour, or later, had reached then.
+    held: BTreeMap<String, u64>,
 }
 
 /// The TUI's ledger: every session's record merged, and the correction by hand. Saved as
@@ -499,7 +653,7 @@ impl Total {
     fn parse(text: &str) -> Result<Total, String> {
         let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let Value::Object(mut all) = v else { return Err("it isn't a JSON object".into()) };
-        if let Some(format) = all.get("format").and_then(Value::as_u64).filter(|f| *f > FORMAT) {
+        if let Some(format) = newer(&all) {
             return Err(format!(
                 "it's in format {format}, and this taskman reads format {FORMAT} and older"
             ));
@@ -507,8 +661,15 @@ impl Total {
         let ledger = Ledger::parse(all.get("counters"));
         let correction = all.get("correction").and_then(|c| {
             let period = u32::try_from(c.get("period")?.as_u64()?).ok()?;
-            let by = c.get("by")?.as_i64()?;
-            (by.unsigned_abs() <= MOST).then_some(Correction { period, by })
+            let to = c.get("to")?.as_u64().filter(|to| *to <= MOST)?;
+            let at = c.get("at")?.as_i64().filter(|at| (0..=LATEST / QUARTER).contains(at))?;
+            let held = (c.get("held")?.as_object()?.iter())
+                .filter_map(|(key, cost)| {
+                    let cost = cost.as_u64().filter(|c| *c <= MOST)?;
+                    is_key(key).then(|| (key.clone(), cost))
+                })
+                .collect();
+            Some(Correction { period, to, at, held })
         });
         for known in ["format", "counters", "correction"] {
             all.remove(known);
@@ -525,51 +686,45 @@ impl Total {
         let mut all = self.extra.clone();
         all.insert("format".into(), json!(FORMAT));
         all.insert("counters".into(), self.ledger.json());
-        if let Some(c) = self.correction {
-            all.insert("correction".into(), json!({ "period": c.period, "by": c.by }));
+        if let Some(c) = &self.correction {
+            let correction = json!({ "period": c.period, "to": c.to, "at": c.at, "held": c.held });
+            all.insert("correction".into(), correction);
         }
         Value::Object(all).to_string()
     }
 
     /// Saves the ledger, pruned as of `now` (`Ledger::prune`). Err with why, also for a saved
-    /// file this build couldn't read, which is never written over.
+    /// file this build couldn't read, which is never written over (`unreadable`).
     pub fn save(&mut self, now: i64) -> Result<(), String> {
         if let Some(why) = &self.blocked {
             return Err(why.clone());
         }
         self.ledger.prune(now);
         let path = Total::path();
-        store::write_atomic(&path, self.text().as_bytes()).map_err(|e| {
-            format!(
-                "Couldn't save {}: {e}; a correction to what's spent is kept only until taskman quits",
-                store::tilde(&path)
-            )
-        })
+        store::write_atomic(&path, self.text().as_bytes())
+            .map_err(|e| format!("Couldn't save {}: {e}", store::tilde(&path)))
     }
 
-    /// Merges a session's record in.
-    pub fn fold(&mut self, record: &Ledger) {
-        self.ledger.merge(record);
+    /// Merges a session's record in. Whether that changed anything.
+    pub fn fold(&mut self, record: &Ledger) -> bool {
+        self.ledger.merge(record)
     }
 
     /// What was spent in `period`, in millionths of a dollar: what the counters rose by since
-    /// its start, and the correction when it's of this period.
+    /// its start, or with a correction of this period, its amount and what they rose by since.
     pub fn spent(&self, period: &Period) -> u64 {
-        let counted = self.ledger.since(period.start);
-        match self.correction.filter(|c| c.period == period.date) {
-            Some(c) if c.by < 0 => counted.saturating_sub(c.by.unsigned_abs()),
-            Some(c) => counted.saturating_add(c.by.unsigned_abs()),
-            None => counted,
+        match self.correction.as_ref().filter(|c| c.period == period.date) {
+            Some(c) => c.to.saturating_add(self.ledger.since_held(c.at, &c.held)),
+            None => self.ledger.since(period.start),
         }
     }
 
-    /// Sets what was spent in `period` so far to `to`, as `/usage` says it, and counts on from
-    /// there. Kept as the difference from the ledger's count now, so every reading merged later
-    /// adds to it, whatever its order.
-    pub fn correct(&mut self, period: &Period, to: u64) {
-        let counted = i64::try_from(self.ledger.since(period.start)).unwrap_or(i64::MAX);
-        let to = i64::try_from(to.min(MOST)).unwrap_or(i64::MAX);
-        self.correction = Some(Correction { period: period.date, by: to.saturating_sub(counted) });
+    /// Sets what was spent in `period` so far to `to`, as `/usage` says it at `now`, and counts
+    /// on from there (`Correction`).
+    pub fn correct(&mut self, period: &Period, to: u64, now: i64) {
+        let at = now.clamp(0, LATEST) / QUARTER;
+        let held = self.ledger.reached(at);
+        self.correction = Some(Correction { period: period.date, to: to.min(MOST), at, held });
     }
 
     /// Goes back to what the ledger counted. Whether there was a correction to drop.
@@ -579,7 +734,7 @@ impl Total {
 
     /// Whether a correction is in force in `period`.
     pub fn corrected(&self, period: &Period) -> bool {
-        self.correction.is_some_and(|c| c.period == period.date)
+        self.correction.as_ref().is_some_and(|c| c.period == period.date)
     }
 
     /// The spend of `cli`'s sessions in `period` as a share of `cap`, in millionths of a dollar
@@ -627,14 +782,20 @@ mod tests {
         all
     }
 
-    /// Readings of a few counters over a few days of quarter hours.
+    /// Readings of a few counters over a few days of quarter hours, often several in one quarter
+    /// hour and often of equal costs.
     fn readings() -> impl Strategy<Value = Vec<Seen>> {
-        prop::collection::vec((0u8..4, Q..Q + 400, 0u64..50_000_000), 0..40)
+        let quarter = prop_oneof![Q..Q + 400, Q..Q + 3];
+        let cost = prop_oneof![0u64..50_000_000, (0u64..4).prop_map(|c| c * 1_000_000)];
+        prop::collection::vec((0u8..4, quarter, cost), 0..40)
     }
 
-    /// Readings of counters as they really go: each only grows as time passes.
+    /// Readings of counters as they really go: each only grows as time passes. Often several in
+    /// one quarter hour, and a reading that says no more than the one before.
     fn growing() -> impl Strategy<Value = Vec<Seen>> {
-        let steps = prop::collection::vec((0i64..60, 0u64..9_000_000), 0..12);
+        let later = prop_oneof![0i64..3, 0i64..60];
+        let more = prop_oneof![Just(0u64), 0u64..9_000_000];
+        let steps = prop::collection::vec((later, more), 0..12);
         prop::collection::vec((Q..Q + 100, 0u64..9_000_000, steps), 0..4).prop_map(|counters| {
             let mut all = Vec::new();
             for (n, (start, begins, steps)) in counters.into_iter().enumerate() {
@@ -648,6 +809,48 @@ mod tests {
             }
             all
         })
+    }
+
+    /// One reading timed to the second: a counter, when, the cost.
+    type Timed = (u8, i64, u64);
+
+    /// As `growing`, timed to the second: several readings in a quarter hour, and runs of them.
+    fn timed() -> impl Strategy<Value = Vec<Timed>> {
+        let later = prop_oneof![0i64..120, 0i64..4_000];
+        let more = prop_oneof![Just(0u64), 0u64..9_000_000];
+        let steps = prop::collection::vec((later, more), 0..12);
+        prop::collection::vec((at(Q)..at(Q + 40), 0u64..9_000_000, steps), 0..4).prop_map(
+            |counters| {
+                let mut all = Vec::new();
+                for (n, (start, begins, steps)) in counters.into_iter().enumerate() {
+                    let (mut when, mut cost) = (start, begins);
+                    all.push((u8::try_from(n).unwrap(), when, cost));
+                    for (later, more) in steps {
+                        when += later;
+                        cost += more;
+                        all.push((u8::try_from(n).unwrap(), when, cost));
+                    }
+                }
+                all
+            },
+        )
+    }
+
+    fn ledger_timed(readings: &[Timed]) -> Ledger {
+        let mut all = Ledger::default();
+        for (counter, when, cost) in readings {
+            all.note(&name(*counter), *when, *cost);
+        }
+        all
+    }
+
+    /// What `counter` rose by after `when`, worked out from its readings: the most it was seen
+    /// at, less the most seen before `when`, or the least at all with none before.
+    fn rose_after(readings: &[Timed], counter: u8, when: i64) -> u64 {
+        let own = || readings.iter().filter(|r| r.0 == counter);
+        let Some(top) = own().map(|r| r.2).max() else { return 0 };
+        let before = own().filter(|r| r.1 < when).map(|r| r.2).max();
+        top - before.unwrap_or_else(|| own().map(|r| r.2).min().unwrap())
     }
 
     /// `ledger` pruned as of quarter hour `now`.
@@ -830,39 +1033,75 @@ mod tests {
             prop_assert_eq!(merged(&parts), whole);
         }
 
-        /// A correction by hand: the amount is what the user said, plus what's spent since,
-        /// whatever order the later readings come in.
+        /// A correction by hand: the amount is what the user said, plus what each counter rose
+        /// by after it was made, whatever order the readings come in and however late one dated
+        /// before it is read (a closed ticket's last status line run, read at the next start):
+        /// the user's figure had that one. Left over by design (`Correction`): a reading dated in
+        /// the correction's own quarter hour before it and read only after it counts on top, so
+        /// here those are read before it.
         #[test]
         fn a_correction_counts_on_from_what_the_user_set(
-            before in readings(),
-            (after, shuffled) in readings().prop_flat_map(|all| {
-                let again = all.clone();
-                (Just(all), Just(again).prop_shuffle())
+            (all, late, swaps) in timed().prop_flat_map(|all| {
+                let n = all.len();
+                let late = prop::collection::vec(any::<bool>(), n);
+                let swaps = prop::collection::vec(any::<prop::sample::Index>(), 0..40);
+                (Just(all), late, swaps)
             }),
+            when in at(Q)..at(Q + 60),
             said in 0u64..900_000_000,
         ) {
             let period = Period { start: at(Q - 10), end: at(Q + 5000), date: 20261201 };
+            let q = when / QUARTER;
+            // Read before it: what's dated before it, but for some of what's dated in an earlier
+            // quarter hour, which comes late.
+            let read_early = |i: usize| all[i].1 < when && !(late[i] && all[i].1 / QUARTER < q);
+            let early: Vec<Timed> = (0..all.len()).filter(|i| read_early(*i)).map(|i| all[i]).collect();
+            let mut rest: Vec<Timed> =
+                (0..all.len()).filter(|i| !read_early(*i)).map(|i| all[i]).collect();
             let mut total = Total::default();
-            total.fold(&ledger(&before));
-            let counted = total.spent(&period);
-            total.correct(&period, said);
+            total.fold(&ledger_timed(&early));
+            total.correct(&period, said, when);
             prop_assert_eq!(total.spent(&period), said);
-            let mut other = Total { correction: total.correction, ..Total::default() };
-            other.fold(&ledger(&before));
-            total.fold(&ledger(&after));
-            other.fold(&ledger(&shuffled));
-            let all: Vec<Seen> = before.iter().chain(&after).copied().collect();
-            let now = ledger(&all).since(period.start);
-            // A late reading dated before the period can lower what's counted in it.
-            let want = i128::from(said) + i128::from(now) - i128::from(counted);
-            prop_assert_eq!(i128::from(total.spent(&period)), want.max(0));
-            prop_assert_eq!(other.spent(&period), total.spent(&period));
+            // The rest one at a time, shuffled.
+            let len = rest.len();
+            for (i, swap) in swaps.iter().enumerate().filter(|_| len > 0) {
+                rest.swap(i % len, swap.index(len));
+            }
+            for r in &rest {
+                total.fold(&ledger_timed(&[*r]));
+            }
+            let want: u64 = said + (0..4).map(|c| rose_after(&all, c, when)).sum::<u64>();
+            prop_assert_eq!(total.spent(&period), want);
+            // Saved and read back, the same.
+            let saved = Total::parse(&total.text()).unwrap();
+            prop_assert_eq!(saved.spent(&period), want);
             // It's of its period only: the next one starts from what's counted.
             let next = Period { start: at(Q + 5000), end: at(Q + 9000), date: 20270101 };
             prop_assert_eq!(total.spent(&next), 0);
             // Taken back, the ledger's own count shows.
             prop_assert!(total.uncorrect() && !total.uncorrect());
-            prop_assert_eq!(total.spent(&period), now);
+            prop_assert_eq!(total.spent(&period), ledger_timed(&all).since(period.start));
+        }
+
+        /// A closed ticket: its record merged into the ledger that's saved, the record gone,
+        /// gives the amount it gave before; and a record still there at the next start, read
+        /// again into the ledger read back, changes nothing.
+        #[test]
+        fn a_closed_tickets_record_counts_once(
+            records in prop::collection::vec(readings(), 1..4), from in Q - 5..Q + 405,
+        ) {
+            let records: Vec<Ledger> = records.iter().map(|r| ledger(r)).collect();
+            let mut open = Total::default();
+            for record in &records {
+                open.fold(record);
+            }
+            let before = open.ledger.since(at(from));
+            let mut saved = Total::parse(&open.text()).unwrap();
+            prop_assert_eq!(saved.ledger.since(at(from)), before);
+            for record in &records {
+                prop_assert!(!saved.fold(record));
+            }
+            prop_assert_eq!(saved.ledger.since(at(from)), before);
         }
 
         /// A record's text and the saved ledger's are others' to write: any bytes give a ledger
@@ -871,13 +1110,14 @@ mod tests {
         fn any_text_reads_as_a_ledger_or_as_none(
             text in prop_oneof![
                 any::<String>(),
-                r#"\{"counters":\{("[0-9a-f]{16}":\{"base":-?[0-9]{1,20},"marks":\[(\[-?[0-9]{1,12},-?[0-9]{1,20}\],?){0,4}\]\},?){0,3}\}\}"#,
-                r#"\{"format":[0-9],"counters":[\[\]{}"a-z0-9:,]{0,30},"correction":\{"period":[0-9]{1,12},"by":-?[0-9]{1,20}\}\}"#,
+                r#"\{("format":("?[0-9]"?|null),)?"counters":\{("[0-9a-f]{16}":\{"base":-?[0-9]{1,20},"marks":\[(\[-?[0-9]{1,12},-?[0-9]{1,20}\],?){0,4}\]\},?){0,3}\}(,"later":[0-9])?\}"#,
+                r#"\{"format":[0-9],"counters":[\[\]{}"a-z0-9:,]{0,30},"correction":\{"period":[0-9]{1,12},"to":-?[0-9]{1,20},"at":-?[0-9]{1,12},"held":\{("[0-9a-f]{16}":-?[0-9]{1,20},?){0,2}\}\}\}"#,
             ],
         ) {
-            if let Some(read) = parse_record(&text) {
-                let again = parse_record(&json!({ "counters": read.json() }).to_string());
-                prop_assert_eq!(again, Some(read.clone()));
+            if let Ok(record) = parse_record(&text) {
+                let again = parse_record(&record_text(&record)).unwrap();
+                prop_assert_eq!(&again, &record);
+                let read = record.ledger;
                 let _ = read.since(0);
                 for counter in read.0.values() {
                     prop_assert!(counter.base <= MOST);
@@ -887,6 +1127,8 @@ mod tests {
             }
             if let Ok(total) = Total::parse(&text) {
                 let again = Total::parse(&total.text()).unwrap();
+                let period = Period { start: 0, end: LATEST, date: 20261201 };
+                let _ = total.spent(&period);
                 prop_assert_eq!((again.ledger, again.correction), (total.ledger, total.correction));
             }
             let _ = reading(&text);
@@ -902,21 +1144,25 @@ mod tests {
             }
         }
 
-        /// What the user types is dollars and cents exactly, or nothing.
+        /// What the user types is dollars and cents exactly, or why it isn't.
         #[test]
         fn dollars_read_back_as_typed(
-            whole in 0u64..2_000_000_000, cents in 0u64..100, text in ".{0,12}",
+            whole in 0u64..2_000_000_000, cents in 0u64..100, text in ".{0,16}",
+            long in "[0-9]{11,30}",
         ) {
             let typed = format!("{whole}.{cents:02}");
-            let want = Some(whole * 1_000_000 + cents * 10_000).filter(|m| *m <= MOST);
+            let micros = whole * 1_000_000 + cents * 10_000;
+            let want = if micros <= MOST { Ok(micros) } else { Err(NotAmount::Large) };
             prop_assert_eq!(dollars(&typed), want);
             prop_assert_eq!(dollars(&format!(" ${typed} ")), want);
-            if let Some(m) = want {
+            if let Ok(m) = want {
                 prop_assert_eq!(in_dollars(m), typed);
             }
-            if let Some(m) = dollars(&text) {
+            if let Ok(m) = dollars(&text) {
                 prop_assert!(m <= MOST && m % 10_000 == 0);
             }
+            // However many digits, too large, and no failure.
+            prop_assert_eq!(dollars(&long), Err(NotAmount::Large));
         }
 
         /// A period holds its day, starts on the reset day or the month's last, and the next
@@ -1078,7 +1324,9 @@ mod tests {
         let counter = key("41-7", "sid");
         assert_eq!(
             text,
-            format!(r#"{{"counters":{{"{counter}":{{"base":0,"marks":[[{Q},6347]]}}}}}}"#)
+            format!(
+                r#"{{"counters":{{"{counter}":{{"base":0,"marks":[[{Q},6347]]}}}},"format":1}}"#
+            )
         );
         // The same cost again, as an idle session's timer gives it: the file is left alone.
         std::fs::write(file(&status), format!("{text} ")).unwrap();
@@ -1097,11 +1345,75 @@ mod tests {
             only.note(&key("41-9", "sid"), later, 100);
             only
         });
-        // A record that isn't one is started again.
-        std::fs::write(file(&status), "{").unwrap();
-        assert_eq!(read(&file(&status)), None);
-        save(&status, "41-9", "sid", 100, later).unwrap();
+        // A key a newer taskman added is kept, and one that isn't a number says no format.
+        let mut v: Value =
+            serde_json::from_str(&std::fs::read_to_string(file(&status)).unwrap()).unwrap();
+        (v["budget"], v["format"]) = (json!(90), json!("1"));
+        std::fs::write(file(&status), v.to_string()).unwrap();
         assert_eq!(read(&file(&status)).unwrap().0.len(), 1);
+        save(&status, "41-9", "sid", 120, later).unwrap();
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(file(&status)).unwrap()).unwrap();
+        assert_eq!((&v["budget"], &v["format"]), (&json!(90), &json!(1)));
+        // A newer taskman's is left to it: not read, and not written.
+        let newer = r#"{"format":2,"counters":{"later":"shape"}}"#;
+        std::fs::write(file(&status), newer).unwrap();
+        assert_eq!(read(&file(&status)), None);
+        save(&status, "41-9", "sid", 140, later).unwrap();
+        assert_eq!(std::fs::read_to_string(file(&status)).unwrap(), newer);
+        // One that isn't a record is set aside, not written over, and a new one started.
+        for garbled in ["{", "[]", "\u{ff}"] {
+            let _ = std::fs::remove_file(aside(&status));
+            std::fs::write(file(&status), garbled).unwrap();
+            assert_eq!(read(&file(&status)), None);
+            save(&status, "41-9", "sid", 160, later).unwrap();
+            assert_eq!(std::fs::read_to_string(aside(&status)).unwrap(), garbled);
+            assert_eq!(read(&file(&status)).unwrap().since(0), 0);
+        }
+    }
+
+    #[test]
+    fn what_is_kept_reaches_back_over_two_periods() {
+        let day = 86_400;
+        let now = at(Q) + 100 * day;
+        let mut all = Ledger::default();
+        let marks = [
+            (80, 0),
+            (70, 1_000_000),
+            (45, 4_000_000),
+            (33, 5_000_000),
+            (20, 9_000_000),
+            (1, 10_000_000),
+        ];
+        for (ago, cost) in marks {
+            all.note(&name(1), now - ago * day, cost);
+        }
+        let before = all.clone();
+        all.prune(now);
+        // A period starts at most 31 days and an hour back, and the one before it twice that.
+        for back in [1, 20, 31, 32, 40, 50, 61, 62] {
+            let from = now - back * day - 3_600;
+            assert_eq!(all.since(from), before.since(from), "{back} days back");
+        }
+        // Past the horizon, only the last mark stays: what it had reached by then.
+        let ago = |q: &i64| (now / QUARTER - q) / 96;
+        let kept: Vec<i64> = all.0[&name(1)].marks.keys().map(ago).collect();
+        assert_eq!(kept, [70, 45, 33, 20, 1]);
+    }
+
+    #[test]
+    fn a_saved_ledger_is_pruned_as_it_is_saved() {
+        let now = at(Q) + 100 * 86_400;
+        let mut total = Total::default();
+        let mut old = Ledger::default();
+        old.note(&name(1), now - 70 * 86_400, 0);
+        old.note(&name(1), now - 69 * 86_400, 5_000_000);
+        old.note(&name(2), now - 3_600, 7_000_000);
+        total.fold(&old);
+        total.save(now).unwrap();
+        let back = Total::load();
+        assert_eq!(back.ledger.0.keys().collect::<Vec<_>>(), [&name(2)]);
+        let _ = std::fs::remove_file(Total::path());
     }
 
     #[test]
@@ -1113,7 +1425,7 @@ mod tests {
         let period = Period { start: at(Q), end: at(Q + 3000), date: 20261201 };
         let mut total = Total::default();
         total.fold(&ledger(&[(1, Q, 0), (1, Q + 1, 30_000_000)]));
-        total.correct(&period, 45_000_000);
+        total.correct(&period, 45_000_000, at(Q + 1) + 60);
         total.save(at(Q + 2)).unwrap();
         let back = Total::load();
         assert_eq!((back.spent(&period), back.corrected(&period)), (45_000_000, true));
@@ -1127,6 +1439,12 @@ mod tests {
         newer.save(at(Q + 2)).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["budget"], json!({ "stop_at": 90 }));
+        // A format that isn't a number says no format, as in tickets.json.
+        for format in [r#""2""#, "null", "[2]"] {
+            let text = format!(r#"{{"format":{format},"counters":{{}}}}"#);
+            std::fs::write(&path, &text).unwrap();
+            assert!(Total::load().unreadable().is_none(), "{text}");
+        }
         // A newer format, and a file that isn't JSON: left as they are, and said.
         for text in [r#"{"format":2,"counters":{}}"#, "not json", "[]"] {
             std::fs::write(&path, text).unwrap();
@@ -1192,6 +1510,105 @@ mod tests {
         assert_eq!(Period::at(now, 200), Period::at(now, 31));
     }
 
+    /// Rules for a zone like Berlin's, and for one whose clocks change at midnight (forward on
+    /// the second Sunday of March, back on the first Sunday of November): POSIX `TZ` strings, so
+    /// no zone files are needed.
+    const BERLIN: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
+    const AT_MIDNIGHT: &str = "ABC3DEF,M3.2.0/0,M11.1.0/0";
+
+    /// Set in the processes `local_time_follows_daylight_saving` starts: the zone they run in.
+    const ZONE: &str = "TASKMAN_TEST_ZONE";
+
+    /// Local time in a zone with daylight saving, checked in a process of its own with `TZ` set
+    /// (`local_time_follows_daylight_saving`), so no other test's local time moves. Passes at
+    /// once anywhere else.
+    #[test]
+    fn in_a_zone_with_daylight_saving() {
+        let Ok(zone) = std::env::var(ZONE) else { return };
+        let utc = |s: &str| crate::util::parse_ts(s).unwrap();
+        // Every instant through `night`, five minutes apart, is in the period `day` gives it,
+        // and the periods only move forward.
+        let through = |night: &str, day: u8| {
+            let mut last = None;
+            for step in 0..(10 * 12) {
+                let t = utc(night) + step * 300;
+                let p = Period::at(t, day).unwrap();
+                assert!(p.start <= t && t < p.end, "{t}: {p:?}");
+                assert!(last.is_none_or(|s| s <= p.start), "{t}: {p:?}");
+                assert_eq!(local_midnight(local_date(p.start).unwrap()), Some(p.start));
+                last = Some(p.start);
+            }
+        };
+        match zone.as_str() {
+            BERLIN => {
+                // A summer midnight is 22:00 UTC the day before, a winter one 23:00.
+                assert_eq!(local_midnight((2026, 7, 1)), Some(utc("2026-06-30T22:00:00Z")));
+                assert_eq!(local_midnight((2026, 1, 15)), Some(utc("2026-01-14T23:00:00Z")));
+                // On the days the clocks change, at the offset of the night before.
+                assert_eq!(local_midnight((2026, 3, 29)), Some(utc("2026-03-28T23:00:00Z")));
+                assert_eq!(local_midnight((2026, 10, 25)), Some(utc("2026-10-24T22:00:00Z")));
+                // A period across the change in March: 31 days less the hour.
+                let p = Period::at(utc("2026-03-20T12:00:00Z"), 1).unwrap();
+                let want = (utc("2026-02-28T23:00:00Z"), utc("2026-03-31T22:00:00Z"));
+                assert_eq!(((p.start, p.end), p.date), (want, 20260301));
+                through("2026-03-28T20:00:00Z", 29);
+                through("2026-10-24T20:00:00Z", 25);
+            }
+            AT_MIDNIGHT => {
+                // The clocks go from 23:59:59 to 01:00 on 8 March: the day starts at 01:00.
+                assert_eq!(local_midnight((2026, 3, 8)), Some(utc("2026-03-08T03:00:00Z")));
+                // And from 23:59:59 back to 23:00 on 31 October: 1 November starts at the end of
+                // the hour that came twice.
+                assert_eq!(local_midnight((2026, 11, 1)), Some(utc("2026-11-01T03:00:00Z")));
+                through("2026-03-07T22:00:00Z", 8);
+                through("2026-10-31T22:00:00Z", 1);
+            }
+            other => panic!("no checks for {other}"),
+        }
+        println!("checked in {zone}");
+    }
+
+    #[test]
+    fn local_time_follows_daylight_saving() {
+        for zone in [BERLIN, AT_MIDNIGHT] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "spend::tests::in_a_zone_with_daylight_saving"])
+                .args(["--nocapture", "--test-threads", "1"])
+                .env("TZ", zone)
+                .env(ZONE, zone)
+                .output()
+                .unwrap();
+            let printed = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && printed.contains(&format!("checked in {zone}")),
+                "{zone}:\n{printed}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn a_correction_holds_what_its_quarter_hour_had_reached() {
+        let period = Period { start: at(Q - 10), end: at(Q + 3000), date: 20261201 };
+        let mut total = Total::default();
+        // A session at $100 by 10:05, and another whose last reading was the day before.
+        total.fold(&ledger_timed(&[(1, at(Q), 0), (1, at(Q) + 300, 100_000_000)]));
+        total.fold(&ledger_timed(&[(2, at(Q - 96), 0), (2, at(Q - 90), 40_000_000)]));
+        // At 10:10 the user says $300 from /usage.
+        total.correct(&period, 300_000_000, at(Q) + 600);
+        assert_eq!(total.spent(&period), 300_000_000);
+        // The first goes on to $110 in the same quarter hour: $10 more.
+        total.fold(&ledger_timed(&[(1, at(Q) + 700, 110_000_000)]));
+        assert_eq!(total.spent(&period), 310_000_000);
+        // The second's last run before its ticket closed, at $45 the day before, read late: the
+        // user's figure had it.
+        total.fold(&ledger_timed(&[(2, at(Q - 89), 45_000_000)]));
+        assert_eq!(total.spent(&period), 310_000_000);
+        // A new start after it, from a restored $45: what it adds.
+        total.fold(&ledger_timed(&[(3, at(Q + 4), 45_000_000), (3, at(Q + 5), 50_000_000)]));
+        assert_eq!(total.spent(&period), 315_000_000);
+    }
+
     #[test]
     fn the_estimate_is_the_share_of_the_cap() {
         let period = Period { start: at(Q), end: at(Q + 3000), date: 20261201 };
@@ -1202,22 +1619,29 @@ mod tests {
         assert_eq!((e.cli, e.used, e.resets_at), (Cli::Claude, 43.0, at(Q + 3000)));
         // Over the cap it goes past 100.
         assert_eq!(total.estimate(Cli::Claude, 100_000_000, &period).used, 215.0);
-        // A correction below what's counted can't take it under nothing.
-        total.correct(&period, 0);
-        total.ledger = Ledger::default();
+        // A correction below what's counted takes it down to what the user said.
+        total.correct(&period, 0, at(Q + 1) + 60);
         assert_eq!(total.spent(&period), 0);
+        total.fold(&ledger(&[(1, Q + 2, 230_000_000)]));
+        assert_eq!(total.spent(&period), 15_000_000);
     }
 
     #[test]
     fn amounts_are_typed_as_dollars_and_cents() {
-        assert_eq!(dollars("500"), Some(500_000_000));
-        assert_eq!(dollars("$499.50"), Some(499_500_000));
-        assert_eq!(dollars(" $ 0.5 "), Some(500_000));
-        assert_eq!(dollars("0"), Some(0));
-        for odd in
-            ["", "$", "1,200", "1.200,50", "12.345", "5.", ".5", "-5", "1e3", "five", "99999999999"]
-        {
-            assert_eq!(dollars(odd), None, "{odd}");
+        assert_eq!(dollars("500"), Ok(500_000_000));
+        assert_eq!(dollars("$499.50"), Ok(499_500_000));
+        assert_eq!(dollars(" $ 0.5 "), Ok(500_000));
+        assert_eq!(dollars("0"), Ok(0));
+        assert_eq!(dollars("1000000000"), Ok(MOST));
+        for large in ["1000000000.01", "99999999999", "123456789012345678901234567890"] {
+            assert_eq!(dollars(large), Err(NotAmount::Large), "{large}");
+        }
+        // As other countries write amounts, or not an amount at all.
+        for odd in ["", "$", "1,200", "2.800,00", "2,800.00", "1 000", "12.345", "5.", ".5", "-5"] {
+            assert_eq!(dollars(odd), Err(NotAmount::Form), "{odd}");
+        }
+        for odd in ["1e3", "five", "$$5", "5$"] {
+            assert_eq!(dollars(odd), Err(NotAmount::Form), "{odd}");
         }
         assert_eq!(in_dollars(431_204_999), "431.20");
         assert_eq!(in_dollars(431_205_000), "431.21");

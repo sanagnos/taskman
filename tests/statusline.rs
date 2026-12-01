@@ -496,21 +496,25 @@ fn with_no_status_line_anywhere_taskmans_runs_on_a_timer_and_prints_nothing() {
     tui.quit();
 }
 
-/// The day of the month two weeks from now, as a reset day: a cost noted now is then inside the
-/// cap's period whatever day, and in whatever time zone, the test runs.
+/// The day of the month two weeks from now, local time as taskman reads it, as a reset day: a
+/// cost noted now is then inside the cap's period whatever day the test runs.
 fn a_day_two_weeks_off() -> u32 {
     let out = std::process::Command::new("perl")
-        .args(["-MPOSIX", "-e", r#"print strftime("%d", gmtime(time + 14 * 86400))"#])
+        .args(["-MPOSIX", "-e", r#"print strftime("%d", localtime(time + 14 * 86400))"#])
         .output()
         .unwrap();
     String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
 }
 
-/// The one session record of what its conversations cost under `dir`'s state folder.
-fn spend_record(dir: &Path) -> String {
+/// The folder of the project's status files under `dir`'s state folder.
+fn status_folder(dir: &Path) -> PathBuf {
     let status = dir.join("state/taskman/status");
-    let project = std::fs::read_dir(status).unwrap().next().unwrap().unwrap().path();
-    std::fs::read_to_string(project.join("ENG-1.spend")).unwrap()
+    std::fs::read_dir(status).unwrap().next().unwrap().unwrap().path()
+}
+
+/// ENG-1's record of what its conversations cost.
+fn spend_record(dir: &Path) -> String {
+    std::fs::read_to_string(status_folder(dir).join("ENG-1.spend")).unwrap()
 }
 
 /// A login that reports no usage limits, as an Enterprise seat's: the status line's input has
@@ -548,17 +552,31 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     }
     assert!(!record.to_string().contains("two") && !record.to_string().contains('/'), "{record}");
     tui.quit();
+    // Quitting saved the ledger: the session's record is no longer the only copy. With the
+    // record gone, and a closed ticket's left behind ($50, from its last run after it closed),
+    // the next start counts both from what was saved and what it finds.
+    let ledger = std::fs::read_to_string(dir.join("state/taskman/spend.json")).unwrap();
+    assert!(ledger.contains(r#""format":1"#), "{ledger}");
+    std::fs::remove_file(status_folder(&dir).join("ENG-1.spend")).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let quarter = now.as_secs() / 900;
+    let stray = status_folder(&dir).join("ENG-9.spend");
+    let closed = format!(
+        r#"{{"counters":{{"0123456789abcdef":{{"base":0,"marks":[[{quarter},50000000]]}}}}}}"#
+    );
+    std::fs::write(&stray, closed).unwrap();
 
     // taskman started again: the session is a new start of its CLI, which restores the cost its
     // conversation had. Nothing of that is counted twice, and what it adds is.
     let mut tui = start("a_login_with_no_limits_after_a_restart", &dir);
     tui.wait_text("stub ready for ENG-1");
-    tui.wait_text("Claude: ~45%");
+    tui.wait_text("Claude: ~55%");
+    tui.wait_until("the closed ticket's record wasn't merged", || !stray.exists());
     tui.send(b"cost 215\r");
     tui.wait_text("cost: 215 noted");
     tui.send(b"cost 240\r");
-    tui.wait_text("Claude: ~50%");
-    assert_eq!(spend_record(&dir).matches("\"base\"").count(), 3);
+    tui.wait_text("Claude: ~60%");
+    assert_eq!(spend_record(&dir).matches("\"base\"").count(), 1);
     tui.quit();
 }
 

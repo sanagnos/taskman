@@ -1267,7 +1267,7 @@ fn settings_general_spending_cap() {
     app.config.claude_cap_day = 1;
     let now = crate::util::now();
     let period = crate::spend::Period::at(now, 1).unwrap();
-    app.spend.correct(&period, 215_000_000);
+    app.spend.correct(&period, 215_000_000, now);
     app.open_settings(SettingsItem::General, true);
     for _ in 0..9 {
         app.on_key(key(KeyCode::Down));
@@ -1728,6 +1728,10 @@ fn footer_spend_against_a_cap_at_160_columns() {
     let mut app = spend_app(acme_app(), 470);
     let screen = draw(&mut app, 160, 40);
     assert!(footer(&screen).contains("   Claude: ~94% (resets in 1"), "{screen}");
+    // A tiny share is a whole percent too, as an estimate knows no better.
+    let mut app = spend_app(acme_app(), 0);
+    let screen = draw(&mut app, 160, 40);
+    assert!(footer(&screen).contains("   Claude: ~0%   ▲"), "{screen}");
     // With no cap, nothing, whatever was spent.
     let mut app = spend_app(acme_app(), 215);
     app.config.claude_cap_usd = None;
@@ -1735,12 +1739,24 @@ fn footer_spend_against_a_cap_at_160_columns() {
     assert!(!footer(&screen).contains("Claude"), "{screen}");
 }
 
-/// A login that reports limits shows those, with a cap set too.
+/// A login that reports limits shows those, with a cap set too; and nothing between a reset
+/// and its next response, never the estimate.
 #[test]
 fn footer_usage_limits_show_rather_than_the_spend_against_a_cap() {
     let mut app = spend_app(limits_app(&[crate::store::Cli::Claude]), 215);
     let screen = draw(&mut app, 160, 40);
     assert!(footer(&screen).contains("   Claude: 5h 40%, week 25%   ▲ 2 need you"), "{screen}");
+    let mut app = spend_app(crate::app::test_support::acme_app(), 215);
+    let gone = crate::limits::Window { minutes: 10080, resets_at: Some(1), used: 98.0 };
+    let reading = crate::limits::Reading {
+        at: crate::util::now() - 8 * 86_400,
+        cli: "Claude".into(),
+        windows: vec![gone],
+        ..Default::default()
+    };
+    app.limits.fold(&reading, crate::util::now());
+    let screen = draw(&mut app, 160, 40);
+    assert!(!footer(&screen).contains("Claude"), "{screen}");
 }
 
 /// With a Codex session selected and only Claude's number in, the line says Codex has none, so

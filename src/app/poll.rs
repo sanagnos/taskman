@@ -556,7 +556,7 @@ impl App {
             if stamp != tv.spend_stamp {
                 tv.spend_stamp = stamp;
                 if let Some(record) = spend::read(&spend_file) {
-                    self.spend.fold(&record);
+                    self.spend_unsaved |= self.spend.fold(&record);
                 }
             }
             // Whether Codex's reviewer or the user answers an approval request, from the screen.
@@ -662,6 +662,7 @@ impl App {
         if self.usage_line(now, usize::MAX) != limits_before {
             self.dirty.store(true, Ordering::Relaxed);
         }
+        self.save_spend_due();
         changed |= self.poll_local();
         if changed {
             self.save();

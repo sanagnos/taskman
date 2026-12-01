@@ -499,10 +499,12 @@ impl Facts {
     /// The limits as the footer shows them at `now`, in the longest form `room` columns hold, with
     /// `selected` the selected session's CLI. None with nothing to show.
     ///
-    /// A CLI with no window live shows `estimate` instead when that's its own: the month's spend
-    /// against a cap the user set, for a login that reports no limits (`spend`). A login that
-    /// reports both shows its limits: there the cost counts what the plan covers too, so it says
-    /// nothing of what's left of any extra credit.
+    /// A CLI that has never reported limits shows `estimate` instead when that's its own: the
+    /// month's spend against a cap the user set, for a login that reports no limits (`spend`).
+    /// Once any reading of its limits has been merged, live or not, they're the truth for that
+    /// CLI: between a window's reset and the next response it shows nothing, as before. There
+    /// the cost counts what the plan covers too, so it says nothing of what's left of any extra
+    /// credit.
     ///
     /// A CLI with nothing to show still has a part when it's the selected session's and another
     /// CLI's number is on the line, which would otherwise read as this session's: no reading yet.
@@ -522,7 +524,8 @@ impl Facts {
                     .filter(|((c, _), _)| *c == cli.label())
                     .filter_map(|((_, minutes), slot)| slot.shown(*minutes, now))
                     .collect();
-                let number = match estimate.filter(|e| e.cli == cli) {
+                let limits = self.0.keys().any(|(c, _)| *c == cli.label());
+                let number = match estimate.filter(|e| e.cli == cli && !limits) {
                     _ if !live.is_empty() => Some(part(cli, &live, now)),
                     Some(estimate) => Some(spent(estimate, now)),
                     None => None,
@@ -630,17 +633,20 @@ fn age(windows: &[Shown], now: i64) -> String {
 
 /// A CLI's part of the footer where its login reports no limits and the user set a cap: the
 /// month's spend as a share of the cap, at `now`. Marked as the estimate it is (`~`): it counts
-/// what Claude Code said this machine's sessions cost, not what the account was billed. When the
-/// cap resets shows near it, as a window's does, and past it.
+/// what Claude Code said this machine's sessions cost, not what the account was billed. A whole
+/// percent, rounded down: a tenth would claim more than an estimate knows, and it never says 100
+/// before the cap. When the cap resets shows near it, as a window's does, and past it.
 fn spent(estimate: &Estimate, now: i64) -> String {
     // A number that isn't one would stay so through `clamp`.
     let used = if estimate.used.is_nan() { 0.0 } else { estimate.used.clamp(0.0, MOST_USED) };
-    let reset = if floored(used) >= NEAR {
+    // A hair up first, so a whole percent that floating point puts just below itself isn't lost.
+    let whole = (used + 1e-6).floor();
+    let reset = if whole >= NEAR {
         format!(" (resets in {})", until(estimate.resets_at.saturating_sub(now)))
     } else {
         String::new()
     };
-    format!("{}: ~{}%{reset}", estimate.cli.label(), percent(used))
+    format!("{}: ~{whole:.0}%{reset}", estimate.cli.label())
 }
 
 /// The footer's text, each CLI's number being in `parts` where it has one: the first of these
@@ -762,19 +768,21 @@ mod tests {
             |all: &Facts, e: &Estimate, room, selected| all.line_with(NOW, room, selected, Some(e));
         // Marked as an estimate, to a tenth and rounded down, as a window's percent is.
         assert_eq!(line(&none, &spend(43.0, 86400), 200, None).unwrap(), "Claude: ~43%");
-        assert_eq!(line(&none, &spend(43.27, 86400), 200, cl).unwrap(), "Claude: ~43.2%");
+        assert_eq!(line(&none, &spend(43.97, 86400), 200, cl).unwrap(), "Claude: ~43%");
         assert_eq!(line(&none, &spend(0.0, 86400), 200, None).unwrap(), "Claude: ~0%");
-        assert_eq!(line(&none, &spend(0.04, 86400), 200, None).unwrap(), "Claude: ~<0.1%");
+        assert_eq!(line(&none, &spend(0.04, 86400), 200, None).unwrap(), "Claude: ~0%");
         // When the cap resets shows from 90%, and past the cap.
-        assert_eq!(line(&none, &spend(89.99, 3 * 86400), 200, None).unwrap(), "Claude: ~89.9%");
+        assert_eq!(line(&none, &spend(89.99, 3 * 86400), 200, None).unwrap(), "Claude: ~89%");
         assert_eq!(
             line(&none, &spend(90.0, 3 * 86400), 200, None).unwrap(),
             "Claude: ~90% (resets in 3d)"
         );
         assert_eq!(
             line(&none, &spend(112.5, 5 * 3600), 200, None).unwrap(),
-            "Claude: ~112.5% (resets in 5h)"
+            "Claude: ~112% (resets in 5h)"
         );
+        // A whole percent that floating point puts just below itself.
+        assert_eq!(line(&none, &spend(0.29 * 100.0, 86400), 200, None).unwrap(), "Claude: ~29%");
         // An amount that isn't one can't break the line.
         for odd in [f64::NAN, f64::INFINITY, -5.0, 1e300] {
             assert!(line(&none, &spend(odd, 86400), 200, None).unwrap().starts_with("Claude: ~"));
@@ -785,10 +793,18 @@ mod tests {
         // A login that reports limits keeps showing those, cap or no cap.
         let limits = facts(&[&claude(NOW, vec![week(28.0, 3 * 86400)])]);
         assert_eq!(line(&limits, &spend(43.0, 86400), 200, cl).unwrap(), "Claude: 28%");
-        // Once none of its windows is live, the estimate is what there is.
+        // And once none of its windows is live, nothing until the next response: a login that
+        // has reported limits shows limits, never the estimate.
         let after = |now| limits.line_with(now, 200, cl, Some(&spend(43.0, 30 * 86400)));
         assert!(after(NOW + 3 * 86400 - 1).unwrap().starts_with("Claude: 28% ("));
-        assert_eq!(after(NOW + 3 * 86400).unwrap(), "Claude: ~43%");
+        assert_eq!(after(NOW + 3 * 86400), None);
+        // Codex's limits say nothing of Claude's login.
+        let codex_only = facts(&[&codex(NOW, vec![week(1.0, 3 * 86400)])]);
+        let e = spend(43.0, 86400);
+        assert_eq!(
+            codex_only.line_with(NOW + 3 * 86400, 200, cl, Some(&e)).unwrap(),
+            "Claude: ~43%"
+        );
 
         // It's Claude's number: beside Codex's, and what a Codex session's "no reading yet" is
         // said beside.

@@ -409,12 +409,63 @@ fn the_months_spend_shows_against_a_cap_where_the_login_reports_no_limits() {
     // A Codex session selected: the estimate is Claude's, and Codex has no reading.
     app.sel = index(&app, "ENG-61");
     assert!(usage(&app).unwrap().ends_with(" · Codex: no reading yet"));
+    // The reset is the day set, at a local midnight: two weeks off.
+    let now = crate::util::now();
+    let resets = app.estimate(now).unwrap().resets_at;
+    let (_, _, day) = crate::spend::local_date(resets).unwrap();
+    assert_eq!(day, u32::from(app.config.claude_cap_day));
+    assert!((13 * 86_400..=15 * 86_400).contains(&(resets - now)), "{}", resets - now);
+    // Another day, another reset.
+    app.config.claude_cap_day = crate::spend::day_away(now + 86_400);
+    let later = crate::spend::local_date(app.estimate(now).unwrap().resets_at).unwrap();
+    assert_eq!(later.2, u32::from(app.config.claude_cap_day));
     // A login that reports limits shows those, cap or no cap.
     reads(&app, "ENG-52", Cli::Claude, 24.0, 30);
     app.poll_status();
     assert_eq!(usage(&app).unwrap(), "Claude: 24% · Codex: no reading yet");
-    // Nothing is saved for any of it: the records are read again at each start.
-    assert_eq!(spend_file(), "");
+}
+
+/// The ledger is saved when it changes, at most once a minute, and at quit: a session's record
+/// isn't the only copy of what it cost for long.
+#[test]
+fn the_ledger_is_saved_when_it_changes_and_at_quit() {
+    let saved_amount = || -> u64 {
+        let text = spend_file();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let counters = v["counters"].as_object().cloned().unwrap_or_default();
+        counters.values().filter_map(|c| c["marks"].as_array()?.last()?[1].as_u64()).sum()
+    };
+    let mut app = acme_app();
+    app.poll_status();
+    assert_eq!(spend_file(), "", "nothing to save");
+    costs(&app, "ENG-52", "41-1", 0.0);
+    costs(&app, "ENG-52", "41-1", 100.0);
+    app.poll_status();
+    assert_eq!(saved_amount(), 100_000_000);
+    // Within the minute, a change waits.
+    costs(&app, "ENG-52", "41-1", 120.0);
+    app.poll_status();
+    assert_eq!(saved_amount(), 100_000_000);
+    // A minute on, it's saved.
+    a_minute_on(&mut app);
+    app.poll_status();
+    assert_eq!(saved_amount(), 120_000_000);
+    // A record read again changes nothing, and isn't saved again.
+    a_minute_on(&mut app);
+    let before = std::fs::metadata(store::state_dir().join("spend.json")).unwrap().modified();
+    let record = spend_record(&app, "ENG-52");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&record).unwrap().set_modified(later).unwrap();
+    app.poll_status();
+    let after = std::fs::metadata(store::state_dir().join("spend.json")).unwrap().modified();
+    assert_eq!(after.unwrap(), before.unwrap());
+    // At quit, whatever the time since the last.
+    app.spend_tried = Some(std::time::Instant::now());
+    costs(&app, "ENG-52", "41-1", 150.0);
+    app.poll_status();
+    assert_eq!(saved_amount(), 120_000_000);
+    app.request_quit();
+    assert_eq!(saved_amount(), 150_000_000);
 }
 
 #[test]
@@ -454,12 +505,14 @@ fn a_closed_tickets_cost_stays_counted_and_is_saved_before_its_record_goes() {
     cap(&mut third, 500.0);
     third.load_spend();
     assert_eq!(usage(&third).unwrap(), "Claude: ~22%");
-    // Every other session's record is still its own, and read by the poll.
+    // Every other session's record is still its own, and read by the poll; a start leaves it.
     costs(&third, "ENG-70", "41-2", 0.0);
     costs(&third, "ENG-70", "41-2", 40.0);
     third.poll_status();
     assert_eq!(usage(&third).unwrap(), "Claude: ~30%");
+    third.load_spend();
     assert!(spend_record(&third, "ENG-70").exists());
+    assert_eq!(usage(&third).unwrap(), "Claude: ~30%");
 }
 
 #[test]
@@ -516,14 +569,49 @@ fn a_ledger_that_cannot_be_saved_leaves_a_closed_tickets_record_where_it_is() {
     assert_eq!(usage(&app).unwrap(), "Claude: ~20%");
     let said = toast(&app).unwrap().to_string();
     assert!(said.starts_with("Couldn't save ") && said.contains("spend.json"), "{said}");
+    assert!(said.ends_with("; taskman tries again each minute"), "{said}");
     assert!(record.exists(), "the record stays until the ledger has it");
-    // Once it can be, the next start merges the record, saves and removes it.
+    // Said once: gone, it doesn't come back, and a try that fails again says nothing.
+    app.toast = None;
+    app.expire_toast();
+    assert_eq!(toast(&app), None);
+    a_minute_on(&mut app);
+    app.poll_status();
+    assert_eq!(toast(&app), None);
+    assert!(record.exists());
+    // Once it can be, the next try saves the ledger and the record goes.
     std::fs::remove_dir_all(&path).unwrap();
+    a_minute_on(&mut app);
+    app.poll_status();
+    assert_eq!(toast(&app), None);
+    assert!(!record.exists() && spend_file().contains(r#""counters""#));
+    // Had taskman quit first, the next start would have merged the record, saved and removed it.
+    costs(&app, "ENG-70", "41-2", 0.0);
+    costs(&app, "ENG-70", "41-2", 10.0);
+    let stray = spend_record(&app, "ENG-70").with_file_name("ENG-99.spend");
+    std::fs::rename(spend_record(&app, "ENG-70"), &stray).unwrap();
     let mut next = crate::app::test_support::offline(saved());
     cap(&mut next, 500.0);
     next.load_spend();
-    assert_eq!(usage(&next).unwrap(), "Claude: ~20%");
-    assert!(!record.exists() && spend_file().contains(r#""counters""#));
+    assert_eq!(usage(&next).unwrap(), "Claude: ~22%");
+    assert!(!stray.exists());
+}
+
+/// What a run ended part-way through a write left beside the status files goes at the next start;
+/// a write that may be under way now stays.
+#[test]
+fn a_start_clears_old_temporary_files_beside_the_status_files() {
+    let (mut app, _) = at_eng_52();
+    let status = store::status_file(std::path::Path::new("/src/acme"), "ENG-52");
+    std::fs::create_dir_all(status.parent().unwrap()).unwrap();
+    let (old, new) = (status.with_extension("4242-0.tmp"), status.with_extension("4243-0.tmp"));
+    for file in [&old, &new] {
+        std::fs::write(file, "{").unwrap();
+    }
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&old).unwrap().set_modified(hour_ago).unwrap();
+    app.load_spend();
+    assert!(!old.exists() && new.exists());
 }
 
 #[test]

@@ -373,6 +373,13 @@ fn usage(app: &App) -> Option<String> {
     app.usage_line(crate::util::now(), 200)
 }
 
+/// As if a minute had passed since the ledger of what sessions cost was last saved or tried: the
+/// next poll saves it if it's unsaved (`App::save_spend_due`).
+fn a_minute_on(app: &mut App) {
+    let minute = std::time::Duration::from_secs(61);
+    app.spend_tried = std::time::Instant::now().checked_sub(minute);
+}
+
 /// The ledger of what Claude sessions cost as saved, or "" before the first save.
 fn spend_file() -> String {
     std::fs::read_to_string(store::state_dir().join("spend.json")).unwrap_or_default()
