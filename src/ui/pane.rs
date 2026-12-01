@@ -601,6 +601,10 @@ fn draw_toast(f: &mut Frame, app: &App, toast: &Toast, area: Rect) {
     }
 }
 
+/// The blank columns between the usage limits in the footer and what's either side of them: the
+/// keys, and the count of sessions waiting.
+const LIMITS_GAP: usize = 3;
+
 pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let line = if app.prefix {
         Line::from(vec![
@@ -633,10 +637,27 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(" help", dim()),
         ];
         let used: usize = v.iter().map(|s| width(&s.content)).sum();
+        let cols = usize::from(area.width);
         // Right-aligned, like a status line's right side, and left out rather than run into
         // the keys.
-        if let Some(right) = waiting_on_you(app, usize::from(area.width).saturating_sub(used + 1)) {
-            v.push(Span::raw(" ".repeat(usize::from(area.width) - used - width(&right))));
+        let right = waiting_on_you(app, cols.saturating_sub(used + 1));
+        let taken = used + right.as_ref().map_or(0, |r| width(r));
+        // The account's usage limits, left of the count: the first thing a short row leaves out.
+        // With no count they end the row, a column in from its edge as the count is.
+        let after = if right.is_some() { LIMITS_GAP } else { 1 };
+        let limits = app
+            .limits
+            .line(crate::util::now(), cols.saturating_sub(taken + LIMITS_GAP + after))
+            .map(|l| format!("{l}{}", " ".repeat(after)));
+        let shown =
+            right.as_ref().map_or(0, |r| width(r)) + limits.as_ref().map_or(0, |l| width(l));
+        if shown > 0 {
+            v.push(Span::raw(" ".repeat(cols - used - shown)));
+        }
+        if let Some(limits) = limits {
+            v.push(Span::styled(limits, dim()));
+        }
+        if let Some(right) = right {
             v.push(Span::styled(right, Style::new().fg(yellow()).bold()));
         }
         Line::from(v)

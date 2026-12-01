@@ -5,7 +5,9 @@
 
 use crate::events_log;
 use crate::git;
+use crate::limits;
 use crate::status_file::{self, HookState, Reason, Record};
+use crate::statusline::{self, Line, Own};
 use crate::store::Cli;
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -168,10 +170,25 @@ impl Session<'_> {
     }
 }
 
+/// The status line a Claude session starts with, `taskman statusline`, which saves the account's
+/// usage limits and then runs the user's own (`line`). None where Claude Code is left to pick the
+/// line itself (`Own::Leave`).
+fn status_line(exe: &Path, line: &Line) -> Option<Value> {
+    let mut setting = json!({ "type": "command", "command": line.command(exe)? });
+    // With a line of the user's own, theirs runs each time taskman's does, so how often is
+    // theirs to say. Claude Code merges the two objects key by key: their `refreshInterval` and
+    // `padding` stand.
+    if line.own == Own::Quiet {
+        setting["refreshInterval"] = json!(statusline::EVERY_SECS);
+    }
+    Some(setting)
+}
+
 /// The `--settings` JSON that wires every relevant hook event to `taskman hook`, telling it of
 /// `session`, lets `taskman status`, `taskman events`, `taskman add`, `taskman move` and
-/// `taskman wake` run without a prompt, and keeps the session's file tools off `guarded`.
-pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session) -> String {
+/// `taskman wake` run without a prompt, keeps the session's file tools off `guarded`, and adds the
+/// status line that reads the account's usage limits (`status_line`).
+pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Line) -> String {
     let told = session.words();
     let cmd = |state: &str| {
         json!([{ "matcher": "*", "hooks": [{
@@ -180,7 +197,7 @@ pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session) -> String
             "timeout": 5
         }]}])
     };
-    json!({ "env": session.env(), "hooks": {
+    let mut settings = json!({ "env": session.env(), "hooks": {
         "SessionStart": cmd("idle"),
         "UserPromptSubmit": cmd("working"),
         "PreToolUse": cmd("working"),
@@ -209,12 +226,15 @@ pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session) -> String
             "Bash(taskman wake:*)"
         ],
         "deny": guarded.deny_rules(),
-    }})
-    .to_string()
+    }});
+    if let Some(line) = status_line(exe, line) {
+        settings["statusLine"] = line;
+    }
+    settings.to_string()
 }
 
 /// `p` as one shell word: hooks run their command through a shell, and a path can hold a quote.
-fn shell_quote(p: &Path) -> String {
+pub(crate) fn shell_quote(p: &Path) -> String {
     quote(&p.display().to_string())
 }
 
@@ -367,7 +387,13 @@ pub fn run(state_arg: &str, args: &[String]) {
         }
     }
     let prev = status_file::read(path).unwrap_or_default();
-    let Some(entry) = entry_for(HookState::from_word(state_arg), &v, &prev) else { return };
+    // Which CLI the hook runs for, from what it was told; a session a much older taskman started
+    // doesn't say.
+    let cli = told.cli.as_deref().map(Cli::from_label);
+    let Some(entry) = entry_for(HookState::from_word(state_arg), &v, &prev) else {
+        save_limits(path, cli, &v);
+        return;
+    };
     let mut out = status_record(
         entry.state,
         v["session_id"].as_str(),
@@ -380,6 +406,8 @@ pub fn run(state_arg: &str, args: &[String]) {
     out.input = entry.input;
     out.launch = told.launch.clone().filter(|l| !l.is_empty());
     let _ = status_file::write(path, &out);
+    // Before the turn's log, whose git calls can use up what time the CLI gives a hook.
+    save_limits(path, cli, &v);
     // After the status record, so the git calls a turn's end makes never hold up "done": nothing
     // reads the log for it, and a CLI ends a hook that takes too long (Codex after 3 s).
     if logs_messages(told.cli.as_deref()) {
@@ -387,6 +415,30 @@ pub fn run(state_arg: &str, args: &[String]) {
     }
     let dir = session_dir(told.cwd.clone(), &v);
     log_turn(path, &v, told.repo.as_deref(), dir.as_deref());
+}
+
+/// Saves the account's usage limits for a CLI that writes them into the file its hooks name
+/// (`Cli::limits_folder`: Codex's rollout files), beside the status file at `status`. Only the
+/// limits and the token totals of that file's last `token_count` line are taken
+/// (`limits::parse_codex`), never what was said, and a file that holds none leaves the last
+/// reading as it was.
+///
+/// Only at a hook that can follow a model response, which is what writes a new line: a tool's
+/// end and the turn's. And only from a regular file inside the CLI's own folder, a little of its
+/// end first: the path is whatever the hook's input says.
+fn save_limits(status: &Path, cli: Option<Cli>, v: &Value) {
+    if !matches!(v["hook_event_name"].as_str(), Some("PostToolUse" | "Stop")) {
+        return;
+    }
+    let Some((cli, folder)) = cli.and_then(|c| Some((c, c.limits_folder()?))) else { return };
+    let Some(transcript) = v["transcript_path"].as_str().map(Path::new) else { return };
+    let last = [limits::TAIL_FIRST, limits::TAIL]
+        .into_iter()
+        .filter_map(|most| limits::tail(transcript, &folder, most))
+        .find(|tail| tail.contains("token_count"));
+    if let Some(reading) = last.and_then(|tail| cli.limits(&tail, crate::util::now())) {
+        let _ = limits::save(status, reading);
+    }
 }
 
 /// Whether the session's CLI, by its label (a session a much older taskman started has none),
@@ -1647,6 +1699,7 @@ mod tests {
             Path::new("/usr/local/bin/taskman"),
             &Guarded::default(),
             &eng_52(Cli::Claude),
+            &Line::with(Own::Leave),
         ))
         .unwrap();
         assert_eq!(
@@ -1680,6 +1733,7 @@ mod tests {
             Path::new("/usr/local/bin/taskman"),
             &guarded,
             &eng_52(Cli::Claude),
+            &Line::with(Own::Leave),
         ))
         .unwrap();
         // `//` is the root; one `/` would be the settings' folder. Edit covers Write, and a
@@ -1820,12 +1874,15 @@ mod tests {
             Path::new("/home/o'neil/bin/taskman"),
             &Guarded::default(),
             &eng_52(Cli::Claude),
+            &Line::with(Own::Quiet),
         ))
         .unwrap();
         assert_eq!(
             v["hooks"]["Stop"][0]["hooks"][0]["command"],
             format!(r"'/home/o'\''neil/bin/taskman' hook done{TOLD} --cli 'Claude'")
         );
+        let line = v["statusLine"]["command"].as_str().unwrap();
+        assert!(line.starts_with(r"'/home/o'\''neil/bin/taskman' statusline --status "), "{line}");
         assert!(
             codex_config(Path::new("/a b/taskman"), &eng_52(Cli::Codex))[0]
                 .contains(r#"command="'/a b/taskman' hook idle --status '"#)
@@ -1836,7 +1893,8 @@ mod tests {
     fn every_hook_is_told_of_its_session_on_its_command_line() {
         let session = eng_52(Cli::Claude);
         assert_eq!(session.words(), format!("{TOLD} --cli 'Claude'"));
-        let json = settings_json(Path::new("/opt/taskman"), &Guarded::default(), &session);
+        let line = Line::with(Own::Leave);
+        let json = settings_json(Path::new("/opt/taskman"), &Guarded::default(), &session, &line);
         let v: Value = serde_json::from_str(&json).unwrap();
         let hooks = [
             ("SessionStart", "idle"),
@@ -2003,6 +2061,102 @@ mod tests {
         // for the repository its `.git` file names.
         let other = head(None, &wt);
         assert!(other.is_some() && other != Some(made), "{other:?}");
+    }
+
+    #[test]
+    fn the_status_line_leaves_the_users_own_as_it_is() {
+        let line = |own: Own| {
+            let json = settings_json(
+                Path::new("/opt/taskman"),
+                &Guarded::default(),
+                &eng_52(Cli::Claude),
+                &Line::with(own),
+            );
+            serde_json::from_str::<Value>(&json).unwrap()["statusLine"].clone()
+        };
+        // Every path the command decides by is on its command line, fixed at the session's start.
+        let command = "'/opt/taskman' statusline --status '/state/taskman/status/acme-1f/ENG-52.json' \
+                       --user '/home/tester/.claude/settings.json' --project '/src/acme'";
+        // None of theirs: taskman's alone, on a timer, as a session's limits move while its
+        // own turn waits on subagents and nothing else runs a status line then.
+        assert_eq!(
+            line(Own::Quiet),
+            json!({ "type": "command", "command": command, "refreshInterval": 30 })
+        );
+        // Theirs runs each time: only the two keys that make it run, so Claude Code's merge
+        // keeps their padding and their timer, or none.
+        assert_eq!(
+            line(Own::Run("~/bin/line.sh".into())),
+            json!({ "type": "command", "command": command })
+        );
+        // Where Claude Code picks the line, the settings say nothing of one.
+        assert_eq!(line(Own::Leave), Value::Null);
+    }
+
+    /// A rollout file of Codex's, in its sessions folder (the tests' own: `Cli::home`), holding
+    /// `text`.
+    fn rollout(name: &str, text: &str) -> PathBuf {
+        let path = Cli::Codex.home().join("sessions/2026/10/09").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn codex_limits_are_saved_from_the_end_of_its_rollout_file() {
+        let dir = crate::store::scratch::dir().join("hook-limits");
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("ENG-52.json");
+        let week = std::fs::read_to_string("tests/fixtures/limits/codex-week.jsonl").unwrap();
+        let path = rollout("rollout-2026-10-09T10-33-01-01a120c3.jsonl", &week);
+        let at = |event: &str| json!({ "hook_event_name": event, "transcript_path": path });
+        let saved = || limits::read(&limits::file(&status));
+        // Only for a CLI that keeps its limits there, and only when the hook knows which it is.
+        save_limits(&status, Some(Cli::Claude), &at("PostToolUse"));
+        save_limits(&status, None, &at("PostToolUse"));
+        assert_eq!(saved(), None);
+        // Only at a hook that can follow a model response.
+        for event in ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", ""] {
+            save_limits(&status, Some(Cli::Codex), &at(event));
+            assert_eq!(saved(), None, "{event}");
+        }
+        save_limits(&status, Some(Cli::Codex), &at("Stop"));
+        let reading = saved().unwrap();
+        assert_eq!((reading.cli.as_str(), reading.windows[0].used), ("Codex", 5.0));
+        std::fs::remove_file(limits::file(&status)).unwrap();
+        save_limits(&status, Some(Cli::Codex), &at("PostToolUse"));
+        assert_eq!(saved(), Some(reading.clone()));
+        // A file with no limits, a missing one and no path at all leave the reading as it was.
+        std::fs::write(&path, "{}\n").unwrap();
+        let gone =
+            json!({ "hook_event_name": "Stop", "transcript_path": path.with_file_name("gone") });
+        for input in [at("Stop"), gone, json!({ "hook_event_name": "Stop" })] {
+            save_limits(&status, Some(Cli::Codex), &input);
+            assert_eq!(saved(), Some(reading.clone()));
+        }
+    }
+
+    #[test]
+    fn codex_limits_are_read_only_from_its_own_folder_and_further_back_when_needed() {
+        let dir = crate::store::scratch::dir().join("hook-limits-where");
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("ENG-61.json");
+        let week = std::fs::read_to_string("tests/fixtures/limits/codex-week.jsonl").unwrap();
+        let saved = || limits::read(&limits::file(&status));
+        // The same file outside Codex's sessions folder is never read, with that folder there.
+        rollout("rollout-other.jsonl", "");
+        let outside = dir.join("rollout-elsewhere.jsonl");
+        std::fs::write(&outside, &week).unwrap();
+        let input = json!({ "hook_event_name": "Stop", "transcript_path": outside });
+        save_limits(&status, Some(Cli::Codex), &input);
+        assert_eq!(saved(), None);
+        // A tool's long output after the last limits: they're found further back.
+        let output = json!({ "timestamp": "2026-10-09T10:34:00.000Z", "type": "response_item",
+            "payload": { "type": "function_call_output", "output": "x".repeat(200_000) } });
+        let path = rollout("rollout-long.jsonl", &format!("{week}{output}\n"));
+        let input = json!({ "hook_event_name": "Stop", "transcript_path": path });
+        save_limits(&status, Some(Cli::Codex), &input);
+        assert_eq!(saved().map(|r| r.windows[0].used), Some(5.0));
     }
 
     #[test]

@@ -50,6 +50,9 @@ pub struct TicketView {
     /// Modification times of the hook's "Claude touched Jira / GitHub" signal files.
     pub(super) jira_signal: Option<SystemTime>,
     pub(super) gh_signal: Option<SystemTime>,
+    /// When its session's reading of the account's usage limits was last written, as last read
+    /// (`limits::file`).
+    pub(super) limits_stamp: Option<SystemTime>,
     /// A Local files ticket's file and its modification time when last read; the panel rereads
     /// it when either changes.
     pub local_file: Option<(PathBuf, Option<SystemTime>)>,
@@ -148,6 +151,7 @@ impl TicketView {
             gh_scroll: 0,
             jira_signal: None,
             gh_signal: None,
+            limits_stamp: None,
             local_file: None,
             creating: false,
             creation: None,

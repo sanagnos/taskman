@@ -21,6 +21,7 @@ mod hook;
 mod jira;
 mod keychain;
 mod keys;
+mod limits;
 mod linear;
 mod links;
 mod local;
@@ -38,6 +39,7 @@ mod session_ids;
 mod stack;
 mod status;
 mod status_file;
+mod statusline;
 mod store;
 mod term;
 mod theme;
@@ -343,8 +345,8 @@ fn main() -> anyhow::Result<()> {
         eprintln!("taskman: arguments must be valid UTF-8");
         std::process::exit(2);
     };
-    // Hints in every command name the prefix; a hook prints none and runs often.
-    if args.get(1).is_none_or(|a| a != "hook")
+    // Hints in every command name the prefix; a hook and a status line print none and run often.
+    if args.get(1).is_none_or(|a| a != "hook" && a != "statusline")
         && let Ok(config) = store::load_config()
     {
         keys::set_prefix(config.prefix);
@@ -377,6 +379,10 @@ fn main() -> anyhow::Result<()> {
             hook::run(state, args.get(3..).unwrap_or(&[]));
             return Ok(());
         }
+        // Run by Claude Code as a session's status line (`hook::settings_json`). No signal
+        // handler: Claude Code ends a run with SIGTERM, and what this has become by then is the
+        // user's own command.
+        Some("statusline") => std::process::exit(statusline::run(&args[2..])),
         Some("-V" | "--version") => {
             cli::out!("taskman {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
