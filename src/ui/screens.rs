@@ -1259,6 +1259,23 @@ fn first_run_without_a_site_at_60x20() {
 }
 
 /// Settings → General at 80x24, on its last field: scrolled to it, with the fields above counted.
+/// Settings → General scrolled to the cap on what Claude sessions cost, with $215 of $500 spent.
+#[test]
+fn settings_general_spending_cap() {
+    let mut app = spend_app(acme_app(), 215);
+    // Whatever day the test runs on, the form shows the same one.
+    app.config.claude_cap_day = 1;
+    let now = crate::util::now();
+    let period = crate::spend::Period::at(now, 1).unwrap();
+    app.spend.correct(&period, 215_000_000);
+    app.open_settings(SettingsItem::General, true);
+    for _ in 0..9 {
+        app.on_key(key(KeyCode::Down));
+        draw(&mut app, 100, 34);
+    }
+    assert_snapshot!(draw(&mut app, 100, 34));
+}
+
 #[test]
 fn settings_general_at_80x24() {
     let mut app = acme_app();
@@ -1674,6 +1691,56 @@ fn footer_usage_limits_of_both_clis_at_160_columns() {
         "{screen}"
     );
     assert_snapshot!(screen);
+}
+
+/// `app` with a cap of $500 a month on what Claude sessions cost and `dollars` of it spent, as a
+/// session's record says: the reset two weeks off, so it draws the same on any day.
+fn spend_app(mut app: crate::app::App, dollars: u64) -> crate::app::App {
+    let now = crate::util::now();
+    app.config.claude_cap_usd = Some(500.0);
+    app.config.claude_cap_day = crate::spend::day_away(now);
+    let mut record = crate::spend::Ledger::default();
+    let counter = crate::spend::key("41-7", "conversation");
+    record.note(&counter, now - 60, 0);
+    record.note(&counter, now - 60, dollars * 1_000_000);
+    app.spend.fold(&record);
+    app
+}
+
+/// A login that reports no usage limits, with a cap set: the month's spend as a share of it,
+/// marked as an estimate, where the limits would be.
+#[test]
+fn footer_spend_against_a_cap_at_160_columns() {
+    let mut app = spend_app(acme_app(), 215);
+    let screen = draw(&mut app, 160, 40);
+    assert!(footer(&screen).contains(" help   "), "{screen}");
+    assert!(footer(&screen).contains("   Claude: ~43%   ▲ 2 need you"), "{screen}");
+    assert_snapshot!(screen);
+    // Beside Codex's limits, and what a Codex session's "no reading yet" is said beside.
+    let mut app = spend_app(limits_app(&[crate::store::Cli::Codex]), 215);
+    let screen = draw(&mut app, 160, 40);
+    assert!(footer(&screen).contains("   Claude: ~43% · Codex: 5% (2h ago)   ▲"), "{screen}");
+    let mut app = spend_app(acme_app(), 215);
+    select(&mut app, "ENG-61");
+    let screen = draw(&mut app, 160, 40);
+    assert!(footer(&screen).contains("   Claude: ~43% · Codex: no reading yet   ▲"), "{screen}");
+    // Near the cap, when it resets: two weeks off, give or take the clocks changing.
+    let mut app = spend_app(acme_app(), 470);
+    let screen = draw(&mut app, 160, 40);
+    assert!(footer(&screen).contains("   Claude: ~94% (resets in 1"), "{screen}");
+    // With no cap, nothing, whatever was spent.
+    let mut app = spend_app(acme_app(), 215);
+    app.config.claude_cap_usd = None;
+    let screen = draw(&mut app, 160, 40);
+    assert!(!footer(&screen).contains("Claude"), "{screen}");
+}
+
+/// A login that reports limits shows those, with a cap set too.
+#[test]
+fn footer_usage_limits_show_rather_than_the_spend_against_a_cap() {
+    let mut app = spend_app(limits_app(&[crate::store::Cli::Claude]), 215);
+    let screen = draw(&mut app, 160, 40);
+    assert!(footer(&screen).contains("   Claude: 5h 40%, week 25%   ▲ 2 need you"), "{screen}");
 }
 
 /// With a Codex session selected and only Claude's number in, the line says Codex has none, so

@@ -7,7 +7,6 @@
 use super::accounts::{account_defaults, not_saved, offers_file, stored_error, takes_pasted};
 use super::add_form::{NO_WORKTREE, example_key};
 use super::forms::{Check, List};
-use super::poll::remove_status_files;
 use super::sync::Msg;
 use super::{App, Field, Form, FormKind, Mode, Remote, SettingsItem};
 use crate::keychain::{self, Keychain};
@@ -1005,7 +1004,7 @@ impl App {
         for (_, mut tv) in gone {
             tv.stop_session();
             tv.hold = None;
-            remove_status_files(&tv.t);
+            self.remove_files(&tv.t);
             // Its CLI may still be stopping: a quit waits for it.
             self.keep_reaper((tv.t.repo.clone(), tv.t.key.clone()), tv.take_reaper());
         }

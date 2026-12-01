@@ -53,6 +53,9 @@ pub struct TicketView {
     /// When its session's reading of the account's usage limits was last written, as last read
     /// (`limits::file`).
     pub(super) limits_stamp: Option<SystemTime>,
+    /// When its session's record of what its conversations cost was last written, as last read
+    /// (`spend::file`).
+    pub(super) spend_stamp: Option<SystemTime>,
     /// A Local files ticket's file and its modification time when last read; the panel rereads
     /// it when either changes.
     pub local_file: Option<(PathBuf, Option<SystemTime>)>,
@@ -152,6 +155,7 @@ impl TicketView {
             jira_signal: None,
             gh_signal: None,
             limits_stamp: None,
+            spend_stamp: None,
             local_file: None,
             creating: false,
             creation: None,

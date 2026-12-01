@@ -355,6 +355,177 @@ fn a_closed_tickets_reading_still_counts() {
     assert_eq!(limits_line(&app).unwrap(), "Claude: 80%");
 }
 
+// ---- what Claude sessions cost, against a cap (`spend`, `App::estimate`) ------------------------
+
+/// The record of what `key`'s session cost.
+fn spend_record(app: &App, key: &str) -> std::path::PathBuf {
+    let t = &app.tickets[index(app, key)].t;
+    crate::spend::file(&store::status_file(&t.repo, &t.key))
+}
+
+#[test]
+fn the_months_spend_shows_against_a_cap_where_the_login_reports_no_limits() {
+    let mut app = acme_app();
+    costs(&app, "ENG-52", "41-1", 0.0);
+    costs(&app, "ENG-52", "41-1", 150.0);
+    app.poll_status();
+    // With no cap nothing shows, as before; the cost is counted all the same.
+    assert_eq!(usage(&app), None);
+    cap(&mut app, 500.0);
+    assert_eq!(usage(&app).unwrap(), "Claude: ~30%");
+    // Another session's cost adds to it, and the footer is drawn again for it.
+    costs(&app, "ENG-70", "41-2", 0.0);
+    costs(&app, "ENG-70", "41-2", 65.0);
+    app.dirty.store(false, Ordering::Relaxed);
+    app.poll_status();
+    assert!(app.dirty.load(Ordering::Relaxed), "the footer changes outside a key");
+    assert_eq!(usage(&app).unwrap(), "Claude: ~43%");
+    // A record read again counts nothing twice.
+    let record = spend_record(&app, "ENG-70");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&record).unwrap().set_modified(later).unwrap();
+    app.dirty.store(false, Ordering::Relaxed);
+    app.poll_status();
+    assert!(!app.dirty.load(Ordering::Relaxed));
+    assert_eq!(usage(&app).unwrap(), "Claude: ~43%");
+    // The session started again and resumed its conversation: Claude Code restores the cost it
+    // had, which isn't spent again. Only what it adds from there counts.
+    costs(&app, "ENG-52", "41-3", 150.0);
+    app.poll_status();
+    assert_eq!(usage(&app).unwrap(), "Claude: ~43%");
+    costs(&app, "ENG-52", "41-3", 185.0);
+    app.poll_status();
+    assert_eq!(usage(&app).unwrap(), "Claude: ~50%");
+    // Killed and started again, its cost came back at zero: what it had spent stays counted.
+    costs(&app, "ENG-52", "41-4", 0.0);
+    costs(&app, "ENG-52", "41-4", 25.0);
+    app.poll_status();
+    assert_eq!(usage(&app).unwrap(), "Claude: ~55%");
+    // Near the cap, when it resets shows.
+    costs(&app, "ENG-70", "41-2", 245.0);
+    app.poll_status();
+    let near = usage(&app).unwrap();
+    assert!(near.starts_with("Claude: ~91% (resets in 1") && near.ends_with(')'), "{near}");
+    // A Codex session selected: the estimate is Claude's, and Codex has no reading.
+    app.sel = index(&app, "ENG-61");
+    assert!(usage(&app).unwrap().ends_with(" · Codex: no reading yet"));
+    // A login that reports limits shows those, cap or no cap.
+    reads(&app, "ENG-52", Cli::Claude, 24.0, 30);
+    app.poll_status();
+    assert_eq!(usage(&app).unwrap(), "Claude: 24% · Codex: no reading yet");
+    // Nothing is saved for any of it: the records are read again at each start.
+    assert_eq!(spend_file(), "");
+}
+
+#[test]
+fn a_closed_tickets_cost_stays_counted_and_is_saved_before_its_record_goes() {
+    let (mut app, _) = at_eng_52();
+    cap(&mut app, 500.0);
+    costs(&app, "ENG-52", "41-1", 0.0);
+    costs(&app, "ENG-52", "41-1", 80.0);
+    app.poll_status();
+    assert_eq!(usage(&app).unwrap(), "Claude: ~16%");
+    // More since the poll last read it: closing reads the record itself.
+    costs(&app, "ENG-52", "41-1", 100.0);
+    let record = spend_record(&app, "ENG-52");
+    prefix(&mut app, KeyCode::Char('x'));
+    app.on_key(key(KeyCode::Enter));
+    assert!(!app.tickets.iter().any(|tv| tv.t.key == "ENG-52"));
+    assert!(!record.exists());
+    assert_eq!(usage(&app).unwrap(), "Claude: ~20%");
+    // Its session's last status line run, as it stopped, wrote the record again after that.
+    crate::spend::save(
+        &record.with_extension("json"),
+        "41-1",
+        "conversation",
+        110_000_000,
+        crate::util::now(),
+    )
+    .unwrap();
+    // A taskman started after it reads the saved ledger, and the record no ticket owns.
+    let mut next = crate::app::test_support::offline(saved());
+    cap(&mut next, 500.0);
+    assert_eq!(usage(&next).unwrap(), "Claude: ~0%");
+    next.load_spend();
+    assert_eq!(usage(&next).unwrap(), "Claude: ~22%");
+    assert!(!record.exists(), "merged, saved and removed");
+    // And the one after that has it from the saved ledger alone.
+    let mut third = crate::app::test_support::offline(saved());
+    cap(&mut third, 500.0);
+    third.load_spend();
+    assert_eq!(usage(&third).unwrap(), "Claude: ~22%");
+    // Every other session's record is still its own, and read by the poll.
+    costs(&third, "ENG-70", "41-2", 0.0);
+    costs(&third, "ENG-70", "41-2", 40.0);
+    third.poll_status();
+    assert_eq!(usage(&third).unwrap(), "Claude: ~30%");
+    assert!(spend_record(&third, "ENG-70").exists());
+}
+
+#[test]
+fn a_saved_ledger_this_build_cannot_read_is_said_and_never_written_over() {
+    let path = store::state_dir().join("spend.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let newer = r#"{"format":2,"counters":{"later":"shape"}}"#;
+    std::fs::write(&path, newer).unwrap();
+    let (mut app, _) = at_eng_52();
+    cap(&mut app, 500.0);
+    app.load_spend();
+    let said = toast(&app).unwrap().to_string();
+    assert!(said.starts_with("Couldn't read ") && said.contains("spend.json"), "{said}");
+    assert!(said.contains("format 2"), "{said}");
+    // The sessions' records still count.
+    costs(&app, "ENG-52", "41-1", 0.0);
+    costs(&app, "ENG-52", "41-1", 100.0);
+    app.poll_status();
+    assert_eq!(usage(&app).unwrap(), "Claude: ~20%");
+    // A ticket closed meanwhile keeps its record, for the taskman that can save it.
+    let record = spend_record(&app, "ENG-52");
+    prefix(&mut app, KeyCode::Char('x'));
+    app.on_key(key(KeyCode::Enter));
+    assert!(!app.tickets.iter().any(|tv| tv.t.key == "ENG-52"));
+    assert!(record.exists());
+    assert_eq!(spend_file(), newer);
+    assert_eq!(usage(&app).unwrap(), "Claude: ~20%");
+    // Said once, at the start: closing didn't say it again.
+    assert!(!toast(&app).is_some_and(|t| t.contains("spend.json")), "{:?}", toast(&app));
+    // That taskman finds it at its start, as a record no ticket owns.
+    std::fs::remove_file(&path).unwrap();
+    let mut next = crate::app::test_support::offline(saved());
+    cap(&mut next, 500.0);
+    next.load_spend();
+    assert_eq!(usage(&next).unwrap(), "Claude: ~20%");
+    assert!(!record.exists());
+    assert!(spend_file().contains(r#""format":1"#));
+}
+
+#[test]
+fn a_ledger_that_cannot_be_saved_leaves_a_closed_tickets_record_where_it_is() {
+    let (mut app, _) = at_eng_52();
+    cap(&mut app, 500.0);
+    costs(&app, "ENG-52", "41-1", 0.0);
+    costs(&app, "ENG-52", "41-1", 100.0);
+    let record = spend_record(&app, "ENG-52");
+    // A folder where the ledger goes: it can't be written.
+    let path = store::state_dir().join("spend.json");
+    std::fs::create_dir_all(path.join("in-the-way")).unwrap();
+    prefix(&mut app, KeyCode::Char('x'));
+    app.on_key(key(KeyCode::Enter));
+    // The ticket closes all the same, its cost counted, and the toast says what wasn't saved.
+    assert!(!app.tickets.iter().any(|tv| tv.t.key == "ENG-52"));
+    assert_eq!(usage(&app).unwrap(), "Claude: ~20%");
+    let said = toast(&app).unwrap().to_string();
+    assert!(said.starts_with("Couldn't save ") && said.contains("spend.json"), "{said}");
+    assert!(record.exists(), "the record stays until the ledger has it");
+    // Once it can be, the next start merges the record, saves and removes it.
+    std::fs::remove_dir_all(&path).unwrap();
+    let mut next = crate::app::test_support::offline(saved());
+    cap(&mut next, 500.0);
+    next.load_spend();
+    assert_eq!(usage(&next).unwrap(), "Claude: ~20%");
+    assert!(!record.exists() && spend_file().contains(r#""counters""#));
+}
+
 #[test]
 fn two_projects_tickets_with_one_key_have_a_reading_each() {
     // ENG-52 in acme, and an ENG-52 in notes, after it in the list.

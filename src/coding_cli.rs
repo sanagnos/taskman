@@ -223,7 +223,12 @@ impl Cli {
     pub fn hooks(self, exe: &Path, session: &hook::Session) -> Vec<String> {
         match self {
             Cli::Claude => {
-                let line = statusline::Line::at_start(session.cwd, session.repo, session.status);
+                let line = statusline::Line::at_start(
+                    session.cwd,
+                    session.repo,
+                    session.status,
+                    session.launch,
+                );
                 vec![hook::settings_json(exe, &hook::Guarded::current(), session, &line)]
             }
             Cli::Codex => hook::codex_config(exe, session),
@@ -237,6 +242,16 @@ impl Cli {
         match self {
             Cli::Claude => limits::parse_claude(text, now),
             Cli::Codex => limits::parse_codex(text),
+        }
+    }
+
+    /// Whether it says what a session has cost, which taskman counts into the month's spend
+    /// (`spend`): Claude Code's status line input has `cost.total_cost_usd`. Codex reports
+    /// tokens, not a cost.
+    pub fn reports_cost(self) -> bool {
+        match self {
+            Cli::Claude => true,
+            Cli::Codex => false,
         }
     }
 
@@ -643,7 +658,7 @@ mod tests {
             cli,
         };
         let claude = Cli::Claude.hooks(exe, &session(Cli::Claude));
-        let line = statusline::Line::at_start(cwd, repo, status);
+        let line = statusline::Line::at_start(cwd, repo, status, "41-7");
         assert_eq!(line.own, statusline::Own::Quiet);
         let guarded = hook::Guarded::current();
         assert_eq!(claude, [hook::settings_json(exe, &guarded, &session(Cli::Claude), &line)]);

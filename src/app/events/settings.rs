@@ -77,6 +77,134 @@ fn settings_save_the_scrollback() {
     assert_eq!(app.config.scrollback, 5_000);
 }
 
+/// The cap on what Claude sessions cost in a month: an amount, the day it resets, and what's spent
+/// so far, which the user corrects from `/usage`.
+#[test]
+fn settings_take_a_spending_cap_and_the_day_it_resets() {
+    let mut app = acme_app();
+    let general = |app: &mut App| {
+        app.open_settings(SettingsItem::General, false);
+        app.on_key(key(KeyCode::Enter));
+    };
+    general(&mut app);
+    assert_eq!(field(&app, "Monthly cap ($)"), "");
+    assert_eq!(field(&app, "Resets on day"), "1");
+    assert_eq!(field(&app, "Spent so far ($)"), "0.00");
+    // An amount that isn't one changes nothing, and says what one is.
+    for odd in ["five hundred", "1,200", "0", "-5", "12.345"] {
+        fill(&mut app, "Monthly cap ($)", odd);
+        submit(&mut app);
+        let error = form_error(&app).unwrap();
+        assert!(error.starts_with("The cap is an amount in dollars above zero"), "{odd}: {error}");
+        assert_eq!((app.config.claude_cap_usd, config_file().as_str()), (None, ""), "{odd}");
+    }
+    fill(&mut app, "Monthly cap ($)", "$499.50");
+    for odd in ["0", "32", "first", ""] {
+        fill(&mut app, "Resets on day", odd);
+        submit(&mut app);
+        assert_eq!(form_error(&app).unwrap(), "The reset day is a day of the month, 1 to 31");
+        assert_eq!(app.config.claude_cap_usd, None, "nothing is saved when something is wrong");
+    }
+    fill(&mut app, "Resets on day", "31");
+    submit(&mut app);
+    assert_eq!(toast(&app), Some("Saved"));
+    assert_eq!((app.config.claude_cap_usd, app.config.claude_cap_day), (Some(499.5), 31));
+    let saved = store::load_config().unwrap();
+    assert_eq!((saved.claude_cap(), saved.claude_cap_day), (Some(499_500_000), 31));
+    // The form shows them again, the cap as it was typed.
+    assert_eq!(field(&app, "Monthly cap ($)"), "499.50");
+    assert_eq!(field(&app, "Resets on day"), "31");
+    // Emptied, there's no cap; the first of the month isn't written, being what's assumed.
+    general(&mut app);
+    fill(&mut app, "Monthly cap ($)", "");
+    fill(&mut app, "Resets on day", "1");
+    submit(&mut app);
+    assert_eq!(app.config.claude_cap(), None);
+    assert!(!config_file().contains("claude_cap"), "{}", config_file());
+    // A whole amount shows without its cents.
+    general(&mut app);
+    fill(&mut app, "Monthly cap ($)", "500");
+    submit(&mut app);
+    assert_eq!(field(&app, "Monthly cap ($)"), "500");
+    assert!(config_file().contains(r#""claude_cap_usd": 500.0"#), "{}", config_file());
+    // None of that touched the ledger.
+    assert_eq!(spend_file(), "");
+}
+
+#[test]
+fn settings_correct_what_is_spent_so_far_and_taskman_counts_on_from_it() {
+    let mut app = acme_app();
+    cap(&mut app, 500.0);
+    // Another reset day, as far from today as the first.
+    let day = app.config.claude_cap_day;
+    let other = crate::spend::day_away(crate::util::now() + 86_400);
+    costs(&app, "ENG-52", "41-1", 0.0);
+    costs(&app, "ENG-52", "41-1", 100.0);
+    app.poll_status();
+    assert_eq!(usage(&app).unwrap(), "Claude: ~20%");
+    let general = |app: &mut App| {
+        app.open_settings(SettingsItem::General, false);
+        app.on_key(key(KeyCode::Enter));
+    };
+    // The field opens with taskman's own count, and saving the form as it is corrects nothing.
+    general(&mut app);
+    assert_eq!(field(&app, "Spent so far ($)"), "100.00");
+    submit(&mut app);
+    assert_eq!((toast(&app), spend_file().as_str()), (Some("Saved"), ""));
+    // What `/usage` says: more than taskman saw, as some was spent outside it.
+    general(&mut app);
+    fill(&mut app, "Spent so far ($)", "one eighty");
+    submit(&mut app);
+    assert!(form_error(&app).unwrap().starts_with("Spent so far is an amount in dollars"));
+    assert_eq!(usage(&app).unwrap(), "Claude: ~20%");
+    fill(&mut app, "Spent so far ($)", "180");
+    submit(&mut app);
+    assert_eq!(toast(&app), Some("Saved"));
+    assert_eq!(usage(&app).unwrap(), "Claude: ~36%");
+    assert_eq!(field(&app, "Spent so far ($)"), "180.00");
+    assert!(spend_file().contains(r#""correction""#), "{}", spend_file());
+    // It counts on from there.
+    costs(&app, "ENG-52", "41-1", 110.0);
+    app.poll_status();
+    assert_eq!(usage(&app).unwrap(), "Claude: ~38%");
+    // A taskman started after it has the correction too.
+    let mut next = crate::app::test_support::offline(crate::app::test_support::acme());
+    cap(&mut next, 500.0);
+    next.load_spend();
+    next.poll_status();
+    assert_eq!(usage(&next).unwrap(), "Claude: ~38%");
+    // Emptied, taskman's own count shows again.
+    general(&mut app);
+    assert_eq!(field(&app, "Spent so far ($)"), "190.00");
+    fill(&mut app, "Spent so far ($)", "");
+    submit(&mut app);
+    assert_eq!(usage(&app).unwrap(), "Claude: ~22%");
+    assert_eq!(field(&app, "Spent so far ($)"), "110.00");
+    assert!(!spend_file().contains(r#""correction""#), "{}", spend_file());
+    // Less than taskman counted, as when a session's cost is at list prices and the bill isn't.
+    general(&mut app);
+    fill(&mut app, "Spent so far ($)", "$55.5");
+    submit(&mut app);
+    assert_eq!(usage(&app).unwrap(), "Claude: ~11.1%");
+    // Another reset day is another period: the correction was of the old one, and goes.
+    general(&mut app);
+    fill(&mut app, "Resets on day", &other.to_string());
+    submit(&mut app);
+    assert_eq!(app.config.claude_cap_day, other);
+    assert!(!spend_file().contains(r#""correction""#), "{}", spend_file());
+    // Back on the day it was, the count is taskman's own again.
+    general(&mut app);
+    fill(&mut app, "Resets on day", &day.to_string());
+    submit(&mut app);
+    assert_eq!(usage(&app).unwrap(), "Claude: ~22%");
+    // A day and a correction changed together: the correction is of the new period.
+    general(&mut app);
+    fill(&mut app, "Resets on day", &other.to_string());
+    fill(&mut app, "Spent so far ($)", "250");
+    submit(&mut app);
+    assert_eq!(usage(&app).unwrap(), "Claude: ~50%");
+}
+
 /// A number set by hand in the config file is kept, and offered among the presets.
 #[test]
 fn settings_keep_a_scrollback_set_by_hand() {

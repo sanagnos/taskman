@@ -23,7 +23,7 @@ use crate::selection::{self, Panel, Selection};
 use crate::store::{self, Config, Project, Saved, Ticket, UiPrefs};
 use crate::tracker::{self, Access};
 use crate::ui::{self, Areas};
-use crate::{add, github, links, resume, theme, update, worktree};
+use crate::{add, github, links, resume, spend, theme, update, worktree};
 use launch::link_bin;
 use poll::take_leftover_status;
 use ratatui::layout::{Position, Rect};
@@ -237,6 +237,10 @@ pub struct App {
     /// Every reading of the accounts' usage limits the poll has read, merged window by window
     /// into one fact per window for each CLI (`poll_status`), which the footer shows.
     pub limits: crate::limits::Facts,
+    /// What Claude sessions cost, from every session's record the poll has read and the ledger
+    /// saved at earlier runs (`spend::Total`): the footer shows it against a cap, where one is
+    /// set and the login reports no limits (`estimate`).
+    pub spend: crate::spend::Total,
     pub quit: bool,
     /// A file to open in the user's editor; the event loop hands it the terminal meanwhile.
     pub edit: Option<PathBuf>,
@@ -334,7 +338,7 @@ pub struct App {
     fetches: u64,
     pub updater: update::Updater,
     /// Why tickets.json and config.json couldn't be saved last time, if they couldn't.
-    save_errors: [Option<String>; 2],
+    save_errors: [Option<String>; 3],
     /// The last form check's id.
     checks: u64,
     /// The OS keychain the account form can save a token to, once found (`Keychain::probe`); None
@@ -369,6 +373,7 @@ impl App {
             },
         );
         let mut app = Self::from_saved(exe, saved, config, update::Updater::new(exe), wake);
+        app.load_spend();
         app.bin_dir = link_bin(exe);
         app.rebuild_clients();
         app.probe_keychain();
@@ -413,6 +418,7 @@ impl App {
             toast: None,
             toast_log: Default::default(),
             limits: Default::default(),
+            spend: Default::default(),
             quit: false,
             edit: None,
             bell: false,
@@ -502,6 +508,75 @@ impl App {
         self.save_errors[1] =
             store::save_config(&self.config).err().map(|e| unsaved(&store::config_path(), &e));
         self.show_save_error();
+    }
+
+    /// Reads the ledger of what Claude sessions cost that earlier runs saved (`spend::Total`),
+    /// and merges into it the records no ticket owns: one a session wrote as it stopped, after
+    /// its ticket's files had gone, or one left where the ledger couldn't be saved. A saved
+    /// ledger this build can't read is said once and left as it is.
+    pub(crate) fn load_spend(&mut self) {
+        self.spend = spend::Total::load();
+        if let Some(why) = self.spend.unreadable() {
+            self.error(why.to_string());
+        }
+        let record = |tv: &TicketView| spend::file(&store::status_file(&tv.t.repo, &tv.t.key));
+        let owned = self.tickets.iter().map(record).collect();
+        self.keep_spend(&spend::strays(&store::status_dir(), &owned));
+    }
+
+    /// Saves the ledger of what Claude sessions cost; a failure is toasted as a failed save of
+    /// the state is. False when it isn't saved: also for a saved ledger this build couldn't
+    /// read, which is left as it is and was said once, at the start (`load_spend`), rather than
+    /// with every save from then on.
+    fn save_spend(&mut self) -> bool {
+        if self.spend.unreadable().is_some() {
+            return false;
+        }
+        let res = self.spend.save(crate::util::now());
+        let saved = res.is_ok();
+        self.save_errors[2] = res.err();
+        self.show_save_error();
+        saved
+    }
+
+    /// Merges the session records at `paths` into the ledger, saves it and removes them, so
+    /// what a ticket's sessions cost stays counted when its files go. Where the ledger can't be
+    /// saved the records stay, for the next start to find (`load_spend`): merging one twice
+    /// counts nothing twice.
+    fn keep_spend(&mut self, paths: &[PathBuf]) {
+        let mut any = false;
+        for record in paths.iter().filter_map(|path| spend::read(path)) {
+            self.spend.fold(&record);
+            any = true;
+        }
+        if !any || self.save_spend() {
+            for path in paths {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Removes a closed ticket's files (`poll::remove_status_files`), what its sessions cost
+    /// kept in the saved ledger first.
+    pub(super) fn remove_files(&mut self, t: &Ticket) {
+        self.keep_spend(&[spend::file(&store::status_file(&t.repo, &t.key))]);
+        poll::remove_status_files(t);
+    }
+
+    /// The month's spend as a share of the cap the user set, at `now`: None with no cap, which
+    /// is how it starts. For the one CLI that says what a session cost (`Cli::reports_cost`).
+    pub fn estimate(&self, now: i64) -> Option<spend::Estimate> {
+        let cli = store::Cli::ALL.into_iter().find(|cli| cli.reports_cost())?;
+        let cap = self.config.claude_cap()?;
+        let period = spend::Period::at(now, self.config.claude_cap_day)?;
+        Some(self.spend.estimate(cli, cap, &period))
+    }
+
+    /// The footer's usage line at `now`, in `room` columns: each CLI's limits, or for a login
+    /// with none and a cap set, the estimate of its spend (`limits::Facts::line_with`).
+    pub fn usage_line(&self, now: i64, room: usize) -> Option<String> {
+        let selected = self.selected().map(|tv| tv.t.cli);
+        self.limits.line_with(now, room, selected, self.estimate(now).as_ref())
     }
 
     /// Toasts a failed save, and keeps toasting it until a save works: later toasts would hide a

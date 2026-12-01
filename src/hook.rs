@@ -239,7 +239,7 @@ pub(crate) fn shell_quote(p: &Path) -> String {
 }
 
 /// `s` as one shell word.
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -2071,7 +2071,8 @@ mod tests {
         };
         // Every path the command decides by is on its command line, fixed at the session's start.
         let command = "'/opt/taskman' statusline --status '/state/taskman/status/acme-1f/ENG-52.json' \
-                       --user '/home/tester/.claude/settings.json' --project '/src/acme'";
+                       --launch '41-7' --user '/home/tester/.claude/settings.json' \
+                       --project '/src/acme'";
         // None of theirs: taskman's alone, on a timer, as a session's limits move while its
         // own turn waits on subagents and nothing else runs a status line then.
         assert_eq!(

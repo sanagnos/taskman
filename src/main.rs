@@ -36,6 +36,7 @@ mod resume;
 mod selection;
 mod session;
 mod session_ids;
+mod spend;
 mod stack;
 mod status;
 mod status_file;
