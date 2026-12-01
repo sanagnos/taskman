@@ -335,8 +335,10 @@ pub struct Fact {
     /// retires the fact by age, while `at` is from a clock since put back (`FUTURE`). It's one
     /// value, so after a clock step the line can show `(age unknown)`, or an age too young by the
     /// step, until the next correctly dated reading. Which readings count depends on the clock
-    /// when each was merged, so after a clock step the age label and when the fact expires, never
-    /// the number, can depend on the order.
+    /// when each was merged, so after a clock step, until the clock has passed every reading's
+    /// date, the age label and when the fact expires can depend on the order, and with when it
+    /// expires, whether a reading with no reset time shows in its place (see "Usage limits" in
+    /// docs/design.md). After that it's unused, and the number is the same whatever the order.
     pub dated: Option<i64>,
 }
 
