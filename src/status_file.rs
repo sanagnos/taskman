@@ -157,8 +157,10 @@ pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-/// A new name beside `path` for a file written whole: the process's, and its own for each write,
-/// so two writes of one process at once (the TUI and its threads) can't share it.
+/// A new name beside `path` for a file written whole. The process id keeps apart the writers that
+/// can write one file at once: the TUI and a session's hook or status line, or two hooks. The
+/// count keeps two writes of one process apart too, which none makes today: the TUI writes these
+/// files on its UI thread only.
 fn temp_beside(path: &Path) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
