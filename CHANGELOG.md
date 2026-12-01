@@ -2,6 +2,10 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.47 - 2026-12-01
+
+- The footer's usage line names each CLI and is shorter: `Claude: 25% · Codex: 14%`, with a limit's reset shown once it's at 90% or more. With a session selected whose CLI hasn't reported yet, it says so (`Codex: no reading yet`) rather than leave the other CLI's number to be read as this session's, and a resumed Codex session shows its last reading, with its age, before its first turn.
+
 ## 0.1.46 - 2026-12-01
 
 - The footer shows how much of your subscription's usage limits is used and when each resets, as Claude Code and Codex report it: `week 25% used, resets in 2d 4h`, with the five-hour limit where your plan has one, each CLI's account named when sessions run on both, and the reading's age once it's over 15 minutes old. A status line of your own still shows in Claude sessions: taskman's saves the limits, then runs yours. In a project whose settings mention a status line, taskman leaves Claude Code's alone and those sessions report no limits; see "Usage limits" in the guide.
