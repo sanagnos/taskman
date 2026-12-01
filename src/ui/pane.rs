@@ -647,7 +647,11 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         let after = if right.is_some() { LIMITS_GAP } else { 1 };
         let limits = app
             .limits
-            .line(crate::util::now(), cols.saturating_sub(taken + LIMITS_GAP + after))
+            .line(
+                crate::util::now(),
+                cols.saturating_sub(taken + LIMITS_GAP + after),
+                app.selected().map(|tv| tv.t.cli),
+            )
             .map(|l| format!("{l}{}", " ".repeat(after)));
         let shown =
             right.as_ref().map_or(0, |r| width(r)) + limits.as_ref().map_or(0, |l| width(l));

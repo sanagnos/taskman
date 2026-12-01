@@ -471,7 +471,8 @@ impl App {
         // change that comes with time alone (a reset, a reading growing old) shows with the
         // once-a-second frame, which comes with the status poll after it: up to 1.3 s late.
         let now = crate::util::now();
-        let limits_before = self.limits.line(now, usize::MAX);
+        let selected = self.selected().map(|tv| tv.t.cli);
+        let limits_before = self.limits.line(now, usize::MAX, selected);
         for (i, tv) in self.tickets.iter_mut().enumerate() {
             if let Some(Away::Leaving(at)) = tv.away {
                 if tv.session.as_mut().is_none_or(Session::ended) || at.elapsed() >= HAND_OFF_WAIT {
@@ -647,7 +648,7 @@ impl App {
                 Claim::Conflict { .. } => {}
             }
         }
-        if self.limits.line(now, usize::MAX) != limits_before {
+        if self.limits.line(now, usize::MAX, selected) != limits_before {
             self.dirty.store(true, Ordering::Relaxed);
         }
         changed |= self.poll_local();

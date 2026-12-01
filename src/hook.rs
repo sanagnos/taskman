@@ -418,25 +418,20 @@ pub fn run(state_arg: &str, args: &[String]) {
 }
 
 /// Saves the account's usage limits for a CLI that writes them into the file its hooks name
-/// (`Cli::limits_folder`: Codex's rollout files), beside the status file at `status`. Only the
-/// limits and the token totals of that file's last `token_count` line are taken
-/// (`limits::parse_codex`), never what was said, and a file that holds none leaves the last
-/// reading as it was.
+/// (`Cli::limits_folder`: Codex's rollout files), beside the status file at `status`, as
+/// `limits::last_in` reads them; a file that holds none leaves the last reading as it was.
 ///
 /// Only at a hook that can follow a model response, which is what writes a new line: a tool's
-/// end and the turn's. And only from a regular file inside the CLI's own folder, a little of its
-/// end first: the path is whatever the hook's input says.
+/// end and the turn's; and at a session's start, which Codex was seen to run only as its first
+/// turn begins (the TUI reads a resumed session's file before that, `App::read_limits`). That's
+/// expected to show a conversation switched inside the CLI (`/resume`) a turn sooner; not seen.
 fn save_limits(status: &Path, cli: Option<Cli>, v: &Value) {
-    if !matches!(v["hook_event_name"].as_str(), Some("PostToolUse" | "Stop")) {
+    if !matches!(v["hook_event_name"].as_str(), Some("PostToolUse" | "Stop" | "SessionStart")) {
         return;
     }
     let Some((cli, folder)) = cli.and_then(|c| Some((c, c.limits_folder()?))) else { return };
     let Some(transcript) = v["transcript_path"].as_str().map(Path::new) else { return };
-    let last = [limits::TAIL_FIRST, limits::TAIL]
-        .into_iter()
-        .filter_map(|most| limits::tail(transcript, &folder, most))
-        .find(|tail| tail.contains("token_count"));
-    if let Some(reading) = last.and_then(|tail| cli.limits(&tail, crate::util::now())) {
+    if let Some(reading) = limits::last_in(cli, &folder, transcript) {
         let _ = limits::save(status, reading);
     }
 }
@@ -2115,17 +2110,19 @@ mod tests {
         save_limits(&status, Some(Cli::Claude), &at("PostToolUse"));
         save_limits(&status, None, &at("PostToolUse"));
         assert_eq!(saved(), None);
-        // Only at a hook that can follow a model response.
-        for event in ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", ""] {
+        // Only at a hook that can follow a model response, or at the session's start.
+        for event in ["UserPromptSubmit", "PreToolUse", "PermissionRequest", ""] {
             save_limits(&status, Some(Cli::Codex), &at(event));
             assert_eq!(saved(), None, "{event}");
         }
         save_limits(&status, Some(Cli::Codex), &at("Stop"));
         let reading = saved().unwrap();
         assert_eq!((reading.cli.as_str(), reading.windows[0].used), ("Codex", 5.0));
-        std::fs::remove_file(limits::file(&status)).unwrap();
-        save_limits(&status, Some(Cli::Codex), &at("PostToolUse"));
-        assert_eq!(saved(), Some(reading.clone()));
+        for event in ["PostToolUse", "SessionStart"] {
+            std::fs::remove_file(limits::file(&status)).unwrap();
+            save_limits(&status, Some(Cli::Codex), &at(event));
+            assert_eq!(saved(), Some(reading.clone()), "{event}");
+        }
         // A file with no limits, a missing one and no path at all leave the reading as it was.
         std::fs::write(&path, "{}\n").unwrap();
         let gone =

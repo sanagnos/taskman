@@ -991,3 +991,62 @@ fn a_refused_clipboard_request_is_warned_of_once_a_minute_for_each_reason() {
     assert!(warn_due(&warned, Refused::Read, start + CLIPBOARD_WARN_EVERY));
     assert!(warn_due(&[], Refused::Read, start));
 }
+
+// ---- the usage limits a resumed session's transcript holds (`App::read_limits`) ---------------
+
+/// A Codex rollout file's limits line, written `ago` seconds ago, of a week `used` percent used
+/// and resetting at `resets_at`.
+fn rollout_limits(ago: i64, used: f64, resets_at: i64) -> String {
+    let line = serde_json::json!({ "timestamp": crate::app::test_support::iso(ago),
+        "type": "event_msg", "payload": { "type": "token_count", "info": null,
+        "rate_limits": { "limit_id": "codex",
+            "primary": { "used_percent": used, "window_minutes": 10080, "resets_at": resets_at },
+            "secondary": null } } });
+    format!("{line}\n")
+}
+
+#[test]
+fn a_resumed_codex_session_shows_its_last_reading_before_its_first_turn() {
+    use crate::limits;
+    use crate::store::Cli;
+    let mut app = acme_app();
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-61").unwrap();
+    let path = Cli::Codex.leave_transcript("sid-61");
+    let now = crate::util::now();
+    let week = |used| limits::Window { minutes: 10080, resets_at: Some(now + 86400), used };
+    let claude = limits::Reading {
+        at: now,
+        cli: "Claude".into(),
+        windows: vec![week(28.0)],
+        ..Default::default()
+    };
+    app.limits.fold(&claude, now);
+    let line = |app: &App| app.limits.line(crate::util::now(), 200, Some(Cli::Codex)).unwrap();
+    assert_eq!(line(&app), "Claude: 28% · Codex: no reading yet");
+    // Its last reading is from a week that has since reset: still none.
+    std::fs::write(&path, rollout_limits(3 * 86400, 1.0, now - 60)).unwrap();
+    app.read_limits(i, path.clone());
+    settle(&mut app);
+    assert_eq!(line(&app), "Claude: 28% · Codex: no reading yet");
+    // One of this week, two days and a half old: it shows, with its age, and is saved beside the
+    // session's status file as a hook's reading is.
+    let ago = 2 * 86400 + 43200;
+    std::fs::write(&path, rollout_limits(ago, 1.0, now + 3600)).unwrap();
+    app.read_limits(i, path.clone());
+    settle(&mut app);
+    assert_eq!(line(&app), "Claude: 28% · Codex: 1% (2d ago)");
+    let t = app.tickets[i].t.clone();
+    let file = limits::file(&store::status_file(&t.repo, &t.key));
+    let saved = limits::read(&file).unwrap();
+    assert_eq!(saved.cli, "Codex");
+    assert!((now - ago - saved.at).abs() <= 5, "{} against {}", saved.at, now - ago);
+    // Read for a ticket that closes before the reading comes: it counts, but no file is written
+    // for the ticket that's gone.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&path, rollout_limits(600, 2.0, now + 3600)).unwrap();
+    app.read_limits(i, path);
+    app.tickets.remove(i);
+    settle(&mut app);
+    assert_eq!(line(&app), "Claude: 28% · Codex: 2%");
+    assert!(!file.exists());
+}

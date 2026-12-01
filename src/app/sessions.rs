@@ -7,8 +7,9 @@ use super::{AgentState, App, Away, Gone, Id, Level, Mode};
 use crate::background;
 use crate::session::{self, End, Session};
 use crate::store::{self, Ticket};
-use crate::{keys, resume, untrusted};
+use crate::{keys, limits, resume, untrusted};
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// How long `ctrl+a t` waits for the CLI to quit before stopping it.
@@ -237,7 +238,7 @@ impl App {
         let area = self.areas.claude;
         let name = self.qualified(&self.tickets[i].t);
         let launch = super::launch::launch_id();
-        let (cmd, watch) = self.starting(i, &name, &launch, Instant::now(), woken);
+        let (cmd, watch, resumed) = self.starting(i, &name, &launch, Instant::now(), woken);
         // What the status file says is an earlier start's: at taskman's next start it would pass
         // for the session's latest conversation (`take_leftover_status`).
         let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
@@ -258,6 +259,9 @@ impl App {
                 tv.launch = Some(launch);
                 tv.watch = watch;
                 tv.status.started();
+                if let Some(transcript) = resumed {
+                    self.read_limits(i, transcript);
+                }
             }
             // The pane says why; the toast only points there from another ticket.
             Err(e) => {
@@ -272,6 +276,32 @@ impl App {
                     self.error(msg);
                 }
             }
+        }
+    }
+
+    /// Reads, on a thread, the account's usage limits that `transcript`, the conversation ticket
+    /// `i`'s session has just resumed, last held, for a CLI that writes them there
+    /// (`limits::last_in`): Codex runs no hook until the session's first turn, so its number
+    /// would wait for the user's first prompt. The App merges it and saves it as a hook would
+    /// (`limits_read`).
+    pub(super) fn read_limits(&self, i: usize, transcript: PathBuf) {
+        let t = &self.tickets[i].t;
+        let Some(folder) = t.cli.limits_folder() else { return };
+        let (cli, id, tx) = (t.cli, (t.repo.clone(), t.key.clone()), self.tx.clone());
+        std::thread::spawn(move || {
+            if let Some(reading) = limits::last_in(cli, &folder, &transcript) {
+                let _ = tx.send(Msg::Limits(id, reading));
+            }
+        });
+    }
+
+    /// A reading `read_limits` found: merged into the footer's facts, as the account's, and saved
+    /// beside the status file of its ticket while that's still listed, so a ticket closed
+    /// meanwhile gets no file back.
+    pub(super) fn limits_read(&mut self, id: &Id, reading: limits::Reading) {
+        self.limits.fold(&reading, crate::util::now());
+        if let Some(tv) = self.tickets.iter().find(|tv| tv.t.is(&id.0, &id.1)) {
+            let _ = limits::save(&store::status_file(&tv.t.repo, &tv.t.key), reading);
         }
     }
 

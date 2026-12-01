@@ -460,12 +460,19 @@ impl Cli {
 
     /// Whether it still has the transcript for conversation `sid`, so resuming will work.
     pub fn has_conversation(self, sid: &str) -> bool {
+        self.transcript(sid).is_some()
+    }
+
+    /// Where it keeps the transcript for conversation `sid`, if it still has one. Codex's is the
+    /// rollout file whose end holds its limits (`limits::last_in`).
+    pub fn transcript(self, sid: &str) -> Option<PathBuf> {
         let base = self.home();
         match self {
-            Cli::Claude => {
-                let Ok(dirs) = std::fs::read_dir(base.join("projects")) else { return false };
-                dirs.flatten().any(|d| d.path().join(format!("{sid}.jsonl")).exists())
-            }
+            Cli::Claude => std::fs::read_dir(base.join("projects"))
+                .ok()?
+                .flatten()
+                .map(|d| d.path().join(format!("{sid}.jsonl")))
+                .find(|p| p.exists()),
             // Codex keeps sessions/YYYY/MM/DD/rollout-<timestamp>-<id>.jsonl.
             Cli::Codex => {
                 let suffix = format!("-{sid}.jsonl");
@@ -484,15 +491,16 @@ impl Cli {
                     .filter_map(|d| std::fs::read_dir(d).ok())
                     .flatten()
                     .flatten()
-                    .any(|e| e.file_name().to_string_lossy().ends_with(&suffix))
+                    .find(|e| e.file_name().to_string_lossy().ends_with(&suffix))
+                    .map(|e| e.path())
             }
         }
     }
 
     /// Leaves a transcript for conversation `sid` where it keeps them (`home`), for a project at
-    /// /src/acme.
+    /// /src/acme, and says where.
     #[cfg(test)]
-    pub fn leave_transcript(self, sid: &str) {
+    pub fn leave_transcript(self, sid: &str) -> PathBuf {
         let path = match self {
             Cli::Claude => self.home().join(format!("projects/-src-acme/{sid}.jsonl")),
             Cli::Codex => self
@@ -500,7 +508,8 @@ impl Cli {
                 .join(format!("sessions/2026/10/09/rollout-2026-10-09T10-00-00-{sid}.jsonl")),
         };
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "{}\n").unwrap();
+        std::fs::write(&path, "{}\n").unwrap();
+        path
     }
 }
 
@@ -799,12 +808,15 @@ mod tests {
         for cli in Cli::ALL {
             assert!(!cli.has_conversation("sid-1"), "{cli:?}");
         }
-        Cli::Claude.leave_transcript("sid-1");
+        let claude = Cli::Claude.leave_transcript("sid-1");
         assert!(Cli::Claude.has_conversation("sid-1"));
+        assert_eq!(Cli::Claude.transcript("sid-1"), Some(claude));
         assert!(!Cli::Codex.has_conversation("sid-1"), "each CLI has its own transcripts");
         // Codex keeps its transcripts in dated folders, named by the id after a dash.
-        Cli::Codex.leave_transcript("sid-2");
+        let codex = Cli::Codex.leave_transcript("sid-2");
         assert!(Cli::Codex.has_conversation("sid-2"));
+        assert_eq!(Cli::Codex.transcript("sid-2"), Some(codex));
+        assert_eq!(Cli::Codex.transcript("sid-3"), None);
         assert!(!Cli::Codex.has_conversation("d-2"), "only the whole id");
         assert!(!Cli::Claude.has_conversation("sid-2"));
     }

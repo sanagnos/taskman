@@ -2,7 +2,7 @@
 //! usage limits, then becomes the user's own status line command, which prints as it always did.
 //! Run here as Claude Code runs one (the input on stdin, in the session's folder, with the command
 //! line the TUI wrote), and then from a session in the TUI, whose footer shows what was saved; a
-//! Codex session's come from its hooks.
+//! Codex session's come from its hooks, and from its rollout file when it resumes.
 
 mod common;
 
@@ -358,12 +358,17 @@ done
 
 /// Project acme with ENG-1 run by `claude` and ENG-2 by `codex`, ENG-1 selected.
 fn start(name: &'static str, dir: &Path) -> Tui {
+    start_with(name, dir, "")
+}
+
+/// `start`, with `more` added to ENG-2's saved fields (`,"session_id":"..."`).
+fn start_with(name: &'static str, dir: &Path, more: &str) -> Tui {
     common::project(dir, &["ENG-1", "ENG-2"]);
     let saved = dir.join("state/taskman/tickets.json");
     let text = std::fs::read_to_string(&saved).unwrap();
     assert!(text.contains(r#""key":"ENG-2""#), "{text}");
-    std::fs::write(&saved, text.replace(r#""key":"ENG-2""#, r#""key":"ENG-2","cli":"codex""#))
-        .unwrap();
+    let eng2 = format!(r#""key":"ENG-2","cli":"codex"{more}"#);
+    std::fs::write(&saved, text.replace(r#""key":"ENG-2""#, &eng2)).unwrap();
     let mut cmd = taskman(dir);
     cmd.env("TASKMAN_CLAUDE", claude(dir))
         .env("TASKMAN_CODEX", codex(dir))
@@ -391,19 +396,20 @@ fn each_sessions_limits_show_in_the_footer_and_the_users_status_line_still_print
     // the limits it was given show in the footer.
     tui.send(b"used 24\r");
     tui.wait_text("line: [mine]");
-    tui.wait_text("week 24% used, resets in 2d 7h");
+    tui.wait_text("Claude: 24%");
     // Their line runs each time taskman's does, so taskman set no timer of its own.
     assert_eq!(std::fs::read_to_string(dir.join("ENG-1.every")).unwrap(), "");
     tui.send(b"used 25\r");
-    tui.wait_text("week 25% used");
+    tui.wait_text("Claude: 25%");
 
-    // Codex's come from the end of its rollout file, at its next hook, and are its own account's.
+    // Codex's come from the end of its rollout file, at its next hook, and are its own account's:
+    // until then, with its session selected, the line says it has none.
     tui.send(b"\x01]");
     tui.wait_text("stub ready for ENG-2");
+    tui.wait_text("Claude: 25% · Codex: no reading yet");
     tui.send(b"used 5\r");
     tui.wait_text("done: used 5");
-    tui.wait_text("Claude week 25%");
-    tui.wait_text("Codex week 5%");
+    tui.wait_text("Claude: 25% · Codex: 5%");
     tui.quit();
 }
 
@@ -421,7 +427,7 @@ fn a_project_with_a_status_line_of_its_own_starts_without_taskmans() {
     tui.send(b"used 24\r");
     tui.wait_text("line: []");
     assert_eq!(std::fs::read_to_string(dir.join("ENG-1.every")).unwrap(), "");
-    assert!(!footer(&tui).contains("week"), "{}", footer(&tui));
+    assert!(!footer(&tui).contains('%'), "{}", footer(&tui));
     tui.quit();
 }
 
@@ -433,6 +439,43 @@ fn with_no_status_line_anywhere_taskmans_runs_on_a_timer_and_prints_nothing() {
     assert_eq!(std::fs::read_to_string(dir.join("ENG-1.every")).unwrap(), "30");
     tui.send(b"used 24\r");
     tui.wait_text("line: []");
-    tui.wait_text("week 24% used");
+    tui.wait_text("Claude: 24%");
+    tui.quit();
+}
+
+/// `secs` since the epoch as a rollout line's time.
+fn rollout_time(secs: u64) -> String {
+    let out = std::process::Command::new("perl")
+        .args(["-MPOSIX", "-e", r#"print strftime("%Y-%m-%dT%H:%M:%S.000Z", gmtime($ARGV[0]))"#])
+        .arg(secs.to_string())
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn a_resumed_codex_sessions_last_reading_shows_before_its_first_turn() {
+    let dir = scratch_dir("statusline-codex-resume");
+    // The conversation ENG-2 resumes, whose last turn, three hours ago, left Codex's limits.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let folder = dir.join("codex-home/sessions/2026/11/30");
+    std::fs::create_dir_all(&folder).unwrap();
+    let limits = serde_json::json!({ "timestamp": rollout_time(now - 3 * 3600), "type": "event_msg",
+        "payload": { "type": "token_count", "info": null, "rate_limits": { "limit_id": "codex",
+            "primary": { "used_percent": 3.0, "window_minutes": 10080, "resets_at": now + 86400 },
+            "secondary": null } } });
+    std::fs::write(folder.join("rollout-2026-11-30T10-00-00-sid-2.jsonl"), format!("{limits}\n"))
+        .unwrap();
+    let mut tui =
+        start_with("a_resumed_codex_sessions_last_reading_shows", &dir, r#","session_id":"sid-2""#);
+    tui.wait_text("stub ready for ENG-1");
+    tui.send(b"\x01]");
+    tui.wait_text("stub ready for ENG-2");
+    // No hook has run: Codex's shows, with its age.
+    tui.wait_text("Codex: 3% (3h ago)");
+    assert!(!footer(&tui).contains("Claude"), "{}", footer(&tui));
+    // Claude's session has had no response, so with it selected the line says Claude has none.
+    tui.send(b"\x01[");
+    tui.wait_text("Claude: no reading yet · Codex: 3% (3h ago)");
     tui.quit();
 }

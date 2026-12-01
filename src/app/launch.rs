@@ -312,18 +312,26 @@ fn file_changes(cli: Cli) -> String {
 }
 
 impl App {
-    /// The conversation `t`'s next start resumes: its own, when the CLI still has its transcript
-    /// and no other ticket holds it. None starts a new one.
+    /// The conversation `t`'s next start resumes (`resumes`), for tests that build its command.
+    #[cfg(test)]
     pub(super) fn resume_id<'a>(&self, t: &'a Ticket) -> Option<&'a str> {
-        t.session_id.as_deref().filter(|sid| t.cli.has_conversation(sid)).filter(|sid| {
-            session_ids::claim(self.tickets.iter().map(|tv| &tv.t), t, sid) == Claim::Adopt
-        })
+        self.resumes(t).map(|(sid, _)| sid)
     }
 
-    /// What `start_session` starts ticket `i` with at `now`: the command, and what the sleep
+    /// The conversation `t`'s next start resumes: its own, when the CLI still has its transcript
+    /// and no other ticket holds it, with where that transcript is. None starts a new one.
+    fn resumes<'a>(&self, t: &'a Ticket) -> Option<(&'a str, PathBuf)> {
+        let sid = t.session_id.as_deref()?;
+        let transcript = t.cli.transcript(sid)?;
+        let claim = session_ids::claim(self.tickets.iter().map(|tv| &tv.t), t, sid);
+        (claim == Claim::Adopt).then_some((sid, transcript))
+    }
+
+    /// What `start_session` starts ticket `i` with at `now`: the command, what the sleep
     /// decisions watch of it, which is fresh (`Watch::fresh`) when the command starts a new
-    /// conversation, or `woken` (`taskman wake` asked for it). Both from one look at the
-    /// transcript, which for Codex walks its dated folders, so they can't disagree.
+    /// conversation, or `woken` (`taskman wake` asked for it), and the transcript of the
+    /// conversation it resumes. All from one look for the transcript, which for Codex walks its
+    /// dated folders, so they can't disagree.
     pub(super) fn starting(
         &self,
         i: usize,
@@ -331,12 +339,12 @@ impl App {
         start: &str,
         now: Instant,
         woken: bool,
-    ) -> (CommandBuilder, Watch) {
+    ) -> (CommandBuilder, Watch, Option<PathBuf>) {
         let t = &self.tickets[i].t;
-        let resume = self.resume_id(t);
+        let (resume, transcript) = self.resumes(t).unzip();
         // A woken session waits for the agent that woke it, whatever conversation it resumes.
         let fresh = resume.is_none() || woken;
-        (self.build_command(t, session, start, resume), Watch::new(now, fresh))
+        (self.build_command(t, session, start, resume), Watch::new(now, fresh), transcript)
     }
 
     /// The command that starts `t`'s session in the pane, named `session`, as start `start`
