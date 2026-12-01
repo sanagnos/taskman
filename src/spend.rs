@@ -460,6 +460,18 @@ pub fn strays(status_dir: &Path, owned: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     found
 }
 
+/// The records set aside under `status_dir` (`aside`), which the TUI says at its start.
+pub fn set_aside(status_dir: &Path) -> Vec<PathBuf> {
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut found: Vec<PathBuf> = entries(status_dir)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .flat_map(|project| entries(&project.path()).map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "spend-unreadable"))
+        .collect();
+    found.sort();
+    found
+}
+
 /// A date: year, month from 1, day from 1.
 pub(crate) type Date = (i32, u32, u32);
 
@@ -608,9 +620,10 @@ struct Correction {
 }
 
 /// The TUI's ledger: every session's record merged, and the correction by hand. Saved as
-/// `spend.json` in the state folder, by the TUI alone (one runs per state folder), when a
-/// ticket's files are about to go and when the user corrects it; every session's record is read
-/// again at each start, so nothing else needs saving.
+/// `spend.json` in the state folder, by the TUI alone (one runs per state folder): when the
+/// merged ledger changes (at most once a minute), when a ticket's files are about to go, when the
+/// user corrects it, and at quit (`App::save_spend_due`), so a session's record isn't the only
+/// copy for long.
 #[derive(Debug, Default)]
 pub struct Total {
     ledger: Ledger,
@@ -1522,6 +1535,12 @@ mod tests {
     /// Local time in a zone with daylight saving, checked in a process of its own with `TZ` set
     /// (`local_time_follows_daylight_saving`), so no other test's local time moves. Passes at
     /// once anywhere else.
+    ///
+    /// These check the answers, not how they're found. On Linux's C library a plain `mktime` at
+    /// midnight gives the same answers (tried: these pass with it), as it happens to put a skipped
+    /// midnight at the day's first second; POSIX leaves that open, and the search from noon is
+    /// there so the answer doesn't depend on it. A system that answers otherwise (macOS's is
+    /// thought to, not tried here) would catch a plain `mktime` in CI.
     #[test]
     fn in_a_zone_with_daylight_saving() {
         let Ok(zone) = std::env::var(ZONE) else { return };

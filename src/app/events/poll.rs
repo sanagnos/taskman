@@ -579,12 +579,21 @@ fn a_ledger_that_cannot_be_saved_leaves_a_closed_tickets_record_where_it_is() {
     app.poll_status();
     assert_eq!(toast(&app), None);
     assert!(record.exists());
-    // Once it can be, the next try saves the ledger and the record goes.
+    // Its session, still stopping, wrote its record again meanwhile: $10 more.
+    let status = record.with_extension("json");
+    crate::spend::save(&status, "41-1", "conversation", 110_000_000, crate::util::now()).unwrap();
+    // Once it can be, the next try saves the ledger, the record read again first, and the
+    // record goes.
     std::fs::remove_dir_all(&path).unwrap();
     a_minute_on(&mut app);
     app.poll_status();
     assert_eq!(toast(&app), None);
     assert!(!record.exists() && spend_file().contains(r#""counters""#));
+    assert_eq!(usage(&app).unwrap(), "Claude: ~22%");
+    let mut reread = crate::app::test_support::offline(saved());
+    cap(&mut reread, 500.0);
+    reread.load_spend();
+    assert_eq!(usage(&reread).unwrap(), "Claude: ~22%");
     // Had taskman quit first, the next start would have merged the record, saved and removed it.
     costs(&app, "ENG-70", "41-2", 0.0);
     costs(&app, "ENG-70", "41-2", 10.0);
@@ -593,7 +602,7 @@ fn a_ledger_that_cannot_be_saved_leaves_a_closed_tickets_record_where_it_is() {
     let mut next = crate::app::test_support::offline(saved());
     cap(&mut next, 500.0);
     next.load_spend();
-    assert_eq!(usage(&next).unwrap(), "Claude: ~22%");
+    assert_eq!(usage(&next).unwrap(), "Claude: ~24%");
     assert!(!stray.exists());
 }
 
@@ -612,6 +621,12 @@ fn a_start_clears_old_temporary_files_beside_the_status_files() {
     std::fs::File::options().write(true).open(&old).unwrap().set_modified(hour_ago).unwrap();
     app.load_spend();
     assert!(!old.exists() && new.exists());
+    // A record a status line set aside is said at the start, by its path.
+    std::fs::write(crate::spend::aside(&status), "{").unwrap();
+    app.load_spend();
+    let said = toast(&app).unwrap().to_string();
+    assert!(said.contains("ENG-52.spend-unreadable couldn't be read"), "{said}");
+    assert!(said.ends_with("isn't counted in the spend estimate; remove it once you've looked"));
 }
 
 #[test]

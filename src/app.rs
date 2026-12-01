@@ -537,6 +537,14 @@ impl App {
             self.spend_failing = true;
         }
         crate::status_file::remove_stale_temps(&store::status_dir(), STALE_TEMP);
+        // A record a session's status line found wasn't one, and set aside rather than write
+        // over: what it held isn't counted, which the user should know, and can clear.
+        if let Some(aside) = spend::set_aside(&store::status_dir()).first() {
+            self.warn(format!(
+                "{} couldn't be read, and what it held isn't counted in the spend estimate; remove it once you've looked",
+                store::tilde(aside)
+            ));
+        }
         let owned = self.spend_records();
         self.keep_spend(spend::strays(&store::status_dir(), &owned));
     }
@@ -549,6 +557,9 @@ impl App {
 
     /// Tries to save the ledger of what Claude sessions cost; Err with why. Once it's saved,
     /// closed tickets' records it holds go, unless a ticket listed again has taken the name.
+    /// Each is read again first: a session still stopping when its ticket closed can have
+    /// written it since, and nothing else reads a closed ticket's record. What that adds is
+    /// saved before the record goes.
     pub(super) fn try_save_spend(&mut self) -> Result<(), String> {
         self.spend_tried = Some(Instant::now());
         let res = self.spend.save(crate::util::now());
@@ -556,10 +567,20 @@ impl App {
         if res.is_ok() {
             self.spend_failing = false;
             let listed = self.spend_records();
-            for path in std::mem::take(&mut self.spend_kept) {
-                if !listed.contains(&path) {
-                    let _ = std::fs::remove_file(path);
+            let mut kept = std::mem::take(&mut self.spend_kept);
+            kept.retain(|path| !listed.contains(path));
+            let mut changed = false;
+            for path in &kept {
+                if let Some(record) = spend::read(path) {
+                    changed |= self.spend.fold(&record);
                 }
+            }
+            if changed && let Err(why) = self.spend.save(crate::util::now()) {
+                (self.spend_unsaved, self.spend_kept) = (true, kept);
+                return Err(why);
+            }
+            for path in kept {
+                let _ = std::fs::remove_file(path);
             }
         }
         res
