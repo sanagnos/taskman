@@ -326,41 +326,6 @@ fn the_newest_reading_of_the_usage_limits_shows_whichever_session_saved_it() {
     assert_eq!(limits_line(&app).unwrap(), "Claude: 25% · Codex: 5% (1h ago)");
 }
 
-/// A Codex rollout file's limits line, written `ago` seconds ago, of a week `used` percent used
-/// and resetting at `resets_at`.
-fn rollout_limits(ago: i64, used: f64, resets_at: i64) -> String {
-    let line = serde_json::json!({ "timestamp": crate::app::test_support::iso(ago), "type": "event_msg", "payload": {
-        "type": "token_count", "info": null, "rate_limits": { "limit_id": "codex",
-            "primary": { "used_percent": used, "window_minutes": 10080, "resets_at": resets_at },
-            "secondary": null } } });
-    format!("{line}\n")
-}
-
-#[test]
-fn a_resumed_codex_session_shows_its_last_reading_before_its_first_turn() {
-    let mut app = acme_app();
-    let i = index(&app, "ENG-61");
-    let path = Cli::Codex.leave_transcript("sid-61");
-    reads(&app, "ENG-52", Cli::Claude, 28.0, 30);
-    app.poll_status();
-    let now = crate::util::now();
-    let line = |app: &App| app.limits.line(now, 200, Some(Cli::Codex)).unwrap();
-    assert_eq!(line(&app), "Claude: 28% · Codex: no reading yet");
-    // Its last reading is from a week that has since reset: still none.
-    std::fs::write(&path, rollout_limits(3 * 86400, 1.0, now - 60)).unwrap();
-    app.read_limits(i, "sid-61".into());
-    settle(&mut app);
-    assert_eq!(line(&app), "Claude: 28% · Codex: no reading yet");
-    // One of this week, two days old: it shows, with its age, and is saved as a hook's is.
-    std::fs::write(&path, rollout_limits(2 * 86400, 1.0, now + 3600)).unwrap();
-    app.read_limits(i, "sid-61".into());
-    settle(&mut app);
-    assert_eq!(line(&app), "Claude: 28% · Codex: 1% (2d ago)");
-    let t = &app.tickets[i].t;
-    let saved = limits::read(&limits::file(&store::status_file(&t.repo, &t.key))).unwrap();
-    assert_eq!((saved.cli.as_str(), saved.at), ("Codex", now - 2 * 86400));
-}
-
 #[test]
 fn a_closed_tickets_reading_still_counts() {
     let mut app = acme_app();

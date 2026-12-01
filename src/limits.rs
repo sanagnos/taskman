@@ -302,13 +302,16 @@ pub fn read(path: &Path) -> Option<Reading> {
 /// response since, but that can't be ruled out, so a window gone is remembered in `held`, and
 /// its coming back is no news either). A percent or a reset that changed is news, whatever the
 /// API time says. A Codex reading has the time of its line, which stands, and one older than the
-/// saved reading of the same CLI keeps that one: it's from further back in the session's file,
-/// read at the session's start by a thread that finished after a turn's hook (`last_in`).
-fn confirmed(prev: Option<&Reading>, mut new: Reading) -> Reading {
+/// saved reading of the same CLI keeps that one, the clock reading `now`: it's from further back
+/// in the session's file, read as the session resumed, saved after a turn's hook had saved a newer
+/// one. Unless the saved one is dated after now (`FUTURE`): that's from a clock since put back,
+/// and keeping it would hold the session's reading still until the clock caught up.
+fn confirmed(prev: Option<&Reading>, mut new: Reading, now: i64) -> Reading {
     let Some(prev) = prev else { return new };
     if new.cli().is_some_and(|c| !c.limits_dated_when_read())
         && prev.cli == new.cli
         && new.at < prev.at
+        && prev.at <= now.saturating_add(FUTURE)
     {
         return prev.clone();
     }
@@ -328,7 +331,7 @@ fn confirmed(prev: Option<&Reading>, mut new: Reading) -> Reading {
 pub fn save(status: &Path, reading: Reading) -> std::io::Result<()> {
     let path = file(status);
     let prev = read(&path);
-    let reading = confirmed(prev.as_ref(), reading);
+    let reading = confirmed(prev.as_ref(), reading, util::now());
     if prev.as_ref() == Some(&reading) {
         return Ok(());
     }
@@ -534,12 +537,17 @@ fn label(minutes: i64) -> String {
     }
 }
 
+/// A percent to a tenth, rounded down, as the footer shows it.
+fn floored(used: f64) -> f64 {
+    // A hair up first, so a tenth that floating point puts just below itself isn't lost.
+    (used * 10.0 + 1e-6).floor() / 10.0
+}
+
 /// A percent as the footer shows it: whole when it is, else to a tenth, rounded down, so it
 /// never says 100 before the limit is reached. Under a tenth but above nothing is "<0.1", so 0
 /// means nothing used.
 fn percent(used: f64) -> String {
-    // A hair up first, so a tenth that floating point puts just below itself isn't lost.
-    let tenths = (used * 10.0 + 1e-6).floor();
+    let tenths = floored(used) * 10.0;
     if tenths == 0.0 && used > 0.0 {
         "<0.1".into()
     } else if tenths % 10.0 == 0.0 {
@@ -583,7 +591,8 @@ fn part(cli: Cli, windows: &[Shown], now: i64) -> String {
             let name =
                 if windows.len() > 1 { format!("{} ", label(w.minutes)) } else { String::new() };
             let reset = match w.resets_at {
-                Some(at) if w.used >= NEAR => {
+                // By the percent shown, so "90%" always has its reset beside it.
+                Some(at) if floored(w.used) >= NEAR => {
                     format!(" (resets in {})", until(at.saturating_sub(now)))
                 }
                 _ => String::new(),
@@ -610,8 +619,9 @@ fn age(windows: &[Shown], now: i64) -> String {
 }
 
 /// The footer's text for each CLI's part, the first of these that fits in `room`: every part; the
-/// part of `selected`, the selected session's CLI, alone, so a short row keeps the number about
-/// the session in view; nothing.
+/// part of `selected`, the selected session's CLI, alone when it has a number, so a short row
+/// keeps the number about the session in view (a placeholder alone has nothing beside it to be
+/// misread); nothing.
 fn line(
     shown: &[(Cli, Vec<Shown>)],
     now: i64,
@@ -619,8 +629,10 @@ fn line(
     selected: Option<Cli>,
 ) -> Option<String> {
     let all: Vec<String> = shown.iter().map(|(cli, windows)| part(*cli, windows, now)).collect();
-    let alone =
-        shown.iter().position(|(cli, _)| Some(*cli) == selected).filter(|_| shown.len() > 1);
+    let alone = shown
+        .iter()
+        .position(|(cli, windows)| Some(*cli) == selected && !windows.is_empty())
+        .filter(|_| shown.len() > 1);
     std::iter::once(all.join(" · "))
         .chain(alone.map(|i| all[i].clone()))
         .find(|t| !t.is_empty() && util::width(t) <= room)
@@ -1387,20 +1399,49 @@ mod tests {
     }
 
     #[test]
-    fn an_older_codex_reading_never_replaces_a_newer_one() {
-        // As when a session's start reads its file and a turn's hook saves first.
+    fn an_older_codex_reading_doesnt_replace_a_newer_one() {
+        // As when a session's resume reads its file and a turn's hook saves first. Dated by the
+        // real clock, which `save` compares with.
         let status = store::scratch::dir().join("limits-order/acme/ENG-52.json");
-        let newer = codex(NOW, vec![week(5.0, 86400)]);
+        let now = util::now();
+        let w = |used: f64| vec![Window { minutes: WEEK, resets_at: Some(now + 86400), used }];
+        let newer = codex(now, w(5.0));
         save(&status, newer.clone()).unwrap();
-        save(&status, codex(NOW - 600, vec![week(4.0, 86400)])).unwrap();
+        save(&status, codex(now - 600, w(4.0))).unwrap();
         assert_eq!(read(&file(&status)), Some(newer));
-        let later = codex(NOW + 60, vec![week(6.0, 86400)]);
+        let later = codex(now + 1, w(6.0));
         save(&status, later.clone()).unwrap();
         assert_eq!(read(&file(&status)), Some(later));
-        // Another CLI's reading isn't compared with it: one session runs one CLI at a time.
-        let claude = claude(NOW - 600, vec![week(30.0, 86400)]);
+        // Another CLI's reading isn't compared with it, either way round: one session runs one
+        // CLI at a time.
+        let claude = claude(now - 600, w(30.0));
         save(&status, claude.clone()).unwrap();
         assert_eq!(read(&file(&status)), Some(claude));
+        let older = codex(now - 1200, w(4.0));
+        save(&status, older.clone()).unwrap();
+        assert_eq!(read(&file(&status)), Some(older));
+    }
+
+    #[test]
+    fn a_codex_reading_from_a_clock_since_put_back_doesnt_hold_the_next() {
+        // A hook saved a reading while the clock was two hours ahead; the clock is put right, and
+        // the session's next reading is dated before it: it's saved, as the newest there is.
+        let status = store::scratch::dir().join("limits-clock/acme/ENG-52.json");
+        let now = util::now();
+        let at = |at: i64, used: f64| {
+            let w = Window { minutes: WEEK, resets_at: Some(now + 86400), used };
+            Reading { at, ..codex(0, vec![w]) }
+        };
+        let ahead = at(now + 7200, 5.0);
+        save(&status, ahead).unwrap();
+        let next = at(now, 6.0);
+        save(&status, next.clone()).unwrap();
+        assert_eq!(read(&file(&status)), Some(next));
+        // A few seconds ahead is the same clock: the older reading still keeps it.
+        let soon = at(now + 3, 7.0);
+        save(&status, soon.clone()).unwrap();
+        save(&status, at(now, 6.0)).unwrap();
+        assert_eq!(read(&file(&status)), Some(soon));
     }
 
     #[test]
@@ -1457,6 +1498,9 @@ mod tests {
         let near = |used: f64| [claude(NOW, vec![week(used, 3 * 3600)])];
         assert_eq!(line_of(&near(89.9), NOW, 200, None).unwrap(), "Claude: 89.9%");
         assert_eq!(line_of(&near(90.0), NOW, 200, None).unwrap(), "Claude: 90% (resets in 3h)");
+        // By the percent as shown: what shows as 90% has its reset.
+        let hair = line_of(&near(89.999_999_95), NOW, 200, None).unwrap();
+        assert_eq!(hair, "Claude: 90% (resets in 3h)");
         let both_near = [claude(
             NOW,
             vec![
@@ -1525,8 +1569,12 @@ mod tests {
         assert_eq!(line_of(&both, NOW, 22, cl).unwrap(), "Claude: 28%");
         assert_eq!(line_of(&both, NOW, 22, None), None);
         assert_eq!(line_of(&both, NOW, 10, cl), None);
-        assert_eq!(line_of(&claude_only, NOW, 21, cx).unwrap(), "Codex: no reading yet");
-        assert_eq!(line_of(&claude_only, NOW, 20, cx), None);
+        // A placeholder alone has no number beside it to be misread: nothing.
+        assert_eq!(
+            line_of(&claude_only, NOW, 35, cx).unwrap(),
+            "Claude: 28% · Codex: no reading yet"
+        );
+        assert_eq!(line_of(&claude_only, NOW, 34, cx), None);
         // A reading a resumed session last held, days old: its age while its window lasts, and
         // no reading once the window has reset.
         let resumed = [claude_only[0].clone(), codex(NOW - 3 * 86400, vec![week(1.0, 3600)])];

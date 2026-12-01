@@ -466,11 +466,7 @@ impl Cli {
     /// Where it keeps the transcript for conversation `sid`, if it still has one. Codex's is the
     /// rollout file whose end holds its limits (`limits::last_in`).
     pub fn transcript(self, sid: &str) -> Option<PathBuf> {
-        self.transcript_in(&self.home(), sid)
-    }
-
-    /// `transcript` with `base` its home (`home`), for a thread, which unit tests' home isn't.
-    pub fn transcript_in(self, base: &Path, sid: &str) -> Option<PathBuf> {
+        let base = self.home();
         match self {
             Cli::Claude => std::fs::read_dir(base.join("projects"))
                 .ok()?
@@ -819,8 +815,7 @@ mod tests {
         // Codex keeps its transcripts in dated folders, named by the id after a dash.
         let codex = Cli::Codex.leave_transcript("sid-2");
         assert!(Cli::Codex.has_conversation("sid-2"));
-        assert_eq!(Cli::Codex.transcript("sid-2"), Some(codex.clone()));
-        assert_eq!(Cli::Codex.transcript_in(&Cli::Codex.home(), "sid-2"), Some(codex));
+        assert_eq!(Cli::Codex.transcript("sid-2"), Some(codex));
         assert_eq!(Cli::Codex.transcript("sid-3"), None);
         assert!(!Cli::Codex.has_conversation("d-2"), "only the whole id");
         assert!(!Cli::Claude.has_conversation("sid-2"));
