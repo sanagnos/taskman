@@ -1608,6 +1608,83 @@ fn footer_count_in_short_at_52_columns() {
     );
 }
 
+/// `app` with each of `clis` having read its account's usage limits: Claude's a minute ago,
+/// Codex's two and a half hours ago, as a session idle since then leaves it.
+fn limits_app(clis: &[crate::store::Cli]) -> crate::app::App {
+    use crate::limits::{Reading, Window};
+    use crate::store::Cli;
+    let mut app = acme_app();
+    let now = crate::util::now();
+    for cli in clis {
+        let (used, ago, resets_in) = match cli {
+            Cli::Claude => (25.0, 60, 2 * 86400 + 4 * 3600 + 1800),
+            Cli::Codex => (5.0, 9000, 6 * 86400 + 1800),
+        };
+        let week = Window { minutes: 10080, resets_at: Some(now + resets_in), used };
+        let five = Window { minutes: 300, resets_at: Some(now + 3 * 3600 + 1800), used: 40.0 };
+        let windows = if *cli == Cli::Claude { vec![five, week] } else { vec![week] };
+        let reading =
+            Reading { at: now - ago, cli: cli.label().into(), windows, ..Default::default() };
+        app.limits.fold(&reading, now);
+    }
+    app
+}
+
+/// The account's usage limits sit left of the footer's count, each window with its reset.
+#[test]
+fn footer_usage_limits_with_their_resets_at_160_columns() {
+    let mut app = limits_app(&[crate::store::Cli::Claude]);
+    let screen = draw(&mut app, 160, 40);
+    let footer = screen.lines().last().unwrap();
+    assert!(
+        footer.contains("5h 40% used, resets in 3h 30m · week 25% used, resets in 2d 4h   ▲"),
+        "{footer}"
+    );
+    assert_snapshot!(screen);
+}
+
+/// Short of room for the resets, the percents alone; shorter still, the count alone.
+#[test]
+fn footer_usage_limits_in_short_at_100_columns() {
+    let mut app = limits_app(&[crate::store::Cli::Claude]);
+    let screen = draw(&mut app, 100, 24);
+    let footer = screen.lines().last().unwrap();
+    assert!(
+        footer.contains(" help  ") && footer.contains(" 5h 40% · week 25%   ▲ 2 need you"),
+        "{footer}"
+    );
+    assert_snapshot!(screen);
+    let narrow = draw(&mut app, 80, 24);
+    let footer = narrow.lines().last().unwrap();
+    assert!(!footer.contains('%') && footer.contains("▲ 2 need you · ● 2 finished"), "{footer}");
+}
+
+/// With no session waiting there's no count, and the limits end the row.
+#[test]
+fn footer_usage_limits_end_the_row_with_no_count() {
+    use crate::limits::{Reading, Window};
+    let mut app = offline(crate::app::test_support::acme());
+    let now = crate::util::now();
+    let week = Window { minutes: 10080, resets_at: Some(now + 2 * 86400 + 1800), used: 25.0 };
+    let reading =
+        Reading { at: now, cli: "Claude".into(), windows: vec![week], ..Default::default() };
+    app.limits.fold(&reading, now);
+    let screen = draw(&mut app, 100, 24);
+    let footer = screen.lines().last().unwrap();
+    assert!(footer.ends_with("   week 25% used, resets in 2d \""), "{footer}");
+}
+
+/// Each CLI's account has its own limits, named when there's more than one, and a reading says
+/// its age once it's old.
+#[test]
+fn footer_usage_limits_of_both_clis_at_160_columns() {
+    let mut app = limits_app(&crate::store::Cli::ALL);
+    let screen = draw(&mut app, 160, 40);
+    let footer = screen.lines().last().unwrap();
+    assert!(footer.contains("Claude 5h 40% · week 25% · Codex week 5% (2h ago)   ▲"), "{footer}");
+    assert_snapshot!(screen);
+}
+
 /// An error toast is red and keeps the waiting count beside it.
 #[test]
 fn error_toast_with_the_waiting_count() {

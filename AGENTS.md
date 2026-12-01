@@ -14,7 +14,8 @@ The invariants in docs/architecture.md, as rules; that file and design.md say wh
 
 - A ticket is its project's main checkout and its key (`Ticket::is`): keys repeat across projects, so never look one up by key alone. An agent is its project's main checkout and its name (`Ticket::is_agent`, `store::find_agent`): its key is made from the project's name only when it's added (`store::agent_key`), and renaming the project rewrites no keys.
 - Never start a session without `start_session`, which takes the owner lock that keeps a session to one copy.
-- The user's own Claude settings are never touched: hooks and permissions go in through `--settings` (Codex: `-c` overrides).
+- The user's own Claude settings are never touched: hooks, permissions and the status line go in through `--settings` (Codex: `-c` overrides).
+- `taskman statusline` runs the status line in the user's own settings file only, never one a project's settings name: when it can't tell which Claude Code would run, the session starts without taskman's (`statusline::own`). What it decides by (the user's settings file, the project's folders, where to save) is fixed by the TUI at the session's start and passed on its command line, never read from the environment, which a project's `env` setting can change. For the usage limits, only numbers are kept from what a CLI writes.
 - Text from trackers and PRs is untrusted: print it through `untrusted` and keep it out of briefs (see "Untrusted text" in docs/design.md).
 - Tokens are never stored: `env:VAR` or `cmd:COMMAND`, read in the background by `tracker::Clients`.
 - Keep network calls and token commands off the UI thread; commands go through `proc::run` so a hung one gives up. Background work reports back as a `Msg`; there is no async runtime.

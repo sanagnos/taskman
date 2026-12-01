@@ -466,8 +466,9 @@ impl App {
                 env.push(("PATH", joined));
             }
         }
-        env.push(("TASKMAN_STATUS_FILE", store::status_file(&t.repo, &t.key).into()));
-        let hooks = t.cli.hooks(&self.exe);
+        let status = store::status_file(&t.repo, &t.key);
+        let hooks = t.cli.hooks(&self.exe, &t.cwd, &t.repo, &status);
+        env.push(("TASKMAN_STATUS_FILE", status.into()));
         // A fork with no conversation of its own yet starts as one, while the source's is there.
         let fork = t.fork.as_ref().filter(|f| resume.is_none() && t.cli.has_conversation(&f.from));
         let args = match fork {

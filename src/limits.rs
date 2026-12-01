@@ -1,0 +1,1589 @@
+//! The subscription's usage limits as the coding CLIs report them: how much of each window (five
+//! hours, a week) the account has used, and when the window resets.
+//!
+//! Neither CLI has a command that prints them. Claude Code passes them to a status line command, so
+//! its sessions start with one that saves them (`statusline`); Codex writes them with its token
+//! counts into the session's rollout file, whose end its hooks read (`hook::run`). Both leave one
+//! record beside the session's status file; the TUI's poll merges each reading it reads, window by
+//! window, into one fact per window for each CLI, which the footer shows (`App::poll_status`,
+//! `Facts`). See "Usage limits" in docs/design.md.
+//!
+//! Both parsers read text another program wrote: anything odd or missing gives no reading, never
+//! a wrong one. The record holds numbers and the CLI's name only: no prompt, message or path.
+
+use crate::status_file::{lenient, lenient_value, write_whole};
+use crate::store::Cli;
+use crate::util;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+
+/// The windows' lengths in minutes, as Codex gives them; Claude Code names its two.
+const FIVE_HOURS: i64 = 300;
+const WEEK: i64 = 10080;
+
+/// A percent used above this is no reading: both CLIs' can pass 100, by a little.
+const MOST_USED: f64 = 1000.0;
+
+/// How old a reading gets before the screen says its age: what Codex's own `/status` calls stale.
+const OLD: i64 = 15 * 60;
+
+/// How far past a window's length its reset can be from a reading, in seconds: Claude Code's
+/// resets are on the hour, and Codex's wobble by a few seconds from line to line. A reset further
+/// out isn't a reset time (a time in milliseconds, say), and the window is no reading.
+const SLACK: i64 = 3600;
+
+/// How far after now a reading's time can be before it's taken as from a clock that has since
+/// been put back. Every reading on one machine is dated by the same clock, so a few seconds.
+const FUTURE: i64 = 5;
+
+/// How much of a rollout file's end is read for its last limits at first. A line with them
+/// follows every model response, so they're near the end, unless a tool's output is long.
+pub const TAIL_FIRST: u64 = 64 << 10;
+
+/// The most of a rollout file's end that's read for them.
+pub const TAIL: u64 = 1 << 20;
+
+/// One limit: how much of a window is used.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct Window {
+    /// The window's length: 300 for the five hours, 10080 for the week.
+    #[serde(default, deserialize_with = "lenient")]
+    pub minutes: i64,
+    /// When it resets, in seconds since the epoch, where the CLI said.
+    #[serde(default, deserialize_with = "lenient")]
+    pub resets_at: Option<i64>,
+    /// Percent used. Both CLIs were seen giving whole numbers; Claude Code's docs show a fraction.
+    #[serde(default, deserialize_with = "lenient")]
+    pub used: f64,
+}
+
+impl Window {
+    /// Whether it can be a limit as read at `at`: a length, a percent, and a reset no further
+    /// out than the window's length allows.
+    fn plausible(&self, at: i64) -> bool {
+        let reach = at.saturating_add(self.secs()).saturating_add(SLACK);
+        self.minutes > 0
+            && (0.0..=MOST_USED).contains(&self.used)
+            && self.resets_at.is_none_or(|r| r > 0 && r <= reach)
+    }
+
+    /// Its length in seconds. Records are others' text: any length must give a number.
+    fn secs(&self) -> i64 {
+        self.minutes.saturating_mul(60)
+    }
+
+    /// Whether, read at `at`, it still says anything at `now`: not past its reset, and not read
+    /// so long ago that it has reset since, which a window with no reset time can't say.
+    fn live(&self, at: i64, now: i64) -> bool {
+        self.resets_at.is_none_or(|r| r > now) && now.saturating_sub(at) < self.secs()
+    }
+}
+
+/// What a Codex session has used so far, from the line its limits are in. Kept for a budget to
+/// measure a session by: a point of the week is too coarse for one.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+pub struct Tokens {
+    #[serde(default, deserialize_with = "lenient")]
+    pub cached_input: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub input: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub output: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub reasoning_output: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub total: u64,
+}
+
+/// A session's latest reading of its account's limits (`<KEY>.limits` beside its status file).
+///
+/// Sessions run the installed binary, which can be newer or older than the TUI reading the file,
+/// as with status files: add fields, never rename or remove them, and every field may be missing
+/// or hold something else.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct Reading {
+    /// Claude Code's `cost.total_api_duration_ms`, which moves only when the session gets a
+    /// response: what tells a new reading from the last one repeated (`confirmed`).
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub api_ms: Option<u64>,
+    /// When a response last brought it, in seconds since the epoch.
+    #[serde(default, deserialize_with = "lenient")]
+    pub at: i64,
+    /// The CLI's label (`Cli::label`), as limits belong to its account.
+    #[serde(default, deserialize_with = "lenient")]
+    pub cli: String,
+    /// Claude Code's `cost.total_cost_usd`: what the session has used at list prices, its
+    /// subagents included. Shown nowhere yet; kept for a budget, as `Tokens` is.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Windows the session's readings held, with the same time and API time, that this one
+    /// leaves out (`confirmed`).
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<Window>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<Tokens>,
+    /// Shortest first.
+    #[serde(default, deserialize_with = "lenient")]
+    pub windows: Vec<Window>,
+}
+
+impl Reading {
+    /// The CLI whose account it's of; None for a label this release doesn't know.
+    pub fn cli(&self) -> Option<Cli> {
+        Cli::ALL.into_iter().find(|c| c.label() == self.cli)
+    }
+}
+
+/// A window from what a CLI wrote, read at `at`: its percent under `used`, and `resets_at`. None
+/// when it can't be a limit (`Window::plausible`).
+fn window(v: &Value, used: &str, minutes: i64, at: i64) -> Option<Window> {
+    let used = v.get(used)?.as_f64()?;
+    let resets_at = match v.get("resets_at") {
+        None | Some(Value::Null) => None,
+        Some(r) => Some(r.as_i64()?),
+    };
+    Some(Window { minutes, resets_at, used }).filter(|w| w.plausible(at))
+}
+
+/// The limits in the input Claude Code gives a status line command, read at `now`: the input has
+/// no time of its own. None for a session with no subscription, and before a session's first
+/// response, which have no `rate_limits`.
+pub fn parse_claude(input: &str, now: i64) -> Option<Reading> {
+    let v: Value = serde_json::from_str(input).ok()?;
+    let limits = v.get("rate_limits")?;
+    // By name: a gateway's `spend_limit` counts dollars, not a share of the plan.
+    let windows: Vec<Window> = [("five_hour", FIVE_HOURS), ("seven_day", WEEK)]
+        .into_iter()
+        .filter_map(|(name, minutes)| window(limits.get(name)?, "used_percentage", minutes, now))
+        .collect();
+    let cost = &v["cost"];
+    (!windows.is_empty()).then(|| Reading {
+        api_ms: cost["total_api_duration_ms"].as_u64(),
+        at: now,
+        cli: Cli::Claude.label().into(),
+        cost_usd: cost["total_cost_usd"].as_f64().filter(|c| (0.0..1e9).contains(c)),
+        held: vec![],
+        tokens: None,
+        windows,
+    })
+}
+
+/// The limits in the last `token_count` line of `tail`, the end of a Codex rollout file, at the
+/// time that line was written. Only the limits and the token totals are taken from the line
+/// (its type, `limit_id` and time decide whether it's the one), and nothing from any other.
+///
+/// A line can carry another limit's numbers (a model's own, by `limit_id`), which say nothing of
+/// the plan's, and a session's first lines have none: both are passed over for the line before. A
+/// line of the plan's with no window is a session on an API key, which has no limits.
+pub fn parse_codex(tail: &str) -> Option<Reading> {
+    for line in tail.lines().rev() {
+        // Most lines are a tool's output or a message, and long: don't parse them.
+        if !line.contains("token_count") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let payload = &v["payload"];
+        if v["type"] != "event_msg" || payload["type"] != "token_count" {
+            continue;
+        }
+        let Some(limits) = payload["rate_limits"].as_object() else { continue };
+        match limits.get("limit_id") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(id)) if id == "codex" => {}
+            Some(_) => continue,
+        }
+        let at = v["timestamp"].as_str().and_then(util::parse_ts).filter(|at| *at > 0)?;
+        let mut windows: Vec<Window> = ["primary", "secondary"]
+            .into_iter()
+            .filter_map(|name| {
+                let w = limits.get(name)?;
+                window(w, "used_percent", w.get("window_minutes")?.as_i64()?, at)
+            })
+            .collect();
+        windows.sort_by_key(|w| w.minutes);
+        let total = &payload["info"]["total_token_usage"];
+        let count = |name: &str| total[name].as_u64().unwrap_or(0);
+        let tokens = total.is_object().then(|| Tokens {
+            cached_input: count("cached_input_tokens"),
+            input: count("input_tokens"),
+            output: count("output_tokens"),
+            reasoning_output: count("reasoning_output_tokens"),
+            total: count("total_tokens"),
+        });
+        return (!windows.is_empty()).then(|| Reading {
+            api_ms: None,
+            at,
+            cli: Cli::Codex.label().into(),
+            cost_usd: None,
+            held: vec![],
+            tokens,
+            windows,
+        });
+    }
+    None
+}
+
+/// The last `most` bytes of the file at `path` as text, from its first whole line: only for a
+/// regular file inside `folder`, the CLI's own. The path is whatever a hook's input says, so it's
+/// resolved before it's checked, and opened without waiting, so a named pipe is never read.
+pub fn tail(path: &Path, folder: &Path, most: u64) -> Option<String> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let folder = std::fs::canonicalize(folder).ok()?;
+    if !real.starts_with(&folder) {
+        return None;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(&real)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let from = meta.len().saturating_sub(most);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    Some(match text.split_once('\n') {
+        Some((_, rest)) if from > 0 => rest.to_string(),
+        _ if from > 0 => String::new(),
+        _ => text.into_owned(),
+    })
+}
+
+/// Where the session whose status file is `status` keeps its reading.
+pub fn file(status: &Path) -> PathBuf {
+    status.with_extension("limits")
+}
+
+/// A reading from a record's text. None when it isn't a JSON object, or names no window that
+/// can be a limit as of its time.
+fn parse_record(text: &str) -> Option<Reading> {
+    let v @ Value::Object(_) = serde_json::from_str::<Value>(text).ok()? else { return None };
+    let mut reading: Reading = lenient_value(v);
+    let at = reading.at;
+    reading.windows.retain(|w| w.plausible(at));
+    reading.held.retain(|w| w.plausible(at));
+    reading.windows.sort_by_key(|w| w.minutes);
+    (!reading.windows.is_empty()).then_some(reading)
+}
+
+/// The reading at `path`, if there's one to read.
+pub fn read(path: &Path) -> Option<Reading> {
+    parse_record(&std::fs::read_to_string(path).ok()?)
+}
+
+/// `new` as it's saved over `prev`, the session's reading before. Claude Code runs a status line
+/// command again with nothing new from the API (a timer, a changed mode, a window reaching its
+/// reset, which it then drops), and passes on what its session's last response brought, however
+/// long ago. Its input has no time, so the reading is dated when it's read
+/// (`Cli::limits_dated_when_read`), and a reading that says nothing new keeps the time it was
+/// first seen: the same API time (`api_ms`, or none both times), and only windows this record
+/// has held, with the same numbers, since that time. A window that has gone is no news: Claude
+/// Code drops one at its reset (its docs say so; it was never seen to send it back with no
+/// response since, but that can't be ruled out, so a window gone is remembered in `held`, and
+/// its coming back is no news either). A percent or a reset that changed is news, whatever the
+/// API time says. A Codex reading has the time of its line, which stands.
+fn confirmed(prev: Option<&Reading>, mut new: Reading) -> Reading {
+    let Some(prev) = prev else { return new };
+    let known: Vec<&Window> = prev.windows.iter().chain(&prev.held).collect();
+    if new.cli().is_some_and(Cli::limits_dated_when_read)
+        && (prev.api_ms, &prev.cli) == (new.api_ms, &new.cli)
+        && new.windows.iter().all(|w| known.contains(&w))
+    {
+        new.at = prev.at;
+        new.held = known.into_iter().filter(|w| !new.windows.contains(w)).cloned().collect();
+    }
+    new
+}
+
+/// Saves `reading` as the latest of the session whose status file is `status`, written whole. A
+/// reading that changes nothing isn't written, so the TUI doesn't read it again.
+pub fn save(status: &Path, reading: Reading) -> std::io::Result<()> {
+    let path = file(status);
+    let prev = read(&path);
+    let reading = confirmed(prev.as_ref(), reading);
+    if prev.as_ref() == Some(&reading) {
+        return Ok(());
+    }
+    write_whole(&path, &serde_json::to_string(&reading)?)
+}
+
+/// How far apart, in seconds, the resets one window gives can be and still be the same period.
+/// Within a period they were seen to wobble by at most 36 s (Codex; Claude Code's fall on the
+/// hour); different periods' resets were days apart, the closest about 3 days. The merge rests on
+/// that: one period's resets lie within this of each other, and different periods' are further
+/// apart than this.
+const PERIOD: i64 = 600;
+
+/// What's known of one window with a reset time, from every reading of it (`Facts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fact {
+    /// When its period resets: the latest of the resets its readings gave.
+    pub resets_at: i64,
+    /// The most used any reading of this period gave.
+    pub used: f64,
+    /// When a response last confirmed it: the latest of its readings' times, with no clock in it.
+    pub at: i64,
+    /// The time of the latest reading that was correctly dated (not after the clock) when it was
+    /// merged, dropped at any later merge that finds it after the clock: the age shown, and what
+    /// retires the fact by age, while `at` is from a clock since put back (`FUTURE`). It's one
+    /// value, so after a clock step the line can show `(age unknown)`, or an age too young by the
+    /// step, until the next correctly dated reading. Which readings count depends on the clock
+    /// when each was merged, so after a clock step the age label and when the fact expires, never
+    /// the number, can depend on the order.
+    pub dated: Option<i64>,
+}
+
+impl Fact {
+    /// The two merged. Readings of a later period replace an earlier one's, and readings of an
+    /// earlier period say nothing. Within a period, the greater percent and the later times: use
+    /// only grows within a period. The merge is the same in any order, any grouping, and with any
+    /// reading given twice, so neither the order nor which sessions are still open decides the
+    /// number shown, and nothing is ever chosen against.
+    ///
+    /// Data that breaks the assumption under `PERIOD` (resets drifting further than it within one
+    /// period) still merges to one of the facts given, or their mix, without looping or failing:
+    /// only the order of the merges may then decide which period stands.
+    fn merge(&self, other: &Fact) -> Fact {
+        let (a, b) = (self.resets_at, other.resets_at);
+        if a.abs_diff(b) > PERIOD.unsigned_abs() {
+            return if a > b { self.clone() } else { other.clone() };
+        }
+        Fact {
+            resets_at: a.max(b),
+            used: self.used.max(other.used),
+            at: self.at.max(other.at),
+            dated: self.dated.max(other.dated),
+        }
+    }
+}
+
+/// A reading of a window with no reset time: when, and how much was used.
+type Bare = (i64, f64);
+
+/// A window as shown, with when it was last confirmed, or none when that can't be told.
+type Shown = (Window, Option<i64>);
+
+/// The later of two bare readings; of one second, the greater percent.
+fn later(a: Option<Bare>, b: Option<Bare>) -> Option<Bare> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            Some(if x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).is_ge() { x } else { y })
+        }
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+/// Everything known of one window of an account's limits: the readings that gave a reset time,
+/// merged into a `Fact`, and beside them those that gave none, which can't be placed in a period.
+/// Of those, the later reading stands, kept apart by whether it was dated after the clock when it
+/// was merged, so one from a clock since put back can't hide correctly dated ones (`shown`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Slot {
+    reset: Option<Fact>,
+    bare: Option<Bare>,
+    bare_ahead: Option<Bare>,
+}
+
+impl Slot {
+    /// What the footer shows of this window at `now`, and from when, if that can be told: the
+    /// fact with a reset while it still says anything (`Window::live`), otherwise the latest bare
+    /// reading since its reset not dated after now (one dated after now only when there's no
+    /// other).
+    fn shown(&self, minutes: i64, now: i64) -> Option<Shown> {
+        let real = |at: i64| at <= now.saturating_add(FUTURE);
+        if let Some(f) = &self.reset {
+            let age = if real(f.at) { Some(f.at) } else { f.dated.filter(|d| real(*d)) };
+            let w = Window { minutes, resets_at: Some(f.resets_at), used: f.used };
+            // With its age unknown, only its reset can retire it.
+            if w.live(age.unwrap_or(now), now) {
+                return Some((w, age));
+            }
+        }
+        let bare = |b: Bare| Window { minutes, resets_at: None, used: b.1 };
+        // A bare reading from before a reset the fact knows has passed is of the last period.
+        let after_reset = |b: &Bare| self.reset.as_ref().is_none_or(|f| b.0 >= f.resets_at);
+        let bare_now = self.bare.filter(after_reset);
+        let bare_ahead = self.bare_ahead.filter(after_reset);
+        let dated = later(bare_now.filter(|b| real(b.0)), bare_ahead.filter(|b| real(b.0)));
+        match dated.filter(|b| bare(*b).live(b.0, now)) {
+            Some(b) => Some((bare(b), Some(b.0))),
+            // None correctly dated and live: one dated after the clock, if there is one.
+            None => later(bare_now, bare_ahead).filter(|b| !real(b.0)).map(|b| (bare(b), None)),
+        }
+    }
+}
+
+/// Every reading of the accounts' limits, merged window by window into what's known of each
+/// window for each CLI (`Slot`): every session of one taskman runs its CLI with the same login,
+/// so they're its account's. A reading is merged in when it's read, and stays merged whatever
+/// becomes of its session (a ticket closed, an agent renamed): a fact goes from the line only
+/// when its period resets or it's older than its window. It lives in memory only, so a restart of
+/// taskman starts again from the records there are.
+///
+/// taskman can't tell accounts apart. With sessions on two accounts of one CLI, their windows'
+/// resets are rarely within `PERIOD`, so the account whose window resets later shows, whatever
+/// its percent, and the other is hidden. A percent a provider lowers within a period (a limit
+/// raised mid-week) shows higher until the reset.
+#[derive(Default, Debug, PartialEq)]
+pub struct Facts(std::collections::BTreeMap<(String, i64), Slot>);
+
+impl Facts {
+    /// Merges `reading` in, a window at a time, the clock reading `now`.
+    pub fn fold(&mut self, reading: &Reading, now: i64) {
+        if reading.cli().is_none() {
+            return;
+        }
+        let real = |at: i64| at <= now.saturating_add(FUTURE);
+        let ahead = !real(reading.at);
+        for w in &reading.windows {
+            let slot = self.0.entry((reading.cli.clone(), w.minutes)).or_default();
+            // A time that was correctly dated when it was merged but is after the clock now is
+            // from a clock since put back: it no longer counts as correctly dated.
+            if let Some(f) = &mut slot.reset {
+                f.dated = f.dated.filter(|d| real(*d));
+            }
+            if slot.bare.is_some_and(|b| !real(b.0)) {
+                slot.bare_ahead = later(slot.bare_ahead, slot.bare.take());
+            }
+            match w.resets_at {
+                Some(resets_at) => {
+                    let new = Fact {
+                        resets_at,
+                        used: w.used,
+                        at: reading.at,
+                        dated: (!ahead).then_some(reading.at),
+                    };
+                    slot.reset = Some(match &slot.reset {
+                        Some(f) => f.merge(&new),
+                        None => new,
+                    });
+                }
+                None if ahead => {
+                    slot.bare_ahead = later(slot.bare_ahead, Some((reading.at, w.used)));
+                }
+                None => slot.bare = later(slot.bare, Some((reading.at, w.used))),
+            }
+        }
+    }
+
+    /// The limits as the footer shows them at `now`, in the longest form `room` columns hold. None
+    /// with nothing to show.
+    pub fn line(&self, now: i64, room: usize) -> Option<String> {
+        let shown: Vec<(Cli, Vec<Shown>)> = Cli::ALL
+            .into_iter()
+            .filter_map(|cli| {
+                let live: Vec<Shown> = self
+                    .0
+                    .iter()
+                    .filter(|((c, _), _)| *c == cli.label())
+                    .filter_map(|((_, minutes), slot)| slot.shown(*minutes, now))
+                    .collect();
+                (!live.is_empty()).then_some((cli, live))
+            })
+            .collect();
+        line(&shown, now, room)
+    }
+}
+
+/// What a window is called by its length.
+fn label(minutes: i64) -> String {
+    match minutes {
+        WEEK => "week".into(),
+        m if m % 1440 == 0 => format!("{}d", m / 1440),
+        m if m % 60 == 0 => format!("{}h", m / 60),
+        m => format!("{m}m"),
+    }
+}
+
+/// A percent as the footer shows it: whole when it is, else to a tenth, rounded down, so it
+/// never says 100 before the limit is reached. Under a tenth but above nothing is "<0.1", so 0
+/// means nothing used.
+fn percent(used: f64) -> String {
+    // A hair up first, so a tenth that floating point puts just below itself isn't lost.
+    let tenths = (used * 10.0 + 1e-6).floor();
+    if tenths == 0.0 && used > 0.0 {
+        "<0.1".into()
+    } else if tenths % 10.0 == 0.0 {
+        format!("{:.0}", tenths / 10.0)
+    } else {
+        format!("{:.1}", tenths / 10.0)
+    }
+}
+
+/// "2d 4h", "3h 20m", "12m": `secs` from now, in its two largest units.
+fn until(secs: i64) -> String {
+    let mins = secs.max(0).saturating_add(59) / 60;
+    let (d, h, m) = (mins / 1440, mins % 1440 / 60, mins % 60);
+    match (d, h, m) {
+        (0, 0, m) => format!("{}m", m.max(1)),
+        (0, h, 0) => format!("{h}h"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, 0, _) => format!("{d}d"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
+}
+
+/// The footer's text for each CLI's live windows, each with when it was last confirmed, or none
+/// when that can't be told, at `now`.
+fn line(shown: &[(Cli, Vec<Shown>)], now: i64, room: usize) -> Option<String> {
+    if shown.is_empty() {
+        return None;
+    }
+    // The CLI is named unless it's the only one and the default, as in the pane's header.
+    let named = shown.len() > 1 || shown.iter().any(|(cli, _)| !cli.is_default());
+    let text = |long: bool| -> String {
+        let parts: Vec<String> = shown
+            .iter()
+            .map(|(cli, windows)| {
+                let text: Vec<String> = windows
+                    .iter()
+                    .map(|(w, _)| {
+                        let used = format!("{} {}%", label(w.minutes), percent(w.used));
+                        match w.resets_at {
+                            Some(at) if long => {
+                                format!("{used} used, resets in {}", until(at.saturating_sub(now)))
+                            }
+                            _ if long => format!("{used} used"),
+                            _ => used,
+                        }
+                    })
+                    .collect();
+                let name = if named { format!("{} ", cli.label()) } else { String::new() };
+                // As old as the oldest number shown. One whose time is only from a clock since
+                // put back can't be told.
+                let ahead = windows.iter().any(|(_, at)| at.is_none());
+                let oldest = windows.iter().filter_map(|(_, at)| *at).min().unwrap_or(now);
+                let age = now.saturating_sub(oldest);
+                let old = if ahead {
+                    " (age unknown)".to_string()
+                } else if age > OLD {
+                    format!(" ({})", util::ago_words(age))
+                } else {
+                    String::new()
+                };
+                format!("{name}{}{old}", text.join(" · "))
+            })
+            .collect();
+        parts.join(" · ")
+    };
+    [true, false].into_iter().map(text).find(|t| util::width(t) <= room)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store;
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!("tests/fixtures/limits/{name}")).unwrap()
+    }
+
+    fn week(used: f64, resets_in: i64) -> Window {
+        Window { minutes: WEEK, resets_at: Some(NOW + resets_in), used }
+    }
+
+    fn claude(at: i64, windows: Vec<Window>) -> Reading {
+        Reading { at, cli: "Claude".into(), windows, ..Reading::default() }
+    }
+
+    fn codex(at: i64, windows: Vec<Window>) -> Reading {
+        Reading { at, cli: "Codex".into(), windows, ..Reading::default() }
+    }
+
+    /// The facts of `readings`, merged in that order with the clock at `NOW`.
+    fn facts(readings: &[&Reading]) -> Facts {
+        let mut all = Facts::default();
+        for r in readings {
+            all.fold(r, NOW);
+        }
+        all
+    }
+
+    /// The line for whole readings, one for each CLI, each merged as of its own time.
+    fn line_of(readings: &[Reading], now: i64, room: usize) -> Option<String> {
+        let mut all = Facts::default();
+        for r in readings {
+            all.fold(r, r.at);
+        }
+        all.line(now, room)
+    }
+
+    /// When the fixtures were written: their resets are less than a week after.
+    const WRITTEN: i64 = 1_795_780_000;
+
+    #[test]
+    fn reads_a_claude_status_line() {
+        // As Claude Code 2.1.332 gave it on a plan with a weekly limit only.
+        let r = parse_claude(&fixture("claude-week.json"), WRITTEN).unwrap();
+        assert_eq!(
+            r,
+            Reading {
+                api_ms: Some(3408),
+                at: WRITTEN,
+                cli: "Claude".into(),
+                cost_usd: Some(0.01094117),
+                held: vec![],
+                tokens: None,
+                windows: vec![Window { minutes: WEEK, resets_at: Some(1795971600), used: 25.0 }],
+            }
+        );
+        assert_eq!(r.cli(), Some(Cli::Claude));
+        // The docs' example: both windows, a fraction of a percent.
+        let r = parse_claude(&fixture("claude-both.json"), 1738420000).unwrap();
+        assert_eq!(
+            r.windows,
+            [
+                Window { minutes: FIVE_HOURS, resets_at: Some(1738425600), used: 23.5 },
+                Window { minutes: WEEK, resets_at: Some(1738857600), used: 41.2 },
+            ]
+        );
+        // Before the first response, and with no subscription: no limits.
+        assert_eq!(parse_claude(&fixture("claude-start.json"), WRITTEN), None);
+    }
+
+    #[test]
+    fn a_claude_window_that_is_not_a_limit_is_left_out() {
+        let limits = |v: Value| parse_claude(&json!({ "rate_limits": v }).to_string(), NOW);
+        let week = |v: Value| limits(json!({ "seven_day": v })).map(|r| r.windows[0].clone());
+        assert_eq!(
+            week(json!({ "used_percentage": 7 })),
+            Some(Window { minutes: WEEK, resets_at: None, used: 7.0 })
+        );
+        let in_a_week = NOW + 7 * 86400;
+        assert_eq!(
+            week(json!({ "used_percentage": 7, "resets_at": in_a_week + SLACK })),
+            Some(Window { minutes: WEEK, resets_at: Some(in_a_week + SLACK), used: 7.0 })
+        );
+        for odd in [
+            json!({ "used_percentage": "7" }),
+            json!({ "used_percentage": -1 }),
+            json!({ "used_percentage": 1e300 }),
+            json!({ "resets_at": 5 }),
+            // A reset that can't be one: further out than the window allows (in milliseconds,
+            // say), before the epoch, or not a whole number of seconds.
+            json!({ "used_percentage": 7, "resets_at": in_a_week + SLACK + 1 }),
+            json!({ "used_percentage": 7, "resets_at": NOW * 1000 }),
+            json!({ "used_percentage": 7, "resets_at": -5 }),
+            json!({ "used_percentage": 7, "resets_at": "soon" }),
+            json!({ "used_percentage": 7, "resets_at": 1.5e9 }),
+            json!(null),
+            json!(7),
+        ] {
+            assert_eq!(week(odd.clone()), None, "{odd}");
+        }
+        // The five hours' reset is at most five hours out.
+        let five = |resets_at: i64| {
+            limits(json!({ "five_hour": { "used_percentage": 7, "resets_at": resets_at } }))
+        };
+        assert!(five(NOW + 5 * 3600 + SLACK).is_some());
+        assert_eq!(five(NOW + 5 * 3600 + SLACK + 1), None);
+        // A gateway's spend limit counts dollars; an unknown window has no known length.
+        assert_eq!(limits(json!({ "spend_limit": { "used_percentage": 50 } })), None);
+        assert_eq!(limits(json!({ "seven_day_fast": { "used_percentage": 50 } })), None);
+        assert_eq!(limits(json!(null)), None);
+        assert_eq!(parse_claude("", NOW), None);
+        assert_eq!(parse_claude("[1]", NOW), None);
+    }
+
+    #[test]
+    fn reads_the_last_limits_of_a_codex_rollout() {
+        // As Codex 0.171 wrote it on a plan with a weekly limit only: the first window is the week.
+        let r = parse_codex(&fixture("codex-week.jsonl")).unwrap();
+        assert_eq!(
+            r,
+            Reading {
+                api_ms: None,
+                at: util::parse_ts("2026-10-09T10:33:24.233Z").unwrap(),
+                cli: "Codex".into(),
+                cost_usd: None,
+                held: vec![],
+                tokens: Some(Tokens {
+                    cached_input: 1280,
+                    input: 1500,
+                    output: 300,
+                    reasoning_output: 120,
+                    total: 1800,
+                }),
+                windows: vec![Window { minutes: WEEK, resets_at: Some(1792060000), used: 5.0 }],
+            }
+        );
+        // As Codex 0.130 wrote it: five hours first, then the week; an older line is passed over.
+        let r = parse_codex(&fixture("codex-both.jsonl")).unwrap();
+        assert_eq!(
+            r.windows,
+            [
+                Window { minutes: FIVE_HOURS, resets_at: Some(1778346000), used: 12.0 },
+                Window { minutes: WEEK, resets_at: Some(1778900000), used: 40.0 },
+            ]
+        );
+        // A session on an API key: the plan's line, with no window.
+        assert_eq!(parse_codex(&fixture("codex-api-key.jsonl")), None);
+    }
+
+    fn token_count(at: &str, limits: &Value) -> String {
+        json!({ "timestamp": at, "type": "event_msg",
+            "payload": { "type": "token_count", "info": null, "rate_limits": limits } })
+        .to_string()
+    }
+
+    /// The week, resetting a day after the lines' time.
+    fn primary(used: f64, id: &Value) -> Value {
+        json!({ "limit_id": id,
+            "primary": { "used_percent": used, "window_minutes": 10080, "resets_at": 1791626400 },
+            "secondary": null })
+    }
+
+    #[test]
+    fn codex_lines_that_are_not_the_plans_are_passed_over() {
+        let at = "2026-10-09T10:00:00.000Z";
+        let later = "2026-10-09T10:05:00.000Z";
+        let used = |tail: String| parse_codex(&tail).map(|r| r.windows[0].used);
+        let plan = token_count(at, &primary(5.0, &json!("codex")));
+        // Another limit's numbers, a line with none yet and a line cut short come after it.
+        for after in [
+            token_count(later, &primary(90.0, &json!("codex_other"))),
+            token_count(later, &Value::Null),
+            token_count(later, &primary(90.0, &json!(7))),
+            r#"{"timestamp":"2026-10-09T10:05:00.000Z","type":"event_msg","payload":{"type":"token_count","#.into(),
+            json!({ "timestamp": later, "type": "response_item",
+                "payload": { "type": "message", "text": "token_count" } })
+            .to_string(),
+        ] {
+            assert_eq!(used(format!("{plan}\n{after}\n")), Some(5.0), "{after}");
+        }
+        // Older files have no `limit_id`.
+        let mut old = primary(6.0, &Value::Null);
+        old.as_object_mut().unwrap().remove("limit_id");
+        assert_eq!(used(token_count(at, &old)), Some(6.0));
+        // The newest line of the plan's decides, even when it can't be read as a reading.
+        let undated = token_count("soon", &primary(7.0, &json!("codex")));
+        assert_eq!(used(format!("{plan}\n{undated}\n")), None);
+        let no_length = json!({ "limit_id": "codex", "primary": { "used_percent": 7.0 } });
+        assert_eq!(used(format!("{plan}\n{}\n", token_count(later, &no_length))), None);
+        // A reset more than a week after the line is no reset time.
+        let far = json!({ "limit_id": "codex", "primary": { "used_percent": 7.0,
+            "window_minutes": 10080, "resets_at": 1791626400_i64 * 1000 } });
+        assert_eq!(used(token_count(later, &far)), None);
+        assert_eq!(parse_codex(""), None);
+    }
+
+    /// A folder of Codex's rollout files, and one outside it.
+    fn rollouts(name: &str) -> (PathBuf, PathBuf) {
+        let dir = store::scratch::dir().join(name);
+        let (inside, outside) = (dir.join("codex/sessions"), dir.join("elsewhere"));
+        std::fs::create_dir_all(inside.join("2026/10/09")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        (inside, outside)
+    }
+
+    #[test]
+    fn reads_the_end_of_a_file_from_a_whole_line() {
+        let (folder, _) = rollouts("limits-tail");
+        let path = folder.join("2026/10/09/rollout.jsonl");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        assert_eq!(tail(&path, &folder, TAIL).as_deref(), Some("one\ntwo\n"));
+        assert_eq!(tail(&path, &folder, 4).as_deref(), Some(""));
+        assert_eq!(tail(&path, &folder, 5).as_deref(), Some("two\n"));
+        // Longer than is read: the line the read starts inside is dropped.
+        let long = "x".repeat(usize::try_from(TAIL).unwrap());
+        std::fs::write(&path, format!("{long}\nlast\n")).unwrap();
+        assert_eq!(tail(&path, &folder, TAIL).as_deref(), Some("last\n"));
+        std::fs::write(&path, format!("{long}{long}")).unwrap();
+        assert_eq!(tail(&path, &folder, TAIL).as_deref(), Some(""));
+        assert_eq!(tail(&folder.join("missing"), &folder, TAIL), None);
+    }
+
+    #[test]
+    fn only_a_plain_file_in_the_clis_own_folder_is_read() {
+        let (folder, outside) = rollouts("limits-where");
+        let elsewhere = outside.join("rollout.jsonl");
+        std::fs::write(&elsewhere, "one\n").unwrap();
+        // Outside it, by its own path or by one through the folder.
+        assert_eq!(tail(&elsewhere, &folder, TAIL), None);
+        assert_eq!(tail(&folder.join("../../elsewhere/rollout.jsonl"), &folder, TAIL), None);
+        // A link inside it to a file outside, and one to a device that never ends.
+        let link = folder.join("2026/10/09/rollout-link.jsonl");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        assert_eq!(tail(&link, &folder, TAIL), None);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        assert_eq!(tail(&link, &folder, TAIL), None);
+        // A named pipe inside it, which is never waited on, and a folder.
+        let pipe = folder.join("2026/10/09/rollout-pipe.jsonl");
+        let c = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a path as a C string that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(tail(&pipe, &folder, TAIL), None);
+        assert_eq!(tail(&folder.join("2026"), &folder, TAIL), None);
+        // The folder itself may be a link, as a linked home is.
+        let linked = outside.join("sessions-link");
+        std::os::unix::fs::symlink(&folder, &linked).unwrap();
+        let path = folder.join("2026/10/09/rollout.jsonl");
+        std::fs::write(&path, "one\n").unwrap();
+        assert_eq!(tail(&path, &linked, TAIL).as_deref(), Some("one\n"));
+        assert_eq!(
+            tail(&linked.join("2026/10/09/rollout.jsonl"), &folder, TAIL).as_deref(),
+            Some("one\n")
+        );
+    }
+
+    #[test]
+    fn saves_a_reading_whole_and_keeps_the_time_of_one_repeated() {
+        let status = store::scratch::dir().join("limits-save/acme/ENG-52.json");
+        let reading = |at: i64, api_ms: u64, used: f64| Reading {
+            api_ms: Some(api_ms),
+            cost_usd: Some(0.25),
+            ..claude(at, vec![week(used, 3600)])
+        };
+        save(&status, reading(NOW, 100, 24.0)).unwrap();
+        let path = file(&status);
+        assert!(path.ends_with("ENG-52.limits"));
+        assert_eq!(read(&path), Some(reading(NOW, 100, 24.0)));
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no temp file");
+        // A timer runs the status line again five minutes on, with nothing new from the API.
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        save(&status, reading(NOW + 300, 100, 24.0)).unwrap();
+        assert_eq!(read(&path).unwrap().at, NOW);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), written, "not rewritten");
+        // A response since: confirmed now, whether or not the percent moved.
+        save(&status, reading(NOW + 600, 250, 24.0)).unwrap();
+        assert_eq!(read(&path).unwrap().at, NOW + 600);
+        // A percent that moved is news, though the API time didn't.
+        save(&status, reading(NOW + 900, 250, 25.0)).unwrap();
+        assert_eq!(read(&path), Some(reading(NOW + 900, 250, 25.0)));
+        // Codex's reading has its line's time, which stands.
+        save(&status, codex(NOW - 50, vec![week(5.0, 3600)])).unwrap();
+        assert_eq!(read(&path), Some(codex(NOW - 50, vec![week(5.0, 3600)])));
+    }
+
+    #[test]
+    fn a_window_that_resets_gives_an_old_reading_no_new_time() {
+        let status = store::scratch::dir().join("limits-reset/acme/ENG-52.json");
+        let five = Window { minutes: FIVE_HOURS, resets_at: Some(NOW + 3600), used: 40.0 };
+        let both =
+            Reading { api_ms: Some(100), ..claude(NOW, vec![five.clone(), week(24.0, 86400)]) };
+        save(&status, both).unwrap();
+        // An hour on, the five hours reset and Claude Code runs the status line again with the
+        // week alone: no response since, so the reading is as old as it was.
+        let after = Reading { api_ms: Some(100), ..claude(NOW + 3600, vec![week(24.0, 86400)]) };
+        save(&status, after).unwrap();
+        let saved = read(&file(&status)).unwrap();
+        assert_eq!((saved.at, saved.windows.len()), (NOW, 1));
+        // So another session's newer reading of the week still stands over it.
+        let other = claude(NOW + 60, vec![week(25.0, 86400)]);
+        let all = facts(&[&other, &saved]);
+        assert_eq!(all.line(NOW + 3600, 200).unwrap(), "week 25% used, resets in 23h (59m ago)");
+        // The five hours coming back, with the same numbers and no response since, is no news.
+        let back = Reading {
+            api_ms: Some(100),
+            ..claude(NOW + 3700, vec![five.clone(), week(24.0, 86400)])
+        };
+        save(&status, back).unwrap();
+        let saved = read(&file(&status)).unwrap();
+        assert_eq!((saved.at, saved.windows.len(), saved.held.len()), (NOW, 2, 0));
+    }
+
+    #[test]
+    fn the_record_holds_numbers_and_the_clis_name_only() {
+        let r = parse_claude(&fixture("claude-week.json"), WRITTEN).unwrap();
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"api_ms":3408,"at":1795780000,"cli":"Claude","cost_usd":0.01094117,"windows":[{"minutes":10080,"resets_at":1795971600,"used":25.0}]}"#
+        );
+        let r = parse_codex(&fixture("codex-week.jsonl")).unwrap();
+        let text = serde_json::to_string(&r).unwrap();
+        assert_eq!(
+            text,
+            r#"{"at":1791542004,"cli":"Codex","tokens":{"cached_input":1280,"input":1500,"output":300,"reasoning_output":120,"total":1800},"windows":[{"minutes":10080,"resets_at":1792060000,"used":5.0}]}"#
+        );
+        // Nothing of what was said, and no path: every value is a number but the CLI's name.
+        fn strings(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::String(s) => out.push(s.clone()),
+                Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+                Value::Object(o) => o.values().for_each(|v| strings(v, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        strings(&serde_json::from_str(&text).unwrap(), &mut found);
+        assert_eq!(found, ["Codex"]);
+    }
+
+    #[test]
+    fn reads_records_other_releases_wrote() {
+        // A newer release's fields, and odd values, which read as none.
+        let r = parse_record(
+            r#"{"at":"soon","cli":"Claude","plan":"max","cost_usd":"lots","windows":[{"minutes":10080,"used":25,"label":"week"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r, claude(0, vec![Window { minutes: WEEK, resets_at: None, used: 25.0 }]));
+        // Windows that can't be limits are dropped; with none left there's no reading.
+        let r = parse_record(&format!(
+            r#"{{"at":{NOW},"cli":"Codex","windows":[{{"minutes":10080,"used":5}},{{"minutes":0,"used":5}},{{"minutes":300,"used":-2}},{{"minutes":300,"used":5,"resets_at":{}}}]}}"#,
+            NOW * 1000
+        ))
+        .unwrap();
+        assert_eq!(r.windows, [Window { minutes: WEEK, resets_at: None, used: 5.0 }]);
+        // So are windows held that can't be, which would otherwise make a window's return no news.
+        let r = parse_record(&format!(
+            r#"{{"at":{NOW},"cli":"Claude","windows":[{{"minutes":10080,"used":5}}],"held":[{{"minutes":300,"used":5,"resets_at":{}}},{{"minutes":300,"used":7}}]}}"#,
+            NOW * 1000
+        ))
+        .unwrap();
+        assert_eq!(r.held, [Window { minutes: FIVE_HOURS, resets_at: None, used: 7.0 }]);
+        for none in [r#"{"cli":"Claude","windows":[]}"#, r#"{"windows":7}"#, "[1]", "{", ""] {
+            assert_eq!(parse_record(none), None, "{none}");
+        }
+        // A window as long as no window is, a time long before the epoch, a reset as late as
+        // can be: read and shown, or not, without the arithmetic overflowing (found by
+        // `any_record_reads_and_its_line_fits`).
+        let huge = |at: i64, resets: &str| {
+            let w = format!(r#"{{"minutes":153722867280912931,"used":5{resets}}}"#);
+            parse_record(&format!(r#"{{"at":{at},"cli":"Claude","windows":[{w}]}}"#))
+        };
+        let far = format!(r#","resets_at":{}"#, i64::MAX);
+        assert_eq!(huge(i64::MIN, &far), None, "a reset no window that old reaches");
+        for (at, resets) in [(i64::MIN, ""), (0, ""), (0, far.as_str()), (i64::MAX, far.as_str())] {
+            let r = huge(at, resets).unwrap();
+            let all = facts(&[&r]);
+            all.line(0, 200);
+            all.line(i64::MAX, 200);
+            all.line(i64::MIN, 200);
+        }
+        // A CLI this release doesn't know has no line.
+        let other = Reading { cli: "Other".into(), ..claude(NOW, vec![week(5.0, 60)]) };
+        assert_eq!(facts(&[&other]).line(NOW, 200), None);
+    }
+
+    fn five(used: f64, resets_in: i64) -> Window {
+        Window { minutes: FIVE_HOURS, resets_at: Some(NOW + resets_in), used }
+    }
+
+    /// The fact kept for `cli`'s window of `minutes`.
+    fn fact<'a>(all: &'a Facts, cli: &str, minutes: i64) -> &'a Fact {
+        all.0[&(cli.to_string(), minutes)].reset.as_ref().unwrap()
+    }
+
+    #[test]
+    fn each_window_shows_the_most_any_reading_of_its_period_gave() {
+        assert_eq!(Facts::default().line(NOW, 200), None);
+        // A five-hour reading from a session since closed, and an older week from another: each
+        // window has its own fact, and the week stays once the five hours reset.
+        let a = claude(NOW - 30, vec![five(90.0, 60)]);
+        let b = claude(NOW - 2400, vec![week(60.0, 86400)]);
+        for order in [[&a, &b], [&b, &a]] {
+            let all = facts(&order);
+            assert_eq!(
+                all.line(NOW, 200).unwrap(),
+                "5h 90% used, resets in 1m · week 60% used, resets in 1d (40m ago)"
+            );
+            assert_eq!(
+                all.line(NOW + 120, 200).unwrap(),
+                "week 60% used, resets in 23h 58m (42m ago)"
+            );
+        }
+        // Two readings of one period from the same second: the greater stands, in either order.
+        let c = claude(NOW, vec![week(80.0, 86400)]);
+        let d = claude(NOW, vec![week(81.0, 86400)]);
+        assert_eq!(facts(&[&c, &d]), facts(&[&d, &c]));
+        assert_eq!(facts(&[&c, &d]).line(NOW, 200).unwrap(), "week 81% used, resets in 1d");
+        // One reading names the week, another the same week lower, a third the five hours only.
+        let e = claude(NOW, vec![week(60.0, 86400)]);
+        let f = claude(NOW, vec![five(10.0, 3600)]);
+        assert_eq!(
+            facts(&[&c, &e, &f]).line(NOW, 200).unwrap(),
+            "5h 10% used, resets in 1h · week 80% used, resets in 1d"
+        );
+        // Two windows of one length in one record are merged like any two readings.
+        let twice = claude(NOW, vec![week(10.0, 86400), week(50.0, 86400)]);
+        let g = claude(NOW, vec![week(30.0, 86400)]);
+        assert_eq!(facts(&[&twice, &g]), facts(&[&g, &twice]));
+        assert_eq!(facts(&[&twice, &g]).line(NOW, 200).unwrap(), "week 50% used, resets in 1d");
+        // Codex's are its own account's.
+        let h = codex(NOW - 30, vec![week(5.0, 90000)]);
+        assert_eq!(
+            facts(&[&c, &h]).line(NOW, 200).unwrap(),
+            "Claude week 80% used, resets in 1d · Codex week 5% used, resets in 1d 1h"
+        );
+        // A CLI this release doesn't know has no fact.
+        let other = Reading { cli: "Other".into(), ..claude(NOW, vec![week(5.0, 60)]) };
+        assert_eq!(facts(&[&other]), Facts::default());
+    }
+
+    #[test]
+    fn a_later_period_replaces_an_earlier_one_and_never_the_reverse() {
+        // 90% of a week, then the week resets early: the new period's 5% stands...
+        let old = claude(NOW - 600, vec![week(90.0, 86400)]);
+        let new = claude(NOW, vec![week(5.0, 86400 * 4)]);
+        assert_eq!(facts(&[&old, &new]).line(NOW, 200).unwrap(), "week 5% used, resets in 4d");
+        // ...and a reading of the old period read afterwards says nothing.
+        let stale = claude(NOW + 5, vec![week(95.0, 86400)]);
+        assert_eq!(
+            facts(&[&old, &new, &stale]).line(NOW + 60, 200).unwrap(),
+            "week 5% used, resets in 3d 23h"
+        );
+        // Resets within `PERIOD` of each other are one period, exactly `PERIOD` apart included:
+        // the latest reset and the greatest percent are kept.
+        let wobble = claude(NOW, vec![week(6.0, 86400 * 4 + PERIOD)]);
+        let all = facts(&[&new, &wobble]);
+        let kept =
+            Fact { resets_at: NOW + 86400 * 4 + PERIOD, used: 6.0, at: NOW, dated: Some(NOW) };
+        assert_eq!(fact(&all, "Claude", WEEK), &kept);
+        let lower = claude(NOW, vec![week(1.0, 86400 * 4 + PERIOD)]);
+        assert_eq!(fact(&facts(&[&new, &lower]), "Claude", WEEK).used, 5.0);
+        // A second more, and it's a later period's.
+        let next = claude(NOW, vec![week(1.0, 86400 * 4 + PERIOD + 1)]);
+        assert_eq!(fact(&facts(&[&new, &next]), "Claude", WEEK).used, 1.0);
+    }
+
+    #[test]
+    fn a_window_with_no_reset_time_is_the_later_readings() {
+        let bare =
+            |at: i64, used: f64| codex(at, vec![Window { minutes: WEEK, resets_at: None, used }]);
+        // The later reading stands, lower or not; of one second, the greater, in either order.
+        let line = |rs: [&Reading; 2]| facts(&rs).line(NOW, 200).unwrap();
+        assert_eq!(line([&bare(NOW, 30.0), &bare(NOW - 60, 40.0)]), "Codex week 30% used");
+        assert_eq!(line([&bare(NOW - 60, 40.0), &bare(NOW, 30.0)]), "Codex week 30% used");
+        assert_eq!(line([&bare(NOW, 30.0), &bare(NOW, 40.0)]), "Codex week 40% used");
+        assert_eq!(line([&bare(NOW, 40.0), &bare(NOW, 30.0)]), "Codex week 40% used");
+        // One with a reset time shows while it's live...
+        let placed = codex(NOW - 600, vec![week(20.0, 86400)]);
+        for order in [[&placed, &bare(NOW, 30.0)], [&bare(NOW, 30.0), &placed]] {
+            assert_eq!(line(order), "Codex week 20% used, resets in 1d");
+        }
+        // ...and once its period has reset, a bare reading since does, but not one from before.
+        let after =
+            codex(NOW + 86400 + 60, vec![Window { minutes: WEEK, resets_at: None, used: 0.0 }]);
+        let mut all = facts(&[&placed, &bare(NOW, 30.0)]);
+        assert_eq!(all.line(NOW + 86400 + 120, 200), None);
+        all.fold(&after, NOW + 86400 + 60);
+        assert_eq!(all.line(NOW + 86400 + 120, 200).unwrap(), "Codex week 0% used");
+        // A bare reading from a clock that was ahead doesn't hide correctly dated ones...
+        let ahead = bare(NOW + 86400 * 3, 99.0);
+        for order in [[&ahead, &bare(NOW, 30.0)], [&bare(NOW, 30.0), &ahead]] {
+            assert_eq!(line(order), "Codex week 30% used");
+        }
+        // ...shows, of unknown age, when it's the only one...
+        assert_eq!(facts(&[&ahead]).line(NOW, 200).unwrap(), "Codex week 99% used (age unknown)");
+        // ...and once the clock reaches its date, it's the latest.
+        let all = facts(&[&ahead, &bare(NOW, 30.0)]);
+        assert_eq!(all.line(NOW + 86400 * 3, 200).unwrap(), "Codex week 99% used");
+        // One merged while the clock was an hour ahead, then the clock is put right: the next
+        // correctly dated reading shows.
+        let mut all = Facts::default();
+        all.fold(&bare(NOW + 3600, 99.0), NOW + 3600);
+        all.fold(&bare(NOW, 30.0), NOW);
+        assert_eq!(all.line(NOW, 200).unwrap(), "Codex week 30% used");
+        // Once the correctly dated one has expired, an ahead one shows, of unknown age.
+        let mut all = Facts::default();
+        all.fold(&bare(NOW - 86400 * 8, 10.0), NOW);
+        all.fold(&bare(NOW + 3600, 99.0), NOW);
+        assert_eq!(all.line(NOW, 200).unwrap(), "Codex week 99% used (age unknown)");
+        // Since a reset is from the second of the reset on.
+        let at_reset = |at: i64| {
+            let mut all = facts(&[&placed]);
+            all.fold(&bare(at, 0.0), NOW + 86400 + 60);
+            all.line(NOW + 86400 + 60, 200)
+        };
+        assert_eq!(at_reset(NOW + 86400).unwrap(), "Codex week 0% used");
+        assert_eq!(at_reset(NOW + 86400 - 1), None);
+    }
+
+    #[test]
+    fn the_age_is_the_oldest_numbers_and_correctly_dated_times_give_it() {
+        // The five hours confirmed now, the week an hour ago: the line is as old as the week.
+        let both = facts(&[
+            &claude(NOW, vec![five(10.0, 3600)]),
+            &claude(NOW - 3600, vec![week(20.0, 86400)]),
+        ]);
+        assert_eq!(
+            both.line(NOW, 200).unwrap(),
+            "5h 10% used, resets in 1h · week 20% used, resets in 1d (1h ago)"
+        );
+        // A reading from a clock 40 minutes ahead, merged while it was: its number counts...
+        let ahead = claude(NOW + 2400, vec![week(26.0, 86400)]);
+        let mut all = Facts::default();
+        all.fold(&ahead, NOW + 2400);
+        // ...the clock is put right, and its age can't be told...
+        assert_eq!(all.line(NOW, 200).unwrap(), "week 26% used, resets in 1d (age unknown)");
+        assert_eq!(all.line(NOW, 22).unwrap(), "week 26% (age unknown)");
+        // ...until a correctly dated reading of the period comes: the number is still the
+        // greatest, and the age is the correctly dated one's.
+        all.fold(&claude(NOW - 1000, vec![week(25.0, 86400)]), NOW);
+        assert_eq!(all.line(NOW, 200).unwrap(), "week 26% used, resets in 1d (16m ago)");
+        // Once the clock reaches the ahead reading's date, that's the latest.
+        assert_eq!(all.line(NOW + 2400, 200).unwrap(), "week 26% used, resets in 23h 20m");
+        // A few seconds ahead is the same clock read a moment apart, when merged and when shown;
+        // a second more is a clock ahead.
+        let soon = facts(&[&claude(NOW + FUTURE, vec![week(25.0, 86400)])]);
+        assert_eq!(soon.line(NOW, 200).unwrap(), "week 25% used, resets in 1d");
+        assert_eq!(fact(&soon, "Claude", WEEK).dated, Some(NOW + FUTURE));
+        let past = facts(&[&claude(NOW + FUTURE + 1, vec![week(25.0, 86400)])]);
+        assert_eq!(fact(&past, "Claude", WEEK).dated, None);
+        assert_eq!(past.line(NOW, 200).unwrap(), "week 25% used, resets in 1d (age unknown)");
+        let bare = |at: i64| codex(at, vec![Window { minutes: WEEK, resets_at: None, used: 5.0 }]);
+        let slot = |all: Facts| all.0[&("Codex".to_string(), WEEK)].clone();
+        let soon = slot(facts(&[&bare(NOW + FUTURE)]));
+        assert_eq!((soon.bare, soon.bare_ahead), (Some((NOW + FUTURE, 5.0)), None));
+        let past = slot(facts(&[&bare(NOW + FUTURE + 1)]));
+        assert_eq!((past.bare, past.bare_ahead), (None, Some((NOW + FUTURE + 1, 5.0))));
+        // With two windows, either one's age unknown makes the line's.
+        let mut two = facts(&[&claude(NOW, vec![week(20.0, 86400)])]);
+        two.fold(&claude(NOW + 2400, vec![five(10.0, 3600 * 4)]), NOW + 2400);
+        assert_eq!(
+            two.line(NOW, 200).unwrap(),
+            "5h 10% used, resets in 4h · week 20% used, resets in 1d (age unknown)"
+        );
+    }
+
+    #[test]
+    fn data_that_breaks_the_period_assumption_still_merges_sanely() {
+        // Resets drifting 8 minutes at a time, so the first and last are further apart than a
+        // period allows: whichever order, the answer is one of the readings' periods with a
+        // percent one of them gave, and nothing fails.
+        let drift: Vec<Reading> = (0..3)
+            .map(|i| {
+                let used = [50.0, 40.0, 30.0][usize::try_from(i).unwrap()];
+                claude(NOW + i, vec![week(used, 86400 + 480 * i)])
+            })
+            .collect();
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [0, 2, 1]] {
+            let all = facts(&order.map(|i| &drift[i]));
+            let f = fact(&all, "Claude", WEEK);
+            assert!(drift.iter().any(|r| r.windows[0].resets_at == Some(f.resets_at)));
+            assert!([50.0, 40.0, 30.0].contains(&f.used), "{f:?}");
+            assert!(all.line(NOW, 200).is_some());
+        }
+    }
+
+    /// A reading for the property tests: a CLI, a time, and up to three windows, each the five
+    /// hours or the week, in one of three periods (a day apart, each reset wobbling within
+    /// `PERIOD`), or with no reset time. Ties are made common: equal times, equal percents, and a
+    /// wobble of exactly none or `PERIOD`.
+    fn any_reading() -> impl Strategy<Value = Reading> {
+        let used = prop_oneof![
+            2 => prop::sample::select(vec![0.0, 25.0, 50.0, 99.9]),
+            1 => (0u32..=1000).prop_map(|t| f64::from(t) / 10.0),
+        ];
+        let wobble = prop_oneof![2 => prop::sample::select(vec![0, PERIOD]), 1 => 0..=PERIOD];
+        let window = (
+            prop::sample::select(vec![FIVE_HOURS, WEEK]),
+            prop::option::weighted(0.85, (0..3i64, wobble)),
+            used,
+        )
+            .prop_map(|(minutes, period, used)| Window {
+                minutes,
+                resets_at: period.map(|(p, wobble)| NOW + 86400 * (p + 1) + wobble),
+                used,
+            });
+        let at = prop_oneof![
+            3 => prop::sample::select(vec![NOW - 60, NOW, NOW + 3600]),
+            1 => NOW - 3600..NOW + 60,
+        ];
+        (prop::sample::select(vec!["Claude", "Codex"]), at, prop::collection::vec(window, 1..=3))
+            .prop_map(|(cli, at, windows)| Reading {
+                at,
+                cli: cli.into(),
+                windows,
+                ..Reading::default()
+            })
+    }
+
+    /// The period a fact's reset is in, as `any_reading` makes them.
+    fn period(reset: i64) -> i64 {
+        (reset - NOW) / 86400
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Any readings, in any order and with any given again, give the same facts.
+        #[test]
+        fn the_facts_are_the_same_in_any_order_and_with_repeats(
+            readings in prop::collection::vec(any_reading(), 0..8),
+            seed in any::<u64>(),
+            repeats in prop::collection::vec(any::<prop::sample::Index>(), 0..4),
+        ) {
+            let once: Vec<&Reading> = readings.iter().collect();
+            let mut shuffled = once.clone();
+            for i in (1..shuffled.len()).rev() {
+                let n = u64::try_from(i).unwrap() + 1;
+                let j = usize::try_from(seed.rotate_left(u32::try_from(i).unwrap()) % n).unwrap();
+                shuffled.swap(i, j);
+            }
+            if !readings.is_empty() {
+                shuffled.extend(repeats.iter().map(|i| &readings[i.index(readings.len())]));
+            }
+            let all = facts(&once);
+            prop_assert_eq!(&all, &facts(&shuffled));
+            for now in [NOW, NOW + 3600, NOW + 86400 * 2] {
+                prop_assert_eq!(all.line(now, 400), facts(&shuffled).line(now, 400));
+            }
+        }
+
+        /// Merged at clocks that step ahead and back, the readings give the same numbers, once
+        /// the clock has passed every reading's date, as merged at one clock: the clock decides
+        /// only ages and expiry.
+        #[test]
+        fn the_number_doesnt_depend_on_the_clock_it_was_merged_at(
+            readings in prop::collection::vec(any_reading(), 1..8),
+            clocks in prop::collection::vec(
+                prop_oneof![
+                    3 => prop::sample::select(vec![NOW - 7200, NOW, NOW + FUTURE, NOW + 7200]),
+                    1 => NOW - 86400..NOW + 86400,
+                ],
+                8,
+            ),
+        ) {
+            let past = readings.iter().map(|r| r.at).max().unwrap() + FUTURE + 1;
+            let mut stepping = Facts::default();
+            let mut fixed = Facts::default();
+            for (r, clock) in readings.iter().zip(&clocks) {
+                stepping.fold(r, *clock);
+                fixed.fold(r, past);
+            }
+            // The numbers alone: the age in brackets can differ.
+            let numbers = |all: &Facts| {
+                all.line(past, 400).map(|l| {
+                    l.split(" (").map(|p| p.split_once(')').map_or(p, |(_, rest)| rest)).collect::<String>()
+                })
+            };
+            prop_assert_eq!(numbers(&stepping), numbers(&fixed));
+        }
+
+        /// As readings are merged in, a period's percent never goes down, and a later period
+        /// always replaces an earlier one.
+        #[test]
+        fn a_periods_percent_never_falls_and_later_periods_replace(
+            readings in prop::collection::vec(any_reading(), 1..8),
+        ) {
+            let mut all = Facts::default();
+            for r in &readings {
+                let before = all.0.clone();
+                all.fold(r, NOW);
+                for (key, slot) in &all.0 {
+                    let (Some(f), Some(b)) = (&slot.reset, before.get(key).and_then(|s| s.reset.as_ref()))
+                    else { continue };
+                    prop_assert!(period(f.resets_at) >= period(b.resets_at), "{b:?} became {f:?}");
+                    if period(f.resets_at) == period(b.resets_at) {
+                        prop_assert!(f.used >= b.used, "{b:?} became {f:?}");
+                        prop_assert!(f.at >= b.at && f.dated >= b.dated);
+                    }
+                }
+                for w in &r.windows {
+                    let slot = &all.0[&(r.cli.clone(), w.minutes)];
+                    if let Some(reset) = w.resets_at {
+                        let f = slot.reset.as_ref().expect("a window with a reset is kept");
+                        prop_assert!(period(f.resets_at) >= period(reset));
+                        if period(f.resets_at) == period(reset) {
+                            prop_assert!(f.used >= w.used);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_reading_that_says_nothing_new_keeps_its_time() {
+        let status = store::scratch::dir().join("limits-news/acme/ENG-52.json");
+        let saved = || read(&file(&status)).unwrap();
+        let five = Window { minutes: FIVE_HOURS, resets_at: Some(NOW + 3600), used: 40.0 };
+        // No API time at all: the same numbers keep the time they were first seen.
+        let none = |at: i64, windows: Vec<Window>| claude(at, windows);
+        save(&status, none(NOW, vec![five.clone(), week(24.0, 86400)])).unwrap();
+        save(&status, none(NOW + 30, vec![five.clone(), week(24.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW);
+        // A window gone is no news; a percent changed is.
+        save(&status, none(NOW + 60, vec![week(24.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW);
+        save(&status, none(NOW + 90, vec![week(25.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW + 90);
+        // So is a window that wasn't there, and a reset that moved.
+        save(&status, none(NOW + 120, vec![five.clone(), week(25.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW + 120);
+        let moved = Window { resets_at: Some(NOW + 7200), ..five };
+        save(&status, none(NOW + 150, vec![moved, week(25.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW + 150);
+        // A Claude reading over a Codex one with the same numbers and no API time is news.
+        save(&status, codex(NOW + 170, vec![week(25.0, 86400)])).unwrap();
+        save(&status, none(NOW + 180, vec![week(25.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW + 180);
+        // A Codex line's time stands, whatever it says.
+        save(&status, codex(NOW + 200, vec![week(5.0, 86400)])).unwrap();
+        save(&status, codex(NOW + 260, vec![week(5.0, 86400)])).unwrap();
+        assert_eq!(saved().at, NOW + 260);
+    }
+
+    #[test]
+    fn the_line_says_each_window_its_reset_and_its_age() {
+        let five =
+            Window { minutes: FIVE_HOURS, resets_at: Some(NOW + 3 * 3600 + 20 * 60), used: 40.4 };
+        let both = [claude(NOW, vec![five.clone(), week(25.0, 2 * 86400 + 4 * 3600)])];
+        assert_eq!(
+            line_of(&both, NOW, 200).unwrap(),
+            "5h 40.4% used, resets in 3h 20m · week 25% used, resets in 2d 4h"
+        );
+        // Short of room, the percents alone; shorter still, nothing.
+        assert_eq!(line_of(&both, NOW, 63).unwrap(), "5h 40.4% · week 25%");
+        assert_eq!(line_of(&both, NOW, 19).unwrap(), "5h 40.4% · week 25%");
+        assert_eq!(line_of(&both, NOW, 18), None);
+        // A window past its reset is left out: its percent is the last window's.
+        assert_eq!(
+            line_of(&both, NOW + 4 * 3600, 200).unwrap(),
+            "week 25% used, resets in 2d (4h ago)"
+        );
+        assert_eq!(line_of(&both, NOW + 3 * 86400, 200), None);
+        // At the very second it resets, too.
+        let at_reset = NOW + 3 * 3600 + 20 * 60;
+        assert_eq!(line_of(&both, at_reset, 200).unwrap(), "week 25% used, resets in 2d (3h ago)");
+        // Old once it's over a quarter of an hour since a response brought it.
+        let one = [claude(NOW, vec![week(25.0, 86400)])];
+        assert_eq!(line_of(&one, NOW + 900, 200).unwrap(), "week 25% used, resets in 23h 45m");
+        assert_eq!(
+            line_of(&one, NOW + 901, 200).unwrap(),
+            "week 25% used, resets in 23h 45m (15m ago)"
+        );
+        assert_eq!(line_of(&one, NOW + 901, 20).unwrap(), "week 25% (15m ago)");
+        // No reset time, other lengths, and more than all of it.
+        let odd = [codex(
+            NOW,
+            vec![
+                Window { minutes: 90, resets_at: None, used: 104.0 },
+                Window { minutes: 1440, resets_at: Some(NOW + 30), used: 0.04 },
+                Window { minutes: 43200, resets_at: Some(NOW + 61), used: 99.96 },
+            ],
+        )];
+        assert_eq!(
+            line_of(&odd, NOW, 200).unwrap(),
+            "Codex 90m 104% used · 1d <0.1% used, resets in 1m · 30d 99.9% used, resets in 2m"
+        );
+        // A window with no reset time says nothing once it's older than the window.
+        assert_eq!(line_of(&odd, NOW + 90 * 60 - 1, 200).unwrap(), "Codex 90m 104% used (1h ago)");
+        assert_eq!(line_of(&odd, NOW + 90 * 60, 200), None);
+        let tiny = [codex(NOW - 1000, vec![week(0.04, 86400)])];
+        assert_eq!(line_of(&tiny, NOW, 26).unwrap(), "Codex week <0.1% (16m ago)");
+        assert_eq!(label(600), "10h");
+        assert_eq!(
+            (until(3600), until(86400), until(90061)),
+            ("1h".into(), "1d".into(), "1d 1h".into())
+        );
+        let shown: Vec<String> = [0.0, 0.04, 0.4, 23.5, 41.2, 99.6, 99.96, 100.0, 104.0]
+            .into_iter()
+            .map(percent)
+            .collect();
+        assert_eq!(shown, ["0", "<0.1", "0.4", "23.5", "41.2", "99.6", "99.9", "100", "104"]);
+    }
+
+    /// A Claude window as a status line's input might hold it, and the window it must give, or
+    /// none: each kind decided here, not by the code under test.
+    fn claude_window(minutes: i64) -> impl Strategy<Value = (Value, Option<Window>)> {
+        let most = NOW + minutes * 60 + SLACK;
+        prop_oneof![
+            // Whole or not, with a reset in reach or none.
+            (0u32..=1000, prop::option::of(NOW..=most)).prop_map(move |(tenths, resets_at)| {
+                let used = f64::from(tenths) / 10.0;
+                let w = Window { minutes, resets_at, used };
+                let mut v = json!({ "used_percentage": used });
+                if let Some(r) = resets_at {
+                    v["resets_at"] = json!(r);
+                }
+                (v, Some(w))
+            }),
+            // A reset out of reach.
+            (most + 1..most * 1000)
+                .prop_map(|r| (json!({ "used_percentage": 5, "resets_at": r }), None)),
+            // A percent that isn't one.
+            prop_oneof![
+                Just(json!(-0.5)),
+                Just(json!(1000.5)),
+                Just(json!("5")),
+                Just(json!(null)),
+                Just(json!([5])),
+            ]
+            .prop_map(|u| (json!({ "used_percentage": u }), None)),
+            // Not a window.
+            prop_oneof![Just(json!(5)), Just(json!("week")), Just(json!(null)), Just(json!({}))]
+                .prop_map(|v| (v, None)),
+        ]
+    }
+
+    /// A rollout line, and what it is to the parser, decided here: the plan's limits (with the
+    /// percent it must give, or none when no window can be read), another's, or not one.
+    #[derive(Clone, Debug)]
+    enum Kind {
+        Plan(Option<f64>),
+        Other,
+    }
+
+    fn rollout_line() -> impl Strategy<Value = (String, Kind)> {
+        let at = "2026-10-09T10:00:00.000Z";
+        let resets: i64 = 1_791_626_400; // a day after `at`
+        let line = move |kind: &str, payload: Value| {
+            json!({ "timestamp": at, "type": kind, "payload": payload }).to_string()
+        };
+        prop_oneof![
+            // The plan's, with a window that is one.
+            (0u32..=1000, prop_oneof![Just(json!("codex")), Just(Value::Null)]).prop_map(
+                move |(tenths, id)| {
+                    let used = f64::from(tenths) / 10.0;
+                    let limits = json!({ "limit_id": id, "primary": { "used_percent": used,
+                        "window_minutes": 10080, "resets_at": resets }, "secondary": null });
+                    let payload = json!({ "type": "token_count", "rate_limits": limits });
+                    (line("event_msg", payload), Kind::Plan(Some(used)))
+                }
+            ),
+            // The plan's, with no window to read: an API key's, or a reset out of reach.
+            prop_oneof![
+                Just(json!({ "limit_id": "codex", "primary": null, "secondary": null })),
+                Just(json!({ "limit_id": "codex", "primary": { "used_percent": 5,
+                    "window_minutes": 10080, "resets_at": resets * 1000 } })),
+            ]
+            .prop_map(move |limits| {
+                let payload = json!({ "type": "token_count", "rate_limits": limits });
+                (line("event_msg", payload), Kind::Plan(None))
+            }),
+            // Another limit's, a line with none yet, and lines that aren't the event.
+            Just(line(
+                "event_msg",
+                json!({ "type": "token_count", "rate_limits": { "limit_id": "codex_other",
+                "primary": { "used_percent": 50, "window_minutes": 10080 } } })
+            ))
+            .prop_map(|l| (l, Kind::Other)),
+            Just(line("event_msg", json!({ "type": "token_count", "rate_limits": null })))
+                .prop_map(|l| (l, Kind::Other)),
+            "\\PC{0,20}".prop_map(move |text| {
+                (line("response_item", json!({ "type": "message", "text": text })), Kind::Other)
+            }),
+            Just(r#"{"type":"event_msg","payload":{"type":"token_count""#.to_string())
+                .prop_map(|l| (l, Kind::Other)),
+        ]
+    }
+
+    /// What every reading must be, whatever it was read from.
+    fn sound(r: &Reading) -> Result<(), TestCaseError> {
+        prop_assert!(!r.windows.is_empty());
+        prop_assert!(r.cli().is_some());
+        for w in &r.windows {
+            prop_assert!(w.plausible(r.at), "{w:?}");
+        }
+        prop_assert!(r.windows.is_sorted_by_key(|w| w.minutes));
+        Ok(())
+    }
+
+    fn value() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            any::<i64>().prop_map(Value::from),
+            any::<f64>().prop_map(Value::from),
+            (0.0..150.0f64).prop_map(Value::from),
+            (0..2_000_000_000i64).prop_map(Value::from),
+            "\\PC{0,8}".prop_map(Value::from),
+            Just(json!([1, "a"])),
+        ]
+    }
+
+    fn object(keys: &'static [&'static str]) -> impl Strategy<Value = Value> {
+        prop::collection::btree_map(prop::sample::select(keys), value(), 0..keys.len())
+            .prop_map(|m| Value::Object(m.into_iter().map(|(k, v)| (k.to_string(), v)).collect()))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn both_parsers_and_the_record_take_any_text(s in "\\PC{0,80}") {
+            prop_assert_eq!(parse_claude(&s, NOW), None);
+            parse_codex(&s);
+            parse_record(&s);
+        }
+
+        /// Whatever the status line's input holds, the reading has exactly the windows it should.
+        #[test]
+        fn a_claude_reading_is_what_the_input_says(
+            five in prop::option::of(claude_window(FIVE_HOURS)),
+            week in prop::option::of(claude_window(WEEK)),
+            cost in value(),
+        ) {
+            let mut limits = serde_json::Map::new();
+            let mut expected = Vec::new();
+            for (name, w) in [("five_hour", &five), ("seven_day", &week)] {
+                if let Some((v, window)) = w {
+                    limits.insert(name.into(), v.clone());
+                    expected.extend(window.clone());
+                }
+            }
+            let input = json!({ "rate_limits": limits, "cost": cost, "cwd": "/src/acme" });
+            match parse_claude(&input.to_string(), NOW) {
+                Some(r) => {
+                    sound(&r)?;
+                    prop_assert_eq!(&r.windows, &expected);
+                    prop_assert_eq!(r.at, NOW);
+                    prop_assert_eq!(parse_record(&serde_json::to_string(&r).unwrap()), Some(r));
+                }
+                None => prop_assert!(expected.is_empty()),
+            }
+        }
+
+        /// Whatever a rollout's lines hold, the reading is the last line of the plan's limits,
+        /// or none when that line has no window to read.
+        #[test]
+        fn a_codex_reading_is_the_last_of_the_plans_lines(
+            lines in prop::collection::vec(rollout_line(), 0..6),
+        ) {
+            let tail: String = lines.iter().map(|(l, _)| format!("{l}\n")).collect();
+            let expected = lines.iter().rev().find_map(|(_, kind)| match kind {
+                Kind::Plan(used) => Some(*used),
+                Kind::Other => None,
+            });
+            let got = parse_codex(&tail);
+            prop_assert_eq!(got.as_ref().map(|r| r.windows[0].used), expected.flatten());
+            if let Some(r) = got {
+                sound(&r)?;
+                prop_assert_eq!(parse_record(&serde_json::to_string(&r).unwrap()), Some(r.clone()));
+                let codex = facts(&[&r]).line(1791540000, 400);
+                prop_assert!(codex.is_some_and(|l| l.starts_with("Codex ")));
+            }
+        }
+
+        /// A record is other processes' text too: any object reads, and what it shows fits.
+        #[test]
+        fn any_record_reads_and_its_line_fits(
+            fields in object(&["api_ms", "at", "cli", "cost_usd", "tokens", "windows", "plan"]),
+            windows in prop::collection::vec(object(&["minutes", "resets_at", "used"]), 0..4),
+            cli in prop::sample::select(vec!["Claude", "Codex", "Other"]),
+            room in 0..120usize,
+            now in 0..2_000_000_000i64,
+        ) {
+            let mut v = fields;
+            if v.get("windows").is_none() {
+                v["windows"] = Value::Array(windows);
+            }
+            if v.get("cli").is_none() {
+                v["cli"] = json!(cli);
+            }
+            if let Some(r) = parse_record(&v.to_string()) {
+                if r.cli().is_some() {
+                    sound(&r)?;
+                }
+                if let Some(l) = facts(&[&r]).line(now, room) {
+                    prop_assert!(util::width(&l) <= room, "{l}");
+                }
+            }
+        }
+    }
+}
