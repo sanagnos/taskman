@@ -159,6 +159,9 @@ pub(super) enum Msg {
     LatestMessages(Vec<super::turns::LatestMessage>),
     /// The CLI of a fork asked for answered what it can do, or the probe panicked.
     Forked(super::fork::ForkAsk, Result<crate::coding_cli::ForkProbe, String>),
+    /// The account's usage limits a resumed session's transcript last held, read as it started
+    /// (`App::read_limits`).
+    Limits(crate::limits::Reading),
 }
 
 /// Where the threads send their `Msg`s: the App's channel, and the event loop's wake-up pipe
@@ -431,6 +434,7 @@ impl App {
                 Msg::Turns(id, turns) => self.turns_read(&id, turns),
                 Msg::LatestMessages(read) => self.latest_messages_read(read),
                 Msg::Forked(ask, probe) => self.forked(&ask, probe),
+                Msg::Limits(reading) => self.limits.fold(&reading, crate::util::now()),
                 Msg::Scanned(id, launch, kind, found) => self.scanned(&id, &launch, kind, found),
                 Msg::BackgroundStopped(id, launch, res) => {
                     self.background_stopped(&id, &launch, res);

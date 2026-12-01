@@ -7,7 +7,7 @@ use super::{AgentState, App, Away, Gone, Id, Level, Mode};
 use crate::background;
 use crate::session::{self, End, Session};
 use crate::store::{self, Ticket};
-use crate::{keys, resume, untrusted};
+use crate::{keys, limits, resume, untrusted};
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
@@ -237,7 +237,7 @@ impl App {
         let area = self.areas.claude;
         let name = self.qualified(&self.tickets[i].t);
         let launch = super::launch::launch_id();
-        let (cmd, watch) = self.starting(i, &name, &launch, Instant::now(), woken);
+        let (cmd, watch, resume) = self.starting(i, &name, &launch, Instant::now(), woken);
         // What the status file says is an earlier start's: at taskman's next start it would pass
         // for the session's latest conversation (`take_leftover_status`).
         let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
@@ -258,6 +258,9 @@ impl App {
                 tv.launch = Some(launch);
                 tv.watch = watch;
                 tv.status.started();
+                if let Some(sid) = resume {
+                    self.read_limits(i, sid);
+                }
             }
             // The pane says why; the toast only points there from another ticket.
             Err(e) => {
@@ -273,6 +276,27 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Reads, off the UI thread, the account's usage limits that conversation `sid`, which ticket
+    /// `i`'s session has just resumed, last held, for a CLI that writes them into its transcript
+    /// (`limits::last_in`): Codex runs no hook until the session's first turn, so its number
+    /// would wait for the user's first prompt. Saved beside the status file as a hook's are, so
+    /// the next start of taskman has it too, and merged into the footer's facts at once.
+    pub(super) fn read_limits(&self, i: usize, sid: String) {
+        let cli = self.tickets[i].t.cli;
+        let Some(folder) = cli.limits_folder() else { return };
+        let home = cli.home();
+        let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let read =
+                cli.transcript_in(&home, &sid).and_then(|p| limits::last_in(cli, &folder, &p));
+            if let Some(reading) = read {
+                let _ = limits::save(&status, reading.clone());
+                let _ = tx.send(Msg::Limits(reading));
+            }
+        });
     }
 
     /// What other sessions message ticket `i`'s session by: the name it started with while it

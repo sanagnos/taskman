@@ -320,10 +320,11 @@ impl App {
         })
     }
 
-    /// What `start_session` starts ticket `i` with at `now`: the command, and what the sleep
+    /// What `start_session` starts ticket `i` with at `now`: the command, what the sleep
     /// decisions watch of it, which is fresh (`Watch::fresh`) when the command starts a new
-    /// conversation, or `woken` (`taskman wake` asked for it). Both from one look at the
-    /// transcript, which for Codex walks its dated folders, so they can't disagree.
+    /// conversation, or `woken` (`taskman wake` asked for it), and the conversation it resumes.
+    /// All from one look at the transcript, which for Codex walks its dated folders, so they
+    /// can't disagree.
     pub(super) fn starting(
         &self,
         i: usize,
@@ -331,12 +332,13 @@ impl App {
         start: &str,
         now: Instant,
         woken: bool,
-    ) -> (CommandBuilder, Watch) {
+    ) -> (CommandBuilder, Watch, Option<String>) {
         let t = &self.tickets[i].t;
         let resume = self.resume_id(t);
         // A woken session waits for the agent that woke it, whatever conversation it resumes.
         let fresh = resume.is_none() || woken;
-        (self.build_command(t, session, start, resume), Watch::new(now, fresh))
+        let cmd = self.build_command(t, session, start, resume);
+        (cmd, Watch::new(now, fresh), resume.map(String::from))
     }
 
     /// The command that starts `t`'s session in the pane, named `session`, as start `start`

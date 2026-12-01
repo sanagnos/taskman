@@ -146,7 +146,7 @@ fn a_wakes_grace_goes_with_the_start_it_asked_for() {
     app.tickets[i].t.session_id = Some("sid-53".into());
     crate::store::Cli::Claude.leave_transcript("sid-53");
     let woken = app.tickets[i].woken;
-    let (_, watch) = app.starting(i, "ENG-53", "launch-3", std::time::Instant::now(), woken);
+    let (_, watch, _) = app.starting(i, "ENG-53", "launch-3", std::time::Instant::now(), woken);
     assert!(!watch.fresh, "resumed, and not woken");
 }
 
@@ -159,9 +159,9 @@ fn a_woken_start_gets_the_grace() {
     app.tickets[i].t.session_id = Some("sid-53".into());
     crate::store::Cli::Claude.leave_transcript("sid-53");
     let now = std::time::Instant::now();
-    let (cmd, watch) = app.starting(i, "ENG-53", "launch-1", now, true);
+    let (cmd, watch, _) = app.starting(i, "ENG-53", "launch-1", now, true);
     assert!(cmd.get_argv().iter().any(|a| a == "--resume") && watch.fresh);
-    let (_, watch) = app.starting(i, "ENG-53", "launch-1", now, false);
+    let (_, watch, _) = app.starting(i, "ENG-53", "launch-1", now, false);
     assert!(!watch.fresh, "resumed, and not woken");
 }
 

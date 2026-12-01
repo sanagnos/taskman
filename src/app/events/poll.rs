@@ -284,7 +284,7 @@ fn reads(app: &App, key: &str, cli: Cli, used: f64, ago: i64) {
 
 /// The footer's limits, with all the room they could want.
 fn limits_line(app: &App) -> Option<String> {
-    app.limits.line(crate::util::now(), 200)
+    app.limits.line(crate::util::now(), 200, None)
 }
 
 #[test]
@@ -297,17 +297,17 @@ fn the_newest_reading_of_the_usage_limits_shows_whichever_session_saved_it() {
     app.dirty.store(false, Ordering::Relaxed);
     app.poll_status();
     assert!(app.dirty.load(Ordering::Relaxed), "the footer changes outside a key");
-    assert_eq!(limits_line(&app).unwrap(), "week 24% used, resets in 2d 12h");
+    assert_eq!(limits_line(&app).unwrap(), "Claude: 24%");
     // Another session's reading is of the same account: the newer one stands, whichever file
     // is read later.
     reads(&app, "ENG-53", Cli::Claude, 23.0, 600);
     app.dirty.store(false, Ordering::Relaxed);
     app.poll_status();
-    assert_eq!(limits_line(&app).unwrap(), "week 24% used, resets in 2d 12h");
+    assert_eq!(limits_line(&app).unwrap(), "Claude: 24%");
     assert!(!app.dirty.load(Ordering::Relaxed), "an older reading changes nothing on screen");
     reads(&app, "ENG-70", Cli::Claude, 25.0, 5);
     app.poll_status();
-    assert_eq!(limits_line(&app).unwrap(), "week 25% used, resets in 2d 12h");
+    assert_eq!(limits_line(&app).unwrap(), "Claude: 25%");
     // A file read once isn't read again until it's written again: a newer reading put in its
     // place with the old time on the file isn't seen.
     let t = &app.tickets[index(&app, "ENG-70")].t;
@@ -318,15 +318,47 @@ fn the_newest_reading_of_the_usage_limits_shows_whichever_session_saved_it() {
     app.dirty.store(false, Ordering::Relaxed);
     app.poll_status();
     assert!(!app.dirty.load(Ordering::Relaxed));
-    assert_eq!(limits_line(&app).unwrap(), "week 25% used, resets in 2d 12h");
+    assert_eq!(limits_line(&app).unwrap(), "Claude: 25%");
 
     // Codex's sessions read their own account's.
     reads(&app, "ENG-61", Cli::Codex, 5.0, 3600);
     app.poll_status();
-    assert_eq!(
-        limits_line(&app).unwrap(),
-        "Claude week 25% used, resets in 2d 12h · Codex week 5% used, resets in 2d 12h (1h ago)"
-    );
+    assert_eq!(limits_line(&app).unwrap(), "Claude: 25% · Codex: 5% (1h ago)");
+}
+
+/// A Codex rollout file's limits line, written `ago` seconds ago, of a week `used` percent used
+/// and resetting at `resets_at`.
+fn rollout_limits(ago: i64, used: f64, resets_at: i64) -> String {
+    let line = serde_json::json!({ "timestamp": crate::app::test_support::iso(ago), "type": "event_msg", "payload": {
+        "type": "token_count", "info": null, "rate_limits": { "limit_id": "codex",
+            "primary": { "used_percent": used, "window_minutes": 10080, "resets_at": resets_at },
+            "secondary": null } } });
+    format!("{line}\n")
+}
+
+#[test]
+fn a_resumed_codex_session_shows_its_last_reading_before_its_first_turn() {
+    let mut app = acme_app();
+    let i = index(&app, "ENG-61");
+    let path = Cli::Codex.leave_transcript("sid-61");
+    reads(&app, "ENG-52", Cli::Claude, 28.0, 30);
+    app.poll_status();
+    let now = crate::util::now();
+    let line = |app: &App| app.limits.line(now, 200, Some(Cli::Codex)).unwrap();
+    assert_eq!(line(&app), "Claude: 28% · Codex: no reading yet");
+    // Its last reading is from a week that has since reset: still none.
+    std::fs::write(&path, rollout_limits(3 * 86400, 1.0, now - 60)).unwrap();
+    app.read_limits(i, "sid-61".into());
+    settle(&mut app);
+    assert_eq!(line(&app), "Claude: 28% · Codex: no reading yet");
+    // One of this week, two days old: it shows, with its age, and is saved as a hook's is.
+    std::fs::write(&path, rollout_limits(2 * 86400, 1.0, now + 3600)).unwrap();
+    app.read_limits(i, "sid-61".into());
+    settle(&mut app);
+    assert_eq!(line(&app), "Claude: 28% · Codex: 1% (2d ago)");
+    let t = &app.tickets[i].t;
+    let saved = limits::read(&limits::file(&store::status_file(&t.repo, &t.key))).unwrap();
+    assert_eq!((saved.cli.as_str(), saved.at), ("Codex", now - 2 * 86400));
 }
 
 #[test]
@@ -335,7 +367,7 @@ fn a_closed_tickets_reading_still_counts() {
     reads(&app, "ENG-53", Cli::Claude, 60.0, 2400);
     reads(&app, "ENG-52", Cli::Claude, 80.0, 30);
     app.poll_status();
-    assert_eq!(limits_line(&app).unwrap(), "week 80% used, resets in 2d 12h");
+    assert_eq!(limits_line(&app).unwrap(), "Claude: 80%");
     let t = app.tickets[index(&app, "ENG-52")].t.clone();
     let file = limits::file(&store::status_file(&t.repo, &t.key));
     // A start of the session, or of taskman, clears the status file and keeps the reading.
@@ -350,12 +382,12 @@ fn a_closed_tickets_reading_still_counts() {
     app.dirty.store(false, Ordering::Relaxed);
     app.poll_status();
     assert!(!app.dirty.load(Ordering::Relaxed));
-    assert_eq!(limits_line(&app).unwrap(), "week 80% used, resets in 2d 12h");
+    assert_eq!(limits_line(&app).unwrap(), "Claude: 80%");
     // The only other session's ticket closed too: still there.
     let i = index(&app, "ENG-53");
     app.tickets.remove(i);
     app.poll_status();
-    assert_eq!(limits_line(&app).unwrap(), "week 80% used, resets in 2d 12h");
+    assert_eq!(limits_line(&app).unwrap(), "Claude: 80%");
 }
 
 #[test]
@@ -382,5 +414,5 @@ fn two_projects_tickets_with_one_key_have_a_reading_each() {
     save("/src/acme", 80.0, 30);
     save("/src/notes", 60.0, 2400);
     app.poll_status();
-    assert_eq!(limits_line(&app).unwrap(), "week 80% used, resets in 2d 12h");
+    assert_eq!(limits_line(&app).unwrap(), "Claude: 80%");
 }
