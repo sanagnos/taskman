@@ -6,7 +6,7 @@ use super::accounts::first_account_provider;
 use super::sleep::{after_choices, after_label, cap_choices, cap_label};
 use super::sync::Msg;
 use super::{App, Field, Form, FormKind, Mode};
-use crate::{keys, notify, theme};
+use crate::{keys, notify, spend, store, theme};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Duration;
 
@@ -52,6 +52,30 @@ pub(super) fn prefix_tip(prefix: keys::Prefix, tmux: Option<&str>, screen: bool)
 /// What else the prefix key is used for, under its field in Settings.
 pub(super) fn prefix_hint(p: keys::Prefix) -> String {
     format!("{}. {p} a sends {p} itself to the session", p.conflict())
+}
+
+/// The General form's fields for the cap on what Claude sessions cost in a month (`spend`).
+const CAP: &str = "Monthly cap ($)";
+const CAP_DAY: &str = "Resets on day";
+const SPENT: &str = "Spent so far ($)";
+
+/// What's wrong with an amount typed in `field`, and what's taken instead: digits, with no
+/// separator for thousands, as "2.800,00" and "2,800.00" mean other amounts in other countries.
+fn not_amount(field: &str, why: spend::NotAmount, otherwise: &str) -> String {
+    match why {
+        spend::NotAmount::Form => format!(
+            "{field} is an amount in dollars, like 2800 or 2800.50, with no separator for thousands; {otherwise}"
+        ),
+        spend::NotAmount::Large => {
+            format!("{field} is at most {} dollars; {otherwise}", spend::MOST_DOLLARS)
+        }
+    }
+}
+
+/// A cap as its field shows it: whole dollars without the cents.
+fn cap_text(cap: u64) -> String {
+    let text = spend::in_dollars(cap);
+    text.strip_suffix(".00").map(str::to_string).unwrap_or(text)
 }
 
 const AUTO_INSTALL: &str = "Install automatically";
@@ -256,6 +280,10 @@ impl App {
         let value = if self.config.auto_update { AUTO_INSTALL } else { NOTIFY_ONLY };
         let hint = "checks at start and every hour; an update applies when taskman restarts";
         let prefix = self.config.prefix;
+        // What's spent in the cap's period so far, for the user to correct from `/usage`.
+        let period = spend::Period::at(crate::util::now(), self.config.claude_cap_day);
+        let spent = period.map(|p| spend::in_dollars(self.spend.spent(&p))).unwrap_or_default();
+        let corrected = period.is_some_and(|p| self.spend.corrected(&p));
         let fields = vec![
             Field::choice(
                 "Prefix key",
@@ -294,13 +322,80 @@ impl App {
                 notify_label(self.config.notify),
                 "a session needing you, once per wait",
             ),
+            Field::text(
+                CAP,
+                self.config.claude_cap().map(cap_text).unwrap_or_default(),
+                "for a login that reports no usage limits: the footer shows an estimate of the month's spend as a share of it; empty for none",
+            )
+            .under("Claude spending cap"),
+            Field::text(
+                CAP_DAY,
+                self.config.claude_cap_day.clamp(1, 31).to_string(),
+                "of the month, at this machine's midnight; a shorter month's last day. Changing it drops a correction to what's spent",
+            ),
+            Field::text(
+                SPENT,
+                spent.clone(),
+                if corrected {
+                    "as you set it, and what taskman counted since; empty it to go by taskman's own count"
+                } else {
+                    "what taskman counted since the reset; set it to what /usage says and taskman counts on from that"
+                },
+            ),
         ];
         let mut form = Form::new(FormKind::General, "General", fields);
         form.note = Some(self.updater.describe());
+        form.spent = Some(spent);
         Box::new(form)
     }
 
     pub(super) fn submit_general(&mut self, form: &Form) -> Result<(), String> {
+        // What can be wrong first, so nothing is changed when something is.
+        let cap = match form.value(CAP).as_str() {
+            "" => None,
+            text => match spend::dollars(text) {
+                Ok(0) => return Err("The cap is above zero; empty for none".into()),
+                Ok(cap) => Some(cap),
+                Err(why) => return Err(not_amount("The cap", why, "empty for none")),
+            },
+        };
+        let day = (form.value(CAP_DAY).parse::<u8>().ok())
+            .filter(|day| (1..=31).contains(day))
+            .ok_or("The reset day is a day of the month, 1 to 31")?;
+        // The value the form opened with is taskman's own estimate, not a correction.
+        let spent = match form.value(SPENT).as_str() {
+            text if Some(text) == form.spent.as_deref() => None,
+            "" => Some(None),
+            text => Some(Some(spend::dollars(text).map_err(|why| {
+                not_amount("Spent so far", why, "empty to go by taskman's own count")
+            })?)),
+        };
+        let now = crate::util::now();
+        let period = spend::Period::at(now, day);
+        if let (Some(Some(_)), None) = (spent, period) {
+            return Err("The system didn't say today's date, so the correction can't be placed in a month; try again".into());
+        }
+        // A correction is of the period it was made in: another reset day is another period. The
+        // day as the form showed it, so one set by hand outside 1 to 31 isn't taken for a change.
+        let moved = day != self.config.claude_cap_day.clamp(1, 31);
+        let mut dropped = moved && self.spend.uncorrect();
+        let mut corrected = dropped;
+        self.config.claude_cap_usd = cap.map(spend::usd);
+        self.config.claude_cap_day = day;
+        match (spent, period) {
+            (Some(Some(to)), Some(period)) => {
+                self.spend.correct(&period, to, now);
+                (corrected, dropped) = (true, false);
+            }
+            (Some(None), _) => corrected |= self.spend.uncorrect(),
+            _ => {}
+        }
+        let unsaved = if corrected {
+            self.spend_unsaved = true;
+            self.try_save_spend().err()
+        } else {
+            None
+        };
         self.config.auto_update = form.value("Updates") == AUTO_INSTALL;
         let pick = |label| form.value(label);
         let after = after_choices(self.config.sleep_after);
@@ -333,11 +428,24 @@ impl App {
         self.config.prefix = prefix;
         keys::set_prefix(prefix);
         self.save_config();
-        self.toast(if changed {
-            format!("Saved · commands now start with {prefix}")
-        } else {
-            "Saved".into()
-        });
+        let spend_json = store::tilde(&store::state_dir().join("spend.json"));
+        match unsaved {
+            // Never "Saved" over a correction that isn't.
+            Some(_) if self.spend.unreadable().is_some() => self.warn(format!(
+                "Saved; the correction is kept only until taskman quits: {spend_json} couldn't be read, and isn't written over"
+            )),
+            Some(why) => {
+                self.spend_failing = true;
+                self.error(format!(
+                    "{why}; the correction is kept until taskman quits, and taskman tries again each minute"
+                ));
+            }
+            None if dropped => {
+                self.toast("Saved · the correction to what's spent was for the old reset day, and is dropped");
+            }
+            None if changed => self.toast(format!("Saved · commands now start with {prefix}")),
+            None => self.toast("Saved"),
+        }
         self.settings_show(SettingsItem::General, self.general_form(), false);
         Ok(())
     }

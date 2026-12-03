@@ -352,6 +352,39 @@ fn with_keychain(app: &mut App) -> std::path::PathBuf {
     dir
 }
 
+/// Sets a cap of `dollars` a month on what Claude sessions cost, resetting on a day two weeks
+/// off, so a cost noted now is inside the period on whatever day the test runs.
+fn cap(app: &mut App, dollars: f64) {
+    app.config.claude_cap_usd = Some(dollars);
+    app.config.claude_cap_day = crate::spend::day_away(crate::util::now());
+}
+
+/// Notes in the record of `key`'s session that its conversation, in start `launch` of the
+/// session, has cost `dollars` so far: as its status line does with what Claude Code reports.
+fn costs(app: &App, key: &str, launch: &str, dollars: f64) {
+    let t = &app.tickets[index(app, key)].t;
+    let status = store::status_file(&t.repo, &t.key);
+    let cost = crate::spend::micros(dollars).unwrap();
+    crate::spend::save(&status, launch, "conversation", cost, crate::util::now()).unwrap();
+}
+
+/// The footer's usage line, with all the room it could want.
+fn usage(app: &App) -> Option<String> {
+    app.usage_line(crate::util::now(), 200)
+}
+
+/// As if a minute had passed since the ledger of what sessions cost was last saved or tried: the
+/// next poll saves it if it's unsaved (`App::save_spend_due`).
+fn a_minute_on(app: &mut App) {
+    let minute = std::time::Duration::from_secs(61);
+    app.spend_tried = std::time::Instant::now().checked_sub(minute);
+}
+
+/// The ledger of what Claude sessions cost as saved, or "" before the first save.
+fn spend_file() -> String {
+    std::fs::read_to_string(store::state_dir().join("spend.json")).unwrap_or_default()
+}
+
 /// config.json as saved, or "" before the first save.
 fn config_file() -> String {
     std::fs::read_to_string(store::config_path()).unwrap_or_default()

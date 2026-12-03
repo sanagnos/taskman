@@ -199,8 +199,13 @@ fn a_restarted_sessions_late_end_does_not_show_the_new_one_as_ended() {
     tui.wait_until("ENG-1 didn't restart", || pid(&dir, "ENG-1").is_some_and(|p| p != old));
     assert_eq!(args(&dir, "ENG-1")[..2], ["--resume".to_string(), sid.clone()]);
     tui.wait_text("stub ready for ENG-1");
-    let second_start = format!("\"launch\":\"{}-2\"", tui.child.id());
-    tui.wait_until("the new start didn't report", || status(&dir, "ENG-1").contains(&second_start));
+    // The second start this taskman made: its pid, when it made its first, and the count.
+    let ours = format!("{}-", tui.child.id());
+    let second_start = |record: &str| {
+        let record: serde_json::Value = serde_json::from_str(record).unwrap_or_default();
+        record["launch"].as_str().is_some_and(|l| l.starts_with(&ours) && l.ends_with("-2"))
+    };
+    tui.wait_until("the new start didn't report", || second_start(&status(&dir, "ENG-1")));
     let_end(&tui, &dir, "ENG-1", old);
     let row = sidebar_row(&tui, "ENG-1");
     assert!(row.contains('○') && !row.contains('■'), "the new session shows as ended: {row}");

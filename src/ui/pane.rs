@@ -646,12 +646,7 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         // With no count they end the row, a column in from its edge as the count is.
         let after = if right.is_some() { LIMITS_GAP } else { 1 };
         let limits = app
-            .limits
-            .line(
-                crate::util::now(),
-                cols.saturating_sub(taken + LIMITS_GAP + after),
-                app.selected().map(|tv| tv.t.cli),
-            )
+            .usage_line(crate::util::now(), cols.saturating_sub(taken + LIMITS_GAP + after))
             .map(|l| format!("{l}{}", " ".repeat(after)));
         let shown =
             right.as_ref().map_or(0, |r| width(r)) + limits.as_ref().map_or(0, |l| width(l));

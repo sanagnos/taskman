@@ -259,6 +259,9 @@ pub struct Form {
     /// The ticket prefix a project form filled in itself, which it may change again until the user
     /// types another.
     pub(super) suggested: Option<String>,
+    /// What the General form's "Spent so far" showed when it opened, taskman's own estimate: only
+    /// another value is a correction to it.
+    pub(super) spent: Option<String>,
     /// How far a form taller than its pane is scrolled: kept from frame to frame, as `Field::view`
     /// is, so the form moves only when the focused field would leave the view.
     pub view: Cell<super::Scroll>,
@@ -279,6 +282,7 @@ impl Form {
             stored: None,
             choices: None,
             suggested: None,
+            spent: None,
             view: Cell::default(),
         }
     }

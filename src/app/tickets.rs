@@ -2,7 +2,7 @@
 //! `taskman close` all end here. Also stacking (the bases a ticket can start from, where a stacked
 //! ticket stands) and renaming an agent.
 
-use super::poll::{remove_log_at, remove_status_at, remove_status_files};
+use super::poll::{remove_log_at, remove_status_at};
 use super::sync::Msg;
 use super::ticket::{Added, clean_label, merged_head, own_worktree};
 use super::{AgentState, App, Away, Field, Form, FormKind, Level, Mode, TicketView};
@@ -466,7 +466,7 @@ impl App {
         let hold = hold.map(resume::Hold::closing);
         tv.stop_session();
         let reaper = tv.take_reaper();
-        remove_status_files(&tv.t);
+        self.remove_files(&tv.t);
         if tv.creating {
             let (key, thread) = (tv.t.key.clone(), tv.creation.take());
             let closed = ClosedCreating { key, keep: false, thread, ended: false };
@@ -644,7 +644,7 @@ impl App {
         // Its log goes with it, under the new name.
         let log = |t: &Ticket| events_log::log_path(&store::status_file(&t.repo, &t.key));
         let _ = std::fs::rename(log(&old_t), log(&self.tickets[i].t));
-        remove_status_files(&old_t);
+        self.remove_files(&old_t);
         self.toast(format!("Renamed ✦ {old} to ✦ {name}"));
         Ok(())
     }

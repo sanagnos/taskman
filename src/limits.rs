@@ -11,6 +11,7 @@
 //! Both parsers read text another program wrote: anything odd or missing gives no reading, never
 //! a wrong one. The record holds numbers and the CLI's name only: no prompt, message or path.
 
+use crate::spend::Estimate;
 use crate::status_file::{lenient, lenient_value, write_whole};
 use crate::store::Cli;
 use crate::util;
@@ -102,7 +103,9 @@ pub struct Tokens {
 ///
 /// Sessions run the installed binary, which can be newer or older than the TUI reading the file,
 /// as with status files: add fields, never rename or remove them, and every field may be missing
-/// or hold something else.
+/// or hold something else. One has gone, which nothing ever read: `cost_usd`, what a Claude
+/// session had cost. That's counted in the session's spend record now (`spend`), by the start of
+/// the session it's of; a record that still has the key reads as before.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 pub struct Reading {
     /// Claude Code's `cost.total_api_duration_ms`, which moves only when the session gets a
@@ -115,10 +118,6 @@ pub struct Reading {
     /// The CLI's label (`Cli::label`), as limits belong to its account.
     #[serde(default, deserialize_with = "lenient")]
     pub cli: String,
-    /// Claude Code's `cost.total_cost_usd`: what the session has used at list prices, its
-    /// subagents included. Shown nowhere yet; kept for a budget, as `Tokens` is.
-    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
-    pub cost_usd: Option<f64>,
     /// Windows the session's readings held, with the same time and API time, that this one
     /// leaves out (`confirmed`).
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Vec::is_empty")]
@@ -159,12 +158,10 @@ pub fn parse_claude(input: &str, now: i64) -> Option<Reading> {
         .into_iter()
         .filter_map(|(name, minutes)| window(limits.get(name)?, "used_percentage", minutes, now))
         .collect();
-    let cost = &v["cost"];
     (!windows.is_empty()).then(|| Reading {
-        api_ms: cost["total_api_duration_ms"].as_u64(),
+        api_ms: v["cost"]["total_api_duration_ms"].as_u64(),
         at: now,
         cli: Cli::Claude.label().into(),
-        cost_usd: cost["total_cost_usd"].as_f64().filter(|c| (0.0..1e9).contains(c)),
         held: vec![],
         tokens: None,
         windows,
@@ -217,7 +214,6 @@ pub fn parse_codex(tail: &str) -> Option<Reading> {
             api_ms: None,
             at,
             cli: Cli::Codex.label().into(),
-            cost_usd: None,
             held: vec![],
             tokens,
             windows,
@@ -503,10 +499,23 @@ impl Facts {
     /// The limits as the footer shows them at `now`, in the longest form `room` columns hold, with
     /// `selected` the selected session's CLI. None with nothing to show.
     ///
-    /// A CLI with nothing live still has a part when it's the selected session's and another
+    /// A CLI that has never reported limits shows `estimate` instead when that's its own: the
+    /// month's spend against a cap the user set, for a login that reports no limits (`spend`).
+    /// Once any reading of its limits has been merged, live or not, they're the truth for that
+    /// CLI: between a window's reset and the next response it shows nothing, as before. There
+    /// the cost counts what the plan covers too, so it says nothing of what's left of any extra
+    /// credit.
+    ///
+    /// A CLI with nothing to show still has a part when it's the selected session's and another
     /// CLI's number is on the line, which would otherwise read as this session's: no reading yet.
-    pub fn line(&self, now: i64, room: usize, selected: Option<Cli>) -> Option<String> {
-        let shown: Vec<(Cli, Vec<Shown>)> = Cli::ALL
+    pub fn line_with(
+        &self,
+        now: i64,
+        room: usize,
+        selected: Option<Cli>,
+        estimate: Option<&Estimate>,
+    ) -> Option<String> {
+        let parts: Vec<(Cli, Option<String>)> = Cli::ALL
             .into_iter()
             .map(|cli| {
                 let live: Vec<Shown> = self
@@ -515,15 +524,22 @@ impl Facts {
                     .filter(|((c, _), _)| *c == cli.label())
                     .filter_map(|((_, minutes), slot)| slot.shown(*minutes, now))
                     .collect();
-                (cli, live)
+                let limits = self.0.keys().any(|(c, _)| *c == cli.label());
+                let number = match estimate.filter(|e| e.cli == cli && !limits) {
+                    _ if !live.is_empty() => Some(part(cli, &live, now)),
+                    Some(estimate) => Some(spent(estimate, now)),
+                    None => None,
+                };
+                (cli, number)
             })
             .collect();
-        let numbers = shown.iter().any(|(_, live)| !live.is_empty());
-        let shown: Vec<(Cli, Vec<Shown>)> = shown
-            .into_iter()
-            .filter(|(cli, live)| !live.is_empty() || (numbers && selected == Some(*cli)))
-            .collect();
-        line(&shown, now, room, selected)
+        line(&parts, room, selected)
+    }
+
+    /// The limits alone, with no estimate of the spend.
+    #[cfg(test)]
+    pub fn line(&self, now: i64, room: usize, selected: Option<Cli>) -> Option<String> {
+        self.line_with(now, room, selected, None)
     }
 }
 
@@ -578,13 +594,10 @@ const NO_READING: &str = "no reading yet";
 const NEAR: f64 = 90.0;
 
 /// One CLI's part of the footer: the percent of each of its live windows, each with when it was
-/// last confirmed, or none when that can't be told, at `now`; with none, that there's no reading
-/// yet. Always named: the line is each CLI's account's, not the selected session's. Windows are
-/// named only when there's more than one; a reset shows only near the limit (`NEAR`).
+/// last confirmed, or none when that can't be told, at `now`. Always named: the line is each
+/// CLI's account's, not the selected session's. Windows are named only when there's more than
+/// one; a reset shows only near the limit (`NEAR`).
 fn part(cli: Cli, windows: &[Shown], now: i64) -> String {
-    if windows.is_empty() {
-        return format!("{}: {NO_READING}", cli.label());
-    }
     let text: Vec<String> = windows
         .iter()
         .map(|(w, _)| {
@@ -618,24 +631,48 @@ fn age(windows: &[Shown], now: i64) -> String {
     }
 }
 
-/// The footer's text for each CLI's part, the first of these that fits in `room`: every part; the
-/// part of `selected`, the selected session's CLI, alone when it has a number, so a short row
-/// keeps the number about the session in view (a placeholder alone has nothing beside it to be
-/// misread); nothing.
-fn line(
-    shown: &[(Cli, Vec<Shown>)],
-    now: i64,
-    room: usize,
-    selected: Option<Cli>,
-) -> Option<String> {
-    let all: Vec<String> = shown.iter().map(|(cli, windows)| part(*cli, windows, now)).collect();
+/// A CLI's part of the footer where its login reports no limits and the user set a cap: the
+/// month's spend as a share of the cap, at `now`. Marked as the estimate it is (`~`): it counts
+/// what Claude Code said this machine's sessions cost, not what the account was billed. A whole
+/// percent, rounded down: a tenth would claim more than an estimate knows, and it never says 100
+/// before the cap. When the cap resets shows near it, as a window's does, and past it.
+fn spent(estimate: &Estimate, now: i64) -> String {
+    // A number that isn't one would stay so through `clamp`.
+    let used = if estimate.used.is_nan() { 0.0 } else { estimate.used.clamp(0.0, MOST_USED) };
+    // A hair up first, so a whole percent that floating point puts just below itself isn't lost.
+    let whole = (used + 1e-6).floor();
+    let reset = if whole >= NEAR {
+        format!(" (resets in {})", until(estimate.resets_at.saturating_sub(now)))
+    } else {
+        String::new()
+    };
+    format!("{}: ~{whole:.0}%{reset}", estimate.cli.label())
+}
+
+/// The footer's text, each CLI's number being in `parts` where it has one: the first of these
+/// that fits in `room`. Every CLI's number, and for `selected`, the selected session's CLI, that
+/// there's no reading yet when it has none and another's number is on the line; `selected`'s
+/// number alone, so a short row keeps the number about the session in view (a placeholder alone
+/// has nothing beside it to be misread); nothing.
+fn line(parts: &[(Cli, Option<String>)], room: usize, selected: Option<Cli>) -> Option<String> {
+    let numbers = parts.iter().any(|(_, number)| number.is_some());
+    let shown: Vec<(Cli, bool, String)> = parts
+        .iter()
+        .filter_map(|(cli, number)| match number {
+            Some(text) => Some((*cli, true, text.clone())),
+            None if numbers && selected == Some(*cli) => {
+                Some((*cli, false, format!("{}: {NO_READING}", cli.label())))
+            }
+            None => None,
+        })
+        .collect();
+    let all: Vec<&str> = shown.iter().map(|(.., text)| text.as_str()).collect();
     let alone = shown
         .iter()
-        .position(|(cli, windows)| Some(*cli) == selected && !windows.is_empty())
-        .filter(|_| shown.len() > 1);
-    std::iter::once(all.join(" · "))
-        .chain(alone.map(|i| all[i].clone()))
-        .find(|t| !t.is_empty() && util::width(t) <= room)
+        .find(|(cli, number, _)| Some(*cli) == selected && *number)
+        .filter(|_| shown.len() > 1)
+        .map(|(.., text)| text.clone());
+    std::iter::once(all.join(" · ")).chain(alone).find(|t| !t.is_empty() && util::width(t) <= room)
 }
 
 #[cfg(test)]
@@ -718,6 +755,72 @@ mod tests {
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
+    /// The month's spend as `used` percent of the cap, which resets in `resets_in` seconds.
+    fn spend(used: f64, resets_in: i64) -> Estimate {
+        Estimate { cli: Cli::Claude, used, resets_at: NOW + resets_in }
+    }
+
+    #[test]
+    fn the_spend_against_a_cap_shows_where_a_cli_has_no_limits() {
+        let (cl, cx) = (Some(Cli::Claude), Some(Cli::Codex));
+        let none = Facts::default();
+        let line =
+            |all: &Facts, e: &Estimate, room, selected| all.line_with(NOW, room, selected, Some(e));
+        // Marked as an estimate, to a tenth and rounded down, as a window's percent is.
+        assert_eq!(line(&none, &spend(43.0, 86400), 200, None).unwrap(), "Claude: ~43%");
+        assert_eq!(line(&none, &spend(43.97, 86400), 200, cl).unwrap(), "Claude: ~43%");
+        assert_eq!(line(&none, &spend(0.0, 86400), 200, None).unwrap(), "Claude: ~0%");
+        assert_eq!(line(&none, &spend(0.04, 86400), 200, None).unwrap(), "Claude: ~0%");
+        // When the cap resets shows from 90%, and past the cap.
+        assert_eq!(line(&none, &spend(89.99, 3 * 86400), 200, None).unwrap(), "Claude: ~89%");
+        assert_eq!(
+            line(&none, &spend(90.0, 3 * 86400), 200, None).unwrap(),
+            "Claude: ~90% (resets in 3d)"
+        );
+        assert_eq!(
+            line(&none, &spend(112.5, 5 * 3600), 200, None).unwrap(),
+            "Claude: ~112% (resets in 5h)"
+        );
+        // A whole percent that floating point puts just below itself.
+        assert_eq!(line(&none, &spend(0.29 * 100.0, 86400), 200, None).unwrap(), "Claude: ~29%");
+        // An amount that isn't one can't break the line.
+        for odd in [f64::NAN, f64::INFINITY, -5.0, 1e300] {
+            assert!(line(&none, &spend(odd, 86400), 200, None).unwrap().starts_with("Claude: ~"));
+        }
+        // With none, the line is as it was.
+        assert_eq!(none.line_with(NOW, 200, cl, None), None);
+
+        // A login that reports limits keeps showing those, cap or no cap.
+        let limits = facts(&[&claude(NOW, vec![week(28.0, 3 * 86400)])]);
+        assert_eq!(line(&limits, &spend(43.0, 86400), 200, cl).unwrap(), "Claude: 28%");
+        // And once none of its windows is live, nothing until the next response: a login that
+        // has reported limits shows limits, never the estimate.
+        let after = |now| limits.line_with(now, 200, cl, Some(&spend(43.0, 30 * 86400)));
+        assert!(after(NOW + 3 * 86400 - 1).unwrap().starts_with("Claude: 28% ("));
+        assert_eq!(after(NOW + 3 * 86400), None);
+        // Codex's limits say nothing of Claude's login.
+        let codex_only = facts(&[&codex(NOW, vec![week(1.0, 3 * 86400)])]);
+        let e = spend(43.0, 86400);
+        assert_eq!(
+            codex_only.line_with(NOW + 3 * 86400, 200, cl, Some(&e)).unwrap(),
+            "Claude: ~43%"
+        );
+
+        // It's Claude's number: beside Codex's, and what a Codex session's "no reading yet" is
+        // said beside.
+        let codex = facts(&[&codex(NOW, vec![week(1.0, 3 * 86400)])]);
+        assert_eq!(line(&codex, &spend(43.0, 86400), 200, cl).unwrap(), "Claude: ~43% · Codex: 1%");
+        assert_eq!(
+            line(&none, &spend(43.0, 86400), 200, cx).unwrap(),
+            "Claude: ~43% · Codex: no reading yet"
+        );
+        // Short of room: the selected session's alone, then nothing.
+        assert_eq!(line(&codex, &spend(43.0, 86400), 23, cl).unwrap(), "Claude: ~43%");
+        assert_eq!(line(&codex, &spend(43.0, 86400), 23, cx).unwrap(), "Codex: 1%");
+        assert_eq!(line(&none, &spend(43.0, 86400), 12, cl).unwrap(), "Claude: ~43%");
+        assert_eq!(line(&none, &spend(43.0, 86400), 11, cl), None);
+    }
+
     /// When the fixtures were written: their resets are less than a week after.
     const WRITTEN: i64 = 1_795_780_000;
 
@@ -731,7 +834,6 @@ mod tests {
                 api_ms: Some(3408),
                 at: WRITTEN,
                 cli: "Claude".into(),
-                cost_usd: Some(0.01094117),
                 held: vec![],
                 tokens: None,
                 windows: vec![Window { minutes: WEEK, resets_at: Some(1795971600), used: 25.0 }],
@@ -805,7 +907,6 @@ mod tests {
                 api_ms: None,
                 at: util::parse_ts("2026-10-09T10:33:24.233Z").unwrap(),
                 cli: "Codex".into(),
-                cost_usd: None,
                 held: vec![],
                 tokens: Some(Tokens {
                     cached_input: 1280,
@@ -942,7 +1043,6 @@ mod tests {
         let status = store::scratch::dir().join("limits-save/acme/ENG-52.json");
         let reading = |at: i64, api_ms: u64, used: f64| Reading {
             api_ms: Some(api_ms),
-            cost_usd: Some(0.25),
             ..claude(at, vec![week(used, 3600)])
         };
         save(&status, reading(NOW, 100, 24.0)).unwrap();
@@ -1001,7 +1101,7 @@ mod tests {
         let r = parse_claude(&fixture("claude-week.json"), WRITTEN).unwrap();
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
-            r#"{"api_ms":3408,"at":1795780000,"cli":"Claude","cost_usd":0.01094117,"windows":[{"minutes":10080,"resets_at":1795971600,"used":25.0}]}"#
+            r#"{"api_ms":3408,"at":1795780000,"cli":"Claude","windows":[{"minutes":10080,"resets_at":1795971600,"used":25.0}]}"#
         );
         let r = parse_codex(&fixture("codex-week.jsonl")).unwrap();
         let text = serde_json::to_string(&r).unwrap();
@@ -1025,7 +1125,7 @@ mod tests {
 
     #[test]
     fn reads_records_other_releases_wrote() {
-        // A newer release's fields, and odd values, which read as none.
+        // A newer release's fields, an older one's cost, and odd values, which read as none.
         let r = parse_record(
             r#"{"at":"soon","cli":"Claude","plan":"max","cost_usd":"lots","windows":[{"minutes":10080,"used":25,"label":"week"}]}"#,
         )

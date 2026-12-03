@@ -11,6 +11,7 @@ use crate::events_log;
 use crate::limits;
 use crate::session::Session;
 use crate::session_ids::{self, Claim};
+use crate::spend;
 use crate::status_file::{self, HookState};
 use crate::store::{self, Cli, Ticket};
 use crate::tracker::Text;
@@ -438,7 +439,8 @@ pub(super) fn remove_status_files(t: &Ticket) {
     remove_status_at(&status);
     remove_log_at(&status);
     // Its record of the usage limits goes with the ticket; what it said stays merged into the
-    // footer's facts. A start of the session or of taskman keeps it, as it keeps the log.
+    // footer's facts. A start of the session or of taskman keeps it, as it keeps the log. Its
+    // record of what it cost goes once the saved ledger has it (`App::remove_files`).
     let _ = std::fs::remove_file(limits::file(&status));
     if !resume::remove(&resume::owner_file(&t.repo, &t.key)).elsewhere() {
         let _ = std::fs::remove_file(store::history_file(&t.repo, &t.key));
@@ -471,8 +473,7 @@ impl App {
         // change that comes with time alone (a reset, a reading growing old) shows with the
         // once-a-second frame, which comes with the status poll after it: up to 1.3 s late.
         let now = crate::util::now();
-        let selected = self.selected().map(|tv| tv.t.cli);
-        let limits_before = self.limits.line(now, usize::MAX, selected);
+        let limits_before = self.usage_line(now, usize::MAX);
         for (i, tv) in self.tickets.iter_mut().enumerate() {
             if let Some(Away::Leaving(at)) = tv.away {
                 if tv.session.as_mut().is_none_or(Session::ended) || at.elapsed() >= HAND_OFF_WAIT {
@@ -546,6 +547,16 @@ impl App {
                 tv.limits_stamp = stamp;
                 if let Some(reading) = limits::read(&limits_file) {
                     self.limits.fold(&reading, now);
+                }
+            }
+            // What its conversations cost, as its status line noted it (`spend`): read again
+            // when its file changes and merged into the ledger, which counts no reading twice.
+            let spend_file = spend::file(&path);
+            let stamp = std::fs::metadata(&spend_file).and_then(|m| m.modified()).ok();
+            if stamp != tv.spend_stamp {
+                tv.spend_stamp = stamp;
+                if let Some(record) = spend::read(&spend_file) {
+                    self.spend_unsaved |= self.spend.fold(&record);
                 }
             }
             // Whether Codex's reviewer or the user answers an approval request, from the screen.
@@ -648,9 +659,10 @@ impl App {
                 Claim::Conflict { .. } => {}
             }
         }
-        if self.limits.line(now, usize::MAX, selected) != limits_before {
+        if self.usage_line(now, usize::MAX) != limits_before {
             self.dirty.store(true, Ordering::Relaxed);
         }
+        self.save_spend_due();
         changed |= self.poll_local();
         if changed {
             self.save();

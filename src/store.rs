@@ -1062,8 +1062,25 @@ pub struct Config {
     /// How to notify a session waiting on you while you're away from taskman (`notify`).
     #[serde(default)]
     pub notify: crate::notify::Setting,
+    /// A monthly spending cap for Claude, in dollars: where the login reports no usage limits,
+    /// the footer shows an estimate of the month's spend as a share of it (`spend`). None, or
+    /// nothing above zero, shows nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_cap_usd: Option<f64>,
+    /// The day of the month that cap resets on, at local midnight: 1 to 31, a shorter month's
+    /// last day. Missing means the first.
+    #[serde(default = "first_day", skip_serializing_if = "is_first_day")]
+    pub claude_cap_day: u8,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+fn first_day() -> u8 {
+    1
+}
+
+fn is_first_day(day: &u8) -> bool {
+    *day == 1
 }
 
 /// How long a session goes unselected before it sleeps, unless the config says otherwise: long
@@ -1095,6 +1112,8 @@ impl Default for Config {
             scrollback: SCROLLBACK,
             theme: crate::theme::Setting::Auto,
             notify: crate::notify::Setting::Auto,
+            claude_cap_usd: None,
+            claude_cap_day: first_day(),
             extra: Extra::new(),
         }
     }
@@ -1105,6 +1124,11 @@ fn yes() -> bool {
 }
 
 impl Config {
+    /// The monthly spending cap for Claude in millionths of a dollar, when one is set.
+    pub fn claude_cap(&self) -> Option<u64> {
+        self.claude_cap_usd.and_then(crate::spend::micros).filter(|cap| *cap > 0)
+    }
+
     /// The account a project's tracker uses: the one it names, else one on the same site, else
     /// (Jira only, whose tokens work on every site) the only Jira account.
     pub fn account_for(&self, t: &Tracker) -> Option<usize> {

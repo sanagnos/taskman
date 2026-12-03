@@ -23,7 +23,7 @@ use crate::selection::{self, Panel, Selection};
 use crate::store::{self, Config, Project, Saved, Ticket, UiPrefs};
 use crate::tracker::{self, Access};
 use crate::ui::{self, Areas};
-use crate::{add, github, links, resume, theme, update, worktree};
+use crate::{add, github, links, resume, spend, theme, update, worktree};
 use launch::link_bin;
 use poll::take_leftover_status;
 use ratatui::layout::{Position, Rect};
@@ -237,6 +237,10 @@ pub struct App {
     /// Every reading of the accounts' usage limits the poll has read, merged window by window
     /// into one fact per window for each CLI (`poll_status`), which the footer shows.
     pub limits: crate::limits::Facts,
+    /// What Claude sessions cost, from every session's record the poll has read and the ledger
+    /// saved at earlier runs (`spend::Total`): the footer shows it against a cap, where one is
+    /// set and the login reports no limits (`estimate`).
+    pub spend: crate::spend::Total,
     pub quit: bool,
     /// A file to open in the user's editor; the event loop hands it the terminal meanwhile.
     pub edit: Option<PathBuf>,
@@ -335,6 +339,16 @@ pub struct App {
     pub updater: update::Updater,
     /// Why tickets.json and config.json couldn't be saved last time, if they couldn't.
     save_errors: [Option<String>; 2],
+    /// The ledger of what sessions cost has changed since it was last saved, or the last save
+    /// failed (`save_spend_due`).
+    spend_unsaved: bool,
+    /// When a save of that ledger was last tried.
+    spend_tried: Option<Instant>,
+    /// The last try failed and said so: a failure is said once, not at every try.
+    spend_failing: bool,
+    /// Closed tickets' records of what they cost, to remove once the ledger that has them is
+    /// saved: till then they're the only copy on disk.
+    spend_kept: Vec<PathBuf>,
     /// The last form check's id.
     checks: u64,
     /// The OS keychain the account form can save a token to, once found (`Keychain::probe`); None
@@ -369,6 +383,7 @@ impl App {
             },
         );
         let mut app = Self::from_saved(exe, saved, config, update::Updater::new(exe), wake);
+        app.load_spend();
         app.bin_dir = link_bin(exe);
         app.rebuild_clients();
         app.probe_keychain();
@@ -413,6 +428,7 @@ impl App {
             toast: None,
             toast_log: Default::default(),
             limits: Default::default(),
+            spend: Default::default(),
             quit: false,
             edit: None,
             bell: false,
@@ -455,6 +471,10 @@ impl App {
             fetches: 0,
             updater,
             save_errors: Default::default(),
+            spend_unsaved: false,
+            spend_tried: None,
+            spend_failing: false,
+            spend_kept: Vec::new(),
             checks: 0,
             keychain: None,
             keychain_probed: false,
@@ -502,6 +522,132 @@ impl App {
         self.save_errors[1] =
             store::save_config(&self.config).err().map(|e| unsaved(&store::config_path(), &e));
         self.show_save_error();
+    }
+
+    /// Reads the ledger of what Claude sessions cost that earlier runs saved (`spend::Total`),
+    /// and merges into it the records no ticket owns: one a session wrote as it stopped, after
+    /// its ticket's files had gone, or one left where the ledger couldn't be saved. A saved
+    /// ledger this build can't read is said once and left as it is. Temporary files that runs
+    /// ended part-way through left beside the status files go too.
+    pub(crate) fn load_spend(&mut self) {
+        self.spend = spend::Total::load();
+        if let Some(why) = self.spend.unreadable() {
+            self.error(why.to_string());
+            // Said: not again at each try.
+            self.spend_failing = true;
+        }
+        crate::status_file::remove_stale_temps(&store::status_dir(), STALE_TEMP);
+        // A record a session's status line found wasn't one, and set aside rather than write
+        // over: what it held isn't counted, which the user should know, and can clear.
+        if let Some(aside) = spend::set_aside(&store::status_dir()).first() {
+            self.warn(format!(
+                "{} couldn't be read, and what it held isn't counted in the spend estimate; remove it once you've looked",
+                store::tilde(aside)
+            ));
+        }
+        let owned = self.spend_records();
+        self.keep_spend(spend::strays(&store::status_dir(), &owned));
+    }
+
+    /// The records of what the listed tickets' sessions cost: theirs to write.
+    fn spend_records(&self) -> std::collections::BTreeSet<PathBuf> {
+        let record = |tv: &TicketView| spend::file(&store::status_file(&tv.t.repo, &tv.t.key));
+        self.tickets.iter().map(record).collect()
+    }
+
+    /// Tries to save the ledger of what Claude sessions cost; Err with why. Once it's saved,
+    /// closed tickets' records it holds go, unless a ticket listed again has taken the name.
+    /// Each is read again first: a session still stopping when its ticket closed can have
+    /// written it since, and nothing else reads a closed ticket's record. What that adds is
+    /// saved before the record goes.
+    pub(super) fn try_save_spend(&mut self) -> Result<(), String> {
+        self.spend_tried = Some(Instant::now());
+        let res = self.spend.save(crate::util::now());
+        self.spend_unsaved = res.is_err();
+        if res.is_ok() {
+            self.spend_failing = false;
+            let listed = self.spend_records();
+            let mut kept = std::mem::take(&mut self.spend_kept);
+            kept.retain(|path| !listed.contains(path));
+            let mut changed = false;
+            for path in &kept {
+                if let Some(record) = spend::read(path) {
+                    changed |= self.spend.fold(&record);
+                }
+            }
+            if changed && let Err(why) = self.spend.save(crate::util::now()) {
+                (self.spend_unsaved, self.spend_kept) = (true, kept);
+                return Err(why);
+            }
+            for path in kept {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        res
+    }
+
+    /// Saves the ledger of what Claude sessions cost, saying so when that fails and the try
+    /// before didn't: it's tried again each minute (`save_spend_due`), and the sessions' and
+    /// closed tickets' records keep what it holds meanwhile.
+    fn save_spend(&mut self) {
+        if let Err(why) = self.try_save_spend()
+            && !std::mem::replace(&mut self.spend_failing, true)
+        {
+            self.error(format!("{why}; taskman tries again each minute"));
+        }
+    }
+
+    /// Saves the ledger of what Claude sessions cost when it changed since its last save, at
+    /// most each `SPEND_EVERY`, so a session's record isn't the only copy for long: the status
+    /// line prunes its record by its own clock, and a record can be lost with its folder.
+    pub(super) fn save_spend_due(&mut self) {
+        let due = self.spend_tried.is_none_or(|t| t.elapsed() >= SPEND_EVERY);
+        if self.spend_unsaved && due {
+            self.save_spend();
+        }
+    }
+
+    /// Merges the session records at `paths` into the ledger and saves it, so what a closed
+    /// ticket's sessions cost stays counted when its files go; the records go once it's saved.
+    /// A record this build can't read stays where it is, for a taskman that can.
+    fn keep_spend(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            if let Some(record) = spend::read(&path) {
+                self.spend_unsaved |= self.spend.fold(&record);
+                self.spend_kept.push(path);
+            }
+        }
+        if self.spend_unsaved {
+            self.save_spend();
+        } else if !self.spend_kept.is_empty() {
+            // The saved ledger has them all already.
+            let _ = self.try_save_spend();
+        }
+    }
+
+    /// Removes a closed ticket's files (`poll::remove_status_files`), what its sessions cost
+    /// kept in the saved ledger first.
+    pub(super) fn remove_files(&mut self, t: &Ticket) {
+        let status = store::status_file(&t.repo, &t.key);
+        self.keep_spend(vec![spend::file(&status)]);
+        let _ = std::fs::remove_file(spend::aside(&status));
+        poll::remove_status_files(t);
+    }
+
+    /// The month's spend as a share of the cap the user set, at `now`: None with no cap, which
+    /// is how it starts. For the one CLI that says what a session cost (`Cli::reports_cost`).
+    pub fn estimate(&self, now: i64) -> Option<spend::Estimate> {
+        let cli = store::Cli::ALL.into_iter().find(|cli| cli.reports_cost())?;
+        let cap = self.config.claude_cap()?;
+        let period = spend::Period::at(now, self.config.claude_cap_day)?;
+        Some(self.spend.estimate(cli, cap, &period))
+    }
+
+    /// The footer's usage line at `now`, in `room` columns: each CLI's limits, or for a login
+    /// with none and a cap set, the estimate of its spend (`limits::Facts::line_with`).
+    pub fn usage_line(&self, now: i64, room: usize) -> Option<String> {
+        let selected = self.selected().map(|tv| tv.t.cli);
+        self.limits.line_with(now, room, selected, self.estimate(now).as_ref())
     }
 
     /// Toasts a failed save, and keeps toasting it until a save works: later toasts would hide a
@@ -588,6 +734,9 @@ impl App {
             tv.mark_seen();
         }
         self.save();
+        if self.spend_unsaved {
+            self.save_spend();
+        }
         self.quit = true;
     }
 
@@ -856,6 +1005,12 @@ fn quit_waits_for(names: &[&str]) -> String {
         many => format!("Quitting once the worktrees of {} are removed", many.join(", ")),
     }
 }
+
+/// How often, at most, the ledger of what sessions cost is saved while it changes.
+const SPEND_EVERY: Duration = Duration::from_secs(60);
+
+/// How old a temporary file beside the status files is before it's taken as left behind.
+const STALE_TEMP: Duration = Duration::from_secs(600);
 
 fn unsaved(path: &Path, e: &anyhow::Error) -> String {
     format!("Couldn't save {}: {e}; changes are kept only until taskman quits", store::tilde(path))

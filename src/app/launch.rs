@@ -43,14 +43,22 @@ pub const NESTED_ENV: [&str; 12] = [
     "CODEX_SANDBOX_NETWORK_DISABLED",
 ];
 
-/// An id for one start of a session, which its hooks are told on their command line
-/// (`hook::Session`) and write into their records, so the TUI takes a record only from the start
-/// it runs (`TicketView::takes`). The pane and `taskman resume` each make one, since each start is
-/// a new one; the pid keeps the two apart.
+/// An id for one start of a session, which its hooks and its status line are told on their
+/// command lines (`hook::Session`). The hooks write it into their records, so the TUI takes a
+/// record only from the start it runs (`TicketView::takes`); the status line counts what the
+/// session cost by it, as a conversation's cost starts again with its process (`spend::key`). The
+/// pane and `taskman resume` each make one, since each start is a new one; the pid keeps the two
+/// apart, and the time this process first made one keeps it apart from a taskman that ran before:
+/// pids come round again, after a reboot within minutes, and sessions start in the same order.
+/// Only ever compared whole, never taken apart: a session an older taskman started has one of
+/// another form.
 pub fn launch_id() -> String {
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+    static SINCE: OnceLock<i64> = OnceLock::new();
+    let since = SINCE.get_or_init(crate::util::now);
+    format!("{}-{since}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 /// The folder a session runs in is gone, so it mustn't start: portable_pty would run the CLI in
@@ -640,6 +648,21 @@ mod tests {
     fn launch_of(app: &App, key: &str) -> Launch {
         let t = ticket_in(app, key);
         app.launch(&t, &app.qualified(&t), "1-1", None)
+    }
+
+    #[test]
+    fn each_start_has_an_id_no_other_taskman_gives() {
+        let (one, two) = (launch_id(), launch_id());
+        assert_ne!(one, two);
+        // The pid, when this taskman first made one, and a count: a later taskman with the same
+        // pid, as after a reboot, starts its sessions under other ids.
+        let parts = |id: &str| id.split('-').map(|n| n.parse::<i64>().unwrap()).collect::<Vec<_>>();
+        let (a, b) = (parts(&one), parts(&two));
+        assert_eq!(a.len(), 3, "{one}");
+        assert_eq!(a[0], i64::from(std::process::id()));
+        assert!((crate::util::now() - a[1]).abs() < 3600, "{one}");
+        assert_eq!((a[0], a[1]), (b[0], b[1]));
+        assert!(b[2] > a[2]);
     }
 
     #[test]

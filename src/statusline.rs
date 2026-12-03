@@ -1,22 +1,22 @@
 //! `taskman statusline`: the status line command Claude Code sessions start with, through
 //! `--settings` (`hook::settings_json`). Claude Code passes a status line command the account's
-//! usage limits and has no other documented way to read them, so this saves them
-//! (`limits::save`) and then becomes the user's own status line command, which sees the same
-//! input and prints what it always printed. With no status line of their own it prints nothing,
-//! which takes no row.
+//! usage limits and what the session has cost, and has no other documented way to read them, so
+//! this saves them (`limits::save`, `spend::save`) and then becomes the user's own status line
+//! command, which sees the same input and prints what it always printed. With no status line of
+//! their own it prints nothing, which takes no row.
 //!
 //! It never runs a command Claude Code wouldn't have run: see `own`, and "Usage limits" in
 //! docs/design.md.
 //!
 //! Everything it decides by is on its own command line, which the TUI wrote when the session
-//! started (`Line`): where to save, which settings file is the user's, which folders are the
-//! project's. None of it comes from the environment, because a project can change that: Claude
-//! Code gives a trusted project's `env` setting to status lines and hooks, over the session's own
-//! variables.
+//! started (`Line`): where to save, which start of the session this is, which settings file is
+//! the user's, which folders are the project's. None of it comes from the environment, because a
+//! project can change that: Claude Code gives a trusted project's `env` setting to status lines
+//! and hooks, over the session's own variables.
 
-use crate::hook::shell_quote;
-use crate::limits;
+use crate::hook::{quote, shell_quote};
 use crate::store::Cli;
+use crate::{limits, spend};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -170,8 +170,10 @@ fn users(text: &[u8]) -> Option<Own> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Line {
     pub own: Own,
-    /// The session's status file, beside which the limits are saved.
+    /// The session's status file, beside which the limits and the cost are saved.
     status: PathBuf,
+    /// Which start of the session this is (`app::launch_id`): what its cost is counted by.
+    launch: String,
     /// The user's settings file, from the TUI's own environment (`Cli::home`).
     user: PathBuf,
     /// The session's folder and its project's main checkout.
@@ -185,19 +187,20 @@ impl Line {
         Line {
             own,
             status: "/state/taskman/status/acme-1f/ENG-52.json".into(),
+            launch: "41-7".into(),
             user: "/home/tester/.claude/settings.json".into(),
             projects: vec!["/src/acme".into()],
         }
     }
 
-    /// For a session starting in `cwd`, of the project whose main checkout is `repo`, with its
-    /// status file at `status`. The settings files are read once, here, on the UI thread: a
-    /// handful of regular files of bounded size (`read`).
-    pub fn at_start(cwd: &Path, repo: &Path, status: &Path) -> Line {
-        Line::of(&[cwd, repo], &Cli::Claude.home().join("settings.json"), status)
+    /// For start `launch` of a session in `cwd`, of the project whose main checkout is `repo`,
+    /// with its status file at `status`. The settings files are read once, here, on the UI
+    /// thread: a handful of regular files of bounded size (`read`).
+    pub fn at_start(cwd: &Path, repo: &Path, status: &Path, launch: &str) -> Line {
+        Line::of(&[cwd, repo], &Cli::Claude.home().join("settings.json"), status, launch)
     }
 
-    fn of(projects: &[&Path], user: &Path, status: &Path) -> Line {
+    fn of(projects: &[&Path], user: &Path, status: &Path, launch: &str) -> Line {
         // A path that isn't text can't go on a command line whole, and the command would then
         // check other files than these.
         let text = projects.iter().chain([&user, &status]).all(|p| p.to_str().is_some());
@@ -210,6 +213,7 @@ impl Line {
         Line {
             own: if text { own(projects, user) } else { Own::Leave },
             status: status.into(),
+            launch: launch.into(),
             user: user.into(),
             projects: folders,
         }
@@ -222,9 +226,10 @@ impl Line {
             return None;
         }
         let mut command = format!(
-            "{} statusline --status {} --user {}",
+            "{} statusline --status {} --launch {} --user {}",
             shell_quote(exe),
             shell_quote(&self.status),
+            quote(&self.launch),
             shell_quote(&self.user)
         );
         for folder in &self.projects {
@@ -239,6 +244,8 @@ impl Line {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Args {
     status: Option<PathBuf>,
+    /// Which start of the session runs it. A session an older taskman started says none.
+    launch: Option<String>,
     user: Option<PathBuf>,
     projects: Vec<PathBuf>,
 }
@@ -251,6 +258,9 @@ impl Args {
             let mut path = || args.next().map(PathBuf::from).filter(|p| p.is_absolute());
             match arg.as_str() {
                 "--status" => out.status = path(),
+                "--launch" => {
+                    out.launch = args.next().filter(|l| !l.is_empty() && l.len() <= 128).cloned();
+                }
                 "--user" => out.user = path(),
                 "--project" => out.projects.extend(path()),
                 _ => {}
@@ -279,9 +289,19 @@ pub fn run(args: &[String]) -> i32 {
     // still going when the next is due), and the user's line must print whether this worked.
     if let Some(status) = &args.status
         && let Ok(text) = std::str::from_utf8(&input)
-        && let Some(reading) = Cli::Claude.limits(text, crate::util::now())
     {
-        let _ = limits::save(status, reading);
+        let now = crate::util::now();
+        if let Some(reading) = Cli::Claude.limits(text, now) {
+            let _ = limits::save(status, reading);
+        }
+        // What the session has cost, which a login that reports no limits has too. Counted by
+        // the start it's told: with none, the session is an older taskman's, and a cost that
+        // starts again with each process can't be counted.
+        if let Some(launch) = &args.launch
+            && let Some((session, cost)) = spend::reading(text)
+        {
+            let _ = spend::save(status, launch, &session, cost, now);
+        }
     }
     if std::env::var_os(NESTED).is_some() {
         return 0;
@@ -573,13 +593,13 @@ mod tests {
         let f = Files::new("command");
         f.user(THEIRS);
         let status = Path::new("/state/taskman/status/acme-1f/ENG-52.json");
-        let line = Line::of(&[&f.project, &f.main], &f.user, status);
+        let line = Line::of(&[&f.project, &f.main], &f.user, status, "41-1796139600-7");
         assert_eq!(line.own, theirs());
         let command = line.command(Path::new("/opt/o'neil/taskman")).unwrap();
         assert_eq!(
             command,
             format!(
-                "'/opt/o'\\''neil/taskman' statusline --status '{}' --user '{}' --project '{}' --project '{}'",
+                "'/opt/o'\\''neil/taskman' statusline --status '{}' --launch '41-1796139600-7' --user '{}' --project '{}' --project '{}'",
                 status.display(),
                 f.user.display(),
                 f.project.display(),
@@ -602,25 +622,26 @@ mod tests {
             Args::parse(&words[2..]),
             Args {
                 status: Some(status.into()),
+                launch: Some("41-1796139600-7".into()),
                 user: Some(f.user.clone()),
                 projects: vec![f.project.clone(), f.main.clone()],
             }
         );
         // A session in the main checkout names its folder once.
-        let one = Line::of(&[&f.main, &f.main], &f.user, status);
+        let one = Line::of(&[&f.main, &f.main], &f.user, status, "41-7");
         assert_eq!(one.command(Path::new("/t")).unwrap().matches("--project").count(), 1);
         // Either folder's settings can leave the line to Claude Code, and then there's no command.
         for folder in [&f.project, &f.main] {
             f.project(folder, "settings.local.json", r#"{"statusLine":null}"#);
-            let line = Line::of(&[&f.project, &f.main], &f.user, status);
+            let line = Line::of(&[&f.project, &f.main], &f.user, status, "41-7");
             assert_eq!((&line.own, line.command(Path::new("/t"))), (&Own::Leave, None));
             std::fs::remove_file(folder.join(".claude/settings.local.json")).unwrap();
         }
         // A path that isn't text couldn't be passed whole.
         let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/src/acme-\xff"));
-        assert_eq!(Line::of(&[&odd], &f.user, status).own, Own::Leave);
-        assert_eq!(Line::of(&[&f.main], &odd, status).own, Own::Leave);
-        assert_eq!(Line::of(&[&f.main], &f.user, &odd).own, Own::Leave);
+        assert_eq!(Line::of(&[&odd], &f.user, status, "41-7").own, Own::Leave);
+        assert_eq!(Line::of(&[&f.main], &odd, status, "41-7").own, Own::Leave);
+        assert_eq!(Line::of(&[&f.main], &f.user, &odd, "41-7").own, Own::Leave);
     }
 
     #[test]
@@ -632,21 +653,21 @@ mod tests {
         }
         let status = dir.join("ENG-52.json");
         // The tests' home has no settings file.
-        let line = Line::at_start(&cwd, &repo, &status);
+        let line = Line::at_start(&cwd, &repo, &status, "41-7");
         assert_eq!(line.own, Own::Quiet);
         let user = Cli::Claude.home().join("settings.json");
-        assert_eq!(line, Line::of(&[&cwd, &repo], &user, &status));
+        assert_eq!(line, Line::of(&[&cwd, &repo], &user, &status, "41-7"));
         // From a worktree Claude Code reads the main checkout's local settings too.
         std::fs::write(repo.join(".claude/settings.local.json"), THEIRS).unwrap();
-        assert_eq!(Line::at_start(&cwd, &repo, &status).own, Own::Leave);
+        assert_eq!(Line::at_start(&cwd, &repo, &status, "41-7").own, Own::Leave);
         std::fs::remove_file(repo.join(".claude/settings.local.json")).unwrap();
         std::fs::write(cwd.join(".claude/settings.json"), THEIRS).unwrap();
-        assert_eq!(Line::at_start(&cwd, &repo, &status).own, Own::Leave);
+        assert_eq!(Line::at_start(&cwd, &repo, &status, "41-7").own, Own::Leave);
         std::fs::remove_file(cwd.join(".claude/settings.json")).unwrap();
         // The user's own, in the home the TUI runs with.
         std::fs::create_dir_all(Cli::Claude.home()).unwrap();
         std::fs::write(&user, THEIRS).unwrap();
-        assert_eq!(Line::at_start(&cwd, &repo, &status).own, theirs());
+        assert_eq!(Line::at_start(&cwd, &repo, &status, "41-7").own, theirs());
     }
 
     #[test]
@@ -658,6 +679,7 @@ mod tests {
             args(&["--later", "--status", "/s.json", "x", "--project", "/a", "--project", "/b"]),
             Args {
                 status: Some("/s.json".into()),
+                launch: None,
                 user: None,
                 projects: vec!["/a".into(), "/b".into()]
             }
@@ -667,6 +689,13 @@ mod tests {
             args(&["--user", "settings.json", "--project", "wt", "--status"]),
             Args::default()
         );
+        // The start's id is taken whole, whatever its form; an empty or endless one is none.
+        let launch = |id: &str| args(&["--launch", id]).launch;
+        assert_eq!(launch("41-7"), Some("41-7".into()));
+        assert_eq!(launch("41-1796139600-7"), Some("41-1796139600-7".into()));
+        assert_eq!(launch(""), None);
+        assert_eq!(launch(&"7".repeat(129)), None);
+        assert_eq!(args(&["--launch"]).launch, None);
     }
 
     #[test]

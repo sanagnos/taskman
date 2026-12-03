@@ -1,5 +1,6 @@
 //! `taskman statusline`, the status line Claude Code sessions start with: it saves the account's
-//! usage limits, then becomes the user's own status line command, which prints as it always did.
+//! usage limits and what the session has cost, then becomes the user's own status line command,
+//! which prints as it always did.
 //! Run here as Claude Code runs one (the input on stdin, in the session's folder, with the command
 //! line the TUI wrote), and then from a session in the TUI, whose footer shows what was saved; a
 //! Codex session's come from its hooks, and from its rollout file when it resumes.
@@ -150,6 +151,50 @@ fn the_users_own_status_line_runs_as_claude_code_would_run_it() {
     assert_eq!(week(&s.saved()), Some(25.0));
 }
 
+/// What the session has cost is in the input of a login with no limits too, and is counted by
+/// the start of the session the command line names.
+#[test]
+fn what_a_session_cost_is_saved_for_the_start_its_command_line_names() {
+    let s = Session::new("statusline-cost");
+    let record = s.status.with_extension("spend");
+    let no_limits = include_str!("fixtures/limits/claude-cost.json");
+    // A session an older taskman started names no start: its cost starts again with each
+    // process, so there's nothing to count it by, and nothing is saved.
+    assert_eq!(s.printed(no_limits.as_bytes()), "");
+    assert!(!record.exists() && s.saved().is_none());
+    let mut args = s.args();
+    args.extend(["--launch".into(), "41-1796139600-7".into()]);
+    let (_, out) = s.run_with(&args, &[], no_limits.as_bytes());
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    let counters = saved["counters"].as_object().unwrap();
+    assert_eq!(counters.len(), 1, "{saved}");
+    let counter = counters.values().next().unwrap();
+    // In millionths of a dollar: where it started, and how far it had got in this quarter hour.
+    assert_eq!(counter["base"], 6347, "{saved}");
+    assert_eq!(counter["marks"][0][1], 6347, "{saved}");
+    // No limits in the input, so no reading of them.
+    assert!(s.saved().is_none());
+    // Numbers and a hash: nothing of the conversation's id, the folder or the model.
+    let text = saved.to_string();
+    for word in ["5f0c1d2e", "acme", "haiku", "/"] {
+        assert!(!text.contains(word), "{word}: {text}");
+    }
+    // An input with limits saves both, its conversation a counter of its own.
+    let (_, out) = s.run_with(&args, &[], input().as_bytes());
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(week(&s.saved()), Some(25.0));
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    assert_eq!(saved["counters"].as_object().unwrap().len(), 2, "{saved}");
+    // The same input again says nothing new: the record isn't written.
+    let before = std::fs::metadata(&record).unwrap().modified().unwrap();
+    let (_, out) = s.run_with(&args, &[], input().as_bytes());
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::metadata(&record).unwrap().modified().unwrap(), before);
+}
+
 #[test]
 fn it_prints_nothing_with_no_status_line_of_the_users_own() {
     let s = Session::new("statusline-quiet");
@@ -161,7 +206,7 @@ fn it_prints_nothing_with_no_status_line_of_the_users_own() {
     // The record: numbers and the CLI's name, and nothing of the session's folder or words.
     let saved = s.saved().unwrap();
     let keys: Vec<&String> = saved.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["api_ms", "at", "cli", "cost_usd", "windows"]);
+    assert_eq!(keys, ["api_ms", "at", "cli", "windows"]);
     assert_eq!(saved["cli"], "Claude");
     let window = &saved["windows"][0];
     assert_eq!((window["minutes"].as_i64(), window["used"].as_f64()), (Some(10080), Some(25.0)));
@@ -296,7 +341,9 @@ fn a_status_line_that_is_taskman_itself_ends_there() {
 
 /// A CLI that does for a status line what Claude Code does: `used N` runs the command its
 /// `--settings` name, by `/bin/sh -c` with an input saying N% of the week is used, and prints what
-/// that printed as `line: [...]`. It notes whether the settings set a timer in `<KEY>.every`.
+/// that printed as `line: [...]`. `cost N` runs it with the input of a login that reports no
+/// limits: conversation `one` has cost N dollars so far (`cost N ID` for another conversation).
+/// It notes whether the settings set a timer in `<KEY>.every`.
 fn claude(dir: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
 prev=; settings='{}'
@@ -317,6 +364,12 @@ while IFS= read -r typed; do
       input=$(printf '{"workspace":{"project_dir":"%s"},"cost":%s,"rate_limits":{"seven_day":%s}}' \
         "$PWD" "$cost" "$week")
       echo "line: [$(printf '%s' "$input" | /bin/sh -c "$line")]";;
+    "cost "*)
+      set -- ${typed#cost }
+      input=$(printf '{"session_id":"%s","workspace":{"project_dir":"%s"},"cost":%s}' \
+        "${2:-one}" "$PWD" "{\"total_cost_usd\":$1,\"total_api_duration_ms\":7}")
+      echo "line: [$(printf '%s' "$input" | /bin/sh -c "$line")]"
+      echo "cost: $1 noted";;
   esac
 done
 "#;
@@ -440,6 +493,90 @@ fn with_no_status_line_anywhere_taskmans_runs_on_a_timer_and_prints_nothing() {
     tui.send(b"used 24\r");
     tui.wait_text("line: []");
     tui.wait_text("Claude: 24%");
+    tui.quit();
+}
+
+/// The day of the month two weeks from now, local time as taskman reads it, as a reset day: a
+/// cost noted now is then inside the cap's period whatever day the test runs.
+fn a_day_two_weeks_off() -> u32 {
+    let out = std::process::Command::new("perl")
+        .args(["-MPOSIX", "-e", r#"print strftime("%d", localtime(time + 14 * 86400))"#])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
+}
+
+/// The folder of the project's status files under `dir`'s state folder.
+fn status_folder(dir: &Path) -> PathBuf {
+    let status = dir.join("state/taskman/status");
+    std::fs::read_dir(status).unwrap().next().unwrap().unwrap().path()
+}
+
+/// ENG-1's record of what its conversations cost.
+fn spend_record(dir: &Path) -> String {
+    std::fs::read_to_string(status_folder(dir).join("ENG-1.spend")).unwrap()
+}
+
+/// A login that reports no usage limits, as an Enterprise seat's: the status line's input has
+/// what the session cost and no `rate_limits`. With a cap set, the footer shows the month's spend
+/// as a share of it, counted across a `/clear` and a restart of taskman.
+#[test]
+fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
+    let dir = scratch_dir("statusline-spend");
+    let config = format!(r#"{{"claude_cap_usd":500,"claude_cap_day":{}}}"#, a_day_two_weeks_off());
+    std::fs::write(dir.join("config.json"), config).unwrap();
+    let mut tui = start("a_login_with_no_limits_shows_what_its_sessions_cost", &dir);
+    tui.wait_text("stub ready for ENG-1");
+    // A cap, and nothing spent yet.
+    tui.wait_text("Claude: ~0%");
+    // The status line's run at the session's start, then a response: taskman's prints nothing,
+    // having no line of the user's to run.
+    tui.send(b"cost 0\r");
+    tui.wait_text("cost: 0 noted");
+    tui.send(b"cost 215\r");
+    tui.wait_text("cost: 215 noted");
+    tui.wait_text("Claude: ~43%");
+    assert!(tui.text().contains("line: []"), "{}", tui.text());
+    // `/clear`: another conversation, its cost from zero again.
+    tui.send(b"cost 0 two\r");
+    tui.wait_text("cost: 0 noted");
+    tui.send(b"cost 10 two\r");
+    tui.wait_text("Claude: ~45%");
+    // The record holds numbers and a hash for each counter: no conversation id, no path.
+    let record: serde_json::Value = serde_json::from_str(&spend_record(&dir)).unwrap();
+    let counters = record["counters"].as_object().unwrap();
+    assert_eq!(counters.len(), 2, "{record}");
+    for (key, counter) in counters {
+        assert!(key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit()), "{key}");
+        assert!(counter["base"].is_u64() && counter["marks"].is_array(), "{record}");
+    }
+    assert!(!record.to_string().contains("two") && !record.to_string().contains('/'), "{record}");
+    tui.quit();
+    // Quitting saved the ledger: the session's record is no longer the only copy. With the
+    // record gone, and a closed ticket's left behind ($50, from its last run after it closed),
+    // the next start counts both from what was saved and what it finds.
+    let ledger = std::fs::read_to_string(dir.join("state/taskman/spend.json")).unwrap();
+    assert!(ledger.contains(r#""format":1"#), "{ledger}");
+    std::fs::remove_file(status_folder(&dir).join("ENG-1.spend")).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let quarter = now.as_secs() / 900;
+    let stray = status_folder(&dir).join("ENG-9.spend");
+    let closed = format!(
+        r#"{{"counters":{{"0123456789abcdef":{{"base":0,"marks":[[{quarter},50000000]]}}}}}}"#
+    );
+    std::fs::write(&stray, closed).unwrap();
+
+    // taskman started again: the session is a new start of its CLI, which restores the cost its
+    // conversation had. Nothing of that is counted twice, and what it adds is.
+    let mut tui = start("a_login_with_no_limits_after_a_restart", &dir);
+    tui.wait_text("stub ready for ENG-1");
+    tui.wait_text("Claude: ~55%");
+    tui.wait_until("the closed ticket's record wasn't merged", || !stray.exists());
+    tui.send(b"cost 215\r");
+    tui.wait_text("cost: 215 noted");
+    tui.send(b"cost 240\r");
+    tui.wait_text("Claude: ~60%");
+    assert_eq!(spend_record(&dir).matches("\"base\"").count(), 1);
     tui.quit();
 }
 
