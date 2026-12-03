@@ -3,10 +3,12 @@
 //! Also the tip, once, when tmux or GNU screen has taskman's prefix too.
 
 use super::accounts::first_account_provider;
+use super::limit::Unit;
 use super::sleep::{after_choices, after_label, cap_choices, cap_label};
 use super::sync::Msg;
 use super::{App, Field, Form, FormKind, Mode};
-use crate::{keys, notify, spend, store, theme};
+use crate::store::Cli;
+use crate::{keys, limits, notify, spend, store, theme};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Duration;
 
@@ -54,10 +56,29 @@ pub(super) fn prefix_hint(p: keys::Prefix) -> String {
     format!("{}. {p} a sends {p} itself to the session", p.conflict())
 }
 
-/// The General form's fields for the cap on what Claude sessions cost in a month (`spend`).
-const CAP: &str = "Monthly cap ($)";
+/// The General form's rows under a limit in dollars (`Unit::Dollars`), once one is set: the day
+/// its month starts, and what's spent of it so far (`spend`).
 const CAP_DAY: &str = "Resets on day";
 const SPENT: &str = "Spent so far ($)";
+
+/// The steps a limit's row offers, in percent of the week's limit; None for none.
+const PERCENTS: [Option<u8>; 7] =
+    [None, Some(50), Some(60), Some(70), Some(80), Some(90), Some(95)];
+
+fn percent_label(percent: Option<u8>) -> String {
+    percent.map_or_else(|| "none".into(), |p| format!("{p}% of the week"))
+}
+
+/// The values a limit's row cycles through: the steps, and `current` when it's none of them (set
+/// by hand in the config file).
+fn percent_choices(current: Option<u8>) -> Vec<Option<u8>> {
+    let mut v = PERCENTS.to_vec();
+    if !v.contains(&current) {
+        v.push(current);
+        v.sort_unstable();
+    }
+    v
+}
 
 /// What's wrong with an amount typed in `field`, and what's taken instead: digits, with no
 /// separator for thousands, as "2.800,00" and "2,800.00" mean other amounts in other countries.
@@ -72,10 +93,11 @@ fn not_amount(field: &str, why: spend::NotAmount, otherwise: &str) -> String {
     }
 }
 
-/// A cap as its field shows it: whole dollars without the cents.
+/// A limit in dollars as its row shows it: with the `$` one may be typed with, and whole dollars
+/// without the cents.
 fn cap_text(cap: u64) -> String {
     let text = spend::in_dollars(cap);
-    text.strip_suffix(".00").map(str::to_string).unwrap_or(text)
+    format!("${}", text.strip_suffix(".00").unwrap_or(&text))
 }
 
 const AUTO_INSTALL: &str = "Install automatically";
@@ -281,10 +303,11 @@ impl App {
         let hint = "checks at start and every hour; an update applies when taskman restarts";
         let prefix = self.config.prefix;
         // What's spent in the cap's period so far, for the user to correct from `/usage`.
-        let period = spend::Period::at(crate::util::now(), self.config.claude_cap_day);
+        let now = crate::util::now();
+        let period = spend::Period::at(now, self.config.claude_cap_day);
         let spent = period.map(|p| spend::in_dollars(self.spend.spent(&p))).unwrap_or_default();
         let corrected = period.is_some_and(|p| self.spend.corrected(&p));
-        let fields = vec![
+        let mut fields = vec![
             Field::choice(
                 "Prefix key",
                 keys::Prefix::ALL.iter().map(|p| p.name().to_string()).collect(),
@@ -322,27 +345,48 @@ impl App {
                 notify_label(self.config.notify),
                 "a session needing you, once per wait",
             ),
-            Field::text(
-                CAP,
-                self.config.claude_cap().map(cap_text).unwrap_or_default(),
-                "for a login that reports no usage limits: the footer shows an estimate of the month's spend as a share of it; empty for none",
-            )
-            .under("Claude spending cap"),
-            Field::text(
-                CAP_DAY,
-                self.config.claude_cap_day.clamp(1, 31).to_string(),
-                "of the month, at this machine's midnight; a shorter month's last day. Changing it drops a correction to what's spent",
-            ),
-            Field::text(
-                SPENT,
-                spent.clone(),
-                if corrected {
-                    "as you set it, and what taskman counted since; empty it to go by taskman's own count"
-                } else {
-                    "what taskman counted since the reset; set it to what /usage says and taskman counts on from that"
-                },
-            ),
         ];
+        // The limit on each CLI's usage, in what its login counts in (`limit_unit`): the same row
+        // for every login, so nobody is asked which plan they're on.
+        for cli in self.limit_clis() {
+            match self.limit_unit(cli) {
+                Unit::Percent => {
+                    let limit = cli.limit(&self.config);
+                    let used = match self.limits.week(cli, now) {
+                        Some(used) => format!("now {}%", limits::percent(used)),
+                        None => limits::NO_READING.into(),
+                    };
+                    fields.push(Field::choice(
+                        cli.limit_label(),
+                        percent_choices(limit).into_iter().map(percent_label).collect(),
+                        percent_label(limit),
+                        used,
+                    ));
+                }
+                Unit::Dollars => {
+                    let cap = self.config.claude_cap();
+                    let text = cap.map(cap_text).unwrap_or_default();
+                    fields.push(Field::text(cli.limit_label(), text, "$ a month"));
+                    // What only a limit that's set needs.
+                    if cap.is_some() {
+                        fields.push(Field::text(
+                            CAP_DAY,
+                            self.config.claude_cap_day.clamp(1, 31).to_string(),
+                            "of the month, at local midnight",
+                        ));
+                        fields.push(Field::text(
+                            SPENT,
+                            spent.clone(),
+                            if corrected {
+                                "corrected; empty it to undo"
+                            } else {
+                                "taskman's count; set it from /usage"
+                            },
+                        ));
+                    }
+                }
+            }
+        }
         let mut form = Form::new(FormKind::General, "General", fields);
         form.note = Some(self.updater.describe());
         form.spent = Some(spent);
@@ -350,38 +394,63 @@ impl App {
     }
 
     pub(super) fn submit_general(&mut self, form: &Form) -> Result<(), String> {
-        // What can be wrong first, so nothing is changed when something is.
-        let cap = match form.value(CAP).as_str() {
-            "" => None,
-            text => match spend::dollars(text) {
-                Ok(0) => return Err("The cap is above zero; empty for none".into()),
-                Ok(cap) => Some(cap),
-                Err(why) => return Err(not_amount("The cap", why, "empty for none")),
+        // What can be wrong first, so nothing is changed when something is. A row the form
+        // doesn't have is neither checked nor changed: a limit in the unit the login doesn't
+        // count in, and the rows under a limit in dollars that isn't set.
+        let typed = |label| form.field(label).map(|_| form.value(label));
+        let mut limits = Cli::ALL.into_iter().map(Cli::limit_label);
+        let dollars = limits.find(|label| form.field(label).is_some_and(Field::is_text));
+        let cap = match dollars.and_then(typed).as_deref() {
+            None => None,
+            Some("") => Some(None),
+            Some(text) => match spend::dollars(text) {
+                Ok(0) => return Err("The limit is above zero; empty for none".into()),
+                Ok(cap) => Some(Some(cap)),
+                Err(why) => return Err(not_amount("The limit", why, "empty for none")),
             },
         };
-        let day = (form.value(CAP_DAY).parse::<u8>().ok())
-            .filter(|day| (1..=31).contains(day))
-            .ok_or("The reset day is a day of the month, 1 to 31")?;
+        let day = match typed(CAP_DAY) {
+            None => None,
+            Some(text) => Some(
+                (text.parse::<u8>().ok())
+                    .filter(|day| (1..=31).contains(day))
+                    .ok_or("The reset day is a day of the month, 1 to 31")?,
+            ),
+        };
         // The value the form opened with is taskman's own estimate, not a correction.
-        let spent = match form.value(SPENT).as_str() {
-            text if Some(text) == form.spent.as_deref() => None,
-            "" => Some(None),
-            text => Some(Some(spend::dollars(text).map_err(|why| {
+        let spent = match typed(SPENT).as_deref() {
+            None => None,
+            text if text == form.spent.as_deref() => None,
+            Some("") => Some(None),
+            Some(text) => Some(Some(spend::dollars(text).map_err(|why| {
                 not_amount("Spent so far", why, "empty to go by taskman's own count")
             })?)),
         };
         let now = crate::util::now();
-        let period = spend::Period::at(now, day);
+        let period = spend::Period::at(now, day.unwrap_or(self.config.claude_cap_day));
         if let (Some(Some(_)), None) = (spent, period) {
             return Err("The system didn't say today's date, so the correction can't be placed in a month; try again".into());
         }
         // A correction is of the period it was made in: another reset day is another period. The
         // day as the form showed it, so one set by hand outside 1 to 31 isn't taken for a change.
-        let moved = day != self.config.claude_cap_day.clamp(1, 31);
+        let moved = day.is_some_and(|day| day != self.config.claude_cap_day.clamp(1, 31));
         let mut dropped = moved && self.spend.uncorrect();
         let mut corrected = dropped;
-        self.config.claude_cap_usd = cap.map(spend::usd);
-        self.config.claude_cap_day = day;
+        if let Some(cap) = cap {
+            self.config.claude_cap_usd = cap.map(spend::usd);
+        }
+        if let Some(day) = day {
+            self.config.claude_cap_day = day;
+        }
+        for cli in Cli::ALL {
+            let row = form.field(cli.limit_label()).filter(|row| !row.is_text());
+            let limits = percent_choices(cli.limit(&self.config));
+            if let Some(row) = row
+                && let Some(limit) = limits.into_iter().find(|l| percent_label(*l) == row.value)
+            {
+                cli.set_limit(&mut self.config, limit);
+            }
+        }
         match (spent, period) {
             (Some(Some(to)), Some(period)) => {
                 self.spend.correct(&period, to, now);

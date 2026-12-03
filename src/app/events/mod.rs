@@ -368,6 +368,21 @@ fn costs(app: &App, key: &str, launch: &str, dollars: f64) {
     crate::spend::save(&status, launch, "conversation", cost, crate::util::now()).unwrap();
 }
 
+/// A reading of the week's limit, confirmed `ago` seconds ago and resetting in two days and a
+/// half: saved as the latest of `key`'s session, as its status line or its hooks save it.
+fn reads(app: &App, key: &str, cli: crate::store::Cli, used: f64, ago: i64) {
+    let now = crate::util::now();
+    let week = crate::limits::Window { minutes: 10080, resets_at: Some(now + 216_000), used };
+    let reading = crate::limits::Reading {
+        at: now - ago,
+        cli: cli.label().into(),
+        windows: vec![week],
+        ..Default::default()
+    };
+    let t = &app.tickets[index(app, key)].t;
+    crate::limits::save(&store::status_file(&t.repo, &t.key), reading).unwrap();
+}
+
 /// The footer's usage line, with all the room it could want.
 fn usage(app: &App) -> Option<String> {
     app.usage_line(crate::util::now(), 200)

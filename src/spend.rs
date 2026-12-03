@@ -165,6 +165,12 @@ impl Counter {
         });
     }
 
+    /// Whether it was seen above where it started: a response's cost, as a start's first reading
+    /// comes before any response.
+    fn rose(&self) -> bool {
+        self.marks.values().next_back().is_some_and(|top| *top > self.base)
+    }
+
     /// What it had reached before quarter hour `at`: its start, with no reading before.
     fn before(&self, at: i64) -> u64 {
         self.marks.range(..at).next_back().map_or(self.base, |(_, cost)| *cost)
@@ -239,6 +245,12 @@ impl Ledger {
             }
         }
         changed
+    }
+
+    /// Whether any counter rose: a session had a response, and its CLI said what that cost. Every
+    /// start notes its cost once before its first response, so a counter alone says nothing.
+    pub fn rose(&self) -> bool {
+        self.0.values().any(Counter::rose)
     }
 
     /// What every counter rose by since time `at`, in millionths of a dollar: for each, the most

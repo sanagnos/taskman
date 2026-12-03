@@ -496,6 +496,19 @@ impl Facts {
         }
     }
 
+    /// Whether any reading of `cli`'s limits has been merged, live or not: its login reports
+    /// usage limits, which are then the truth for it (`line_with`).
+    pub fn reported(&self, cli: Cli) -> bool {
+        self.0.keys().any(|(c, _)| *c == cli.label())
+    }
+
+    /// How used `cli`'s week is at `now`, in percent, as the footer shows it. None with no live
+    /// reading of it: before a first response, and from its reset to the next one.
+    pub fn week(&self, cli: Cli, now: i64) -> Option<f64> {
+        let slot = self.0.get(&(cli.label().to_string(), WEEK))?;
+        slot.shown(WEEK, now).map(|(window, _)| window.used)
+    }
+
     /// The limits as the footer shows them at `now`, in the longest form `room` columns hold, with
     /// `selected` the selected session's CLI. None with nothing to show.
     ///
@@ -524,8 +537,7 @@ impl Facts {
                     .filter(|((c, _), _)| *c == cli.label())
                     .filter_map(|((_, minutes), slot)| slot.shown(*minutes, now))
                     .collect();
-                let limits = self.0.keys().any(|(c, _)| *c == cli.label());
-                let number = match estimate.filter(|e| e.cli == cli && !limits) {
+                let number = match estimate.filter(|e| e.cli == cli && !self.reported(cli)) {
                     _ if !live.is_empty() => Some(part(cli, &live, now)),
                     Some(estimate) => Some(spent(estimate, now)),
                     None => None,
@@ -562,7 +574,7 @@ fn floored(used: f64) -> f64 {
 /// A percent as the footer shows it: whole when it is, else to a tenth, rounded down, so it
 /// never says 100 before the limit is reached. Under a tenth but above nothing is "<0.1", so 0
 /// means nothing used.
-fn percent(used: f64) -> String {
+pub fn percent(used: f64) -> String {
     let tenths = floored(used) * 10.0;
     if tenths == 0.0 && used > 0.0 {
         "<0.1".into()
@@ -588,7 +600,7 @@ fn until(secs: i64) -> String {
 
 /// What the footer says when a CLI has no live reading: nothing has come from it yet. Words, so
 /// it can't be read as a number.
-const NO_READING: &str = "no reading yet";
+pub const NO_READING: &str = "no reading yet";
 
 /// How used a window is before its reset shows: near the limit, when to wait is what matters.
 const NEAR: f64 = 90.0;

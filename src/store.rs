@@ -1062,9 +1062,16 @@ pub struct Config {
     /// How to notify a session waiting on you while you're away from taskman (`notify`).
     #[serde(default)]
     pub notify: crate::notify::Setting,
-    /// A monthly spending cap for Claude, in dollars: where the login reports no usage limits,
-    /// the footer shows an estimate of the month's spend as a share of it (`spend`). None, or
-    /// nothing above zero, shows nothing.
+    /// The limit the user sets on each CLI's usage, as a percent of the week's limit its login
+    /// reports: 1 to 100, read through `Cli::limit`. None is no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_limit_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_limit_percent: Option<u8>,
+    /// The limit for a Claude login that reports no usage limits: a monthly spending cap, in
+    /// dollars. The footer shows an estimate of the month's spend as a share of it (`spend`).
+    /// None, or nothing above zero, is no limit, and shows nothing. Which of this and the
+    /// percent applies goes by what the login reports (`App::limit_unit`); the other is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_cap_usd: Option<f64>,
     /// The day of the month that cap resets on, at local midnight: 1 to 31, a shorter month's
@@ -1112,6 +1119,8 @@ impl Default for Config {
             scrollback: SCROLLBACK,
             theme: crate::theme::Setting::Auto,
             notify: crate::notify::Setting::Auto,
+            claude_limit_percent: None,
+            codex_limit_percent: None,
             claude_cap_usd: None,
             claude_cap_day: first_day(),
             extra: Extra::new(),
@@ -1951,6 +1960,30 @@ mod tests {
         assert_eq!((set.sleep_after, set.max_awake), (None, Some(4)));
         let saved = serde_json::to_string(&Config::default()).unwrap();
         assert!(saved.contains(r#""sleep_after":3600"#), "{saved}");
+    }
+
+    /// A limit on a CLI's usage is none unless set, and isn't written while it's none; the cap in
+    /// dollars that an earlier taskman saved is read as it was.
+    #[test]
+    fn a_usage_limit_is_none_unless_set() {
+        let old: Config = serde_json::from_str(r#"{"accounts":[],"claude_cap_usd":500}"#).unwrap();
+        assert_eq!((Cli::Claude.limit(&old), old.claude_cap()), (None, Some(500_000_000)));
+        assert!(!serde_json::to_string(&Config::default()).unwrap().contains("limit_percent"));
+        let set: Config =
+            serde_json::from_str(r#"{"accounts":[],"codex_limit_percent":80}"#).unwrap();
+        assert_eq!((Cli::Claude.limit(&set), Cli::Codex.limit(&set)), (None, Some(80)));
+        assert!(serde_json::to_string(&set).unwrap().contains(r#""codex_limit_percent":80"#));
+        // Each CLI has its own, and a percent that isn't one is no limit.
+        for cli in Cli::ALL {
+            let mut config = Config::default();
+            cli.set_limit(&mut config, Some(70));
+            let other = Cli::ALL.into_iter().find(|c| *c != cli).unwrap();
+            assert_eq!((cli.limit(&config), other.limit(&config)), (Some(70), None));
+            for odd in [0, 101, 255] {
+                cli.set_limit(&mut config, Some(odd));
+                assert_eq!(cli.limit(&config), None, "{odd}");
+            }
+        }
     }
 
     #[test]

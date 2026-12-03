@@ -7,6 +7,7 @@
 //! - `sync`: background fetches and worktree creation, and the messages they send back (`Msg`)
 //! - `sessions`: starting sessions, their names, handing them to another terminal and back
 //! - `sleep`: putting sessions nobody has looked at for a while to sleep, and waking them
+//! - `limit`: the limit the user sets on each CLI's usage: its unit, and whose rows Settings has
 //! - `launch`: how a session's CLI starts: its arguments, environment and brief
 //! - `input`: keys, the prefix commands, paste; `mouse`: the wheel, selecting, the clipboard
 //! - `forms`: fields and form keys; the forms are `add_form`, `settings`, `projects`, `accounts`
@@ -47,6 +48,7 @@ pub(crate) mod help;
 mod inbox;
 mod input;
 mod launch;
+mod limit;
 mod line_edit;
 mod mouse;
 mod poll;
@@ -241,6 +243,11 @@ pub struct App {
     /// saved at earlier runs (`spend::Total`): the footer shows it against a cap, where one is
     /// set and the login reports no limits (`estimate`).
     pub spend: crate::spend::Total,
+    /// A listed session's record has shown what a response cost (`spend::Ledger::rose`), in this
+    /// run: with no limits reported, its login counts in dollars (`limit_unit`). Kept for the
+    /// run whatever becomes of the session, as `limits` is, and found again from the listed
+    /// sessions' records at the next: the saved ledger would say it of sessions long closed.
+    pub cost_seen: bool,
     pub quit: bool,
     /// A file to open in the user's editor; the event loop hands it the terminal meanwhile.
     pub edit: Option<PathBuf>,
@@ -429,6 +436,7 @@ impl App {
             toast_log: Default::default(),
             limits: Default::default(),
             spend: Default::default(),
+            cost_seen: false,
             quit: false,
             edit: None,
             bell: false,

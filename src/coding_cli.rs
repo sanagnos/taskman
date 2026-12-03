@@ -255,6 +255,32 @@ impl Cli {
         }
     }
 
+    /// The Settings row for the limit the user sets on its usage (`app::limit`).
+    pub fn limit_label(self) -> &'static str {
+        match self {
+            Cli::Claude => "Claude limit",
+            Cli::Codex => "Codex limit",
+        }
+    }
+
+    /// The percent of its week's limit the user limits it to in `config`, when one is set: a
+    /// number set by hand outside 1 to 100 is none.
+    pub fn limit(self, config: &store::Config) -> Option<u8> {
+        let percent = match self {
+            Cli::Claude => config.claude_limit_percent,
+            Cli::Codex => config.codex_limit_percent,
+        };
+        percent.filter(|percent| (1..=100).contains(percent))
+    }
+
+    /// Sets that limit in `config`; None for none.
+    pub fn set_limit(self, config: &mut store::Config, percent: Option<u8>) {
+        match self {
+            Cli::Claude => config.claude_limit_percent = percent,
+            Cli::Codex => config.codex_limit_percent = percent,
+        }
+    }
+
     /// Whether what it reports of its limits carries no time of its own, so a reading is dated
     /// when taskman reads it: Claude Code's status line input. Codex's rollout lines each have
     /// theirs (`limits::confirmed`).

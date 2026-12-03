@@ -556,6 +556,7 @@ impl App {
             if stamp != tv.spend_stamp {
                 tv.spend_stamp = stamp;
                 if let Some(record) = spend::read(&spend_file) {
+                    self.cost_seen |= record.rose();
                     self.spend_unsaved |= self.spend.fold(&record);
                 }
             }

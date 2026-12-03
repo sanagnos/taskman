@@ -267,21 +267,6 @@ fn once_a_hook_fires_the_screen_is_not_read_for_the_trust_question() {
 
 // ---- the account's usage limits (`limits`, `App::poll_status`) ----------------------------------
 
-/// A reading of the week's limit, confirmed `ago` seconds ago and resetting in two days and a
-/// half: saved as the latest of `key`'s session, as its status line or its hooks save it.
-fn reads(app: &App, key: &str, cli: Cli, used: f64, ago: i64) {
-    let now = crate::util::now();
-    let week = limits::Window { minutes: 10080, resets_at: Some(now + 216_000), used };
-    let reading = limits::Reading {
-        at: now - ago,
-        cli: cli.label().into(),
-        windows: vec![week],
-        ..Default::default()
-    };
-    let t = &app.tickets[index(app, key)].t;
-    limits::save(&store::status_file(&t.repo, &t.key), reading).unwrap();
-}
-
 /// The footer's limits, with all the room they could want.
 fn limits_line(app: &App) -> Option<String> {
     app.limits.line(crate::util::now(), 200, None)

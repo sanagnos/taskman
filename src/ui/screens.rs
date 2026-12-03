@@ -1258,8 +1258,39 @@ fn first_run_without_a_site_at_60x20() {
     assert_snapshot!(screen);
 }
 
-/// Settings → General at 80x24, on its last field: scrolled to it, with the fields above counted.
-/// Settings → General scrolled to the cap on what Claude sessions cost, with $215 of $500 spent.
+/// Settings → General being edited, drawn at `w` by `h` on its last row: each row is drawn on the
+/// way, as the form scrolls by what was last shown.
+fn general_at_its_end(app: &mut crate::app::App, w: u16, h: u16) -> String {
+    app.open_settings(SettingsItem::General, true);
+    let crate::app::Mode::Settings(settings) = &app.mode else { unreachable!() };
+    for _ in 1..settings.form.fields.len() {
+        app.on_key(key(KeyCode::Down));
+        draw(app, w, h);
+    }
+    draw(app, w, h)
+}
+
+/// Settings → General where the logins report usage limits: each CLI's limit is a percent of its
+/// week, with where the week stands now, and no row is in dollars, a cap set earlier or not.
+#[test]
+fn settings_general_limits_as_percents() {
+    let mut app =
+        spend_app(limits_app(&[crate::store::Cli::Claude, crate::store::Cli::Codex]), 215);
+    app.config.claude_limit_percent = Some(80);
+    assert_snapshot!(general_at_its_end(&mut app, 100, 34));
+}
+
+/// Settings → General where Claude's login reports no limits and a response's cost was seen: its
+/// limit is in dollars, and with none set that row is all there is. Codex's is a percent.
+#[test]
+fn settings_general_limit_in_dollars_unset() {
+    let mut app = acme_app();
+    app.cost_seen = true;
+    assert_snapshot!(general_at_its_end(&mut app, 100, 34));
+}
+
+/// Settings → General with a limit of $500 a month set and $215 of it spent, as corrected: the
+/// day it resets and what's spent show under it.
 #[test]
 fn settings_general_spending_cap() {
     let mut app = spend_app(acme_app(), 215);
@@ -1268,23 +1299,14 @@ fn settings_general_spending_cap() {
     let now = crate::util::now();
     let period = crate::spend::Period::at(now, 1).unwrap();
     app.spend.correct(&period, 215_000_000, now);
-    app.open_settings(SettingsItem::General, true);
-    for _ in 0..9 {
-        app.on_key(key(KeyCode::Down));
-        draw(&mut app, 100, 34);
-    }
-    assert_snapshot!(draw(&mut app, 100, 34));
+    assert_snapshot!(general_at_its_end(&mut app, 100, 34));
 }
 
+/// Settings → General at 80x24, on its last field: scrolled to it, with the fields above counted.
 #[test]
 fn settings_general_at_80x24() {
     let mut app = acme_app();
-    app.open_settings(SettingsItem::General, true);
-    for _ in 0..6 {
-        app.on_key(key(KeyCode::Down));
-        draw(&mut app, 80, 24);
-    }
-    assert_snapshot!(draw(&mut app, 80, 24));
+    assert_snapshot!(general_at_its_end(&mut app, 80, 24));
 }
 
 /// Settings → General at 60x20, on its first field.
