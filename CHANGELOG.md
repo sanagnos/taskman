@@ -2,6 +2,10 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.48 - 2026-12-03
+
+- Show an estimate of the month's spend against a cap, for Claude logins that report no usage limits (an Enterprise seat with a monthly spending cap, say), where the footer's usage line had nothing for Claude. Set **Monthly cap ($)** in Settings → General and the footer shows what your Claude sessions cost this month as a share of it: `Claude: ~43%`, and `Claude: ~94% (resets in 3d)` from 90%. It's taskman's own count of what Claude Code says each session cost, at list prices, for the sessions taskman ran on this machine: set **Spent so far ($)** to what `/usage` says and it counts on from that. The cap resets on the day of the month you choose (the first unless changed), at this machine's midnight. A login that reports limits keeps showing those. To count it, taskman keeps a local record of what each Claude session reported it cost (numbers only, in its state folder, for two months), cap or no cap.
+
 ## 0.1.47 - 2026-12-01
 
 - The footer's usage line names each CLI and is shorter: `Claude: 25% · Codex: 14%`, with a limit's reset shown once it's at 90% or more. With a session selected whose CLI hasn't reported yet, it says so (`Codex: no reading yet`) rather than leave the other CLI's number to be read as this session's, and a resumed Codex session shows its last reading, with its age, before its first turn.
