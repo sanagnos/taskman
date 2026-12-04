@@ -851,9 +851,10 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
         // so at a usage limit the hour bounds them as it does any work left running, where
         // "working" would keep the session up until the subagent finished. A question too: a
         // background subagent's fails, with nothing on screen, and it carries on. Not over
-        // "needs you": a call after it is the answer, and keeping it would bring the prompt back
-        // once answered. With no task listed (a Claude Code that lists none), a call writes as
-        // any other.
+        // "needs you": a call after it is most likely the answer, and keeping it would bring the
+        // prompt back once answered. A background subagent's call while a prompt of the
+        // session's own waits isn't one, and reads as working, as before. With no task listed
+        // (a Claude Code that lists none), a call writes as any other.
         "PreToolUse" | "PostToolUse"
             if v["agent_id"].is_string()
                 && prev.background.is_some()
@@ -1699,8 +1700,9 @@ mod tests {
     /// A background subagent's tool calls come after its session's turn has ended (recorded
     /// from Claude Code 2.1.337). While the turn's end listed tasks still running, they leave the
     /// record as it is, its question too: they're that work, not a turn. Not "needs you", which
-    /// a call answers. With no task known they write working, as before; and the session's own
-    /// calls, with no `agent_id`, as ever.
+    /// a call most likely answers (one a background subagent makes while the prompt still waits
+    /// doesn't, and reads as working, as before). With no task known they write working, as
+    /// before; and the session's own calls, with no `agent_id`, as ever.
     #[test]
     fn a_background_subagents_tool_calls_leave_its_session_as_it_was() {
         let pre = recorded("claude-subagent-pre-tool.json");
