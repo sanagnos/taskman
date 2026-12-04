@@ -6,8 +6,8 @@
 //! need a wider screen, 160 by 40.
 
 use crate::app::test_support::{
-    acme_app, attach, attach_crashed, attach_ended, ctrl, draw, draw_colours, key, long_sidebar,
-    offline,
+    acme_app, attach, attach_asleep, attach_crashed, attach_ended, ctrl, draw, draw_colours, key,
+    long_sidebar, offline,
 };
 use crate::app::{AgentAsk, AgentState, Mode, SettingsItem};
 use crate::store::Saved;
@@ -1719,10 +1719,8 @@ fn footer_usage_limits_of_both_clis_at_160_columns() {
     assert_snapshot!(screen);
 }
 
-/// A session stopped at its CLI's usage limit, selected: the pane says why and how to carry on,
-/// the sidebar shows it asleep, and the footer marks the week that reached the limit.
-#[test]
-fn session_stopped_at_the_usage_limit_at_160_columns() {
+/// `acme_app` with Claude's week at 83%, past the limit of 80% the user set for it.
+fn at_the_limit_app() -> crate::app::App {
     use crate::limits::{Reading, Window};
     use crate::store::Cli;
     let mut app = acme_app();
@@ -1734,14 +1732,48 @@ fn session_stopped_at_the_usage_limit_at_160_columns() {
     app.limits.fold(&reading, now);
     Cli::Claude.set_limit(&mut app.config, Some(80));
     app.limited = vec![Cli::Claude];
-    let sel = app.sel;
-    app.tickets[sel].asleep = true;
+    app
+}
+
+/// A session stopped at its CLI's usage limit, selected: what it last showed is still there to
+/// read, with why it stopped and how to carry on under it; the sidebar shows it asleep, and the
+/// footer marks the week that reached the limit.
+#[test]
+fn session_stopped_at_the_usage_limit_at_160_columns() {
+    let mut app = at_the_limit_app();
+    draw(&mut app, 160, 40);
+    attach_asleep(&mut app, "ENG-52", SESSION);
     let screen = draw(&mut app, 160, 40);
     assert!(
         footer(&screen).contains("   Claude: 83% (limit 80%, resets in 2d 4h)   ▲"),
         "{screen}"
     );
-    for want in ["Claude limit reached: 80% of the week", "Press Enter to start it anyway."] {
+    let shown = [
+        "● I'll start with the token table.",
+        "Claude limit reached: 80% of the week",
+        "ENG-52's session is stopped until Claude is under your limit again",
+        "Enter starts it anyway · the limit is in Settings (ctrl+a ,), under General",
+    ];
+    for want in shown {
+        assert!(screen.contains(want), "{want:?} not shown:\n{screen}");
+    }
+    assert_snapshot!(screen);
+}
+
+/// A ticket not started since taskman did, selected at its CLI's usage limit: nothing stopped it,
+/// so the pane says it waits, and how to start it.
+#[test]
+fn session_waiting_at_the_usage_limit_at_160_columns() {
+    let mut app = at_the_limit_app();
+    let sel = app.sel;
+    app.tickets[sel].status.state = AgentState::NotStarted;
+    let screen = draw(&mut app, 160, 40);
+    let shown = [
+        "Claude limit reached: 80% of the week",
+        "ENG-52's session waits until Claude is under your limit again.",
+        "Press Enter to start it anyway.",
+    ];
+    for want in shown {
         assert!(screen.contains(want), "{want:?} not shown:\n{screen}");
     }
     assert_snapshot!(screen);

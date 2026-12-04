@@ -366,6 +366,15 @@ pub(crate) fn attach(app: &mut App, key: &str, screen: &str) -> Sent {
     sent
 }
 
+/// Gives ticket `key` a session that showed `screen` and was then put to sleep, as the sleep path
+/// puts one (`TicketView::sleep`): stopped, its last screen kept.
+pub(crate) fn attach_asleep(app: &mut App, key: &str, screen: &str) {
+    attach(app, key, screen);
+    let tv = app.tickets.iter_mut().find(|tv| tv.t.key == key).unwrap();
+    tv.status.state = AgentState::Done;
+    tv.sleep();
+}
+
 /// Gives ticket `key` a session that printed `screen` and exited with `code`, and lets the poll
 /// notice.
 pub(crate) fn attach_ended(app: &mut App, key: &str, screen: &str, code: u32) {

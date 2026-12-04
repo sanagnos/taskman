@@ -11,6 +11,7 @@ use crate::store::{self, Ticket};
 use crate::tracker::{Access, Issue};
 use crate::worktree;
 use crate::{keys, resume, untrusted, util};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -220,8 +221,9 @@ impl TicketView {
         }
     }
 
-    /// What the pane shows of the session: its screen while it runs and once it has ended (the
-    /// last one, once it's let go). None when a message stands in for it.
+    /// What the pane shows of the session: its screen while it runs, once it has ended (the
+    /// last one, once it's let go) and while it's asleep (the last one). None when a message
+    /// stands in for it.
     pub fn screen(&self) -> Option<&Arc<Mutex<Parser>>> {
         if self.background.is_some() {
             return None;
@@ -233,31 +235,61 @@ impl TicketView {
     }
 
     /// Its session has ended (`end` says why, once the poll has seen it), and the pane shows its
-    /// last screen.
+    /// last screen. Not one that's asleep, whose last screen shows too.
     pub fn ended(&self) -> bool {
         match &self.session {
             Some(s) => s.exited(),
-            None => self.last_screen.is_some(),
+            None => self.last_screen.is_some() && !self.asleep,
         }
     }
 
     /// Puts its session to sleep: stopped as a restart stops it, but its state stays as it was
     /// and `taskman status` says it's asleep, until it starts again. The marker is written first,
-    /// so an agent never reads the state the stopped CLI's SessionEnd hook leaves.
+    /// so an agent never reads the state the stopped CLI's SessionEnd hook leaves. Its last
+    /// screen stays, as an ended session's does (`release_ended`): one stopped in front of the
+    /// user, as its CLI's usage limit stops it, leaves what it last said to be read.
     pub(super) fn sleep(&mut self) {
         let marker = asleep_marker(&self.t);
         if let Some(dir) = marker.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(&marker, b"");
+        let screen = self.session.as_ref().map(|s| Arc::new(Mutex::new(s.last_screen())));
         self.stop_session();
+        self.last_screen = screen;
         self.asleep = true;
     }
 
-    /// No longer asleep: it started again, was handed off or stopped some other way.
+    /// No longer asleep: it started again, was handed off or stopped some other way. The screen
+    /// it went to sleep on goes with that.
     pub(super) fn rouse(&mut self) {
         if std::mem::take(&mut self.asleep) {
             let _ = std::fs::remove_file(asleep_marker(&self.t));
+            self.last_screen = None;
+        }
+    }
+
+    /// A key or a paste the user sent to its running session. Text leaves a draft in the CLI's
+    /// prompt until Enter sends it or ctrl+c clears it, which is all taskman can tell of the
+    /// prompt: what was typed and then deleted still counts, as stopping a session over a draft
+    /// loses it and leaving one up costs no usage. Not what's typed at a question, which
+    /// answers it.
+    pub(super) fn typed(&mut self, key: Option<&KeyEvent>) {
+        let asked = self.status.state == AgentState::Needs;
+        let plain = |m: KeyModifiers| !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key {
+            // A paste.
+            None => self.watch.draft |= !asked,
+            Some(k) if k.code == KeyCode::Enter && k.modifiers.is_empty() => {
+                self.watch.draft = false;
+            }
+            Some(k) if k.code == KeyCode::Char('c') && k.modifiers == KeyModifiers::CONTROL => {
+                self.watch.draft = false;
+            }
+            Some(k) if matches!(k.code, KeyCode::Char(_)) && plain(k.modifiers) => {
+                self.watch.draft |= !asked;
+            }
+            Some(_) => {}
         }
     }
 
@@ -418,6 +450,13 @@ impl TicketView {
             self.status.waiting_since =
                 (state == AgentState::Needs).then(|| if rec.ts > 0 { rec.ts } else { util::now() });
         }
+        // Tasks its CLI left running in the background as the turn ended: counted from the
+        // first hook that says so, and over with the first that doesn't, as a new turn's start
+        // is, or the end of one with none left.
+        self.watch.background = match rec.background {
+            Some(tasks) if tasks > 0 => self.watch.background.or_else(|| Some(Instant::now())),
+            _ => None,
+        };
         self.status.permission = rec.permission();
         self.status.tool = rec.tool;
         self.status.input = rec.input;

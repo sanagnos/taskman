@@ -251,9 +251,9 @@ pub struct App {
     /// The CLIs whose usage was at the limit the user set when last looked (`limit_tick`): their
     /// sessions stop once their turns end, and none starts unasked (`held`).
     pub(crate) limited: Vec<store::Cli>,
-    /// A warning that waits for the footer to be free, where a toast raised now would be
-    /// replaced by the next or dropped under an error: shown once nothing else is
-    /// (`expire_toast`).
+    /// A notice that waits for the footer to be free, where a toast raised now would be
+    /// replaced by the next or dropped under an error: shown once nothing else is, and then
+    /// until a key (`expire_toast`).
     pub(crate) unsaid: Option<String>,
     pub quit: bool,
     /// A file to open in the user's editor; the event loop hands it the terminal meanwhile.
@@ -886,8 +886,6 @@ impl App {
         if self.updater.poll(self.config.auto_update) {
             self.dirty.store(true, Ordering::Relaxed);
         }
-        // Before any session starts or sleeps, which go by it.
-        self.limit_tick(crate::util::now());
         self.ensure_selected_session();
         self.sleep_tick(Instant::now());
         self.take_clipboards();

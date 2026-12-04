@@ -348,6 +348,60 @@ fn spend_record(app: &App, key: &str) -> std::path::PathBuf {
     crate::spend::file(&store::status_file(&t.repo, &t.key))
 }
 
+/// The status line saves the limits and then the cost, and may do both between the poll's two
+/// looks at a session's records. The cost is looked at first, so limits saved by then are found
+/// in the same poll: a cost with no limits is what a login that reports none looks like
+/// (`App::limit_unit`), and mustn't show for one poll, the cap in dollars in force with it. Here
+/// the cost's record is a named pipe, which holds the poll at its read until the test has saved
+/// the limits and then written the record: both land between the two looks.
+#[test]
+fn limits_saved_while_the_cost_is_read_are_seen_in_the_same_poll() {
+    use std::io::Write as _;
+    let mut app = acme_app();
+    cap(&mut app, 500.0);
+    app.cost_seen = false;
+    // A record that says a response cost something, as the status line writes it.
+    let elsewhere = store::state_dir().join("elsewhere/ENG-52.json");
+    std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    for dollars in [0.0, 150.0] {
+        let cost = crate::spend::micros(dollars).unwrap();
+        crate::spend::save(&elsewhere, "41-1", "conversation", cost, crate::util::now()).unwrap();
+    }
+    let text = std::fs::read(crate::spend::file(&elsewhere)).unwrap();
+    let record = spend_record(&app, "ENG-52");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    let c = std::ffi::CString::new(record.to_str().unwrap()).unwrap();
+    // SAFETY: `c` is a path as a C string that lives through the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let t = &app.tickets[index(&app, "ENG-52")].t;
+    let status = store::status_file(&t.repo, &t.key);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Opened once the poll has opened the pipe to read it: after its look at the cost began.
+        let mut pipe = std::fs::File::options().write(true).open(record).unwrap();
+        let now = crate::util::now();
+        let week =
+            crate::limits::Window { minutes: 10080, resets_at: Some(now + 217_800), used: 40.0 };
+        let reading = crate::limits::Reading {
+            at: now,
+            cli: "Claude".into(),
+            windows: vec![week],
+            ..Default::default()
+        };
+        crate::limits::save(&status, reading).unwrap();
+        pipe.write_all(&text).unwrap();
+        drop(pipe);
+        let _ = tx.send(());
+    });
+    app.poll_status();
+    let written = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert!(written.is_ok(), "the poll never read the cost's record");
+    assert!(app.cost_seen, "the cost wasn't read");
+    assert!(app.limits.reported(Cli::Claude), "the limits were looked at before the cost");
+    assert_eq!(app.limit_unit(Cli::Claude), crate::app::limit::Unit::Percent);
+    assert_eq!(usage(&app).unwrap(), "Claude: 40%");
+}
+
 #[test]
 fn the_months_spend_shows_against_a_cap_where_the_login_reports_no_limits() {
     let mut app = acme_app();

@@ -264,18 +264,16 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    // Down for its CLI's usage limit: nothing starts it but the user, here. The limit is named,
-    // so one set long ago, or in the other unit, is known for what stopped it.
-    if app.waits_at_limit(tv) {
-        let cli = tv.t.cli.label();
+    // Down for its CLI's usage limit, with no screen to show: not started since taskman did.
+    // Nothing starts it but the user, here. One stopped at the limit keeps its last screen, and
+    // the notice goes with that (`draw_session`).
+    if app.waits_at_limit(tv) && tv.screen().is_none() {
+        let [reached, waits] = limit_notice(app, tv);
         let text = vec![
             Line::from(""),
-            Line::from(format!("{cli} limit reached: {}", app.limit_said(tv.t.cli)).bold()),
+            Line::from(reached.bold()),
             Line::from(""),
-            Line::from(format!(
-                "{}'s session is stopped until {cli} is under your limit again.",
-                tv.t.display()
-            )),
+            Line::from(format!("{waits}.")),
             Line::from("Press Enter to start it anyway."),
             Line::from(Span::styled(
                 format!("The limit is in Settings ({} ,), under General.", prefix()),
@@ -423,7 +421,14 @@ fn draw_session(
     parser: &std::sync::Arc<std::sync::Mutex<crate::session::Parser>>,
     area: Rect,
 ) {
-    let ended = tv.ended();
+    // Over its last screen: why the session ended, or that it's down for its CLI's usage limit.
+    let banner = match () {
+        _ if tv.ended() => Some(ended_banner(tv)),
+        _ if app.waits_at_limit(tv) => Some(limit_banner(app, tv)),
+        _ => None,
+    };
+    // Not one that's asleep either, whose last screen this is.
+    let live = tv.session.as_ref().is_some_and(|s| !s.exited());
     // While text is selected, the session as it was then, so output can't move it.
     if let Some(snapshot) = app.selection.as_ref().and_then(|sel| sel.snapshot.as_ref()) {
         let view = snapshot.view();
@@ -435,8 +440,7 @@ fn draw_session(
         let parser = crate::session::lock(parser);
         let screen = parser.screen();
         let scrolled = screen.scrollback();
-        let show_cursor =
-            !ended && scrolled == 0 && matches!(app.mode, Mode::Normal) && !app.prefix;
+        let show_cursor = live && scrolled == 0 && matches!(app.mode, Mode::Normal) && !app.prefix;
         let term = crate::term::Screen(screen);
         let term = PseudoTerminal::new(&term).cursor(Cursor::default().visibility(show_cursor));
         f.render_widget(term, area);
@@ -456,7 +460,7 @@ fn draw_session(
             f.render_widget(Paragraph::new(truncate(&hint, usize::from(w))).style(style), r);
         }
     }
-    if ended {
+    if let Some((lines, style)) = banner {
         // Under the last of its output, so the banner hides none of it while there's room.
         let parser = crate::session::lock(parser);
         let screen = parser.screen();
@@ -467,8 +471,34 @@ fn draw_session(
             .filter(|(_, row)| !row.trim().is_empty())
             .last()
             .map_or(0, |(last, _)| last as u16 + 1);
-        draw_ended(f, tv, area, used);
+        draw_banner(f, lines, style, area, used);
     }
+}
+
+/// What the pane says of a session down for its CLI's usage limit (`App::waits_at_limit`): the
+/// limit, named, so one set long ago, or in the other unit, is known for what holds the
+/// session; and what the session does. One that never started waits: nothing stopped it.
+fn limit_notice(app: &App, tv: &TicketView) -> [String; 2] {
+    let cli = tv.t.cli.label();
+    let does = if tv.asleep { "is stopped" } else { "waits" };
+    [
+        format!("{cli} limit reached: {}", app.limit_said(tv.t.cli)),
+        format!("{}'s session {does} until {cli} is under your limit again", tv.t.display()),
+    ]
+}
+
+/// The limit's notice for a session stopped at it, to go with its last screen and not in its
+/// place: what it last said is still there to read.
+fn limit_banner(app: &App, tv: &TicketView) -> (Vec<Line<'static>>, Style) {
+    let [reached, waits] = limit_notice(app, tv);
+    let next = format!(
+        "Enter starts it anyway · the limit is in Settings ({} ,), under General",
+        prefix()
+    );
+    (
+        vec![Line::from(reached.bold()), Line::from(waits), Line::from(next)],
+        Style::new().fg(Color::Black).bg(Color::Yellow),
+    )
 }
 
 /// Where the rest of the conversation is, for a view scrolled to the oldest row of a history that
@@ -484,12 +514,11 @@ fn transcript_hint(screen: &vt100::Screen, cli: Cli) -> Option<String> {
     })
 }
 
-/// Why the session ended and what to do now, over the pane below row `used`, or at its top when
-/// the output reaches further down: there it hides the oldest of it, not the last words.
-fn draw_ended(f: &mut Frame, tv: &TicketView, area: Rect, used: u16) {
+/// Why the session ended and what to do now.
+fn ended_banner(tv: &TicketView) -> (Vec<Line<'static>>, Style) {
     let next = format!("Enter to resume · {}", close_hint(tv));
     let cli = tv.t.cli.label();
-    let (lines, style) = match &tv.end {
+    match &tv.end {
         Some(End::ReaderCrashed) => (
             vec![
                 Line::from(
@@ -518,7 +547,12 @@ fn draw_ended(f: &mut Frame, tv: &TicketView, area: Rect, used: u16) {
                 Style::new().fg(Color::Black).bg(Color::Yellow),
             )
         }
-    };
+    }
+}
+
+/// A banner over a session's last screen, below row `used` of the pane, or at its top when the
+/// output reaches further down: there it hides the oldest of it, not the last words.
+fn draw_banner(f: &mut Frame, lines: Vec<Line<'static>>, style: Style, area: Rect, used: u16) {
     let banner = Paragraph::new(lines).style(style).wrap(Wrap { trim: true });
     let h = (banner.line_count(area.width) as u16).min(area.height);
     // A row between them when there's room, so it doesn't read as the CLI's last line.

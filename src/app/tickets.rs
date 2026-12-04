@@ -241,6 +241,8 @@ impl App {
         tv.t.cwd = tv.t.repo.clone();
         tv.t.created_worktree = false;
         let msg = format!("{} runs in the main checkout {}", tv.t.key, store::tilde(&tv.t.repo));
+        // The user's own ask for its session, which starts there now.
+        self.ask_for(self.sel);
         self.save();
         self.toast(msg);
     }

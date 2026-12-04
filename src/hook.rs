@@ -404,6 +404,7 @@ pub fn run(state_arg: &str, args: &[String]) {
     out.reason = entry.reason;
     out.tool = entry.tool;
     out.input = entry.input;
+    out.background = background(cli, &v, entry.state, &prev);
     out.launch = told.launch.clone().filter(|l| !l.is_empty());
     let _ = status_file::write(path, &out);
     // Before the turn's log, whose git calls can use up what time the CLI gives a hook.
@@ -415,6 +416,21 @@ pub fn run(state_arg: &str, args: &[String]) {
     }
     let dir = session_dir(told.cwd.clone(), &v);
     log_turn(path, &v, told.repo.as_deref(), dir.as_deref());
+}
+
+/// How many tasks the CLI still runs in the background, for the record of a turn's end
+/// (`Record::background`): what its Stop hook's input lists (`Cli::background_tasks`), none
+/// written for none. A notification that the session waits for input is no turn's end, so it
+/// keeps what the last one (`prev`) said; any other hook's record has none, a new turn being
+/// what follows a task's end.
+fn background(cli: Option<Cli>, v: &Value, state: HookState, prev: &Record) -> Option<u32> {
+    match v["hook_event_name"].as_str() {
+        Some("Stop") => cli.and_then(|c| c.background_tasks(v)).filter(|tasks| *tasks > 0),
+        Some("Notification") if state == HookState::Done && prev.state == HookState::Done => {
+            prev.background
+        }
+        _ => None,
+    }
 }
 
 /// Saves the account's usage limits for a CLI that writes them into the file its hooks name
@@ -1003,6 +1019,57 @@ mod tests {
 
     fn entries(status: &Path) -> Vec<events_log::Entry> {
         events_log::read_entries(&events_log::log_path(status))
+    }
+
+    /// A turn's end says how many tasks its CLI still runs, as Claude Code's Stop hook lists
+    /// them; a reminder that the session waits keeps that; and any other hook's record says
+    /// none, as a new turn is what follows a task's end.
+    #[test]
+    fn a_turns_end_notes_the_tasks_its_cli_still_runs() {
+        let (claude, none) = (Some(Cli::Claude), Record::default());
+        let listed = recorded("claude-stop-background.json");
+        assert_eq!(background(claude, &listed, HookState::Done, &none), Some(1));
+        // None written for none: an empty list, no list (an older Claude Code), or what isn't
+        // one.
+        assert_eq!(background(claude, &recorded("claude-stop.json"), HookState::Done, &none), None);
+        let stop = |tasks: Value| json!({ "hook_event_name": "Stop", "background_tasks": tasks });
+        assert_eq!(
+            background(claude, &json!({ "hook_event_name": "Stop" }), HookState::Done, &none),
+            None
+        );
+        for odd in [json!("two"), json!(2), json!({ "id": "a1" }), Value::Null] {
+            assert_eq!(
+                background(claude, &stop(odd.clone()), HookState::Done, &none),
+                None,
+                "{odd}"
+            );
+        }
+        // Every entry counts, whatever it says of itself.
+        let entries = stop(json!([{ "status": "completed" }, 7, null]));
+        assert_eq!(background(claude, &entries, HookState::Done, &none), Some(3));
+        // Codex's Stop says nothing of them, nor does a session that names no CLI.
+        assert_eq!(background(Some(Cli::Codex), &listed, HookState::Done, &none), None);
+        assert_eq!(background(None, &listed, HookState::Done, &none), None);
+
+        // The reminder that the session waits for input follows a turn's end and is none itself.
+        let ended = Record { background: Some(2), state: HookState::Done, ..Record::default() };
+        let waits =
+            json!({ "hook_event_name": "Notification", "notification_type": "idle_prompt" });
+        assert_eq!(background(claude, &waits, HookState::Done, &ended), Some(2));
+        assert_eq!(background(claude, &waits, HookState::Done, &none), None);
+        // One that asks for something is the session's own new state, as is one after a record
+        // that was no turn's end.
+        assert_eq!(background(claude, &waits, HookState::Needs, &ended), None);
+        let working = Record { state: HookState::Working, ..ended.clone() };
+        assert_eq!(background(claude, &waits, HookState::Done, &working), None);
+        // Any other hook: a turn has begun, or the session has ended.
+        for event in ["UserPromptSubmit", "PreToolUse", "PostToolUse", "SubagentStop", "SessionEnd"]
+        {
+            let v = json!({ "hook_event_name": event, "background_tasks": [{ "id": "a1" }] });
+            for state in [HookState::Working, HookState::Done, HookState::Ended] {
+                assert_eq!(background(claude, &v, state, &ended), None, "{event} {state:?}");
+            }
+        }
     }
 
     /// A hook's input recorded from a real CLI and trimmed to mock names.

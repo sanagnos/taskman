@@ -14,12 +14,11 @@ fn age_toast(app: &mut App, secs: u64) {
 /// The notice of a limit in the config file that isn't one waits for the footer to be free, so
 /// it's seen whatever else the start has to say: under the warning that taskman didn't quit
 /// cleanly, raised before it or after, it shows once that one has had its time; under an error,
-/// once a key has dismissed it.
+/// once a key has dismissed it. Shown, it stays until a key, whatever toasts meanwhile.
 #[test]
 fn the_notice_of_an_odd_limit_waits_for_the_footer_to_be_free() {
     let crashed = "taskman didn't quit cleanly last time: it was killed or crashed";
-    let odd = "config.json: claude_limit_percent must be a whole number from 1 to 100; read as \
-               not set";
+    let odd = "not valid, so not in force · set them in Settings (ctrl+a ,): claude_limit_percent";
     for notice_first in [true, false] {
         let mut app = acme_app();
         app.config.claude_limit_percent = Some(serde_json::json!("80"));
@@ -34,11 +33,19 @@ fn the_notice_of_an_odd_limit_waits_for_the_footer_to_be_free() {
         assert_eq!(toast(&app), Some(crashed), "{notice_first}");
         age_toast(&mut app, 5);
         let said = toast(&app).unwrap_or_else(|| panic!("the notice was lost ({notice_first})"));
-        assert!(said.ends_with(odd), "{said}");
-        // A warning like any other from there: it has its time, and is in the log.
-        age_toast(&mut app, 5);
-        assert_eq!(toast(&app), None);
-        assert!(app.toast_log.iter().any(|l| l.level == Level::Warn && l.msg.ends_with(odd)));
+        assert!(said.starts_with("Limits in ") && said.ends_with(odd), "{said}");
+        // It stays from there, as an error does: past any time, and under whatever toasts
+        // meanwhile, which goes to the log. A key dismisses it.
+        age_toast(&mut app, 600);
+        app.warn("Claude limit reached");
+        app.toast("Marked as read");
+        app.expire_toast();
+        assert!(toast(&app).is_some_and(|said| said.ends_with(odd)), "{:?}", toast(&app));
+        assert_eq!(app.toast_log[0].msg, "Marked as read");
+        app.on_key(key(KeyCode::Esc));
+        app.expire_toast();
+        assert_eq!(toast(&app), None, "said once");
+        assert!(app.toast_log.iter().any(|l| l.level == Level::Error && l.msg.ends_with(odd)));
     }
     // An error stays until a key: the notice comes after it, not into the log unseen.
     let mut app = acme_app();
@@ -51,7 +58,7 @@ fn the_notice_of_an_odd_limit_waits_for_the_footer_to_be_free() {
     app.on_key(key(KeyCode::Esc));
     app.expire_toast();
     let said = toast(&app).unwrap();
-    assert!(said.contains("claude_cap_usd must be an amount in dollars above 0"), "{said}");
+    assert!(said.ends_with("set them in Settings (ctrl+a ,): claude_cap_usd"), "{said}");
     // A failed save is said again whenever the footer is free, for as long as it fails: the
     // notice goes before it, once, or it would wait as long.
     let mut app = acme_app();
@@ -61,6 +68,9 @@ fn the_notice_of_an_odd_limit_waits_for_the_footer_to_be_free() {
     app.expire_toast();
     assert!(toast(&app).unwrap().ends_with(odd), "{:?}", toast(&app));
     age_toast(&mut app, 5);
+    assert!(toast(&app).unwrap().ends_with(odd), "it stays for a key");
+    app.on_key(key(KeyCode::Esc));
+    app.expire_toast();
     assert_eq!(toast(&app), Some("Couldn't save tickets.json"));
 }
 

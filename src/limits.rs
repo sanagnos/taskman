@@ -40,6 +40,12 @@ const SLACK: i64 = 3600;
 /// been put back. Every reading on one machine is dated by the same clock, so a few seconds.
 const FUTURE: i64 = 5;
 
+/// How long a reading of the week with no reset time counts toward the limit the user set
+/// (`Facts::week_held`). The footer goes on showing it for as long as the week it could be of,
+/// but sessions held on it would be held past the week's real end, which taskman can't know, and
+/// with every session stopped no newer reading comes to say so.
+const BARE_HOLDS: i64 = 3600;
+
 /// How much of a rollout file's end is read for its last limits at first. A line with them
 /// follows every model response, so they're near the end, unless a tool's output is long.
 const TAIL_FIRST: u64 = 64 << 10;
@@ -509,6 +515,17 @@ impl Facts {
         slot.shown(WEEK, now).map(|(window, _)| window.used)
     }
 
+    /// How used `cli`'s week is at `now` as far as the user's limit on it goes: as the footer
+    /// shows it (`week`), but for a reading with no reset time, which counts for `BARE_HOLDS`
+    /// after it was taken and no longer. None then, as with no reading: nothing is held on what
+    /// isn't known, and the next response's reading counts afresh.
+    pub fn week_held(&self, cli: Cli, now: i64) -> Option<f64> {
+        let slot = self.0.get(&(cli.label().to_string(), WEEK))?;
+        let (window, at) = slot.shown(WEEK, now)?;
+        let recent = || at.is_some_and(|at| now.saturating_sub(at) < BARE_HOLDS);
+        (window.resets_at.is_some() || recent()).then_some(window.used)
+    }
+
     /// The limits as the footer shows them at `now`, in the longest form `room` columns hold, with
     /// `selected` the selected session's CLI. None with nothing to show.
     ///
@@ -740,6 +757,34 @@ mod tests {
 
     fn codex(at: i64, windows: Vec<Window>) -> Reading {
         Reading { at, cli: "Codex".into(), windows, ..Reading::default() }
+    }
+
+    /// Toward the user's limit a week's reading counts as the footer shows it, but for one with
+    /// no reset time: taskman can't know when that week ends, so it counts for an hour from when
+    /// it was taken, and one dated after the clock, whose age can't be told, not at all.
+    #[test]
+    fn a_week_with_no_reset_time_counts_toward_a_limit_for_an_hour() {
+        let bare =
+            |at: i64| claude(at, vec![Window { minutes: WEEK, resets_at: None, used: 90.0 }]);
+        let held = |r: &Reading, now: i64| {
+            let mut all = Facts::default();
+            all.fold(r, now);
+            (all.week(Cli::Claude, now), all.week_held(Cli::Claude, now))
+        };
+        // With a reset time: as shown, for as long as it's shown.
+        let reset = claude(NOW - 5 * 86400, vec![week(90.0, 3600)]);
+        assert_eq!(held(&reset, NOW), (Some(90.0), Some(90.0)));
+        assert_eq!(held(&reset, NOW + 3600), (None, None));
+        // With none: shown for the week, counted for the hour.
+        assert_eq!(held(&bare(NOW - 60), NOW), (Some(90.0), Some(90.0)));
+        assert_eq!(held(&bare(NOW - 3599), NOW), (Some(90.0), Some(90.0)));
+        assert_eq!(held(&bare(NOW - 3600), NOW), (Some(90.0), None));
+        assert_eq!(held(&bare(NOW - 86400), NOW), (Some(90.0), None));
+        // Dated well after the clock, it's shown for want of another and counts for nothing.
+        assert_eq!(held(&bare(NOW + 86400), NOW), (Some(90.0), None));
+        // No reading, no number.
+        assert_eq!(Facts::default().week_held(Cli::Claude, NOW), None);
+        assert_eq!(facts(&[&bare(NOW - 60)]).week_held(Cli::Codex, NOW), None);
     }
 
     /// The facts of `readings`, merged in that order with the clock at `NOW`.

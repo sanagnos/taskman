@@ -4,8 +4,8 @@
 //! session of it the user hasn't asked for stops once its turn has ended (`Facts::held`), agents
 //! and the selected one too. The decisions are pure functions (`due`, `Facts`) so they're tested
 //! without a session; the rest looks at a session's process tree off the UI thread, since its
-//! hooks don't report background work, and stops it through `TicketView::sleep`. See "Sleeping
-//! sessions" in docs/design.md.
+//! hooks report only the background work its CLI lists as a turn ends (`Watch::background`), and
+//! stops it through `TicketView::sleep`. See "Sleeping sessions" in docs/design.md.
 
 use super::sync::Msg;
 use super::{AgentState, App, Id};
@@ -32,6 +32,14 @@ const RECHECK: Duration = Duration::from_secs(60);
 /// project's tickets up for this long.
 const FRESH: Duration = Duration::from_secs(10 * 60);
 
+/// How long a session is left awake for the tasks its CLI said were still running in the
+/// background as its turn ended (`Watch::background`): subagents and the like, which run inside
+/// the CLI, so the process tree can't show when they end. Each one's end starts a turn, whose own
+/// end says what still runs, so the time only counts when no hook comes: a task that hangs, a
+/// turn the user interrupted (which fires no hook), a CLI that stopped saying. Then the session
+/// is judged as before, by its state and what runs under it, rather than kept up for good.
+const BACKGROUND: Duration = Duration::from_secs(3600);
+
 /// What the Settings presets for sleeping offer, in seconds; None never.
 const AFTER: [Option<u64>; 6] = [Some(900), Some(1800), Some(3600), Some(7200), Some(14_400), None];
 
@@ -55,12 +63,28 @@ pub(super) struct Watch {
     /// running, and its hooks haven't reported a turn (working or needs you) since: the cap leaves
     /// it for `FRESH`.
     pub(super) fresh: bool,
+    /// Since when its CLI has had tasks of its own running in the background with its turn
+    /// ended (`Record::background`), as its hooks last said: it's left awake for them, for
+    /// `BACKGROUND` at most.
+    pub(super) background: Option<Instant>,
+    /// The user typed into it and has neither sent that nor cleared it since
+    /// (`TicketView::typed`): a draft in its prompt, which the usage limit doesn't stop it over.
+    pub(super) draft: bool,
 }
 
 impl Watch {
     /// A session started at `now`; `fresh` if it starts a new conversation.
     pub(super) fn new(now: Instant, fresh: bool) -> Self {
-        Self { selected: now, started: now, baseline: None, scanning: false, busy: None, fresh }
+        Self {
+            selected: now,
+            started: now,
+            baseline: None,
+            scanning: false,
+            busy: None,
+            fresh,
+            background: None,
+            draft: false,
+        }
     }
 }
 
@@ -100,18 +124,31 @@ pub(super) struct Facts {
     /// Its CLI's usage is at the limit the user set, and the user hasn't asked for this session
     /// since (`App::held`): it stops once its turn has ended, whatever else it is.
     pub held: bool,
+    /// Its CLI still runs tasks in the background, as its last turn's end said, no longer ago
+    /// than `BACKGROUND` (`Watch::background`).
+    pub background: bool,
+    /// Text the user typed into it waits unsent (`Watch::draft`).
+    pub draft: bool,
+    /// Its process tree showed work under it when last looked at, no longer ago than `recheck`.
+    pub busy: bool,
 }
 
 impl Facts {
-    /// Whether the session's turn has ended, with nothing of its own in the way of stopping it:
-    /// it waits on you or on nothing. Never one that's working, needs you, is handed off, still
-    /// being reaped, or too new for its process tree to be told from work under it.
-    fn quiet(&self) -> bool {
+    /// Whether the session's turn is over, and with it the work it started: it waits on you or
+    /// on nothing. Never one that's working, needs you, is handed off or still being reaped; nor
+    /// one whose CLI still runs tasks in the background, which is work under way as a turn is.
+    fn over(&self) -> bool {
         self.running
-            && self.settled
             && !self.away
             && !self.reaping
+            && !self.background
             && matches!(self.state, AgentState::Idle | AgentState::Done)
+    }
+
+    /// Whether the session's turn is over (`over`) with nothing of its own in the way of
+    /// stopping it: never one too new for its process tree to be told from work under it.
+    fn quiet(&self) -> bool {
+        self.over() && self.settled
     }
 
     /// Whether the session may sleep as far as it itself goes, however long it's been idle: its
@@ -121,11 +158,24 @@ impl Facts {
         self.quiet() && !self.agent && !self.selected
     }
 
-    /// Whether the session stops for its CLI's usage limit: held, its turn ended. An agent and
-    /// the selected one too, at once and whatever the grace: the limit is for a machine left to
-    /// itself, with any session selected, and what's spared is only what the user asked for.
+    /// Whether the session is on its way to being stopped for its CLI's usage limit: held, its
+    /// turn over. An agent and the selected one too, at once and whatever the grace: the limit
+    /// is for a machine left to itself, with any session selected, and what's spared is only
+    /// what the user asked for, a draft they left in it included: stopping it would lose that.
+    fn going(&self) -> bool {
+        self.held && !self.draft && self.over()
+    }
+
+    /// Whether the session stops for its CLI's usage limit now (`going`): once it has settled,
+    /// so that work under it can be told.
     fn stopped(&self) -> bool {
-        self.held && self.quiet()
+        self.going() && self.settled
+    }
+
+    /// Whether the session will still be running after this look: not one the usage limit
+    /// stops, unless work under it keeps it up meanwhile.
+    fn stays(&self) -> bool {
+        self.running && (!self.stopped() || self.busy)
     }
 
     /// Whether an ended session may be let go but for its last screen: its ending was seen, and
@@ -156,8 +206,9 @@ pub(super) fn due(facts: &[Facts], after: Option<Duration>, cap: Option<usize>) 
         .filter(|&i| facts[i].stopped() || (facts[i].restful() && long(&facts[i])))
         .collect();
     if let Some(cap) = cap {
-        // Those the usage limit stops are going anyway: the cap is met from the rest.
-        let staying = facts.iter().filter(|f| f.running && !f.stopped()).count();
+        // Those the usage limit stops are going anyway: the cap is met from the rest, and from
+        // one of them that work under it keeps up, which may be for hours.
+        let staying = facts.iter().filter(|f| f.stays()).count();
         let excess = staying.saturating_sub(cap);
         let waiting = |f: &Facts| f.fresh && f.idle < FRESH;
         let mut oldest: Vec<usize> = (0..facts.len())
@@ -232,11 +283,12 @@ impl App {
         }
         let after = self.config.sleep_after.map(Duration::from_secs);
         let cap = self.config.max_awake;
-        // With both settings off, only a usage limit puts a session to sleep.
-        if after.is_none() && cap.is_none() && self.limited.is_empty() {
-            return;
-        }
         let settle = settle(after);
+        // Each session's own processes are noted as it settles, whatever the settings. Noted
+        // only once something could sleep, a session's baseline would take in what it had
+        // started by then: with sleeping set to never, a dev server running when a usage limit
+        // is reached, or when a setting is turned on, would pass for the CLI's own and go down
+        // with it.
         for i in 0..self.tickets.len() {
             let tv = &self.tickets[i];
             let Some(pid) = tv.session.as_ref().filter(|s| !s.exited()).map(|s| s.pid()) else {
@@ -252,6 +304,10 @@ impl App {
                     None => self.tickets[i].watch.baseline = Some(HashSet::new()),
                 }
             }
+        }
+        // With both settings off, only a usage limit puts a session to sleep.
+        if after.is_none() && cap.is_none() && self.limited.is_empty() {
+            return;
         }
         let due = due(&self.facts(now), after, cap);
         for &i in &due.release {
@@ -273,6 +329,10 @@ impl App {
     }
 
     fn facts(&self, now: Instant) -> Vec<Facts> {
+        let within = |at: Option<Instant>, time: Duration| {
+            at.is_some_and(|at| now.saturating_duration_since(at) < time)
+        };
+        let recheck = recheck(self.config.sleep_after.map(Duration::from_secs));
         self.tickets
             .iter()
             .enumerate()
@@ -290,8 +350,17 @@ impl App {
                 idle: now.saturating_duration_since(tv.watch.selected),
                 fresh: tv.watch.fresh,
                 held: self.held(tv),
+                background: within(tv.watch.background, BACKGROUND),
+                draft: tv.watch.draft,
+                busy: within(tv.watch.busy, recheck),
             })
             .collect()
+    }
+
+    /// Whether session `i` is on its way to being stopped for its CLI's usage limit at `now`
+    /// (`Facts::going`): `taskman wake` isn't told that one is awake.
+    pub(super) fn stops_at_limit(&self, i: usize, now: Instant) -> bool {
+        self.facts(now).get(i).is_some_and(Facts::going)
     }
 
     /// Looks at session `i`'s process tree on a thread, for `Msg::Scanned`.
@@ -378,6 +447,9 @@ mod tests {
             idle: Duration::from_secs(mins * 60),
             fresh: false,
             held: false,
+            background: false,
+            draft: false,
+            busy: false,
         }
     }
 
@@ -428,10 +500,16 @@ mod tests {
             Facts { reaping: true, ..long },
             Facts { settled: false, ..long },
             Facts { running: false, ..long },
+            // Its CLI still runs tasks its last turn started: work under way, as a turn is.
+            Facts { background: true, ..long },
         ];
         for f in not {
             assert!(sleeps(&[f], Some(HOUR), Some(1)).is_empty(), "{f:?}");
         }
+        // A draft in its prompt is the usage limit's to spare, not the time's or the cap's.
+        let draft = Facts { draft: true, ..long };
+        assert_eq!(sleeps(&[draft], Some(HOUR), None), [0]);
+        assert_eq!(sleeps(&[draft, long], None, Some(1)), [0]);
     }
 
     /// At its CLI's usage limit, a session the user hasn't asked for stops once its turn has
@@ -464,11 +542,21 @@ mod tests {
             Facts { reaping: true, ..now },
             Facts { settled: false, ..now },
             Facts { running: false, ..now },
+            // Tasks its turn left running in its CLI finish first, as the turn would have; and
+            // what the user typed into it and hasn't sent isn't lost to the limit.
+            Facts { background: true, ..now },
+            Facts { draft: true, ..now },
         ];
         for f in not {
             assert!(sleeps(&[held(f)], None, None).is_empty(), "{f:?}");
             assert!(sleeps(&[held(f)], Some(HOUR), Some(1)).is_empty(), "{f:?}");
         }
+        // On its way out from the turn's end, before it has settled: what `taskman wake` goes
+        // by. Not one that waits for its tasks, has a draft, or isn't held.
+        assert!(held(Facts { settled: false, ..now }).going() && held(now).going());
+        assert!(!held(Facts { background: true, ..now }).going());
+        assert!(!held(Facts { draft: true, ..now }).going());
+        assert!(!now.going() && !held(Facts { state: Working, ..now }).going());
         // With the time and the cap it's one list, each session once. The cap is met from the
         // sessions the limit leaves, by how long they've been unselected: three stay, so a cap
         // of two takes one more, not the two it would by counting those already going.
@@ -478,6 +566,15 @@ mod tests {
         assert_eq!(sleeps(&s, None, Some(3)), [0, 3]);
         assert_eq!(sleeps(&s, None, Some(2)), [0, 2, 3]);
         assert_eq!(sleeps(&s, None, Some(1)), [0, 2, 3, 4]);
+        // One the limit stops that work under it keeps up is still running, for hours perhaps:
+        // the cap counts it, and takes one more from the rest. It stays on the list, to be
+        // looked at again.
+        let busy = |f: Facts| Facts { busy: true, ..held(f) };
+        let s = [busy(idle_for(90)), idle_for(5), idle_for(40)];
+        assert_eq!(sleeps(&s, None, Some(2)), [0, 2]);
+        assert_eq!(sleeps(&s, None, Some(3)), [0]);
+        let s = [held(idle_for(90)), idle_for(5), idle_for(40)];
+        assert_eq!(sleeps(&s, None, Some(2)), [0], "one that's going isn't counted");
         // An ended session is let go of by the time alone, held or not.
         let ended = held(ended_for(600));
         assert_eq!(due(&[ended], None, None), Due::default());

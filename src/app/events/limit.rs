@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::sleep::Scan;
 use crate::store::Cli;
 use crate::util;
 use std::time::{Duration, Instant};
@@ -56,6 +57,38 @@ fn limit(app: &mut App, cli: Cli, percent: Option<u8>) {
 /// A tick's time by which every session attached so far has settled.
 fn later() -> Instant {
     Instant::now() + Duration::from_secs(60)
+}
+
+/// What a hook of `key`'s session writes to its status file, for the start `up` gave it: `state`,
+/// with the `background` tasks its CLI still runs. Then the poll that reads it.
+fn reports(app: &mut App, key: &str, state: &str, background: Option<u32>) {
+    let mut record = serde_json::json!({ "launch": "launch-1", "state": state, "ts": 1 });
+    if let Some(tasks) = background {
+        record["background"] = tasks.into();
+    }
+    let path = store::status_file("/src/acme".as_ref(), key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, record.to_string()).unwrap();
+    // Two writes within the file system's clock tick share a time, which the poll takes for no
+    // change.
+    let i = index(app, key);
+    app.tickets[i].status.mtime = None;
+    app.poll_status();
+}
+
+/// A reading of `cli`'s week at `used` percent with no reset time, taken `ago` seconds ago; then
+/// the look each tick takes at the limits.
+fn bare_week(app: &mut App, cli: Cli, used: f64, ago: i64) {
+    let now = util::now();
+    let week = crate::limits::Window { minutes: 10080, resets_at: None, used };
+    let reading = crate::limits::Reading {
+        at: now - ago,
+        cli: cli.label().into(),
+        windows: vec![week],
+        ..Default::default()
+    };
+    app.limits.fold(&reading, now);
+    app.limit_tick(now);
 }
 
 /// At a CLI's limit every session of it stops once its turn has ended: tickets, agents and the
@@ -124,11 +157,16 @@ fn a_session_stopped_at_the_limit_waits_for_enter() {
     }
     let tv = &app.tickets[app.sel];
     assert!(tv.asleep && tv.away.is_none(), "it started unasked");
+    // What it last showed is still there to read, with the notice under it; and it isn't taken
+    // for a session that ended.
+    assert!(tv.last_screen.is_some() && !tv.ended());
     let pane = pane_text(&draw(&mut app, 80, 24));
+    assert!(pane.contains("> Add the magic link sign-in"), "its last screen is gone:\n{pane}");
     assert!(pane.contains("Claude limit reached: 80% of the week"), "{pane}");
-    let why = "ENG-52's session is stopped until Claude is under your limit again.";
+    let why = "ENG-52's session is stopped until Claude is under your limit again";
     assert!(pane.contains(why), "{pane}");
-    assert!(pane.contains("Press Enter to start it anyway."), "{pane}");
+    assert!(pane.contains("Enter starts it anyway · the limit is in Settings"), "{pane}");
+    assert!(!pane.contains("exited"), "{pane}");
     // Another key isn't the ask.
     app.on_key(key(KeyCode::Char('x')));
     app.ensure_selected_session();
@@ -136,12 +174,30 @@ fn a_session_stopped_at_the_limit_waits_for_enter() {
     app.on_paste("a prompt");
     app.ensure_selected_session();
     assert!(app.tickets[app.sel].asleep && app.tickets[app.sel].away.is_none());
-    // Enter is.
+    // Enter is. The screen it went to sleep on goes as it starts.
     app.on_key(key(KeyCode::Enter));
     app.ensure_selected_session();
     let tv = &app.tickets[app.sel];
     assert!(!tv.asleep && tv.away == Some(Away::Outside), "no start was tried");
+    assert!(tv.last_screen.is_none());
     drop(outside);
+}
+
+/// A ticket not started since taskman did has nothing to show, and nothing stopped it: at the
+/// limit its pane says it waits.
+#[test]
+fn a_session_not_started_yet_waits_at_the_limit() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    limit(&mut app, Cli::Claude, Some(80));
+    week(&mut app, Cli::Claude, 83.0);
+    let i = app.sel;
+    app.tickets[i].status.state = AgentState::NotStarted;
+    let pane = pane_text(&draw(&mut app, 80, 24));
+    assert!(pane.contains("Claude limit reached: 80% of the week"), "{pane}");
+    let why = "ENG-52's session waits until Claude is under your limit again.";
+    assert!(pane.contains(why), "{pane}");
+    assert!(pane.contains("Press Enter to start it anyway."), "{pane}");
 }
 
 /// Under the limit again, the session in front starts as a sleeping one does when it's selected,
@@ -181,12 +237,13 @@ fn a_session_the_user_types_into_at_the_limit_stays_up() {
     lay_out(&mut app, 80, 24);
     up(&mut app, "ENG-52", AgentState::Done);
     up(&mut app, "ENG-53", AgentState::Done);
-    // Before the limit: a key to it asks for nothing.
+    // Before the limit: a prompt typed and sent asks for nothing.
     app.on_key(key(KeyCode::Char('a')));
+    app.on_key(key(KeyCode::Enter));
     limit(&mut app, Cli::Claude, Some(80));
     week(&mut app, Cli::Claude, 83.0);
-    // At it.
-    app.on_key(key(KeyCode::Char('b')));
+    // At it. (An arrow key, which leaves no draft: it's the asking that keeps it.)
+    app.on_key(key(KeyCode::Up));
     app.sleep_tick(later());
     assert!(runs(&app, "ENG-52") && asleep(&app, "ENG-53"));
     // Its next turns end, and it's still there.
@@ -217,15 +274,169 @@ fn a_session_the_user_types_into_at_the_limit_stays_up() {
     app.on_paste("a prompt");
     app.sleep_tick(later());
     assert!(runs(&app, "ENG-52"));
-    // And a key before the limit alone leaves it to stop.
+    // And keys before the limit that leave nothing in its prompt leave it to stop.
     let mut app = acme_app();
     lay_out(&mut app, 80, 24);
     up(&mut app, "ENG-52", AgentState::Done);
-    app.on_key(key(KeyCode::Char('a')));
+    app.on_key(key(KeyCode::Up));
+    app.on_key(key(KeyCode::Esc));
     limit(&mut app, Cli::Claude, Some(80));
     week(&mut app, Cli::Claude, 83.0);
     app.sleep_tick(later());
     assert!(asleep(&app, "ENG-52"));
+}
+
+/// Text typed into a session and not sent is a draft in its prompt, which stopping the session
+/// would lose: whenever it was typed, the limit leaves that session up, selected or not. Sent
+/// (Enter) or cleared (ctrl+c), it's no draft; nor is what answers a question.
+#[test]
+fn a_draft_in_its_prompt_keeps_a_session_up_at_the_limit() {
+    let at_the_limit = |app: &mut App| {
+        limit(app, Cli::Claude, Some(80));
+        week(app, Cli::Claude, 83.0);
+        app.sleep_tick(later());
+    };
+    let started = || {
+        let mut app = acme_app();
+        lay_out(&mut app, 80, 24);
+        up(&mut app, "ENG-52", AgentState::Done);
+        up(&mut app, "ENG-53", AgentState::Done);
+        app
+    };
+    // Typed before the limit, and left: the session stays, the others stop. Unselected too.
+    let mut app = started();
+    type_text(&mut app, "refactor the");
+    app.select(index(&app, "ENG-53"));
+    at_the_limit(&mut app);
+    assert!(runs(&app, "ENG-52") && asleep(&app, "ENG-53"));
+    assert!(!app.tickets[index(&app, "ENG-52")].asked, "a draft is no ask");
+    // A paste is a draft too, and shift+Enter adds a line to one.
+    let mut app = started();
+    app.on_paste("refactor the");
+    app.on_key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    at_the_limit(&mut app);
+    assert!(runs(&app, "ENG-52"));
+    // Sent, or cleared: nothing to lose.
+    for end in [key(KeyCode::Enter), ctrl('c')] {
+        let mut app = started();
+        type_text(&mut app, "refactor the");
+        app.on_key(end);
+        at_the_limit(&mut app);
+        assert!(asleep(&app, "ENG-52"), "{end:?}");
+    }
+    // A key that answers a question types nothing into the prompt.
+    let mut app = started();
+    let i = index(&app, "ENG-52");
+    app.tickets[i].status.state = AgentState::Needs;
+    app.on_key(key(KeyCode::Char('2')));
+    app.tickets[i].status.state = AgentState::Done;
+    at_the_limit(&mut app);
+    assert!(asleep(&app, "ENG-52"));
+    // A new start has an empty prompt.
+    let mut app = started();
+    type_text(&mut app, "refactor the");
+    let (_, watch, _) = app.starting(i, "ENG-52", "launch-2", Instant::now(), false);
+    assert!(!watch.draft);
+}
+
+/// A turn that ends with tasks still running in its CLI (subagents, which have no process under
+/// it) isn't over: the session stays up at the limit until a turn ends with none left, as each
+/// one's end starts a turn. For an hour at most with no hook, should a task hang.
+#[test]
+fn tasks_still_running_in_the_cli_keep_a_session_up_at_the_limit() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    (app.config.sleep_after, app.config.max_awake) = (None, None);
+    up(&mut app, "acme-lead", AgentState::Working);
+    up(&mut app, "ENG-53", AgentState::Working);
+    limit(&mut app, Cli::Claude, Some(80));
+    week(&mut app, Cli::Claude, 83.0);
+    // The agent's turn ends with three subagents running; ENG-53's with nothing.
+    reports(&mut app, "acme-lead", "done", Some(3));
+    reports(&mut app, "ENG-53", "done", None);
+    app.sleep_tick(later());
+    assert!(runs(&app, "acme-lead"), "stopped under its subagents");
+    assert!(asleep(&app, "ENG-53"));
+    // One reports back, which is a turn; it ends with two left.
+    reports(&mut app, "acme-lead", "working", None);
+    reports(&mut app, "acme-lead", "done", Some(2));
+    app.sleep_tick(later());
+    assert!(runs(&app, "acme-lead"));
+    // A reminder that it waits for input says what the turn's end said (`hook::background`):
+    // the hour still counts from that end.
+    let lead = index(&app, "acme-lead");
+    let since = app.tickets[lead].watch.background;
+    reports(&mut app, "acme-lead", "done", Some(2));
+    assert!(since.is_some() && app.tickets[lead].watch.background == since);
+    // The last ones end: the turn that follows ends with none, and the session stops.
+    reports(&mut app, "acme-lead", "working", None);
+    reports(&mut app, "acme-lead", "done", Some(0));
+    app.sleep_tick(later());
+    assert!(asleep(&app, "acme-lead"));
+
+    // No hook comes after a turn's end that listed one: it's left for the hour, not for good.
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    up(&mut app, "ENG-53", AgentState::Working);
+    limit(&mut app, Cli::Claude, Some(80));
+    week(&mut app, Cli::Claude, 83.0);
+    reports(&mut app, "ENG-53", "done", Some(1));
+    app.sleep_tick(Instant::now() + Duration::from_secs(59 * 60));
+    assert!(runs(&app, "ENG-53"));
+    app.sleep_tick(Instant::now() + Duration::from_secs(61 * 60));
+    assert!(asleep(&app, "ENG-53"));
+}
+
+/// A session's own processes are noted as it settles, whatever the settings: with sleeping set to
+/// never, no cap and no limit reached, too. Noted only once a limit is reached, they'd take in
+/// a dev server it started before that, which would then go down with the CLI.
+#[test]
+fn work_started_before_the_limit_is_reached_keeps_its_session_up() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    (app.config.sleep_after, app.config.max_awake) = (None, None);
+    up(&mut app, "ENG-53", AgentState::Done);
+    let i = index(&app, "ENG-53");
+    let id = (app.tickets[i].t.repo.clone(), "ENG-53".to_string());
+    assert!(app.tickets[i].watch.baseline.is_none());
+    app.sleep_tick(later());
+    assert!(app.tickets[i].watch.baseline.is_some(), "not noted until something can sleep");
+    assert!(runs(&app, "ENG-53"));
+    // As a look at a real CLI finds it then: its own two helpers. A dev server starts after.
+    app.tickets[i].watch.baseline = Some([10, 11].into());
+    limit(&mut app, Cli::Claude, Some(80));
+    week(&mut app, Cli::Claude, 83.0);
+    app.scanned(&id, "launch-1", Scan::Check, Ok([10, 11, 12].into()));
+    assert!(runs(&app, "ENG-53") && app.tickets[i].watch.busy.is_some());
+    // Once that has ended, the session stops.
+    app.scanned(&id, "launch-1", Scan::Check, Ok([10, 11].into()));
+    assert!(asleep(&app, "ENG-53"));
+}
+
+/// A session the limit would stop that work under it keeps up is still running, perhaps for
+/// hours: the cap on sessions awake counts it, and so takes one more of the rest.
+#[test]
+fn the_cap_counts_a_held_session_that_work_keeps_up() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    (app.config.sleep_after, app.config.max_awake) = (None, Some(2));
+    let now = later();
+    // ENG-53 runs in Claude; ENG-61 and ENG-70 in Codex, ENG-61 the longer unselected.
+    let other = index(&app, "ENG-70");
+    app.tickets[other].t.cli = Cli::Codex;
+    for (key, idle) in [("ENG-53", 5), ("ENG-61", 50), ("ENG-70", 20)] {
+        up(&mut app, key, AgentState::Done);
+        let i = index(&app, key);
+        app.tickets[i].watch.selected = now.checked_sub(Duration::from_secs(idle * 60)).unwrap();
+    }
+    limit(&mut app, Cli::Claude, Some(80));
+    week(&mut app, Cli::Claude, 83.0);
+    // A look found work under ENG-53 a second ago.
+    let held = index(&app, "ENG-53");
+    app.tickets[held].watch.busy = now.checked_sub(Duration::from_secs(1));
+    app.sleep_tick(now);
+    assert!(runs(&app, "ENG-53"), "stopped under its work");
+    assert!(asleep(&app, "ENG-61") && runs(&app, "ENG-70"), "three run, past a cap of two");
 }
 
 /// At the limit nothing starts unasked: not the selected session, nor one marked to start
@@ -263,7 +474,180 @@ fn at_the_limit_no_session_starts_until_the_user_asks() {
     app.select(k);
     app.ensure_selected_session();
     assert_eq!(app.tickets[k].away, Some(Away::Outside), "no start was tried");
+    // Enter on a session that runs in another terminal does nothing, so it asks for nothing:
+    // when that terminal lets go of it, it doesn't start here unasked.
+    app.select(i);
+    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Char('x')));
+    app.on_paste("a prompt");
+    assert!(app.tickets[i].asked, "set by `prefix R` above");
+    app.tickets[i].asked = false;
+    app.on_key(key(KeyCode::Enter));
+    assert!(!app.tickets[i].asked && app.tickets[i].away == Some(Away::Outside));
     drop(holds);
+}
+
+/// What the user does in taskman starts a session at the limit, as Enter in one does: the Add
+/// form's new ticket and new agent, a fork, and a request of an agent's that they approve in its
+/// dialog. Each is theirs alone, so nothing else starts with it.
+#[test]
+fn what_the_user_adds_at_the_limit_starts() {
+    let at_the_limit = || {
+        let mut app = acme_app();
+        lay_out(&mut app, 80, 24);
+        app.github.insert("/src/acme".into(), crate::github::Gh::NotGit);
+        limit(&mut app, Cli::Claude, Some(80));
+        week(&mut app, Cli::Claude, 83.0);
+        app
+    };
+    // Tried, a start finds the session held by `taskman resume` here: running elsewhere.
+    let started = |app: &mut App, key: &str| {
+        let hold = held_outside(key);
+        for _ in 0..3 {
+            app.ensure_selected_session();
+        }
+        drop(hold);
+        let tv = &app.tickets[index(app, key)];
+        (tv.asked, tv.away == Some(Away::Outside))
+    };
+
+    // A new ticket from the form.
+    let mut app = at_the_limit();
+    let listed = crate::app::add_form::OpenIssues::Listed(Vec::new());
+    app.open_issues.insert("/src/acme".into(), (Instant::now(), listed));
+    open_ticket_form_on_ticket(&mut app, 0);
+    type_text(&mut app, "ENG-90");
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::Normal), "{:?}", toast(&app));
+    assert_eq!(started(&mut app, "ENG-90"), (true, true));
+    // One that's open already is only switched to: no ask for a session the limit stopped.
+    open_ticket_form_on_ticket(&mut app, 0);
+    type_text(&mut app, "ENG-53");
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(toast(&app), Some("ENG-53 is already open; switched to it"));
+    assert!(!app.tickets[index(&app, "ENG-53")].asked);
+
+    // A new agent from the form.
+    let mut app = at_the_limit();
+    app.open_ticket_form(Some(0));
+    type_text(&mut app, "tester");
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::Normal), "{:?}", toast(&app));
+    assert_eq!(started(&mut app, "acme-tester"), (true, true));
+
+    // A fork of the selected session, which says it starts, and does.
+    let mut app = at_the_limit();
+    let lead = index(&app, "acme-lead");
+    app.tickets[lead].t.session_id = Some("sid-lead".into());
+    Cli::Claude.leave_transcript("sid-lead");
+    app.select(lead);
+    prefix(&mut app, KeyCode::Char('f'));
+    type_text(&mut app, "Deep dive");
+    app.on_key(key(KeyCode::Enter));
+    settle(&mut app);
+    assert_eq!(
+        toast(&app),
+        Some("Forked acme-lead into ✦ deep-dive: it starts with its conversation so far")
+    );
+    assert_eq!(started(&mut app, "acme-deep-dive"), (true, true));
+    assert!(!app.tickets[lead].asked, "the source wasn't asked for");
+
+    // An agent's request for a new agent, approved in its dialog.
+    let mut app = at_the_limit();
+    let req = serde_json::json!({
+        "repo": "/src/acme", "from": "✦ lead", "reply_by": 0,
+        "items": [{ "kind": "agent", "name": "tester", "role": "Run the tests" }],
+    });
+    app.asking.push_back(("0001".into(), serde_json::from_value(req).unwrap(), false));
+    app.ask_next();
+    let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog") };
+    ask.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(started(&mut app, "acme-tester"), (true, true));
+
+    // Tickets an agent asked to have created, which the user approved: added once the tracker
+    // has made them, and the command is told their sessions are starting, as they are.
+    let mut app = at_the_limit();
+    up(&mut app, "acme-lead", AgentState::Working);
+    let req = serde_json::json!({
+        "repo": "/src/acme", "from": "✦ lead", "reply_by": util::now() + 60, "worktree": false,
+        "items": [{ "kind": "new", "title": "Build log" }],
+    });
+    let made = crate::tracker::Created {
+        key: "ENG-93".into(),
+        at: "https://linear.app/acme/issue/ENG-93".into(),
+        file: None,
+    };
+    app.created("0002", &serde_json::from_value(req).unwrap(), vec![Ok(made)]);
+    let lines = reply("0002");
+    assert_eq!(
+        lines.last().unwrap().text,
+        "Added ENG-93 \"Build log\" to acme; in the main checkout. Its session is starting: \
+         message it as ENG-93 once ListAgents lists it"
+    );
+    assert_eq!(started(&mut app, "ENG-93"), (true, true));
+}
+
+/// What an agent adds by itself (`taskman add` with no dialog: a ticket that exists) is held at
+/// the limit like any other session, and the command is told so: added, its session waiting for
+/// the user, with the limit named. Not that it's starting, which the agent would wait on.
+#[test]
+fn what_an_agent_adds_at_the_limit_waits_for_the_user() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    up(&mut app, "acme-lead", AgentState::Working);
+    limit(&mut app, Cli::Claude, Some(80));
+    week(&mut app, Cli::Claude, 83.0);
+    request(
+        "0001",
+        &serde_json::json!({
+            "repo": "/src/acme", "from": "✦ lead", "worktree": false,
+            "reply_by": util::now() + 60,
+            "items": [{ "kind": "ticket", "key": "ENG-90", "title": "Export to CSV" }],
+        }),
+    );
+    app.take_inbox();
+    let [line] = &reply("0001")[..] else { panic!("one line") };
+    assert!(line.ok, "{line:?}");
+    assert_eq!(
+        line.text,
+        "Added ENG-90 \"Export to CSV\" to acme; in the main checkout. Its session waits for the \
+         user to start it: Claude is at the usage limit the user set in taskman (80% of the \
+         week), where sessions stop and none starts until usage is under it again or the user \
+         starts one"
+    );
+    let i = index(&app, "ENG-90");
+    let hold = held_outside("ENG-90");
+    for _ in 0..3 {
+        app.ensure_selected_session();
+    }
+    let tv = &app.tickets[i];
+    assert!(!tv.asked && tv.away.is_none(), "it started at the limit");
+    // Selected, its pane says it waits, and Enter starts it.
+    app.select(i);
+    let pane = pane_text(&draw(&mut app, 80, 24));
+    assert!(pane.contains("ENG-90's session waits until Claude is under your limit"), "{pane}");
+    app.on_key(key(KeyCode::Enter));
+    app.ensure_selected_session();
+    assert_eq!(app.tickets[i].away, Some(Away::Outside), "no start was tried");
+    drop(hold);
+    // Under the limit the same request is told its session is starting.
+    limit(&mut app, Cli::Claude, None);
+    request(
+        "0002",
+        &serde_json::json!({
+            "repo": "/src/acme", "from": "✦ lead", "worktree": false,
+            "reply_by": util::now() + 60, "items": [{ "kind": "ticket", "key": "ENG-91" }],
+        }),
+    );
+    app.take_inbox();
+    let [line] = &reply("0002")[..] else { panic!("one line") };
+    assert_eq!(
+        line.text,
+        "Added ENG-91 to acme; in the main checkout. Its session is starting: message it as \
+         ENG-91 once ListAgents lists it"
+    );
 }
 
 /// Leaves a `taskman wake` request for `key`, whose command waits 20 seconds more.
@@ -316,6 +700,70 @@ fn a_wake_is_refused_at_the_limit() {
     let refused = "ENG-53 wasn't woken: Claude is at the usage limit the user set in taskman";
     assert!(!line.ok && line.text.starts_with(refused), "{line:?}");
     assert!(app.waking.is_empty());
+    // The user takes the limit away in Settings, and a wake is next: it goes by the limits as
+    // they are when it's taken, not as they were at the last look.
+    Cli::Claude.set_limit(&mut app.config, None);
+    wake("0003", "ENG-53");
+    app.take_inbox();
+    assert!(!app.limited(Cli::Claude) && app.tickets[i].start, "{:?}", toast(&app));
+}
+
+/// A session that still runs at the limit is on its way out once its turn has ended: a wake that
+/// called it awake would have the agent message one that's gone by then. It's told the session
+/// is stopping, and why. One that stays up (a turn under way, tasks of its own running, the
+/// user's draft, or the user's ask) is awake as ever.
+#[test]
+fn a_wake_for_a_session_the_limit_is_stopping_says_so() {
+    // ENG-53 running, its CLI's last hook saying `state`.
+    let at_the_limit = |state: &str| {
+        let mut app = acme_app();
+        lay_out(&mut app, 80, 24);
+        up(&mut app, "ENG-53", AgentState::Idle);
+        reports(&mut app, "ENG-53", state, None);
+        limit(&mut app, Cli::Claude, Some(80));
+        week(&mut app, Cli::Claude, 83.0);
+        app
+    };
+    let answer = |app: &mut App| {
+        wake("0001", "ENG-53");
+        app.take_inbox();
+        let [line] = &reply("0001")[..] else { panic!("one line") };
+        (line.ok, line.text.clone())
+    };
+    // Its turn over: stopping, before it has settled too.
+    let mut app = at_the_limit("done");
+    assert!(app.tickets[index(&app, "ENG-53")].watch.baseline.is_none());
+    assert_eq!(
+        answer(&mut app),
+        (
+            false,
+            "ENG-53 is stopping: Claude is at the usage limit the user set in taskman (80% of \
+             the week), where sessions stop and none starts until usage is under it again or the \
+             user starts one"
+                .to_string()
+        )
+    );
+    let awake = (true, "ENG-53 is awake; message it as ENG-53".to_string());
+    // A turn under way finishes first.
+    let mut app = at_the_limit("working");
+    assert_eq!(answer(&mut app), awake);
+    // Tasks of its own still run in its CLI.
+    let mut app = at_the_limit("working");
+    reports(&mut app, "ENG-53", "done", Some(1));
+    assert_eq!(answer(&mut app), awake);
+    // The user's draft waits in it.
+    let mut app = at_the_limit("done");
+    let i = index(&app, "ENG-53");
+    app.tickets[i].watch.draft = true;
+    assert_eq!(answer(&mut app), awake);
+    // The user asked for it.
+    let mut app = at_the_limit("done");
+    app.tickets[i].asked = true;
+    assert_eq!(answer(&mut app), awake);
+    // Under the limit, as ever.
+    let mut app = at_the_limit("done");
+    limit(&mut app, Cli::Claude, None);
+    assert_eq!(answer(&mut app), awake);
 }
 
 /// A wake's start waits for the session's last CLI to go. The limit reached meanwhile refuses
@@ -384,6 +832,9 @@ fn each_clis_limit_stops_only_its_own_sessions() {
     week(&mut app, Cli::Codex, 90.0);
     assert_eq!(toast(&app).unwrap(), reached("Codex", "80% of the week"));
     assert!(app.limited(Cli::Codex) && !app.limited(Cli::Claude));
+    // Typing into a Claude session now asks for nothing: it's Codex that's at its limit.
+    app.on_key(key(KeyCode::Up));
+    assert!(!app.tickets[index(&app, "ENG-52")].asked);
     app.sleep_tick(later());
     assert!(asleep(&app, "ENG-61"));
     assert!(runs(&app, "acme-lead") && runs(&app, "ENG-52") && runs(&app, "ENG-53"));
@@ -401,12 +852,77 @@ fn each_clis_limit_stops_only_its_own_sessions() {
         "Claude: 97% (limit 95%, resets in 2d 12h) · Codex: 90% (limit 80%, resets in 2d 12h)"
     );
     // Codex under its limit again: Claude's sessions stay stopped, and it's Codex that's named.
+    // What the user asked for of Claude meanwhile stays asked for.
+    let asked = index(&app, "ENG-53");
+    app.tickets[asked].asked = true;
     limit(&mut app, Cli::Codex, None);
     assert_eq!(
         toast(&app),
         Some("Codex is under its limit again · stopped sessions start when selected")
     );
     assert!(app.limited(Cli::Claude) && !app.limited(Cli::Codex));
+    assert!(app.tickets[asked].asked, "Codex's lift took a Claude session's ask");
+    limit(&mut app, Cli::Claude, None);
+    assert!(!app.tickets[asked].asked);
+}
+
+/// Both CLIs at their limits in one look are said in one toast, as a second would take the
+/// first's place; likewise both back under.
+#[test]
+fn limits_reached_together_are_said_together() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    week(&mut app, Cli::Claude, 83.0);
+    week(&mut app, Cli::Codex, 75.0);
+    Cli::Claude.set_limit(&mut app.config, Some(80));
+    Cli::Codex.set_limit(&mut app.config, Some(70));
+    app.limit_tick(util::now());
+    assert_eq!(
+        toast(&app),
+        Some(
+            "Claude and Codex limits reached (80% of the week, 70% of the week): sessions stop \
+             after their turn · Enter in one to carry on"
+        )
+    );
+    assert!(app.limited(Cli::Claude) && app.limited(Cli::Codex));
+    Cli::Claude.set_limit(&mut app.config, None);
+    Cli::Codex.set_limit(&mut app.config, None);
+    app.limit_tick(util::now());
+    assert_eq!(
+        toast(&app),
+        Some(
+            "Claude and Codex are under their limits again · stopped sessions start when \
+             selected"
+        )
+    );
+}
+
+/// A reading with no reset time can't say when its week ends, so it counts toward the limit for
+/// an hour and no longer: a session stopped on it isn't held for the week the footer keeps
+/// showing it. The toast then says what's known, which isn't that usage is under the limit.
+#[test]
+fn a_reading_with_no_reset_time_holds_for_an_hour() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    Cli::Claude.set_limit(&mut app.config, Some(80));
+    bare_week(&mut app, Cli::Claude, 90.0, 60);
+    assert!(app.limited(Cli::Claude));
+    let now = util::now();
+    app.limit_tick(now + 3000);
+    assert!(app.limited(Cli::Claude), "let go within the hour");
+    app.limit_tick(now + 3600);
+    assert!(!app.limited(Cli::Claude));
+    assert_eq!(
+        toast(&app),
+        Some(
+            "Claude's last reading is an hour old with no reset time: its limit holds nothing \
+             until the next one · stopped sessions start when selected"
+        )
+    );
+    assert!(usage(&app).unwrap().starts_with("Claude: 90% (limit 80%"), "{:?}", usage(&app));
+    // The next reading counts afresh.
+    bare_week(&mut app, Cli::Claude, 91.0, 0);
+    assert!(app.limited(Cli::Claude));
 }
 
 /// In dollars the limit is the cap: reached at the whole of it by the footer's estimate, and only

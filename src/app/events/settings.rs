@@ -189,6 +189,36 @@ fn settings_take_a_limit_in_dollars_and_the_day_it_resets() {
     assert!(config_file().contains(r#""claude_limit_percent": 80"#), "{}", config_file());
 }
 
+/// A limit saved in Settings holds from that save, and one removed there holds nothing from its
+/// save: both said at once, with no wait for the next status poll, in which a session would
+/// start past the one or be said to wait on the other.
+#[test]
+fn a_limit_saved_in_settings_holds_from_the_save() {
+    use crate::store::Cli;
+    let mut app = acme_app();
+    reads(&app, "ENG-52", Cli::Claude, 83.0, 60);
+    app.poll_status();
+    general(&mut app);
+    choose(&mut app, "Claude limit", "80% of the week");
+    submit(&mut app);
+    assert!(app.limited(Cli::Claude));
+    assert_eq!(
+        toast(&app),
+        Some(
+            "Claude limit reached (80% of the week): sessions stop after their turn · Enter in \
+             one to carry on"
+        )
+    );
+    general(&mut app);
+    choose(&mut app, "Claude limit", "no limit");
+    submit(&mut app);
+    assert!(!app.limited(Cli::Claude));
+    assert_eq!(
+        toast(&app),
+        Some("Claude is under its limit again · stopped sessions start when selected")
+    );
+}
+
 /// Where a CLI's login reports usage limits, its limit is a percent of the week's, with where the
 /// week stands now under it, and no row takes dollars. A cap from before isn't in use: its reset
 /// day and a correction are neither shown nor touched by a save, and the cap has a row only to
@@ -466,13 +496,13 @@ fn a_limit_that_is_not_one_is_said_at_start_and_read_as_not_set() {
     app.say_odd_limits();
     assert_eq!(toast(&app), None, "it waits for the tick");
     app.expire_toast();
+    // What to do first, then the keys, by name alone: a narrow footer cuts those.
     let said = toast(&app).unwrap().to_string();
+    assert!(said.starts_with("Limits in "), "{said}");
     assert!(
         said.ends_with(
-            "config.json: claude_limit_percent must be a whole number from 1 to 100, \
-             codex_limit_percent must be a whole number from 1 to 100, claude_cap_usd must be \
-             an amount in dollars above 0, claude_cap_day must be a day of the month, 1 to 31; \
-             read as not set"
+            "config.json not valid, so not in force · set them in Settings (ctrl+a ,): \
+             claude_limit_percent, codex_limit_percent, claude_cap_usd, claude_cap_day"
         ),
         "{said}"
     );

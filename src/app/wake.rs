@@ -119,6 +119,11 @@ impl App {
                 let why = self.limit_refusal(tv.t.cli);
                 add::reply(&id, &req, &[Line::err(format!("{shown} wasn't woken: {why}"))]);
             }
+            // Running, but only until the limit's stop gets to it: a message would find it gone.
+            Ok(Wake::Awake) if self.stops_at_limit(i, now) => {
+                let why = self.limit_refusal(tv.t.cli);
+                add::reply(&id, &req, &[Line::err(format!("{shown} is stopping: {why}"))]);
+            }
             Ok(Wake::Awake) => {
                 let reported = tv.status.reported();
                 // As for a woken start: its idle time restarts, with the cap's grace

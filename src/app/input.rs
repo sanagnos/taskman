@@ -374,12 +374,14 @@ impl App {
         if self.scroll_key(&key) {
             return;
         }
-        // A key for the selected session is the user asking for it: typing into one that runs,
-        // or Enter on one that's down, which starts it. At its CLI's usage limit that's what
-        // keeps it up, or lets it start (`ask_for`).
-        let runs = self.tickets[self.sel].session.as_ref().is_some_and(|s| !s.exited());
-        if runs || key.code == KeyCode::Enter {
+        // A key into the selected session while it runs is the user asking for it, which at its
+        // CLI's usage limit keeps it up (`ask_for`); so is Enter where it starts one that's down
+        // or brings one back, each of which asks as it does so. Enter that does nothing, as on a
+        // session running in another terminal, asks for nothing.
+        if self.tickets[self.sel].session.as_ref().is_some_and(|s| !s.exited()) {
             self.ask_for(self.sel);
+            // Before the key changes what the session waits on.
+            self.tickets[self.sel].typed(Some(&key));
         }
         let tv = &mut self.tickets[self.sel];
         if let Some(s) = tv.session.as_ref().filter(|s| !s.exited()) {
@@ -398,6 +400,8 @@ impl App {
                 if let Some(p) = &mut tv.t.pending_worktree {
                     p.error = None;
                 }
+                // Its session starts once the worktree is made.
+                self.ask_for(self.sel);
             }
             _ if key.code == KeyCode::Enter
                 && matches!(tv.away, Some(Away::HandedOff | Away::Back)) =>
@@ -718,6 +722,7 @@ impl App {
                 let session = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref());
                 if session.is_some_and(|s| !s.exited()) {
                     self.ask_for(self.sel);
+                    self.tickets[self.sel].typed(None);
                 }
                 if let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) {
                     s.reset_scroll();

@@ -319,6 +319,52 @@ fn the_hook_goes_by_its_command_line_not_its_environment() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// The real command at the end of a turn whose CLI still runs tasks in the background, given
+/// input recorded from Claude Code: its record says how many, the reminder that the session waits
+/// for input keeps that, and a new turn's record, like the end of a turn that left none, says
+/// nothing of them. Nor does a Codex session's, whatever its input holds.
+#[test]
+fn a_turns_end_records_the_tasks_its_cli_still_runs() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let dir = scratch_dir("hook-background");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hooks");
+    let feed = |cli: &str, state: &str, input: &[u8]| {
+        let status = dir.join(format!("status/acme/{cli}.json"));
+        let mut child = taskman(&dir)
+            .args(["hook", state, "--status"])
+            .arg(&status)
+            .arg("--cwd")
+            .arg(&dir)
+            .arg("--repo")
+            .arg(&dir)
+            .args(["--name", "ENG-52", "--launch", "41-7", "--cli", cli])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        assert!(child.wait().unwrap().success());
+        std::fs::read_to_string(&status).unwrap()
+    };
+    let noted = |record: &str| record.contains(r#""background":"#);
+    let listed = std::fs::read(fixtures.join("claude-stop-background.json")).unwrap();
+    let record = feed("Claude", "done", &listed);
+    assert!(record.starts_with(r#"{"background":1,"#), "{record}");
+    let waits = br#"{"hook_event_name":"Notification","notification_type":"idle_prompt","message":"Claude is waiting for your input"}"#;
+    let record = feed("Claude", "needs", waits);
+    assert!(record.contains(r#""background":1,"#), "{record}");
+    assert!(record.contains(r#""state":"done""#), "{record}");
+    let prompt = std::fs::read(fixtures.join("claude-user-prompt.json")).unwrap();
+    let record = feed("Claude", "working", &prompt);
+    assert!(!noted(&record), "{record}");
+    let none = std::fs::read(fixtures.join("claude-stop.json")).unwrap();
+    let record = feed("Claude", "done", &none);
+    assert!(!noted(&record) && record.contains(r#""state":"done""#), "{record}");
+    let record = feed("Codex", "done", &listed);
+    assert!(!noted(&record) && record.contains(r#""state":"done""#), "{record}");
+}
+
 /// The real command with its real limits, started and given a Stop in the session at `repo`, whose
 /// turn began at `head`, with `git` first on PATH. Returns it and its status file.
 fn start_stop(dir: &Path, repo: &Path, head: &str, git: &str) -> (std::process::Child, PathBuf) {

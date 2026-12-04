@@ -41,6 +41,7 @@ fn an_idle_unselected_session_sleeps_after_the_time_and_selecting_wakes_it() {
     app.sleep_tick(start + minutes(61));
     assert!(asleep(&app, "ENG-53"));
     let tv = &app.tickets[i];
+    assert!(tv.last_screen.is_some(), "its last screen wasn't kept");
     // The state stays as it was, and `taskman status` is told.
     assert_eq!(tv.status.state, AgentState::Done);
     assert!(super::super::ticket::asleep_marker(&tv.t).exists());
@@ -58,6 +59,9 @@ fn an_idle_unselected_session_sleeps_after_the_time_and_selecting_wakes_it() {
     let tv = &app.tickets[i];
     assert!(!tv.asleep && tv.away == Some(Away::Outside), "no start was tried");
     assert!(!super::super::ticket::asleep_marker(&tv.t).exists());
+    // The screen it went to sleep on goes with the sleep: kept, a session that didn't come up
+    // here would show it as one that ended.
+    assert!(tv.last_screen.is_none() && !tv.ended());
     drop(outside);
 }
 

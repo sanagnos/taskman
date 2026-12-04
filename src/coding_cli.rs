@@ -279,6 +279,22 @@ impl Cli {
         }
     }
 
+    /// How many tasks the CLI says it still runs in the background as a turn ends, from the
+    /// `input` of its Stop hook: subagents, shell commands and the like, started in the turn and
+    /// not finished. Claude Code lists them there (`background_tasks`, as its hooks reference
+    /// has it; seen in 2.1.336), one entry each until it ends, and each one's end starts a turn
+    /// whose own end lists what's left. Every entry counts, whatever it says of itself: what an
+    /// entry's fields may hold isn't documented. None for a CLI that doesn't say: Codex.
+    pub fn background_tasks(self, input: &serde_json::Value) -> Option<u32> {
+        match self {
+            Cli::Claude => {
+                let tasks = input.get("background_tasks")?.as_array()?;
+                Some(u32::try_from(tasks.len()).unwrap_or(u32::MAX))
+            }
+            Cli::Codex => None,
+        }
+    }
+
     /// The percent of its week's limit the user limits it to in `config`, when one is set: a
     /// whole number from 1 to 100. Anything else set by hand is no limit (`limit_odd`).
     pub fn limit(self, config: &store::Config) -> Option<u8> {

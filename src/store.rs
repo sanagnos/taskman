@@ -1163,30 +1163,24 @@ impl Config {
         self.claude_cap_day = (day != FIRST_DAY).then(|| day.into());
     }
 
-    /// The keys of the limits this file sets to something that isn't a value for them, each
-    /// with what one is: read as not set, which taskman says at start (`App::say_odd_limits`)
-    /// rather than refuse the file, and gone from it once General is saved
-    /// (`drop_odd_limits`).
-    pub fn odd_limits(&self) -> Vec<(&'static str, &'static str)> {
-        let percent = "a whole number from 1 to 100";
-        let mut odd: Vec<(&'static str, &'static str)> = Cli::ALL
-            .into_iter()
-            .filter(|cli| cli.limit_odd(self))
-            .map(|cli| (cli.limit_key(), percent))
-            .collect();
+    /// The keys of the limits this file sets to something that isn't a value for them: read as
+    /// not set, which taskman says at start (`App::say_odd_limits`) rather than refuse the file,
+    /// and gone from it once General is saved (`drop_odd_limits`).
+    pub fn odd_limits(&self) -> Vec<&'static str> {
+        let mut odd: Vec<&'static str> =
+            Cli::ALL.into_iter().filter(|cli| cli.limit_odd(self)).map(Cli::limit_key).collect();
         if self.claude_cap_usd.is_some() && self.claude_cap().is_none() {
-            odd.push(("claude_cap_usd", "an amount in dollars above 0"));
+            odd.push("claude_cap_usd");
         }
         if self.claude_cap_day.is_some() && self.cap_day_set().is_none() {
-            odd.push(("claude_cap_day", "a day of the month, 1 to 31"));
+            odd.push("claude_cap_day");
         }
         odd
     }
 
     /// Takes out each limit that isn't a value for its key (`odd_limits`), so the file says
-    /// what taskman goes by. Whether any was.
-    pub fn drop_odd_limits(&mut self) -> bool {
-        let odd = !self.odd_limits().is_empty();
+    /// what taskman goes by.
+    pub fn drop_odd_limits(&mut self) {
         for cli in Cli::ALL {
             if cli.limit_odd(self) {
                 cli.set_limit(self, None);
@@ -1198,7 +1192,6 @@ impl Config {
         if self.cap_day_set().is_none() {
             self.claude_cap_day = None;
         }
-        odd
     }
 
     /// The account a project's tracker uses: the one it names, else one on the same site, else
@@ -2079,14 +2072,15 @@ mod tests {
                     panic!("{key} as {value} stopped the config from loading: {e}")
                 });
                 assert_eq!((cli.limit(&config), cli.limit_odd(&config)), (None, true), "{value}");
-                assert_eq!(config.odd_limits(), [(key, "a whole number from 1 to 100")]);
+                assert_eq!(config.odd_limits(), [key]);
                 // The rest of the file is read, and the value stays as written until General is
                 // next saved, which takes it out.
                 assert_eq!(config.scrollback, 3000);
                 let saved = serde_json::to_string(&config).unwrap();
                 assert!(saved.contains(&format!(r#""{key}":{value}"#)), "{saved}");
                 let mut config = config;
-                assert!(config.drop_odd_limits() && config.odd_limits().is_empty());
+                config.drop_odd_limits();
+                assert!(config.odd_limits().is_empty());
                 assert!(!serde_json::to_string(&config).unwrap().contains(key));
                 assert_eq!(config.scrollback, 3000);
             }
@@ -2105,7 +2099,8 @@ mod tests {
             cli.set_limit(&mut config, Some(80));
             let saved = serde_json::to_string(&config).unwrap();
             assert!(saved.contains(&format!(r#""{key}":80"#)), "{saved}");
-            assert!(!config.drop_odd_limits() && cli.limit(&config) == Some(80));
+            config.drop_odd_limits();
+            assert_eq!(cli.limit(&config), Some(80), "a limit that is one stays");
         }
     }
 
@@ -2118,20 +2113,19 @@ mod tests {
             serde_json::from_str(json)
                 .unwrap_or_else(|e| panic!("{json} stopped the config from loading: {e}"))
         };
-        let amount = ("claude_cap_usd", "an amount in dollars above 0");
-        let day = ("claude_cap_day", "a day of the month, 1 to 31");
         // 2000000000 is more dollars than an amount holds (`spend::micros`).
         for value in [r#""500""#, r#""$500""#, "0", "-1", "2000000000", "true", "[500]", "{}"] {
             let json =
                 format!(r#"{{"claude_cap_usd":{value},"claude_cap_day":15,"theme":"dark"}}"#);
             let config = load(&json);
             assert_eq!((config.claude_cap(), config.cap_day()), (None, 15), "{value}");
-            assert_eq!(config.odd_limits(), [amount], "{value}");
+            assert_eq!(config.odd_limits(), ["claude_cap_usd"], "{value}");
             assert_eq!(config.theme, crate::theme::Setting::Dark);
             let saved = serde_json::to_string(&config).unwrap();
             assert!(saved.contains(&format!(r#""claude_cap_usd":{value}"#)), "{saved}");
             let mut config = config;
-            assert!(config.drop_odd_limits() && config.odd_limits().is_empty());
+            config.drop_odd_limits();
+            assert!(config.odd_limits().is_empty());
             let saved = serde_json::to_string(&config).unwrap();
             assert!(!saved.contains("claude_cap_usd") && saved.contains(r#""claude_cap_day":15"#));
         }
@@ -2152,9 +2146,9 @@ mod tests {
             let json = format!(r#"{{"claude_cap_usd":500,"claude_cap_day":{value}}}"#);
             let config = load(&json);
             assert_eq!((config.claude_cap(), config.cap_day()), (Some(500_000_000), 1), "{value}");
-            assert_eq!(config.odd_limits(), [day], "{value}");
+            assert_eq!(config.odd_limits(), ["claude_cap_day"], "{value}");
             let mut config = config;
-            assert!(config.drop_odd_limits());
+            config.drop_odd_limits();
             let saved = serde_json::to_string(&config).unwrap();
             assert!(!saved.contains("claude_cap_day") && saved.contains("claude_cap_usd"));
         }
@@ -2162,10 +2156,9 @@ mod tests {
         let all = load(
             r#"{"claude_limit_percent":"80","codex_limit_percent":250,"claude_cap_usd":"500","claude_cap_day":"15"}"#,
         );
-        let percent = "a whole number from 1 to 100";
         assert_eq!(
             all.odd_limits(),
-            [("claude_limit_percent", percent), ("codex_limit_percent", percent), amount, day]
+            ["claude_limit_percent", "codex_limit_percent", "claude_cap_usd", "claude_cap_day"]
         );
         // What's a value is read as one, and missing or null is not set with nothing odd.
         for (json, cap, on) in [
@@ -2177,7 +2170,8 @@ mod tests {
         ] {
             let mut config = load(json);
             assert_eq!((config.claude_cap(), config.cap_day()), (cap, on), "{json}");
-            assert!(config.odd_limits().is_empty() && !config.drop_odd_limits(), "{json}");
+            assert!(config.odd_limits().is_empty(), "{json}");
+            config.drop_odd_limits();
             assert_eq!((config.claude_cap(), config.cap_day()), (cap, on), "{json}");
         }
         // Set from Settings: the amount as dollars, and the first of the month not written.

@@ -568,6 +568,10 @@ impl App {
             None if changed => self.toast(format!("Saved · commands now start with {prefix}")),
             None => self.toast("Saved"),
         }
+        // A limit set, changed or removed holds from this save, not from the next status poll:
+        // until then a session would start past one just set, and one just removed would still
+        // be said to hold what it doesn't.
+        self.limit_tick(now);
         self.settings_show(SettingsItem::General, self.general_form(), false);
         Ok(())
     }

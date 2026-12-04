@@ -391,6 +391,8 @@ impl App {
     /// in it once git is done. Anything else (the folder is back, or it was the project's) tries
     /// again.
     pub(super) fn remake_worktree(&mut self, i: usize) {
+        // The user's own ask for its session, at its CLI's usage limit too.
+        self.ask_for(i);
         let Some(tv) = self.tickets.get_mut(i) else { return };
         tv.stop_session();
         tv.gone = None;
@@ -415,6 +417,8 @@ impl App {
     /// Enter on a session that ended because Claude runs its conversation in the background:
     /// stops that copy, off the UI thread. `background_stopped` resumes it here.
     pub(super) fn stop_background_copy(&mut self) {
+        // The user's own ask for its session, at its CLI's usage limit too.
+        self.ask_for(self.sel);
         let Some(tv) = self.tickets.get_mut(self.sel) else { return };
         let (Some(b), Some(launch)) = (&mut tv.background, tv.launch.clone()) else { return };
         if b.stopping {
