@@ -845,14 +845,20 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
     let event = v["hook_event_name"].as_str().unwrap_or("");
     Some(match event {
         // A subagent's own tool calls run the session's hooks (`agent_id` says whose). While the
-        // last turn's end listed tasks still running (`prev.background`, carried until the next
-        // end), they're those tasks' work, not a turn of the session's: the record stays as it
-        // is, so at a usage limit the hour bounds them as it does any work left running, where
+        // last turn's end listed tasks (`prev.background`, carried until the next end, so a task
+        // that has finished since, or a dev server that never does, still counts), they're
+        // taken for those tasks' work, not a turn of the session's: the record stays as it is,
+        // so at a usage limit the hour bounds them as it does any work left running, where
         // "working" would keep the session up until the subagent finished. A question too: a
-        // background subagent's fails, with nothing on screen, and it carries on. With no task
-        // known (a Claude Code that lists none, a foreground subagent's calls mid-turn), a call
-        // writes working as any other.
-        "PreToolUse" | "PostToolUse" if v["agent_id"].is_string() && prev.background.is_some() => {
+        // background subagent's fails, with nothing on screen, and it carries on. Not over
+        // "needs you": a call after it is the answer, and keeping it would bring the prompt back
+        // once answered. With no task listed (a Claude Code that lists none), a call writes as
+        // any other.
+        "PreToolUse" | "PostToolUse"
+            if v["agent_id"].is_string()
+                && prev.background.is_some()
+                && prev.state != HookState::Needs =>
+        {
             kept(prev)
         }
         "PreToolUse" if QUESTION_TOOLS.contains(&tool) => entry(needs, asking, &question(tool)),
@@ -1692,8 +1698,9 @@ mod tests {
 
     /// A background subagent's tool calls come after its session's turn has ended (recorded
     /// from Claude Code 2.1.337). While the turn's end listed tasks still running, they leave the
-    /// record as it is, its question too: they're that work, not a turn. With no task known they
-    /// write working, as before; and the session's own calls, with no `agent_id`, as ever.
+    /// record as it is, its question too: they're that work, not a turn. Not "needs you", which
+    /// a call answers. With no task known they write working, as before; and the session's own
+    /// calls, with no `agent_id`, as ever.
     #[test]
     fn a_background_subagents_tool_calls_leave_its_session_as_it_was() {
         let pre = recorded("claude-subagent-pre-tool.json");
@@ -1715,12 +1722,15 @@ mod tests {
         };
         let needs = json!({ "state": "needs", "reason": "permission", "message": "Run the build" });
         for call in [&pre, &post, &asks] {
-            for prev in [&done, &json!({ "state": "idle", "message": "" }), &needs] {
+            for prev in [&done, &json!({ "state": "idle", "message": "" })] {
                 assert_eq!(written("working", call, &tasks(prev.clone())), unchanged(prev));
             }
             let working = tasks(json!({ "state": "working", "message": "" }));
             assert_eq!(written("working", call, &working)["state"], "working");
         }
+        // After "needs you" a call is the answer: the prompt doesn't come back once answered.
+        assert_eq!(written("working", &pre, &tasks(needs.clone()))["state"], "working");
+        assert_eq!(written("working", &post, &tasks(needs.clone()))["state"], "working");
         // No task known: as any call.
         for prev in [&done, &needs] {
             assert_eq!(written("working", &pre, prev)["state"], "working");
