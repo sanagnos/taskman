@@ -658,9 +658,6 @@ mod tests {
         assert_eq!(sleeps(&s, None, Some(2)), [0]);
     }
 
-    /// A look at a process tree that failed isn't tried again on the next tick, which with no
-    /// `ps` that works would be a thread and a command a tick for each session: the next waits a
-    /// minute. Nor is one started while another runs.
     /// A session the limit stops within the hour is looked at first, so work under it keeps it
     /// up; from the hour it goes at once. One with work found lately waits for the next look.
     #[test]
@@ -677,6 +674,9 @@ mod tests {
         assert_eq!(next(&Facts { busy: true, ..idle_for(90) }), Next::Wait);
     }
 
+    /// A look at a process tree that failed isn't tried again on the next tick, which with no
+    /// `ps` that works would be a thread and a command a tick for each session: the next waits a
+    /// minute. Nor is one started while another runs.
     #[test]
     fn a_failed_look_waits_before_the_next() {
         let t = Instant::now();

@@ -842,7 +842,19 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
         input: None,
     };
     let (needs, asking) = (HookState::Needs, Some(Reason::Question));
-    Some(match v["hook_event_name"].as_str().unwrap_or("") {
+    let event = v["hook_event_name"].as_str().unwrap_or("");
+    Some(match event {
+        // A subagent's own tool calls run the session's hooks (`agent_id` says whose). While the
+        // last turn's end listed tasks still running (`prev.background`, carried until the next
+        // end), they're those tasks' work, not a turn of the session's: the record stays as it
+        // is, so at a usage limit the hour bounds them as it does any work left running, where
+        // "working" would keep the session up until the subagent finished. A question too: a
+        // background subagent's fails, with nothing on screen, and it carries on. With no task
+        // known (a Claude Code that lists none, a foreground subagent's calls mid-turn), a call
+        // writes working as any other.
+        "PreToolUse" | "PostToolUse" if v["agent_id"].is_string() && prev.background.is_some() => {
+            kept(prev)
+        }
         "PreToolUse" if QUESTION_TOOLS.contains(&tool) => entry(needs, asking, &question(tool)),
         // Claude's prompts (it fires this for its questions and plans too) and Codex's approvals,
         // at the moment the prompt appears.
@@ -889,18 +901,6 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
         // Claude starts its session again after compacting, also in the middle of a turn: keep
         // the state rather than calling a working session idle.
         "SessionStart" if v["source"] == "compact" && prev.state != HookState::Unknown => {
-            kept(prev)
-        }
-        // A background subagent's own tool calls run the session's hooks after its turn has
-        // ended (`agent_id` says whose). They're work that turn left running, not a new turn:
-        // the session stays done, its count of tasks carried, so at a usage limit the hour
-        // bounds them as it does any work left running, where "working" would keep the session
-        // up until the subagent finished. A foreground subagent's calls come mid-turn, while
-        // the session works; and one that asks for something is "needs you", above.
-        "PreToolUse" | "PostToolUse"
-            if v["agent_id"].is_string()
-                && matches!(prev.state, HookState::Done | HookState::Idle) =>
-        {
             kept(prev)
         }
         _ => entry(state_arg, None, ""),
@@ -1691,36 +1691,53 @@ mod tests {
     }
 
     /// A background subagent's tool calls come after its session's turn has ended (recorded
-    /// from Claude Code 2.1.337): the session stays done or idle through them, as they're work
-    /// that turn left running, not a turn. Not a call made mid-turn (a foreground subagent's), nor
-    /// one that asks the user something, nor the session's own.
+    /// from Claude Code 2.1.337). While the turn's end listed tasks still running, they leave the
+    /// record as it is, its question too: they're that work, not a turn. With no task known they
+    /// write working, as before; and the session's own calls, with no `agent_id`, as ever.
     #[test]
     fn a_background_subagents_tool_calls_leave_its_session_as_it_was() {
         let pre = recorded("claude-subagent-pre-tool.json");
         let mut post = pre.clone();
         post["hook_event_name"] = json!("PostToolUse");
-        let done = json!({ "state": "done", "message": "Claude is waiting for your input" });
-        for call in [&pre, &post] {
-            assert_eq!(written("working", call, &done), done, "{call}");
-            let idle = json!({ "state": "idle", "message": "" });
-            assert_eq!(written("working", call, &idle), idle);
-            assert_eq!(
-                written("working", call, &json!({ "state": "working" }))["state"],
-                "working"
-            );
-            // After "needs you" a call means the prompt was answered, as before.
-            assert_eq!(written("working", call, &json!({ "state": "needs" }))["state"], "working");
-        }
         let mut asks = pre.clone();
         asks["tool_name"] = json!("AskUserQuestion");
-        assert_eq!(written("working", &asks, &done)["state"], "needs");
-        // The session's own call has no `agent_id`.
-        let mut own = pre.clone();
-        own.as_object_mut().unwrap().remove("agent_id");
-        assert_eq!(written("working", &own, &done)["state"], "working");
+        let done = json!({ "state": "done", "message": "Claude is waiting for your input" });
+        let tasks = |mut prev: Value| {
+            prev["background"] = json!(1);
+            prev
+        };
+        let unchanged = |prev: &Value| {
+            let mut v = json!({ "state": prev["state"], "message": prev["message"] });
+            if !prev["reason"].is_null() {
+                v["reason"] = prev["reason"].clone();
+            }
+            v
+        };
+        let needs = json!({ "state": "needs", "reason": "permission", "message": "Run the build" });
+        for call in [&pre, &post, &asks] {
+            for prev in [&done, &json!({ "state": "idle", "message": "" }), &needs] {
+                assert_eq!(written("working", call, &tasks(prev.clone())), unchanged(prev));
+            }
+            let working = tasks(json!({ "state": "working", "message": "" }));
+            assert_eq!(written("working", call, &working)["state"], "working");
+        }
+        // No task known: as any call.
+        for prev in [&done, &needs] {
+            assert_eq!(written("working", &pre, prev)["state"], "working");
+            assert_eq!(written("working", &post, prev)["state"], "working");
+            assert_eq!(written("working", &asks, prev)["state"], "needs");
+        }
+        // The session's own calls have no `agent_id`: its question is "needs you" whatever runs.
+        let own = |call: &Value| {
+            let mut own = call.clone();
+            own.as_object_mut().unwrap().remove("agent_id");
+            own
+        };
+        assert_eq!(written("working", &own(&pre), &tasks(done.clone()))["state"], "working");
+        assert_eq!(written("working", &own(&asks), &tasks(done.clone()))["state"], "needs");
         let mut odd = pre.clone();
         odd["agent_id"] = json!(7);
-        assert_eq!(written("working", &odd, &done)["state"], "working");
+        assert_eq!(written("working", &odd, &tasks(done.clone()))["state"], "working");
     }
 
     #[test]
