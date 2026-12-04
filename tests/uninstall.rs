@@ -320,11 +320,15 @@ fn refuses_while_taskman_runs() {
     let dir = scratch_dir("uninstall-running");
     let state = seed_state(&dir);
     config(&dir.join("config.json"), &[]);
-    // What the running TUI's heartbeat writes every second.
     std::fs::create_dir_all(state.join("inbox")).unwrap();
-    std::fs::write(state.join("inbox/alive"), r#"{"version":"0.1.22","inbox":4}"#).unwrap();
     for args in [&["--yes"][..], &["--yes", "--purge"]] {
-        let out = run(dev_build(&dir), args);
+        // The copy of the binary is made here, before the heartbeat.
+        let cmd = dev_build(&dir);
+        // What the running TUI's heartbeat writes every second. Just before each run, as the TUI
+        // would have by then: a heartbeat counts for 3 seconds only (`add::ALIVE`), and on a busy
+        // machine the copy and the run before this one can take longer than that.
+        std::fs::write(state.join("inbox/alive"), r#"{"version":"0.1.22","inbox":4}"#).unwrap();
+        let out = run(cmd, args);
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(
             text(&out.stderr),
