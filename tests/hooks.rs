@@ -358,10 +358,10 @@ fn a_turns_end_records_the_tasks_its_cli_still_runs() {
     let listed = std::fs::read(fixtures.join("claude-stop-background.json")).unwrap();
     let record = feed("Claude", "done", &listed);
     assert!(says(&record, "done"), "{record}");
-    // The subagent's own tool call, which shows the session working.
+    // The subagent's own tool call, which isn't a turn: the session stays done.
     let tool = std::fs::read(fixtures.join("claude-subagent-pre-tool.json")).unwrap();
     let record = feed("Claude", "working", &tool);
-    assert!(says(&record, "working"), "{record}");
+    assert!(says(&record, "done"), "{record}");
     let waits = br#"{"hook_event_name":"Notification","notification_type":"idle_prompt","message":"Claude is waiting for your input"}"#;
     let record = feed("Claude", "needs", waits);
     assert!(says(&record, "done"), "{record}");

@@ -177,6 +177,8 @@ fn a_session_stopped_at_the_limit_waits_for_enter() {
     assert!(pane.contains(why), "{pane}");
     assert!(pane.contains("Enter starts it anyway · the limit is in Settings"), "{pane}");
     assert!(!pane.contains("exited"), "{pane}");
+    // Nor drawn as if live: no cursor in it.
+    assert!(!pane.contains('█'), "{pane}");
     // Another key isn't the ask.
     app.on_key(key(KeyCode::Char('x')));
     app.ensure_selected_session();
@@ -459,7 +461,8 @@ fn work_started_before_the_limit_is_reached_keeps_its_session_up() {
     app.scanned(&id, "launch-1", Scan::Check, Err("ps: not found".into()));
     let watch = &app.tickets[i].watch;
     assert!(runs(&app, "ENG-53") && !watch.scanning && watch.failed.is_some());
-    // Once that has ended, the session stops.
+    // Once that has ended, the next look, a minute on as the tick takes it, stops the session.
+    app.tickets[i].watch.busy = Instant::now().checked_sub(Duration::from_secs(60));
     app.scanned(&id, "launch-1", Scan::Check, Ok([10, 11].into()));
     assert!(asleep(&app, "ENG-53"));
 }

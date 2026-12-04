@@ -888,15 +888,34 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
         }
         // Claude starts its session again after compacting, also in the middle of a turn: keep
         // the state rather than calling a working session idle.
-        "SessionStart" if v["source"] == "compact" && prev.state != HookState::Unknown => Entry {
-            state: prev.state,
-            reason: prev.reason,
-            message: prev.message.clone(),
-            tool: prev.tool.clone(),
-            input: prev.input.clone(),
-        },
+        "SessionStart" if v["source"] == "compact" && prev.state != HookState::Unknown => {
+            kept(prev)
+        }
+        // A background subagent's own tool calls run the session's hooks after its turn has
+        // ended (`agent_id` says whose). They're work that turn left running, not a new turn:
+        // the session stays done, its count of tasks carried, so at a usage limit the hour
+        // bounds them as it does any work left running, where "working" would keep the session
+        // up until the subagent finished. A foreground subagent's calls come mid-turn, while
+        // the session works; and one that asks for something is "needs you", above.
+        "PreToolUse" | "PostToolUse"
+            if v["agent_id"].is_string()
+                && matches!(prev.state, HookState::Done | HookState::Idle) =>
+        {
+            kept(prev)
+        }
         _ => entry(state_arg, None, ""),
     })
+}
+
+/// What the record says now, written again as it is.
+fn kept(prev: &Record) -> Entry {
+    Entry {
+        state: prev.state,
+        reason: prev.reason,
+        message: prev.message.clone(),
+        tool: prev.tool.clone(),
+        input: prev.input.clone(),
+    }
 }
 
 fn question(tool: &str) -> String {
@@ -1669,6 +1688,39 @@ mod tests {
             after("working", &codex, &Value::Null),
             Some(("needs".into(), Some("question"), "Codex is asking you a question".into()))
         );
+    }
+
+    /// A background subagent's tool calls come after its session's turn has ended (recorded
+    /// from Claude Code 2.1.337): the session stays done or idle through them, as they're work
+    /// that turn left running, not a turn. Not a call made mid-turn (a foreground subagent's), nor
+    /// one that asks the user something, nor the session's own.
+    #[test]
+    fn a_background_subagents_tool_calls_leave_its_session_as_it_was() {
+        let pre = recorded("claude-subagent-pre-tool.json");
+        let mut post = pre.clone();
+        post["hook_event_name"] = json!("PostToolUse");
+        let done = json!({ "state": "done", "message": "Claude is waiting for your input" });
+        for call in [&pre, &post] {
+            assert_eq!(written("working", call, &done), done, "{call}");
+            let idle = json!({ "state": "idle", "message": "" });
+            assert_eq!(written("working", call, &idle), idle);
+            assert_eq!(
+                written("working", call, &json!({ "state": "working" }))["state"],
+                "working"
+            );
+            // After "needs you" a call means the prompt was answered, as before.
+            assert_eq!(written("working", call, &json!({ "state": "needs" }))["state"], "working");
+        }
+        let mut asks = pre.clone();
+        asks["tool_name"] = json!("AskUserQuestion");
+        assert_eq!(written("working", &asks, &done)["state"], "needs");
+        // The session's own call has no `agent_id`.
+        let mut own = pre.clone();
+        own.as_object_mut().unwrap().remove("agent_id");
+        assert_eq!(written("working", &own, &done)["state"], "working");
+        let mut odd = pre.clone();
+        odd["agent_id"] = json!(7);
+        assert_eq!(written("working", &odd, &done)["state"], "working");
     }
 
     #[test]

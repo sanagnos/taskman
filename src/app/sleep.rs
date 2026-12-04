@@ -208,6 +208,29 @@ impl Facts {
     }
 }
 
+/// What the tick does with a session `due` lists to sleep (`next`).
+#[derive(Debug, PartialEq)]
+enum Next {
+    /// Put it to sleep now, without a look at what runs under it.
+    Stop,
+    /// Look at its process tree first: work under it keeps it awake (`App::scanned`).
+    Look,
+    /// Leave it: work was found under it lately, and the next look is due later.
+    Wait,
+}
+
+/// What the tick does with a session `due` lists to sleep. An hour after its CLI got to the
+/// usage limit, one the limit stops goes at once, whatever runs under it (`WIND_DOWN`). Any other
+/// is looked at first, so a dev server under it keeps it up; not again while the last look's
+/// finding counts (`Facts::busy`).
+fn next(f: &Facts) -> Next {
+    match () {
+        _ if f.late && f.stopped() => Next::Stop,
+        _ if f.busy => Next::Wait,
+        _ => Next::Look,
+    }
+}
+
 /// What `due` found, by place in its `facts`.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Due {
@@ -339,21 +362,12 @@ impl App {
             self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         for i in due.sleep {
-            // An hour after its CLI got to the limit nothing under it is looked for: it stops
-            // whatever runs there (`WIND_DOWN`).
-            if facts[i].late && facts[i].stopped() {
-                self.put_to_sleep(i);
-                continue;
-            }
-            let tv = &self.tickets[i];
-            let recent =
-                tv.watch.busy.is_some_and(|at| now.saturating_duration_since(at) < recheck(after));
-            if recent {
-                continue;
-            }
-            match tv.session.as_ref().and_then(|s| s.pid()) {
-                Some(pid) => self.scan(i, Scan::Check, pid, now),
-                None => self.put_to_sleep(i),
+            let pid = self.tickets[i].session.as_ref().and_then(|s| s.pid());
+            match (next(&facts[i]), pid) {
+                (Next::Wait, _) => {}
+                (Next::Look, Some(pid)) => self.scan(i, Scan::Check, pid, now),
+                // No process behind it (a test's fake): nothing runs under it.
+                (Next::Look, None) | (Next::Stop, _) => self.put_to_sleep(i),
             }
         }
     }
@@ -439,8 +453,6 @@ impl App {
                 tv.watch.busy = Some(now);
             }
             Scan::Check => {
-                // Nothing under it now, whatever an earlier look found.
-                tv.watch.busy = None;
                 // Asked again now: it may have been selected, or started working, meanwhile.
                 let after = self.config.sleep_after.map(Duration::from_secs);
                 if due(&self.facts(now), after, self.config.max_awake).sleep.contains(&i) {
@@ -649,6 +661,22 @@ mod tests {
     /// A look at a process tree that failed isn't tried again on the next tick, which with no
     /// `ps` that works would be a thread and a command a tick for each session: the next waits a
     /// minute. Nor is one started while another runs.
+    /// A session the limit stops within the hour is looked at first, so work under it keeps it
+    /// up; from the hour it goes at once. One with work found lately waits for the next look.
+    #[test]
+    fn within_the_hour_a_held_session_is_looked_at_before_it_stops() {
+        let held = Facts { held: true, ..idle_for(0) };
+        assert_eq!(next(&held), Next::Look);
+        assert_eq!(next(&Facts { late: true, ..held }), Next::Stop);
+        assert_eq!(next(&Facts { late: true, settled: false, ..held }), Next::Stop);
+        assert_eq!(next(&Facts { busy: true, ..held }), Next::Wait);
+        assert_eq!(next(&Facts { late: true, busy: true, ..held }), Next::Stop);
+        // The time's and the cap's are looked at first too, however late a limit is.
+        assert_eq!(next(&idle_for(90)), Next::Look);
+        assert_eq!(next(&Facts { late: true, ..idle_for(90) }), Next::Look);
+        assert_eq!(next(&Facts { busy: true, ..idle_for(90) }), Next::Wait);
+    }
+
     #[test]
     fn a_failed_look_waits_before_the_next() {
         let t = Instant::now();
