@@ -512,12 +512,12 @@ impl Facts {
     /// The limits as the footer shows them at `now`, in the longest form `room` columns hold, with
     /// `selected` the selected session's CLI. None with nothing to show.
     ///
-    /// A CLI that has never reported limits shows `estimate` instead when that's its own: the
-    /// month's spend against a cap the user set, for a login that reports no limits (`spend`).
-    /// Once any reading of its limits has been merged, live or not, they're the truth for that
-    /// CLI: between a window's reset and the next response it shows nothing, as before. There
-    /// the cost counts what the plan covers too, so it says nothing of what's left of any extra
-    /// credit.
+    /// A CLI with no live window shows `estimate` instead when that's its own: the month's
+    /// spend against a cap the user set, for a login that reports no limits (`spend`). Whether
+    /// there is one is the caller's to say, by the one rule (`App::estimate`, `App::limit_unit`):
+    /// none once any reading of the CLI's limits has been merged, live or not, so between a
+    /// window's reset and the next response the CLI shows nothing, as before. There the cost
+    /// counts what the plan covers too, so it says nothing of what's left of any extra credit.
     ///
     /// A CLI with nothing to show still has a part when it's the selected session's and another
     /// CLI's number is on the line, which would otherwise read as this session's: no reading yet.
@@ -541,7 +541,7 @@ impl Facts {
                     .filter(|((c, _), _)| *c == cli.label())
                     .filter_map(|((_, minutes), slot)| slot.shown(*minutes, now))
                     .collect();
-                let number = match estimate.filter(|e| e.cli == cli && !self.reported(cli)) {
+                let number = match estimate.filter(|e| e.cli == cli) {
                     _ if !live.is_empty() => Some(part(cli, &live, now, limit(cli))),
                     Some(estimate) => Some(spent(estimate, now)),
                     None => None,
@@ -885,12 +885,13 @@ mod tests {
         // With none, the line is as it was.
         assert_eq!(none.line_with(NOW, 200, cl, None, &|_| None), None);
 
-        // A login that reports limits keeps showing those, cap or no cap.
+        // A live window is what shows, whatever estimate comes with it.
         let limits = facts(&[&claude(NOW, vec![week(28.0, 3 * 86400)])]);
         assert_eq!(line(&limits, &spend(43.0, 86400), 200, cl).unwrap(), "Claude: 28%");
-        // And once none of its windows is live, nothing until the next response: a login that
-        // has reported limits shows limits, never the estimate.
-        let after = |now| limits.line_with(now, 200, cl, Some(&spend(43.0, 30 * 86400)), &|_| None);
+        // Whether an estimate comes at all is the caller's one rule (`App::estimate`): none for
+        // a login that has reported limits, which then shows nothing from a reset to its next
+        // response (`footer_usage_limits_show_rather_than_the_spend_against_a_cap`).
+        let after = |now| limits.line_with(now, 200, cl, None, &|_| None);
         assert!(after(NOW + 3 * 86400 - 1).unwrap().starts_with("Claude: 28% ("));
         assert_eq!(after(NOW + 3 * 86400), None);
         // Codex's limits say nothing of Claude's login.

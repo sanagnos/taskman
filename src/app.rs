@@ -251,6 +251,10 @@ pub struct App {
     /// The CLIs whose usage was at the limit the user set when last looked (`limit_tick`): their
     /// sessions stop once their turns end, and none starts unasked (`held`).
     pub(crate) limited: Vec<store::Cli>,
+    /// A warning that waits for the footer to be free, where a toast raised now would be
+    /// replaced by the next or dropped under an error: shown once nothing else is
+    /// (`expire_toast`).
+    pub(crate) unsaid: Option<String>,
     pub quit: bool,
     /// A file to open in the user's editor; the event loop hands it the terminal meanwhile.
     pub edit: Option<PathBuf>,
@@ -441,6 +445,7 @@ impl App {
             spend: Default::default(),
             cost_seen: false,
             limited: Vec::new(),
+            unsaid: None,
             quit: false,
             edit: None,
             bell: false,
@@ -656,7 +661,7 @@ impl App {
             return None;
         }
         let cap = self.config.claude_cap()?;
-        let period = spend::Period::at(now, self.config.claude_cap_day)?;
+        let period = spend::Period::at(now, self.config.cap_day())?;
         Some(self.spend.estimate(cli, cap, &period))
     }
 

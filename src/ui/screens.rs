@@ -1299,7 +1299,7 @@ fn settings_general_limit_in_dollars_unset() {
 fn settings_general_spending_cap() {
     let mut app = spend_app(acme_app(), 215);
     // Whatever day the test runs on, the form shows the same one.
-    app.config.claude_cap_day = 1;
+    app.config.set_cap_day(1);
     let now = crate::util::now();
     let period = crate::spend::Period::at(now, 1).unwrap();
     app.spend.correct(&period, 215_000_000, now);
@@ -1753,8 +1753,8 @@ fn session_stopped_at_the_usage_limit_at_160_columns() {
 fn spend_app(mut app: crate::app::App, dollars: u64) -> crate::app::App {
     let now = crate::util::now();
     app.cost_seen = true;
-    app.config.claude_cap_usd = Some(500.0);
-    app.config.claude_cap_day = crate::spend::day_away(now);
+    app.config.set_claude_cap(Some(500_000_000));
+    app.config.set_cap_day(crate::spend::day_away(now));
     let mut record = crate::spend::Ledger::default();
     let counter = crate::spend::key("41-7", "conversation");
     record.note(&counter, now - 60, 0);
@@ -1790,7 +1790,7 @@ fn footer_spend_against_a_cap_at_160_columns() {
     assert!(footer(&screen).contains("   Claude: ~0%   ▲"), "{screen}");
     // With no cap, nothing, whatever was spent.
     let mut app = spend_app(acme_app(), 215);
-    app.config.claude_cap_usd = None;
+    app.config.set_claude_cap(None);
     let screen = draw(&mut app, 160, 40);
     assert!(!footer(&screen).contains("Claude"), "{screen}");
 }

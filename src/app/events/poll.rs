@@ -398,12 +398,12 @@ fn the_months_spend_shows_against_a_cap_where_the_login_reports_no_limits() {
     let now = crate::util::now();
     let resets = app.estimate(now).unwrap().resets_at;
     let (_, _, day) = crate::spend::local_date(resets).unwrap();
-    assert_eq!(day, u32::from(app.config.claude_cap_day));
+    assert_eq!(day, u32::from(app.config.cap_day()));
     assert!((13 * 86_400..=15 * 86_400).contains(&(resets - now)), "{}", resets - now);
     // Another day, another reset.
-    app.config.claude_cap_day = crate::spend::day_away(now + 86_400);
+    app.config.set_cap_day(crate::spend::day_away(now + 86_400));
     let later = crate::spend::local_date(app.estimate(now).unwrap().resets_at).unwrap();
-    assert_eq!(later.2, u32::from(app.config.claude_cap_day));
+    assert_eq!(later.2, u32::from(app.config.cap_day()));
     // A login that reports limits shows those, cap or no cap.
     reads(&app, "ENG-52", Cli::Claude, 24.0, 30);
     app.poll_status();

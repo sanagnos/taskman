@@ -532,7 +532,10 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     tui.wait_text("stub ready for ENG-1");
     // The status line's run at the session's start, then a response: taskman's prints nothing,
     // having no line of the user's to run. A cap alone shows nothing: until a response's cost
-    // comes with no limits, the login isn't known to be one the cap is for.
+    // comes with no limits, the login isn't known to be one the cap is for. That much is on a
+    // screen drawn since the start. That the start's own cost of zero is no such evidence can't
+    // be read here, where the poll may not have got to it yet: the unit test
+    // `a_limits_unit_follows_what_the_login_reports` has it.
     tui.send(b"cost 0\r");
     tui.wait_text("cost: 0 noted");
     assert!(!tui.text().contains("Claude: ~"), "{}", tui.text());
@@ -572,7 +575,10 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     // taskman started again: the session is a new start of its CLI, which restores the cost its
     // conversation had. Nothing of that is counted twice, and what it adds is: the $225 saved,
     // the closed ticket's $50 and the $25 more make 60% of the cap. With the session's record
-    // gone, the estimate waits for this run's first response to show.
+    // gone, the estimate waits for this run's first response to show: neither the saved ledger
+    // nor the closed ticket's record, both in by the time the stub answers, is evidence of the
+    // login. That the cost given back to the resumed conversation isn't either can't be read
+    // here, where the poll may not have got to it yet: the same unit test has it.
     let mut tui = start("a_login_with_no_limits_after_a_restart", &dir);
     tui.wait_text("stub ready for ENG-1");
     tui.wait_until("the closed ticket's record wasn't merged", || !stray.exists());
@@ -689,5 +695,25 @@ fn a_resumed_codex_sessions_last_reading_shows_before_its_first_turn() {
     // Claude's session has had no response, so with it selected the line says Claude has none.
     tui.send(b"\x01[");
     tui.wait_text("Claude: no reading yet · Codex: 3% (3h ago)");
+    tui.quit();
+}
+
+/// Limits in the config file that aren't values for them (a percent in quotes, a reset day past
+/// what a month has) don't stop taskman from starting: it says which at start and reads them as
+/// not set, so the week runs past the 80% that was meant with no limit marked on it.
+#[test]
+fn limits_in_the_config_file_that_are_not_ones_are_said_at_start() {
+    let dir = scratch_dir("statusline-odd-limits");
+    let config = r#"{"claude_limit_percent":"80","claude_cap_day":256}"#;
+    std::fs::write(dir.join("config.json"), config).unwrap();
+    let mut tui = start("limits_in_the_config_file_that_are_not_ones", &dir);
+    // The notice first: it shows from the first tick, for a few seconds. One word of it, as a
+    // long toast is wrapped between words.
+    tui.wait_text("claude_limit_percent");
+    tui.wait_text("stub ready for ENG-1");
+    tui.send(b"used 90\r");
+    tui.wait_text("Claude: 90% (resets in 2d");
+    // Neither is in the file's way: it's as it was written until Settings is saved.
+    assert_eq!(std::fs::read_to_string(dir.join("config.json")).unwrap(), config);
     tui.quit();
 }

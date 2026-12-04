@@ -537,6 +537,22 @@ impl App {
                 tv.gh_signal = gh_sig;
                 tv.pr.request(true);
             }
+            // What its conversations cost, as its status line noted it (`spend`): read again
+            // when its file changes and merged into the ledger, which counts no reading twice.
+            // Looked at before the limits, which the status line saves first: a cost found here
+            // then has the limits that came with it on disk already, for the look that follows.
+            // The other way round, both written between the two looks would show a cost and no
+            // limits until the next poll, which reads as a login that has none
+            // (`App::limit_unit`).
+            let spend_file = spend::file(&path);
+            let stamp = std::fs::metadata(&spend_file).and_then(|m| m.modified()).ok();
+            if stamp != tv.spend_stamp {
+                tv.spend_stamp = stamp;
+                if let Some(record) = spend::read(&spend_file) {
+                    self.cost_seen |= record.rose();
+                    self.spend_unsaved |= self.spend.fold(&record);
+                }
+            }
             // The account's usage limits as this session last read them: its status line saves
             // them, or its hooks (`limits`). Read again only when its file changes, and merged into
             // the facts the footer shows (`limits::Facts`), where it stays whatever becomes of
@@ -547,17 +563,6 @@ impl App {
                 tv.limits_stamp = stamp;
                 if let Some(reading) = limits::read(&limits_file) {
                     self.limits.fold(&reading, now);
-                }
-            }
-            // What its conversations cost, as its status line noted it (`spend`): read again
-            // when its file changes and merged into the ledger, which counts no reading twice.
-            let spend_file = spend::file(&path);
-            let stamp = std::fs::metadata(&spend_file).and_then(|m| m.modified()).ok();
-            if stamp != tv.spend_stamp {
-                tv.spend_stamp = stamp;
-                if let Some(record) = spend::read(&spend_file) {
-                    self.cost_seen |= record.rose();
-                    self.spend_unsaved |= self.spend.fold(&record);
                 }
             }
             // Whether Codex's reviewer or the user answers an approval request, from the screen.

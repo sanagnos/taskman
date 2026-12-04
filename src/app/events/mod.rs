@@ -357,8 +357,8 @@ fn with_keychain(app: &mut App) -> std::path::PathBuf {
 /// off, so a cost noted now is inside the period on whatever day the test runs. On a login known
 /// to count in dollars: a response's cost was seen (and no limits, unless the test reads some).
 fn cap(app: &mut App, dollars: f64) {
-    app.config.claude_cap_usd = Some(dollars);
-    app.config.claude_cap_day = crate::spend::day_away(crate::util::now());
+    app.config.set_claude_cap(crate::spend::micros(dollars));
+    app.config.set_cap_day(crate::spend::day_away(crate::util::now()));
     app.cost_seen = true;
 }
 

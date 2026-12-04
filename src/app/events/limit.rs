@@ -433,7 +433,7 @@ fn a_cap_in_dollars_stops_sessions_at_the_whole_of_it() {
     app.sleep_tick(later());
     assert!(asleep(&app, "ENG-53"));
     // The cap raised, it's under the limit again.
-    app.config.claude_cap_usd = Some(1000.0);
+    app.config.set_claude_cap(Some(1_000_000_000));
     app.limit_tick(util::now());
     assert!(!app.limited(Cli::Claude));
 

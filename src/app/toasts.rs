@@ -87,6 +87,14 @@ impl App {
             self.toast = None;
             self.dirty.store(true, Ordering::Relaxed);
         }
+        // The warning that waits (`App::unsaid`) shows once no toast is up: after the one before
+        // it has had its time, or an error its key. Before a failed save, which is said again
+        // each time the footer is free and would keep this one waiting for as long.
+        if self.toast.is_none()
+            && let Some(msg) = self.unsaid.take()
+        {
+            self.warn(msg);
+        }
         if self.toast.is_none() {
             self.show_save_error();
         }

@@ -34,9 +34,11 @@ pub struct Settings {
     /// The list row at the top of the view, moved as it's drawn to keep the cursor in view.
     pub top: usize,
     /// The General form's limit rows, as found when Settings opened (`App::limit_rows`): which
-    /// CLIs, and what each limit is counted in. Kept until Settings closes, so a row never
-    /// changes its form under the user: not for a reading that comes meanwhile, and not for a
-    /// save, after which a value just entered would be hidden under the other unit's row.
+    /// CLIs, and what each limit is counted in. Kept while the user is in Settings, so a row
+    /// never changes its form under them: not for a reading that comes meanwhile, and not for
+    /// a save, after which a value just entered would be hidden under the other unit's row.
+    /// They're found again on the way back from a dialog over Settings (removing an account or
+    /// a project), where no form is being filled in.
     pub limits: Vec<(Cli, Unit)>,
 }
 
@@ -336,7 +338,7 @@ impl App {
         let prefix = self.config.prefix;
         // What's spent in the cap's period so far, for the user to correct from `/usage`.
         let now = crate::util::now();
-        let period = spend::Period::at(now, self.config.claude_cap_day);
+        let period = spend::Period::at(now, self.config.cap_day());
         let spent = period.map(|p| dollars_text(self.spend.spent(&p))).unwrap_or_default();
         let corrected = period.is_some_and(|p| self.spend.corrected(&p));
         let mut fields = vec![
@@ -403,20 +405,21 @@ impl App {
                             CAP_KEPT,
                             vec![keep.clone(), REMOVE.into()],
                             keep,
-                            "used when a login reports no limits",
+                            "not in use now",
                         ));
                     }
                 }
                 Unit::Dollars => {
                     let cap = self.config.claude_cap();
                     let text = cap.map(dollars_text).unwrap_or_default();
-                    let hint = format!("$ a month; {AT_LIMIT}");
-                    fields.push(Field::text(cli.limit_label(), text, hint));
+                    // One line: how to have none while there's none, what it does once set.
+                    let then = if cap.is_some() { AT_LIMIT } else { "empty for no limit" };
+                    fields.push(Field::text(cli.limit_label(), text, format!("$ a month; {then}")));
                     // What only a limit that's set needs.
                     if cap.is_some() {
                         fields.push(Field::text(
                             CAP_DAY,
-                            self.config.claude_cap_day.clamp(1, 31).to_string(),
+                            self.config.cap_day().to_string(),
                             "of the month, at local midnight",
                         ));
                         fields.push(Field::text(
@@ -441,7 +444,8 @@ impl App {
     pub(super) fn submit_general(&mut self, form: &Form) -> Result<(), String> {
         // What can be wrong first, so nothing is changed when something is. A row the form
         // doesn't have is neither checked nor changed: a limit in the unit the login doesn't
-        // count in, and the rows under a limit in dollars that isn't set.
+        // count in, and the rows under a limit in dollars that isn't set. But for what isn't a
+        // value at all, which goes from the file (`Config::drop_odd_limits`).
         let typed = |label| form.field(label).map(|_| form.value(label));
         let mut limits = Cli::ALL.into_iter().map(Cli::limit_label);
         let dollars = limits.find(|label| form.field(label).is_some_and(Field::is_text));
@@ -474,20 +478,22 @@ impl App {
             })?)),
         };
         let now = crate::util::now();
-        let period = spend::Period::at(now, day.unwrap_or(self.config.claude_cap_day));
+        let period = spend::Period::at(now, day.unwrap_or(self.config.cap_day()));
         if let (Some(Some(_)), None) = (spent, period) {
             return Err("The system didn't say today's date, so the correction can't be placed in a month; try again".into());
         }
-        // A correction is of the period it was made in: another reset day is another period. The
-        // day as the form showed it, so one set by hand outside 1 to 31 isn't taken for a change.
-        let moved = day.is_some_and(|day| day != self.config.claude_cap_day.clamp(1, 31));
+        // A correction is of the period it was made in: another reset day is another period.
+        let moved = day.is_some_and(|day| day != self.config.cap_day());
         let mut dropped = moved && self.spend.uncorrect();
         let mut corrected = dropped;
+        // What the config file had that isn't a limit was read as not set, and shown so: now
+        // the file says what the form shows. Before the rows are taken, which set their own.
+        self.config.drop_odd_limits();
         if let Some(cap) = cap {
-            self.config.claude_cap_usd = cap.map(spend::usd);
+            self.config.set_claude_cap(cap);
         }
         if let Some(day) = day {
-            self.config.claude_cap_day = day;
+            self.config.set_cap_day(day);
         }
         for cli in Cli::ALL {
             let row = form.field(cli.limit_label()).filter(|row| !row.is_text());

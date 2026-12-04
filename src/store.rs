@@ -1063,35 +1063,32 @@ pub struct Config {
     #[serde(default)]
     pub notify: crate::notify::Setting,
     /// The limit the user sets on each CLI's usage, as a percent of the week's limit its login
-    /// reports: a whole number from 1 to 100, read through `Cli::limit`. None is no limit. Kept
-    /// as the file has it rather than as a number: a value that isn't one is then no limit, said
-    /// at start (`Cli::limit_odd`), where a typed field would make the whole file one taskman
-    /// can't read, and taskman wouldn't start.
+    /// reports: a whole number from 1 to 100, read through `Cli::limit`. None is no limit. This
+    /// and the cap's two below are held as the file has them rather than as numbers: a value
+    /// that isn't one is then read as not set and said at start (`Config::odd_limits`), where a
+    /// typed field would make the whole file one taskman can't read, and taskman wouldn't
+    /// start. Such a value stays in the file until General is next saved, which writes what
+    /// the form shows (`App::submit_general`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_limit_percent: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_limit_percent: Option<serde_json::Value>,
     /// The limit for a Claude login that reports no usage limits: a monthly spending cap, in
-    /// dollars. The footer shows an estimate of the month's spend as a share of it (`spend`).
-    /// None, or nothing above zero, is no limit, and shows nothing. Which of this and the
+    /// dollars, read through `claude_cap`. The footer shows an estimate of the month's spend as
+    /// a share of it (`spend`). None is no limit, and shows nothing. Which of this and the
     /// percent is in use goes by what the login reports (`App::limit_unit`); the other is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_cap_usd: Option<f64>,
-    /// The day of the month that cap resets on, at local midnight: 1 to 31, a shorter month's
-    /// last day. Missing means the first.
-    #[serde(default = "first_day", skip_serializing_if = "is_first_day")]
-    pub claude_cap_day: u8,
+    pub claude_cap_usd: Option<serde_json::Value>,
+    /// The day of the month that cap resets on, at local midnight, read through `cap_day`: 1 to
+    /// 31, a shorter month's last day. None is the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_cap_day: Option<serde_json::Value>,
     #[serde(flatten)]
     pub extra: Extra,
 }
 
-fn first_day() -> u8 {
-    1
-}
-
-fn is_first_day(day: &u8) -> bool {
-    *day == 1
-}
+/// The day of the month a cap resets on unless the config says otherwise.
+const FIRST_DAY: u8 = 1;
 
 /// How long a session goes unselected before it sleeps, unless the config says otherwise: long
 /// enough that a ticket put down for a meeting or a review is still running when you're back,
@@ -1125,7 +1122,7 @@ impl Default for Config {
             claude_limit_percent: None,
             codex_limit_percent: None,
             claude_cap_usd: None,
-            claude_cap_day: first_day(),
+            claude_cap_day: None,
             extra: Extra::new(),
         }
     }
@@ -1136,9 +1133,72 @@ fn yes() -> bool {
 }
 
 impl Config {
-    /// The monthly spending cap for Claude in millionths of a dollar, when one is set.
+    /// The monthly spending cap for Claude in millionths of a dollar, when one is set: a number
+    /// of dollars above zero. Anything else set by hand is no cap (`odd_limits`).
     pub fn claude_cap(&self) -> Option<u64> {
-        self.claude_cap_usd.and_then(crate::spend::micros).filter(|cap| *cap > 0)
+        let dollars = self.claude_cap_usd.as_ref()?.as_f64()?;
+        crate::spend::micros(dollars).filter(|cap| *cap > 0)
+    }
+
+    /// Sets that cap, in millionths of a dollar; None for no cap.
+    pub fn set_claude_cap(&mut self, cap: Option<u64>) {
+        self.claude_cap_usd = cap.map(|cap| crate::spend::usd(cap).into());
+    }
+
+    /// The day of the month the cap resets on, when the file names one: a whole number from 1
+    /// to 31.
+    fn cap_day_set(&self) -> Option<u8> {
+        let day = self.claude_cap_day.as_ref()?.as_u64()?;
+        u8::try_from(day).ok().filter(|day| (1..=31).contains(day))
+    }
+
+    /// The day of the month the cap resets on: the first unless the file names another.
+    /// Anything else set by hand is the first too (`odd_limits`).
+    pub fn cap_day(&self) -> u8 {
+        self.cap_day_set().unwrap_or(FIRST_DAY)
+    }
+
+    /// Sets that day, 1 to 31. The first isn't written, being what's assumed.
+    pub fn set_cap_day(&mut self, day: u8) {
+        self.claude_cap_day = (day != FIRST_DAY).then(|| day.into());
+    }
+
+    /// The keys of the limits this file sets to something that isn't a value for them, each
+    /// with what one is: read as not set, which taskman says at start (`App::say_odd_limits`)
+    /// rather than refuse the file, and gone from it once General is saved
+    /// (`drop_odd_limits`).
+    pub fn odd_limits(&self) -> Vec<(&'static str, &'static str)> {
+        let percent = "a whole number from 1 to 100";
+        let mut odd: Vec<(&'static str, &'static str)> = Cli::ALL
+            .into_iter()
+            .filter(|cli| cli.limit_odd(self))
+            .map(|cli| (cli.limit_key(), percent))
+            .collect();
+        if self.claude_cap_usd.is_some() && self.claude_cap().is_none() {
+            odd.push(("claude_cap_usd", "an amount in dollars above 0"));
+        }
+        if self.claude_cap_day.is_some() && self.cap_day_set().is_none() {
+            odd.push(("claude_cap_day", "a day of the month, 1 to 31"));
+        }
+        odd
+    }
+
+    /// Takes out each limit that isn't a value for its key (`odd_limits`), so the file says
+    /// what taskman goes by. Whether any was.
+    pub fn drop_odd_limits(&mut self) -> bool {
+        let odd = !self.odd_limits().is_empty();
+        for cli in Cli::ALL {
+            if cli.limit_odd(self) {
+                cli.set_limit(self, None);
+            }
+        }
+        if self.claude_cap().is_none() {
+            self.claude_cap_usd = None;
+        }
+        if self.cap_day_set().is_none() {
+            self.claude_cap_day = None;
+        }
+        odd
     }
 
     /// The account a project's tracker uses: the one it names, else one on the same site, else
@@ -1998,17 +2058,37 @@ mod tests {
     fn a_limit_that_is_not_a_percent_is_none_and_the_config_still_loads() {
         for cli in Cli::ALL {
             let key = cli.limit_key();
-            let odd = [r#""80""#, "80.5", "80.0", "256", "-1", "0", "101", "true", "[80]", "{}"];
+            // 300 and the most a u64 holds would each be a percent if cut down to a byte.
+            let odd = [
+                r#""80""#,
+                "80.5",
+                "80.0",
+                "256",
+                "300",
+                "18446744073709551615",
+                "-1",
+                "0",
+                "101",
+                "true",
+                "[80]",
+                "{}",
+            ];
             for value in odd {
                 let json = format!(r#"{{"accounts":[],"{key}":{value},"scrollback":3000}}"#);
                 let config: Config = serde_json::from_str(&json).unwrap_or_else(|e| {
                     panic!("{key} as {value} stopped the config from loading: {e}")
                 });
                 assert_eq!((cli.limit(&config), cli.limit_odd(&config)), (None, true), "{value}");
-                // The rest of the file is read, and the value stays as written until it's set.
+                assert_eq!(config.odd_limits(), [(key, "a whole number from 1 to 100")]);
+                // The rest of the file is read, and the value stays as written until General is
+                // next saved, which takes it out.
                 assert_eq!(config.scrollback, 3000);
                 let saved = serde_json::to_string(&config).unwrap();
                 assert!(saved.contains(&format!(r#""{key}":{value}"#)), "{saved}");
+                let mut config = config;
+                assert!(config.drop_odd_limits() && config.odd_limits().is_empty());
+                assert!(!serde_json::to_string(&config).unwrap().contains(key));
+                assert_eq!(config.scrollback, 3000);
             }
             for (value, limit) in [("1", Some(1)), ("80", Some(80)), ("100", Some(100))] {
                 let json = format!(r#"{{"accounts":[],"{key}":{value}}}"#);
@@ -2025,7 +2105,90 @@ mod tests {
             cli.set_limit(&mut config, Some(80));
             let saved = serde_json::to_string(&config).unwrap();
             assert!(saved.contains(&format!(r#""{key}":80"#)), "{saved}");
+            assert!(!config.drop_odd_limits() && cli.limit(&config) == Some(80));
         }
+    }
+
+    /// The cap's amount and its reset day are read as leniently as the percent: a value that
+    /// isn't one is no cap, or the first of the month, and known to be odd, and the config
+    /// file still loads. Each on its own: an odd day leaves the cap in use.
+    #[test]
+    fn a_cap_or_reset_day_that_is_not_one_is_not_set_and_the_config_still_loads() {
+        let load = |json: &str| -> Config {
+            serde_json::from_str(json)
+                .unwrap_or_else(|e| panic!("{json} stopped the config from loading: {e}"))
+        };
+        let amount = ("claude_cap_usd", "an amount in dollars above 0");
+        let day = ("claude_cap_day", "a day of the month, 1 to 31");
+        // 2000000000 is more dollars than an amount holds (`spend::micros`).
+        for value in [r#""500""#, r#""$500""#, "0", "-1", "2000000000", "true", "[500]", "{}"] {
+            let json =
+                format!(r#"{{"claude_cap_usd":{value},"claude_cap_day":15,"theme":"dark"}}"#);
+            let config = load(&json);
+            assert_eq!((config.claude_cap(), config.cap_day()), (None, 15), "{value}");
+            assert_eq!(config.odd_limits(), [amount], "{value}");
+            assert_eq!(config.theme, crate::theme::Setting::Dark);
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(saved.contains(&format!(r#""claude_cap_usd":{value}"#)), "{saved}");
+            let mut config = config;
+            assert!(config.drop_odd_limits() && config.odd_limits().is_empty());
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(!saved.contains("claude_cap_usd") && saved.contains(r#""claude_cap_day":15"#));
+        }
+        // 271 would be the 15th if cut down to a byte.
+        let odd_days = [
+            r#""15""#,
+            "256",
+            "271",
+            "-1",
+            "0",
+            "32",
+            "15.5",
+            "18446744073709551615",
+            "true",
+            "[15]",
+        ];
+        for value in odd_days {
+            let json = format!(r#"{{"claude_cap_usd":500,"claude_cap_day":{value}}}"#);
+            let config = load(&json);
+            assert_eq!((config.claude_cap(), config.cap_day()), (Some(500_000_000), 1), "{value}");
+            assert_eq!(config.odd_limits(), [day], "{value}");
+            let mut config = config;
+            assert!(config.drop_odd_limits());
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(!saved.contains("claude_cap_day") && saved.contains("claude_cap_usd"));
+        }
+        // Every odd one is named, the percents first.
+        let all = load(
+            r#"{"claude_limit_percent":"80","codex_limit_percent":250,"claude_cap_usd":"500","claude_cap_day":"15"}"#,
+        );
+        let percent = "a whole number from 1 to 100";
+        assert_eq!(
+            all.odd_limits(),
+            [("claude_limit_percent", percent), ("codex_limit_percent", percent), amount, day]
+        );
+        // What's a value is read as one, and missing or null is not set with nothing odd.
+        for (json, cap, on) in [
+            (r#"{"claude_cap_usd":500,"claude_cap_day":15}"#, Some(500_000_000), 15),
+            (r#"{"claude_cap_usd":499.5,"claude_cap_day":1}"#, Some(499_500_000), 1),
+            (r#"{"claude_cap_usd":0.01,"claude_cap_day":31}"#, Some(10_000), 31),
+            (r#"{"claude_cap_usd":null,"claude_cap_day":null}"#, None, 1),
+            (r#"{}"#, None, 1),
+        ] {
+            let mut config = load(json);
+            assert_eq!((config.claude_cap(), config.cap_day()), (cap, on), "{json}");
+            assert!(config.odd_limits().is_empty() && !config.drop_odd_limits(), "{json}");
+            assert_eq!((config.claude_cap(), config.cap_day()), (cap, on), "{json}");
+        }
+        // Set from Settings: the amount as dollars, and the first of the month not written.
+        let mut config = Config::default();
+        config.set_claude_cap(Some(600_000_000));
+        config.set_cap_day(31);
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains(r#""claude_cap_usd":600.0,"claude_cap_day":31"#), "{saved}");
+        config.set_claude_cap(None);
+        config.set_cap_day(1);
+        assert!(!serde_json::to_string(&config).unwrap().contains("claude_cap"));
     }
 
     #[test]

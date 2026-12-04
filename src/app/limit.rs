@@ -40,13 +40,15 @@ impl App {
 
     /// The CLIs whose limit Settings has a row for: each the user has sessions in. That's a
     /// listed ticket or agent that runs in it, a reading of its limits, or a limit set for it,
-    /// which then stays in reach with its last session closed. With none of those for any CLI,
-    /// the one new sessions start in.
+    /// which then stays in reach with its last session closed: also one set in the config file
+    /// to what isn't a limit, which the row shows as none and a save then takes out. With none
+    /// of those for any CLI, the one new sessions start in.
     fn limit_clis(&self) -> Vec<Cli> {
         let has = |cli: Cli| {
             self.tickets.iter().any(|tv| tv.t.cli == cli)
                 || self.limits.reported(cli)
                 || cli.limit(&self.config).is_some()
+                || cli.limit_odd(&self.config)
                 || (cli.reports_cost() && self.config.claude_cap().is_some())
         };
         let clis: Vec<Cli> = Cli::ALL.into_iter().filter(|cli| has(*cli)).collect();
@@ -59,19 +61,21 @@ impl App {
         self.limit_clis().into_iter().map(|cli| (cli, self.limit_unit(cli))).collect()
     }
 
-    /// Says, at start, which limits in the config file aren't a percent: each is read as no
-    /// limit, where refusing the file would stop taskman from starting over one number.
+    /// Says, at start, which limits in the config file aren't values for them
+    /// (`Config::odd_limits`): each is read as not set, where refusing the file would stop
+    /// taskman from starting over one number. In one notice, and one that waits for the footer
+    /// to be free (`App::unsaid`), from the first tick on: a limit the user believes is set and
+    /// isn't must not go by unseen under another notice of the start, whichever is raised
+    /// first.
     pub fn say_odd_limits(&mut self) {
-        let odd: Vec<&str> = Cli::ALL
-            .into_iter()
-            .filter(|cli| cli.limit_odd(&self.config))
-            .map(Cli::limit_key)
+        let odd: Vec<String> = (self.config.odd_limits().into_iter())
+            .map(|(key, form)| format!("{key} must be {form}"))
             .collect();
         if !odd.is_empty() {
-            self.warn(format!(
-                "{}: {} must be a whole number from 1 to 100; read as no limit",
+            self.unsaid = Some(format!(
+                "{}: {}; read as not set",
                 store::tilde(&store::config_path()),
-                odd.join(" and ")
+                odd.join(", ")
             ));
         }
     }
