@@ -263,21 +263,41 @@ impl Cli {
         }
     }
 
-    /// The percent of its week's limit the user limits it to in `config`, when one is set: a
-    /// number set by hand outside 1 to 100 is none.
-    pub fn limit(self, config: &store::Config) -> Option<u8> {
-        let percent = match self {
-            Cli::Claude => config.claude_limit_percent,
-            Cli::Codex => config.codex_limit_percent,
-        };
-        percent.filter(|percent| (1..=100).contains(percent))
+    /// The config file's key for the limit the user sets on its usage.
+    pub fn limit_key(self) -> &'static str {
+        match self {
+            Cli::Claude => "claude_limit_percent",
+            Cli::Codex => "codex_limit_percent",
+        }
     }
 
-    /// Sets that limit in `config`; None for none.
-    pub fn set_limit(self, config: &mut store::Config, percent: Option<u8>) {
+    /// What `config` has under that key, as the file has it.
+    fn limit_value(self, config: &store::Config) -> Option<&serde_json::Value> {
         match self {
-            Cli::Claude => config.claude_limit_percent = percent,
-            Cli::Codex => config.codex_limit_percent = percent,
+            Cli::Claude => config.claude_limit_percent.as_ref(),
+            Cli::Codex => config.codex_limit_percent.as_ref(),
+        }
+    }
+
+    /// The percent of its week's limit the user limits it to in `config`, when one is set: a
+    /// whole number from 1 to 100. Anything else set by hand is no limit (`limit_odd`).
+    pub fn limit(self, config: &store::Config) -> Option<u8> {
+        let percent = self.limit_value(config)?.as_u64()?;
+        u8::try_from(percent).ok().filter(|percent| (1..=100).contains(percent))
+    }
+
+    /// Whether `config` has a limit for it that isn't one, which reads as no limit: taskman
+    /// says so at start (`App::say_odd_limits`) rather than refuse a config file for it.
+    pub fn limit_odd(self, config: &store::Config) -> bool {
+        self.limit_value(config).is_some() && self.limit(config).is_none()
+    }
+
+    /// Sets that limit in `config`; None for no limit.
+    pub fn set_limit(self, config: &mut store::Config, percent: Option<u8>) {
+        let value = percent.map(serde_json::Value::from);
+        match self {
+            Cli::Claude => config.claude_limit_percent = value,
+            Cli::Codex => config.codex_limit_percent = value,
         }
     }
 

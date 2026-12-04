@@ -1271,13 +1271,17 @@ fn general_at_its_end(app: &mut crate::app::App, w: u16, h: u16) -> String {
 }
 
 /// Settings → General where the logins report usage limits: each CLI's limit is a percent of its
-/// week, with where the week stands now, and no row is in dollars, a cap set earlier or not.
+/// week, with where the week stands now, and no row takes dollars. A cap set earlier isn't in
+/// use, and has a row only to say so and remove it.
 #[test]
 fn settings_general_limits_as_percents() {
-    let mut app =
-        spend_app(limits_app(&[crate::store::Cli::Claude, crate::store::Cli::Codex]), 215);
-    app.config.claude_limit_percent = Some(80);
+    use crate::store::Cli;
+    let mut app = spend_app(limits_app(&[Cli::Claude, Cli::Codex]), 215);
+    Cli::Claude.set_limit(&mut app.config, Some(80));
     assert_snapshot!(general_at_its_end(&mut app, 100, 34));
+    // With no cap set there's no such row.
+    let mut app = limits_app(&[Cli::Claude, Cli::Codex]);
+    assert!(!general_at_its_end(&mut app, 100, 34).contains("Monthly cap"));
 }
 
 /// Settings → General where Claude's login reports no limits and a response's cost was seen: its
@@ -1716,9 +1720,11 @@ fn footer_usage_limits_of_both_clis_at_160_columns() {
 }
 
 /// `app` with a cap of $500 a month on what Claude sessions cost and `dollars` of it spent, as a
-/// session's record says: the reset two weeks off, so it draws the same on any day.
+/// session's record says: the reset two weeks off, so it draws the same on any day. A response's
+/// cost was seen, so the cap is in use unless the login reports limits too.
 fn spend_app(mut app: crate::app::App, dollars: u64) -> crate::app::App {
     let now = crate::util::now();
+    app.cost_seen = true;
     app.config.claude_cap_usd = Some(500.0);
     app.config.claude_cap_day = crate::spend::day_away(now);
     let mut record = crate::spend::Ledger::default();

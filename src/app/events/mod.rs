@@ -353,10 +353,12 @@ fn with_keychain(app: &mut App) -> std::path::PathBuf {
 }
 
 /// Sets a cap of `dollars` a month on what Claude sessions cost, resetting on a day two weeks
-/// off, so a cost noted now is inside the period on whatever day the test runs.
+/// off, so a cost noted now is inside the period on whatever day the test runs. On a login known
+/// to count in dollars: a response's cost was seen (and no limits, unless the test reads some).
 fn cap(app: &mut App, dollars: f64) {
     app.config.claude_cap_usd = Some(dollars);
     app.config.claude_cap_day = crate::spend::day_away(crate::util::now());
+    app.cost_seen = true;
 }
 
 /// Notes in the record of `key`'s session that its conversation, in start `launch` of the

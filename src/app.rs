@@ -643,9 +643,14 @@ impl App {
     }
 
     /// The month's spend as a share of the cap the user set, at `now`: None with no cap, which
-    /// is how it starts. For the one CLI that says what a session cost (`Cli::reports_cost`).
+    /// is how it starts, and where the limit isn't in dollars (`limit_unit`), so a cap set on
+    /// a login that reports limits shows nothing and stops nothing. For the one CLI that says
+    /// what a session cost (`Cli::reports_cost`).
     pub fn estimate(&self, now: i64) -> Option<spend::Estimate> {
         let cli = store::Cli::ALL.into_iter().find(|cli| cli.reports_cost())?;
+        if self.limit_unit(cli) != limit::Unit::Dollars {
+            return None;
+        }
         let cap = self.config.claude_cap()?;
         let period = spend::Period::at(now, self.config.claude_cap_day)?;
         Some(self.spend.estimate(cli, cap, &period))

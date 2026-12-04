@@ -519,7 +519,8 @@ fn spend_record(dir: &Path) -> String {
 
 /// A login that reports no usage limits, as an Enterprise seat's: the status line's input has
 /// what the session cost and no `rate_limits`. With a cap set, the footer shows the month's spend
-/// as a share of it, counted across a `/clear` and a restart of taskman.
+/// as a share of it once a response has brought a cost, counted across a `/clear` and a restart
+/// of taskman.
 #[test]
 fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     let dir = scratch_dir("statusline-spend");
@@ -527,12 +528,12 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     std::fs::write(dir.join("config.json"), config).unwrap();
     let mut tui = start("a_login_with_no_limits_shows_what_its_sessions_cost", &dir);
     tui.wait_text("stub ready for ENG-1");
-    // A cap, and nothing spent yet.
-    tui.wait_text("Claude: ~0%");
     // The status line's run at the session's start, then a response: taskman's prints nothing,
-    // having no line of the user's to run.
+    // having no line of the user's to run. A cap alone shows nothing: until a response's cost
+    // comes with no limits, the login isn't known to be one the cap is for.
     tui.send(b"cost 0\r");
     tui.wait_text("cost: 0 noted");
+    assert!(!tui.text().contains("Claude: ~"), "{}", tui.text());
     tui.send(b"cost 215\r");
     tui.wait_text("cost: 215 noted");
     tui.wait_text("Claude: ~43%");
@@ -567,13 +568,15 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     std::fs::write(&stray, closed).unwrap();
 
     // taskman started again: the session is a new start of its CLI, which restores the cost its
-    // conversation had. Nothing of that is counted twice, and what it adds is.
+    // conversation had. Nothing of that is counted twice, and what it adds is: the $225 saved,
+    // the closed ticket's $50 and the $25 more make 60% of the cap. With the session's record
+    // gone, the estimate waits for this run's first response to show.
     let mut tui = start("a_login_with_no_limits_after_a_restart", &dir);
     tui.wait_text("stub ready for ENG-1");
-    tui.wait_text("Claude: ~55%");
     tui.wait_until("the closed ticket's record wasn't merged", || !stray.exists());
     tui.send(b"cost 215\r");
     tui.wait_text("cost: 215 noted");
+    assert!(!tui.text().contains("Claude: ~"), "{}", tui.text());
     tui.send(b"cost 240\r");
     tui.wait_text("Claude: ~60%");
     assert_eq!(spend_record(&dir).matches("\"base\"").count(), 1);

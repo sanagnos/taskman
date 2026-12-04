@@ -1063,15 +1063,18 @@ pub struct Config {
     #[serde(default)]
     pub notify: crate::notify::Setting,
     /// The limit the user sets on each CLI's usage, as a percent of the week's limit its login
-    /// reports: 1 to 100, read through `Cli::limit`. None is no limit.
+    /// reports: a whole number from 1 to 100, read through `Cli::limit`. None is no limit. Kept
+    /// as the file has it rather than as a number: a value that isn't one is then no limit, said
+    /// at start (`Cli::limit_odd`), where a typed field would make the whole file one taskman
+    /// can't read, and taskman wouldn't start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_limit_percent: Option<u8>,
+    pub claude_limit_percent: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub codex_limit_percent: Option<u8>,
+    pub codex_limit_percent: Option<serde_json::Value>,
     /// The limit for a Claude login that reports no usage limits: a monthly spending cap, in
     /// dollars. The footer shows an estimate of the month's spend as a share of it (`spend`).
     /// None, or nothing above zero, is no limit, and shows nothing. Which of this and the
-    /// percent applies goes by what the login reports (`App::limit_unit`); the other is kept.
+    /// percent is in use goes by what the login reports (`App::limit_unit`); the other is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_cap_usd: Option<f64>,
     /// The day of the month that cap resets on, at local midnight: 1 to 31, a shorter month's
@@ -1983,6 +1986,45 @@ mod tests {
                 cli.set_limit(&mut config, Some(odd));
                 assert_eq!(cli.limit(&config), None, "{odd}");
             }
+            cli.set_limit(&mut config, None);
+            assert!(!serde_json::to_string(&config).unwrap().contains(cli.limit_key()));
+        }
+    }
+
+    /// A limit in the config file that isn't a whole number from 1 to 100 is no limit, and known
+    /// to be odd so taskman can say so: never a file that can't be read, which would stop
+    /// taskman from starting.
+    #[test]
+    fn a_limit_that_is_not_a_percent_is_none_and_the_config_still_loads() {
+        for cli in Cli::ALL {
+            let key = cli.limit_key();
+            let odd = [r#""80""#, "80.5", "80.0", "256", "-1", "0", "101", "true", "[80]", "{}"];
+            for value in odd {
+                let json = format!(r#"{{"accounts":[],"{key}":{value},"scrollback":3000}}"#);
+                let config: Config = serde_json::from_str(&json).unwrap_or_else(|e| {
+                    panic!("{key} as {value} stopped the config from loading: {e}")
+                });
+                assert_eq!((cli.limit(&config), cli.limit_odd(&config)), (None, true), "{value}");
+                // The rest of the file is read, and the value stays as written until it's set.
+                assert_eq!(config.scrollback, 3000);
+                let saved = serde_json::to_string(&config).unwrap();
+                assert!(saved.contains(&format!(r#""{key}":{value}"#)), "{saved}");
+            }
+            for (value, limit) in [("1", Some(1)), ("80", Some(80)), ("100", Some(100))] {
+                let json = format!(r#"{{"accounts":[],"{key}":{value}}}"#);
+                let config: Config = serde_json::from_str(&json).unwrap();
+                assert_eq!((cli.limit(&config), cli.limit_odd(&config)), (limit, false));
+            }
+            // Missing or null is no limit, and nothing odd.
+            for json in [r#"{"accounts":[]}"#.to_string(), format!(r#"{{"{key}":null}}"#)] {
+                let config: Config = serde_json::from_str(&json).unwrap();
+                assert_eq!((cli.limit(&config), cli.limit_odd(&config)), (None, false), "{json}");
+            }
+            // The key is the one the config file has.
+            let mut config = Config::default();
+            cli.set_limit(&mut config, Some(80));
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(saved.contains(&format!(r#""{key}":80"#)), "{saved}");
         }
     }
 

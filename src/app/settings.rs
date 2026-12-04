@@ -33,6 +33,11 @@ pub struct Settings {
     pub editing: bool,
     /// The list row at the top of the view, moved as it's drawn to keep the cursor in view.
     pub top: usize,
+    /// The General form's limit rows, as found when Settings opened (`App::limit_rows`): which
+    /// CLIs, and what each limit is counted in. Kept until Settings closes, so a row never
+    /// changes its form under the user: not for a reading that comes meanwhile, and not for a
+    /// save, after which a value just entered would be hidden under the other unit's row.
+    pub limits: Vec<(Cli, Unit)>,
 }
 
 /// The tip for a user whose multiplexer has taskman's prefix too: `tmux` is tmux's `prefix`
@@ -59,14 +64,22 @@ pub(super) fn prefix_hint(p: keys::Prefix) -> String {
 /// The General form's rows under a limit in dollars (`Unit::Dollars`), once one is set: the day
 /// its month starts, and what's spent of it so far (`spend`).
 const CAP_DAY: &str = "Resets on day";
-const SPENT: &str = "Spent so far ($)";
+const SPENT: &str = "Spent so far";
 
-/// The steps a limit's row offers, in percent of the week's limit; None for none.
+/// The General form's row under a limit in percent (`Unit::Percent`) while a cap in dollars is
+/// set too: the cap isn't in use there, and nothing else would show it's set or take it away.
+const CAP_KEPT: &str = "Monthly cap";
+const REMOVE: &str = "remove";
+
+/// What a limit row says when no limit is set, as "Keep awake at most" does.
+const NO_LIMIT: &str = "no limit";
+
+/// The steps a limit's row offers, in percent of the week's limit; None for no limit.
 const PERCENTS: [Option<u8>; 7] =
     [None, Some(50), Some(60), Some(70), Some(80), Some(90), Some(95)];
 
 fn percent_label(percent: Option<u8>) -> String {
-    percent.map_or_else(|| "none".into(), |p| format!("{p}% of the week"))
+    percent.map_or_else(|| NO_LIMIT.into(), |p| format!("{p}% of the week"))
 }
 
 /// The values a limit's row cycles through: the steps, and `current` when it's none of them (set
@@ -93,10 +106,10 @@ fn not_amount(field: &str, why: spend::NotAmount, otherwise: &str) -> String {
     }
 }
 
-/// A limit in dollars as its row shows it: with the `$` one may be typed with, and whole dollars
-/// without the cents.
-fn cap_text(cap: u64) -> String {
-    let text = spend::in_dollars(cap);
+/// An amount in dollars as the General form's rows show it: with the `$` one may be typed with,
+/// and whole dollars without the cents.
+fn dollars_text(micros: u64) -> String {
+    let text = spend::in_dollars(micros);
     format!("${}", text.strip_suffix(".00").unwrap_or(&text))
 }
 
@@ -203,6 +216,10 @@ impl App {
         if item == SettingsItem::Help {
             self.ask_machine();
         }
+        // Opened, Settings finds its limit rows anew (`Settings::limits`), whatever was open.
+        if matches!(self.mode, Mode::Settings(_)) {
+            self.mode = Mode::Normal;
+        }
         self.settings_show(item, self.form_for(item), editing);
         if editing {
             self.project_form_opened();
@@ -213,12 +230,24 @@ impl App {
     pub(super) fn settings_show(&mut self, item: SettingsItem, form: Box<Form>, editing: bool) {
         let items = self.settings_items();
         let cursor = items.iter().position(|x| *x == item).unwrap_or(0);
-        // Shown again after a save or a delete: the list stays where it was scrolled.
+        // Shown again after a save or a delete: the list stays where it was scrolled, and the
+        // limit rows as they were.
         let top = match &self.mode {
             Mode::Settings(s) => s.top,
             _ => 0,
         };
-        self.mode = Mode::Settings(Box::new(Settings { items, cursor, form, editing, top }));
+        let limits = self.settings_limits();
+        self.mode =
+            Mode::Settings(Box::new(Settings { items, cursor, form, editing, top, limits }));
+    }
+
+    /// The General form's limit rows: as Settings found them when it opened, while it's open
+    /// (`Settings::limits`).
+    fn settings_limits(&self) -> Vec<(Cli, Unit)> {
+        match &self.mode {
+            Mode::Settings(s) => s.limits.clone(),
+            _ => self.limit_rows(),
+        }
     }
 
     pub(super) fn settings_key(&mut self, key: KeyEvent) {
@@ -305,7 +334,7 @@ impl App {
         // What's spent in the cap's period so far, for the user to correct from `/usage`.
         let now = crate::util::now();
         let period = spend::Period::at(now, self.config.claude_cap_day);
-        let spent = period.map(|p| spend::in_dollars(self.spend.spent(&p))).unwrap_or_default();
+        let spent = period.map(|p| dollars_text(self.spend.spent(&p))).unwrap_or_default();
         let corrected = period.is_some_and(|p| self.spend.corrected(&p));
         let mut fields = vec![
             Field::choice(
@@ -348,8 +377,8 @@ impl App {
         ];
         // The limit on each CLI's usage, in what its login counts in (`limit_unit`): the same row
         // for every login, so nobody is asked which plan they're on.
-        for cli in self.limit_clis() {
-            match self.limit_unit(cli) {
+        for (cli, unit) in self.settings_limits() {
+            match unit {
                 Unit::Percent => {
                     let limit = cli.limit(&self.config);
                     let used = match self.limits.week(cli, now) {
@@ -362,10 +391,21 @@ impl App {
                         percent_label(limit),
                         used,
                     ));
+                    // A cap in dollars isn't in use under a percent: said here, with the way to
+                    // take it away, as no other row shows it.
+                    if let Some(cap) = self.config.claude_cap().filter(|_| cli.reports_cost()) {
+                        let keep = format!("keep {}", dollars_text(cap));
+                        fields.push(Field::choice(
+                            CAP_KEPT,
+                            vec![keep.clone(), REMOVE.into()],
+                            keep,
+                            "used when a login reports no limits",
+                        ));
+                    }
                 }
                 Unit::Dollars => {
                     let cap = self.config.claude_cap();
-                    let text = cap.map(cap_text).unwrap_or_default();
+                    let text = cap.map(dollars_text).unwrap_or_default();
                     fields.push(Field::text(cli.limit_label(), text, "$ a month"));
                     // What only a limit that's set needs.
                     if cap.is_some() {
@@ -404,11 +444,13 @@ impl App {
             None => None,
             Some("") => Some(None),
             Some(text) => match spend::dollars(text) {
-                Ok(0) => return Err("The limit is above zero; empty for none".into()),
+                Ok(0) => return Err("The limit is above zero; empty for no limit".into()),
                 Ok(cap) => Some(Some(cap)),
-                Err(why) => return Err(not_amount("The limit", why, "empty for none")),
+                Err(why) => return Err(not_amount("The limit", why, "empty for no limit")),
             },
         };
+        // Under a percent row, the cap is only kept or removed.
+        let cap = if typed(CAP_KEPT).as_deref() == Some(REMOVE) { Some(None) } else { cap };
         let day = match typed(CAP_DAY) {
             None => None,
             Some(text) => Some(
