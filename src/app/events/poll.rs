@@ -353,7 +353,9 @@ fn spend_record(app: &App, key: &str) -> std::path::PathBuf {
 /// in the same poll: a cost with no limits is what a login that reports none looks like
 /// (`App::limit_unit`), and mustn't show for one poll, the cap in dollars in force with it. Here
 /// the cost's record is a named pipe, which holds the poll at its read until the test has saved
-/// the limits and then written the record: both land between the two looks.
+/// the limits and then written the record: both land between the two looks. The pipe is read
+/// once: by then a file is in its place, so a poll that came to open the record twice would read
+/// that, where a pipe with nobody to write to it would hold the whole test run for good.
 #[test]
 fn limits_saved_while_the_cost_is_read_are_seen_in_the_same_poll() {
     use std::io::Write as _;
@@ -367,7 +369,8 @@ fn limits_saved_while_the_cost_is_read_are_seen_in_the_same_poll() {
         let cost = crate::spend::micros(dollars).unwrap();
         crate::spend::save(&elsewhere, "41-1", "conversation", cost, crate::util::now()).unwrap();
     }
-    let text = std::fs::read(crate::spend::file(&elsewhere)).unwrap();
+    let file = crate::spend::file(&elsewhere);
+    let text = std::fs::read(&file).unwrap();
     let record = spend_record(&app, "ENG-52");
     std::fs::create_dir_all(record.parent().unwrap()).unwrap();
     let c = std::ffi::CString::new(record.to_str().unwrap()).unwrap();
@@ -378,7 +381,7 @@ fn limits_saved_while_the_cost_is_read_are_seen_in_the_same_poll() {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         // Opened once the poll has opened the pipe to read it: after its look at the cost began.
-        let mut pipe = std::fs::File::options().write(true).open(record).unwrap();
+        let mut pipe = std::fs::File::options().write(true).open(&record).unwrap();
         let now = crate::util::now();
         let week =
             crate::limits::Window { minutes: 10080, resets_at: Some(now + 217_800), used: 40.0 };
@@ -389,6 +392,9 @@ fn limits_saved_while_the_cost_is_read_are_seen_in_the_same_poll() {
             ..Default::default()
         };
         crate::limits::save(&status, reading).unwrap();
+        // Before the pipe is written and closed, which lets the poll go on: the reader keeps
+        // the pipe it opened, and the next to open the record finds the file.
+        std::fs::rename(&file, &record).unwrap();
         pipe.write_all(&text).unwrap();
         drop(pipe);
         let _ = tx.send(());

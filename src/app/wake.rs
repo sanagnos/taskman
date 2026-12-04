@@ -120,6 +120,7 @@ impl App {
                 add::reply(&id, &req, &[Line::err(format!("{shown} wasn't woken: {why}"))]);
             }
             // Running, but only until the limit's stop gets to it: a message would find it gone.
+            // Not one that work under way keeps up meanwhile, which is awake until then.
             Ok(Wake::Awake) if self.stops_at_limit(i, now) => {
                 let why = self.limit_refusal(tv.t.cli);
                 add::reply(&id, &req, &[Line::err(format!("{shown} is stopping: {why}"))]);

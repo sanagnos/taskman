@@ -380,8 +380,6 @@ impl App {
         // session running in another terminal, asks for nothing.
         if self.tickets[self.sel].session.as_ref().is_some_and(|s| !s.exited()) {
             self.ask_for(self.sel);
-            // Before the key changes what the session waits on.
-            self.tickets[self.sel].typed(Some(&key));
         }
         let tv = &mut self.tickets[self.sel];
         if let Some(s) = tv.session.as_ref().filter(|s| !s.exited()) {
@@ -722,7 +720,6 @@ impl App {
                 let session = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref());
                 if session.is_some_and(|s| !s.exited()) {
                     self.ask_for(self.sel);
-                    self.tickets[self.sel].typed(None);
                 }
                 if let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) {
                     s.reset_scroll();

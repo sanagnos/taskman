@@ -18,7 +18,8 @@ fn age_toast(app: &mut App, secs: u64) {
 #[test]
 fn the_notice_of_an_odd_limit_waits_for_the_footer_to_be_free() {
     let crashed = "taskman didn't quit cleanly last time: it was killed or crashed";
-    let odd = "not valid, so not in force · set them in Settings (ctrl+a ,): claude_limit_percent";
+    let odd = "not valid, so not in force · fix them in the file, or save Settings (ctrl+a ,) → \
+               General to drop them: claude_limit_percent";
     for notice_first in [true, false] {
         let mut app = acme_app();
         app.config.claude_limit_percent = Some(serde_json::json!("80"));
@@ -58,7 +59,7 @@ fn the_notice_of_an_odd_limit_waits_for_the_footer_to_be_free() {
     app.on_key(key(KeyCode::Esc));
     app.expire_toast();
     let said = toast(&app).unwrap();
-    assert!(said.ends_with("set them in Settings (ctrl+a ,): claude_cap_usd"), "{said}");
+    assert!(said.ends_with("→ General to drop them: claude_cap_usd"), "{said}");
     // A failed save is said again whenever the footer is free, for as long as it fails: the
     // notice goes before it, once, or it would wait as long.
     let mut app = acme_app();

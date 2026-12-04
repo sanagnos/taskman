@@ -2,7 +2,8 @@
 //! its CLI and its MCP servers, and starts again, on the same conversation, when it's selected.
 //! A third reason beside the time and the cap: at the usage limit the user set for its CLI, every
 //! session of it the user hasn't asked for stops once its turn has ended (`Facts::held`), agents
-//! and the selected one too. The decisions are pure functions (`due`, `Facts`) so they're tested
+//! and the selected one too, and work still under way keeps it up for an hour from the limit at
+//! most (`WIND_DOWN`). The decisions are pure functions (`due`, `Facts`) so they're tested
 //! without a session; the rest looks at a session's process tree off the UI thread, since its
 //! hooks report only the background work its CLI lists as a turn ends (`Watch::background`), and
 //! stops it through `TicketView::sleep`. See "Sleeping sessions" in docs/design.md.
@@ -35,10 +36,19 @@ const FRESH: Duration = Duration::from_secs(10 * 60);
 /// How long a session is left awake for the tasks its CLI said were still running in the
 /// background as its turn ended (`Watch::background`): subagents and the like, which run inside
 /// the CLI, so the process tree can't show when they end. Each one's end starts a turn, whose own
-/// end says what still runs, so the time only counts when no hook comes: a task that hangs, a
-/// turn the user interrupted (which fires no hook), a CLI that stopped saying. Then the session
-/// is judged as before, by its state and what runs under it, rather than kept up for good.
+/// end says what still runs, and until then every hook's record repeats the count, so the time
+/// only counts when no hook comes: a task that hangs, a turn the user interrupted (which fires no
+/// hook), a CLI that stopped saying. Then the session is judged as before, by its state and what
+/// runs under it, rather than kept up for good.
 const BACKGROUND: Duration = Duration::from_secs(3600);
+
+/// How long work under way keeps a session up once its CLI's usage has reached the limit the user
+/// set, counted from when it got there (`App::limited`): the tasks its CLI listed as its turn
+/// ended, and what runs under it. One clock for each time a CLI gets there, not one a session,
+/// and no later turn restarts it. After it a held session stops when its turn ends, whatever is
+/// under it: a dev server, a watcher or an agent's follower of events never ends by itself, and
+/// the limit is there to stop the spending.
+pub(super) const WIND_DOWN: Duration = Duration::from_secs(3600);
 
 /// What the Settings presets for sleeping offer, in seconds; None never.
 const AFTER: [Option<u64>; 6] = [Some(900), Some(1800), Some(3600), Some(7200), Some(14_400), None];
@@ -63,13 +73,12 @@ pub(super) struct Watch {
     /// running, and its hooks haven't reported a turn (working or needs you) since: the cap leaves
     /// it for `FRESH`.
     pub(super) fresh: bool,
-    /// Since when its CLI has had tasks of its own running in the background with its turn
-    /// ended (`Record::background`), as its hooks last said: it's left awake for them, for
-    /// `BACKGROUND` at most.
+    /// When a hook's record last said its CLI has tasks of its own running in the background
+    /// (`Record::background`): it's left awake for them, for `BACKGROUND` at most with no hook.
     pub(super) background: Option<Instant>,
-    /// The user typed into it and has neither sent that nor cleared it since
-    /// (`TicketView::typed`): a draft in its prompt, which the usage limit doesn't stop it over.
-    pub(super) draft: bool,
+    /// When a look at its process tree last failed (no `ps` that lists processes, say): the next
+    /// waits for `RECHECK`.
+    pub(super) failed: Option<Instant>,
 }
 
 impl Watch {
@@ -83,8 +92,15 @@ impl Watch {
             busy: None,
             fresh,
             background: None,
-            draft: false,
+            failed: None,
         }
+    }
+
+    /// Whether its process tree may be looked at, at `now`: not while a look runs, nor within
+    /// `RECHECK` of one that failed. A look's answer wakes the loop, whose tick asks again: one
+    /// that can't work (no `ps` that lists processes) would be tried without a pause.
+    fn may_look(&self, now: Instant) -> bool {
+        !self.scanning && self.failed.is_none_or(|at| now.saturating_duration_since(at) >= RECHECK)
     }
 }
 
@@ -124,25 +140,30 @@ pub(super) struct Facts {
     /// Its CLI's usage is at the limit the user set, and the user hasn't asked for this session
     /// since (`App::held`): it stops once its turn has ended, whatever else it is.
     pub held: bool,
-    /// Its CLI still runs tasks in the background, as its last turn's end said, no longer ago
-    /// than `BACKGROUND` (`Watch::background`).
+    /// Its CLI got to its usage limit `WIND_DOWN` ago or longer: work under way no longer
+    /// keeps a held session up.
+    pub late: bool,
+    /// Its CLI still runs tasks in the background, as its hooks last said, no longer ago than
+    /// `BACKGROUND` (`Watch::background`).
     pub background: bool,
-    /// Text the user typed into it waits unsent (`Watch::draft`).
-    pub draft: bool,
     /// Its process tree showed work under it when last looked at, no longer ago than `recheck`.
     pub busy: bool,
 }
 
 impl Facts {
-    /// Whether the session's turn is over, and with it the work it started: it waits on you or
-    /// on nothing. Never one that's working, needs you, is handed off or still being reaped; nor
-    /// one whose CLI still runs tasks in the background, which is work under way as a turn is.
-    fn over(&self) -> bool {
+    /// Whether the session's turn has ended: it waits on you or on nothing. Never one that's
+    /// working, needs you, is handed off or still being reaped.
+    fn turn_over(&self) -> bool {
         self.running
             && !self.away
             && !self.reaping
-            && !self.background
             && matches!(self.state, AgentState::Idle | AgentState::Done)
+    }
+
+    /// Whether the session's turn is over (`turn_over`), and with it the work it started: not
+    /// one whose CLI still runs tasks in the background, which is work under way as a turn is.
+    fn over(&self) -> bool {
+        self.turn_over() && !self.background
     }
 
     /// Whether the session's turn is over (`over`) with nothing of its own in the way of
@@ -159,23 +180,25 @@ impl Facts {
     }
 
     /// Whether the session is on its way to being stopped for its CLI's usage limit: held, its
-    /// turn over. An agent and the selected one too, at once and whatever the grace: the limit
-    /// is for a machine left to itself, with any session selected, and what's spared is only
-    /// what the user asked for, a draft they left in it included: stopping it would lose that.
+    /// turn over, and no work known to be under way (tasks its CLI listed, something running
+    /// under it when last looked), or none that still counts (`late`). An agent and the selected
+    /// one too, at once and whatever the grace: the limit is for a machine left to itself, with
+    /// any session selected, and what's spared without a bound is only a turn that runs and what
+    /// the user asked for.
     fn going(&self) -> bool {
-        self.held && !self.draft && self.over()
+        self.held && self.turn_over() && (self.late || !(self.background || self.busy))
     }
 
     /// Whether the session stops for its CLI's usage limit now (`going`): once it has settled,
-    /// so that work under it can be told.
+    /// so that work under it can be told, which `late` no longer asks.
     fn stopped(&self) -> bool {
-        self.going() && self.settled
+        self.going() && (self.settled || self.late)
     }
 
     /// Whether the session will still be running after this look: not one the usage limit
-    /// stops, unless work under it keeps it up meanwhile.
+    /// stops.
     fn stays(&self) -> bool {
-        self.running && (!self.stopped() || self.busy)
+        self.running && !self.stopped()
     }
 
     /// Whether an ended session may be let go but for its last screen: its ending was seen, and
@@ -206,13 +229,14 @@ pub(super) fn due(facts: &[Facts], after: Option<Duration>, cap: Option<usize>) 
         .filter(|&i| facts[i].stopped() || (facts[i].restful() && long(&facts[i])))
         .collect();
     if let Some(cap) = cap {
-        // Those the usage limit stops are going anyway: the cap is met from the rest, and from
-        // one of them that work under it keeps up, which may be for hours.
+        // Those the usage limit stops are going anyway, so they aren't counted; one of them
+        // that work under it keeps up is, for up to `WIND_DOWN`. The cap is met from the
+        // rest: the limit has the held ones.
         let staying = facts.iter().filter(|f| f.stays()).count();
         let excess = staying.saturating_sub(cap);
         let waiting = |f: &Facts| f.fresh && f.idle < FRESH;
         let mut oldest: Vec<usize> = (0..facts.len())
-            .filter(|&i| facts[i].restful() && !facts[i].stopped() && !waiting(&facts[i]))
+            .filter(|&i| facts[i].restful() && !facts[i].held && !waiting(&facts[i]))
             .collect();
         // Longest idle first; the earlier in the list among equals, so the order is stable.
         oldest.sort_by_key(|&i| (std::cmp::Reverse(facts[i].idle), i));
@@ -295,11 +319,10 @@ impl App {
                 continue;
             };
             if tv.watch.baseline.is_none()
-                && !tv.watch.scanning
                 && now.saturating_duration_since(tv.watch.started) >= settle
             {
                 match pid {
-                    Some(pid) => self.scan(i, Scan::Baseline, pid),
+                    Some(pid) => self.scan(i, Scan::Baseline, pid, now),
                     // No process behind it (a test's fake): nothing runs under it.
                     None => self.tickets[i].watch.baseline = Some(HashSet::new()),
                 }
@@ -309,20 +332,27 @@ impl App {
         if after.is_none() && cap.is_none() && self.limited.is_empty() {
             return;
         }
-        let due = due(&self.facts(now), after, cap);
+        let facts = self.facts(now);
+        let due = due(&facts, after, cap);
         for &i in &due.release {
             self.tickets[i].release_ended();
             self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         for i in due.sleep {
+            // An hour after its CLI got to the limit nothing under it is looked for: it stops
+            // whatever runs there (`WIND_DOWN`).
+            if facts[i].late && facts[i].stopped() {
+                self.put_to_sleep(i);
+                continue;
+            }
             let tv = &self.tickets[i];
             let recent =
                 tv.watch.busy.is_some_and(|at| now.saturating_duration_since(at) < recheck(after));
-            if tv.watch.scanning || recent {
+            if recent {
                 continue;
             }
             match tv.session.as_ref().and_then(|s| s.pid()) {
-                Some(pid) => self.scan(i, Scan::Check, pid),
+                Some(pid) => self.scan(i, Scan::Check, pid, now),
                 None => self.put_to_sleep(i),
             }
         }
@@ -350,23 +380,28 @@ impl App {
                 idle: now.saturating_duration_since(tv.watch.selected),
                 fresh: tv.watch.fresh,
                 held: self.held(tv),
+                late: self.limited_since(tv.t.cli).is_some_and(|at| !within(Some(at), WIND_DOWN)),
                 background: within(tv.watch.background, BACKGROUND),
-                draft: tv.watch.draft,
                 busy: within(tv.watch.busy, recheck),
             })
             .collect()
     }
 
     /// Whether session `i` is on its way to being stopped for its CLI's usage limit at `now`
-    /// (`Facts::going`): `taskman wake` isn't told that one is awake.
+    /// (`Facts::going`): `taskman wake` isn't told that one is awake. One that work under way
+    /// keeps up is, until that ends or `WIND_DOWN` has passed.
     pub(super) fn stops_at_limit(&self, i: usize, now: Instant) -> bool {
         self.facts(now).get(i).is_some_and(Facts::going)
     }
 
-    /// Looks at session `i`'s process tree on a thread, for `Msg::Scanned`.
-    pub(super) fn scan(&mut self, i: usize, kind: Scan, pid: u32) {
+    /// Looks at session `i`'s process tree on a thread, for `Msg::Scanned`: unless a look
+    /// already runs, or one failed too lately for another at `now` (`Watch::may_look`).
+    pub(super) fn scan(&mut self, i: usize, kind: Scan, pid: u32, now: Instant) {
         let tv = &mut self.tickets[i];
         let Some(launch) = tv.launch.clone() else { return };
+        if !tv.watch.may_look(now) {
+            return;
+        }
         tv.watch.scanning = true;
         let id: Id = (tv.t.repo.clone(), tv.t.key.clone());
         let failed = (id.clone(), launch.clone());
@@ -378,8 +413,8 @@ impl App {
     }
 
     /// What a look at a process tree found (`scan`). A session that has started again since, or
-    /// stopped, isn't the one looked at. A look that failed changes nothing: the session stays
-    /// awake until the next.
+    /// stopped, isn't the one looked at. A look that failed changes nothing but when the next
+    /// is (`Watch::may_look`): the session stays awake until then.
     pub(super) fn scanned(
         &mut self,
         id: &Id,
@@ -394,13 +429,18 @@ impl App {
             return;
         }
         tv.watch.scanning = false;
-        let Ok(found) = found else { return };
+        let Ok(found) = found else {
+            tv.watch.failed = Some(now);
+            return;
+        };
         match kind {
             Scan::Baseline => tv.watch.baseline = Some(found),
             Scan::Check if working(tv.watch.baseline.as_ref(), &found) => {
                 tv.watch.busy = Some(now);
             }
             Scan::Check => {
+                // Nothing under it now, whatever an earlier look found.
+                tv.watch.busy = None;
                 // Asked again now: it may have been selected, or started working, meanwhile.
                 let after = self.config.sleep_after.map(Duration::from_secs);
                 if due(&self.facts(now), after, self.config.max_awake).sleep.contains(&i) {
@@ -447,8 +487,8 @@ mod tests {
             idle: Duration::from_secs(mins * 60),
             fresh: false,
             held: false,
+            late: false,
             background: false,
-            draft: false,
             busy: false,
         }
     }
@@ -506,10 +546,6 @@ mod tests {
         for f in not {
             assert!(sleeps(&[f], Some(HOUR), Some(1)).is_empty(), "{f:?}");
         }
-        // A draft in its prompt is the usage limit's to spare, not the time's or the cap's.
-        let draft = Facts { draft: true, ..long };
-        assert_eq!(sleeps(&[draft], Some(HOUR), None), [0]);
-        assert_eq!(sleeps(&[draft, long], None, Some(1)), [0]);
     }
 
     /// At its CLI's usage limit, a session the user hasn't asked for stops once its turn has
@@ -542,20 +578,20 @@ mod tests {
             Facts { reaping: true, ..now },
             Facts { settled: false, ..now },
             Facts { running: false, ..now },
-            // Tasks its turn left running in its CLI finish first, as the turn would have; and
-            // what the user typed into it and hasn't sent isn't lost to the limit.
+            // Work under way finishes first, as the turn would have: tasks its turn left
+            // running in its CLI, and what a look found running under it.
             Facts { background: true, ..now },
-            Facts { draft: true, ..now },
+            Facts { busy: true, ..now },
         ];
         for f in not {
             assert!(sleeps(&[held(f)], None, None).is_empty(), "{f:?}");
             assert!(sleeps(&[held(f)], Some(HOUR), Some(1)).is_empty(), "{f:?}");
         }
         // On its way out from the turn's end, before it has settled: what `taskman wake` goes
-        // by. Not one that waits for its tasks, has a draft, or isn't held.
+        // by. Not one that work under way keeps up, or that isn't held.
         assert!(held(Facts { settled: false, ..now }).going() && held(now).going());
         assert!(!held(Facts { background: true, ..now }).going());
-        assert!(!held(Facts { draft: true, ..now }).going());
+        assert!(!held(Facts { busy: true, ..now }).going());
         assert!(!now.going() && !held(Facts { state: Working, ..now }).going());
         // With the time and the cap it's one list, each session once. The cap is met from the
         // sessions the limit leaves, by how long they've been unselected: three stay, so a cap
@@ -566,19 +602,64 @@ mod tests {
         assert_eq!(sleeps(&s, None, Some(3)), [0, 3]);
         assert_eq!(sleeps(&s, None, Some(2)), [0, 2, 3]);
         assert_eq!(sleeps(&s, None, Some(1)), [0, 2, 3, 4]);
-        // One the limit stops that work under it keeps up is still running, for hours perhaps:
-        // the cap counts it, and takes one more from the rest. It stays on the list, to be
-        // looked at again.
+        // One the limit would stop that work under it keeps up is still running, for up to an
+        // hour: the cap counts it, and takes one more from the rest, never the held one.
         let busy = |f: Facts| Facts { busy: true, ..held(f) };
         let s = [busy(idle_for(90)), idle_for(5), idle_for(40)];
-        assert_eq!(sleeps(&s, None, Some(2)), [0, 2]);
-        assert_eq!(sleeps(&s, None, Some(3)), [0]);
+        assert_eq!(sleeps(&s, None, Some(2)), [2]);
+        assert!(sleeps(&s, None, Some(3)).is_empty());
         let s = [held(idle_for(90)), idle_for(5), idle_for(40)];
         assert_eq!(sleeps(&s, None, Some(2)), [0], "one that's going isn't counted");
         // An ended session is let go of by the time alone, held or not.
         let ended = held(ended_for(600));
         assert_eq!(due(&[ended], None, None), Due::default());
         assert_eq!(due(&[ended], Some(HOUR), None), Due { sleep: vec![], release: vec![0] });
+    }
+
+    /// Work under way keeps a held session up for an hour from the limit and no longer
+    /// (`WIND_DOWN`): after it the session stops when its turn ends, whatever its CLI lists and
+    /// whatever runs under it, settled or not. A turn that runs still finishes, and what the
+    /// limit doesn't hold isn't touched.
+    #[test]
+    fn an_hour_after_the_limit_work_under_way_no_longer_keeps_a_session_up() {
+        let late = |f: Facts| Facts { held: true, late: true, ..f };
+        let now = idle_for(0);
+        let s = [
+            late(Facts { background: true, ..now }),
+            late(Facts { busy: true, ..now }),
+            late(Facts { background: true, busy: true, agent: true, selected: true, ..now }),
+            // Its process tree was never told (no `ps`): it isn't left up for good.
+            late(Facts { settled: false, ..now }),
+            late(Facts { state: Working, busy: true, ..now }),
+            late(Facts { state: Needs, ..now }),
+            late(Facts { away: true, ..now }),
+            late(Facts { reaping: true, ..now }),
+            // The user asked for it, or it's another CLI's: not held, so not late.
+            Facts { background: true, ..now },
+            Facts { busy: true, ..now },
+        ];
+        assert_eq!(sleeps(&s, None, None), [0, 1, 2, 3]);
+        assert!(s[..4].iter().all(|f| f.going() && !f.stays()));
+        assert!(s[4..].iter().all(|f| !f.going()));
+        // The cap no longer counts one that's going: of the two left, none goes for a cap of two.
+        let s = [late(Facts { busy: true, ..idle_for(90) }), idle_for(5), idle_for(40)];
+        assert_eq!(sleeps(&s, None, Some(2)), [0]);
+    }
+
+    /// A look at a process tree that failed isn't tried again on the next tick, which with no
+    /// `ps` that works would be a thread and a command a tick for each session: the next waits a
+    /// minute. Nor is one started while another runs.
+    #[test]
+    fn a_failed_look_waits_before_the_next() {
+        let t = Instant::now();
+        let mut watch = Watch::new(t, false);
+        assert!(watch.may_look(t));
+        watch.scanning = true;
+        assert!(!watch.may_look(t + HOUR));
+        watch.scanning = false;
+        watch.failed = Some(t);
+        assert!(!watch.may_look(t) && !watch.may_look(t + Duration::from_secs(59)));
+        assert!(watch.may_look(t + Duration::from_secs(60)));
     }
 
     #[test]

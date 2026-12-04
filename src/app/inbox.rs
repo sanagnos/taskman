@@ -83,8 +83,10 @@ impl App {
         // The limits first, by the readings the poll before this took: what's answered here
         // goes by them (a wake is refused at a limit, an added session is said to wait), as do
         // the starts and the stops that follow in the tick. They change with a reading, here,
-        // or with a setting (`submit_general`), so nothing goes by a limit that has gone.
-        self.limit_tick(util::now());
+        // or with a setting (`submit_general`), so nothing goes by a limit that has gone. What
+        // the look has to say is raised last, or a request answered in the same pass would
+        // take its place in the footer: a limit reached is said once.
+        let limits_said = self.limit_look(util::now());
         let now = Instant::now();
         // A write that failed is tried again on the next pass.
         if heartbeat_due(self.heartbeat_at, now) && add::heartbeat() {
@@ -131,6 +133,7 @@ impl App {
         if !toasts.is_empty() {
             self.toast(toasts.join(" · "));
         }
+        self.say_limits(limits_said);
     }
 
     /// Starts on what `taskman close` asked for. The tickets it depends on get a fresh PR lookup

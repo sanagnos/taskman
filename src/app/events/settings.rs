@@ -501,8 +501,9 @@ fn a_limit_that_is_not_one_is_said_at_start_and_read_as_not_set() {
     assert!(said.starts_with("Limits in "), "{said}");
     assert!(
         said.ends_with(
-            "config.json not valid, so not in force · set them in Settings (ctrl+a ,): \
-             claude_limit_percent, codex_limit_percent, claude_cap_usd, claude_cap_day"
+            "config.json not valid, so not in force · fix them in the file, or save Settings \
+             (ctrl+a ,) → General to drop them: claude_limit_percent, codex_limit_percent, \
+             claude_cap_usd, claude_cap_day"
         ),
         "{said}"
     );

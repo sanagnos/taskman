@@ -11,7 +11,6 @@ use crate::store::{self, Ticket};
 use crate::tracker::{Access, Issue};
 use crate::worktree;
 use crate::{keys, resume, untrusted, util};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -269,30 +268,6 @@ impl TicketView {
         }
     }
 
-    /// A key or a paste the user sent to its running session. Text leaves a draft in the CLI's
-    /// prompt until Enter sends it or ctrl+c clears it, which is all taskman can tell of the
-    /// prompt: what was typed and then deleted still counts, as stopping a session over a draft
-    /// loses it and leaving one up costs no usage. Not what's typed at a question, which
-    /// answers it.
-    pub(super) fn typed(&mut self, key: Option<&KeyEvent>) {
-        let asked = self.status.state == AgentState::Needs;
-        let plain = |m: KeyModifiers| !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match key {
-            // A paste.
-            None => self.watch.draft |= !asked,
-            Some(k) if k.code == KeyCode::Enter && k.modifiers.is_empty() => {
-                self.watch.draft = false;
-            }
-            Some(k) if k.code == KeyCode::Char('c') && k.modifiers == KeyModifiers::CONTROL => {
-                self.watch.draft = false;
-            }
-            Some(k) if matches!(k.code, KeyCode::Char(_)) && plain(k.modifiers) => {
-                self.watch.draft |= !asked;
-            }
-            Some(_) => {}
-        }
-    }
-
     /// Whether its session is down and the user hasn't asked for that: not started yet or asleep.
     pub(super) fn dormant(&self) -> bool {
         self.session.is_none() && (self.status.state == AgentState::NotStarted || self.asleep)
@@ -450,13 +425,10 @@ impl TicketView {
             self.status.waiting_since =
                 (state == AgentState::Needs).then(|| if rec.ts > 0 { rec.ts } else { util::now() });
         }
-        // Tasks its CLI left running in the background as the turn ended: counted from the
-        // first hook that says so, and over with the first that doesn't, as a new turn's start
-        // is, or the end of one with none left.
-        self.watch.background = match rec.background {
-            Some(tasks) if tasks > 0 => self.watch.background.or_else(|| Some(Instant::now())),
-            _ => None,
-        };
+        // Tasks its CLI left running in the background as a turn ended, which every hook's
+        // record repeats until a turn ends with none (`hook::background`): counted from the
+        // last record that says so, so the time runs only once no hook comes.
+        self.watch.background = rec.background.filter(|tasks| *tasks > 0).map(|_| Instant::now());
         self.status.permission = rec.permission();
         self.status.tool = rec.tool;
         self.status.input = rec.input;

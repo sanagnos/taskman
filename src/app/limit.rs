@@ -5,15 +5,17 @@
 //! so which limit is in use, so the three can't disagree.
 //!
 //! At a CLI's limit (`App::at_limit`) its sessions stop once their turns end, through the sleep
-//! path (`sleep::Facts::held`), and none starts (`App::start_session`), but for a session the user
-//! asked for since (`App::ask_for`, `TicketView::asked`): see "A limit on usage" in
-//! docs/design.md.
+//! path (`sleep::Facts::held`), with work under way given an hour from when the limit was reached
+//! (`sleep::WIND_DOWN`), and none starts (`App::start_session`), but for a session the user asked
+//! for since (`App::ask_for`, `TicketView::asked`): see "A limit on usage" in docs/design.md.
 
 use super::settings::{dollars_text, percent_label};
+use super::toasts::Level;
 use super::{App, TicketView};
 use crate::store::{self, Cli};
 use crate::{keys, limits};
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 /// What a limit on a CLI's usage is counted in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,12 +69,14 @@ impl App {
     /// to be free (`App::unsaid`), from the first tick on: a limit the user believes is set and
     /// isn't must not go by unseen under another notice of the start, whichever is raised
     /// first. What to do comes before the keys, so a narrow footer cuts their names and not
-    /// that.
+    /// that: fix the file, or save General, which drops them. Not "set them in Settings": a
+    /// login that reports limits has no row there for a cap in dollars.
     pub fn say_odd_limits(&mut self) {
         let odd = self.config.odd_limits();
         if !odd.is_empty() {
             self.unsaid = Some(format!(
-                "Limits in {} not valid, so not in force · set them in Settings ({} ,): {}",
+                "Limits in {} not valid, so not in force · fix them in the file, or save Settings \
+                 ({} ,) → General to drop them: {}",
                 store::tilde(&store::config_path()),
                 keys::prefix(),
                 odd.join(", ")
@@ -118,7 +122,13 @@ impl App {
 
     /// Whether `cli` was at its limit when last looked (`limit_tick`).
     pub fn limited(&self, cli: Cli) -> bool {
-        self.limited.contains(&cli)
+        self.limited_since(cli).is_some()
+    }
+
+    /// When `cli` got to the limit it's at, as this run saw it: what the hour that work under
+    /// way is given counts from (`sleep::WIND_DOWN`).
+    pub(super) fn limited_since(&self, cli: Cli) -> Option<Instant> {
+        self.limited.iter().find(|(c, _)| *c == cli).map(|(_, at)| *at)
     }
 
     /// Whether `tv`'s session is held by its CLI's limit: at the limit, only a session the user
@@ -143,11 +153,25 @@ impl App {
         )
     }
 
-    /// Called each tick, at `now`: looks at which CLIs are at their limit, and says so once as
-    /// each gets there and as each comes back under. What then stops and what doesn't start go
-    /// by `limited`, so they change only here, with the toast: one for all that got there in
-    /// this look, as a second would take the first's place.
+    /// Looks at which CLIs are at their limit at `now`, and says so once as each gets there
+    /// and as each comes back under (`limit_look`, `say_limits`). What then stops and what
+    /// doesn't start go by `limited`, so they change only in a look.
     pub(super) fn limit_tick(&mut self, now: i64) {
+        let said = self.limit_look(now);
+        self.say_limits(said);
+    }
+
+    /// Raises what a look at the limits had to say (`limit_look`), in its order.
+    pub(super) fn say_limits(&mut self, said: Vec<(Level, String)>) {
+        for (level, msg) in said {
+            self.toast_at(level, msg);
+        }
+    }
+
+    /// The look itself: sets `limited`, and returns the toasts for the caller to raise once
+    /// nothing it does next would take their place (`take_inbox`). One for all that got there
+    /// in this look, as a second would take the first's place.
+    pub(super) fn limit_look(&mut self, now: i64) -> Vec<(Level, String)> {
         let (mut reached, mut lifted) = (Vec::new(), Vec::new());
         for cli in Cli::ALL {
             let (at, was) = (self.at_limit(cli, now), self.limited(cli));
@@ -156,10 +180,12 @@ impl App {
             }
             self.dirty.store(true, Ordering::Relaxed);
             if at {
-                self.limited.push(cli);
+                // From here its sessions' work under way has `sleep::WIND_DOWN`: one clock for
+                // this time at the limit, which nothing but coming back under it ends.
+                self.limited.push((cli, Instant::now()));
                 reached.push(cli);
             } else {
-                self.limited.retain(|c| *c != cli);
+                self.limited.retain(|(c, _)| *c != cli);
                 // What the user asked for was for that time at the limit: the next starts anew.
                 for tv in self.tickets.iter_mut().filter(|tv| tv.t.cli == cli) {
                     tv.asked = false;
@@ -168,6 +194,7 @@ impl App {
             }
         }
         let names = |clis: &[Cli]| clis.iter().map(|c| c.label()).collect::<Vec<_>>().join(" and ");
+        let mut out = Vec::new();
         if !lifted.is_empty() {
             // Its last reading still says it's there: an old one with no reset time, which
             // holds nothing any more (`limits::Facts::week_held`). Not "under": that isn't known.
@@ -190,18 +217,21 @@ impl App {
                     names(&old)
                 ));
             }
-            self.toast(format!("{} · stopped sessions start when selected", said.join(" · ")));
+            let said = format!("{} · stopped sessions start when selected", said.join(" · "));
+            out.push((Level::Info, said));
         }
         if !reached.is_empty() {
             let limits: Vec<String> = reached.iter().map(|cli| self.limit_said(*cli)).collect();
-            self.warn(format!(
+            let said = format!(
                 "{} limit{} reached ({}): sessions stop after their turn · Enter in one to carry \
                  on",
                 names(&reached),
                 if reached.len() == 1 { "" } else { "s" },
                 limits.join(", ")
-            ));
+            );
+            out.push((Level::Warn, said));
         }
+        out
     }
 
     /// The user asked for ticket `i`'s session: typed into it, started it with Enter or the
@@ -211,7 +241,7 @@ impl App {
     /// before the limit is reached stops with the rest. What an agent does asks for nothing.
     pub(super) fn ask_for(&mut self, i: usize) {
         if let Some(tv) = self.tickets.get_mut(i)
-            && self.limited.contains(&tv.t.cli)
+            && self.limited.iter().any(|(cli, _)| *cli == tv.t.cli)
         {
             tv.asked = true;
         }

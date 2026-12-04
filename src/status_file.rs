@@ -68,8 +68,9 @@ pub enum Reason {
 pub struct Record {
     /// How many tasks the CLI said it still ran in the background as its turn ended
     /// (`Cli::background_tasks`): subagents and the like, which have no process under it, so
-    /// the session isn't put to sleep under them (`app::sleep`). Written only when there are
-    /// some, for "done"; a release from before it reads the record as one without it.
+    /// the session isn't put to sleep under them (`app::sleep`). Only a turn's end sets or
+    /// clears it, and every record until the next one repeats it (`hook::background`); written
+    /// only when there are some. A release from before it reads the record as one without it.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub background: Option<u32>,
     /// What a permission prompt asks to run: the tool's command, path or input, as the CLI's

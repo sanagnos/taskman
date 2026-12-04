@@ -341,23 +341,6 @@ fn a_session_whose_worktree_is_gone_does_not_start_and_enter_makes_it_again() {
     assert_eq!(app.tickets[i].status.state, AgentState::NotStarted);
 }
 
-/// Adds ticket ENG-5 to project web (`web_project`), waits for its worktree, and removes it by
-/// hand, locked first when `locked`. Returns the ticket, the main checkout and the worktree.
-fn gone_worktree(app: &mut App, locked: bool) -> (usize, std::path::PathBuf, std::path::PathBuf) {
-    let (p, repo) = web_project(app);
-    let added = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, true);
-    assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
-    settle(app);
-    let folder = app.tickets[app.sel].t.cwd.clone();
-    assert_ne!(folder, repo);
-    if locked {
-        sh(&repo, &format!("git worktree lock '{}'", folder.display()));
-    }
-    // git still lists it, by its real path rather than the symlinked one.
-    std::fs::remove_dir_all(&folder).unwrap();
-    (app.sel, repo, folder)
-}
-
 /// A gone worktree git keeps locked isn't made again: the pane says how to unlock it, and
 /// `ctrl+a M` runs the session in the main checkout instead.
 #[test]
@@ -662,8 +645,6 @@ fn a_ticket_running_outside_does_not_stop_an_agent_starting_the_others() {
 }
 
 // ---- a conversation Claude runs in the background -------------------------------------------
-
-const BACKGROUND: &str = "That session is running in the background (a1b2c3d4). Run `claude attach a1b2c3d4` to open it, or `claude stop a1b2c3d4` first to resume it here.";
 
 fn ended_with(app: &mut App, screen: &str) -> usize {
     attach_ended(app, "ENG-52", screen, 1);

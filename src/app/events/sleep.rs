@@ -276,17 +276,24 @@ fn an_ended_session_lets_go_of_its_history_but_keeps_its_last_screen() {
     assert!(tv.last_screen.is_none() && tv.end.is_none());
 }
 
-/// A bug that panics a look at the process tree still ends it: it decides nothing, and the next
-/// tick can look again.
+/// A bug that panics a look at the process tree still ends it: it decides nothing, and a later
+/// tick can look again. Not the next: a look that failed, as on a machine with no `ps` that lists
+/// processes, isn't tried again for a minute, where each answer would otherwise start the next.
 #[test]
 fn a_look_that_panics_ends_and_decides_nothing() {
     let mut app = running(AgentState::Idle);
     panicking(&mut app);
-    let i = index(&app, "ENG-53");
-    app.scan(i, Scan::Check, std::process::id());
+    let (i, now) = (index(&app, "ENG-53"), Instant::now());
+    app.scan(i, Scan::Check, std::process::id(), now);
     assert!(app.tickets[i].watch.scanning);
     settle_until(&mut app, |app| !app.tickets[i].watch.scanning);
     assert!(app.tickets[i].session.is_some() && !asleep(&app, "ENG-53"));
+    let failed = app.tickets[i].watch.failed.expect("the failure wasn't noted");
+    app.scan(i, Scan::Check, std::process::id(), failed + Duration::from_secs(59));
+    assert!(!app.tickets[i].watch.scanning, "looked again at once");
+    app.scan(i, Scan::Baseline, std::process::id(), failed + Duration::from_secs(60));
+    assert!(app.tickets[i].watch.scanning);
+    settle_until(&mut app, |app| !app.tickets[i].watch.scanning);
 }
 
 /// Past the cap, a ticket that started a new conversation (one an agent just added) waits for its

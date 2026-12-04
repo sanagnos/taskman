@@ -248,9 +248,10 @@ pub struct App {
     /// run whatever becomes of the session, as `limits` is, and found again from the listed
     /// sessions' records at the next: the saved ledger would say it of sessions long closed.
     pub cost_seen: bool,
-    /// The CLIs whose usage was at the limit the user set when last looked (`limit_tick`): their
-    /// sessions stop once their turns end, and none starts unasked (`held`).
-    pub(crate) limited: Vec<store::Cli>,
+    /// The CLIs whose usage was at the limit the user set when last looked (`limit_tick`), each
+    /// with when it got there: their sessions stop once their turns end, work under way an hour
+    /// after that at most (`sleep::WIND_DOWN`), and none starts unasked (`held`).
+    pub(crate) limited: Vec<(store::Cli, Instant)>,
     /// A notice that waits for the footer to be free, where a toast raised now would be
     /// replaced by the next or dropped under an error: shown once nothing else is, and then
     /// until a key (`expire_toast`).
@@ -667,12 +668,15 @@ impl App {
 
     /// The footer's usage line at `now`, in `room` columns: each CLI's limits, or for a login
     /// with none and a cap set, the estimate of its spend; a number at the limit the user set
-    /// says so (`limits::Facts::line_with`).
+    /// says so (`limits::Facts::line_with`). Not one the limit no longer goes by, a reading with
+    /// no reset time past its hour (`limits::Facts::week_held`): the mark would say sessions
+    /// are held when none is.
     pub fn usage_line(&self, now: i64, room: usize) -> Option<String> {
         let selected = self.selected().map(|tv| tv.t.cli);
         let estimate = self.estimate(now);
-        self.limits
-            .line_with(now, room, selected, estimate.as_ref(), &|cli| self.percent_limit(cli))
+        let limit =
+            |cli| self.percent_limit(cli).filter(|_| self.limits.week_held(cli, now).is_some());
+        self.limits.line_with(now, room, selected, estimate.as_ref(), &limit)
     }
 
     /// Toasts a failed save, and keeps toasting it until a save works: later toasts would hide a

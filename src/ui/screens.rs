@@ -1731,7 +1731,7 @@ fn at_the_limit_app() -> crate::app::App {
         Reading { at: now - 60, cli: "Claude".into(), windows: vec![week], ..Default::default() };
     app.limits.fold(&reading, now);
     Cli::Claude.set_limit(&mut app.config, Some(80));
-    app.limited = vec![Cli::Claude];
+    app.limited = vec![(Cli::Claude, std::time::Instant::now())];
     app
 }
 
