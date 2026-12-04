@@ -23,6 +23,7 @@ mod forms;
 mod help;
 mod inbox;
 mod input;
+mod limit;
 mod mouse;
 mod poll;
 mod projects;

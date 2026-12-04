@@ -106,7 +106,7 @@ fn settings_take_a_limit_in_dollars_and_the_day_it_resets() {
     general(&mut app);
     assert_eq!(
         (field(&app, "Claude limit"), hint(&app, "Claude limit").as_str()),
-        ("".into(), "$ a month")
+        ("".into(), "$ a month; sessions stop at the limit")
     );
     // With no limit set, its row is all there is.
     assert!(!has_row(&app, "Resets on day") && !has_row(&app, "Spent so far"));
@@ -206,7 +206,7 @@ fn settings_take_a_limit_as_a_percent_of_the_week() {
     app.poll_status();
     general(&mut app);
     assert_eq!(field(&app, "Claude limit"), "no limit");
-    assert_eq!(hint(&app, "Claude limit"), "now 41%");
+    assert_eq!(hint(&app, "Claude limit"), "now 41%; sessions stop at the limit");
     assert!(!has_row(&app, "Resets on day") && !has_row(&app, "Spent so far"));
     assert_eq!(field(&app, "Monthly cap"), "keep $500");
     assert_eq!(hint(&app, "Monthly cap"), "used when a login reports no limits");
@@ -275,7 +275,7 @@ fn a_limits_unit_follows_what_the_login_reports() {
         (row.is_text(), row.hint.clone())
     };
     let percent = |hint: &str| (false, hint.to_string());
-    let dollars = (true, "$ a month".to_string());
+    let dollars = (true, "$ a month; sessions stop at the limit".to_string());
     let mut app = acme_app();
     // Nothing known yet, as on a fresh install.
     assert_eq!(row(&mut app), percent("no reading yet"));
@@ -310,11 +310,11 @@ fn a_limits_unit_follows_what_the_login_reports() {
     next.load_spend();
     assert_eq!(row(&mut next), percent("no reading yet"));
     next.poll_status();
-    assert_eq!(row(&mut next), (true, "$ a month".to_string()));
+    assert_eq!(row(&mut next), (true, "$ a month; sessions stop at the limit".to_string()));
     // Limits reported: a percent from then on, the cap kept but not in use.
     reads(&app, "ENG-52", Cli::Claude, 41.0, 60);
     app.poll_status();
-    assert_eq!(row(&mut app), percent("now 41%"));
+    assert_eq!(row(&mut app), percent("now 41%; sessions stop at the limit"));
     assert!(!has_row(&app, "Resets on day") && !has_row(&app, "Spent so far"));
     assert_eq!(field(&app, "Monthly cap"), "keep $500");
     assert_eq!(usage(&app).unwrap(), "Claude: 41%");
@@ -323,7 +323,7 @@ fn a_limits_unit_follows_what_the_login_reports() {
     // with no response yet, leaves a percent with no reading, never dollars or the estimate.
     let mut app = acme_app();
     cap(&mut app, 500.0);
-    assert_eq!(row(&mut app), (true, "$ a month".to_string()));
+    assert_eq!(row(&mut app), (true, "$ a month; sessions stop at the limit".to_string()));
     let now = crate::util::now();
     let week = crate::limits::Window { minutes: 10080, resets_at: Some(now - 3600), used: 62.0 };
     let reading = crate::limits::Reading {
@@ -398,7 +398,7 @@ fn a_limit_row_in_dollars_keeps_its_form_while_settings_is_open() {
     // Opened again, it's the percent the login counts in, with the cap kept under it.
     general(&mut app);
     assert!(!typed(&app));
-    assert_eq!(hint(&app, "Claude limit"), "now 41%");
+    assert_eq!(hint(&app, "Claude limit"), "now 41%; sessions stop at the limit");
     assert_eq!(field(&app, "Monthly cap"), "keep $500");
 }
 
@@ -518,7 +518,7 @@ fn settings_have_a_limit_row_for_each_cli_in_use() {
     };
     app.limits.fold(&reading, now);
     assert_eq!(rows(&mut app), ["Claude limit", "Codex limit"]);
-    assert_eq!(hint(&app, "Codex limit"), "now 14%");
+    assert_eq!(hint(&app, "Codex limit"), "now 14%; sessions stop at the limit");
     // With no session at all, the CLI new sessions start in.
     let mut app = acme_app();
     app.tickets.clear();

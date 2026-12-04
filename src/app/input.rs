@@ -374,6 +374,13 @@ impl App {
         if self.scroll_key(&key) {
             return;
         }
+        // A key for the selected session is the user asking for it: typing into one that runs,
+        // or Enter on one that's down, which starts it. At its CLI's usage limit that's what
+        // keeps it up, or lets it start (`ask_for`).
+        let runs = self.tickets[self.sel].session.as_ref().is_some_and(|s| !s.exited());
+        if runs || key.code == KeyCode::Enter {
+            self.ask_for(self.sel);
+        }
         let tv = &mut self.tickets[self.sel];
         if let Some(s) = tv.session.as_ref().filter(|s| !s.exited()) {
             tv.status.key(tv.t.cli, &key, || s.screen_count("Interrupted"));
@@ -705,8 +712,13 @@ impl App {
             Mode::Form(form) => paste_into(form, text),
             Mode::Settings(s) if s.editing => paste_into(&mut s.form, text),
             Mode::Normal if !self.prefix => {
-                // Like a key, a paste ends the selection.
+                // Like a key, a paste ends the selection, and is the user asking for the
+                // running session it goes to (`ask_for`).
                 self.selection = None;
+                let session = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref());
+                if session.is_some_and(|s| !s.exited()) {
+                    self.ask_for(self.sel);
+                }
                 if let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) {
                     s.reset_scroll();
                     if !s.paste(text) {

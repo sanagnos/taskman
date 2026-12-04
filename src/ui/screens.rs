@@ -1719,6 +1719,34 @@ fn footer_usage_limits_of_both_clis_at_160_columns() {
     assert_snapshot!(screen);
 }
 
+/// A session stopped at its CLI's usage limit, selected: the pane says why and how to carry on,
+/// the sidebar shows it asleep, and the footer marks the week that reached the limit.
+#[test]
+fn session_stopped_at_the_usage_limit_at_160_columns() {
+    use crate::limits::{Reading, Window};
+    use crate::store::Cli;
+    let mut app = acme_app();
+    let now = crate::util::now();
+    let resets_at = Some(now + 2 * 86400 + 4 * 3600 + 1800);
+    let week = Window { minutes: 10080, resets_at, used: 83.0 };
+    let reading =
+        Reading { at: now - 60, cli: "Claude".into(), windows: vec![week], ..Default::default() };
+    app.limits.fold(&reading, now);
+    Cli::Claude.set_limit(&mut app.config, Some(80));
+    app.limited = vec![Cli::Claude];
+    let sel = app.sel;
+    app.tickets[sel].asleep = true;
+    let screen = draw(&mut app, 160, 40);
+    assert!(
+        footer(&screen).contains("   Claude: 83% (limit 80%, resets in 2d 4h)   ▲"),
+        "{screen}"
+    );
+    for want in ["Claude limit reached: 80% of the week", "Press Enter to start it anyway."] {
+        assert!(screen.contains(want), "{want:?} not shown:\n{screen}");
+    }
+    assert_snapshot!(screen);
+}
+
 /// `app` with a cap of $500 a month on what Claude sessions cost and `dollars` of it spent, as a
 /// session's record says: the reset two weeks off, so it draws the same on any day. A response's
 /// cost was seen, so the cap is in use unless the login reports limits too.

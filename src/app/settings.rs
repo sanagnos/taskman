@@ -74,11 +74,14 @@ const REMOVE: &str = "remove";
 /// What a limit row says when no limit is set, as "Keep awake at most" does.
 const NO_LIMIT: &str = "no limit";
 
+/// What happens at a limit, under its row: the rest is in the guide.
+const AT_LIMIT: &str = "sessions stop at the limit";
+
 /// The steps a limit's row offers, in percent of the week's limit; None for no limit.
 const PERCENTS: [Option<u8>; 7] =
     [None, Some(50), Some(60), Some(70), Some(80), Some(90), Some(95)];
 
-fn percent_label(percent: Option<u8>) -> String {
+pub(super) fn percent_label(percent: Option<u8>) -> String {
     percent.map_or_else(|| NO_LIMIT.into(), |p| format!("{p}% of the week"))
 }
 
@@ -108,7 +111,7 @@ fn not_amount(field: &str, why: spend::NotAmount, otherwise: &str) -> String {
 
 /// An amount in dollars as the General form's rows show it: with the `$` one may be typed with,
 /// and whole dollars without the cents.
-fn dollars_text(micros: u64) -> String {
+pub(super) fn dollars_text(micros: u64) -> String {
     let text = spend::in_dollars(micros);
     format!("${}", text.strip_suffix(".00").unwrap_or(&text))
 }
@@ -381,8 +384,9 @@ impl App {
             match unit {
                 Unit::Percent => {
                     let limit = cli.limit(&self.config);
+                    // With no reading there's nothing to stop by, so nothing is promised.
                     let used = match self.limits.week(cli, now) {
-                        Some(used) => format!("now {}%", limits::percent(used)),
+                        Some(used) => format!("now {}%; {AT_LIMIT}", limits::percent(used)),
                         None => limits::NO_READING.into(),
                     };
                     fields.push(Field::choice(
@@ -406,7 +410,8 @@ impl App {
                 Unit::Dollars => {
                     let cap = self.config.claude_cap();
                     let text = cap.map(dollars_text).unwrap_or_default();
-                    fields.push(Field::text(cli.limit_label(), text, "$ a month"));
+                    let hint = format!("$ a month; {AT_LIMIT}");
+                    fields.push(Field::text(cli.limit_label(), text, hint));
                     // What only a limit that's set needs.
                     if cap.is_some() {
                         fields.push(Field::text(

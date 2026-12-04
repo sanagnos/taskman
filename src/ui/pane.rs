@@ -264,6 +264,30 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
+    // Down for its CLI's usage limit: nothing starts it but the user, here. The limit is named,
+    // so one set long ago, or in the other unit, is known for what stopped it.
+    if app.waits_at_limit(tv) {
+        let cli = tv.t.cli.label();
+        let text = vec![
+            Line::from(""),
+            Line::from(format!("{cli} limit reached: {}", app.limit_said(tv.t.cli)).bold()),
+            Line::from(""),
+            Line::from(format!(
+                "{}'s session is stopped until {cli} is under your limit again.",
+                tv.t.display()
+            )),
+            Line::from("Press Enter to start it anyway."),
+            Line::from(Span::styled(
+                format!("The limit is in Settings ({} ,), under General.", prefix()),
+                dim(),
+            )),
+        ];
+        f.render_widget(
+            Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+            margins(area),
+        );
+        return;
+    }
     if let Some(parser) = tv.screen() {
         draw_session(f, app, tv, parser, area);
         return;

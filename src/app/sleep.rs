@@ -1,8 +1,11 @@
 //! Sleeping sessions: a session nobody has looked at for a while is stopped to free the memory of
 //! its CLI and its MCP servers, and starts again, on the same conversation, when it's selected.
-//! The decisions are pure functions (`due`, `Facts`) so they're tested without a session; the rest
-//! looks at a session's process tree off the UI thread, since its hooks don't report background
-//! work, and stops it through `TicketView::sleep`. See "Sleeping sessions" in docs/design.md.
+//! A third reason beside the time and the cap: at the usage limit the user set for its CLI, every
+//! session of it the user hasn't asked for stops once its turn has ended (`Facts::held`), agents
+//! and the selected one too. The decisions are pure functions (`due`, `Facts`) so they're tested
+//! without a session; the rest looks at a session's process tree off the UI thread, since its
+//! hooks don't report background work, and stops it through `TicketView::sleep`. See "Sleeping
+//! sessions" in docs/design.md.
 
 use super::sync::Msg;
 use super::{AgentState, App, Id};
@@ -76,7 +79,8 @@ pub(super) struct Facts {
     pub state: AgentState,
     /// It has a CLI that hasn't ended.
     pub running: bool,
-    /// Agents stay awake: see "Sleeping sessions" in docs/design.md.
+    /// Agents stay awake, but at their CLI's usage limit (`held`): see "Sleeping sessions" in
+    /// docs/design.md.
     pub agent: bool,
     pub selected: bool,
     /// In another terminal, or being handed there.
@@ -93,20 +97,35 @@ pub(super) struct Facts {
     pub idle: Duration,
     /// It waits for an agent's first message, with no turn since (`Watch::fresh`).
     pub fresh: bool,
+    /// Its CLI's usage is at the limit the user set, and the user hasn't asked for this session
+    /// since (`App::held`): it stops once its turn has ended, whatever else it is.
+    pub held: bool,
 }
 
 impl Facts {
-    /// Whether the session may sleep as far as it itself goes, however long it's been idle: it
-    /// waits on you or on nothing, and nothing else depends on it. Never one that's working,
-    /// needs you, is handed off or still being reaped.
-    fn restful(&self) -> bool {
+    /// Whether the session's turn has ended, with nothing of its own in the way of stopping it:
+    /// it waits on you or on nothing. Never one that's working, needs you, is handed off, still
+    /// being reaped, or too new for its process tree to be told from work under it.
+    fn quiet(&self) -> bool {
         self.running
             && self.settled
-            && !self.agent
-            && !self.selected
             && !self.away
             && !self.reaping
             && matches!(self.state, AgentState::Idle | AgentState::Done)
+    }
+
+    /// Whether the session may sleep as far as it itself goes, however long it's been idle: its
+    /// turn has ended (`quiet`), and nothing else depends on it, as it does on an agent or the
+    /// one in front of you.
+    fn restful(&self) -> bool {
+        self.quiet() && !self.agent && !self.selected
+    }
+
+    /// Whether the session stops for its CLI's usage limit: held, its turn ended. An agent and
+    /// the selected one too, at once and whatever the grace: the limit is for a machine left to
+    /// itself, with any session selected, and what's spared is only what the user asked for.
+    fn stopped(&self) -> bool {
+        self.held && self.quiet()
     }
 
     /// Whether an ended session may be let go but for its last screen: its ending was seen, and
@@ -125,20 +144,25 @@ pub(super) struct Due {
     pub release: Vec<usize>,
 }
 
-/// The sessions to put to sleep: the restful ones unselected for `after`, and, past `cap`
-/// sessions running, the longest-unselected restful ones until it's met, leaving out a fresh one
-/// for `FRESH` after it started or was last selected. And the ended ones to let go of, once seen
-/// and then unselected for `after`.
+/// The sessions to put to sleep: the restful ones unselected for `after`; past `cap` sessions
+/// running, the longest-unselected restful ones until it's met, leaving out a fresh one for
+/// `FRESH` after it started or was last selected; and those stopped for their CLI's usage limit
+/// (`Facts::stopped`). And the ended ones to let go of, once seen and then unselected for
+/// `after`.
 pub(super) fn due(facts: &[Facts], after: Option<Duration>, cap: Option<usize>) -> Due {
     let long = |f: &Facts| after.is_some_and(|a| f.idle >= a);
     let release = (0..facts.len()).filter(|&i| facts[i].spent() && long(&facts[i])).collect();
-    let mut out: Vec<usize> =
-        (0..facts.len()).filter(|&i| facts[i].restful() && long(&facts[i])).collect();
+    let mut out: Vec<usize> = (0..facts.len())
+        .filter(|&i| facts[i].stopped() || (facts[i].restful() && long(&facts[i])))
+        .collect();
     if let Some(cap) = cap {
-        let excess = facts.iter().filter(|f| f.running).count().saturating_sub(cap);
+        // Those the usage limit stops are going anyway: the cap is met from the rest.
+        let staying = facts.iter().filter(|f| f.running && !f.stopped()).count();
+        let excess = staying.saturating_sub(cap);
         let waiting = |f: &Facts| f.fresh && f.idle < FRESH;
-        let mut oldest: Vec<usize> =
-            (0..facts.len()).filter(|&i| facts[i].restful() && !waiting(&facts[i])).collect();
+        let mut oldest: Vec<usize> = (0..facts.len())
+            .filter(|&i| facts[i].restful() && !facts[i].stopped() && !waiting(&facts[i]))
+            .collect();
         // Longest idle first; the earlier in the list among equals, so the order is stable.
         oldest.sort_by_key(|&i| (std::cmp::Reverse(facts[i].idle), i));
         out.extend(oldest.into_iter().take(excess));
@@ -208,7 +232,8 @@ impl App {
         }
         let after = self.config.sleep_after.map(Duration::from_secs);
         let cap = self.config.max_awake;
-        if after.is_none() && cap.is_none() {
+        // With both settings off, only a usage limit puts a session to sleep.
+        if after.is_none() && cap.is_none() && self.limited.is_empty() {
             return;
         }
         let settle = settle(after);
@@ -264,6 +289,7 @@ impl App {
                 seen: tv.status.seen,
                 idle: now.saturating_duration_since(tv.watch.selected),
                 fresh: tv.watch.fresh,
+                held: self.held(tv),
             })
             .collect()
     }
@@ -316,7 +342,8 @@ impl App {
     }
 
     /// Stops session `i` the way a restart does (`TicketView::stop_session`), leaving it asleep:
-    /// shown so, and started again, on the same conversation, when it's selected.
+    /// shown so, and started again, on the same conversation, when it's selected, or at its
+    /// CLI's usage limit when the user asks (`App::held`).
     fn put_to_sleep(&mut self, i: usize) {
         self.tickets[i].sleep();
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -350,6 +377,7 @@ mod tests {
             seen: false,
             idle: Duration::from_secs(mins * 60),
             fresh: false,
+            held: false,
         }
     }
 
@@ -404,6 +432,56 @@ mod tests {
         for f in not {
             assert!(sleeps(&[f], Some(HOUR), Some(1)).is_empty(), "{f:?}");
         }
+    }
+
+    /// At its CLI's usage limit, a session the user hasn't asked for stops once its turn has
+    /// ended: at once, with both sleep settings off, an agent and the selected one too, and in
+    /// the cap's grace. What the sleep path leaves alone otherwise, it leaves alone here.
+    #[test]
+    fn at_the_usage_limit_every_session_whose_turn_ended_stops() {
+        let held = |f: Facts| Facts { held: true, ..f };
+        let now = idle_for(0);
+        let s = [
+            held(now),
+            held(Facts { state: Done, ..now }),
+            held(Facts { agent: true, ..now }),
+            held(Facts { selected: true, ..now }),
+            held(Facts { fresh: true, ..now }),
+            // Another CLI's, or one the user asked for: not held.
+            now,
+            Facts { agent: true, ..now },
+        ];
+        assert_eq!(sleeps(&s, None, None), [0, 1, 2, 3, 4]);
+        assert_eq!(sleeps(&s, Some(HOUR), None), [0, 1, 2, 3, 4]);
+        // A turn that's running finishes, a question waits for its answer, and nothing is
+        // stopped that's elsewhere, on its way out, ended, or too new to tell its work by.
+        let not = [
+            Facts { state: Working, ..now },
+            Facts { state: Needs, ..now },
+            Facts { state: Exited, ..now },
+            Facts { state: AgentState::NotStarted, ..now },
+            Facts { away: true, ..now },
+            Facts { reaping: true, ..now },
+            Facts { settled: false, ..now },
+            Facts { running: false, ..now },
+        ];
+        for f in not {
+            assert!(sleeps(&[held(f)], None, None).is_empty(), "{f:?}");
+            assert!(sleeps(&[held(f)], Some(HOUR), Some(1)).is_empty(), "{f:?}");
+        }
+        // With the time and the cap it's one list, each session once. The cap is met from the
+        // sessions the limit leaves, by how long they've been unselected: three stay, so a cap
+        // of two takes one more, not the two it would by counting those already going.
+        let s = [held(idle_for(90)), idle_for(5), idle_for(40), held(idle_for(1)), idle_for(10)];
+        assert_eq!(sleeps(&s, Some(HOUR), None), [0, 3]);
+        assert_eq!(sleeps(&s, None, Some(4)), [0, 3]);
+        assert_eq!(sleeps(&s, None, Some(3)), [0, 3]);
+        assert_eq!(sleeps(&s, None, Some(2)), [0, 2, 3]);
+        assert_eq!(sleeps(&s, None, Some(1)), [0, 2, 3, 4]);
+        // An ended session is let go of by the time alone, held or not.
+        let ended = held(ended_for(600));
+        assert_eq!(due(&[ended], None, None), Due::default());
+        assert_eq!(due(&[ended], Some(HOUR), None), Due { sleep: vec![], release: vec![0] });
     }
 
     #[test]

@@ -248,6 +248,9 @@ pub struct App {
     /// run whatever becomes of the session, as `limits` is, and found again from the listed
     /// sessions' records at the next: the saved ledger would say it of sessions long closed.
     pub cost_seen: bool,
+    /// The CLIs whose usage was at the limit the user set when last looked (`limit_tick`): their
+    /// sessions stop once their turns end, and none starts unasked (`held`).
+    pub(crate) limited: Vec<store::Cli>,
     pub quit: bool,
     /// A file to open in the user's editor; the event loop hands it the terminal meanwhile.
     pub edit: Option<PathBuf>,
@@ -437,6 +440,7 @@ impl App {
             limits: Default::default(),
             spend: Default::default(),
             cost_seen: false,
+            limited: Vec::new(),
             quit: false,
             edit: None,
             bell: false,
@@ -657,10 +661,13 @@ impl App {
     }
 
     /// The footer's usage line at `now`, in `room` columns: each CLI's limits, or for a login
-    /// with none and a cap set, the estimate of its spend (`limits::Facts::line_with`).
+    /// with none and a cap set, the estimate of its spend; a number at the limit the user set
+    /// says so (`limits::Facts::line_with`).
     pub fn usage_line(&self, now: i64, room: usize) -> Option<String> {
         let selected = self.selected().map(|tv| tv.t.cli);
-        self.limits.line_with(now, room, selected, self.estimate(now).as_ref())
+        let estimate = self.estimate(now);
+        self.limits
+            .line_with(now, room, selected, estimate.as_ref(), &|cli| self.percent_limit(cli))
     }
 
     /// Toasts a failed save, and keeps toasting it until a save works: later toasts would hide a
@@ -874,6 +881,8 @@ impl App {
         if self.updater.poll(self.config.auto_update) {
             self.dirty.store(true, Ordering::Relaxed);
         }
+        // Before any session starts or sleeps, which go by it.
+        self.limit_tick(crate::util::now());
         self.ensure_selected_session();
         self.sleep_tick(Instant::now());
         self.take_clipboards();

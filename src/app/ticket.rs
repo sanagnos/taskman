@@ -104,9 +104,15 @@ pub struct TicketView {
     pub(super) last_screen: Option<Arc<Mutex<Parser>>>,
     /// Another session's conversation id its hooks reported and it wasn't given, once told.
     pub(super) switched: Option<String>,
-    /// Stopped to save memory (`sleep`), its state as it was; selecting it starts it again. Not
-    /// saved: after a restart nothing runs until selected anyway.
+    /// Stopped to save memory, or at its CLI's usage limit (`sleep`), its state as it was;
+    /// selecting it starts it again, unless the limit holds it. Not saved: after a restart
+    /// nothing runs until selected anyway.
     pub asleep: bool,
+    /// The user asked for its session while its CLI was at the usage limit they set
+    /// (`App::ask_for`): it starts, and stays up past its turn's end, until usage is back under
+    /// the limit, when this is cleared (`App::limit_tick`). A start at the limit needs it and a
+    /// stop needs it unset, so taskman never alternates the two by itself.
+    pub(super) asked: bool,
     /// What `sleep` looks at: when it was last selected and what runs under its CLI.
     pub(super) watch: Watch,
     /// Comment ids (and `c:`/`r:` PR ids, as in `seen_gh`) that were new when the ticket was
@@ -175,6 +181,7 @@ impl TicketView {
             last_screen: None,
             switched: None,
             asleep: false,
+            asked: false,
             watch: Watch::new(Instant::now(), false),
             fresh_jira: Vec::new(),
             fresh_gh: Vec::new(),

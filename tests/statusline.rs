@@ -3,7 +3,8 @@
 //! which prints as it always did.
 //! Run here as Claude Code runs one (the input on stdin, in the session's folder, with the command
 //! line the TUI wrote), and then from a session in the TUI, whose footer shows what was saved; a
-//! Codex session's come from its hooks, and from its rollout file when it resumes.
+//! Codex session's come from its hooks, and from its rollout file when it resumes. And what a
+//! reading does at a limit the user set: the session stops, and starts again when asked.
 
 mod common;
 
@@ -343,7 +344,7 @@ fn a_status_line_that_is_taskman_itself_ends_there() {
 /// `--settings` name, by `/bin/sh -c` with an input saying N% of the week is used, and prints what
 /// that printed as `line: [...]`. `cost N` runs it with the input of a login that reports no
 /// limits: conversation `one` has cost N dollars so far (`cost N ID` for another conversation).
-/// It notes whether the settings set a timer in `<KEY>.every`.
+/// It notes whether the settings set a timer in `<KEY>.every`, and its pid in `<KEY>.pid`.
 fn claude(dir: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
 prev=; settings='{}'
@@ -354,6 +355,7 @@ field() {
 }
 line=$(field command)
 field refreshInterval > "DIR/$TASKMAN_TICKET.every"
+echo $$ > "DIR/$TASKMAN_TICKET.pid"
 echo "stub ready for $TASKMAN_TICKET"
 while IFS= read -r typed; do
   case "$typed" in
@@ -580,6 +582,76 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     tui.send(b"cost 240\r");
     tui.wait_text("Claude: ~60%");
     assert_eq!(spend_record(&dir).matches("\"base\"").count(), 1);
+    tui.quit();
+}
+
+/// The pid ENG-1's CLI last noted.
+fn pid(dir: &Path) -> Option<i32> {
+    std::fs::read_to_string(dir.join("ENG-1.pid")).ok()?.trim().parse().ok()
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Whether ENG-1's session is marked asleep for `taskman status`.
+fn marked(dir: &Path) -> bool {
+    status_folder(dir).join("ENG-1.asleep").exists()
+}
+
+/// Fails if, during the next `secs` seconds, ENG-1's CLI isn't the one running as `pid`, or the
+/// session is marked asleep.
+fn stays_up(tui: &Tui, dir: &Path, pid: i32, secs: u64, why: &str) {
+    let until = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < until {
+        assert!(alive(pid) && !marked(dir), "{why}:\n{}", tui.text());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A limit of the user's own on Claude's week (`claude_limit_percent`). Once a reading reaches
+/// it the session in front stops, as a sleeping one does, after the look at what runs under its
+/// CLI; its pane says why, the footer marks the number, and nothing starts it but the user:
+/// Enter does, as a new process, which the limit then leaves up.
+#[test]
+fn at_the_users_limit_the_session_stops_and_enter_starts_it() {
+    let dir = scratch_dir("statusline-limit");
+    // Sleeping after 4 s only so that a session settles within one (a quarter of it): the one
+    // in front never sleeps for the time, so what stops it here is the limit.
+    let config = r#"{"claude_limit_percent":50,"sleep_after":4}"#;
+    std::fs::write(dir.join("config.json"), config).unwrap();
+    let mut tui = start("at_the_users_limit_the_session_stops", &dir);
+    tui.wait_text("stub ready for ENG-1");
+    let first = pid(&dir).unwrap();
+    // Under the limit it runs on, well past the time it settles in.
+    tui.send(b"used 49\r");
+    tui.wait_text("Claude: 49%");
+    stays_up(&tui, &dir, first, 3, "stopped under the limit");
+
+    // At it: stopped, and said.
+    tui.send(b"used 60\r");
+    tui.wait_until("the session didn't stop at the limit", || !alive(first) && marked(&dir));
+    tui.wait_text("Claude limit reached: 50% of the week");
+    tui.wait_text("Press Enter to start it anyway.");
+    tui.wait_text("Claude: 60% (limit 50%, resets in 2d");
+    tui.wait_text("☾");
+    // Selected as it is, it stays down: no new process notes its pid.
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        assert!(pid(&dir) == Some(first) && marked(&dir), "it started unasked:\n{}", tui.text());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Enter is the user asking for it: a new process, which the limit leaves up.
+    tui.send(b"\r");
+    tui.wait_until("Enter didn't start the session", || {
+        pid(&dir).is_some_and(|p| p != first && alive(p))
+    });
+    tui.wait_until("it still shows as asleep", || !marked(&dir));
+    let second = pid(&dir).unwrap();
+    stays_up(&tui, &dir, second, 4, "stopped though the user started it at the limit");
+    assert!(tui.text().contains("(limit 50%"), "{}", tui.text());
     tui.quit();
 }
 

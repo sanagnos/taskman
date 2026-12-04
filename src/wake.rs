@@ -84,7 +84,8 @@ fn target(
     let t = t.ok_or_else(|| format!("{key} isn't open in {}", untrusted::line(&project.name)))?;
     if t.agent.is_some() {
         return Err(format!(
-            "{} is an agent, and agents don't sleep; wake takes a ticket",
+            "{} is an agent, which sleeps only at a usage limit the user set, and the user \
+             starts it again; wake takes a ticket",
             t.display()
         ));
     }
