@@ -319,6 +319,66 @@ fn the_hook_goes_by_its_command_line_not_its_environment() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// The real command at the end of a turn whose CLI still runs tasks in the background, given
+/// input recorded from Claude Code: its record says how many, and so does every record until the
+/// next turn's end, in the order a background subagent was seen to give (its own tool calls run
+/// the session's hooks, then the reminder that the session waits for input, then the prompt that
+/// hands its result back). The end of a turn that left none says nothing of them, nor does
+/// another start of the CLI, nor a Codex session's record, whatever its input holds.
+#[test]
+fn a_turns_end_records_the_tasks_its_cli_still_runs() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let dir = scratch_dir("hook-background");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hooks");
+    let feed_from = |launch: &str, cli: &str, state: &str, input: &[u8]| {
+        let status = dir.join(format!("status/acme/{cli}.json"));
+        let mut child = taskman(&dir)
+            .args(["hook", state, "--status"])
+            .arg(&status)
+            .arg("--cwd")
+            .arg(&dir)
+            .arg("--repo")
+            .arg(&dir)
+            .args(["--name", "ENG-52", "--launch", launch, "--cli", cli])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        assert!(child.wait().unwrap().success());
+        std::fs::read_to_string(&status).unwrap()
+    };
+    let feed = |cli: &str, state: &str, input: &[u8]| feed_from("41-7", cli, state, input);
+    let noted = |record: &str| record.contains(r#""background":"#);
+    let says = |record: &str, state: &str| {
+        record.starts_with(r#"{"background":1,"#)
+            && record.contains(&format!(r#""state":"{state}""#))
+    };
+    let listed = std::fs::read(fixtures.join("claude-stop-background.json")).unwrap();
+    let record = feed("Claude", "done", &listed);
+    assert!(says(&record, "done"), "{record}");
+    // The subagent's own tool call, which isn't a turn: the session stays done.
+    let tool = std::fs::read(fixtures.join("claude-subagent-pre-tool.json")).unwrap();
+    let record = feed("Claude", "working", &tool);
+    assert!(says(&record, "done"), "{record}");
+    let waits = br#"{"hook_event_name":"Notification","notification_type":"idle_prompt","message":"Claude is waiting for your input"}"#;
+    let record = feed("Claude", "needs", waits);
+    assert!(says(&record, "done"), "{record}");
+    let prompt = std::fs::read(fixtures.join("claude-user-prompt.json")).unwrap();
+    let record = feed("Claude", "working", &prompt);
+    assert!(says(&record, "working"), "{record}");
+    let none = std::fs::read(fixtures.join("claude-stop.json")).unwrap();
+    let record = feed("Claude", "done", &none);
+    assert!(!noted(&record) && record.contains(r#""state":"done""#), "{record}");
+    // The CLI's next start has none of the last one's tasks.
+    feed("Claude", "done", &listed);
+    let record = feed_from("41-8", "Claude", "working", &prompt);
+    assert!(!noted(&record) && record.contains(r#""state":"working""#), "{record}");
+    let record = feed("Codex", "done", &listed);
+    assert!(!noted(&record) && record.contains(r#""state":"done""#), "{record}");
+}
+
 /// The real command with its real limits, started and given a Stop in the session at `repo`, whose
 /// turn began at `head`, with `git` first on PATH. Returns it and its status file.
 fn start_stop(dir: &Path, repo: &Path, head: &str, git: &str) -> (std::process::Child, PathBuf) {

@@ -518,6 +518,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
     let mut app = app::App::new(&exe, saved, config, wake);
+    app.say_odd_limits();
     if before == add::Before::Crashed {
         app.warn("taskman didn't quit cleanly last time: it was killed or crashed");
     }

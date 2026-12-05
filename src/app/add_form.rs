@@ -654,12 +654,15 @@ impl App {
             } else {
                 String::new()
             };
-            if let Added::Open(_) = self.add_agent(p, name, cli, role, true)? {
-                self.toast(format!(
+            match self.add_agent(p, name, cli, role, true)? {
+                Added::Open(_) => self.toast(format!(
                     "✦ {} is already open in {}; switched to it{new_role}",
                     store::slug(name),
                     self.projects[p].name
-                ));
+                )),
+                // The user's own form is their ask for its session, at its CLI's usage limit
+                // too.
+                Added::New(i) => self.ask_for(i),
             }
             self.mode = Mode::Normal;
             return Ok(());
@@ -683,8 +686,9 @@ impl App {
             b if !create || b == "—" || b == self.default_branch(&self.projects[p].repo) => None,
             b => Some(self.base_named(p, &b)?),
         };
-        if let Added::Open(_) = self.add_ticket(p, key.clone(), cli, create, base, true)? {
-            self.toast(format!("{key} is already open; switched to it"));
+        match self.add_ticket(p, key.clone(), cli, create, base, true)? {
+            Added::Open(_) => self.toast(format!("{key} is already open; switched to it")),
+            Added::New(i) => self.ask_for(i),
         }
         self.mode = Mode::Normal;
         Ok(())

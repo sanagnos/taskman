@@ -77,67 +77,536 @@ fn settings_save_the_scrollback() {
     assert_eq!(app.config.scrollback, 5_000);
 }
 
-/// The cap on what Claude sessions cost in a month: an amount, the day it resets, and what's spent
-/// so far, which the user corrects from `/usage`.
+/// Whether the Settings form has a row `label`.
+fn has_row(app: &App, label: &str) -> bool {
+    settings_form(app).field(label).is_some()
+}
+
+/// The line under the Settings form's row `label`.
+fn hint(app: &App, label: &str) -> String {
+    settings_form(app).field(label).unwrap().hint.clone()
+}
+
+/// Settings → General, editing.
+fn general(app: &mut App) {
+    app.open_settings(SettingsItem::General, false);
+    app.on_key(key(KeyCode::Enter));
+}
+
+/// The limit on a login that reports no usage limits: dollars a month, and once one is set, the
+/// day it resets and what's spent so far, which the user corrects from `/usage`.
 #[test]
-fn settings_take_a_spending_cap_and_the_day_it_resets() {
+fn settings_take_a_limit_in_dollars_and_the_day_it_resets() {
+    use crate::store::Cli;
     let mut app = acme_app();
-    let general = |app: &mut App| {
-        app.open_settings(SettingsItem::General, false);
-        app.on_key(key(KeyCode::Enter));
-    };
+    // A response's cost was seen, and no limits.
+    app.cost_seen = true;
+    // A percent set under another login: not in use here, and no save touches it.
+    Cli::Claude.set_limit(&mut app.config, Some(80));
     general(&mut app);
-    assert_eq!(field(&app, "Monthly cap ($)"), "");
-    assert_eq!(field(&app, "Resets on day"), "1");
-    assert_eq!(field(&app, "Spent so far ($)"), "0.00");
+    assert_eq!(
+        (field(&app, "Claude limit"), hint(&app, "Claude limit").as_str()),
+        ("".into(), "$ a month; empty for no limit")
+    );
+    // With no limit set, its row is all there is.
+    assert!(!has_row(&app, "Resets on day") && !has_row(&app, "Spent so far"));
+    assert!(!has_row(&app, "Monthly cap"));
     // An amount that isn't one changes nothing, and says what one is: digits, with no separator
     // for thousands, as other countries write those the other way round.
-    let form = "The cap is an amount in dollars, like 2800 or 2800.50, with no separator for thousands; empty for none";
+    let form = "The limit is an amount in dollars, like 2800 or 2800.50, with no separator for thousands; empty for no limit";
     for (odd, said) in [
         ("five hundred", form),
         ("2.800,00", form),
         ("2,800.00", form),
         ("-5", form),
         ("12.345", form),
-        ("0", "The cap is above zero; empty for none"),
-        ("5000000000", "The cap is at most 1000000000 dollars; empty for none"),
+        ("80%", form),
+        ("0", "The limit is above zero; empty for no limit"),
+        ("5000000000", "The limit is at most 1000000000 dollars; empty for no limit"),
     ] {
-        fill(&mut app, "Monthly cap ($)", odd);
+        fill(&mut app, "Claude limit", odd);
         submit(&mut app);
         assert_eq!(form_error(&app).unwrap(), said, "{odd}");
-        assert_eq!((app.config.claude_cap_usd, config_file().as_str()), (None, ""), "{odd}");
+        assert_eq!(app.config.claude_cap(), None, "{odd}");
+        assert!(!config_file().contains("claude_cap"), "{odd}");
     }
-    fill(&mut app, "Monthly cap ($)", "$499.50");
+    fill(&mut app, "Claude limit", "499.50");
+    submit(&mut app);
+    assert_eq!(toast(&app), Some("Saved"));
+    assert_eq!((app.config.claude_cap(), app.config.cap_day()), (Some(499_500_000), 1));
+    // Set, it shows as it was typed, with the rows a limit in dollars needs under it: amounts
+    // the same way in both, with the `$`.
+    assert_eq!(field(&app, "Claude limit"), "$499.50");
+    assert_eq!(hint(&app, "Claude limit"), "$ a month; sessions stop at the limit");
+    assert_eq!(field(&app, "Resets on day"), "1");
+    assert_eq!(field(&app, "Spent so far"), "$0");
+    assert_eq!(hint(&app, "Resets on day"), "of the month, at local midnight");
+    assert_eq!(hint(&app, "Spent so far"), "taskman's count; set it from /usage");
+    general(&mut app);
+    fill(&mut app, "Claude limit", "$600");
     for odd in ["0", "32", "first", ""] {
         fill(&mut app, "Resets on day", odd);
         submit(&mut app);
         assert_eq!(form_error(&app).unwrap(), "The reset day is a day of the month, 1 to 31");
-        assert_eq!(app.config.claude_cap_usd, None, "nothing is saved when something is wrong");
+        assert_eq!(
+            app.config.claude_cap(),
+            Some(499_500_000),
+            "nothing is saved when something is wrong"
+        );
     }
     fill(&mut app, "Resets on day", "31");
     submit(&mut app);
     assert_eq!(toast(&app), Some("Saved"));
-    assert_eq!((app.config.claude_cap_usd, app.config.claude_cap_day), (Some(499.5), 31));
+    assert_eq!((app.config.claude_cap(), app.config.cap_day()), (Some(600_000_000), 31));
     let saved = store::load_config().unwrap();
-    assert_eq!((saved.claude_cap(), saved.claude_cap_day), (Some(499_500_000), 31));
-    // The form shows them again, the cap as it was typed.
-    assert_eq!(field(&app, "Monthly cap ($)"), "499.50");
+    assert_eq!((saved.claude_cap(), saved.cap_day()), (Some(600_000_000), 31));
+    // A whole amount shows without its cents.
+    assert_eq!(field(&app, "Claude limit"), "$600");
     assert_eq!(field(&app, "Resets on day"), "31");
-    // Emptied, there's no cap; the first of the month isn't written, being what's assumed.
+    assert!(config_file().contains(r#""claude_cap_usd": 600.0"#), "{}", config_file());
+    // Emptied, there's no limit, and the rows under it go; the first of the month isn't written,
+    // being what's assumed.
     general(&mut app);
-    fill(&mut app, "Monthly cap ($)", "");
+    fill(&mut app, "Claude limit", "");
     fill(&mut app, "Resets on day", "1");
     submit(&mut app);
     assert_eq!(app.config.claude_cap(), None);
     assert!(!config_file().contains("claude_cap"), "{}", config_file());
-    // A whole amount shows without its cents.
+    assert!(!has_row(&app, "Resets on day") && !has_row(&app, "Spent so far"));
+    // The row still takes dollars, so another amount can be entered: here, and when Settings is
+    // opened again.
+    assert!(settings_form(&app).field("Claude limit").unwrap().is_text());
     general(&mut app);
-    fill(&mut app, "Monthly cap ($)", "500");
+    fill(&mut app, "Claude limit", "700");
     submit(&mut app);
-    assert_eq!(field(&app, "Monthly cap ($)"), "500");
-    assert!(config_file().contains(r#""claude_cap_usd": 500.0"#), "{}", config_file());
-    // None of that touched the ledger.
+    assert_eq!(
+        (app.config.claude_cap(), field(&app, "Claude limit").as_str()),
+        (Some(700_000_000), "$700")
+    );
+    // None of that touched the ledger, or the limit in the other unit.
     assert_eq!(spend_file(), "");
+    assert_eq!(Cli::Claude.limit(&app.config), Some(80));
+    assert!(config_file().contains(r#""claude_limit_percent": 80"#), "{}", config_file());
+}
+
+/// A limit saved in Settings holds from that save, and one removed there holds nothing from its
+/// save: both said at once, with no wait for the next status poll, in which a session would
+/// start past the one or be said to wait on the other.
+#[test]
+fn a_limit_saved_in_settings_holds_from_the_save() {
+    use crate::store::Cli;
+    let mut app = acme_app();
+    reads(&app, "ENG-52", Cli::Claude, 83.0, 60);
+    app.poll_status();
+    general(&mut app);
+    choose(&mut app, "Claude limit", "80% of the week");
+    submit(&mut app);
+    assert!(app.limited(Cli::Claude));
+    assert_eq!(
+        toast(&app),
+        Some(
+            "Claude limit reached (80% of the week): sessions stop after their turn · Enter in \
+             one to carry on"
+        )
+    );
+    general(&mut app);
+    choose(&mut app, "Claude limit", "no limit");
+    submit(&mut app);
+    assert!(!app.limited(Cli::Claude));
+    assert_eq!(
+        toast(&app),
+        Some("Claude is under its limit again · stopped sessions start when selected")
+    );
+}
+
+/// Where a CLI's login reports usage limits, its limit is a percent of the week's, with where the
+/// week stands now under it, and no row takes dollars. A cap from before isn't in use: its reset
+/// day and a correction are neither shown nor touched by a save, and the cap has a row only to
+/// say it's there and remove it.
+#[test]
+fn settings_take_a_limit_as_a_percent_of_the_week() {
+    use crate::store::Cli;
+    let mut app = acme_app();
+    app.config.set_claude_cap(Some(500_000_000));
+    app.config.set_cap_day(15);
+    let now = crate::util::now();
+    let period = crate::spend::Period::at(now, 15).unwrap();
+    app.spend.correct(&period, 150_000_000, now);
+    reads(&app, "ENG-52", Cli::Claude, 41.0, 60);
+    app.poll_status();
+    general(&mut app);
+    assert_eq!(field(&app, "Claude limit"), "no limit");
+    assert_eq!(hint(&app, "Claude limit"), "now 41%; sessions stop at the limit");
+    assert!(!has_row(&app, "Resets on day") && !has_row(&app, "Spent so far"));
+    assert_eq!(field(&app, "Monthly cap"), "keep $500");
+    assert_eq!(hint(&app, "Monthly cap"), "not in use now");
+    assert!(!settings_form(&app).field("Monthly cap").unwrap().is_text());
+    choose(&mut app, "Claude limit", "80% of the week");
+    submit(&mut app);
+    assert_eq!(toast(&app), Some("Saved"));
+    assert_eq!(Cli::Claude.limit(&app.config), Some(80));
+    assert!(config_file().contains(r#""claude_limit_percent": 80"#), "{}", config_file());
+    assert_eq!(field(&app, "Claude limit"), "80% of the week");
+    // Kept, the cap and what goes with it are as they were.
+    assert_eq!((app.config.claude_cap(), app.config.cap_day()), (Some(500_000_000), 15));
+    assert!(config_file().contains(r#""claude_cap_day": 15"#), "{}", config_file());
+    assert_eq!(app.spend.spent(&period), 150_000_000);
+    assert_eq!(field(&app, "Monthly cap"), "keep $500");
+    // Codex's limit is its own: ENG-61 runs in it, and nothing has come from it yet.
+    assert_eq!(field(&app, "Codex limit"), "no limit");
+    assert_eq!(hint(&app, "Codex limit"), "no reading yet");
+    assert_eq!(Cli::Codex.limit(&app.config), None);
+    general(&mut app);
+    choose(&mut app, "Codex limit", "95% of the week");
+    submit(&mut app);
+    assert_eq!(
+        (Cli::Claude.limit(&app.config), Cli::Codex.limit(&app.config)),
+        (Some(80), Some(95))
+    );
+    // Back to no limit, it isn't written.
+    general(&mut app);
+    choose(&mut app, "Claude limit", "no limit");
+    submit(&mut app);
+    assert_eq!(Cli::Claude.limit(&app.config), None);
+    assert!(!config_file().contains("claude_limit_percent"), "{}", config_file());
+    assert!(config_file().contains(r#""codex_limit_percent": 95"#), "{}", config_file());
+    // A percent set by hand in the config file is offered among the steps, and a save keeps it.
+    Cli::Claude.set_limit(&mut app.config, Some(85));
+    general(&mut app);
+    assert_eq!(field(&app, "Claude limit"), "85% of the week");
+    choose(&mut app, "Claude limit", "90% of the week");
+    app.on_key(key(KeyCode::Left));
+    assert_eq!(field(&app, "Claude limit"), "85% of the week");
+    submit(&mut app);
+    assert_eq!(Cli::Claude.limit(&app.config), Some(85));
+    // Removed, the cap is gone from the config file and its row from the form; the percent
+    // stays.
+    general(&mut app);
+    choose(&mut app, "Monthly cap", "remove");
+    submit(&mut app);
+    assert_eq!(toast(&app), Some("Saved"));
+    assert_eq!(app.config.claude_cap(), None);
+    assert!(!config_file().contains("claude_cap_usd"), "{}", config_file());
+    assert!(!has_row(&app, "Monthly cap"));
+    assert_eq!(Cli::Claude.limit(&app.config), Some(85));
+}
+
+/// What a limit is counted in goes by what the login reports, never by asking: a percent until a
+/// response's cost is seen with no limits, dollars from then, and a percent for good once limits
+/// are reported. A login that reports limits is never shown a row that takes dollars, with a cap
+/// set or not, and the footer shows the spend only where the row is in dollars.
+#[test]
+fn a_limits_unit_follows_what_the_login_reports() {
+    use crate::store::Cli;
+    // Claude's row as Settings → General has it when opened now: whether it's typed, and the
+    // line under it.
+    let row = |app: &mut App| {
+        app.open_settings(SettingsItem::General, false);
+        let row = settings_form(app).field("Claude limit").unwrap();
+        (row.is_text(), row.hint.clone())
+    };
+    let percent = |hint: &str| (false, hint.to_string());
+    let dollars = (true, "$ a month; sessions stop at the limit".to_string());
+    let mut app = acme_app();
+    // Nothing known yet, as on a fresh install.
+    assert_eq!(row(&mut app), percent("no reading yet"));
+    // A cap alone says nothing of the login: the first version of the cap showed its fields to
+    // everyone. The row stays a percent, the cap can only be kept or removed, and the footer
+    // shows no spend against it.
+    app.config.set_claude_cap(Some(500_000_000));
+    app.config.set_cap_day(crate::spend::day_away(crate::util::now()));
+    assert_eq!(row(&mut app), percent("no reading yet"));
+    assert_eq!(field(&app, "Monthly cap"), "keep $500");
+    assert!(!has_row(&app, "Resets on day") && !has_row(&app, "Spent so far"));
+    assert_eq!(usage(&app), None);
+    // Every start notes its cost once before its first response: no news of the login. Nor is
+    // the cost a resumed conversation is given back, which is where that start begins.
+    costs(&app, "ENG-52", "41-1", 0.0);
+    costs(&app, "ENG-53", "41-2", 215.0);
+    app.poll_status();
+    assert!(!app.cost_seen);
+    assert_eq!(row(&mut app), percent("no reading yet"));
+    assert_eq!(usage(&app), None);
+    // A response's cost, and no limits with it: dollars, and the footer's estimate.
+    costs(&app, "ENG-52", "41-1", 0.25);
+    app.poll_status();
+    assert_eq!(row(&mut app), dollars);
+    assert!(!has_row(&app, "Monthly cap") && has_row(&app, "Spent so far"));
+    assert_eq!(usage(&app).unwrap(), "Claude: ~0%");
+    // (The $215 given back to ENG-53 is where its start began, so none of it is spend.)
+    // Codex reports no cost: its limit is a percent whatever Claude's is.
+    assert!(!settings_form(&app).field("Codex limit").unwrap().is_text());
+    // The ledger a taskman saved says it of sessions long closed too, so the next taskman goes
+    // by its listed sessions' records, not by the ledger.
+    a_minute_on(&mut app);
+    app.poll_status();
+    assert!(spend_file().contains("counters"), "{}", spend_file());
+    let mut next = crate::app::test_support::offline(crate::app::test_support::acme());
+    next.load_spend();
+    assert_eq!(row(&mut next), percent("no reading yet"));
+    next.poll_status();
+    // (With no cap: this one's was set in memory only, and the config file has none.)
+    assert_eq!(row(&mut next), (true, "$ a month; empty for no limit".to_string()));
+    // Limits reported: a percent from then on, the cap kept but not in use.
+    reads(&app, "ENG-52", Cli::Claude, 41.0, 60);
+    app.poll_status();
+    assert_eq!(row(&mut app), percent("now 41%; sessions stop at the limit"));
+    assert!(!has_row(&app, "Resets on day") && !has_row(&app, "Spent so far"));
+    assert_eq!(field(&app, "Monthly cap"), "keep $500");
+    assert_eq!(usage(&app).unwrap(), "Claude: 41%");
+
+    // Limits once reported are the truth for good, live or not: a week that has reset since,
+    // with no response yet, leaves a percent with no reading, never dollars or the estimate.
+    let mut app = acme_app();
+    cap(&mut app, 500.0);
+    assert_eq!(row(&mut app), (true, "$ a month; sessions stop at the limit".to_string()));
+    let now = crate::util::now();
+    let week = crate::limits::Window { minutes: 10080, resets_at: Some(now - 3600), used: 62.0 };
+    let reading = crate::limits::Reading {
+        at: now - 7200,
+        cli: Cli::Claude.label().into(),
+        windows: vec![week],
+        ..Default::default()
+    };
+    app.limits.fold(&reading, now);
+    assert_eq!(app.limits.week(Cli::Claude, now), None, "the reading isn't live");
+    assert_eq!(row(&mut app), percent("no reading yet"));
+    assert_eq!(usage(&app), None);
+}
+
+/// A response's cost in any listed session's record is the evidence, whichever the poll reads
+/// last: the records read after it, of sessions with no response yet, don't take it back.
+#[test]
+fn a_cost_seen_in_one_record_stays_seen_after_the_others_are_read() {
+    use crate::store::Cli;
+    let mut app = acme_app();
+    let keys: Vec<String> = (app.tickets.iter())
+        .filter(|tv| tv.t.cli == Cli::Claude)
+        .map(|tv| tv.t.key.clone())
+        .collect();
+    assert!(keys.len() > 2, "the poll must read records after the first");
+    // The first listed has had a response; the rest only started.
+    costs(&app, &keys[0], "41-1", 0.0);
+    costs(&app, &keys[0], "41-1", 0.25);
+    for key in &keys[1..] {
+        costs(&app, key, "41-1", 0.0);
+    }
+    app.poll_status();
+    assert!(app.cost_seen);
+    app.open_settings(SettingsItem::General, false);
+    assert!(settings_form(&app).field("Claude limit").unwrap().is_text());
+    // Nor does a poll that reads nothing new.
+    app.poll_status();
+    assert!(app.cost_seen);
+}
+
+/// Whether Claude's limit row in the Settings form takes dollars.
+fn takes_dollars(app: &App) -> bool {
+    settings_form(app).field("Claude limit").unwrap().is_text()
+}
+
+/// A limit's row keeps its form from when Settings opens until it closes: news of the login
+/// that comes meanwhile, or a save, doesn't change it under the user, and a value just entered
+/// is never hidden under the other unit's row. Here it opens in dollars, and limits are reported
+/// while it's open.
+#[test]
+fn a_limit_row_in_dollars_keeps_its_form_while_settings_is_open() {
+    use crate::store::Cli;
+    let typed = takes_dollars;
+    let mut app = acme_app();
+    app.cost_seen = true;
+    general(&mut app);
+    assert!(typed(&app));
+    reads(&app, "ENG-52", Cli::Claude, 41.0, 60);
+    app.poll_status();
+    fill(&mut app, "Claude limit", "500");
+    submit(&mut app);
+    assert_eq!(toast(&app), Some("Saved"));
+    // Saved, and still shown as it was entered.
+    assert_eq!(app.config.claude_cap(), Some(500_000_000));
+    assert!(typed(&app));
+    assert_eq!(field(&app, "Claude limit"), "$500");
+    // Moving through the list and back doesn't change it either.
+    app.on_key(key(KeyCode::Down));
+    assert!(!has_row(&app, "Claude limit"), "another item's form");
+    app.on_key(key(KeyCode::Up));
+    assert!(typed(&app));
+    // Opened again, it's the percent the login counts in, with the cap kept under it.
+    general(&mut app);
+    assert!(!typed(&app));
+    assert_eq!(hint(&app, "Claude limit"), "now 41%; sessions stop at the limit");
+    assert_eq!(field(&app, "Monthly cap"), "keep $500");
+}
+
+/// The same the other way: opened as a percent with nothing known, and a response's cost is seen
+/// while it's open.
+#[test]
+fn a_limit_row_in_percent_keeps_its_form_while_settings_is_open() {
+    use crate::store::Cli;
+    let typed = takes_dollars;
+    let mut app = acme_app();
+    general(&mut app);
+    assert!(!typed(&app));
+    costs(&app, "ENG-52", "41-1", 0.0);
+    costs(&app, "ENG-52", "41-1", 0.25);
+    app.poll_status();
+    assert!(app.cost_seen);
+    choose(&mut app, "Claude limit", "80% of the week");
+    submit(&mut app);
+    assert_eq!(toast(&app), Some("Saved"));
+    assert_eq!(Cli::Claude.limit(&app.config), Some(80));
+    assert_eq!(field(&app, "Claude limit"), "80% of the week");
+    general(&mut app);
+    assert!(typed(&app));
+}
+
+/// Which CLIs have a row is kept too: a limit set to no limit for a CLI with no session keeps
+/// its row until Settings closes.
+#[test]
+fn a_limit_row_stays_until_settings_closes() {
+    use crate::store::Cli;
+    let mut app = acme_app();
+    app.tickets.retain(|tv| tv.t.cli == Cli::Claude);
+    app.sel = 0;
+    Cli::Codex.set_limit(&mut app.config, Some(80));
+    general(&mut app);
+    choose(&mut app, "Codex limit", "no limit");
+    submit(&mut app);
+    assert_eq!(Cli::Codex.limit(&app.config), None);
+    assert!(has_row(&app, "Codex limit"));
+    general(&mut app);
+    assert!(!has_row(&app, "Codex limit"));
+}
+
+/// A limit in the config file that isn't a value for it is read as not set, and said at start:
+/// one notice for all of them, shown by the first tick. The rows show none, and a save of the
+/// form, of whatever row, then takes each out of the file: also those with no row of their own.
+#[test]
+fn a_limit_that_is_not_one_is_said_at_start_and_read_as_not_set() {
+    use crate::store::Cli;
+    let mut app = acme_app();
+    app.say_odd_limits();
+    app.expire_toast();
+    assert_eq!(toast(&app), None);
+    app.config.claude_limit_percent = Some(serde_json::json!("80"));
+    app.config.codex_limit_percent = Some(serde_json::json!(250));
+    app.config.claude_cap_usd = Some(serde_json::json!("$500"));
+    app.config.claude_cap_day = Some(serde_json::json!(256));
+    app.save_config();
+    app.say_odd_limits();
+    assert_eq!(toast(&app), None, "it waits for the tick");
+    app.expire_toast();
+    // What to do first, then the keys, by name alone: a narrow footer cuts those.
+    let said = toast(&app).unwrap().to_string();
+    assert!(said.starts_with("Limits in "), "{said}");
+    assert!(
+        said.ends_with(
+            "config.json not valid, so not in force · fix them in the file, or save Settings \
+             (ctrl+a ,) → General to drop them: claude_limit_percent, codex_limit_percent, \
+             claude_cap_usd, claude_cap_day"
+        ),
+        "{said}"
+    );
+    // Said once.
+    app.toast = None;
+    app.expire_toast();
+    assert_eq!(toast(&app), None);
+    general(&mut app);
+    assert_eq!(field(&app, "Claude limit"), "no limit");
+    assert_eq!(field(&app, "Codex limit"), "no limit");
+    assert!(!has_row(&app, "Monthly cap"), "a cap that isn't one is none");
+    // A save of other rows: Claude's own is left as it's shown.
+    choose(&mut app, "Theme", "Dark");
+    choose(&mut app, "Codex limit", "70% of the week");
+    submit(&mut app);
+    assert_eq!(toast(&app), Some("Saved"));
+    assert_eq!((Cli::Claude.limit(&app.config), Cli::Codex.limit(&app.config)), (None, Some(70)));
+    // The file says what the form showed: the row that was set, and nothing of the rest.
+    assert!(config_file().contains(r#""codex_limit_percent": 70"#), "{}", config_file());
+    for key in ["claude_limit_percent", "claude_cap_usd", "claude_cap_day"] {
+        assert!(!config_file().contains(key), "{key} is still in {}", config_file());
+    }
+    assert!(app.config.odd_limits().is_empty());
+    // So the next start has nothing to say.
+    let mut app = acme_app();
+    Cli::Codex.set_limit(&mut app.config, Some(70));
+    app.say_odd_limits();
+    app.expire_toast();
+    assert_eq!(toast(&app), None);
+}
+
+/// A save that's refused changes nothing: a value the config file has that isn't a limit stays
+/// in it, as the rest does.
+#[test]
+fn a_refused_save_leaves_an_odd_limit_in_the_config_file() {
+    let mut app = acme_app();
+    app.cost_seen = true;
+    app.config.claude_cap_day = Some(serde_json::json!("15"));
+    app.save_config();
+    general(&mut app);
+    fill(&mut app, "Claude limit", "five hundred");
+    submit(&mut app);
+    assert!(form_error(&app).is_some());
+    assert!(config_file().contains(r#""claude_cap_day": "15""#), "{}", config_file());
+    assert_eq!(app.config.odd_limits().len(), 1);
+}
+
+/// Each CLI the user has sessions in has a row for its limit, and no other has.
+#[test]
+fn settings_have_a_limit_row_for_each_cli_in_use() {
+    use crate::store::Cli;
+    let rows = |app: &mut App| -> Vec<&'static str> {
+        app.open_settings(SettingsItem::General, false);
+        let labels = settings_form(app).fields.iter().map(|f| f.label);
+        labels.filter(|label| label.ends_with(" limit")).collect()
+    };
+    // `acme_app` with only the sessions that run in `cli`.
+    let only = |cli: Cli| {
+        let mut app = acme_app();
+        app.tickets.retain(|tv| tv.t.cli == cli);
+        app.sel = 0;
+        app
+    };
+    // ENG-61 runs in Codex, the rest in Claude.
+    assert_eq!(rows(&mut acme_app()), ["Claude limit", "Codex limit"]);
+    assert_eq!(rows(&mut only(Cli::Claude)), ["Claude limit"]);
+    let mut app = only(Cli::Codex);
+    assert_eq!(rows(&mut app), ["Codex limit"]);
+    // Codex's limit is a percent, whatever is known of Claude's spend.
+    app.cost_seen = true;
+    app.open_settings(SettingsItem::General, false);
+    assert!(!settings_form(&app).field("Codex limit").unwrap().is_text());
+    // A limit set for the other CLI stays in reach with none of its sessions listed.
+    Cli::Claude.set_limit(&mut app.config, Some(80));
+    assert_eq!(rows(&mut app), ["Claude limit", "Codex limit"]);
+    Cli::Claude.set_limit(&mut app.config, None);
+    assert_eq!(rows(&mut app), ["Codex limit"]);
+    app.config.set_claude_cap(Some(500_000_000));
+    assert_eq!(rows(&mut app), ["Claude limit", "Codex limit"]);
+    app.config.set_claude_cap(None);
+    // And one set in the config file to what isn't a limit: with a row in Settings, a save
+    // there is in reach, which takes it out of the file.
+    app.config.claude_limit_percent = Some(serde_json::json!(250));
+    assert_eq!(rows(&mut app), ["Claude limit", "Codex limit"]);
+    app.config.claude_limit_percent = None;
+    assert_eq!(rows(&mut app), ["Codex limit"]);
+    // So does a CLI whose limits were read: a closed ticket's reading stays merged.
+    let mut app = only(Cli::Claude);
+    let week = crate::limits::Window { minutes: 10080, resets_at: None, used: 14.0 };
+    let now = crate::util::now();
+    let reading = crate::limits::Reading {
+        at: now,
+        cli: Cli::Codex.label().into(),
+        windows: vec![week],
+        ..Default::default()
+    };
+    app.limits.fold(&reading, now);
+    assert_eq!(rows(&mut app), ["Claude limit", "Codex limit"]);
+    assert_eq!(hint(&app, "Codex limit"), "now 14%; sessions stop at the limit");
+    // With no session at all, the CLI new sessions start in.
+    let mut app = acme_app();
+    app.tickets.clear();
+    assert_eq!(rows(&mut app), ["Claude limit"]);
 }
 
 #[test]
@@ -145,36 +614,32 @@ fn settings_correct_what_is_spent_so_far_and_taskman_counts_on_from_it() {
     let mut app = acme_app();
     cap(&mut app, 500.0);
     // Another reset day, as far from today as the first.
-    let day = app.config.claude_cap_day;
+    let day = app.config.cap_day();
     let other = crate::spend::day_away(crate::util::now() + 86_400);
     costs(&app, "ENG-52", "41-1", 0.0);
     costs(&app, "ENG-52", "41-1", 100.0);
     app.poll_status();
     assert_eq!(usage(&app).unwrap(), "Claude: ~20%");
-    let general = |app: &mut App| {
-        app.open_settings(SettingsItem::General, false);
-        app.on_key(key(KeyCode::Enter));
-    };
     // The field opens with taskman's own count, and saving the form as it is corrects nothing.
     general(&mut app);
-    assert_eq!(field(&app, "Spent so far ($)"), "100.00");
+    assert_eq!(field(&app, "Spent so far"), "$100");
     submit(&mut app);
     assert_eq!(toast(&app), Some("Saved"));
     assert!(!spend_file().contains(r#""correction""#), "{}", spend_file());
     // What `/usage` says: more than taskman saw, as some was spent outside it.
     general(&mut app);
-    fill(&mut app, "Spent so far ($)", "2.800,00");
+    fill(&mut app, "Spent so far", "2.800,00");
     submit(&mut app);
     assert_eq!(
         form_error(&app).unwrap(),
         "Spent so far is an amount in dollars, like 2800 or 2800.50, with no separator for thousands; empty to go by taskman's own count"
     );
     assert_eq!(usage(&app).unwrap(), "Claude: ~20%");
-    fill(&mut app, "Spent so far ($)", "180");
+    fill(&mut app, "Spent so far", "180");
     submit(&mut app);
     assert_eq!(toast(&app), Some("Saved"));
     assert_eq!(usage(&app).unwrap(), "Claude: ~36%");
-    assert_eq!(field(&app, "Spent so far ($)"), "180.00");
+    assert_eq!(field(&app, "Spent so far"), "$180");
     assert!(spend_file().contains(r#""correction""#), "{}", spend_file());
     // Saving the form for something else keeps it.
     general(&mut app);
@@ -194,15 +659,15 @@ fn settings_correct_what_is_spent_so_far_and_taskman_counts_on_from_it() {
     assert_eq!(usage(&next).unwrap(), "Claude: ~38%");
     // Emptied, taskman's own count shows again.
     general(&mut app);
-    assert_eq!(field(&app, "Spent so far ($)"), "190.00");
-    fill(&mut app, "Spent so far ($)", "");
+    assert_eq!(field(&app, "Spent so far"), "$190");
+    fill(&mut app, "Spent so far", "");
     submit(&mut app);
     assert_eq!(usage(&app).unwrap(), "Claude: ~22%");
-    assert_eq!(field(&app, "Spent so far ($)"), "110.00");
+    assert_eq!(field(&app, "Spent so far"), "$110");
     assert!(!spend_file().contains(r#""correction""#), "{}", spend_file());
     // Less than taskman counted, as when a session's cost is at list prices and the bill isn't.
     general(&mut app);
-    fill(&mut app, "Spent so far ($)", "$55.5");
+    fill(&mut app, "Spent so far", "$55.5");
     submit(&mut app);
     assert_eq!(usage(&app).unwrap(), "Claude: ~11%");
     // Another reset day is another period: the correction was of the old one, and goes, and the
@@ -210,7 +675,7 @@ fn settings_correct_what_is_spent_so_far_and_taskman_counts_on_from_it() {
     general(&mut app);
     fill(&mut app, "Resets on day", &other.to_string());
     submit(&mut app);
-    assert_eq!(app.config.claude_cap_day, other);
+    assert_eq!(app.config.cap_day(), other);
     assert_eq!(
         toast(&app),
         Some("Saved · the correction to what's spent was for the old reset day, and is dropped")
@@ -224,33 +689,35 @@ fn settings_correct_what_is_spent_so_far_and_taskman_counts_on_from_it() {
     // A day and a correction changed together: the correction is of the new period.
     general(&mut app);
     fill(&mut app, "Resets on day", &other.to_string());
-    fill(&mut app, "Spent so far ($)", "250");
+    fill(&mut app, "Spent so far", "250");
     submit(&mut app);
     assert_eq!(usage(&app).unwrap(), "Claude: ~50%");
 }
 
-/// A reset day set by hand outside 1 to 31 shows as the nearest, and saving the form isn't taken
-/// for a change of it: a correction stays.
+/// A reset day set by hand to what isn't one is read as the first, which the form shows, and
+/// saving the form isn't taken for a change of it: a correction made under it stays, and the
+/// file no longer has the value.
 #[test]
 fn settings_keep_a_correction_with_a_reset_day_set_by_hand() {
     let mut app = acme_app();
-    app.config.claude_cap_usd = Some(500.0);
-    app.config.claude_cap_day = 0;
+    cap(&mut app, 500.0);
+    app.config.claude_cap_day = Some(serde_json::json!("15"));
     costs(&app, "ENG-52", "41-1", 0.0);
     costs(&app, "ENG-52", "41-1", 100.0);
     app.poll_status();
-    // A correction made before, under that day.
+    // A correction made before, under that day: the period is the first's.
     let now = crate::util::now();
-    let period = crate::spend::Period::at(now, 0).unwrap();
+    let period = crate::spend::Period::at(now, app.config.cap_day()).unwrap();
     assert_eq!(Some(period), crate::spend::Period::at(now, 1));
     app.spend.correct(&period, 150_000_000, now);
     app.open_settings(SettingsItem::General, false);
     app.on_key(key(KeyCode::Enter));
     assert_eq!(field(&app, "Resets on day"), "1");
-    assert_eq!(field(&app, "Spent so far ($)"), "150.00");
+    assert_eq!(field(&app, "Spent so far"), "$150");
     submit(&mut app);
     assert_eq!(toast(&app), Some("Saved"));
-    assert_eq!((app.spend.spent(&period), app.config.claude_cap_day), (150_000_000, 1));
+    assert_eq!((app.spend.spent(&period), app.config.cap_day()), (150_000_000, 1));
+    assert!(app.config.claude_cap_day.is_none() && !config_file().contains("claude_cap_day"));
 }
 
 /// A correction that can't be saved says so: never just "Saved".
@@ -260,15 +727,11 @@ fn settings_say_when_a_correction_is_not_saved() {
     cap(&mut app, 500.0);
     costs(&app, "ENG-52", "41-1", 0.0);
     costs(&app, "ENG-52", "41-1", 100.0);
-    let general = |app: &mut App| {
-        app.open_settings(SettingsItem::General, false);
-        app.on_key(key(KeyCode::Enter));
-    };
     // A folder where the ledger goes: it can't be written.
     let path = store::state_dir().join("spend.json");
     std::fs::create_dir_all(path.join("in-the-way")).unwrap();
     general(&mut app);
-    fill(&mut app, "Spent so far ($)", "180");
+    fill(&mut app, "Spent so far", "180");
     submit(&mut app);
     let said = toast(&app).unwrap().to_string();
     assert!(said.starts_with("Couldn't save ") && said.contains("spend.json"), "{said}");
@@ -296,7 +759,7 @@ fn settings_say_when_a_correction_is_not_saved() {
     app.load_spend();
     app.poll_status();
     general(&mut app);
-    fill(&mut app, "Spent so far ($)", "90");
+    fill(&mut app, "Spent so far", "90");
     submit(&mut app);
     let said = toast(&app).unwrap().to_string();
     assert!(

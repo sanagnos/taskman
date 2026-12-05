@@ -173,7 +173,7 @@ fn a_wake_is_answered_at_once_when_there_is_nothing_to_start() {
     for (id, key, ok, says) in [
         ("0001", "ENG-52", true, "ENG-52 is awake; message it as ENG-52"),
         ("0002", "ENG-61", false, "can't be messaged"),
-        ("0003", "acme-lead", false, "agents don't sleep"),
+        ("0003", "acme-lead", false, "it's an agent, which sleeps only at a usage limit"),
         ("0004", "ENG-99", false, "ENG-99 isn't open in taskman"),
     ] {
         wake(id, key, 20);

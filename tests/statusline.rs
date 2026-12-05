@@ -3,7 +3,8 @@
 //! which prints as it always did.
 //! Run here as Claude Code runs one (the input on stdin, in the session's folder, with the command
 //! line the TUI wrote), and then from a session in the TUI, whose footer shows what was saved; a
-//! Codex session's come from its hooks, and from its rollout file when it resumes.
+//! Codex session's come from its hooks, and from its rollout file when it resumes. And what a
+//! reading does at a limit the user set: the session stops, and starts again when asked.
 
 mod common;
 
@@ -343,7 +344,7 @@ fn a_status_line_that_is_taskman_itself_ends_there() {
 /// `--settings` name, by `/bin/sh -c` with an input saying N% of the week is used, and prints what
 /// that printed as `line: [...]`. `cost N` runs it with the input of a login that reports no
 /// limits: conversation `one` has cost N dollars so far (`cost N ID` for another conversation).
-/// It notes whether the settings set a timer in `<KEY>.every`.
+/// It notes whether the settings set a timer in `<KEY>.every`, and its pid in `<KEY>.pid`.
 fn claude(dir: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
 prev=; settings='{}'
@@ -354,6 +355,7 @@ field() {
 }
 line=$(field command)
 field refreshInterval > "DIR/$TASKMAN_TICKET.every"
+echo $$ > "DIR/$TASKMAN_TICKET.pid"
 echo "stub ready for $TASKMAN_TICKET"
 while IFS= read -r typed; do
   case "$typed" in
@@ -519,7 +521,8 @@ fn spend_record(dir: &Path) -> String {
 
 /// A login that reports no usage limits, as an Enterprise seat's: the status line's input has
 /// what the session cost and no `rate_limits`. With a cap set, the footer shows the month's spend
-/// as a share of it, counted across a `/clear` and a restart of taskman.
+/// as a share of it once a response has brought a cost, counted across a `/clear` and a restart
+/// of taskman.
 #[test]
 fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     let dir = scratch_dir("statusline-spend");
@@ -527,12 +530,15 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     std::fs::write(dir.join("config.json"), config).unwrap();
     let mut tui = start("a_login_with_no_limits_shows_what_its_sessions_cost", &dir);
     tui.wait_text("stub ready for ENG-1");
-    // A cap, and nothing spent yet.
-    tui.wait_text("Claude: ~0%");
     // The status line's run at the session's start, then a response: taskman's prints nothing,
-    // having no line of the user's to run.
+    // having no line of the user's to run. A cap alone shows nothing: until a response's cost
+    // comes with no limits, the login isn't known to be one the cap is for. That much is on a
+    // screen drawn since the start. That the start's own cost of zero is no such evidence can't
+    // be read here, where the poll may not have got to it yet: the unit test
+    // `a_limits_unit_follows_what_the_login_reports` has it.
     tui.send(b"cost 0\r");
     tui.wait_text("cost: 0 noted");
+    assert!(!tui.text().contains("Claude: ~"), "{}", tui.text());
     tui.send(b"cost 215\r");
     tui.wait_text("cost: 215 noted");
     tui.wait_text("Claude: ~43%");
@@ -567,16 +573,150 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     std::fs::write(&stray, closed).unwrap();
 
     // taskman started again: the session is a new start of its CLI, which restores the cost its
-    // conversation had. Nothing of that is counted twice, and what it adds is.
+    // conversation had. Nothing of that is counted twice, and what it adds is: the $225 saved,
+    // the closed ticket's $50 and the $25 more make 60% of the cap. With the session's record
+    // gone, the estimate waits for this run's first response to show: neither the saved ledger
+    // nor the closed ticket's record, both in by the time the stub answers, is evidence of the
+    // login. That the cost given back to the resumed conversation isn't either can't be read
+    // here, where the poll may not have got to it yet: the same unit test has it.
     let mut tui = start("a_login_with_no_limits_after_a_restart", &dir);
     tui.wait_text("stub ready for ENG-1");
-    tui.wait_text("Claude: ~55%");
     tui.wait_until("the closed ticket's record wasn't merged", || !stray.exists());
     tui.send(b"cost 215\r");
     tui.wait_text("cost: 215 noted");
+    assert!(!tui.text().contains("Claude: ~"), "{}", tui.text());
     tui.send(b"cost 240\r");
     tui.wait_text("Claude: ~60%");
     assert_eq!(spend_record(&dir).matches("\"base\"").count(), 1);
+    tui.quit();
+}
+
+/// The pid ENG-1's CLI last noted.
+fn pid(dir: &Path) -> Option<i32> {
+    std::fs::read_to_string(dir.join("ENG-1.pid")).ok()?.trim().parse().ok()
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Whether ENG-1's session is marked asleep for `taskman status`.
+fn marked(dir: &Path) -> bool {
+    status_folder(dir).join("ENG-1.asleep").exists()
+}
+
+/// Puts a `ps` first on taskman's PATH that runs the real one and then notes, in `ps.looks`, each
+/// look at the whole process tree: the one taskman takes of a session's processes once it has
+/// settled, and the one before it stops a session (`proctree::descendants`).
+fn counted_ps(dir: &Path) {
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|folder| folder.join("ps"))
+        .find(|ps| ps.is_file())
+        .unwrap();
+    let text = format!(
+        "#!/bin/sh\n'{}' \"$@\"\ncode=$?\n[ \"$1\" = -A ] && echo looked >> '{}'\nexit $code\n",
+        real.display(),
+        dir.join("ps.looks").display()
+    );
+    script(&common::stub_tools(dir), "ps", &text);
+}
+
+/// How many looks at the process tree taskman has had answered (`counted_ps`).
+fn looks(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("ps.looks")).map_or(0, |text| text.lines().count())
+}
+
+/// Waits for a look at the process tree after the first `seen` (`looks`): ENG-1's session, the
+/// only one running, has settled, which is when a session due to stop is stopped, after one more
+/// look. Then fails if, in the time that takes, ENG-1's CLI isn't the one running as `pid`, or
+/// the session is marked asleep. However long a session takes to settle, the wait is for that:
+/// the window after it is only for the stop.
+fn stays_up(tui: &Tui, dir: &Path, pid: i32, seen: usize, why: &str) {
+    tui.wait_until("the session never settled", || looks(dir) > seen);
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        assert!(alive(pid) && !marked(dir), "{why}:\n{}", tui.text());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A limit of the user's own on Claude's week (`claude_limit_percent`). Once a reading reaches
+/// it the session in front stops, as a sleeping one does, after the look at what runs under its
+/// CLI; what it last showed stays in its pane with why it stopped, the footer marks the number,
+/// and nothing starts it but the user: Enter does, as a new process, which the limit then leaves
+/// up.
+#[test]
+fn at_the_users_limit_the_session_stops_and_enter_starts_it() {
+    let dir = scratch_dir("statusline-limit");
+    // Sleeping after 4 s only so that a session settles within one (a quarter of it): the one
+    // in front never sleeps for the time, so what stops it here is the limit.
+    let config = r#"{"claude_limit_percent":50,"sleep_after":4}"#;
+    std::fs::write(dir.join("config.json"), config).unwrap();
+    counted_ps(&dir);
+    let mut tui = start("at_the_users_limit_the_session_stops", &dir);
+    tui.wait_text("stub ready for ENG-1");
+    let first = pid(&dir).unwrap();
+    // Under the limit it runs on, settled as it is.
+    tui.send(b"used 49\r");
+    tui.wait_text("Claude: 49%");
+    stays_up(&tui, &dir, first, 0, "stopped under the limit");
+
+    // At it: stopped, and said, under what it last showed.
+    tui.send(b"used 60\r");
+    tui.wait_until("the session didn't stop at the limit", || !alive(first) && marked(&dir));
+    tui.wait_text("Claude limit reached: 50% of the week");
+    tui.wait_text("ENG-1's session is stopped until Claude is under your limit again");
+    tui.wait_text("Enter starts it anyway");
+    tui.wait_text("Claude: 60% (limit 50%, resets in 2d");
+    tui.wait_text("☾");
+    assert!(tui.text().contains("stub ready for ENG-1"), "{}", tui.text());
+    // Selected as it is, it stays down: no new process notes its pid. Its last CLI is gone and
+    // the pane has said so, so a start would be under way by now.
+    let until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < until {
+        assert!(pid(&dir) == Some(first) && marked(&dir), "it started unasked:\n{}", tui.text());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Enter is the user asking for it: a new process, which the limit leaves up once it has
+    // settled, at a reading of its own over the limit too.
+    let seen = looks(&dir);
+    tui.send(b"\r");
+    tui.wait_until("Enter didn't start the session", || {
+        pid(&dir).is_some_and(|p| p != first && alive(p))
+    });
+    tui.wait_until("it still shows as asleep", || !marked(&dir));
+    let second = pid(&dir).unwrap();
+    tui.send(b"used 61\r");
+    tui.wait_text("Claude: 61% (limit 50%");
+    stays_up(&tui, &dir, second, seen, "stopped though the user started it at the limit");
+    tui.quit();
+}
+
+/// Started with Claude's week already past the user's limit, by the reading its last session
+/// saved, taskman starts nothing: not the session in front either, whose pane says it waits,
+/// with no CLI run. Enter starts it.
+#[test]
+fn started_at_the_users_limit_no_session_starts_until_enter() {
+    let dir = scratch_dir("statusline-limit-start");
+    let mut tui = start("started_at_the_users_limit_a_reading_is_saved", &dir);
+    tui.wait_text("stub ready for ENG-1");
+    tui.send(b"used 60\r");
+    tui.wait_text("Claude: 60%");
+    tui.quit();
+    std::fs::remove_file(dir.join("ENG-1.pid")).unwrap();
+
+    std::fs::write(dir.join("config.json"), r#"{"claude_limit_percent":50}"#).unwrap();
+    let mut tui = start("started_at_the_users_limit_no_session_starts", &dir);
+    // Said of a session that never started: one that had would be stopped, not waiting.
+    tui.wait_text("ENG-1's session waits until Claude is under your limit again.");
+    assert!(pid(&dir).is_none(), "a CLI ran at the limit:\n{}", tui.text());
+    tui.wait_text("Claude limit reached: 50% of the week");
+    tui.wait_text("Claude: 60% (limit 50%, resets in 2d");
+    tui.send(b"\r");
+    tui.wait_text("stub ready for ENG-1");
+    tui.wait_until("Enter didn't start the session", || pid(&dir).is_some_and(alive));
     tui.quit();
 }
 
@@ -614,5 +754,25 @@ fn a_resumed_codex_sessions_last_reading_shows_before_its_first_turn() {
     // Claude's session has had no response, so with it selected the line says Claude has none.
     tui.send(b"\x01[");
     tui.wait_text("Claude: no reading yet · Codex: 3% (3h ago)");
+    tui.quit();
+}
+
+/// Limits in the config file that aren't values for them (a percent in quotes, a reset day past
+/// what a month has) don't stop taskman from starting: it says which at start and reads them as
+/// not set, so the week runs past the 80% that was meant with no limit marked on it.
+#[test]
+fn limits_in_the_config_file_that_are_not_ones_are_said_at_start() {
+    let dir = scratch_dir("statusline-odd-limits");
+    let config = r#"{"claude_limit_percent":"80","claude_cap_day":256}"#;
+    std::fs::write(dir.join("config.json"), config).unwrap();
+    let mut tui = start("limits_in_the_config_file_that_are_not_ones", &dir);
+    // The notice first: it shows from the first tick, for a few seconds. One word of it, as a
+    // long toast is wrapped between words.
+    tui.wait_text("claude_limit_percent");
+    tui.wait_text("stub ready for ENG-1");
+    tui.send(b"used 90\r");
+    tui.wait_text("Claude: 90% (resets in 2d");
+    // Neither is in the file's way: it's as it was written until Settings is saved.
+    assert_eq!(std::fs::read_to_string(dir.join("config.json")).unwrap(), config);
     tui.quit();
 }

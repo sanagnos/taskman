@@ -40,6 +40,12 @@ const SLACK: i64 = 3600;
 /// been put back. Every reading on one machine is dated by the same clock, so a few seconds.
 const FUTURE: i64 = 5;
 
+/// How long a reading of the week with no reset time counts toward the limit the user set
+/// (`Facts::week_held`). The footer goes on showing it for as long as the week it could be of,
+/// but sessions held on it would be held past the week's real end, which taskman can't know, and
+/// with every session stopped no newer reading comes to say so.
+const BARE_HOLDS: i64 = 3600;
+
 /// How much of a rollout file's end is read for its last limits at first. A line with them
 /// follows every model response, so they're near the end, unless a tool's output is long.
 const TAIL_FIRST: u64 = 64 << 10;
@@ -496,24 +502,52 @@ impl Facts {
         }
     }
 
+    /// Whether any reading of `cli`'s limits has been merged, live or not: its login reports
+    /// usage limits, which are then the truth for it (`line_with`).
+    pub fn reported(&self, cli: Cli) -> bool {
+        self.0.keys().any(|(c, _)| *c == cli.label())
+    }
+
+    /// How used `cli`'s week is at `now`, in percent, as the footer shows it. None with no live
+    /// reading of it: before a first response, and from its reset to the next one.
+    pub fn week(&self, cli: Cli, now: i64) -> Option<f64> {
+        let slot = self.0.get(&(cli.label().to_string(), WEEK))?;
+        slot.shown(WEEK, now).map(|(window, _)| window.used)
+    }
+
+    /// How used `cli`'s week is at `now` as far as the user's limit on it goes: as the footer
+    /// shows it (`week`), but for a reading with no reset time, which counts for `BARE_HOLDS`
+    /// after it was taken and no longer. None then, as with no reading: nothing is held on what
+    /// isn't known, and the next response's reading counts afresh.
+    pub fn week_held(&self, cli: Cli, now: i64) -> Option<f64> {
+        let slot = self.0.get(&(cli.label().to_string(), WEEK))?;
+        let (window, at) = slot.shown(WEEK, now)?;
+        let recent = || at.is_some_and(|at| now.saturating_sub(at) < BARE_HOLDS);
+        (window.resets_at.is_some() || recent()).then_some(window.used)
+    }
+
     /// The limits as the footer shows them at `now`, in the longest form `room` columns hold, with
     /// `selected` the selected session's CLI. None with nothing to show.
     ///
-    /// A CLI that has never reported limits shows `estimate` instead when that's its own: the
-    /// month's spend against a cap the user set, for a login that reports no limits (`spend`).
-    /// Once any reading of its limits has been merged, live or not, they're the truth for that
-    /// CLI: between a window's reset and the next response it shows nothing, as before. There
-    /// the cost counts what the plan covers too, so it says nothing of what's left of any extra
-    /// credit.
+    /// A CLI with no live window shows `estimate` instead when that's its own: the month's
+    /// spend against a cap the user set, for a login that reports no limits (`spend`). Whether
+    /// there is one is the caller's to say, by the one rule (`App::estimate`, `App::limit_unit`):
+    /// none once any reading of the CLI's limits has been merged, live or not, so between a
+    /// window's reset and the next response the CLI shows nothing, as before. There the cost
+    /// counts what the plan covers too, so it says nothing of what's left of any extra credit.
     ///
     /// A CLI with nothing to show still has a part when it's the selected session's and another
     /// CLI's number is on the line, which would otherwise read as this session's: no reading yet.
+    ///
+    /// `limit` is the percent of its week the user limits a CLI to, where one is in use: a week
+    /// that has reached it says so, with its reset (`reached`). The estimate says it at the cap.
     pub fn line_with(
         &self,
         now: i64,
         room: usize,
         selected: Option<Cli>,
         estimate: Option<&Estimate>,
+        limit: &dyn Fn(Cli) -> Option<u8>,
     ) -> Option<String> {
         let parts: Vec<(Cli, Option<String>)> = Cli::ALL
             .into_iter()
@@ -524,9 +558,8 @@ impl Facts {
                     .filter(|((c, _), _)| *c == cli.label())
                     .filter_map(|((_, minutes), slot)| slot.shown(*minutes, now))
                     .collect();
-                let limits = self.0.keys().any(|(c, _)| *c == cli.label());
-                let number = match estimate.filter(|e| e.cli == cli && !limits) {
-                    _ if !live.is_empty() => Some(part(cli, &live, now)),
+                let number = match estimate.filter(|e| e.cli == cli) {
+                    _ if !live.is_empty() => Some(part(cli, &live, now, limit(cli))),
                     Some(estimate) => Some(spent(estimate, now)),
                     None => None,
                 };
@@ -536,10 +569,10 @@ impl Facts {
         line(&parts, room, selected)
     }
 
-    /// The limits alone, with no estimate of the spend.
+    /// The limits alone, with no estimate of the spend and no limit of the user's own.
     #[cfg(test)]
     pub fn line(&self, now: i64, room: usize, selected: Option<Cli>) -> Option<String> {
-        self.line_with(now, room, selected, None)
+        self.line_with(now, room, selected, None, &|_| None)
     }
 }
 
@@ -562,7 +595,7 @@ fn floored(used: f64) -> f64 {
 /// A percent as the footer shows it: whole when it is, else to a tenth, rounded down, so it
 /// never says 100 before the limit is reached. Under a tenth but above nothing is "<0.1", so 0
 /// means nothing used.
-fn percent(used: f64) -> String {
+pub fn percent(used: f64) -> String {
     let tenths = floored(used) * 10.0;
     if tenths == 0.0 && used > 0.0 {
         "<0.1".into()
@@ -588,29 +621,40 @@ fn until(secs: i64) -> String {
 
 /// What the footer says when a CLI has no live reading: nothing has come from it yet. Words, so
 /// it can't be read as a number.
-const NO_READING: &str = "no reading yet";
+pub const NO_READING: &str = "no reading yet";
 
 /// How used a window is before its reset shows: near the limit, when to wait is what matters.
 const NEAR: f64 = 90.0;
 
+/// Whether a week `used` percent used has reached the `limit` percent the user set for it: by
+/// the percent the footer shows, so the line never has a number under the limit beside sessions
+/// that stopped for it.
+pub fn reached(used: f64, limit: u8) -> bool {
+    floored(used) >= f64::from(limit)
+}
+
 /// One CLI's part of the footer: the percent of each of its live windows, each with when it was
 /// last confirmed, or none when that can't be told, at `now`. Always named: the line is each
 /// CLI's account's, not the selected session's. Windows are named only when there's more than
-/// one; a reset shows only near the limit (`NEAR`).
-fn part(cli: Cli, windows: &[Shown], now: i64) -> String {
+/// one; a reset shows only near the limit (`NEAR`), or with the week at `limit`, the user's own
+/// for the CLI, which is then said too.
+fn part(cli: Cli, windows: &[Shown], now: i64, limit: Option<u8>) -> String {
     let text: Vec<String> = windows
         .iter()
         .map(|(w, _)| {
             let name =
                 if windows.len() > 1 { format!("{} ", label(w.minutes)) } else { String::new() };
-            let reset = match w.resets_at {
+            let stopped = limit.filter(|limit| w.minutes == WEEK && reached(w.used, *limit));
+            let resets =
+                w.resets_at.map(|at| format!("resets in {}", until(at.saturating_sub(now))));
+            let note = match (stopped, resets) {
+                (Some(limit), Some(resets)) => format!(" (limit {limit}%, {resets})"),
+                (Some(limit), None) => format!(" (limit {limit}%)"),
                 // By the percent shown, so "90%" always has its reset beside it.
-                Some(at) if floored(w.used) >= NEAR => {
-                    format!(" (resets in {})", until(at.saturating_sub(now)))
-                }
-                _ => String::new(),
+                (None, Some(resets)) if floored(w.used) >= NEAR => format!(" ({resets})"),
+                (None, _) => String::new(),
             };
-            format!("{name}{}%{reset}", percent(w.used))
+            format!("{name}{}%{note}", percent(w.used))
         })
         .collect();
     format!("{}: {}{}", cli.label(), text.join(", "), age(windows, now))
@@ -631,22 +675,37 @@ fn age(windows: &[Shown], now: i64) -> String {
     }
 }
 
-/// A CLI's part of the footer where its login reports no limits and the user set a cap: the
-/// month's spend as a share of the cap, at `now`. Marked as the estimate it is (`~`): it counts
-/// what Claude Code said this machine's sessions cost, not what the account was billed. A whole
-/// percent, rounded down: a tenth would claim more than an estimate knows, and it never says 100
-/// before the cap. When the cap resets shows near it, as a window's does, and past it.
-fn spent(estimate: &Estimate, now: i64) -> String {
+/// The whole percent of the cap an estimate shows, rounded down: a tenth would claim more than
+/// an estimate knows, and it never says 100 before the cap.
+fn whole(estimate: &Estimate) -> f64 {
     // A number that isn't one would stay so through `clamp`.
     let used = if estimate.used.is_nan() { 0.0 } else { estimate.used.clamp(0.0, MOST_USED) };
     // A hair up first, so a whole percent that floating point puts just below itself isn't lost.
-    let whole = (used + 1e-6).floor();
-    let reset = if whole >= NEAR {
-        format!(" (resets in {})", until(estimate.resets_at.saturating_sub(now)))
+    (used + 1e-6).floor()
+}
+
+/// Whether the month's spend has reached the cap, which is the user's limit where the estimate
+/// shows: by the percent the footer shows, as `reached` is.
+pub fn over(estimate: &Estimate) -> bool {
+    whole(estimate) >= 100.0
+}
+
+/// A CLI's part of the footer where its login reports no limits and the user set a cap: the
+/// month's spend as a share of the cap, at `now`. Marked as the estimate it is (`~`): it counts
+/// what Claude Code said this machine's sessions cost, not what the account was billed. A whole
+/// percent (`whole`). When the cap resets shows near it, as a window's does, and at the cap and
+/// past it, where it's said to be the limit: sessions stop there.
+fn spent(estimate: &Estimate, now: i64) -> String {
+    let whole = whole(estimate);
+    let resets = format!("resets in {}", until(estimate.resets_at.saturating_sub(now)));
+    let note = if over(estimate) {
+        format!(" (limit, {resets})")
+    } else if whole >= NEAR {
+        format!(" ({resets})")
     } else {
         String::new()
     };
-    format!("{}: ~{whole:.0}%{reset}", estimate.cli.label())
+    format!("{}: ~{whole:.0}%{note}", estimate.cli.label())
 }
 
 /// The footer's text, each CLI's number being in `parts` where it has one: the first of these
@@ -698,6 +757,34 @@ mod tests {
 
     fn codex(at: i64, windows: Vec<Window>) -> Reading {
         Reading { at, cli: "Codex".into(), windows, ..Reading::default() }
+    }
+
+    /// Toward the user's limit a week's reading counts as the footer shows it, but for one with
+    /// no reset time: taskman can't know when that week ends, so it counts for an hour from when
+    /// it was taken, and one dated after the clock, whose age can't be told, not at all.
+    #[test]
+    fn a_week_with_no_reset_time_counts_toward_a_limit_for_an_hour() {
+        let bare =
+            |at: i64| claude(at, vec![Window { minutes: WEEK, resets_at: None, used: 90.0 }]);
+        let held = |r: &Reading, now: i64| {
+            let mut all = Facts::default();
+            all.fold(r, now);
+            (all.week(Cli::Claude, now), all.week_held(Cli::Claude, now))
+        };
+        // With a reset time: as shown, for as long as it's shown.
+        let reset = claude(NOW - 5 * 86400, vec![week(90.0, 3600)]);
+        assert_eq!(held(&reset, NOW), (Some(90.0), Some(90.0)));
+        assert_eq!(held(&reset, NOW + 3600), (None, None));
+        // With none: shown for the week, counted for the hour.
+        assert_eq!(held(&bare(NOW - 60), NOW), (Some(90.0), Some(90.0)));
+        assert_eq!(held(&bare(NOW - 3599), NOW), (Some(90.0), Some(90.0)));
+        assert_eq!(held(&bare(NOW - 3600), NOW), (Some(90.0), None));
+        assert_eq!(held(&bare(NOW - 86400), NOW), (Some(90.0), None));
+        // Dated well after the clock, it's shown for want of another and counts for nothing.
+        assert_eq!(held(&bare(NOW + 86400), NOW), (Some(90.0), None));
+        // No reading, no number.
+        assert_eq!(Facts::default().week_held(Cli::Claude, NOW), None);
+        assert_eq!(facts(&[&bare(NOW - 60)]).week_held(Cli::Codex, NOW), None);
     }
 
     /// The facts of `readings`, merged in that order with the clock at `NOW`.
@@ -760,26 +847,79 @@ mod tests {
         Estimate { cli: Cli::Claude, used, resets_at: NOW + resets_in }
     }
 
+    /// A week at the limit the user set for its CLI says so, with its reset whatever its
+    /// percent, as sessions stop there: each CLI by its own limit, and only its week.
+    #[test]
+    fn a_week_at_the_users_limit_says_so() {
+        let five = Window { minutes: FIVE_HOURS, resets_at: Some(NOW + 3 * 3600), used: 85.0 };
+        let all = facts(&[
+            &claude(NOW, vec![five, week(83.0, 2 * 86400 + 4 * 3600)]),
+            &codex(NOW, vec![week(83.0, 86400)]),
+        ]);
+        let line =
+            |limit: &dyn Fn(Cli) -> Option<u8>| all.line_with(NOW, 200, None, None, limit).unwrap();
+        assert_eq!(line(&|_| None), "Claude: 5h 85%, week 83% · Codex: 83%");
+        // Claude's alone: its five hours aren't what's limited, and Codex has its own.
+        let claude_80 = |cli: Cli| (cli == Cli::Claude).then_some(80u8);
+        assert_eq!(
+            line(&claude_80),
+            "Claude: 5h 85%, week 83% (limit 80%, resets in 2d 4h) · Codex: 83%"
+        );
+        let codex_83 = |cli: Cli| (cli == Cli::Codex).then_some(83u8);
+        assert_eq!(
+            line(&codex_83),
+            "Claude: 5h 85%, week 83% · Codex: 83% (limit 83%, resets in 1d)"
+        );
+        // Under the limit, nothing: by the percent as shown.
+        assert_eq!(line(&|_| Some(84)), "Claude: 5h 85%, week 83% · Codex: 83%");
+        assert!(reached(83.0, 83) && !reached(82.94, 83) && reached(82.999_999_95, 83));
+        assert!(reached(100.0, 100) && !reached(99.99, 100) && reached(104.0, 100));
+        // With no reset time, the limit alone.
+        let bare = Window { minutes: WEEK, resets_at: None, used: 96.0 };
+        let bare = facts(&[&codex(NOW, vec![bare])]);
+        assert_eq!(
+            bare.line_with(NOW, 200, None, None, &|_| Some(95)).unwrap(),
+            "Codex: 96% (limit 95%)"
+        );
+        // Past 90% and at the limit: the limit, with the one reset.
+        let high = facts(&[&claude(NOW, vec![week(96.0, 3 * 3600)])]);
+        assert_eq!(
+            high.line_with(NOW, 200, None, None, &|_| Some(95)).unwrap(),
+            "Claude: 96% (limit 95%, resets in 3h)"
+        );
+    }
+
     #[test]
     fn the_spend_against_a_cap_shows_where_a_cli_has_no_limits() {
         let (cl, cx) = (Some(Cli::Claude), Some(Cli::Codex));
         let none = Facts::default();
-        let line =
-            |all: &Facts, e: &Estimate, room, selected| all.line_with(NOW, room, selected, Some(e));
+        let line = |all: &Facts, e: &Estimate, room, selected| {
+            all.line_with(NOW, room, selected, Some(e), &|_| None)
+        };
         // Marked as an estimate, to a tenth and rounded down, as a window's percent is.
         assert_eq!(line(&none, &spend(43.0, 86400), 200, None).unwrap(), "Claude: ~43%");
         assert_eq!(line(&none, &spend(43.97, 86400), 200, cl).unwrap(), "Claude: ~43%");
         assert_eq!(line(&none, &spend(0.0, 86400), 200, None).unwrap(), "Claude: ~0%");
         assert_eq!(line(&none, &spend(0.04, 86400), 200, None).unwrap(), "Claude: ~0%");
-        // When the cap resets shows from 90%, and past the cap.
+        // When the cap resets shows from 90%; at the cap and past it, that it's the limit.
         assert_eq!(line(&none, &spend(89.99, 3 * 86400), 200, None).unwrap(), "Claude: ~89%");
         assert_eq!(
             line(&none, &spend(90.0, 3 * 86400), 200, None).unwrap(),
             "Claude: ~90% (resets in 3d)"
         );
         assert_eq!(
+            line(&none, &spend(99.99, 3 * 86400), 200, None).unwrap(),
+            "Claude: ~99% (resets in 3d)"
+        );
+        assert!(!over(&spend(99.99, 0)) && over(&spend(100.0, 0)) && over(&spend(112.5, 0)));
+        assert!(!over(&spend(f64::NAN, 0)) && over(&spend(f64::INFINITY, 0)));
+        assert_eq!(
+            line(&none, &spend(100.0, 3 * 86400), 200, None).unwrap(),
+            "Claude: ~100% (limit, resets in 3d)"
+        );
+        assert_eq!(
             line(&none, &spend(112.5, 5 * 3600), 200, None).unwrap(),
-            "Claude: ~112% (resets in 5h)"
+            "Claude: ~112% (limit, resets in 5h)"
         );
         // A whole percent that floating point puts just below itself.
         assert_eq!(line(&none, &spend(0.29 * 100.0, 86400), 200, None).unwrap(), "Claude: ~29%");
@@ -788,21 +928,22 @@ mod tests {
             assert!(line(&none, &spend(odd, 86400), 200, None).unwrap().starts_with("Claude: ~"));
         }
         // With none, the line is as it was.
-        assert_eq!(none.line_with(NOW, 200, cl, None), None);
+        assert_eq!(none.line_with(NOW, 200, cl, None, &|_| None), None);
 
-        // A login that reports limits keeps showing those, cap or no cap.
+        // A live window is what shows, whatever estimate comes with it.
         let limits = facts(&[&claude(NOW, vec![week(28.0, 3 * 86400)])]);
         assert_eq!(line(&limits, &spend(43.0, 86400), 200, cl).unwrap(), "Claude: 28%");
-        // And once none of its windows is live, nothing until the next response: a login that
-        // has reported limits shows limits, never the estimate.
-        let after = |now| limits.line_with(now, 200, cl, Some(&spend(43.0, 30 * 86400)));
+        // Whether an estimate comes at all is the caller's one rule (`App::estimate`): none for
+        // a login that has reported limits, which then shows nothing from a reset to its next
+        // response (`footer_usage_limits_show_rather_than_the_spend_against_a_cap`).
+        let after = |now| limits.line_with(now, 200, cl, None, &|_| None);
         assert!(after(NOW + 3 * 86400 - 1).unwrap().starts_with("Claude: 28% ("));
         assert_eq!(after(NOW + 3 * 86400), None);
         // Codex's limits say nothing of Claude's login.
         let codex_only = facts(&[&codex(NOW, vec![week(1.0, 3 * 86400)])]);
         let e = spend(43.0, 86400);
         assert_eq!(
-            codex_only.line_with(NOW + 3 * 86400, 200, cl, Some(&e)).unwrap(),
+            codex_only.line_with(NOW + 3 * 86400, 200, cl, Some(&e), &|_| None).unwrap(),
             "Claude: ~43%"
         );
 

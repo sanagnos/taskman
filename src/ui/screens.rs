@@ -6,8 +6,8 @@
 //! need a wider screen, 160 by 40.
 
 use crate::app::test_support::{
-    acme_app, attach, attach_crashed, attach_ended, ctrl, draw, draw_colours, key, long_sidebar,
-    offline,
+    acme_app, attach, attach_asleep, attach_crashed, attach_ended, ctrl, draw, draw_colours, key,
+    long_sidebar, offline,
 };
 use crate::app::{AgentAsk, AgentState, Mode, SettingsItem};
 use crate::store::Saved;
@@ -1258,33 +1258,59 @@ fn first_run_without_a_site_at_60x20() {
     assert_snapshot!(screen);
 }
 
-/// Settings → General at 80x24, on its last field: scrolled to it, with the fields above counted.
-/// Settings → General scrolled to the cap on what Claude sessions cost, with $215 of $500 spent.
+/// Settings → General being edited, drawn at `w` by `h` on its last row: each row is drawn on the
+/// way, as the form scrolls by what was last shown.
+fn general_at_its_end(app: &mut crate::app::App, w: u16, h: u16) -> String {
+    app.open_settings(SettingsItem::General, true);
+    let crate::app::Mode::Settings(settings) = &app.mode else { unreachable!() };
+    for _ in 1..settings.form.fields.len() {
+        app.on_key(key(KeyCode::Down));
+        draw(app, w, h);
+    }
+    draw(app, w, h)
+}
+
+/// Settings → General where the logins report usage limits: each CLI's limit is a percent of its
+/// week, with where the week stands now, and no row takes dollars. A cap set earlier isn't in
+/// use, and has a row only to say so and remove it.
+#[test]
+fn settings_general_limits_as_percents() {
+    use crate::store::Cli;
+    let mut app = spend_app(limits_app(&[Cli::Claude, Cli::Codex]), 215);
+    Cli::Claude.set_limit(&mut app.config, Some(80));
+    assert_snapshot!(general_at_its_end(&mut app, 100, 34));
+    // With no cap set there's no such row.
+    let mut app = limits_app(&[Cli::Claude, Cli::Codex]);
+    assert!(!general_at_its_end(&mut app, 100, 34).contains("Monthly cap"));
+}
+
+/// Settings → General where Claude's login reports no limits and a response's cost was seen: its
+/// limit is in dollars, and with none set that row is all there is. Codex's is a percent.
+#[test]
+fn settings_general_limit_in_dollars_unset() {
+    let mut app = acme_app();
+    app.cost_seen = true;
+    assert_snapshot!(general_at_its_end(&mut app, 100, 34));
+}
+
+/// Settings → General with a limit of $500 a month set and $215 of it spent, as corrected: the
+/// day it resets and what's spent show under it.
 #[test]
 fn settings_general_spending_cap() {
     let mut app = spend_app(acme_app(), 215);
     // Whatever day the test runs on, the form shows the same one.
-    app.config.claude_cap_day = 1;
+    app.config.set_cap_day(1);
     let now = crate::util::now();
     let period = crate::spend::Period::at(now, 1).unwrap();
     app.spend.correct(&period, 215_000_000, now);
-    app.open_settings(SettingsItem::General, true);
-    for _ in 0..9 {
-        app.on_key(key(KeyCode::Down));
-        draw(&mut app, 100, 34);
-    }
-    assert_snapshot!(draw(&mut app, 100, 34));
+    assert_snapshot!(general_at_its_end(&mut app, 100, 34));
 }
 
+/// Settings → General at 80x24, on its last field: scrolled to it, with the fields above counted.
 #[test]
 fn settings_general_at_80x24() {
     let mut app = acme_app();
-    app.open_settings(SettingsItem::General, true);
-    for _ in 0..6 {
-        app.on_key(key(KeyCode::Down));
-        draw(&mut app, 80, 24);
-    }
-    assert_snapshot!(draw(&mut app, 80, 24));
+    assert_snapshot!(general_at_its_end(&mut app, 80, 24));
 }
 
 /// Settings → General at 60x20, on its first field.
@@ -1693,12 +1719,74 @@ fn footer_usage_limits_of_both_clis_at_160_columns() {
     assert_snapshot!(screen);
 }
 
+/// `acme_app` with Claude's week at 83%, past the limit of 80% the user set for it.
+fn at_the_limit_app() -> crate::app::App {
+    use crate::limits::{Reading, Window};
+    use crate::store::Cli;
+    let mut app = acme_app();
+    let now = crate::util::now();
+    let resets_at = Some(now + 2 * 86400 + 4 * 3600 + 1800);
+    let week = Window { minutes: 10080, resets_at, used: 83.0 };
+    let reading =
+        Reading { at: now - 60, cli: "Claude".into(), windows: vec![week], ..Default::default() };
+    app.limits.fold(&reading, now);
+    Cli::Claude.set_limit(&mut app.config, Some(80));
+    app.limited = vec![(Cli::Claude, std::time::Instant::now())];
+    app
+}
+
+/// A session stopped at its CLI's usage limit, selected: what it last showed is still there to
+/// read, with why it stopped and how to carry on under it; the sidebar shows it asleep, and the
+/// footer marks the week that reached the limit.
+#[test]
+fn session_stopped_at_the_usage_limit_at_160_columns() {
+    let mut app = at_the_limit_app();
+    draw(&mut app, 160, 40);
+    attach_asleep(&mut app, "ENG-52", SESSION);
+    let screen = draw(&mut app, 160, 40);
+    assert!(
+        footer(&screen).contains("   Claude: 83% (limit 80%, resets in 2d 4h)   ▲"),
+        "{screen}"
+    );
+    let shown = [
+        "● I'll start with the token table.",
+        "Claude limit reached: 80% of the week",
+        "ENG-52's session is stopped until Claude is under your limit again",
+        "Enter starts it anyway · the limit is in Settings (ctrl+a ,), under General",
+    ];
+    for want in shown {
+        assert!(screen.contains(want), "{want:?} not shown:\n{screen}");
+    }
+    assert_snapshot!(screen);
+}
+
+/// A ticket not started since taskman did, selected at its CLI's usage limit: nothing stopped it,
+/// so the pane says it waits, and how to start it.
+#[test]
+fn session_waiting_at_the_usage_limit_at_160_columns() {
+    let mut app = at_the_limit_app();
+    let sel = app.sel;
+    app.tickets[sel].status.state = AgentState::NotStarted;
+    let screen = draw(&mut app, 160, 40);
+    let shown = [
+        "Claude limit reached: 80% of the week",
+        "ENG-52's session waits until Claude is under your limit again.",
+        "Press Enter to start it anyway.",
+    ];
+    for want in shown {
+        assert!(screen.contains(want), "{want:?} not shown:\n{screen}");
+    }
+    assert_snapshot!(screen);
+}
+
 /// `app` with a cap of $500 a month on what Claude sessions cost and `dollars` of it spent, as a
-/// session's record says: the reset two weeks off, so it draws the same on any day.
+/// session's record says: the reset two weeks off, so it draws the same on any day. A response's
+/// cost was seen, so the cap is in use unless the login reports limits too.
 fn spend_app(mut app: crate::app::App, dollars: u64) -> crate::app::App {
     let now = crate::util::now();
-    app.config.claude_cap_usd = Some(500.0);
-    app.config.claude_cap_day = crate::spend::day_away(now);
+    app.cost_seen = true;
+    app.config.set_claude_cap(Some(500_000_000));
+    app.config.set_cap_day(crate::spend::day_away(now));
     let mut record = crate::spend::Ledger::default();
     let counter = crate::spend::key("41-7", "conversation");
     record.note(&counter, now - 60, 0);
@@ -1734,7 +1822,7 @@ fn footer_spend_against_a_cap_at_160_columns() {
     assert!(footer(&screen).contains("   Claude: ~0%   ▲"), "{screen}");
     // With no cap, nothing, whatever was spent.
     let mut app = spend_app(acme_app(), 215);
-    app.config.claude_cap_usd = None;
+    app.config.set_claude_cap(None);
     let screen = draw(&mut app, 160, 40);
     assert!(!footer(&screen).contains("Claude"), "{screen}");
 }

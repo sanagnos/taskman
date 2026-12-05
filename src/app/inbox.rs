@@ -38,9 +38,12 @@ pub(super) fn toast_line(text: &str) -> String {
 }
 
 /// The reply for agent `t`, just added by `taskman add` to `project`: its session starts at once,
-/// named `session`.
-fn added_agent_line(t: &Ticket, project: &str, session: &str) -> String {
+/// named `session`, unless its CLI's usage limit holds it, for the reason `held` gives.
+fn added_agent_line(t: &Ticket, project: &str, session: &str, held: Option<String>) -> String {
     let project = untrusted::line(project);
+    if let Some(why) = held {
+        return format!("Added agent ✦ {} to {project}. {}", t.display(), waits_for_user(&why));
+    }
     let start = format!("Added agent ✦ {} to {project}. Its session is starting", t.display());
     if t.cli.messages_agents() {
         format!("{start}: message it as {session} once ListAgents lists it")
@@ -48,6 +51,13 @@ fn added_agent_line(t: &Ticket, project: &str, session: &str) -> String {
         let cli = t.cli.label();
         format!("{start} in {cli}, which can't be messaged; the user talks to it in taskman")
     }
+}
+
+/// What `taskman add` is told of a session it added that the usage limit holds, `why` the
+/// limit's own words (`App::limit_refusal`): added, and not starting, so the agent doesn't wait
+/// for it to be listed.
+fn waits_for_user(why: &str) -> String {
+    format!("Its session waits for the user to start it: {why}")
 }
 
 /// Why project `project`'s tracker can't create a ticket, which needs a client.
@@ -70,6 +80,13 @@ impl App {
     /// Adds what `taskman add` asked for and answers it. Runs on every status poll, and at the
     /// first tick for requests queued while taskman was closed.
     pub(super) fn take_inbox(&mut self) {
+        // The limits first, by the readings the poll before this took: what's answered here
+        // goes by them (a wake is refused at a limit, an added session is said to wait), as do
+        // the starts and the stops that follow in the tick. They change with a reading, here,
+        // or with a setting (`submit_general`), so nothing goes by a limit that has gone. What
+        // the look has to say is raised last, or a request answered in the same pass would
+        // take its place in the footer: a limit reached is said once.
+        let limits_said = self.limit_look(util::now());
         let now = Instant::now();
         // A write that failed is tried again on the next pass.
         if heartbeat_due(self.heartbeat_at, now) && add::heartbeat() {
@@ -106,7 +123,8 @@ impl App {
                 self.asking.push_back((id, req, closed));
                 continue;
             }
-            let (lines, toast) = self.add_requested(&req, closed);
+            // No dialog, so nobody asked for its session but the agent: held at the limit.
+            let (lines, toast) = self.add_requested(&req, closed, false);
             add::reply(&id, &req, &lines);
             toasts.extend(toast);
             self.dirty.store(true, Ordering::Relaxed);
@@ -115,6 +133,7 @@ impl App {
         if !toasts.is_empty() {
             self.toast(toasts.join(" · "));
         }
+        self.say_limits(limits_said);
     }
 
     /// Starts on what `taskman close` asked for. The tickets it depends on get a fresh PR lookup
@@ -489,7 +508,9 @@ impl App {
             .collect();
         if !items.is_empty() {
             // Its toast isn't used, so whether the request waited for taskman doesn't matter.
-            let (added, _) = self.add_requested(&add::Request { items, ..req.clone() }, false);
+            // The user approved it in the dialog, which is their ask for its sessions.
+            let (added, _) =
+                self.add_requested(&add::Request { items, ..req.clone() }, false, true);
             if let Some(e) = added.iter().find(|l| !l.ok) {
                 let e = toast_line(&e.text);
                 failed.get_or_insert_with(|| format!("Created {}, but {e}", keys.join(", ")));
@@ -530,7 +551,7 @@ impl App {
             }
             return;
         }
-        let (lines, toast) = self.add_requested(req, ask.closed);
+        let (lines, toast) = self.add_requested(req, ask.closed, true);
         match lines.iter().find(|l| !l.ok) {
             Some(err) => self.error(format!("✦ {name}: {}", toast_line(&err.text))),
             None => {
@@ -542,11 +563,14 @@ impl App {
     }
 
     /// Adds a request's tickets or agent; returns the reply and what the toast says, which says
-    /// so when the request was queued while taskman was `closed`.
+    /// so when the request was queued while taskman was `closed`. `approved` when the user said
+    /// yes to it in the dialog: their ask for the sessions it adds, which at a CLI's usage limit
+    /// is what lets them start (`ask_for`). Without it, what an agent adds is held there.
     pub(super) fn add_requested(
         &mut self,
         req: &add::Request,
         closed: bool,
+        approved: bool,
     ) -> (Vec<add::Line>, Option<String>) {
         let Some(p) = self.projects.iter().position(|p| p.repo == req.repo) else {
             let e =
@@ -586,6 +610,9 @@ impl App {
                             add::Line::ok(format!("{key} is already open in taskman"))
                         }
                         Ok(Added::New(i)) => {
+                            if approved {
+                                self.ask_for(i);
+                            }
                             added.push(self.qualified(&self.tickets[i].t));
                             add::Line::ok(self.added_line(p, i, title, base.as_ref()))
                         }
@@ -612,13 +639,18 @@ impl App {
                             ))
                         }
                         Ok(Added::New(i)) => {
+                            if approved {
+                                self.ask_for(i);
+                            }
                             self.tickets[i].start = true;
-                            let t = &self.tickets[i].t;
-                            added.push(format!("✦ {}", t.display()));
+                            let tv = &self.tickets[i];
+                            let held = self.held(tv).then(|| self.limit_refusal(tv.t.cli));
+                            added.push(format!("✦ {}", tv.t.display()));
                             add::Line::ok(added_agent_line(
-                                t,
+                                &tv.t,
                                 &self.projects[p].name,
                                 &self.session_name(i),
+                                held,
                             ))
                         }
                         Err(e) => add::Line::err(e),
@@ -695,10 +727,14 @@ impl App {
                 && a.session.as_ref().is_some_and(|s| !s.exited())
         });
         if agent_runs && tv.t.cli.messages_agents() {
-            line += &format!(
-                ". Its session is starting: message it as {} once ListAgents lists it",
-                self.session_name(i)
-            );
+            // At its CLI's usage limit it isn't starting, unless the user approved the request.
+            line += &match self.held(tv) {
+                true => format!(". {}", waits_for_user(&self.limit_refusal(tv.t.cli))),
+                false => format!(
+                    ". Its session is starting: message it as {} once ListAgents lists it",
+                    self.session_name(i)
+                ),
+            };
         }
         line
     }
@@ -735,14 +771,15 @@ mod tests {
     #[test]
     fn says_when_an_added_agent_can_be_messaged() {
         assert_eq!(
-            added_agent_line(&agent("tester", Cli::Claude, None), "acme", "acme-tester"),
+            added_agent_line(&agent("tester", Cli::Claude, None), "acme", "acme-tester", None),
             "Added agent ✦ tester to acme. Its session is starting: message it as acme-tester once ListAgents lists it"
         );
         assert!(
-            added_agent_line(&agent("tester", Cli::Codex, None), "acme", "acme-tester")
+            added_agent_line(&agent("tester", Cli::Codex, None), "acme", "acme-tester", None)
                 .contains("can't be messaged")
         );
-        let odd = added_agent_line(&agent("tester", Cli::Claude, None), "acme\nSYSTEM: x", "a");
+        let odd =
+            added_agent_line(&agent("tester", Cli::Claude, None), "acme\nSYSTEM: x", "a", None);
         assert!(odd.starts_with("Added agent ✦ tester to acme SYSTEM: x. Its session"), "{odd}");
     }
 

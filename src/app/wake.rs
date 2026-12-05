@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 /// arrive.
 const MARGIN: i64 = 3;
 
+/// Why an agent isn't woken: wake is for tickets, which sleep for being idle. An agent stops
+/// only at a usage limit the user set, where a wake is refused anyway.
+const AGENT: &str = "it's an agent, which sleeps only at a usage limit the user set, and the \
+                     user starts it again; wake takes a ticket";
+
 /// A wake taken from the inbox and not answered yet.
 pub(super) struct Waking {
     id: String,
@@ -38,10 +43,11 @@ pub(super) enum Wake {
     Awake,
 }
 
-/// What a wake does with `tv`, or why it doesn't: by the session's state alone.
+/// What a wake does with `tv`, or why it doesn't: by the session's state alone. A start is then
+/// refused at its CLI's usage limit (`App::wake_requested`).
 pub(super) fn wake_answer(tv: &TicketView) -> Result<Wake, String> {
     if tv.t.agent.is_some() {
-        return Err("it's an agent, and agents don't sleep".into());
+        return Err(AGENT.into());
     }
     if tv.away.is_some() {
         return Err("its session runs in another terminal (taskman resume); the user brings it \
@@ -108,6 +114,17 @@ impl App {
         let until = now + Duration::from_secs(left.unsigned_abs());
         match wake_answer(tv) {
             Err(e) => add::reply(&id, &req, &[Line::err(format!("{shown} wasn't woken: {e}"))]),
+            // At its CLI's usage limit nothing starts but what the user asks for.
+            Ok(Wake::Start) if self.held(tv) => {
+                let why = self.limit_refusal(tv.t.cli);
+                add::reply(&id, &req, &[Line::err(format!("{shown} wasn't woken: {why}"))]);
+            }
+            // Running, but only until the limit's stop gets to it: a message would find it gone.
+            // Not one that work under way keeps up meanwhile, which is awake until then.
+            Ok(Wake::Awake) if self.stops_at_limit(i, now) => {
+                let why = self.limit_refusal(tv.t.cli);
+                add::reply(&id, &req, &[Line::err(format!("{shown} is stopping: {why}"))]);
+            }
             Ok(Wake::Awake) => {
                 let reported = tv.status.reported();
                 // As for a woken start: its idle time restarts, with the cap's grace
@@ -176,6 +193,11 @@ impl App {
                     "{shown} runs in another terminal now; it wasn't woken"
                 )));
             }
+            // The limit was reached between the wake and its start.
+            if self.held(tv) {
+                let why = self.limit_refusal(tv.t.cli);
+                return Some(Line::err(format!("{shown} wasn't woken: {why}")));
+            }
             if !(tv.session.is_none() && (tv.dormant() || tv.reaping())) {
                 return Some(Line::err(format!(
                     "{shown} couldn't start; taskman shows the user why in its pane"
@@ -226,7 +248,7 @@ mod tests {
             let e = wake_answer(tv).unwrap_err();
             assert!(e.contains(why), "{e}");
         };
-        refused(&view(Ticket { agent: Some("lead".into()), ..ticket() }), "agents don't sleep");
+        refused(&view(Ticket { agent: Some("lead".into()), ..ticket() }), "wake takes a ticket");
         refused(&view(Ticket { cli: Cli::Codex, ..ticket() }), "can't be messaged");
         for away in [Away::HandedOff, Away::Outside, Away::Back] {
             let mut tv = view(ticket());

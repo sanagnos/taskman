@@ -104,9 +104,15 @@ pub struct TicketView {
     pub(super) last_screen: Option<Arc<Mutex<Parser>>>,
     /// Another session's conversation id its hooks reported and it wasn't given, once told.
     pub(super) switched: Option<String>,
-    /// Stopped to save memory (`sleep`), its state as it was; selecting it starts it again. Not
-    /// saved: after a restart nothing runs until selected anyway.
+    /// Stopped to save memory, or at its CLI's usage limit (`sleep`), its state as it was;
+    /// selecting it starts it again, unless the limit holds it. Not saved: after a restart
+    /// nothing runs until selected anyway.
     pub asleep: bool,
+    /// The user asked for its session while its CLI was at the usage limit they set
+    /// (`App::ask_for`): it starts, and stays up past its turn's end, until usage is back under
+    /// the limit, when this is cleared (`App::limit_tick`). A start at the limit needs it and a
+    /// stop needs it unset, so taskman never alternates the two by itself.
+    pub(super) asked: bool,
     /// What `sleep` looks at: when it was last selected and what runs under its CLI.
     pub(super) watch: Watch,
     /// Comment ids (and `c:`/`r:` PR ids, as in `seen_gh`) that were new when the ticket was
@@ -175,6 +181,7 @@ impl TicketView {
             last_screen: None,
             switched: None,
             asleep: false,
+            asked: false,
             watch: Watch::new(Instant::now(), false),
             fresh_jira: Vec::new(),
             fresh_gh: Vec::new(),
@@ -213,8 +220,9 @@ impl TicketView {
         }
     }
 
-    /// What the pane shows of the session: its screen while it runs and once it has ended (the
-    /// last one, once it's let go). None when a message stands in for it.
+    /// What the pane shows of the session: its screen while it runs, once it has ended (the
+    /// last one, once it's let go) and while it's asleep (the last one). None when a message
+    /// stands in for it.
     pub fn screen(&self) -> Option<&Arc<Mutex<Parser>>> {
         if self.background.is_some() {
             return None;
@@ -226,31 +234,37 @@ impl TicketView {
     }
 
     /// Its session has ended (`end` says why, once the poll has seen it), and the pane shows its
-    /// last screen.
+    /// last screen. Not one that's asleep, whose last screen shows too.
     pub fn ended(&self) -> bool {
         match &self.session {
             Some(s) => s.exited(),
-            None => self.last_screen.is_some(),
+            None => self.last_screen.is_some() && !self.asleep,
         }
     }
 
     /// Puts its session to sleep: stopped as a restart stops it, but its state stays as it was
     /// and `taskman status` says it's asleep, until it starts again. The marker is written first,
-    /// so an agent never reads the state the stopped CLI's SessionEnd hook leaves.
+    /// so an agent never reads the state the stopped CLI's SessionEnd hook leaves. Its last
+    /// screen stays, as an ended session's does (`release_ended`): one stopped in front of the
+    /// user, as its CLI's usage limit stops it, leaves what it last said to be read.
     pub(super) fn sleep(&mut self) {
         let marker = asleep_marker(&self.t);
         if let Some(dir) = marker.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(&marker, b"");
+        let screen = self.session.as_ref().map(|s| Arc::new(Mutex::new(s.last_screen())));
         self.stop_session();
+        self.last_screen = screen;
         self.asleep = true;
     }
 
-    /// No longer asleep: it started again, was handed off or stopped some other way.
+    /// No longer asleep: it started again, was handed off or stopped some other way. The screen
+    /// it went to sleep on goes with that.
     pub(super) fn rouse(&mut self) {
         if std::mem::take(&mut self.asleep) {
             let _ = std::fs::remove_file(asleep_marker(&self.t));
+            self.last_screen = None;
         }
     }
 
@@ -411,6 +425,10 @@ impl TicketView {
             self.status.waiting_since =
                 (state == AgentState::Needs).then(|| if rec.ts > 0 { rec.ts } else { util::now() });
         }
+        // Tasks its CLI left running in the background as a turn ended, which every hook's
+        // record repeats until a turn ends with none (`hook::background`): counted from the
+        // last record that says so, so the time runs only once no hook comes.
+        self.watch.background = rec.background.filter(|tasks| *tasks > 0).map(|_| Instant::now());
         self.status.permission = rec.permission();
         self.status.tool = rec.tool;
         self.status.input = rec.input;

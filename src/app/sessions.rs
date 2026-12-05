@@ -117,16 +117,17 @@ impl App {
     pub(super) fn ensure_selected_session(&mut self) {
         let area = self.areas.claude;
         let Some(tv) = self.tickets.get(self.sel) else { return };
-        // Selecting a sleeping session starts it again, on the same conversation.
+        // Selecting a sleeping session starts it again, on the same conversation: but for one
+        // held at its CLI's usage limit, which `start_session` leaves until the user asks.
         if tv.dormant() && !tv.waiting() && area.width > 0 {
             self.start_session(self.sel);
         }
         // An agent can only message sessions that are running: once a project's agent that
         // messages runs, start its ticket sessions that can be messaged too, one per tick. A
-        // ticket that's away won't start, and finding it every tick would hold up the rest. One
-        // asleep stays asleep: waking them all would undo the memory they were put to sleep to
-        // save. The agent sees it asleep (`taskman status`) and wakes the one it needs (`taskman
-        // wake`).
+        // ticket that's away won't start, nor one held at its CLI's usage limit, and finding it
+        // every tick would hold up the rest. One asleep stays asleep: waking them all would undo
+        // the memory they were put to sleep to save, or the limit they stopped for. The agent
+        // sees it asleep (`taskman status`) and wakes the one it needs (`taskman wake`).
         if area.width > 0
             && let Some(i) = (0..self.tickets.len()).find(|&i| {
                 let tv = &self.tickets[i];
@@ -137,6 +138,7 @@ impl App {
                     && !tv.asleep
                     && !tv.waiting()
                     && tv.away.is_none()
+                    && !self.held(tv)
                     && self.tickets.iter().any(|a| {
                         a.t.agent.is_some()
                             && a.t.cli.messages_agents()
@@ -148,9 +150,11 @@ impl App {
             self.start_session(i);
         }
         // Not while its last CLI is still being reaped: `start_session` would refuse, and the
-        // request would be lost.
+        // request would be lost. But for one held at its CLI's usage limit, which is refused
+        // either way: at once, so a wake that waits for it is told now, not that it's starting.
         if area.width > 0
-            && let Some(i) = self.tickets.iter().position(|tv| tv.start && !tv.reaping())
+            && let Some(i) =
+                self.tickets.iter().position(|tv| tv.start && (!tv.reaping() || self.held(tv)))
         {
             self.tickets[i].start = false;
             // Not started yet, or asleep (`taskman wake`). Otherwise it started some other way
@@ -168,6 +172,13 @@ impl App {
         // it's away: running elsewhere, or handed off until the user brings it back. Refused, a
         // wake's grace goes with the start (`woken`).
         if self.tickets[i].waiting() || self.tickets[i].away.is_some() {
+            self.tickets[i].woken = false;
+            return;
+        }
+        // Nor at its CLI's usage limit, unless the user asked for this one (`ask_for`): every
+        // start comes through here, so this is the one gate. Its pane says why, and Enter there
+        // asks.
+        if self.held(&self.tickets[i]) {
             self.tickets[i].woken = false;
             return;
         }
@@ -328,9 +339,11 @@ impl App {
         store::session_name(t, &self.projects, self.tickets.iter().map(|tv| &tv.t), &running)
     }
 
-    /// `ctrl+a R`: stops ticket `i`'s session; the next tick starts it again, once its CLI is
-    /// gone.
+    /// `ctrl+a R`, and Enter on a session that's down: stops ticket `i`'s session; the next
+    /// tick starts it again, once its CLI is gone. The user's own ask for it, which at its CLI's
+    /// usage limit is what lets it start.
     pub(super) fn restart_session(&mut self, i: usize) {
+        self.ask_for(i);
         if let Some(tv) = self.tickets.get_mut(i) {
             tv.stop_session();
             tv.status.state = AgentState::NotStarted;
@@ -378,6 +391,8 @@ impl App {
     /// in it once git is done. Anything else (the folder is back, or it was the project's) tries
     /// again.
     pub(super) fn remake_worktree(&mut self, i: usize) {
+        // The user's own ask for its session, at its CLI's usage limit too.
+        self.ask_for(i);
         let Some(tv) = self.tickets.get_mut(i) else { return };
         tv.stop_session();
         tv.gone = None;
@@ -402,6 +417,8 @@ impl App {
     /// Enter on a session that ended because Claude runs its conversation in the background:
     /// stops that copy, off the UI thread. `background_stopped` resumes it here.
     pub(super) fn stop_background_copy(&mut self) {
+        // The user's own ask for its session, at its CLI's usage limit too.
+        self.ask_for(self.sel);
         let Some(tv) = self.tickets.get_mut(self.sel) else { return };
         let (Some(b), Some(launch)) = (&mut tv.background, tv.launch.clone()) else { return };
         if b.stopping {
@@ -446,6 +463,8 @@ impl App {
     /// Enter on a session that's handed off or back: resumes it in the pane, with whatever it did
     /// outside. Started now, as the next poll would mark it back again.
     pub(super) fn bring_back(&mut self) {
+        // The user's own ask for it, at its CLI's usage limit too.
+        self.ask_for(self.sel);
         let Some(tv) = self.tickets.get_mut(self.sel) else { return };
         tv.away = None;
         tv.stop_session();

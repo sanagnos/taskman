@@ -164,7 +164,10 @@ impl App {
     }
 
     /// The CLI answered what it can do for fork `ask`: adds the agent, its session starting as a
-    /// fork of the source's conversation as it is when it starts, or says why it can't.
+    /// fork of the source's conversation as it is when it starts, or says why it can't. A fork
+    /// is the user's own (`prefix f`) or one they approved in the dialog, so it's their ask for
+    /// its session: it starts at its CLI's usage limit too (`ask_for`), and so with the
+    /// conversation as it is now, not as it is whenever the limit lets go.
     pub(super) fn forked(&mut self, ask: &ForkAsk, probe: Result<ForkProbe, String>) {
         let name = store::slug(&ask.name);
         let (p, i) = match self.check_fork(ask) {
@@ -202,6 +205,7 @@ impl App {
                 tv.t.fork = Some(fork);
                 tv.t.prompt_snapshot_off = probe.snapshot_off;
                 tv.start = true;
+                self.ask_for(j);
                 self.save();
                 self.toast(match &ask.from {
                     Some(from) => {

@@ -66,6 +66,13 @@ pub enum Reason {
 /// struct, so the file is the same byte for byte.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Record {
+    /// How many tasks the CLI said it still ran in the background as its turn ended
+    /// (`Cli::background_tasks`): subagents and the like, which have no process under it, so
+    /// the session isn't put to sleep under them (`app::sleep`). Only a turn's end sets or
+    /// clears it, and every record until the next one repeats it (`hook::background`); written
+    /// only when there are some. A release from before it reads the record as one without it.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub background: Option<u32>,
     /// What a permission prompt asks to run: the tool's command, path or input, as the CLI's
     /// PermissionRequest hook gave it, cut short. Untrusted text; written for "needs" only.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
@@ -251,7 +258,80 @@ mod tests {
                 v[field] = json!(value);
             }
         }
+        if let Some(tasks) = r.background {
+            v["background"] = json!(tasks);
+        }
         v.to_string()
+    }
+
+    /// The record as the release before `background` reads it (v0.1.48's `Record`, field for
+    /// field): sessions run the installed hook, which can be newer than the TUI that reads its
+    /// file.
+    #[derive(Deserialize, PartialEq, Debug, Default)]
+    struct Before {
+        #[serde(default, deserialize_with = "lenient")]
+        input: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        launch: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        message: String,
+        #[serde(default, deserialize_with = "lenient")]
+        name: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        reason: Option<Reason>,
+        #[serde(default, deserialize_with = "lenient")]
+        session_id: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        state: HookState,
+        #[serde(default, deserialize_with = "lenient")]
+        tool: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        ts: i64,
+    }
+
+    /// A turn's end with tasks still running in the background is, to a TUI from before the
+    /// field, the turn's end it always was: every field it knows reads as written, and the new
+    /// one is passed over. To this one, a record without it, or with anything else under it,
+    /// has none.
+    #[test]
+    fn an_older_release_reads_a_record_with_background_tasks_as_one_without() {
+        let r = Record {
+            background: Some(3),
+            state: HookState::Done,
+            session_id: Some("5f0c-11".into()),
+            message: "Started the three reviews".into(),
+            ts: 1760000000,
+            launch: Some("4242-1".into()),
+            name: Some("acme/lead".into()),
+            ..Record::default()
+        };
+        let text = r.to_string();
+        assert_eq!(
+            text,
+            r#"{"background":3,"launch":"4242-1","message":"Started the three reviews","name":"acme/lead","session_id":"5f0c-11","state":"done","ts":1760000000}"#
+        );
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            lenient_value::<Before>(v),
+            Before {
+                state: HookState::Done,
+                session_id: Some("5f0c-11".into()),
+                message: "Started the three reviews".into(),
+                ts: 1760000000,
+                launch: Some("4242-1".into()),
+                name: Some("acme/lead".into()),
+                ..Before::default()
+            }
+        );
+        assert_eq!(parse(&text), Some(r));
+        // None is not written, so every other record is byte for byte what it was.
+        let none = Record { state: HookState::Done, ts: 1, ..Record::default() };
+        assert!(!none.to_string().contains("background"));
+        for odd in [r#""3""#, "-1", "2.5", "4294967296", "true", "[3]", "null"] {
+            let text = format!(r#"{{"background":{odd},"state":"done","ts":7}}"#);
+            let r = parse(&text).unwrap();
+            assert_eq!((r.background, r.state, r.ts), (None, HookState::Done, 7), "{odd}");
+        }
     }
 
     #[test]
@@ -351,9 +431,10 @@ mod tests {
             prop::option::of(text()),
             prop::option::of(text()),
             prop::option::of(text()),
+            prop::option::of(any::<u32>()),
         )
             .prop_map(
-                |(state, session_id, message, ts, reason, launch, name, tool, input)| Record {
+                |(
                     state,
                     session_id,
                     message,
@@ -363,6 +444,20 @@ mod tests {
                     name,
                     tool,
                     input,
+                    background,
+                )| {
+                    Record {
+                        background,
+                        state,
+                        session_id,
+                        message,
+                        ts,
+                        reason,
+                        launch,
+                        name,
+                        tool,
+                        input,
+                    }
                 },
             )
     }
@@ -396,7 +491,7 @@ mod tests {
         /// when that's its type and as its default otherwise.
         #[test]
         fn reads_any_object(fields in prop::collection::btree_map(
-            prop::sample::select(vec!["state", "session_id", "message", "ts", "reason", "launch", "name", "tool", "input", "cwd"]),
+            prop::sample::select(vec!["state", "session_id", "message", "ts", "reason", "launch", "name", "tool", "input", "cwd", "background"]),
             value(),
             0..8,
         )) {
@@ -411,6 +506,8 @@ mod tests {
             prop_assert_eq!(r.reason.is_some(), v["reason"].is_string());
             prop_assert_eq!(r.launch, s("launch"));
             prop_assert_eq!(r.name, s("name"));
+            let tasks = v["background"].as_u64().and_then(|n| u32::try_from(n).ok());
+            prop_assert_eq!(r.background, tasks);
         }
 
         #[test]

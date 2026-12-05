@@ -23,6 +23,7 @@ mod forms;
 mod help;
 mod inbox;
 mod input;
+mod limit;
 mod mouse;
 mod poll;
 mod projects;
@@ -211,6 +212,26 @@ fn failed_worktree(app: &mut App) -> (usize, std::path::PathBuf) {
     (app.sel, in_the_way)
 }
 
+/// Adds ticket ENG-5 to project web (`web_project`), waits for its worktree, and removes it by
+/// hand, locked first when `locked`. Returns the ticket, the main checkout and the worktree.
+fn gone_worktree(app: &mut App, locked: bool) -> (usize, std::path::PathBuf, std::path::PathBuf) {
+    let (p, repo) = web_project(app);
+    let added = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, true);
+    assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
+    settle(app);
+    let folder = app.tickets[app.sel].t.cwd.clone();
+    assert_ne!(folder, repo);
+    if locked {
+        sh(&repo, &format!("git worktree lock '{}'", folder.display()));
+    }
+    // git still lists it, by its real path rather than the symlinked one.
+    std::fs::remove_dir_all(&folder).unwrap();
+    (app.sel, repo, folder)
+}
+
+/// What Claude Code prints, and ends with, for a conversation that runs in the background.
+const BACKGROUND: &str = "That session is running in the background (a1b2c3d4). Run `claude attach a1b2c3d4` to open it, or `claude stop a1b2c3d4` first to resume it here.";
+
 // ---- `taskman add` through the inbox -------------------------------------------------------
 
 /// Leaves a request in the inbox as `taskman add` does.
@@ -353,10 +374,12 @@ fn with_keychain(app: &mut App) -> std::path::PathBuf {
 }
 
 /// Sets a cap of `dollars` a month on what Claude sessions cost, resetting on a day two weeks
-/// off, so a cost noted now is inside the period on whatever day the test runs.
+/// off, so a cost noted now is inside the period on whatever day the test runs. On a login known
+/// to count in dollars: a response's cost was seen (and no limits, unless the test reads some).
 fn cap(app: &mut App, dollars: f64) {
-    app.config.claude_cap_usd = Some(dollars);
-    app.config.claude_cap_day = crate::spend::day_away(crate::util::now());
+    app.config.set_claude_cap(crate::spend::micros(dollars));
+    app.config.set_cap_day(crate::spend::day_away(crate::util::now()));
+    app.cost_seen = true;
 }
 
 /// Notes in the record of `key`'s session that its conversation, in start `launch` of the
@@ -366,6 +389,21 @@ fn costs(app: &App, key: &str, launch: &str, dollars: f64) {
     let status = store::status_file(&t.repo, &t.key);
     let cost = crate::spend::micros(dollars).unwrap();
     crate::spend::save(&status, launch, "conversation", cost, crate::util::now()).unwrap();
+}
+
+/// A reading of the week's limit, confirmed `ago` seconds ago and resetting in two days and a
+/// half: saved as the latest of `key`'s session, as its status line or its hooks save it.
+fn reads(app: &App, key: &str, cli: crate::store::Cli, used: f64, ago: i64) {
+    let now = crate::util::now();
+    let week = crate::limits::Window { minutes: 10080, resets_at: Some(now + 216_000), used };
+    let reading = crate::limits::Reading {
+        at: now - ago,
+        cli: cli.label().into(),
+        windows: vec![week],
+        ..Default::default()
+    };
+    let t = &app.tickets[index(app, key)].t;
+    crate::limits::save(&store::status_file(&t.repo, &t.key), reading).unwrap();
 }
 
 /// The footer's usage line, with all the room it could want.

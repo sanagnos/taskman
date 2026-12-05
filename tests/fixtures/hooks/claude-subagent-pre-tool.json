@@ -1,0 +1,1 @@
+{"session_id":"5f0c","transcript_path":"/home/dev/.claude/projects/-src-acme/5f0c.jsonl","cwd":"/src/acme","permission_mode":"auto","agent_id":"af6f188c1663f9db2","agent_type":"general-purpose","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cargo test tokens","description":"Run the token table tests"},"tool_use_id":"toolu_01"}

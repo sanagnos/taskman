@@ -7,6 +7,7 @@
 //! - `sync`: background fetches and worktree creation, and the messages they send back (`Msg`)
 //! - `sessions`: starting sessions, their names, handing them to another terminal and back
 //! - `sleep`: putting sessions nobody has looked at for a while to sleep, and waking them
+//! - `limit`: the limit the user sets on each CLI's usage: its unit, and whose rows Settings has
 //! - `launch`: how a session's CLI starts: its arguments, environment and brief
 //! - `input`: keys, the prefix commands, paste; `mouse`: the wheel, selecting, the clipboard
 //! - `forms`: fields and form keys; the forms are `add_form`, `settings`, `projects`, `accounts`
@@ -47,6 +48,7 @@ pub(crate) mod help;
 mod inbox;
 mod input;
 mod launch;
+mod limit;
 mod line_edit;
 mod mouse;
 mod poll;
@@ -241,6 +243,19 @@ pub struct App {
     /// saved at earlier runs (`spend::Total`): the footer shows it against a cap, where one is
     /// set and the login reports no limits (`estimate`).
     pub spend: crate::spend::Total,
+    /// A listed session's record has shown what a response cost (`spend::Ledger::rose`), in this
+    /// run: with no limits reported, its login counts in dollars (`limit_unit`). Kept for the
+    /// run whatever becomes of the session, as `limits` is, and found again from the listed
+    /// sessions' records at the next: the saved ledger would say it of sessions long closed.
+    pub cost_seen: bool,
+    /// The CLIs whose usage was at the limit the user set when last looked (`limit_tick`), each
+    /// with when it got there: their sessions stop once their turns end, work under way an hour
+    /// after that at most (`sleep::WIND_DOWN`), and none starts unasked (`held`).
+    pub(crate) limited: Vec<(store::Cli, Instant)>,
+    /// A notice that waits for the footer to be free, where a toast raised now would be
+    /// replaced by the next or dropped under an error: shown once nothing else is, and then
+    /// until a key (`expire_toast`).
+    pub(crate) unsaid: Option<String>,
     pub quit: bool,
     /// A file to open in the user's editor; the event loop hands it the terminal meanwhile.
     pub edit: Option<PathBuf>,
@@ -429,6 +444,9 @@ impl App {
             toast_log: Default::default(),
             limits: Default::default(),
             spend: Default::default(),
+            cost_seen: false,
+            limited: Vec::new(),
+            unsaid: None,
             quit: false,
             edit: None,
             bell: false,
@@ -635,19 +653,30 @@ impl App {
     }
 
     /// The month's spend as a share of the cap the user set, at `now`: None with no cap, which
-    /// is how it starts. For the one CLI that says what a session cost (`Cli::reports_cost`).
+    /// is how it starts, and where the limit isn't in dollars (`limit_unit`), so a cap set on
+    /// a login that reports limits shows nothing and stops nothing. For the one CLI that says
+    /// what a session cost (`Cli::reports_cost`).
     pub fn estimate(&self, now: i64) -> Option<spend::Estimate> {
         let cli = store::Cli::ALL.into_iter().find(|cli| cli.reports_cost())?;
+        if self.limit_unit(cli) != limit::Unit::Dollars {
+            return None;
+        }
         let cap = self.config.claude_cap()?;
-        let period = spend::Period::at(now, self.config.claude_cap_day)?;
+        let period = spend::Period::at(now, self.config.cap_day())?;
         Some(self.spend.estimate(cli, cap, &period))
     }
 
     /// The footer's usage line at `now`, in `room` columns: each CLI's limits, or for a login
-    /// with none and a cap set, the estimate of its spend (`limits::Facts::line_with`).
+    /// with none and a cap set, the estimate of its spend; a number at the limit the user set
+    /// says so (`limits::Facts::line_with`). Not one the limit no longer goes by, a reading with
+    /// no reset time past its hour (`limits::Facts::week_held`): the mark would say sessions
+    /// are held when none is.
     pub fn usage_line(&self, now: i64, room: usize) -> Option<String> {
         let selected = self.selected().map(|tv| tv.t.cli);
-        self.limits.line_with(now, room, selected, self.estimate(now).as_ref())
+        let estimate = self.estimate(now);
+        let limit =
+            |cli| self.percent_limit(cli).filter(|_| self.limits.week_held(cli, now).is_some());
+        self.limits.line_with(now, room, selected, estimate.as_ref(), &limit)
     }
 
     /// Toasts a failed save, and keeps toasting it until a save works: later toasts would hide a

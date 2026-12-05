@@ -405,6 +405,7 @@ pub fn run(state_arg: &str, args: &[String]) {
     out.tool = entry.tool;
     out.input = entry.input;
     out.launch = told.launch.clone().filter(|l| !l.is_empty());
+    out.background = background(cli, &v, out.launch.as_deref(), &prev);
     let _ = status_file::write(path, &out);
     // Before the turn's log, whose git calls can use up what time the CLI gives a hook.
     save_limits(path, cli, &v);
@@ -415,6 +416,22 @@ pub fn run(state_arg: &str, args: &[String]) {
     }
     let dir = session_dir(told.cwd.clone(), &v);
     log_turn(path, &v, told.repo.as_deref(), dir.as_deref());
+}
+
+/// How many tasks the CLI still runs in the background, for a hook's record
+/// (`Record::background`). Only a turn's end says: what its Stop hook's input lists
+/// (`Cli::background_tasks`), none written for none. Every other hook's record keeps what the
+/// last turn's end said (`prev`), whatever state it writes: a background subagent's own tool
+/// calls run the session's hooks after that end, and the reminder that the session waits for
+/// input can follow them, so a record that dropped the count would show a session whose
+/// subagent still works as idle with nothing running. Not what another start of the CLI left
+/// (`launch`): its tasks went with it.
+fn background(cli: Option<Cli>, v: &Value, launch: Option<&str>, prev: &Record) -> Option<u32> {
+    match v["hook_event_name"].as_str() {
+        Some("Stop") => cli.and_then(|c| c.background_tasks(v)).filter(|tasks| *tasks > 0),
+        _ if prev.launch.as_deref() == launch => prev.background,
+        _ => None,
+    }
 }
 
 /// Saves the account's usage limits for a CLI that writes them into the file its hooks name
@@ -825,7 +842,26 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
         input: None,
     };
     let (needs, asking) = (HookState::Needs, Some(Reason::Question));
-    Some(match v["hook_event_name"].as_str().unwrap_or("") {
+    let event = v["hook_event_name"].as_str().unwrap_or("");
+    Some(match event {
+        // A subagent's own tool calls run the session's hooks (`agent_id` says whose). While the
+        // last turn's end listed tasks (`prev.background`, carried until the next end, so a task
+        // that has finished since, or a dev server that never does, still counts), they're
+        // taken for those tasks' work, not a turn of the session's: the record stays as it is,
+        // so at a usage limit the hour bounds them as it does any work left running, where
+        // "working" would keep the session up until the subagent finished. A question too: a
+        // background subagent's fails, with nothing on screen, and it carries on. Not over
+        // "needs you": a call after it is most likely the answer, and keeping it would bring the
+        // prompt back once answered. A background subagent's call while a prompt of the
+        // session's own waits isn't one, and reads as working, as before. With no task listed
+        // (a Claude Code that lists none), a call writes as any other.
+        "PreToolUse" | "PostToolUse"
+            if v["agent_id"].is_string()
+                && prev.background.is_some()
+                && prev.state != HookState::Needs =>
+        {
+            kept(prev)
+        }
         "PreToolUse" if QUESTION_TOOLS.contains(&tool) => entry(needs, asking, &question(tool)),
         // Claude's prompts (it fires this for its questions and plans too) and Codex's approvals,
         // at the moment the prompt appears.
@@ -871,15 +907,22 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
         }
         // Claude starts its session again after compacting, also in the middle of a turn: keep
         // the state rather than calling a working session idle.
-        "SessionStart" if v["source"] == "compact" && prev.state != HookState::Unknown => Entry {
-            state: prev.state,
-            reason: prev.reason,
-            message: prev.message.clone(),
-            tool: prev.tool.clone(),
-            input: prev.input.clone(),
-        },
+        "SessionStart" if v["source"] == "compact" && prev.state != HookState::Unknown => {
+            kept(prev)
+        }
         _ => entry(state_arg, None, ""),
     })
+}
+
+/// What the record says now, written again as it is.
+fn kept(prev: &Record) -> Entry {
+    Entry {
+        state: prev.state,
+        reason: prev.reason,
+        message: prev.message.clone(),
+        tool: prev.tool.clone(),
+        input: prev.input.clone(),
+    }
 }
 
 fn question(tool: &str) -> String {
@@ -1003,6 +1046,65 @@ mod tests {
 
     fn entries(status: &Path) -> Vec<events_log::Entry> {
         events_log::read_entries(&events_log::log_path(status))
+    }
+
+    /// Only a turn's end says how many tasks its CLI still runs, as Claude Code's Stop hook
+    /// lists them, and only the next one's says otherwise: every hook's record between keeps
+    /// the count, for the same start of the CLI.
+    #[test]
+    fn a_turns_end_notes_the_tasks_its_cli_still_runs() {
+        let (claude, none, start) = (Some(Cli::Claude), Record::default(), Some("41-7"));
+        let listed = recorded("claude-stop-background.json");
+        assert_eq!(background(claude, &listed, start, &none), Some(1));
+        // None written for none: an empty list, no list (an older Claude Code), or what isn't
+        // one.
+        assert_eq!(background(claude, &recorded("claude-stop.json"), start, &none), None);
+        let stop = |tasks: Value| json!({ "hook_event_name": "Stop", "background_tasks": tasks });
+        assert_eq!(background(claude, &json!({ "hook_event_name": "Stop" }), start, &none), None);
+        for odd in [json!("two"), json!(2), json!({ "id": "a1" }), Value::Null] {
+            assert_eq!(background(claude, &stop(odd.clone()), start, &none), None, "{odd}");
+        }
+        // Every entry counts, whatever it says of itself.
+        let entries = stop(json!([{ "status": "completed" }, 7, null]));
+        assert_eq!(background(claude, &entries, start, &none), Some(3));
+        // Codex's Stop says nothing of them, nor does a session that names no CLI.
+        assert_eq!(background(Some(Cli::Codex), &listed, start, &none), None);
+        assert_eq!(background(None, &listed, start, &none), None);
+
+        // Between two ends every record keeps what the first said, whatever it is and whatever
+        // it lists itself: a subagent's own tool calls (recorded), the reminder that the session
+        // waits, the prompt that hands a task's result back.
+        let ended = Record {
+            background: Some(2),
+            state: HookState::Done,
+            launch: Some("41-7".into()),
+            ..Record::default()
+        };
+        assert_eq!(
+            background(claude, &recorded("claude-subagent-pre-tool.json"), start, &ended),
+            Some(2)
+        );
+        let events = [
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "Notification",
+            "PermissionRequest",
+            "SubagentStop",
+            "SessionEnd",
+        ];
+        for event in events {
+            let v = json!({ "hook_event_name": event, "background_tasks": [{ "id": "a1" }] });
+            assert_eq!(background(claude, &v, start, &ended), Some(2), "{event}");
+            assert_eq!(background(claude, &v, start, &none), None, "{event}");
+            // Another start of the CLI has none of the last one's tasks, nor a session that
+            // doesn't say which start it is.
+            assert_eq!(background(claude, &v, Some("41-8"), &ended), None, "{event}");
+            assert_eq!(background(claude, &v, None, &ended), None, "{event}");
+        }
+        // The next end says anew: fewer, or none.
+        assert_eq!(background(claude, &listed, start, &ended), Some(1));
+        assert_eq!(background(claude, &recorded("claude-stop.json"), start, &ended), None);
     }
 
     /// A hook's input recorded from a real CLI and trimmed to mock names.
@@ -1593,6 +1695,61 @@ mod tests {
             after("working", &codex, &Value::Null),
             Some(("needs".into(), Some("question"), "Codex is asking you a question".into()))
         );
+    }
+
+    /// A background subagent's tool calls come after its session's turn has ended (recorded
+    /// from Claude Code 2.1.337). While the turn's end listed tasks still running, they leave the
+    /// record as it is, its question too: they're that work, not a turn. Not "needs you", which
+    /// a call most likely answers (one a background subagent makes while the prompt still waits
+    /// doesn't, and reads as working, as before). With no task known they write working, as
+    /// before; and the session's own calls, with no `agent_id`, as ever.
+    #[test]
+    fn a_background_subagents_tool_calls_leave_its_session_as_it_was() {
+        let pre = recorded("claude-subagent-pre-tool.json");
+        let mut post = pre.clone();
+        post["hook_event_name"] = json!("PostToolUse");
+        let mut asks = pre.clone();
+        asks["tool_name"] = json!("AskUserQuestion");
+        let done = json!({ "state": "done", "message": "Claude is waiting for your input" });
+        let tasks = |mut prev: Value| {
+            prev["background"] = json!(1);
+            prev
+        };
+        let unchanged = |prev: &Value| {
+            let mut v = json!({ "state": prev["state"], "message": prev["message"] });
+            if !prev["reason"].is_null() {
+                v["reason"] = prev["reason"].clone();
+            }
+            v
+        };
+        let needs = json!({ "state": "needs", "reason": "permission", "message": "Run the build" });
+        for call in [&pre, &post, &asks] {
+            for prev in [&done, &json!({ "state": "idle", "message": "" })] {
+                assert_eq!(written("working", call, &tasks(prev.clone())), unchanged(prev));
+            }
+            let working = tasks(json!({ "state": "working", "message": "" }));
+            assert_eq!(written("working", call, &working)["state"], "working");
+        }
+        // After "needs you" a call is the answer: the prompt doesn't come back once answered.
+        assert_eq!(written("working", &pre, &tasks(needs.clone()))["state"], "working");
+        assert_eq!(written("working", &post, &tasks(needs.clone()))["state"], "working");
+        // No task known: as any call.
+        for prev in [&done, &needs] {
+            assert_eq!(written("working", &pre, prev)["state"], "working");
+            assert_eq!(written("working", &post, prev)["state"], "working");
+            assert_eq!(written("working", &asks, prev)["state"], "needs");
+        }
+        // The session's own calls have no `agent_id`: its question is "needs you" whatever runs.
+        let own = |call: &Value| {
+            let mut own = call.clone();
+            own.as_object_mut().unwrap().remove("agent_id");
+            own
+        };
+        assert_eq!(written("working", &own(&pre), &tasks(done.clone()))["state"], "working");
+        assert_eq!(written("working", &own(&asks), &tasks(done.clone()))["state"], "needs");
+        let mut odd = pre.clone();
+        odd["agent_id"] = json!(7);
+        assert_eq!(written("working", &odd, &tasks(done.clone()))["state"], "working");
     }
 
     #[test]

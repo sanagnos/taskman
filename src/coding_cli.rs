@@ -255,6 +255,68 @@ impl Cli {
         }
     }
 
+    /// The Settings row for the limit the user sets on its usage (`app::limit`).
+    pub fn limit_label(self) -> &'static str {
+        match self {
+            Cli::Claude => "Claude limit",
+            Cli::Codex => "Codex limit",
+        }
+    }
+
+    /// The config file's key for the limit the user sets on its usage.
+    pub fn limit_key(self) -> &'static str {
+        match self {
+            Cli::Claude => "claude_limit_percent",
+            Cli::Codex => "codex_limit_percent",
+        }
+    }
+
+    /// What `config` has under that key, as the file has it.
+    fn limit_value(self, config: &store::Config) -> Option<&serde_json::Value> {
+        match self {
+            Cli::Claude => config.claude_limit_percent.as_ref(),
+            Cli::Codex => config.codex_limit_percent.as_ref(),
+        }
+    }
+
+    /// How many tasks the CLI says it still runs in the background as a turn ends, from the
+    /// `input` of its Stop hook: subagents, shell commands and the like, started in the turn and
+    /// not finished. Claude Code lists them there (`background_tasks`, as its hooks reference
+    /// has it; seen in 2.1.336), one entry each until it ends, and each one's end starts a turn
+    /// whose own end lists what's left. Every entry counts, whatever it says of itself: what an
+    /// entry's fields may hold isn't documented. None for a CLI that doesn't say: Codex.
+    pub fn background_tasks(self, input: &serde_json::Value) -> Option<u32> {
+        match self {
+            Cli::Claude => {
+                let tasks = input.get("background_tasks")?.as_array()?;
+                Some(u32::try_from(tasks.len()).unwrap_or(u32::MAX))
+            }
+            Cli::Codex => None,
+        }
+    }
+
+    /// The percent of its week's limit the user limits it to in `config`, when one is set: a
+    /// whole number from 1 to 100. Anything else set by hand is no limit (`limit_odd`).
+    pub fn limit(self, config: &store::Config) -> Option<u8> {
+        let percent = self.limit_value(config)?.as_u64()?;
+        u8::try_from(percent).ok().filter(|percent| (1..=100).contains(percent))
+    }
+
+    /// Whether `config` has a limit for it that isn't one, which reads as no limit: taskman
+    /// says so at start (`App::say_odd_limits`) rather than refuse a config file for it.
+    pub fn limit_odd(self, config: &store::Config) -> bool {
+        self.limit_value(config).is_some() && self.limit(config).is_none()
+    }
+
+    /// Sets that limit in `config`; None for no limit.
+    pub fn set_limit(self, config: &mut store::Config, percent: Option<u8>) {
+        let value = percent.map(serde_json::Value::from);
+        match self {
+            Cli::Claude => config.claude_limit_percent = value,
+            Cli::Codex => config.codex_limit_percent = value,
+        }
+    }
+
     /// Whether what it reports of its limits carries no time of its own, so a reading is dated
     /// when taskman reads it: Claude Code's status line input. Codex's rollout lines each have
     /// theirs (`limits::confirmed`).

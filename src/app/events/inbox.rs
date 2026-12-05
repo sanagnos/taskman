@@ -598,7 +598,7 @@ fn a_new_ticket_is_created_only_through_the_dialog() {
         "items": [{ "kind": "new", "title": "Build log" }],
     }))
     .unwrap();
-    let (lines, toast) = app.add_requested(&req, false);
+    let (lines, toast) = app.add_requested(&req, false, false);
     assert!(!lines[0].ok && lines[0].text.contains("waits for the user's approval"), "{lines:?}");
     assert_eq!(toast, None);
 }

@@ -374,6 +374,13 @@ impl App {
         if self.scroll_key(&key) {
             return;
         }
+        // A key into the selected session while it runs is the user asking for it, which at its
+        // CLI's usage limit keeps it up (`ask_for`); so is Enter where it starts one that's down
+        // or brings one back, each of which asks as it does so. Enter that does nothing, as on a
+        // session running in another terminal, asks for nothing.
+        if self.tickets[self.sel].session.as_ref().is_some_and(|s| !s.exited()) {
+            self.ask_for(self.sel);
+        }
         let tv = &mut self.tickets[self.sel];
         if let Some(s) = tv.session.as_ref().filter(|s| !s.exited()) {
             tv.status.key(tv.t.cli, &key, || s.screen_count("Interrupted"));
@@ -391,6 +398,8 @@ impl App {
                 if let Some(p) = &mut tv.t.pending_worktree {
                     p.error = None;
                 }
+                // Its session starts once the worktree is made.
+                self.ask_for(self.sel);
             }
             _ if key.code == KeyCode::Enter
                 && matches!(tv.away, Some(Away::HandedOff | Away::Back)) =>
@@ -705,8 +714,13 @@ impl App {
             Mode::Form(form) => paste_into(form, text),
             Mode::Settings(s) if s.editing => paste_into(&mut s.form, text),
             Mode::Normal if !self.prefix => {
-                // Like a key, a paste ends the selection.
+                // Like a key, a paste ends the selection, and is the user asking for the
+                // running session it goes to (`ask_for`).
                 self.selection = None;
+                let session = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref());
+                if session.is_some_and(|s| !s.exited()) {
+                    self.ask_for(self.sel);
+                }
                 if let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) {
                     s.reset_scroll();
                     if !s.paste(text) {

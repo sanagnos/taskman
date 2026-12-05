@@ -267,21 +267,6 @@ fn once_a_hook_fires_the_screen_is_not_read_for_the_trust_question() {
 
 // ---- the account's usage limits (`limits`, `App::poll_status`) ----------------------------------
 
-/// A reading of the week's limit, confirmed `ago` seconds ago and resetting in two days and a
-/// half: saved as the latest of `key`'s session, as its status line or its hooks save it.
-fn reads(app: &App, key: &str, cli: Cli, used: f64, ago: i64) {
-    let now = crate::util::now();
-    let week = limits::Window { minutes: 10080, resets_at: Some(now + 216_000), used };
-    let reading = limits::Reading {
-        at: now - ago,
-        cli: cli.label().into(),
-        windows: vec![week],
-        ..Default::default()
-    };
-    let t = &app.tickets[index(app, key)].t;
-    limits::save(&store::status_file(&t.repo, &t.key), reading).unwrap();
-}
-
 /// The footer's limits, with all the room they could want.
 fn limits_line(app: &App) -> Option<String> {
     app.limits.line(crate::util::now(), 200, None)
@@ -363,6 +348,66 @@ fn spend_record(app: &App, key: &str) -> std::path::PathBuf {
     crate::spend::file(&store::status_file(&t.repo, &t.key))
 }
 
+/// The status line saves the limits and then the cost, and may do both between the poll's two
+/// looks at a session's records. The cost is looked at first, so limits saved by then are found
+/// in the same poll: a cost with no limits is what a login that reports none looks like
+/// (`App::limit_unit`), and mustn't show for one poll, the cap in dollars in force with it. Here
+/// the cost's record is a named pipe, which holds the poll at its read until the test has saved
+/// the limits and then written the record: both land between the two looks. The pipe is read
+/// once: by then a file is in its place, so a poll that came to open the record twice would read
+/// that, where a pipe with nobody to write to it would hold the whole test run for good.
+#[test]
+fn limits_saved_while_the_cost_is_read_are_seen_in_the_same_poll() {
+    use std::io::Write as _;
+    let mut app = acme_app();
+    cap(&mut app, 500.0);
+    app.cost_seen = false;
+    // A record that says a response cost something, as the status line writes it.
+    let elsewhere = store::state_dir().join("elsewhere/ENG-52.json");
+    std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    for dollars in [0.0, 150.0] {
+        let cost = crate::spend::micros(dollars).unwrap();
+        crate::spend::save(&elsewhere, "41-1", "conversation", cost, crate::util::now()).unwrap();
+    }
+    let file = crate::spend::file(&elsewhere);
+    let text = std::fs::read(&file).unwrap();
+    let record = spend_record(&app, "ENG-52");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    let c = std::ffi::CString::new(record.to_str().unwrap()).unwrap();
+    // SAFETY: `c` is a path as a C string that lives through the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let t = &app.tickets[index(&app, "ENG-52")].t;
+    let status = store::status_file(&t.repo, &t.key);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Opened once the poll has opened the pipe to read it: after its look at the cost began.
+        let mut pipe = std::fs::File::options().write(true).open(&record).unwrap();
+        let now = crate::util::now();
+        let week =
+            crate::limits::Window { minutes: 10080, resets_at: Some(now + 217_800), used: 40.0 };
+        let reading = crate::limits::Reading {
+            at: now,
+            cli: "Claude".into(),
+            windows: vec![week],
+            ..Default::default()
+        };
+        crate::limits::save(&status, reading).unwrap();
+        // Before the pipe is written and closed, which lets the poll go on: the reader keeps
+        // the pipe it opened, and the next to open the record finds the file.
+        std::fs::rename(&file, &record).unwrap();
+        pipe.write_all(&text).unwrap();
+        drop(pipe);
+        let _ = tx.send(());
+    });
+    app.poll_status();
+    let written = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert!(written.is_ok(), "the poll never read the cost's record");
+    assert!(app.cost_seen, "the cost wasn't read");
+    assert!(app.limits.reported(Cli::Claude), "the limits were looked at before the cost");
+    assert_eq!(app.limit_unit(Cli::Claude), crate::app::limit::Unit::Percent);
+    assert_eq!(usage(&app).unwrap(), "Claude: 40%");
+}
+
 #[test]
 fn the_months_spend_shows_against_a_cap_where_the_login_reports_no_limits() {
     let mut app = acme_app();
@@ -413,12 +458,12 @@ fn the_months_spend_shows_against_a_cap_where_the_login_reports_no_limits() {
     let now = crate::util::now();
     let resets = app.estimate(now).unwrap().resets_at;
     let (_, _, day) = crate::spend::local_date(resets).unwrap();
-    assert_eq!(day, u32::from(app.config.claude_cap_day));
+    assert_eq!(day, u32::from(app.config.cap_day()));
     assert!((13 * 86_400..=15 * 86_400).contains(&(resets - now)), "{}", resets - now);
     // Another day, another reset.
-    app.config.claude_cap_day = crate::spend::day_away(now + 86_400);
+    app.config.set_cap_day(crate::spend::day_away(now + 86_400));
     let later = crate::spend::local_date(app.estimate(now).unwrap().resets_at).unwrap();
-    assert_eq!(later.2, u32::from(app.config.claude_cap_day));
+    assert_eq!(later.2, u32::from(app.config.cap_day()));
     // A login that reports limits shows those, cap or no cap.
     reads(&app, "ENG-52", Cli::Claude, 24.0, 30);
     app.poll_status();
