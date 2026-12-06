@@ -34,6 +34,7 @@ mod proctree;
 mod replay;
 mod resume;
 mod selection;
+mod service;
 mod session;
 mod session_ids;
 mod spend;
