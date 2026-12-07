@@ -18,6 +18,17 @@ the machine boots, with nobody logged in. Attach to it over ssh with: taskman at
   uninstall  stop it, as quitting taskman would, and remove it
   status     whether it runs, and since when";
 
+const ATTACH_USAGE: &str = "Usage: taskman attach
+
+Attaches this terminal to taskman running in the background (taskman service install), starting
+it first if it's stopped. Detach with tmux's prefix, then d: taskman runs on.
+
+The same by hand, once it runs: tmux -L taskman attach -t taskman";
+
+/// How long `taskman attach` waits for the service's tmux session: a supervisor waits up to 40s
+/// for a taskman a killed one left to finish quitting.
+const ATTACH_WAIT: Duration = Duration::from_secs(60);
+
 /// The unit's name, for systemctl.
 pub const UNIT: &str = "taskman.service";
 
@@ -721,6 +732,129 @@ fn status() -> Result<i32, String> {
     Ok(code)
 }
 
+// ---- attach ---------------------------------------------------------------------------------
+
+/// Whether `tmux_env`, the `TMUX` variable of a shell in tmux (its server's socket, the server's
+/// pid and the session's number, with commas between), names the service's server: a socket
+/// named `SOCKET` in tmux's folder for user `uid`, wherever `TMUX_TMPDIR` put that.
+pub fn inside_service(tmux_env: &str, uid: u32) -> bool {
+    // From the end: a socket's path may hold a comma.
+    let mut parts = tmux_env.rsplitn(3, ',');
+    let socket = match (parts.next(), parts.next(), parts.next()) {
+        (Some(_), Some(_), Some(socket)) => Path::new(socket),
+        _ => return false,
+    };
+    socket.file_name().is_some_and(|n| n == SOCKET)
+        && socket.parent().and_then(Path::file_name).is_some_and(|n| *n == *format!("tmux-{uid}"))
+}
+
+/// Whether this shell runs in the service's tmux.
+fn in_the_service() -> bool {
+    // SAFETY: getuid reads no memory and can't fail.
+    let uid = unsafe { libc::getuid() };
+    std::env::var("TMUX").is_ok_and(|t| inside_service(&t, uid))
+}
+
+/// What a taskman started by hand says instead of "another taskman is already running" when the
+/// one holding the state folder is the service's.
+pub fn running_instead() -> Option<String> {
+    if !service_taskman_holds_the_state() {
+        return None;
+    }
+    Some(if in_the_service() {
+        "it runs in this tmux already, as the background service: switch to its window with \
+         tmux's prefix, then w"
+            .into()
+    } else {
+        "it's running in the background already, as a service: attach to it with: taskman attach"
+            .into()
+    })
+}
+
+/// `taskman attach`.
+pub fn attach(args: &[String]) -> i32 {
+    crate::cli::run("attach", ATTACH_USAGE, args, |args| {
+        let mut lex = Lexer::new(args, ATTACH_USAGE);
+        match lex.next()? {
+            None => attach_now(),
+            Some(Arg::Option(_)) => Err(lex.unknown()),
+            Some(Arg::Word(w)) => Err(format!("unknown argument {w}\n\n{ATTACH_USAGE}")),
+        }
+    })
+}
+
+/// Starts the service if it isn't running, waits for its tmux session and becomes `tmux attach`.
+/// Never starts a tmux server of its own: one started here would be this login's, and end with it.
+fn attach_now() -> Result<i32, String> {
+    if std::env::var("TMUX").is_ok_and(|t| !t.is_empty()) {
+        if in_the_service() {
+            out!("You're attached to it already. Detach with tmux's prefix, then d.");
+            return Ok(0);
+        }
+        return Err("this terminal is in tmux already: detach from it first, or nest the \
+                    service's tmux in it with: TMUX= taskman attach"
+            .into());
+    }
+    not_root()?;
+    has_systemd()?;
+    call("tmux", &["-V"], CALL)?;
+    let user = User::me()?;
+    let shown = show(&user)?;
+    match shown.load.as_str() {
+        "loaded" => {}
+        "not-found" => {
+            return Err("taskman doesn't run in the background here yet: taskman service \
+                        install sets it up and starts it"
+                .into());
+        }
+        _ => return Err(report(&shown, 0).0),
+    }
+    if tmux_out(&["has-session", "-t", SESSION]).is_none() {
+        // The service's taskman would only stop again, held (`HELD`).
+        if crate::store::locked() && !service_taskman_holds_the_state() {
+            let who = lock_holder().map(|p| format!(" (pid {p})")).unwrap_or_default();
+            return Err(format!(
+                "another taskman is running{who} on the same state, so the service's can't \
+                 start: quit that one ({} q), then run this again",
+                keys::prefix()
+            ));
+        }
+        if !shown.running() {
+            let _ = systemctl(&["reset-failed", UNIT], CALL);
+            systemctl(&["start", UNIT], STOP)?;
+            out!("Started taskman in the background.");
+        }
+        wait_for_session(&user)?;
+    }
+    use std::os::unix::process::CommandExt;
+    let err = tmux(&["attach-session", "-t", SESSION]).env_remove("TMUX").exec();
+    Err(format!("couldn't run tmux: {err}"))
+}
+
+/// Waits for the service's tmux session, failing with why when the service stops meanwhile.
+fn wait_for_session(user: &User) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    let mut said = false;
+    while tmux_out(&["has-session", "-t", SESSION]).is_none() {
+        let shown = show(user)?;
+        if !shown.running() && shown.active != "activating" {
+            let (line, _) = report(&shown, monotonic_us());
+            return Err(format!("the taskman service stopped as it started: {line}"));
+        }
+        if start.elapsed() > ATTACH_WAIT {
+            return Err("the taskman service runs, but its tmux session isn't there: \
+                        journalctl --user -u taskman says why"
+                .into());
+        }
+        if !said && start.elapsed() > Duration::from_secs(2) {
+            out!("Waiting for taskman to start...");
+            said = true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 // ---- the supervisor ---------------------------------------------------------------------------
 
 /// `recorded` (install's PATH) and then what `login` (the login shell's) adds to it, each folder
@@ -779,6 +913,8 @@ pub enum Said {
     Quit,
     /// It couldn't start, saying why.
     Failed(String),
+    /// It started, then stopped with an error.
+    Errored(String),
 }
 
 /// The file `Said` is written to, in the state folder.
@@ -789,6 +925,7 @@ impl Said {
         match self {
             Said::Quit => "quit\n".into(),
             Said::Failed(why) => format!("failed\n{why}\n"),
+            Said::Errored(why) => format!("error\n{why}\n"),
         }
     }
 
@@ -797,6 +934,7 @@ impl Said {
         match first {
             "quit" => Some(Said::Quit),
             "failed" => Some(Said::Failed(rest.trim_end().to_string())),
+            "error" => Some(Said::Errored(rest.trim_end().to_string())),
             _ => None,
         }
     }
@@ -828,13 +966,15 @@ pub enum Ending {
     Quit,
     /// It couldn't start.
     Failed(String),
+    /// It stopped with an error.
+    Errored(String),
     /// The tmux server ended first, taking the pane with it.
     ServerGone,
     /// It left its heartbeat: killed outright, or crashed.
     Crashed,
-    /// It quit as it does on a signal, but not one the supervisor sent: systemd stopping a scope
-    /// it was moved into, say, or someone's `kill`.
-    Stopped,
+    /// It said nothing: a signal from outside the service, its terminal closed, or no room to
+    /// write in the state folder.
+    Unsaid,
 }
 
 impl Ending {
@@ -842,13 +982,15 @@ impl Ending {
     /// lock, what taskman said, whether the tmux server is gone, and whether the heartbeat is
     /// left (`add::left_behind`).
     pub fn read(held: bool, said: Option<Said>, server_gone: bool, heartbeat_left: bool) -> Self {
+        // A quit comes first: another taskman may have started on the state meanwhile.
         match said {
-            _ if held => Ending::Held,
             Some(Said::Quit) => Ending::Quit,
+            _ if held => Ending::Held,
             Some(Said::Failed(why)) => Ending::Failed(why),
+            Some(Said::Errored(why)) => Ending::Errored(why),
             None if server_gone => Ending::ServerGone,
             None if heartbeat_left => Ending::Crashed,
-            None => Ending::Stopped,
+            None => Ending::Unsaid,
         }
     }
 
@@ -867,16 +1009,13 @@ impl Ending {
         Some(match self {
             Ending::Quit | Ending::Held => return None,
             Ending::Failed(why) => format!("taskman couldn't start: {why}"),
+            Ending::Errored(why) => format!("taskman stopped with an error: {why}"),
             Ending::ServerGone => "the tmux server ended, and taskman with it".into(),
             Ending::Crashed => format!(
                 "taskman crashed or was killed (a crash is written to {})",
                 crate::store::panics_log()
             ),
-            Ending::Stopped => {
-                "taskman was stopped from outside the service (a signal, or its terminal \
-                 closed), not quit"
-                    .into()
-            }
+            Ending::Unsaid => "taskman ended without saying why".into(),
         })
     }
 }
@@ -908,8 +1047,8 @@ fn lock_holder() -> Option<i32> {
     text.trim().parse().ok()
 }
 
-/// Whether the state folder is held by the service's taskman (one started with `PANE_FLAG`): one
-/// a supervisor that was killed left, still quitting.
+/// Whether the state folder is held by the service's taskman (one started with `PANE_FLAG`): the
+/// service's, or one a supervisor that was killed left, still quitting.
 fn service_taskman_holds_the_state() -> bool {
     crate::store::locked()
         && lock_holder().is_some_and(|pid| {
@@ -1068,7 +1207,7 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
         );
     } else if let Some(says) = end.says()
         // Stopping, taskman's ending is the supervisor's doing; but not a failed start.
-        && (!stopping || matches!(end, Ending::Failed(_)))
+        && (!stopping || matches!(end, Ending::Failed(_) | Ending::Errored(_)))
     {
         eprintln!("taskman service: {}", crate::untrusted::clean(&says));
     }
@@ -1313,19 +1452,23 @@ mod tests {
     fn how_it_ended() {
         let read = |held, said, gone, left| Ending::read(held, said, gone, left);
         let failed = || Some(Said::Failed("couldn't read config.json".into()));
-        // Another taskman on the state comes first: nothing this one says or left changes it.
-        assert_eq!(read(true, Some(Said::Quit), false, false), Ending::Held);
-        assert_eq!(read(true, None, true, true), Ending::Held);
-        // Only the user's quit is a quit; a failed start is a failure, whatever else it left.
+        // The user's quit is a quit, even with another taskman started on the state since.
+        assert_eq!(read(true, Some(Said::Quit), false, false), Ending::Quit);
         assert_eq!(read(false, Some(Said::Quit), true, false), Ending::Quit);
+        // Otherwise another taskman on the state comes first: this one can't start.
+        assert_eq!(read(true, None, true, true), Ending::Held);
+        assert_eq!(read(true, failed(), false, false), Ending::Held);
+        // A failed start or an error is a failure, whatever else it left.
         assert_eq!(read(false, failed(), false, false).status(), 1);
         assert!(matches!(read(false, failed(), true, true), Ending::Failed(_)));
         // Unsaid: a signal from elsewhere, the server gone, a kill or crash. All restart.
         assert_eq!(read(false, None, true, false), Ending::ServerGone);
         assert_eq!(read(false, None, false, true), Ending::Crashed);
-        assert_eq!(read(false, None, false, false), Ending::Stopped);
-        let statuses = [Ending::Quit, Ending::Held, Ending::Stopped, Ending::Crashed];
-        assert_eq!(statuses.map(|e| e.status()), [0, HELD, 1, 1]);
+        assert_eq!(read(false, None, false, false), Ending::Unsaid);
+        let errored = read(false, Some(Said::Errored("broken pipe".into())), false, true);
+        assert_eq!(errored.says().unwrap(), "taskman stopped with an error: broken pipe");
+        let statuses = [Ending::Quit, Ending::Held, Ending::Unsaid, Ending::Crashed, errored];
+        assert_eq!(statuses.map(|e| e.status()), [0, HELD, 1, 1, 1]);
         assert_eq!(Ending::Quit.says(), None);
         assert_eq!(Ending::Held.says(), None);
         assert_eq!(
@@ -1335,8 +1478,44 @@ mod tests {
     }
 
     #[test]
+    fn inside_the_services_tmux() {
+        assert!(inside_service("/tmp/tmux-1000/taskman,4321,0", 1000));
+        assert!(inside_service("/run/a,b/tmux-1000/taskman,4321,0", 1000));
+        // Another server, another user's, or no tmux at all.
+        assert!(!inside_service("/tmp/tmux-1000/default,4321,0", 1000));
+        assert!(!inside_service("/tmp/tmux-1001/taskman,4321,0", 1000));
+        assert!(!inside_service("/tmp/tmux-1000/taskman", 1000));
+        assert!(!inside_service("", 1000));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// The service's socket is found wherever it is, and nothing else is taken for it.
+        #[test]
+        fn finds_the_services_socket(
+            folder in "(/[a-z,. ]{1,8}){0,3}",
+            name in "[a-z,-]{1,10}",
+            uid in 0u32..70000,
+            pid in 1u32..1_000_000,
+            session in 0u32..50,
+        ) {
+            let ours = format!("{folder}/tmux-{uid}/taskman,{pid},{session}");
+            prop_assert!(inside_service(&ours, uid));
+            let other = format!("{folder}/tmux-{uid}/{name},{pid},{session}");
+            prop_assert_eq!(inside_service(&other, uid), name == "taskman");
+        }
+    }
+
+    #[test]
     fn what_taskman_said() {
-        for said in [Said::Quit, Said::Failed("bad\nfile".into()), Said::Failed(String::new())] {
+        let all = [
+            Said::Quit,
+            Said::Failed("bad\nfile".into()),
+            Said::Failed(String::new()),
+            Said::Errored("no terminal".into()),
+        ];
+        for said in all {
             assert_eq!(Said::parse(&said.text()), Some(said));
         }
         assert_eq!(Said::parse(""), None);

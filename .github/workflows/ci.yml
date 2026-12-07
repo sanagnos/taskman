@@ -51,7 +51,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       # The background service's supervisor is tested on a real tmux (tests/service.rs), which
-      # fails rather than skip its tests when CI is set and tmux is missing.
+      # fails rather than skipping its tests when CI is set and tmux is missing.
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
