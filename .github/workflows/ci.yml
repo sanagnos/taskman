@@ -50,6 +50,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      # The background service's supervisor is tested on a real tmux (tests/service.rs), which
+      # fails rather than skip its tests when CI is set and tmux is missing.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@0.9.148
@@ -118,6 +122,7 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-llvm-cov
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
       # The tests and scripts/test-install.sh, whose `taskman update` runs outside cargo test.
       - run: scripts/coverage.sh
       - name: Report

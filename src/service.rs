@@ -37,13 +37,16 @@ pub const HELD: i32 = 75;
 /// without, and quits with `HELD` when another taskman holds the state folder.
 pub const PANE_FLAG: &str = "--service-pane";
 
-/// What systemd tells the process it starts, which would reach every pane of the tmux server and
-/// every CLI in them: tmux clears only `LISTEN_*`, and a program seeing `JOURNAL_STREAM` may log as
-/// if to the journal.
+/// What systemd tells the process it starts about the service (systemd.exec(5), "Environment
+/// Variables Set or Propagated by the Service Manager"), which would reach every pane of the tmux
+/// server and every CLI in them: tmux clears only `LISTEN_*`, a program seeing `JOURNAL_STREAM` may
+/// log as if to the journal, and one using `MEMORY_PRESSURE_WATCH` would watch the service's memory
+/// rather than its own. Not those every login has too (`PATH`, `HOME`, `XDG_RUNTIME_DIR`).
 const SYSTEMD_ENV: &[&str] = &[
     "INVOCATION_ID",
     "JOURNAL_STREAM",
     "MANAGERPID",
+    "MAINPID",
     "SYSTEMD_EXEC_PID",
     "NOTIFY_SOCKET",
     "LISTEN_PID",
@@ -51,7 +54,30 @@ const SYSTEMD_ENV: &[&str] = &[
     "LISTEN_FDNAMES",
     "WATCHDOG_PID",
     "WATCHDOG_USEC",
+    "MEMORY_PRESSURE_WATCH",
+    "MEMORY_PRESSURE_WRITE",
+    "FDSTORE",
+    "RUNTIME_DIRECTORY",
+    "STATE_DIRECTORY",
+    "CACHE_DIRECTORY",
+    "LOGS_DIRECTORY",
+    "CONFIGURATION_DIRECTORY",
+    "CREDENTIALS_DIRECTORY",
+    "LOG_NAMESPACE",
+    "TRIGGER_UNIT",
+    "TRIGGER_PATH",
+    "TRIGGER_TIMER_REALTIME_USEC",
+    "TRIGGER_TIMER_MONOTONIC_USEC",
 ];
+
+/// The user bus's address for the tmux server, one nothing listens on. tmux built with systemd
+/// support (Ubuntu's, for one) asks the user manager, over the bus, to move each new pane into a
+/// scope of its own (`tmux-spawn-*.scope`), out of taskman.service: the unit's OOMPolicy and
+/// KillMode would then not reach taskman and its CLIs, and systemd stopping that scope when one CLI
+/// is killed for memory (`OOMPolicy=stop`, the default for scopes) would stop taskman too. The
+/// call is made by the server, with its own environment, so a server that can't reach the bus
+/// leaves the pane where it is; the pane gets the real address back (`set-environment`).
+const NO_BUS: &str = "unix:path=/dev/null";
 
 /// How many starts systemd allows in `START_MINUTES` before it gives up on the unit, every start
 /// counted (systemd.unit(5)), not only the restarts after a crash.
@@ -621,7 +647,7 @@ fn install() -> Result<i32, String> {
         && let Err(e) = write(true)
     {
         let _ = call("loginctl", &["disable-linger", "--no-ask-password", &user.name], CALL);
-        return Err(e);
+        return Err(format!("taskman runs now, but won't start when this machine boots: {e}"));
     }
     match linger {
         Linger::On | Linger::Turned => {
@@ -744,15 +770,114 @@ impl Watched {
     }
 }
 
-/// How taskman ended, from what it left, for the supervisor's exit status: another taskman holding
-/// the state folder (`held`) is `HELD`; its heartbeat gone is a quit, 0; left behind, it crashed
-/// or was killed, 1. Not tmux's `pane_dead_status`: tmux 3.4 can miss the end of a pane's process
-/// under load (seen in 2 of 36 servers at once), leaving it unreaped with no status.
-pub fn ending(held: bool, heartbeat_left: bool) -> i32 {
-    match (held, heartbeat_left) {
-        (true, _) => HELD,
-        (false, false) => 0,
-        (false, true) => 1,
+/// What the service's taskman says about how it ended, in a file in the state folder
+/// (`SAID_FILE`), for the supervisor: only `prefix q` is a quit, and only taskman knows that one
+/// came, while what it prints as it fails to start can be lost with its pane.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Said {
+    /// The user quit it.
+    Quit,
+    /// It couldn't start, saying why.
+    Failed(String),
+}
+
+/// The file `Said` is written to, in the state folder.
+const SAID_FILE: &str = "service-ended";
+
+impl Said {
+    fn text(&self) -> String {
+        match self {
+            Said::Quit => "quit\n".into(),
+            Said::Failed(why) => format!("failed\n{why}\n"),
+        }
+    }
+
+    fn parse(text: &str) -> Option<Said> {
+        let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+        match first {
+            "quit" => Some(Said::Quit),
+            "failed" => Some(Said::Failed(rest.trim_end().to_string())),
+            _ => None,
+        }
+    }
+
+    /// Written by the service's taskman (`PANE_FLAG`) as it ends. Best effort: unwritten, the
+    /// ending counts as a failure, and systemd starts it again.
+    pub fn say(&self) {
+        let file = crate::store::state_dir().join(SAID_FILE);
+        let _ = crate::store::write_atomic(&file, self.text().as_bytes());
+    }
+
+    /// What the last taskman said, taken so the next one starts with nothing said.
+    fn take() -> Option<Said> {
+        let file = crate::store::state_dir().join(SAID_FILE);
+        let said = std::fs::read_to_string(&file).ok().and_then(|t| Said::parse(&t));
+        let _ = std::fs::remove_file(&file);
+        said
+    }
+}
+
+/// How taskman ended, as far as the supervisor can tell. Not from tmux's `pane_dead_status`, which
+/// tmux 3.4 sometimes never sets when its systemd support has moved the pane (seen with the user
+/// bus reachable, 1 in 144 servers started at once; never without it).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// Another taskman holds the state folder; starting again won't change that.
+    Held,
+    /// The user quit it.
+    Quit,
+    /// It couldn't start.
+    Failed(String),
+    /// The tmux server ended first, taking the pane with it.
+    ServerGone,
+    /// It left its heartbeat: killed outright, or crashed.
+    Crashed,
+    /// It quit as it does on a signal, but not one the supervisor sent: systemd stopping a scope
+    /// it was moved into, say, or someone's `kill`.
+    Stopped,
+}
+
+impl Ending {
+    /// From what's left once taskman has ended: whether another process holds the state folder's
+    /// lock, what taskman said, whether the tmux server is gone, and whether the heartbeat is
+    /// left (`add::left_behind`).
+    pub fn read(held: bool, said: Option<Said>, server_gone: bool, heartbeat_left: bool) -> Self {
+        match said {
+            _ if held => Ending::Held,
+            Some(Said::Quit) => Ending::Quit,
+            Some(Said::Failed(why)) => Ending::Failed(why),
+            None if server_gone => Ending::ServerGone,
+            None if heartbeat_left => Ending::Crashed,
+            None => Ending::Stopped,
+        }
+    }
+
+    /// The supervisor's exit status: 0 for a quit, which `Restart=on-failure` leaves stopped;
+    /// `HELD`, which it doesn't restart (`RestartPreventExitStatus`); 1, a failure it restarts.
+    pub fn status(&self) -> i32 {
+        match self {
+            Ending::Quit => 0,
+            Ending::Held => HELD,
+            _ => 1,
+        }
+    }
+
+    /// What goes to the journal, for all but `Held`, which names the other taskman.
+    fn says(&self) -> Option<String> {
+        Some(match self {
+            Ending::Quit | Ending::Held => return None,
+            Ending::Failed(why) => format!("taskman couldn't start: {why}"),
+            Ending::ServerGone => "the tmux server ended, and taskman with it".into(),
+            Ending::Crashed => format!(
+                "taskman crashed or was killed (a crash is written to {})",
+                crate::store::panics_log()
+            ),
+            Ending::Stopped => {
+                "taskman was stopped from outside the service (a signal, or its terminal \
+                 closed), not quit"
+                    .into()
+            }
+        })
     }
 }
 
@@ -775,6 +900,22 @@ fn tmux(args: &[&str]) -> Command {
 fn tmux_out(args: &[&str]) -> Option<String> {
     let out = proc::run(&mut tmux(args), CALL).ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The pid in the state folder's lock file: who last took the lock.
+fn lock_holder() -> Option<i32> {
+    let text = std::fs::read_to_string(crate::store::state_dir().join("lock")).ok()?;
+    text.trim().parse().ok()
+}
+
+/// Whether the state folder is held by the service's taskman (one started with `PANE_FLAG`): one
+/// a supervisor that was killed left, still quitting.
+fn service_taskman_holds_the_state() -> bool {
+    crate::store::locked()
+        && lock_holder().is_some_and(|pid| {
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            cmdline.split(|&b| b == 0).any(|arg| arg == PANE_FLAG.as_bytes())
+        })
 }
 
 /// How often the supervisor looks whether taskman has ended.
@@ -823,17 +964,40 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
     let login = std::env::var("PATH").unwrap_or_default();
     let path = merged_path(recorded.as_deref().unwrap_or(""), &login);
 
-    // A server left by a supervisor that was killed: its taskman would hold the state folder.
-    if tmux_out(&["has-session", "-t", SESSION]).is_some() {
-        eprintln!("taskman service: stopping the tmux server a stopped service left running");
+    // What a supervisor that was killed left: its tmux server, or its taskman still quitting after
+    // systemd killed the server. Either would hold the state folder.
+    let leftover = tmux_out(&["has-session", "-t", SESSION]).is_some();
+    if leftover {
+        eprintln!(
+            "taskman service: a tmux server from before (the service was killed) is still \
+                   running: stopping it"
+        );
         let _ = tmux_out(&["kill-server"]);
+    }
+    if leftover || service_taskman_holds_the_state() {
         let until = std::time::Instant::now() + Duration::from_secs(40);
         while crate::store::locked() && std::time::Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(200));
+            if let Ok(Heard::Stop) = rx.recv_timeout(Duration::from_millis(200)) {
+                return Ok(0);
+            }
         }
     }
+    // A stop that came meanwhile: no taskman to start only to stop it again.
+    if let Ok(Heard::Stop) = rx.try_recv() {
+        return Ok(0);
+    }
+    let _ = Said::take();
 
-    let mut start = tmux(&[
+    // The pane's user bus: the server's own can't be reached (`NO_BUS`).
+    let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+    let mut set_bus = vec!["start-server", ";", "set-environment", "-g"];
+    match &bus {
+        Some(address) => set_bus.extend(["DBUS_SESSION_BUS_ADDRESS", address.as_str()]),
+        None => set_bus.extend(["-u", "DBUS_SESSION_BUS_ADDRESS"]),
+    }
+    set_bus.push(";");
+    let mut start = tmux(&set_bus);
+    start.args([
         "new-session",
         "-d",
         "-s",
@@ -850,7 +1014,7 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
         PANE_FLAG,
         ";",
         // In the same command sequence as the session, so it applies before taskman can end: the
-        // pane stays, for what it showed as it ended to go to the journal.
+        // session stays after taskman, so a server that's gone tells its end from taskman's own.
         "set-option",
         "-w",
         "-t",
@@ -862,7 +1026,7 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
     for var in SYSTEMD_ENV {
         start.env_remove(var);
     }
-    start.env("PATH", &path);
+    start.env("PATH", &path).env("DBUS_SESSION_BUS_ADDRESS", NO_BUS);
     let out = proc::run(&mut start, CALL).map_err(|e| format!("couldn't run tmux: {e}"))?;
     let Ok(pid) = String::from_utf8_lossy(&out.stdout).trim().parse::<i32>() else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -892,26 +1056,23 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
     }
     // The lock file names who took the lock. A lock still held in this taskman's name is a process
     // it forked a moment before it was killed, which holds it until it runs its program.
-    let holder = std::fs::read_to_string(crate::store::state_dir().join("lock"))
-        .ok()
-        .and_then(|p| p.trim().parse::<i32>().ok());
+    let holder = lock_holder();
     let held = crate::store::locked() && holder != Some(pid);
-    let status = ending(held, crate::add::left_behind());
-    if status == HELD {
+    let server_gone = tmux_out(&["has-session", "-t", SESSION]).is_none();
+    let end = Ending::read(held, Said::take(), server_gone, crate::add::left_behind());
+    if end == Ending::Held {
         let who = holder.map(|p| format!(" (pid {p})")).unwrap_or_default();
         eprintln!(
             "taskman service: {}",
             crate::store::already_running(&crate::store::state_dir(), &who)
         );
-    } else if status != 0 && !stopping {
-        // What taskman said as it ended, which only the pane shows, if tmux kept it.
-        if let Some(screen) = tmux_out(&["capture-pane", "-p", "-J", "-t", SESSION]) {
-            for line in screen.lines().filter(|l| !l.trim().is_empty()) {
-                eprintln!("{}", crate::untrusted::line(line));
-            }
-        }
-        eprintln!("taskman service: taskman ended without quitting: it crashed or was killed");
+    } else if let Some(says) = end.says()
+        // Stopping, taskman's ending is the supervisor's doing; but not a failed start.
+        && (!stopping || matches!(end, Ending::Failed(_)))
+    {
+        eprintln!("taskman service: {}", crate::untrusted::clean(&says));
     }
+    let status = end.status();
     let _ = tmux_out(&["kill-server"]);
     Ok(if stopping { 0 } else { status })
 }
@@ -1150,10 +1311,36 @@ mod tests {
 
     #[test]
     fn how_it_ended() {
-        assert_eq!(ending(true, true), HELD);
-        assert_eq!(ending(true, false), HELD);
-        assert_eq!(ending(false, false), 0);
-        assert_eq!(ending(false, true), 1);
+        let read = |held, said, gone, left| Ending::read(held, said, gone, left);
+        let failed = || Some(Said::Failed("couldn't read config.json".into()));
+        // Another taskman on the state comes first: nothing this one says or left changes it.
+        assert_eq!(read(true, Some(Said::Quit), false, false), Ending::Held);
+        assert_eq!(read(true, None, true, true), Ending::Held);
+        // Only the user's quit is a quit; a failed start is a failure, whatever else it left.
+        assert_eq!(read(false, Some(Said::Quit), true, false), Ending::Quit);
+        assert_eq!(read(false, failed(), false, false).status(), 1);
+        assert!(matches!(read(false, failed(), true, true), Ending::Failed(_)));
+        // Unsaid: a signal from elsewhere, the server gone, a kill or crash. All restart.
+        assert_eq!(read(false, None, true, false), Ending::ServerGone);
+        assert_eq!(read(false, None, false, true), Ending::Crashed);
+        assert_eq!(read(false, None, false, false), Ending::Stopped);
+        let statuses = [Ending::Quit, Ending::Held, Ending::Stopped, Ending::Crashed];
+        assert_eq!(statuses.map(|e| e.status()), [0, HELD, 1, 1]);
+        assert_eq!(Ending::Quit.says(), None);
+        assert_eq!(Ending::Held.says(), None);
+        assert_eq!(
+            read(false, failed(), false, false).says().unwrap(),
+            "taskman couldn't start: couldn't read config.json"
+        );
+    }
+
+    #[test]
+    fn what_taskman_said() {
+        for said in [Said::Quit, Said::Failed("bad\nfile".into()), Said::Failed(String::new())] {
+            assert_eq!(Said::parse(&said.text()), Some(said));
+        }
+        assert_eq!(Said::parse(""), None);
+        assert_eq!(Said::parse("quitting\n"), None);
     }
 
     /// systemd's reading of one double-quoted word of a command line, from systemd.syntax(7) and

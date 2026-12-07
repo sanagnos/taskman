@@ -513,6 +513,14 @@ fn main() -> anyhow::Result<()> {
     }
 
     let exe = std::env::current_exe()?;
+    // The service's taskman, in its tmux pane, which tells the supervisor how it ended
+    // (`service::Said`).
+    let pane = args.get(1).is_some_and(|a| a == service::PANE_FLAG);
+    let failed = |why: String| {
+        if pane {
+            service::Said::Failed(why).say();
+        }
+    };
     // Before the alternate screen, so these stay on the terminal.
     let (running, saved, config, before) = match open_state() {
         Ok(state) => state,
@@ -520,7 +528,10 @@ fn main() -> anyhow::Result<()> {
             eprintln!("taskman: {e}");
             // The service's taskman can't start while another holds the state folder, and starting
             // it again won't change that (`service::HELD`).
-            let held = args.get(1).is_some_and(|a| a == service::PANE_FLAG) && store::locked();
+            let held = pane && store::locked();
+            if !held {
+                failed(e);
+            }
             std::process::exit(if held { service::HELD } else { 1 });
         }
     };
@@ -530,6 +541,7 @@ fn main() -> anyhow::Result<()> {
         Err(e) => {
             drop(running);
             eprintln!("{}", no_terminal(&e));
+            failed(no_terminal(&e));
             std::process::exit(1);
         }
     };
@@ -560,7 +572,13 @@ fn main() -> anyhow::Result<()> {
         // as usual from here.
         CRASH_UNSAID.store(false, Ordering::Relaxed);
         let result = run(&mut terminal, &mut app, enhanced, &signals, &tty);
-        if tty.wait(Duration::ZERO) == Input::Gone {
+        let gone = tty.wait(Duration::ZERO) == Input::Gone;
+        // Only the quit dialog is a quit: a signal or a closed terminal, also handled as one here,
+        // is the service's failure, which systemd answers by starting it again.
+        if pane && result.is_ok() && app.quit && !signals.received() && !gone {
+            service::Said::Quit.say();
+        }
+        if gone {
             detach_output();
             // A draw that failed was only how the loop found out (first, on macOS): quit as on
             // prefix q.
@@ -571,6 +589,9 @@ fn main() -> anyhow::Result<()> {
 
     release_terminal(enhanced);
     shutdown(app, &signals);
+    if let Err(e) = &result {
+        failed(format!("{e:#}"));
+    }
     result
 }
 

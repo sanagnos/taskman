@@ -4,9 +4,10 @@
 //! turns lingering on, noting in the unit that it did, which a reinstall keeps and uninstall
 //! reads to turn it off again; status says what systemd says, and never "quit" when systemd
 //! doesn't answer. Neither touches a unit taskman didn't write. The supervisor the unit runs
-//! (`taskman service run`) is run on a real tmux, on a socket folder of the test's own: a stop has
-//! taskman save and quit, a crash ends it with a failure and a quit cleanly, and another taskman on
-//! the state ends it with the status that isn't restarted.
+//! (`taskman service run`) is run on a real tmux, on a socket folder of the test's own and with no
+//! user bus to reach: a stop has taskman save and quit, and only the user's quit ends it cleanly
+//! (a crash, a signal from elsewhere, the server gone or a failed start are failures, which
+//! systemd restarts), while another taskman on the state ends it with the status that isn't.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -80,7 +81,8 @@ case "$1" in
     if [ -e '{sd}/refuse-linger' ]; then
       echo "Could not enable linger: Access denied" >&2; exit 1
     fi
-    echo yes > '{sd}/linger' ;;
+    echo yes > '{sd}/linger'
+    if [ -e '{sd}/lock-units' ]; then chmod a-w '{units}'; fi ;;
   disable-linger) echo no > '{sd}/linger' ;;
 esac
 "#
@@ -306,8 +308,14 @@ fn asks_for_a_command() {
 // ---- the supervisor, on a real tmux ---------------------------------------------------------
 
 /// Whether tmux is here to run the supervisor's tests with; they say so and pass when it isn't.
+/// Whether tmux is here to test the supervisor on. CI installs it, so there a missing tmux fails
+/// the test rather than skip it unseen.
 fn tmux_here() -> bool {
     let here = Command::new("tmux").arg("-V").output().is_ok_and(|o| o.status.success());
+    assert!(
+        here || std::env::var_os("CI").is_none(),
+        "tmux isn't installed, and CI should have it"
+    );
     if !here {
         eprintln!("tmux isn't installed: skipping the supervisor's test");
     }
@@ -331,14 +339,22 @@ impl Drop for Server {
     }
 }
 
+/// The user bus the tests give the supervisor: one that isn't there, so tmux's systemd support
+/// never reaches the developer's own user manager, whatever the test does.
+const BUS: &str = "unix:path=/nonexistent/taskman-test-bus";
+
 /// `taskman service run` in `dir` with `args`, as the unit runs it but with systemd's variables
 /// made up, so the test sees them kept from taskman.
 fn supervisor(dir: &Path, args: &[&str]) -> (Child, Server) {
     std::fs::create_dir_all(dir.join("tmux")).unwrap();
+    std::fs::create_dir_all(dir.join("run")).unwrap();
     let mut cmd = taskman(dir);
     cmd.env("TMUX_TMPDIR", dir.join("tmux"))
+        .env("XDG_RUNTIME_DIR", dir.join("run"))
+        .env("DBUS_SESSION_BUS_ADDRESS", BUS)
         .env("INVOCATION_ID", "0123456789abcdef")
         .env("JOURNAL_STREAM", "8:12345")
+        .env("MEMORY_PRESSURE_WATCH", "/sys/fs/cgroup/taskman.service/memory.pressure")
         .args(["service", "run"])
         .args(args)
         .stdin(Stdio::null())
@@ -379,6 +395,25 @@ fn running(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// A process's environment, a variable a line.
+fn environment(pid: i32) -> Vec<String> {
+    let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+    env.split(|&b| b == 0).map(|v| String::from_utf8_lossy(v).into_owned()).collect()
+}
+
+/// The supervisor's tmux server's pid.
+fn server_pid(dir: &Path) -> i32 {
+    let out = tmux(dir).args(["display-message", "-p", "#{pid}"]).output().unwrap();
+    stdout(&out).trim().parse().unwrap()
+}
+
+/// Whether `pid` catches SIGTERM, which the supervisor does from the start.
+fn catches_sigterm(pid: u32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:")).unwrap_or("0");
+    u64::from_str_radix(caught.trim(), 16).is_ok_and(|bits| bits & (1 << (libc::SIGTERM - 1)) != 0)
+}
+
 /// Waits for the supervisor to end, returning its exit status and what it said.
 fn ended(dir: &Path, mut child: Child) -> (Option<i32>, String) {
     let until = Instant::now() + LIMIT;
@@ -404,16 +439,19 @@ fn a_stop_has_taskman_save_and_quit() {
     let dir = scratch_dir("service-stop");
     let (child, _server) = supervisor(&dir, &["--path", "/installed/bin:/usr/bin"]);
     let pid = pane_pid(&dir);
-    // The pane's environment: install's PATH first, and nothing systemd told the supervisor.
-    let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
-    let env: Vec<String> =
-        env.split(|&b| b == 0).map(|v| String::from_utf8_lossy(v).into_owned()).collect();
+    // The pane's environment: install's PATH first, the user bus, and nothing systemd told the
+    // supervisor about the service.
+    let env = environment(pid);
     let path = env.iter().find_map(|v| v.strip_prefix("PATH=")).unwrap();
     assert!(path.starts_with("/installed/bin:/usr/bin:"), "{path}");
     assert!(path.split(':').filter(|d| *d == "/usr/bin").count() == 1, "{path}");
-    for var in ["INVOCATION_ID=", "JOURNAL_STREAM="] {
+    for var in ["INVOCATION_ID=", "JOURNAL_STREAM=", "MEMORY_PRESSURE_WATCH="] {
         assert!(!env.iter().any(|v| v.starts_with(var)), "{var} reached taskman");
     }
+    assert!(env.contains(&format!("DBUS_SESSION_BUS_ADDRESS={BUS}")), "{env:?}");
+    // The server, which would move the pane out of the service, has no bus to ask.
+    let server = environment(server_pid(&dir));
+    assert!(server.contains(&"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null".into()), "{server:?}");
 
     // SAFETY: kill sends a signal and touches no memory.
     unsafe { libc::kill(i32::try_from(child.id()).unwrap(), libc::SIGTERM) };
@@ -437,11 +475,106 @@ fn a_crash_ends_it_as_a_failure() {
     unsafe { libc::kill(pid, libc::SIGKILL) };
     let (code, err) = ended(&dir, child);
     assert_eq!(code, Some(1), "{err}");
-    assert!(
-        err.contains("taskman service: taskman ended without quitting: it crashed or was killed"),
-        "{err}"
-    );
+    assert!(err.contains("taskman service: taskman crashed or was killed (a crash is"), "{err}");
     assert!(!tmux(&dir).args(["has-session"]).output().unwrap().status.success());
+}
+
+#[test]
+fn a_signal_from_elsewhere_is_a_failure() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-signal");
+    let (child, _server) = supervisor(&dir, &[]);
+    let pid = pane_pid(&dir);
+    // As systemd stopping a scope tmux moved the pane into, after one CLI was killed for memory.
+    // SAFETY: as above.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("taskman was stopped from outside the service"), "{err}");
+    // It quit as on a signal, saving: only the service didn't count it as one.
+    assert!(!alive(&dir).exists());
+}
+
+#[test]
+fn the_tmux_server_ending_is_a_failure() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-server");
+    let (child, _server) = supervisor(&dir, &[]);
+    pane_pid(&dir);
+    // SAFETY: as above.
+    unsafe { libc::kill(server_pid(&dir), libc::SIGKILL) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("the tmux server ended, and taskman with it"), "{err}");
+}
+
+#[test]
+fn a_failed_start_says_why_in_the_journal() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-bad-config");
+    std::fs::write(dir.join("config.json"), "{ not json").unwrap();
+    let (child, _server) = supervisor(&dir, &[]);
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("taskman service: taskman couldn't start: "), "{err}");
+    assert!(err.contains("config.json"), "{err}");
+}
+
+#[test]
+fn waits_for_a_killed_services_taskman_and_stops_when_asked() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-leftover");
+    // The service's taskman, still quitting after its supervisor and server were killed: it holds
+    // the state folder, and the lock file names it.
+    let state = dir.join("state/taskman");
+    std::fs::create_dir_all(&state).unwrap();
+    let code = r#"open(my $f, ">", "lock") or die; flock($f, 2) or die;
+        select((select($f), $| = 1)[0]); print $f $$; sleep 30"#;
+    let mut holder = Command::new("perl")
+        .args(["-e", code, "--", "--service-pane"])
+        .current_dir(&state)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    wait_for(&dir, "the lock to be taken", || {
+        Command::new("flock")
+            .args(["-n", "-s"])
+            .arg(state.join("lock"))
+            .arg("true")
+            .status()
+            .is_ok_and(|s| !s.success())
+    });
+
+    // Asked to stop while it waits, it stops without starting another.
+    let (child, _server) = supervisor(&dir, &[]);
+    let id = child.id();
+    wait_for(&dir, "the supervisor to catch signals", || catches_sigterm(id));
+    // SAFETY: as above.
+    unsafe { libc::kill(i32::try_from(id).unwrap(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(25), "it waited for the lock");
+    assert!(!tmux(&dir).args(["has-session"]).output().unwrap().status.success());
+
+    // Otherwise it starts once that taskman has gone.
+    let (child, _server) = supervisor(&dir, &[]);
+    let id = child.id();
+    wait_for(&dir, "the supervisor to catch signals", || catches_sigterm(id));
+    let _ = holder.kill();
+    let _ = holder.wait();
+    pane_pid(&dir);
+    // SAFETY: as above.
+    unsafe { libc::kill(i32::try_from(id).unwrap(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
 }
 
 #[test]
@@ -451,7 +584,7 @@ fn a_quit_ends_it_cleanly() {
     }
     let dir = scratch_dir("service-quit");
     let (child, _server) = supervisor(&dir, &[]);
-    pane_pid(&dir);
+    let pid = pane_pid(&dir);
     let screen =
         || stdout(&tmux(&dir).args(["capture-pane", "-p", "-t", "taskman"]).output().unwrap());
     // Once it draws, so the keys reach it rather than the terminal queries it starts with.
@@ -463,7 +596,9 @@ fn a_quit_ends_it_cleanly() {
     assert!(tmux(&dir).args(["send-keys", "-t", "taskman", "Enter"]).status().unwrap().success());
     let (code, err) = ended(&dir, child);
     assert_eq!(code, Some(0), "{err}");
+    assert_eq!(err, "");
     assert!(!alive(&dir).exists());
+    assert!(!running(pid));
 }
 
 #[test]
@@ -556,5 +691,24 @@ fn an_unclear_linger_answer_writes_no_note() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("It starts when this machine boots"));
     // Lingering may have been on already: uninstall mustn't turn it off.
+    assert!(!std::fs::read_to_string(&unit).unwrap().contains("taskman-enabled-linger"));
+}
+
+#[test]
+fn lingering_is_turned_off_again_when_the_note_cant_be_written() {
+    let dir = scratch_dir("service-note");
+    let unit = fake_systemd(&dir);
+    // The unit folder turns read-only as lingering goes on, so the note can't be added.
+    std::fs::write(dir.join("sd/lock-units"), "").unwrap();
+    let out = service(&dir, &["install"]);
+    let folder = unit.parent().unwrap();
+    std::fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("taskman runs now, but won't start when this machine boots: "),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(linger(&dir), "no");
     assert!(!std::fs::read_to_string(&unit).unwrap().contains("taskman-enabled-linger"));
 }
