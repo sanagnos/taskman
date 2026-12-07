@@ -1,0 +1,1 @@
+- On a Linux server with systemd, `taskman service install` runs taskman in the background, in tmux, from boot and with nobody logged in, restarting it after a crash; `taskman attach` attaches to it over ssh, starting it if it's stopped. `taskman service status` and `uninstall` go with it, and `taskman uninstall` removes the service too. Needs tmux 3.2 or newer.
