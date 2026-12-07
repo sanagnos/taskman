@@ -713,6 +713,10 @@ fn install() -> Result<i32, String> {
     if show(&user)?.running() {
         out!("Installed again. taskman runs in the service already; the change applies when it");
         out!("next starts: quit it ({} q in it), then taskman attach starts it.", keys::prefix());
+    } else if let Some(who) = another_holds_the_state() {
+        // The service's taskman would only stop again, held (`HELD`).
+        out!("Installed, but not started: another taskman is running{who} on the same state.");
+        out!("Quit it ({} q), then taskman attach starts the service.", keys::prefix());
     } else {
         // A unit given up on (the start limit) starts again only once reset.
         let _ = systemctl(&["reset-failed", UNIT], CALL);
@@ -737,7 +741,9 @@ fn install() -> Result<i32, String> {
             out!("It starts when this machine boots, with nobody logged in.");
         }
         Linger::Refused(e) => {
-            out!("It won't start when this machine boots until you run ({e}):");
+            out!("Lingering is off ({e}), so the service stops when you log out and doesn't");
+            out!("start when this machine boots: it runs only while you're logged in. To turn");
+            out!("it on, run (or ask an administrator to):");
             out!("  sudo loginctl enable-linger {}", user.name);
         }
     }
@@ -747,12 +753,14 @@ fn install() -> Result<i32, String> {
 fn uninstall() -> Result<i32, String> {
     not_root("removes")?;
     has_systemd()?;
-    not_inside("taskman service uninstall")?;
     let user = User::me()?;
     let file = unit_folder(&user)?.join(UNIT);
     // Before anything changes: only taskman's own unit, in its own folder, is stopped and removed.
     match Installed::find(user, file, true)? {
-        Some(service) => service.remove()?,
+        Some(service) => {
+            not_inside("taskman service uninstall")?;
+            service.remove()?;
+        }
         None => out!("The taskman service isn't installed."),
     }
     Ok(0)
@@ -898,6 +906,9 @@ fn status() -> Result<i32, String> {
     has_systemd()?;
     let user = User::me()?;
     let shown = show(&user)?;
+    if shown.load == "loaded" {
+        ours(&user, &shown)?;
+    }
     let (line, code) = report(&shown, monotonic_us());
     out!("{line}");
     if shown.load != "loaded" {
@@ -905,9 +916,11 @@ fn status() -> Result<i32, String> {
     }
     match lingers(&user) {
         Some(true) => out!("Starts at boot: yes"),
-        Some(false) => {
-            out!("Starts at boot: no, until you run: sudo loginctl enable-linger {}", user.name);
-        }
+        Some(false) => out!(
+            "Starts at boot: no, and it stops when you log out, until you run: sudo loginctl \
+             enable-linger {}",
+            user.name
+        ),
         None => {}
     }
     if let Ok(text) = std::fs::read_to_string(&shown.fragment)
@@ -972,6 +985,27 @@ pub fn attach(args: &[String]) -> i32 {
     })
 }
 
+/// A taskman other than the service's holds the state folder: " (pid N)", or "" when its pid can't
+/// be read. The service's taskman can't start then.
+fn another_holds_the_state() -> Option<String> {
+    (crate::store::locked() && !service_taskman_holds_the_state())
+        .then(|| lock_holder().map(|p| format!(" (pid {p})")).unwrap_or_default())
+}
+
+/// Fails when the taskman.service systemd loaded isn't one taskman wrote, in its own folder, as
+/// install and uninstall check: attach and status act on taskman's alone.
+fn ours(user: &User, shown: &Shown) -> Result<(), String> {
+    let file = unit_file(shown, unit_folder(user)?.join(UNIT));
+    if own_unit(&file)?.is_none() {
+        no_other_unit(shown, &file)?;
+        return Err(format!(
+            "systemd runs a taskman.service that taskman didn't make ({}): leaving it alone",
+            crate::store::tilde(Path::new(&shown.fragment))
+        ));
+    }
+    no_other_unit(shown, &file)
+}
+
 /// Starts the service if it isn't running, waits for its tmux session and becomes `tmux attach`.
 /// Never starts a tmux server of its own: one started here would be this login's, and end with it.
 fn attach_now() -> Result<i32, String> {
@@ -993,6 +1027,7 @@ fn attach_now() -> Result<i32, String> {
         }
         _ => return Err(report(&shown, 0).0),
     }
+    ours(&user, &shown)?;
     if std::env::var("TMUX").is_ok_and(|t| !t.is_empty()) {
         return Err("this terminal is in tmux already: detach from it first, or nest the \
                     service's tmux in it with: TMUX= taskman attach"
@@ -1001,8 +1036,7 @@ fn attach_now() -> Result<i32, String> {
     if tmux_out(&["has-session", "-t", SESSION]).is_none() {
         elsewhere()?;
         // The service's taskman would only stop again, held (`HELD`).
-        if crate::store::locked() && !service_taskman_holds_the_state() {
-            let who = lock_holder().map(|p| format!(" (pid {p})")).unwrap_or_default();
+        if let Some(who) = another_holds_the_state() {
             return Err(format!(
                 "another taskman is running{who} on the same state, so the service's can't \
                  start: quit that one ({} q), then run this again",
@@ -1023,8 +1057,12 @@ fn attach_now() -> Result<i32, String> {
     attach.args(["-N", "-L", SOCKET, "attach-session", "-t", SESSION]).env_remove("TMUX");
     let (code, err) = run_attached(attach)?;
     // A server that ends while attached (a quit, a stop) has tmux say "[server exited]" on its
-    // output and exit 1, which needs nothing more; one gone as it connects says why on stderr.
-    if code != 0 && !err.trim().is_empty() && tmux_out(&["has-session", "-t", SESSION]).is_none() {
+    // output and exit 1: the end of taskman, not an error, so 0. One gone as it connects says why
+    // on stderr.
+    if code != 0 && tmux_out(&["has-session", "-t", SESSION]).is_none() {
+        if err.trim().is_empty() {
+            return Ok(0);
+        }
         return Err(format!(
             "the service's tmux ended as this attached ({}): run taskman attach again",
             err.trim()
@@ -1509,7 +1547,24 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
 
     // The pane's user bus: the server's own can't be reached (`NO_BUS`).
     let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
-    let mut set_bus = vec!["start-server", ";", "set-environment", "-g"];
+    // Off before the session, whatever the user's tmux.conf says: on, the detached session, or the
+    // server, would end at once. The server is the service's own, so nothing of the user's changes.
+    let mut set_bus = vec![
+        "start-server",
+        ";",
+        "set-option",
+        "-g",
+        "destroy-unattached",
+        "off",
+        ";",
+        "set-option",
+        "-g",
+        "exit-unattached",
+        "off",
+        ";",
+        "set-environment",
+        "-g",
+    ];
     match &bus {
         Some(address) => set_bus.extend(["DBUS_SESSION_BUS_ADDRESS", address.as_str()]),
         None => set_bus.extend(["-u", "DBUS_SESSION_BUS_ADDRESS"]),

@@ -274,14 +274,23 @@ fn refused_lingering_finishes_and_says_what_to_run() {
     let said = stdout(&out);
     assert!(
         said.contains(
-            "It won't start when this machine boots until you run (Could not enable linger: \
-             Access denied):\n  sudo loginctl enable-linger "
+            "Lingering is off (Could not enable linger: Access denied), so the service stops \
+             when you log out and doesn't\nstart when this machine boots: it runs only while \
+             you're logged in."
         ),
         "{said}"
     );
+    assert!(said.contains("\n  sudo loginctl enable-linger "), "{said}");
     assert!(!std::fs::read_to_string(&unit).unwrap().contains("taskman-enabled-linger"));
     let status = service(&dir, &["status"]);
-    assert!(stdout(&status).contains("Starts at boot: no, until you run: sudo loginctl"));
+    assert!(
+        stdout(&status).contains(
+            "Starts at boot: no, and it stops when you log out, until you run: sudo loginctl \
+             enable-linger "
+        ),
+        "{}",
+        stdout(&status)
+    );
 }
 
 #[test]
@@ -551,6 +560,26 @@ fn a_stop_has_taskman_save_and_quit() {
     // Ended: a zombie until the server's end hands it to init to reap.
     wait_for(&dir, "taskman's process to end", || ended_process(pid));
     assert!(!tmux(&dir).args(["has-session"]).output().unwrap().status.success());
+}
+
+#[test]
+fn a_tmux_conf_ending_detached_sessions_doesnt_end_the_service() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-tmux-conf");
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let conf = "set -g destroy-unattached on\nset -g exit-unattached on\n";
+    std::fs::write(dir.join("home/.tmux.conf"), conf).unwrap();
+    let (child, _server) = supervisor(&dir, &[]);
+    drawn(&dir, &child);
+    let pid = pane_pid(&dir);
+    wait_for(&dir, "taskman to catch signals", || catches_sigterm(pid.cast_unsigned()));
+    assert!(tmux(&dir).args(["has-session", "-t", "taskman"]).status().unwrap().success());
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
 }
 
 #[test]
@@ -1026,6 +1055,8 @@ fn leaves_a_hand_made_unit_alone() {
     let mine = "[Service]\nExecStart=/usr/bin/tmux new-session -A -s taskman taskman\n";
     std::fs::write(&unit, mine).unwrap();
     refused(&dir, "taskman.service isn't a unit taskman made: rename or remove it");
+    std::fs::write(dir.join("sd/active"), "active").unwrap();
+    not_acted_on(&dir, "taskman.service isn't a unit taskman made");
     assert_eq!(std::fs::read_to_string(&unit).unwrap(), mine);
 }
 
@@ -1049,11 +1080,41 @@ fn leaves_another_folders_unit_alone() {
     let dir = scratch_dir("service-etc");
     fake_systemd(&dir);
     std::fs::write(dir.join("sd/etc"), "").unwrap();
-    refused(
-        &dir,
-        "systemd runs a taskman.service from /etc/systemd/user/taskman.service that taskman \
-         didn't make",
+    let says = "systemd runs a taskman.service from /etc/systemd/user/taskman.service that \
+                taskman didn't make";
+    refused(&dir, says);
+    not_acted_on(&dir, says);
+}
+
+/// attach and status leave a unit taskman didn't write alone too: they say so, start nothing and
+/// report nothing of it.
+fn not_acted_on(dir: &Path, says: &str) {
+    for out in [attach(dir, &[]), service(dir, &["status"])] {
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+        assert_eq!(stdout(&out), "");
+        assert!(stderr(&out).contains(says), "{}", stderr(&out));
+    }
+    let changed = calls(dir).into_iter().filter(|c| !c.contains(" show")).collect::<Vec<_>>();
+    assert!(changed.is_empty(), "{changed:?}");
+}
+
+#[test]
+fn install_doesnt_start_the_service_while_another_taskman_runs() {
+    let dir = scratch_dir("service-install-held");
+    fake_systemd(&dir);
+    let _hand = ServiceTaskman::by_hand(&dir);
+    let out = service(&dir, &["install"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let said = stdout(&out);
+    assert!(
+        said.contains("Installed, but not started: another taskman is running (pid "),
+        "{said}"
     );
+    assert!(said.contains("Quit it (ctrl+a q), then taskman attach starts the service."), "{said}");
+    assert!(!said.contains("taskman runs in the background"), "{said}");
+    let calls = calls(&dir);
+    assert!(calls.contains(&"systemctl --user enable taskman.service".to_string()), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.contains(" start ")), "{calls:?}");
 }
 
 #[test]
@@ -1460,7 +1521,8 @@ fn attach_ends_quietly_with_the_service() {
     std::fs::write(dir.join("sd/active"), "active").unwrap();
     std::fs::write(dir.join("sd/attach-ends"), "").unwrap();
     let out = attach(&dir, &[]);
-    assert_eq!(out.status.code(), Some(1));
+    // taskman's end, not an error.
+    assert_eq!(out.status.code(), Some(0));
     assert_eq!(stdout(&out), "[server exited]\n");
     assert_eq!(stderr(&out), "");
 }
@@ -1550,7 +1612,8 @@ fn a_socket_folder_others_can_use_is_left_alone() {
         |m| std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(m));
     mode(0o755).unwrap();
     std::fs::remove_file(folder.join("taskman")).unwrap();
-    // Two looks or more, then the folder made right.
+    // Two looks or more (every 5 s), then the folder made right. A sleep, not a wait: what's
+    // checked is that nothing happens meanwhile.
     std::thread::sleep(Duration::from_secs(12));
     assert!(!folder.join("taskman").exists());
     mode(0o700).unwrap();
