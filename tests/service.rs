@@ -30,7 +30,9 @@ fn fake_systemd(dir: &Path) -> PathBuf {
     let units = dir.join("home/.config/systemd/user");
     let unit = units.join("taskman.service");
     let calls = dir.join("calls");
+    let state = dir.join("state/taskman");
     let (sd, unit, calls, units) = (sd.display(), unit.display(), calls.display(), units.display());
+    let state = state.display();
     script(
         &bin,
         "systemctl",
@@ -63,7 +65,13 @@ case "$*" in
     fi
     if [ -e '{sd}/start-stops' ]; then echo inactive > '{sd}/active'; exit 0; fi
     echo active > '{sd}/active'; touch '{sd}/session' ;;
-  "--user disable --now taskman.service") echo inactive > '{sd}/active'; rm -f '{sd}/session' ;;
+  "--user disable --now taskman.service")
+    echo inactive > '{sd}/active'; rm -f '{sd}/session'
+    # The service's taskman quits: here, the process holding the state folder's lock.
+    if [ -e '{sd}/stop-kills' ]; then
+      kill "$(cat '{state}/lock')"
+      until flock -n -s '{state}/lock' true; do sleep 0.05; done
+    fi ;;
 esac
 "#
         ),
@@ -888,4 +896,77 @@ fn lingering_is_turned_off_again_when_the_note_cant_be_written() {
     );
     assert_eq!(linger(&dir), "no");
     assert!(!std::fs::read_to_string(&unit).unwrap().contains("taskman-enabled-linger"));
+}
+
+// ---- taskman uninstall ----------------------------------------------------------------------
+
+fn uninstall(dir: &Path, args: &[&str]) -> Output {
+    let mut cmd = taskman(dir);
+    cmd.env("TASKMAN_TEST_SYSTEMD", "yes").env("XDG_RUNTIME_DIR", dir.join("run"));
+    cmd.arg("uninstall").args(args).output().unwrap()
+}
+
+#[test]
+fn uninstall_removes_the_service() {
+    let dir = scratch_dir("uninstall-service");
+    installed(&dir);
+    let unit = dir.join("home/.config/systemd/user/taskman.service");
+    let out = uninstall(&dir, &["--yes"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let said = stdout(&out);
+    // A development build stays, so only the service goes.
+    assert!(said.contains("taskman uninstall removes its background service, stopping it first: "));
+    assert!(said.contains("Stopping taskman: it saves and quits as on ctrl+a q."), "{said}");
+    assert!(said.contains("Removed the taskman service."), "{said}");
+    assert!(!said.contains("Removed your data"), "{said}");
+    assert!(!unit.exists());
+    assert_eq!(linger(&dir), "no");
+    assert!(acts(&dir).contains(&"systemctl --user disable --now taskman.service".to_string()));
+}
+
+#[test]
+fn uninstall_stops_the_services_taskman_before_removing_its_data() {
+    let dir = scratch_dir("uninstall-service-purge");
+    installed(&dir);
+    std::fs::write(dir.join("sd/stop-kills"), "").unwrap();
+    let service = ServiceTaskman::start(&dir);
+    // Its heartbeat: a taskman runs, which uninstall refuses unless it's the service's.
+    let inbox = dir.join("state/taskman/inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("alive"), "").unwrap();
+    let out = uninstall(&dir, &["--yes", "--purge"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("Removed the taskman service."));
+    assert!(!dir.join("state/taskman").exists(), "{}", stdout(&out));
+    drop(service);
+}
+
+#[test]
+fn uninstall_leaves_a_unit_of_the_users_own() {
+    let dir = scratch_dir("uninstall-theirs");
+    let unit = fake_systemd(&dir);
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    let mine = "[Service]\nExecStart=/usr/bin/tmux new-session -A -s taskman taskman\n";
+    std::fs::write(&unit, mine).unwrap();
+    let out = uninstall(&dir, &["--yes"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("background service"), "{}", stdout(&out));
+    assert_eq!(std::fs::read_to_string(&unit).unwrap(), mine);
+    assert!(acts(&dir).is_empty(), "{:?}", acts(&dir));
+}
+
+#[test]
+fn uninstall_wont_guess_when_systemd_doesnt_answer() {
+    let dir = scratch_dir("uninstall-unreachable");
+    installed(&dir);
+    std::fs::write(dir.join("sd/unreachable"), "").unwrap();
+    let out = uninstall(&dir, &["--yes"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("couldn't reach your user's systemd"), "{}", stderr(&out));
+    assert!(dir.join("home/.config/systemd/user/taskman.service").exists());
+    // With no unit where it would be, there's nothing to ask it about.
+    let dir = scratch_dir("uninstall-unreachable-none");
+    fake_systemd(&dir);
+    std::fs::write(dir.join("sd/unreachable"), "").unwrap();
+    assert!(uninstall(&dir, &["--yes"]).status.success());
 }

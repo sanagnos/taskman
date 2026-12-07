@@ -4,8 +4,10 @@
 //! to the second question) removes that too, as `apt purge` does: the config and state folders and
 //! the tokens taskman saved, in the keychain or its own token folder. Data and tokens go together,
 //! so no account is left pointing at a token that's gone. It lists what it will remove and asks
-//! first. Repositories, worktrees, branches, shell files and the CLIs' own folders are the user's
-//! and stay; it lists the worktrees taskman made that are still there. The guide's "Uninstall"
+//! first. The background service (`taskman service install`) goes with the program, stopped
+//! first, so no unit is left starting a program that's gone. Repositories, worktrees, branches,
+//! shell files and the CLIs' own folders are the user's and stay; it lists the worktrees taskman
+//! made that are still there. The guide's "Uninstall"
 //! section lists the same things, for removing taskman by hand.
 
 use crate::cli::{Arg, Lexer, out};
@@ -13,15 +15,16 @@ use crate::keychain::{self, Keychain};
 use crate::status::real;
 use crate::store::{self, Config, Saved};
 use crate::update::{self, Installs};
-use crate::{add, keys, resume, token_file};
+use crate::{add, keys, resume, service, token_file};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "Usage: taskman uninstall [--yes] [--purge]
 
-Removes this program, and asks whether to remove your data too: your projects, accounts and
-settings, saved state, and the tokens taskman saved in your keychain or in its token folder. Kept,
-a reinstall picks them up again. Lists what it will remove and asks first. Your repositories,
+Removes this program, with the background service if you set one up (taskman service install),
+and asks whether to remove your data too: your projects, accounts and settings, saved state, and
+the tokens taskman saved in your keychain or in its token folder. Kept, a reinstall picks them up
+again. Lists what it will remove and asks first. Your repositories,
 worktrees and branches stay, and so do Claude Code's and Codex's own folders. A copy installed
 with cargo or Homebrew, or built from source, stays too: remove it the way it was installed.
 
@@ -58,16 +61,20 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 fn uninstall(args: Args) -> Result<i32, String> {
+    let service = service::installed()?;
+    // The background service's taskman is stopped with the service, below.
+    let services = service.is_some() && service::service_taskman_holds_the_state();
     // Its sessions would carry on, and its next save would write the state folder back.
-    if add::tui_running() {
+    if add::tui_running() && !services {
         return Err(format!(
             "taskman is running: quit it ({} q, then Enter) so its sessions stop, then run taskman uninstall again",
             keys::prefix()
         ));
     }
-    // Held until the state folder is gone, so no taskman starts meanwhile.
+    // Held until the state folder is gone, so no taskman starts meanwhile; the service's taskman
+    // holds it until the service stops.
     let state = own(&store::state_dir());
-    let _lock = if state == Ok(true) { Some(store::lock()?) } else { None };
+    let mut lock = if state == Ok(true) && !services { Some(store::lock()?) } else { None };
     let plan = plan();
     if args.purge
         && let Some(e) = &plan.refused
@@ -75,8 +82,15 @@ fn uninstall(args: Args) -> Result<i32, String> {
         return Err(e.clone());
     }
     let keychain = Keychain::os();
-    print(&plan, &keychain, args.purge);
-    let (program, data) = (plan.program.is_some(), plan.has_data());
+    print(&plan, &keychain, args.purge, service.as_ref());
+    // The service goes with the program, or alone when the program stays.
+    let program = plan.program.is_some() || service.is_some();
+    let data = plan.has_data();
+    let what = match (&plan.program, &service) {
+        (Some(_), Some(_)) => "taskman (the program and its background service)",
+        (None, Some(_)) => "taskman's background service",
+        _ => "taskman (the program)",
+    };
     if !program && !data {
         out!("\nNothing of taskman's is left to remove.");
         return Ok(0);
@@ -91,14 +105,14 @@ fn uninstall(args: Args) -> Result<i32, String> {
             );
         }
         let first = match (program, args.purge && data) {
-            (true, false) => Some("Remove taskman (the program)?"),
-            (true, true) => {
-                Some("Remove taskman, with your projects, accounts, saved state and tokens?")
-            }
+            (true, false) => Some(format!("Remove {what}?")),
+            (true, true) => Some(format!(
+                "Remove {what}, with your projects, accounts, saved state and tokens?"
+            )),
             // The program stays, so only the data's question is left.
             (false, _) => None,
         };
-        if let Some(question) = first
+        if let Some(question) = &first
             && !confirm(question)?
         {
             out!("Nothing was removed.");
@@ -114,6 +128,19 @@ fn uninstall(args: Args) -> Result<i32, String> {
     if !program && !purge {
         out!("Nothing was removed.");
         return Ok(if args.yes { 0 } else { 1 });
+    }
+    // First, so its taskman saves and quits before anything of its goes.
+    if let Some(service) = &service {
+        out!("");
+        service.remove()?;
+        if lock.is_none() && state == Ok(true) {
+            lock = Some(store::lock()?);
+        }
+    }
+    let _lock = lock;
+    if plan.program.is_none() && !purge {
+        // Only the service went, which said so.
+        return Ok(0);
     }
     Ok(if remove(&plan, &keychain, purge) { 0 } else { 1 })
 }
@@ -351,9 +378,17 @@ fn worktrees(saved: &Saved) -> Vec<(PathBuf, PathBuf)> {
 }
 
 /// Lists what goes and what stays; with `purge`, the data goes.
-fn print(plan: &Plan, keychain: &Keychain, purge: bool) {
-    if let Some(exe) = &plan.program {
-        out!("taskman uninstall removes the program: {}\n", tilde(exe));
+fn print(plan: &Plan, keychain: &Keychain, purge: bool, service: Option<&service::Installed>) {
+    let service =
+        service.map(|s| format!("its background service, stopping it first: {}", tilde(s.file())));
+    match (&plan.program, service) {
+        (Some(exe), None) => out!("taskman uninstall removes the program: {}\n", tilde(exe)),
+        (Some(exe), Some(service)) => {
+            out!("taskman uninstall removes the program: {}", tilde(exe));
+            out!("and {service}\n");
+        }
+        (None, Some(service)) => out!("taskman uninstall removes {service}\n"),
+        (None, None) => {}
     }
     if let Some(e) = &plan.refused {
         out!("Your data and tokens stay: {e}\n");

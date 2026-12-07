@@ -677,31 +677,90 @@ fn uninstall() -> Result<i32, String> {
     has_systemd()?;
     let user = User::me()?;
     let file = unit_folder(&user)?.join(UNIT);
-    let shown = show(&user)?;
     // Before anything changes: only taskman's own unit, in its own folder, is stopped and removed.
-    let own = own_unit(&file)?;
-    no_other_unit(&shown, &file)?;
-    let Some(text) = own else {
-        out!("The taskman service isn't installed.");
-        return Ok(0);
-    };
-    if shown.running() {
-        out!("Stopping taskman: it saves and quits as on {} q.", keys::prefix());
-    }
-    systemctl(&["disable", "--now", UNIT], STOP)?;
-    std::fs::remove_file(&file)
-        .map_err(|e| format!("couldn't remove {}: {e}", crate::store::tilde(&file)))?;
-    systemctl(&["daemon-reload"], CALL)?;
-    let _ = systemctl(&["reset-failed", UNIT], CALL);
-    out!("Removed the taskman service.");
-    if enabled_linger(&text) {
-        let off = call("loginctl", &["disable-linger", "--no-ask-password", &user.name], CALL);
-        if let Err(e) = off {
-            out!("Lingering, which install turned on, stays on until you run ({e}):");
-            out!("  sudo loginctl disable-linger {}", user.name);
-        }
+    match Installed::find(user, file, true)? {
+        Some(service) => service.remove()?,
+        None => out!("The taskman service isn't installed."),
     }
     Ok(0)
+}
+
+/// The service taskman set up, found for removing it (`taskman service uninstall`, and
+/// `taskman uninstall` with the program).
+pub struct Installed {
+    user: User,
+    file: PathBuf,
+    text: String,
+    running: bool,
+}
+
+/// The service, for `taskman uninstall`: None where there's no systemd, for root (whose service
+/// isn't the user's), and where there's no unit taskman made in its folder, a unit of the user's
+/// own there included, which stays. An error when it can't tell, with systemd not answering and a
+/// unit file where the user manager would have read it, or when another taskman.service shadows
+/// taskman's.
+pub fn installed() -> Result<Option<Installed>, String> {
+    // SAFETY: getuid reads no memory and can't fail.
+    if unsafe { libc::getuid() } == 0 || has_systemd().is_err() {
+        return Ok(None);
+    }
+    let user = User::me()?;
+    let folder = match unit_folder(&user) {
+        Ok(folder) => folder,
+        Err(e) => {
+            // Where an installed unit would usually be, under the shell's own config folder.
+            let config = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| crate::store::home().join(".config"));
+            let usual = config.join("systemd/user").join(UNIT);
+            return if usual.symlink_metadata().is_ok() { Err(e) } else { Ok(None) };
+        }
+    };
+    Installed::find(user, folder.join(UNIT), false)
+}
+
+impl Installed {
+    /// taskman's unit at `file`, unless another taskman.service runs instead. `strict`, as
+    /// `taskman service uninstall` is, a unit there that taskman didn't make, or one elsewhere
+    /// when there's none, is an error too; otherwise those are the user's, and stay unmentioned.
+    fn find(user: User, file: PathBuf, strict: bool) -> Result<Option<Self>, String> {
+        let shown = show(&user)?;
+        let own = if strict { own_unit(&file)? } else { own_unit(&file).unwrap_or(None) };
+        if strict || own.is_some() {
+            no_other_unit(&shown, &file)?;
+        }
+        let Some(text) = own else { return Ok(None) };
+        Ok(Some(Self { user, file, text, running: shown.running() }))
+    }
+
+    /// The unit file.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// Stops the service, its taskman saving and quitting as on `prefix q`, and removes it, with
+    /// lingering if install turned it on; says what it did.
+    pub fn remove(&self) -> Result<(), String> {
+        if self.running {
+            out!("Stopping taskman: it saves and quits as on {} q.", keys::prefix());
+        }
+        systemctl(&["disable", "--now", UNIT], STOP)?;
+        std::fs::remove_file(&self.file)
+            .map_err(|e| format!("couldn't remove {}: {e}", crate::store::tilde(&self.file)))?;
+        systemctl(&["daemon-reload"], CALL)?;
+        let _ = systemctl(&["reset-failed", UNIT], CALL);
+        out!("Removed the taskman service.");
+        if enabled_linger(&self.text) {
+            let name = &self.user.name;
+            let off = call("loginctl", &["disable-linger", "--no-ask-password", name], CALL);
+            if let Err(e) = off {
+                out!("Lingering, which install turned on, stays on until you run ({e}):");
+                out!("  sudo loginctl disable-linger {name}");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn status() -> Result<i32, String> {
@@ -1049,7 +1108,7 @@ fn lock_holder() -> Option<i32> {
 
 /// Whether the state folder is held by the service's taskman (one started with `PANE_FLAG`): the
 /// service's, or one a supervisor that was killed left, still quitting.
-fn service_taskman_holds_the_state() -> bool {
+pub fn service_taskman_holds_the_state() -> bool {
     crate::store::locked()
         && lock_holder().is_some_and(|pid| {
             let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
