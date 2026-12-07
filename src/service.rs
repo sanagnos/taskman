@@ -622,8 +622,6 @@ fn own_unit(file: &Path) -> Result<Option<String>, String> {
     if text.lines().next() == Some(HEADER) { Ok(Some(text)) } else { Err(not_ours()) }
 }
 
-/// Fails when systemd would run a `taskman.service` other than taskman's at `file`: a mask, or
-/// one in another of its folders (an administrator's in /etc, a package's).
 /// Where taskman's unit is: `file`, in the user manager's config folder, unless systemd loads one
 /// taskman wrote from elsewhere (the same file reached through another path, say). Only in a
 /// folder this user can write to, so never /etc's or a package's.
@@ -647,6 +645,8 @@ fn unit_file(shown: &Shown, file: PathBuf) -> PathBuf {
     }
 }
 
+/// Fails when systemd would run a `taskman.service` other than taskman's at `file`: a mask, or
+/// one in another of its folders (an administrator's in /etc, a package's).
 fn no_other_unit(shown: &Shown, file: &Path) -> Result<(), String> {
     if shown.load == "masked" {
         return Err("taskman.service is masked: unmask it (systemctl --user unmask \
@@ -1068,6 +1068,7 @@ fn run_attached(mut attach: Command) -> Result<(i32, String), String> {
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
+            proc::forward_signals(0);
             return Err(format!("couldn't wait for tmux: {err}"));
         }
         if libc::WIFSTOPPED(status) {
@@ -1084,6 +1085,8 @@ fn run_attached(mut attach: Command) -> Result<(i32, String), String> {
         }
         break 128 + libc::WTERMSIG(status);
     };
+    // A signal handled between the reap above and this is sent to a pid that's free again: harmless
+    // unless the pid counter wraps round to it in that instant.
     proc::forward_signals(0);
     // A moment for the rest of its output, not longer: something tmux started may hold the pipe.
     Ok((code, heard.recv_timeout(Duration::from_secs(1)).unwrap_or_default()))
@@ -1385,7 +1388,7 @@ const SOCKET_WATCH: Duration = Duration::from_secs(5);
 /// Has the tmux server make its socket again when it's gone. systemd-tmpfiles leaves a live
 /// socket alone, but a cleaner that empties /tmp (tmpreaper, tmpwatch, a script) or a hand
 /// doesn't, and the service would run on with nothing to attach to. tmux makes its socket again
-/// on SIGUSR1 (tmux(1)), in a folder that must be there and, as tmux checks, be this user's alone.
+/// on SIGUSR1 (tmux(1)), in a folder that must be there and this user's alone (`ours_alone`).
 /// Says each change once, not every look.
 fn keep_the_socket(server: Watched) {
     let socket = socket_here();
@@ -1426,8 +1429,9 @@ fn keep_the_socket(server: Watched) {
     });
 }
 
-/// Whether `folder` is a folder (not a link) of this user's that no one else can use, as tmux
-/// wants its socket's.
+/// Whether `folder` is a folder (not a link) of this user's that no one else can use. Stricter
+/// than tmux, which refuses only one others outside the group can use: the folder is made 0700
+/// here, so anything else was changed by someone.
 fn ours_alone(folder: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: getuid reads no memory and can't fail.

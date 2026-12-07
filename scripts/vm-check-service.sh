@@ -116,13 +116,18 @@ started_pane() {
 taskman_pid() {
   wait_until 60 started_pane "${1:-}" && pane_pid
 }
-# A session's stub CLI writes its pid here as it starts.
+# A session's stub CLI writes its pid here as it starts. Removed at the end of before-reboot, so
+# a number from before the reboot, which some other process may have now, never counts.
 cli_pid_file="$record/cli.pid"
+# Whether process $1 is the stub CLI: what it runs, not only that the pid is taken.
+is_cli() {
+  [ "$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)" = "sleep 1000000 " ]
+}
 cli_pid() {
   local pid
-  pid=$(cat "$cli_pid_file" 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
-    echo "$pid"
+  pid=$(cat "$cli_pid_file" 2>/dev/null) && [ -n "$pid" ] && is_cli "$pid" && echo "$pid"
 }
+in_the_unit() { grep -q '/taskman\.service$' "/proc/$1/cgroup" 2>/dev/null; }
 marker="$record/bin"
 leaks="TASKMAN_VM_LEAK SSH_CONNECTION SSH_AUTH_SOCK SSH_TTY INVOCATION_ID JOURNAL_STREAM
   MEMORY_PRESSURE_WATCH"
@@ -221,6 +226,7 @@ EOF
     fail "the session's CLI started"
     skip "the CLI's environment, PATH and cgroup: no CLI to look at"
   fi
+  rm -f "$cli_pid_file"
   summary | tee "$record/before-reboot.txt"
   echo
   echo "Now reboot (sudo reboot), wait a minute, log in over ssh again and run:"
@@ -247,8 +253,10 @@ cli=""
 if wait_until 30 cli_pid >/dev/null; then
   cli=$(cli_pid)
   pass "the session's CLI runs (pid $cli)"
+  check "the session's CLI is in taskman.service's cgroup" in_the_unit "$cli"
 else
   fail "the session's CLI runs"
+  skip "the session's CLI's cgroup: no CLI to look at"
 fi
 
 echo "Restarting sshd; this ssh session stays."
@@ -262,7 +270,7 @@ if sudo systemctl restart ssh 2>/dev/null || sudo systemctl restart sshd; then
     skip "taskman survives an sshd restart: it wasn't running"
   fi
   if [ -n "$cli" ]; then
-    check "the session's CLI survives an sshd restart" kill -0 "$cli"
+    check "the session's CLI survives an sshd restart" is_cli "$cli"
   else
     skip "the session's CLI survives an sshd restart: it wasn't running"
   fi
@@ -284,10 +292,14 @@ if svc stop taskman.service; then
   fi
   check "no tmux server is left" sh -c "! tmux -L taskman list-sessions 2>/dev/null"
   if [ -n "$cli" ]; then
-    check "the session's CLI ended with it" sh -c "! kill -0 $cli 2>/dev/null"
+    cli_ended() { ! is_cli "$cli"; }
+    check "the session's CLI ended with it" cli_ended
+  else
+    skip "the session's CLI ended with it: it wasn't running"
   fi
 else
   fail "systemctl --user stop taskman"
+  skip "the stop's time, heartbeat, tickets.json, tmux server and CLI: the stop failed"
 fi
 
 svc reset-failed taskman.service 2>/dev/null
@@ -305,9 +317,20 @@ if [ -z "$pid" ]; then
   skip "a SIGTERM from outside the service: no taskman to signal"
 else
   # It catches SIGTERM by now (taskman_pid): it saves and quits, which isn't the dialog's quit.
+  since=$(date '+%Y-%m-%d %H:%M:%S')
   kill -TERM "$pid"
   check "a SIGTERM from outside the service is a failure, started again" \
     wait_until 30 started_pane "$pid"
+  # How it ended, as the supervisor told the journal: a clean quit removes the heartbeat, so it
+  # says "without saying why"; a crash leaves it ("crashed or was killed").
+  said=$(journalctl --user -u taskman --since "$since" -o cat 2>/dev/null)
+  if printf '%s\n' "$said" | grep -q 'ended without saying why'; then
+    pass "the SIGTERM had taskman save and quit cleanly"
+  elif printf '%s\n' "$said" | grep -q 'crashed or was killed'; then
+    fail "the SIGTERM had taskman save and quit cleanly: the journal says it crashed"
+  else
+    skip "the SIGTERM's clean quit: couldn't read it in journalctl --user -u taskman"
+  fi
 fi
 
 kills=0

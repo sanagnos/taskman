@@ -268,8 +268,6 @@ fn remove_leftovers() {
     }
 }
 
-/// The command has handed the terminal to a program and waits for it (`taskman resume`): from now
-/// on ctrl+c and the hangup are the program's, and no longer end the command. A SIGTERM still does.
 /// The process `stop_on_signals` passes its signals to, when there's one: 0 for none,
 /// `FORWARD_SOON` while it starts.
 static FORWARD_TO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -297,6 +295,8 @@ pub fn forward_signals(pid: i32) {
     }
 }
 
+/// The command has handed the terminal to a program and waits for it (`taskman resume`): from now
+/// on ctrl+c and the hangup are the program's, and no longer end the command. A SIGTERM still does.
 pub fn hand_off_terminal() {
     HANDED_OFF.store(true, Ordering::Relaxed);
 }

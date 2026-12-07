@@ -1548,8 +1548,8 @@ fn a_socket_folder_others_can_use_is_left_alone() {
     let folder = dir.join(format!("tmux/tmux-{}", unsafe { libc::getuid() }));
     let mode =
         |m| std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(m));
-    std::fs::remove_file(folder.join("taskman")).unwrap();
     mode(0o755).unwrap();
+    std::fs::remove_file(folder.join("taskman")).unwrap();
     // Two looks or more, then the folder made right.
     std::thread::sleep(Duration::from_secs(12));
     assert!(!folder.join("taskman").exists());
