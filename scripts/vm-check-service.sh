@@ -325,19 +325,24 @@ else
   # It catches SIGTERM by now (taskman_pid): it saves and quits, which isn't the dialog's quit.
   cursor=$(journalctl --user -u taskman -n 0 --show-cursor -q 2>/dev/null |
     sed -n 's/^-- cursor: //p')
-  # The shutdown always saves, and a save renames a new file over tickets.json: a new inode once
-  # taskman has ended says the save ran. A panic in it, on taskman's main thread, goes to the pane,
-  # not panics.log, which has only other threads' (a session's reader, say). Both are read before
-  # the service starts taskman again (RestartSec), so nothing the next one does counts.
-  inode=$(stat -c %i "$state/tickets.json" 2>/dev/null)
+  # The shutdown always saves, and a save renames a new file over tickets.json: a new file once
+  # taskman has ended says the save ran. A file is told by its inode and its time to the
+  # nanosecond, as a filesystem may give a freed inode to the next file (after two saves, say). A
+  # panic in the save, on taskman's main thread, goes to the pane, not panics.log, which has only
+  # other threads' (a session's reader, say). Both are read before the service starts taskman
+  # again (RestartSec), so nothing the next one does counts.
+  file_id() { stat -c '%i %y' "$state/tickets.json" 2>/dev/null; }
+  before=$(file_id)
   panics=$(wc -c 2>/dev/null <"$state/panics.log" || echo 0)
   kill -TERM "$pid"
   if wait_until 30 ended "$pid"; then
-    if [ -z "$inode" ]; then
+    after=$(file_id)
+    if [ -z "$before" ]; then
       skip "taskman saved and quit on SIGTERM: there was no tickets.json before"
+    elif [ -z "$after" ]; then
+      fail "taskman saved and quit on SIGTERM: tickets.json is gone"
     else
-      check "taskman saved and quit on SIGTERM" \
-        test "$(stat -c %i "$state/tickets.json" 2>/dev/null)" != "$inode"
+      check "taskman saved and quit on SIGTERM" test "$after" != "$before"
     fi
     check "the SIGTERM's shutdown wrote no panic in panics.log" \
       test "$(wc -c 2>/dev/null <"$state/panics.log" || echo 0)" -eq "$panics"
