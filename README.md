@@ -20,7 +20,7 @@ It installs into `~/.local/bin`, checking every download against the release's c
 cargo install --locked --git https://github.com/sanagnos/taskman
 ```
 
-Prebuilt binaries cover macOS and Linux on x86_64 and arm64, WSL included ([Platforms](docs/guide.md#platforms)); elsewhere, build from source. The [guide](docs/guide.md#install) has other ways to install, and `taskman uninstall` removes it. On a Linux server you ssh into, `taskman service install` keeps it running in the background, from boot, and `taskman attach` attaches to it ([guide](docs/guide.md#on-a-server-in-the-background-taskman-service)).
+Prebuilt binaries cover macOS and Linux on x86_64 and arm64, WSL included ([Platforms](docs/guide.md#platforms)); elsewhere, build from source. The [guide](docs/guide.md#install) has other ways to install, and `taskman uninstall` removes it. On a Linux server you ssh into, `taskman service install` keeps it running in the background, from boot, in tmux (3.2 or newer), and `taskman attach` attaches to it ([guide](docs/guide.md#on-a-server-in-the-background-taskman-service)).
 
 ## Requirements
 

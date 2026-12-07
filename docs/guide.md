@@ -409,7 +409,7 @@ taskman service status    # whether it runs, and since when
 taskman service uninstall # stop it, as quitting would, and remove it
 ```
 
-It needs systemd and tmux 3.2 or newer. Run it as yourself, not with sudo, from a plain ssh login.
+It needs systemd and tmux 3.2 or newer. Run it as yourself, not with sudo, from a plain ssh login, and uninstall it from outside the service: a shell in the service's tmux would end with it.
 
 - **Starting at boot.** With nobody logged in, your user's services start at boot only with lingering on. `install` turns it on with `loginctl enable-linger`. Where the system's policy doesn't let a user do that, install still finishes and prints the command for an administrator: `sudo loginctl enable-linger NAME`. `service uninstall` turns lingering off again only if install turned it on.
 - **Attaching.** `taskman attach` starts the service if it's stopped, waits for it, then attaches. The same by hand, once it runs: `tmux -N -L taskman attach -t taskman`. It's tmux on a socket of its own (`-L taskman`), not your usual tmux server, so the service never joins a server your login started, whose processes end with the login. Inside another tmux, `TMUX= taskman attach` nests it.

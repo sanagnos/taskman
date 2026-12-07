@@ -52,6 +52,10 @@ pub fn taskman(dir: &Path) -> Command {
     cmd.env("XDG_STATE_HOME", dir.join("state"))
         .env("TASKMAN_CONFIG", dir.join("config.json"))
         .env("TASKMAN_NO_AUTOUPDATE", "1")
+        // Not inside a background service the tests themselves run in, and not looking for one in
+        // the developer's own home (`service::inside_the_service`, `service::usual_unit`).
+        .env("TASKMAN_TEST_CGROUP", "/dev/null")
+        .env("TASKMAN_TEST_PASSWD_HOME", &home)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("PATH", path);
@@ -209,14 +213,11 @@ pub fn answer_as_light(master: &mut std::fs::File, out: &[u8]) {
 
 /// A stub CLI for sessions: writes its pid to `pid_file` and sleeps.
 pub fn stub_cli(dir: &Path, pid_file: &Path) -> PathBuf {
-    let stub = dir.join("claude");
-    std::fs::write(
-        &stub,
-        format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 300\n", pid_file.display()),
+    script(
+        dir,
+        "claude",
+        &format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 300\n", pid_file.display()),
     )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    stub
 }
 
 pub fn scratch_dir(name: &str) -> PathBuf {

@@ -5,7 +5,7 @@
 use crate::cli::{Arg, Lexer, out};
 use crate::{keys, proc};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const USAGE: &str = "Usage: taskman service install|uninstall|status
@@ -25,11 +25,17 @@ it first if it's stopped. Detach with tmux's prefix, then d: taskman runs on.
 
 The same by hand, once it runs: tmux -N -L taskman attach -t taskman";
 
+/// A variable the tests set (`TASKMAN_TEST_…`), read in debug builds only: a release never acts on
+/// one.
+fn test_var(name: &str) -> Option<std::ffi::OsString> {
+    if cfg!(debug_assertions) { std::env::var_os(name) } else { None }
+}
+
 /// How long `taskman attach` waits for the service's tmux session: a supervisor waits up to 40s
 /// for a taskman a killed one left to finish quitting. `TASKMAN_TEST_ATTACH_WAIT_MS` shortens it
 /// for tests/service.rs.
 fn attach_wait() -> Duration {
-    let ms = std::env::var("TASKMAN_TEST_ATTACH_WAIT_MS").ok().and_then(|v| v.parse().ok());
+    let ms = test_var("TASKMAN_TEST_ATTACH_WAIT_MS").and_then(|v| v.to_str()?.parse().ok());
     ms.map_or(Duration::from_secs(60), Duration::from_millis)
 }
 
@@ -421,6 +427,9 @@ pub fn run(args: &[String]) -> i32 {
 struct User {
     name: String,
     shell: PathBuf,
+    /// The home folder in passwd, which `sudo -u` doesn't change as it may `HOME`;
+    /// `TASKMAN_TEST_PASSWD_HOME` in tests, so they never look in the developer's own.
+    home: PathBuf,
 }
 
 impl User {
@@ -448,6 +457,9 @@ impl User {
         Ok(Self {
             name: text(pw.pw_name).unwrap_or_default(),
             shell: PathBuf::from(text(pw.pw_shell).unwrap_or_default()),
+            home: test_var("TASKMAN_TEST_PASSWD_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(text(pw.pw_dir).unwrap_or_default())),
         })
     }
 }
@@ -460,9 +472,9 @@ fn has_systemd() -> Result<(), String> {
                     yourself"
             .into());
     }
-    let booted = match std::env::var("TASKMAN_TEST_SYSTEMD").as_deref() {
-        Ok("yes") => true,
-        Ok("no") => false,
+    let booted = match test_var("TASKMAN_TEST_SYSTEMD").as_ref().and_then(|v| v.to_str()) {
+        Some("yes") => true,
+        Some("no") => false,
         // sd_booted(3)'s test.
         _ => Path::new("/run/systemd/system").is_dir(),
     };
@@ -711,6 +723,7 @@ fn install() -> Result<i32, String> {
 fn uninstall() -> Result<i32, String> {
     not_root("removes")?;
     has_systemd()?;
+    not_inside("taskman service uninstall")?;
     let user = User::me()?;
     let file = unit_folder(&user)?.join(UNIT);
     // Before anything changes: only taskman's own unit, in its own folder, is stopped and removed.
@@ -740,20 +753,61 @@ pub fn installed() -> Result<Option<Installed>, String> {
     if unsafe { libc::getuid() } == 0 || has_systemd().is_err() {
         return Ok(None);
     }
-    let user = User::me()?;
-    let folder = match unit_folder(&user) {
-        Ok(folder) => folder,
-        Err(e) => {
-            // Where an installed unit would usually be, under the shell's own config folder.
-            let config = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| crate::store::home().join(".config"));
-            let usual = config.join("systemd/user").join(UNIT);
-            return if usual.symlink_metadata().is_ok() { Err(e) } else { Ok(None) };
-        }
-    };
-    Installed::find(user, folder.join(UNIT), false)
+    let asked = User::me().and_then(|user| {
+        let folder = unit_folder(&user)?;
+        let shown = show(&user)?;
+        Ok((user, folder, shown))
+    });
+    match asked {
+        Ok((user, folder, shown)) => Installed::find_shown(user, &shown, folder.join(UNIT), false),
+        // Can't tell (systemd not answering, under su; no passwd entry): an error only when
+        // there's a unit taskman wrote where install could have put it, which would be left
+        // behind unseen.
+        Err(e) => match usual_unit() {
+            Some(file) => Err(format!(
+                "{e}\nThe background service is installed ({}), and removing it needs your \
+                 user's systemd",
+                crate::store::tilde(&file)
+            )),
+            None => Ok(None),
+        },
+    }
+}
+
+/// A unit taskman wrote in a folder install could have used: under the shell's config folder, or
+/// the passwd home's `.config`, whichever the user manager had.
+fn usual_unit() -> Option<PathBuf> {
+    let shell = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| crate::store::home().join(".config"));
+    let passwd = User::me().ok().map(|u| u.home.join(".config"));
+    [Some(shell), passwd]
+        .into_iter()
+        .flatten()
+        .map(|config| config.join("systemd/user").join(UNIT))
+        .find(|file| matches!(own_unit(file), Ok(Some(_))))
+}
+
+/// Whether this process runs inside the service: in its tmux, or in its cgroup, as a CLI session
+/// of its taskman does (which doesn't get `TMUX`). `TASKMAN_TEST_CGROUP` names the file read
+/// instead of /proc/self/cgroup, so tests run inside the service don't count as in it.
+pub fn inside_the_service() -> bool {
+    let file = test_var("TASKMAN_TEST_CGROUP").unwrap_or("/proc/self/cgroup".into());
+    let cgroup = std::fs::read_to_string(file).unwrap_or_default();
+    in_the_service() || cgroup.lines().any(|l| l.ends_with(&format!("/{UNIT}")))
+}
+
+/// Fails inside the service, for `command`, which stops it: the stop would end this shell, and
+/// `command` with it, part-way.
+pub fn not_inside(command: &str) -> Result<(), String> {
+    if inside_the_service() {
+        return Err(format!(
+            "this shell runs inside taskman's background service, which {command} stops: detach \
+             (tmux's prefix, then d), then run it again from outside"
+        ));
+    }
+    Ok(())
 }
 
 impl Installed {
@@ -762,9 +816,38 @@ impl Installed {
     /// when there's none, is an error too; otherwise those are the user's, and stay unmentioned.
     fn find(user: User, file: PathBuf, strict: bool) -> Result<Option<Self>, String> {
         let shown = show(&user)?;
+        Self::find_shown(user, &shown, file, strict)
+    }
+
+    /// `find`, with what systemd said of the unit.
+    fn find_shown(
+        user: User,
+        shown: &Shown,
+        file: PathBuf,
+        strict: bool,
+    ) -> Result<Option<Self>, String> {
+        // One taskman wrote that systemd still reads from another folder: the manager's config
+        // folder moved since install. Only where it can be removed, unlike /etc.
+        let fragment = PathBuf::from(&shown.fragment);
+        let writable = |dir: &Path| {
+            let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
+                return false;
+            };
+            // SAFETY: access reads the NUL-terminated path it's given and writes nothing.
+            unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 }
+        };
+        let file = if fragment.is_absolute()
+            && fragment != file
+            && fragment.parent().is_some_and(writable)
+            && matches!(own_unit(&fragment), Ok(Some(_)))
+        {
+            fragment
+        } else {
+            file
+        };
         let own = if strict { own_unit(&file)? } else { own_unit(&file).unwrap_or(None) };
         if strict || own.is_some() {
-            no_other_unit(&shown, &file)?;
+            no_other_unit(shown, &file)?;
         }
         let Some(text) = own else { return Ok(None) };
         Ok(Some(Self { user, file, text, running: shown.running() }))
@@ -781,7 +864,12 @@ impl Installed {
         if self.running {
             out!("Stopping taskman: it saves and quits as on {} q.", keys::prefix());
         }
-        systemctl(&["disable", "--now", UNIT], STOP)?;
+        systemctl(&["disable", "--now", UNIT], STOP).map_err(|e| {
+            format!(
+                "couldn't stop the taskman service ({e}): systemctl --user status taskman says \
+                 why; then run this again"
+            )
+        })?;
         std::fs::remove_file(&self.file)
             .map_err(|e| format!("couldn't remove {}: {e}", crate::store::tilde(&self.file)))?;
         systemctl(&["daemon-reload"], CALL)?;
@@ -905,17 +993,7 @@ fn attach_now() -> Result<i32, String> {
             .into());
     }
     if tmux_out(&["has-session", "-t", SESSION]).is_none() {
-        if service_taskman_holds_the_state()
-            && let Some(theirs) = service_socket_elsewhere()
-        {
-            return Err(format!(
-                "the service's tmux is at {}, but this shell looks for it in {}: \
-                 TMUX_TMPDIR differs. Attach with: TMUX_TMPDIR={} taskman attach",
-                theirs.display(),
-                socket_here().display(),
-                crate::resume::quote(&tmux_tmpdir_of(&theirs).display().to_string())
-            ));
-        }
+        elsewhere()?;
         // The service's taskman would only stop again, held (`HELD`).
         if crate::store::locked() && !service_taskman_holds_the_state() {
             let who = lock_holder().map(|p| format!(" (pid {p})")).unwrap_or_default();
@@ -933,13 +1011,77 @@ fn attach_now() -> Result<i32, String> {
         }
         wait_for_session(&user, started)?;
     }
-    use std::os::unix::process::CommandExt;
     // -N: should the server end before this connects, tmux would otherwise start one, in this
     // login, which the service's next start would then join.
     let mut attach = Command::new("tmux");
     attach.args(["-N", "-L", SOCKET, "attach-session", "-t", SESSION]).env_remove("TMUX");
-    let err = attach.exec();
-    Err(format!("couldn't run tmux: {err}"))
+    let (code, err) = run_attached(attach)?;
+    if code != 0 && tmux_out(&["has-session", "-t", SESSION]).is_none() {
+        return Err(format!(
+            "the service's tmux ended as this attached ({}): run taskman attach again",
+            err.trim()
+        ));
+    }
+    eprint!("{err}");
+    Ok(code)
+}
+
+/// Runs the tmux client in this terminal, its error output kept for afterwards; its exit status
+/// and that output. Not exec'd, so taskman can say what a failure means, so a stop (tmux's prefix,
+/// then ctrl+z) stops taskman too, for the shell to see the job stopped and `fg` to continue both.
+fn run_attached(mut attach: Command) -> Result<(i32, String), String> {
+    let mut child =
+        attach.stderr(Stdio::piped()).spawn().map_err(|e| format!("couldn't run tmux: {e}"))?;
+    let reader = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+            text
+        })
+    });
+    let pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
+    let code = loop {
+        let mut status = 0;
+        // SAFETY: waitpid writes the status to a local it's given.
+        let got = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+        if got < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("couldn't wait for tmux: {err}"));
+        }
+        if libc::WIFSTOPPED(status) {
+            // SAFETY: kill sends signals and touches no memory. The shell's `fg` continues this
+            // process's group, tmux with it.
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGSTOP);
+                libc::kill(pid, libc::SIGCONT);
+            }
+            continue;
+        }
+        if libc::WIFEXITED(status) {
+            break libc::WEXITSTATUS(status);
+        }
+        break 128 + libc::WTERMSIG(status);
+    };
+    Ok((code, reader.and_then(|r| r.join().ok()).unwrap_or_default()))
+}
+
+/// Fails when the service's taskman runs in a tmux this shell doesn't look in.
+fn elsewhere() -> Result<(), String> {
+    if service_taskman_holds_the_state()
+        && let Some(theirs) = service_socket_elsewhere()
+    {
+        return Err(format!(
+            "the service's tmux is at {}, but this shell looks for it in {}: TMUX_TMPDIR \
+             differs. Attach with: TMUX_TMPDIR={} taskman attach",
+            theirs.display(),
+            socket_here().display(),
+            crate::resume::quote(&tmux_tmpdir_of(&theirs).display().to_string())
+        ));
+    }
+    Ok(())
 }
 
 /// Where this shell's tmux looks for the service's server: `TMUX_TMPDIR` or /tmp, then
@@ -984,14 +1126,19 @@ fn wait_for_session(user: &User, started: bool) -> Result<(), String> {
     while tmux_out(&["has-session", "-t", SESSION]).is_none() {
         let shown = show(user)?;
         if !shown.running() && shown.active != "activating" {
-            if !started {
-                return Err("taskman is ending, quit from another terminal or stopped: run \
-                            taskman attach again in a moment to start it"
-                    .into());
-            }
             let (line, _) = report(&shown, monotonic_us());
-            return Err(format!("the taskman service stopped as it started: {line}"));
+            if started {
+                return Err(format!("the taskman service stopped as it started: {line}"));
+            }
+            if shown.result != "success" {
+                return Err(format!("the taskman service {line}"));
+            }
+            return Err("taskman is ending (quit in another terminal, or stopped): run taskman \
+                        attach again in a moment to start it"
+                .into());
         }
+        // Its taskman started, in a tmux this shell doesn't look in.
+        elsewhere()?;
         if start.elapsed() > attach_wait() {
             return Err("the taskman service runs, but its tmux session isn't there: \
                         journalctl --user -u taskman says why"
@@ -1211,6 +1358,32 @@ pub fn service_taskman_holds_the_state() -> bool {
 /// How often the supervisor looks whether taskman has ended.
 const WATCH: Duration = Duration::from_millis(500);
 
+/// How often the supervisor looks whether the server's socket is still there.
+const SOCKET_WATCH: Duration = Duration::from_secs(5);
+
+/// Has the tmux server make its socket again when it's gone: removed with /tmp's old files
+/// (systemd-tmpfiles, after 10 or 30 days with nobody attaching), or by hand. Without it the
+/// service runs on with nothing to attach to. tmux makes its socket again on SIGUSR1, in a folder
+/// that must be there.
+fn keep_the_socket(server: Watched) {
+    let socket = socket_here();
+    std::thread::spawn(move || {
+        while !server.ended() {
+            std::thread::sleep(SOCKET_WATCH);
+            if socket.symlink_metadata().is_ok() || server.ended() {
+                continue;
+            }
+            if let Some(folder) = socket.parent() {
+                use std::os::unix::fs::DirBuilderExt;
+                let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder);
+            }
+            eprintln!("taskman service: tmux's socket was removed: making it again");
+            // SAFETY: kill sends a signal and touches no memory.
+            unsafe { libc::kill(server.pid, libc::SIGUSR1) };
+        }
+    });
+}
+
 /// `taskman service run`, which the unit runs: starts taskman in a tmux session on a server of its
 /// own, waits for it and ends as it did, so systemd sees a crash (and restarts it) and a quit (and
 /// doesn't). A stop signal has taskman quit as on `prefix q`, saving first, and waits for it,
@@ -1299,7 +1472,7 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
         "50",
         "-P",
         "-F",
-        "#{pane_pid}",
+        "#{pane_pid} #{pid}",
         "--",
         &exe,
         PANE_FLAG,
@@ -1319,11 +1492,14 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
     }
     start.env("PATH", &path).env("DBUS_SESSION_BUS_ADDRESS", NO_BUS);
     let out = proc::run(&mut start, CALL).map_err(|e| format!("couldn't run tmux: {e}"))?;
-    let Ok(pid) = String::from_utf8_lossy(&out.stdout).trim().parse::<i32>() else {
+    let said = String::from_utf8_lossy(&out.stdout);
+    let pids: Vec<i32> = said.split_whitespace().filter_map(|p| p.parse().ok()).collect();
+    let [pid, server] = pids[..] else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!("tmux didn't start taskman: {err}"));
     };
     let taskman = Watched::new(pid);
+    keep_the_socket(Watched::new(server));
     let ended = tx;
     std::thread::spawn(move || {
         while !taskman.ended() {

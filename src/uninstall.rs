@@ -7,8 +7,8 @@
 //! first. The background service (`taskman service install`) goes with the program, stopped
 //! first, so no unit is left starting a program that's gone. Repositories, worktrees, branches,
 //! shell files and the CLIs' own folders are the user's and stay; it lists the worktrees taskman
-//! made that are still there. The guide's "Uninstall"
-//! section lists the same things, for removing taskman by hand.
+//! made that are still there. The guide's "Uninstall" section lists the same things, for removing
+//! taskman by hand.
 
 use crate::cli::{Arg, Lexer, out};
 use crate::keychain::{self, Keychain};
@@ -24,13 +24,13 @@ const USAGE: &str = "Usage: taskman uninstall [--yes] [--purge]
 Removes this program, with the background service if you set one up (taskman service install),
 and asks whether to remove your data too: your projects, accounts and settings, saved state, and
 the tokens taskman saved in your keychain or in its token folder. Kept, a reinstall picks them up
-again. Lists what it will remove and asks first. Your repositories,
-worktrees and branches stay, and so do Claude Code's and Codex's own folders. A copy installed
-with cargo or Homebrew, or built from source, stays too: remove it the way it was installed.
+again. Lists what it will remove and asks first. Your repositories, worktrees and branches stay,
+and so do Claude Code's and Codex's own folders. A copy installed with cargo or Homebrew, or built
+from source, stays too: remove it the way it was installed.
 
   --purge  remove your data and tokens too
-  --yes    don't ask, as where there's no terminal to ask in: the program only, or with --purge
-           your data and tokens too";
+  --yes    don't ask, as where there's no terminal to ask in: the program and the service only,
+           or with --purge your data and tokens too";
 
 /// The data's question: the second, after the program's, or the only one when the program stays.
 const PURGE: &str = "Also remove your projects, accounts, saved state and tokens? They'd be used again if you reinstall.";
@@ -61,9 +61,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 fn uninstall(args: Args) -> Result<i32, String> {
+    service::not_inside("taskman uninstall")?;
     let service = service::installed()?;
-    // The background service's taskman is stopped with the service, below.
-    let services = service.is_some() && service::service_taskman_holds_the_state();
+    // The background service's taskman is stopped with the service, below; one on another machine
+    // sharing the state folder can't be.
+    let services = service.is_some()
+        && service::service_taskman_holds_the_state()
+        && !add::running_elsewhere();
     // Its sessions would carry on, and its next save would write the state folder back.
     if add::tui_running() && !services {
         return Err(format!(
@@ -106,6 +110,9 @@ fn uninstall(args: Args) -> Result<i32, String> {
         }
         let first = match (program, args.purge && data) {
             (true, false) => Some(format!("Remove {what}?")),
+            (true, true) if service.is_none() => {
+                Some("Remove taskman, with your projects, accounts, saved state and tokens?".into())
+            }
             (true, true) => Some(format!(
                 "Remove {what}, with your projects, accounts, saved state and tokens?"
             )),
@@ -134,7 +141,14 @@ fn uninstall(args: Args) -> Result<i32, String> {
         out!("");
         service.remove()?;
         if lock.is_none() && state == Ok(true) {
-            lock = Some(store::lock()?);
+            let held = |_| {
+                format!(
+                    "the service stopped, but a taskman still holds {}: quit it, then run \
+                     taskman uninstall again",
+                    tilde(&store::state_dir())
+                )
+            };
+            lock = Some(store::lock().map_err(held)?);
         }
     }
     let _lock = lock;
