@@ -1,0 +1,1 @@
+- Update serde_json, so a crafted JSON reply from a tracker or GitHub can't crash taskman.
