@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 /// A fake user manager in `dir/sd`: its unit folder is `dir/home/.config/systemd/user`, and its
 /// state is files there: `active` and `linger`; `unreachable`, `refuse-linger` and `start-fails`
 /// to fail; `unclear-linger` for a loginctl whose answer isn't yes or no; `masked`, and `etc` for a
-/// taskman.service in /etc. Every call goes to `dir/calls`, a line each.
+/// taskman.service in /etc. Its tmux has the service's session once it starts (`session`), or
+/// after the number of looks in `session-after`, and says it's the version in `tmux-version`.
+/// Every call goes to `dir/calls`, a line each.
 fn fake_systemd(dir: &Path) -> PathBuf {
     let sd = dir.join("sd");
     let bin = dir.join("bin");
@@ -53,6 +55,8 @@ case "$*" in
       printf 'LoadState=loaded\nActiveState=%s\nSubState=x\nResult=success\nNRestarts=0\n' \
         "$(cat '{sd}/active' 2>/dev/null || echo inactive)"
       echo "FragmentPath={unit}"
+      # What the next look sees: the service ending, say.
+      if [ -e '{sd}/active-next' ]; then mv '{sd}/active-next' '{sd}/active'; fi
     elif [ -e '{sd}/etc' ]; then
       printf 'LoadState=loaded\nActiveState=active\nResult=success\n'
       echo "FragmentPath=/etc/systemd/user/taskman.service"
@@ -64,7 +68,8 @@ case "$*" in
       echo "Job for taskman.service failed." >&2; exit 1
     fi
     if [ -e '{sd}/start-stops' ]; then echo inactive > '{sd}/active'; exit 0; fi
-    echo active > '{sd}/active'; touch '{sd}/session' ;;
+    echo active > '{sd}/active'
+    [ -e '{sd}/session-after' ] || touch '{sd}/session' ;;
   "--user disable --now taskman.service")
     echo inactive > '{sd}/active'; rm -f '{sd}/session'
     # The service's taskman quits: here, the process holding the state folder's lock.
@@ -104,11 +109,17 @@ esac
         "tmux",
         &format!(
             r#"#!/bin/sh
-[ "$*" = -V ] && {{ echo 'tmux 3.4'; exit 0; }}
+[ "$*" = -V ] && {{ cat '{sd}/tmux-version' 2>/dev/null || echo 'tmux 3.4'; exit 0; }}
 echo "tmux $*" >> '{calls}'
 case "$*" in
-  "-L taskman has-session -t taskman") [ -e '{sd}/session' ] ;;
-  "-L taskman attach-session -t taskman") echo "attached; TMUX=${{TMUX-unset}}" ;;
+  "-L taskman has-session -t taskman")
+    if [ -e '{sd}/session-after' ]; then
+      left=$(($(cat '{sd}/session-after') - 1))
+      echo $left > '{sd}/session-after'
+      [ $left -le 0 ] && touch '{sd}/session'
+    fi
+    [ -e '{sd}/session' ] ;;
+  "-N -L taskman attach-session -t taskman") echo "attached; TMUX=${{TMUX-unset}}" ;;
   *) exit 1 ;;
 esac
 "#
@@ -630,8 +641,6 @@ fn another_taskman_on_the_state_is_held_not_restarted() {
     drop(lock);
 }
 
-// ---- units taskman didn't write -------------------------------------------------------------
-
 // ---- taskman attach -------------------------------------------------------------------------
 
 fn attach(dir: &Path, env: &[(&str, &str)]) -> Output {
@@ -661,7 +670,7 @@ fn attach_attaches_to_the_running_service() {
     let out = attach(&dir, &[]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "attached; TMUX=unset\n");
-    assert_eq!(acts(&dir), ["tmux -L taskman attach-session -t taskman"]);
+    assert_eq!(acts(&dir), ["tmux -N -L taskman attach-session -t taskman"]);
 }
 
 #[test]
@@ -678,7 +687,7 @@ fn attach_starts_a_stopped_service_first() {
         [
             "systemctl --user reset-failed taskman.service",
             "systemctl --user start taskman.service",
-            "tmux -L taskman attach-session -t taskman",
+            "tmux -N -L taskman attach-session -t taskman",
         ]
     );
 }
@@ -765,12 +774,19 @@ struct ServiceTaskman(Child);
 
 impl ServiceTaskman {
     fn start(dir: &Path) -> Self {
+        Self::start_with(dir, &[])
+    }
+
+    /// With `env`, as a pane's `TMUX` is.
+    fn start_with(dir: &Path, env: &[(&str, &str)]) -> Self {
         let state = dir.join("state/taskman");
         std::fs::create_dir_all(&state).unwrap();
         let code = r#"open(my $f, ">", "lock") or die; flock($f, 2) or die;
             select((select($f), $| = 1)[0]); print $f $$; sleep 30"#;
         let holder = Command::new("perl")
             .args(["-e", code, "--", "--service-pane"])
+            .env_remove("TMUX")
+            .envs(env.iter().copied())
             .current_dir(&state)
             .spawn()
             .unwrap();
@@ -806,6 +822,111 @@ fn taskman_by_hand_points_to_the_service() {
     let out = taskman(&dir).env("TMUX", format!("/tmp/tmux-{uid}/taskman,1,0")).output().unwrap();
     assert!(stderr(&out).contains("it runs in this tmux already"), "{}", stderr(&out));
 }
+
+#[test]
+fn attach_waits_for_a_restart() {
+    let dir = scratch_dir("attach-restart");
+    installed(&dir);
+    // Restarting after a crash: the session comes on the fourth look.
+    std::fs::write(dir.join("sd/active"), "activating").unwrap();
+    std::fs::remove_file(dir.join("sd/session")).unwrap();
+    std::fs::write(dir.join("sd/session-after"), "4").unwrap();
+    let out = attach(&dir, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).ends_with("attached; TMUX=unset\n"), "{}", stdout(&out));
+}
+
+#[test]
+fn attach_gives_up_on_a_session_that_never_comes() {
+    let dir = scratch_dir("attach-timeout");
+    installed(&dir);
+    std::fs::remove_file(dir.join("sd/session")).unwrap();
+    std::fs::write(dir.join("sd/session-after"), "1000000").unwrap();
+    let out = attach(&dir, &[("TASKMAN_TEST_ATTACH_WAIT_MS", "300")]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("the taskman service runs, but its tmux session isn't there"),
+        "{}",
+        stderr(&out)
+    );
+    // It was running: nothing to start.
+    assert!(!acts(&dir).iter().any(|c| c.contains("start")), "{:?}", acts(&dir));
+}
+
+#[test]
+fn attach_to_a_service_that_is_ending() {
+    let dir = scratch_dir("attach-ending");
+    installed(&dir);
+    // Quit from another terminal: still active at the first look, its session already gone.
+    std::fs::remove_file(dir.join("sd/session")).unwrap();
+    std::fs::write(dir.join("sd/session-after"), "1000000").unwrap();
+    std::fs::write(dir.join("sd/active-next"), "inactive").unwrap();
+    let out = attach(&dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains(
+            "taskman is ending, quit from another terminal or stopped: run \
+                               taskman attach again in a moment"
+        ),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn attach_starts_the_service_while_its_last_taskman_quits() {
+    let dir = scratch_dir("attach-leftover");
+    installed(&dir);
+    std::fs::write(dir.join("sd/active"), "inactive").unwrap();
+    std::fs::remove_file(dir.join("sd/session")).unwrap();
+    // A killed supervisor's taskman, still quitting: the next start waits for it.
+    let _service = ServiceTaskman::start(&dir);
+    let out = attach(&dir, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(acts(&dir).contains(&"systemctl --user start taskman.service".to_string()));
+}
+
+#[test]
+fn attach_says_where_the_services_tmux_is() {
+    let dir = scratch_dir("attach-elsewhere");
+    installed(&dir);
+    std::fs::remove_file(dir.join("sd/session")).unwrap();
+    // SAFETY: getuid reads no memory and can't fail.
+    let uid = unsafe { libc::getuid() };
+    let folder = dir.join(format!("other/tmux-{uid}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let socket = folder.join("taskman");
+    let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let tmux = format!("{},1,0", socket.display());
+    let _service = ServiceTaskman::start_with(&dir, &[("TMUX", &tmux)]);
+    let here = dir.join("here");
+    let out = attach(&dir, &[("TMUX_TMPDIR", here.to_str().unwrap())]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = stderr(&out);
+    assert!(said.contains("TMUX_TMPDIR differs"), "{said}");
+    assert!(said.contains(&format!("TMUX_TMPDIR={} taskman attach", dir.join("other").display())));
+    assert!(!acts(&dir).iter().any(|c| c.contains("start")), "{:?}", acts(&dir));
+}
+
+#[test]
+fn needs_tmux_3_2() {
+    let dir = scratch_dir("service-old-tmux");
+    fake_systemd(&dir);
+    std::fs::write(dir.join("sd/tmux-version"), "tmux 3.1c\n").unwrap();
+    let out = service(&dir, &["install"]);
+    assert_eq!(out.status.code(), Some(1));
+    let says = "needs tmux 3.2 or newer, and this is tmux 3.1c: install a newer one";
+    assert!(stderr(&out).contains(says), "{}", stderr(&out));
+    assert!(!dir.join("home/.config/systemd/user/taskman.service").exists());
+    std::fs::remove_file(dir.join("sd/tmux-version")).unwrap();
+    installed(&dir);
+    std::fs::write(dir.join("sd/tmux-version"), "tmux 3.1c\n").unwrap();
+    let out = attach(&dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains(says), "{}", stderr(&out));
+}
+
+// ---- units taskman didn't write -------------------------------------------------------------
 
 /// What install and uninstall leave alone: they fail saying `says`, and change nothing.
 fn refused(dir: &Path, says: &str) {

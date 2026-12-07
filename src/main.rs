@@ -536,9 +536,9 @@ fn taskman() -> anyhow::Result<()> {
         None => {}
     }
 
-    let exe = std::env::current_exe()?;
     let pane = args.get(1).is_some_and(|a| a == service::PANE_FLAG);
     SERVICE_PANE.store(pane, Ordering::Relaxed);
+    let exe = std::env::current_exe()?;
     // Before the alternate screen, so these stay on the terminal.
     let (running, saved, config, before) = match open_state() {
         Ok(state) => state,

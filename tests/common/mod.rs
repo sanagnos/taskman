@@ -645,10 +645,21 @@ pub fn highlighted(screen: &vt100::Screen) -> String {
     lines.join("\n")
 }
 
+/// Writes executable `dir/name` with `text`, through a child process: a process another test
+/// starts meanwhile would inherit a file this one had open to write, and running the script
+/// would then fail ("Text file busy"), as for `cp` in tests/uninstall.rs.
 pub fn script(dir: &Path, name: &str, text: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, text).unwrap();
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(r#"cat > "$1.tmp" && chmod 755 "$1.tmp" && mv "$1.tmp" "$1""#)
+        .arg("sh")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success(), "couldn't write {}", path.display());
     path
 }
 

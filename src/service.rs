@@ -23,11 +23,48 @@ const ATTACH_USAGE: &str = "Usage: taskman attach
 Attaches this terminal to taskman running in the background (taskman service install), starting
 it first if it's stopped. Detach with tmux's prefix, then d: taskman runs on.
 
-The same by hand, once it runs: tmux -L taskman attach -t taskman";
+The same by hand, once it runs: tmux -N -L taskman attach -t taskman";
 
 /// How long `taskman attach` waits for the service's tmux session: a supervisor waits up to 40s
-/// for a taskman a killed one left to finish quitting.
-const ATTACH_WAIT: Duration = Duration::from_secs(60);
+/// for a taskman a killed one left to finish quitting. `TASKMAN_TEST_ATTACH_WAIT_MS` shortens it
+/// for tests/service.rs.
+fn attach_wait() -> Duration {
+    let ms = std::env::var("TASKMAN_TEST_ATTACH_WAIT_MS").ok().and_then(|v| v.parse().ok());
+    ms.map_or(Duration::from_secs(60), Duration::from_millis)
+}
+
+/// The oldest tmux the service works with: 3.2 added `-N`, which keeps `taskman attach` from
+/// starting a tmux server in the login it runs in, when the service's ends just before it attaches.
+const TMUX_MIN: (u32, u32) = (3, 2);
+
+/// The version `tmux -V` prints ("tmux 3.4", "tmux 3.2a", "tmux next-3.6"), as major and minor;
+/// None for one without a number ("tmux master", a build from its repository).
+pub fn tmux_version(text: &str) -> Option<(u32, u32)> {
+    let version = text.trim().strip_prefix("tmux ")?;
+    let version = version.strip_prefix("next-").unwrap_or(version);
+    let (major, rest) = version.split_once('.')?;
+    let minor: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// Fails unless tmux is installed and new enough (`TMUX_MIN`); a version it can't read passes.
+fn tmux_ok() -> Result<(), String> {
+    let (major, minor) = TMUX_MIN;
+    let text = call("tmux", &["-V"], CALL).map_err(|e| {
+        format!(
+            "taskman service runs taskman in tmux {major}.{minor} or newer: install it with your \
+             package manager ({e})"
+        )
+    })?;
+    match tmux_version(&text) {
+        Some(found) if found < TMUX_MIN => Err(format!(
+            "taskman service needs tmux {major}.{minor} or newer, and this is {}: install a newer \
+             one",
+            text.trim()
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// The unit's name, for systemctl.
 pub const UNIT: &str = "taskman.service";
@@ -540,10 +577,11 @@ fn monotonic_us() -> u64 {
 
 /// Fails for root: `sudo taskman service install` would set up root's service, and `--user` finds
 /// no user manager under sudo anyway.
-fn not_root() -> Result<(), String> {
+/// `does` says what the command does with the user's service: "sets up", "attaches to".
+fn not_root(does: &str) -> Result<(), String> {
     // SAFETY: getuid reads no memory and can't fail.
     if unsafe { libc::getuid() } == 0 {
-        return Err("run it as yourself, without sudo: it sets up your own user's service".into());
+        return Err(format!("run it as yourself, without sudo: it {does} your own user's service"));
     }
     Ok(())
 }
@@ -605,15 +643,13 @@ pub fn kept_path(path: &str, is_dir: impl Fn(&Path) -> bool) -> Option<String> {
 }
 
 fn install() -> Result<i32, String> {
-    not_root()?;
+    not_root("sets up")?;
     has_systemd()?;
     let user = User::me()?;
     let file = unit_folder(&user)?.join(UNIT);
     let before = own_unit(&file)?;
     no_other_unit(&show(&user)?, &file)?;
-    call("tmux", &["-V"], CALL).map_err(|e| {
-        format!("taskman service runs taskman in tmux: install it with your package manager ({e})")
-    })?;
+    tmux_ok()?;
     let exe =
         std::env::current_exe().map_err(|e| format!("couldn't tell where taskman is: {e}"))?;
     let path = std::env::var("PATH").ok().and_then(|p| kept_path(&p, Path::is_dir));
@@ -673,7 +709,7 @@ fn install() -> Result<i32, String> {
 }
 
 fn uninstall() -> Result<i32, String> {
-    not_root()?;
+    not_root("removes")?;
     has_systemd()?;
     let user = User::me()?;
     let file = unit_folder(&user)?.join(UNIT);
@@ -764,7 +800,7 @@ impl Installed {
 }
 
 fn status() -> Result<i32, String> {
-    not_root()?;
+    not_root("reads")?;
     has_systemd()?;
     let user = User::me()?;
     let shown = show(&user)?;
@@ -845,18 +881,13 @@ pub fn attach(args: &[String]) -> i32 {
 /// Starts the service if it isn't running, waits for its tmux session and becomes `tmux attach`.
 /// Never starts a tmux server of its own: one started here would be this login's, and end with it.
 fn attach_now() -> Result<i32, String> {
-    if std::env::var("TMUX").is_ok_and(|t| !t.is_empty()) {
-        if in_the_service() {
-            out!("You're attached to it already. Detach with tmux's prefix, then d.");
-            return Ok(0);
-        }
-        return Err("this terminal is in tmux already: detach from it first, or nest the \
-                    service's tmux in it with: TMUX= taskman attach"
-            .into());
+    if in_the_service() {
+        out!("You're attached to it already. Detach with tmux's prefix, then d.");
+        return Ok(0);
     }
-    not_root()?;
+    not_root("attaches to")?;
     has_systemd()?;
-    call("tmux", &["-V"], CALL)?;
+    tmux_ok()?;
     let user = User::me()?;
     let shown = show(&user)?;
     match shown.load.as_str() {
@@ -868,7 +899,23 @@ fn attach_now() -> Result<i32, String> {
         }
         _ => return Err(report(&shown, 0).0),
     }
+    if std::env::var("TMUX").is_ok_and(|t| !t.is_empty()) {
+        return Err("this terminal is in tmux already: detach from it first, or nest the \
+                    service's tmux in it with: TMUX= taskman attach"
+            .into());
+    }
     if tmux_out(&["has-session", "-t", SESSION]).is_none() {
+        if service_taskman_holds_the_state()
+            && let Some(theirs) = service_socket_elsewhere()
+        {
+            return Err(format!(
+                "the service's tmux is at {}, but this shell looks for it in {}: \
+                 TMUX_TMPDIR differs. Attach with: TMUX_TMPDIR={} taskman attach",
+                theirs.display(),
+                socket_here().display(),
+                crate::resume::quote(&tmux_tmpdir_of(&theirs).display().to_string())
+            ));
+        }
         // The service's taskman would only stop again, held (`HELD`).
         if crate::store::locked() && !service_taskman_holds_the_state() {
             let who = lock_holder().map(|p| format!(" (pid {p})")).unwrap_or_default();
@@ -878,29 +925,74 @@ fn attach_now() -> Result<i32, String> {
                 keys::prefix()
             ));
         }
-        if !shown.running() {
+        let started = !shown.running();
+        if started {
             let _ = systemctl(&["reset-failed", UNIT], CALL);
             systemctl(&["start", UNIT], STOP)?;
             out!("Started taskman in the background.");
         }
-        wait_for_session(&user)?;
+        wait_for_session(&user, started)?;
     }
     use std::os::unix::process::CommandExt;
-    let err = tmux(&["attach-session", "-t", SESSION]).env_remove("TMUX").exec();
+    // -N: should the server end before this connects, tmux would otherwise start one, in this
+    // login, which the service's next start would then join.
+    let mut attach = Command::new("tmux");
+    attach.args(["-N", "-L", SOCKET, "attach-session", "-t", SESSION]).env_remove("TMUX");
+    let err = attach.exec();
     Err(format!("couldn't run tmux: {err}"))
 }
 
+/// Where this shell's tmux looks for the service's server: `TMUX_TMPDIR` or /tmp, then
+/// `tmux-UID/taskman`, as tmux finds a socket named with `-L`.
+fn socket_here() -> PathBuf {
+    let dir = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty());
+    let dir = dir.map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    // SAFETY: getuid reads no memory and can't fail.
+    dir.join(format!("tmux-{}", unsafe { libc::getuid() })).join(SOCKET)
+}
+
+/// The `TMUX_TMPDIR` that puts the service's socket at `socket`: two folders up.
+fn tmux_tmpdir_of(socket: &Path) -> PathBuf {
+    socket.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default()
+}
+
+/// The service's socket, from its taskman's `TMUX`, when it's there and isn't where this shell
+/// looks (`socket_here`): set in an interactive shell's startup file, `TMUX_TMPDIR` differs from
+/// the login shell's the service started from.
+fn service_socket_elsewhere() -> Option<PathBuf> {
+    let pid = lock_holder()?;
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let tmux = env.split(|&b| b == 0).find_map(|v| v.strip_prefix(b"TMUX="))?;
+    let tmux = String::from_utf8_lossy(tmux);
+    let socket = PathBuf::from(tmux.rsplitn(3, ',').nth(2)?);
+    if socket.file_name().is_none_or(|n| n != SOCKET) {
+        return None;
+    }
+    use std::os::unix::fs::FileTypeExt;
+    let is_socket = std::fs::metadata(&socket).is_ok_and(|m| m.file_type().is_socket());
+    let same = |a: &Path, b: &Path| {
+        std::fs::canonicalize(a).ok().is_some_and(|a| std::fs::canonicalize(b).ok() == Some(a))
+    };
+    (is_socket && !same(&socket, &socket_here())).then_some(socket)
+}
+
 /// Waits for the service's tmux session, failing with why when the service stops meanwhile.
-fn wait_for_session(user: &User) -> Result<(), String> {
+/// `started`: whether attach started it, rather than finding it running with no session.
+fn wait_for_session(user: &User, started: bool) -> Result<(), String> {
     let start = std::time::Instant::now();
     let mut said = false;
     while tmux_out(&["has-session", "-t", SESSION]).is_none() {
         let shown = show(user)?;
         if !shown.running() && shown.active != "activating" {
+            if !started {
+                return Err("taskman is ending, quit from another terminal or stopped: run \
+                            taskman attach again in a moment to start it"
+                    .into());
+            }
             let (line, _) = report(&shown, monotonic_us());
             return Err(format!("the taskman service stopped as it started: {line}"));
         }
-        if start.elapsed() > ATTACH_WAIT {
+        if start.elapsed() > attach_wait() {
             return Err("the taskman service runs, but its tmux session isn't there: \
                         journalctl --user -u taskman says why"
                 .into());
@@ -1164,7 +1256,8 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
 
     // What a supervisor that was killed left: its tmux server, or its taskman still quitting after
     // systemd killed the server. Either would hold the state folder.
-    let leftover = tmux_out(&["has-session", "-t", SESSION]).is_some();
+    // Any server on the socket, whatever its sessions: one a tmux.conf made a session in, say.
+    let leftover = tmux_out(&["list-sessions"]).is_some();
     if leftover {
         eprintln!(
             "taskman service: a tmux server from before (the service was killed) is still \
@@ -1537,6 +1630,20 @@ mod tests {
     }
 
     #[test]
+    fn reads_tmux_versions() {
+        assert_eq!(tmux_version("tmux 3.4\n"), Some((3, 4)));
+        assert_eq!(tmux_version("tmux 3.2a"), Some((3, 2)));
+        assert_eq!(tmux_version("tmux 3.1c"), Some((3, 1)));
+        assert_eq!(tmux_version("tmux next-3.6"), Some((3, 6)));
+        assert_eq!(tmux_version("tmux 2.7"), Some((2, 7)));
+        // A build from tmux's repository, or a system's own numbering: not refused for it.
+        assert_eq!(tmux_version("tmux master"), None);
+        assert_eq!(tmux_version("tmux openbsd-7.4"), None);
+        assert_eq!(tmux_version(""), None);
+        assert!(Some((3, 1)) < Some(TMUX_MIN) && Some((3, 10)) > Some(TMUX_MIN));
+    }
+
+    #[test]
     fn inside_the_services_tmux() {
         assert!(inside_service("/tmp/tmux-1000/taskman,4321,0", 1000));
         assert!(inside_service("/run/a,b/tmux-1000/taskman,4321,0", 1000));
@@ -1549,6 +1656,16 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Any version tmux numbers is read back; nothing it prints makes it panic.
+        #[test]
+        fn tmux_versions_round_trip(
+            major in 0u32..100, minor in 0u32..100, suffix in "[a-z]?", junk in "\\PC*"
+        ) {
+            let text = format!("tmux {major}.{minor}{suffix}");
+            prop_assert_eq!(tmux_version(&text), Some((major, minor)));
+            let _ = tmux_version(&junk);
+        }
 
         /// The service's socket is found wherever it is, and nothing else is taken for it.
         #[test]
