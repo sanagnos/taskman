@@ -2,6 +2,10 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.50 - 2026-12-07
+
+- Update serde_json, so a crafted JSON reply from a tracker or GitHub can't crash taskman.
+
 ## 0.1.49 - 2026-12-05
 
 - A limit of your own on each CLI's usage stops its sessions: when Claude's or Codex's week reaches the percent you set in Settings → General (on a Claude login with a monthly spending cap, when the month's spend reaches the cap), every session of that CLI stops once its turn has ended, project agents and the one in front of you included, and none starts by itself: press Enter in one to start it. What you add yourself starts too (a ticket or an agent from the Add form, a fork, an agent's request you approve); what an agent adds waits for you. A turn that's running finishes first, so usage can end past the limit, and what a turn left running (subagents, background commands, a dev server or a watcher under the session) keeps its session up for at most an hour from when the limit was reached. A stopped session's pane keeps what it last showed, the text in its prompt included. `taskman wake` is refused meanwhile, the other CLI's sessions run on, and the footer marks the number: `Claude: 83% (limit 80%, resets in 2d 4h)`. A spending cap set in the last version now stops Claude sessions at 100% of it: raise it or empty it in Settings if you want only the number.
