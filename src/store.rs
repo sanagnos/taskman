@@ -686,7 +686,8 @@ fn lock_in(dir: &Path) -> Result<Lock, String> {
         let pid = if pid.is_empty() { String::new() } else { format!(" (pid {pid})") };
         return Err(already_running(dir, &pid));
     }
-    // The pid only names the other taskman in that message; the lock is what counts.
+    // The pid names the other taskman in that message, and tells the service's supervisor its own
+    // taskman's lock from another's (`service::supervise`); the lock is what counts.
     let _ = file
         .set_len(0)
         .and_then(|()| file.rewind())

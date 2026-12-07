@@ -364,7 +364,8 @@ fn main() -> anyhow::Result<()> {
         Some("resume") => Some(resume::run),
         Some("update") => Some(update::run),
         Some("uninstall") => Some(uninstall::run),
-        Some("service") => Some(service::run),
+        // Not the supervisor: it stops on a signal only once taskman has quit.
+        Some("service") if args.get(2).is_none_or(|a| a != "run") => Some(service::run),
         _ => None,
     };
     if let Some(run) = command {
@@ -386,6 +387,10 @@ fn main() -> anyhow::Result<()> {
         // handler: Claude Code ends a run with SIGTERM, and what this has become by then is the
         // user's own command.
         Some("statusline") => std::process::exit(statusline::run(&args[2..])),
+        // The unit's supervisor (`service::supervise`), which starts the TUI below with
+        // `service::PANE_FLAG`.
+        Some("service") => std::process::exit(service::supervise(&args[3..])),
+        Some(service::PANE_FLAG) if args.len() == 2 => {}
         Some("-V" | "--version") => {
             cli::out!("taskman {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -513,7 +518,10 @@ fn main() -> anyhow::Result<()> {
         Ok(state) => state,
         Err(e) => {
             eprintln!("taskman: {e}");
-            std::process::exit(1);
+            // The service's taskman can't start while another holds the state folder, and starting
+            // it again won't change that (`service::HELD`).
+            let held = args.get(1).is_some_and(|a| a == service::PANE_FLAG) && store::locked();
+            std::process::exit(if held { service::HELD } else { 1 });
         }
     };
     let signals = Signals::register()?;

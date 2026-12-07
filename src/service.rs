@@ -24,16 +24,34 @@ pub const UNIT: &str = "taskman.service";
 /// The tmux socket (`tmux -L`) the service's server listens on. One of its own, so the service
 /// never joins a tmux server an ssh login started, whose processes end with that login, and
 /// attaching never starts a server inside the login.
-#[expect(dead_code, reason = "the supervisor that uses it comes in the next commit")]
 pub const SOCKET: &str = "taskman";
 
 /// The tmux session taskman runs in, on `SOCKET`.
-#[expect(dead_code, reason = "the supervisor that uses it comes in the next commit")]
 pub const SESSION: &str = "taskman";
 
 /// The supervisor's exit status when another taskman holds the state folder: a restart can't
 /// change that, so the unit doesn't restart on it (`RestartPreventExitStatus`). EX_TEMPFAIL.
 pub const HELD: i32 = 75;
+
+/// What the supervisor starts taskman with, marking it as the service's: it runs as it would
+/// without, and quits with `HELD` when another taskman holds the state folder.
+pub const PANE_FLAG: &str = "--service-pane";
+
+/// What systemd tells the process it starts, which would reach every pane of the tmux server and
+/// every CLI in them: tmux clears only `LISTEN_*`, and a program seeing `JOURNAL_STREAM` may log as
+/// if to the journal.
+const SYSTEMD_ENV: &[&str] = &[
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "MANAGERPID",
+    "SYSTEMD_EXEC_PID",
+    "NOTIFY_SOCKET",
+    "LISTEN_PID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+    "WATCHDOG_PID",
+    "WATCHDOG_USEC",
+];
 
 /// How many starts systemd allows in `START_MINUTES` before it gives up on the unit, every start
 /// counted (systemd.unit(5)), not only the restarts after a crash.
@@ -45,6 +63,10 @@ const RESTART_SECS: u32 = 10;
 /// The line install puts in the unit when it turned lingering on, so uninstall turns it off only
 /// then: the unit file is where install's memory lives, as nothing goes into taskman's own state.
 const LINGER_NOTE: &str = "# taskman-enabled-linger: yes";
+
+/// The line before the time install recorded its PATH, for status to say how old it is: a file's
+/// time changes with an edit or a copy.
+const PATH_NOTE: &str = "# PATH recorded at install: ";
 
 /// Login shells the unit starts taskman through: those that take `-l -c` and quote as sh does.
 /// Any other (fish, csh, nushell) gets `/bin/sh -l`, which reads `~/.profile`.
@@ -66,6 +88,8 @@ pub struct Start<'a> {
     /// Debian's `/etc/profile` sets a fixed PATH, so a PATH in the unit's environment wouldn't
     /// survive it. Left out when a unit file can't hold it.
     pub path: Option<&'a str>,
+    /// When the PATH was recorded, in unix seconds.
+    pub path_at: i64,
     /// Install turned lingering on (`enabled_linger`).
     pub enabled_linger: bool,
 }
@@ -80,13 +104,17 @@ pub fn unit_text(start: &Start) -> Result<String, String> {
         .filter(|e| e.starts_with('/') && !e.chars().any(char::is_control))
         .ok_or_else(|| format!("can't run taskman from {} as a service", start.exe.display()))?;
     let mut run = format!("exec {} service run", sh_quote(exe));
+    let mut notes = String::new();
     if let Some(path) = start.path.filter(|p| usable_path(p)) {
         run.push_str(&format!(" --path {}", sh_quote(path)));
+        notes.push_str(&format!("{PATH_NOTE}{}\n", crate::util::iso(start.path_at)));
     }
-    let note = if start.enabled_linger { format!("{LINGER_NOTE}\n") } else { String::new() };
+    if start.enabled_linger {
+        notes.push_str(&format!("{LINGER_NOTE}\n"));
+    }
     Ok(format!(
-        "# Made by taskman service install; taskman service uninstall removes it.
-{note}[Unit]
+        "{HEADER}
+{notes}[Unit]
 Description=taskman in tmux (attach with: taskman attach)
 # {START_BURST} starts in {START_MINUTES} minutes at most: a crash restarts it, a loop doesn't.
 StartLimitIntervalSec={START_MINUTES}min
@@ -125,6 +153,11 @@ fn usable_path(path: &str) -> bool {
 /// Whether the unit file `text` says install turned lingering on.
 pub fn enabled_linger(text: &str) -> bool {
     text.lines().any(|l| l.trim_end() == LINGER_NOTE)
+}
+
+/// When the unit file `text` says install recorded its PATH, in unix seconds.
+fn path_recorded(text: &str) -> Option<i64> {
+    text.lines().find_map(|l| l.strip_prefix(PATH_NOTE)).and_then(crate::util::parse_ts)
 }
 
 /// Whether the unit file `text` carries a PATH from install.
@@ -436,7 +469,7 @@ fn lingers(user: &User) -> Option<bool> {
 /// What came of turning lingering on.
 #[derive(Debug, PartialEq)]
 enum Linger {
-    /// It was on already.
+    /// It's on, and install didn't turn it on (or can't tell it did).
     On,
     /// Install turned it on.
     Turned,
@@ -444,12 +477,16 @@ enum Linger {
     Refused(String),
 }
 
+/// Turns lingering on. Only when loginctl said it was off does install count it as turned on, so
+/// uninstall never turns off lingering that someone else turned on.
 fn enable_linger(user: &User) -> Linger {
-    if lingers(user) == Some(true) {
+    let was = lingers(user);
+    if was == Some(true) {
         return Linger::On;
     }
     match call("loginctl", &["enable-linger", "--no-ask-password", &user.name], CALL) {
-        Ok(_) => Linger::Turned,
+        Ok(_) if was == Some(false) => Linger::Turned,
+        Ok(_) => Linger::On,
         Err(e) => Linger::Refused(e),
     }
 }
@@ -464,32 +501,105 @@ fn monotonic_us() -> u64 {
     secs.saturating_mul(1_000_000).saturating_add(micros)
 }
 
+/// Fails for root: `sudo taskman service install` would set up root's service, and `--user` finds
+/// no user manager under sudo anyway.
+fn not_root() -> Result<(), String> {
+    // SAFETY: getuid reads no memory and can't fail.
+    if unsafe { libc::getuid() } == 0 {
+        return Err("run it as yourself, without sudo: it sets up your own user's service".into());
+    }
+    Ok(())
+}
+
+/// The first line of every unit taskman writes, by which install and uninstall know their own.
+const HEADER: &str = "# Made by taskman service install; taskman service uninstall removes it.";
+
+/// The unit file at `file` when taskman wrote it, None when there's none, and an error when what's
+/// there isn't taskman's (the user's own, or a link such as a mask): install and uninstall leave
+/// those alone, before changing anything.
+fn own_unit(file: &Path) -> Result<Option<String>, String> {
+    let not_ours = || {
+        format!(
+            "{} isn't a unit taskman made: rename or remove it, then run this again",
+            crate::store::tilde(file)
+        )
+    };
+    match std::fs::symlink_metadata(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("couldn't read {}: {e}", crate::store::tilde(file))),
+        Ok(m) if !m.file_type().is_file() => return Err(not_ours()),
+        Ok(_) => {}
+    }
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| format!("couldn't read {}: {e}", crate::store::tilde(file)))?;
+    if text.lines().next() == Some(HEADER) { Ok(Some(text)) } else { Err(not_ours()) }
+}
+
+/// Fails when systemd would run a `taskman.service` other than taskman's at `file`: a mask, or
+/// one in another of its folders (an administrator's in /etc, a package's).
+fn no_other_unit(shown: &Shown, file: &Path) -> Result<(), String> {
+    if shown.load == "masked" {
+        return Err("taskman.service is masked: unmask it (systemctl --user unmask \
+                    taskman.service), then run this again"
+            .into());
+    }
+    let fragment = Path::new(&shown.fragment);
+    if shown.fragment.is_empty() || fragment == file {
+        return Ok(());
+    }
+    Err(format!(
+        "systemd runs a taskman.service from {} that taskman didn't make: remove it, then run \
+         this again",
+        crate::store::tilde(fragment)
+    ))
+}
+
+/// The installing shell's `path`, as the unit carries it: the folders in it that exist
+/// (`is_dir`), each once. `.`, empty and relative entries would be the folder of each session
+/// in the service, a worktree. None when no folder is left.
+pub fn kept_path(path: &str, is_dir: impl Fn(&Path) -> bool) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let kept: Vec<&str> = path
+        .split(':')
+        .filter(|d| d.starts_with('/') && !d.chars().any(char::is_control))
+        .filter(|d| is_dir(Path::new(d)) && seen.insert(*d))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(":"))
+}
+
 fn install() -> Result<i32, String> {
+    not_root()?;
     has_systemd()?;
     let user = User::me()?;
     let file = unit_folder(&user)?.join(UNIT);
+    let before = own_unit(&file)?;
+    no_other_unit(&show(&user)?, &file)?;
     call("tmux", &["-V"], CALL).map_err(|e| {
         format!("taskman service runs taskman in tmux: install it with your package manager ({e})")
     })?;
     let exe =
         std::env::current_exe().map_err(|e| format!("couldn't tell where taskman is: {e}"))?;
-    let before = std::fs::read_to_string(&file).ok();
-    let linger = enable_linger(&user);
-    let path = std::env::var("PATH").ok();
-    let text = unit_text(&Start {
-        exe: &exe,
-        shell: &user.shell,
-        path: path.as_deref(),
-        // A reinstall keeps what the first install did: lingering is on by then either way.
-        enabled_linger: before.as_deref().is_some_and(enabled_linger) || linger == Linger::Turned,
-    })?;
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("couldn't make {}: {e}", crate::store::tilde(dir)))?;
-    }
-    crate::store::write_atomic(&file, text.as_bytes())
-        .map_err(|e| format!("couldn't write {}: {e}", crate::store::tilde(&file)))?;
-    systemctl(&["daemon-reload"], CALL)?;
+    let path = std::env::var("PATH").ok().and_then(|p| kept_path(&p, Path::is_dir));
+    let write = |enabled_linger| -> Result<String, String> {
+        let text = unit_text(&Start {
+            exe: &exe,
+            shell: &user.shell,
+            path: path.as_deref(),
+            path_at: crate::util::now(),
+            enabled_linger,
+        })?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("couldn't make {}: {e}", crate::store::tilde(dir)))?;
+        }
+        crate::store::write_atomic(&file, text.as_bytes())
+            .map_err(|e| format!("couldn't write {}: {e}", crate::store::tilde(&file)))?;
+        systemctl(&["daemon-reload"], CALL)?;
+        Ok(text)
+    };
+    // A reinstall keeps what the first install did; the note is new only once lingering is on.
+    let noted = before.as_deref().is_some_and(enabled_linger);
+    let text = write(noted)?;
     systemctl(&["enable", UNIT], CALL)?;
     if show(&user)?.running() {
         out!("Installed again. taskman runs in the service already; the change applies when it");
@@ -504,6 +614,15 @@ fn install() -> Result<i32, String> {
     if !carries_path(&text) {
         out!("This shell's PATH can't go in the service: its sessions get a login's PATH.");
     }
+    // Last, so nothing after turning it on can fail and leave it on with no note to turn it off.
+    let linger = enable_linger(&user);
+    if linger == Linger::Turned
+        && !noted
+        && let Err(e) = write(true)
+    {
+        let _ = call("loginctl", &["disable-linger", "--no-ask-password", &user.name], CALL);
+        return Err(e);
+    }
     match linger {
         Linger::On | Linger::Turned => {
             out!("It starts when this machine boots, with nobody logged in.");
@@ -517,15 +636,15 @@ fn install() -> Result<i32, String> {
 }
 
 fn uninstall() -> Result<i32, String> {
+    not_root()?;
     has_systemd()?;
     let user = User::me()?;
+    let file = unit_folder(&user)?.join(UNIT);
     let shown = show(&user)?;
-    let file = if shown.fragment.is_empty() {
-        unit_folder(&user)?.join(UNIT)
-    } else {
-        PathBuf::from(&shown.fragment)
-    };
-    let Ok(text) = std::fs::read_to_string(&file) else {
+    // Before anything changes: only taskman's own unit, in its own folder, is stopped and removed.
+    let own = own_unit(&file)?;
+    no_other_unit(&shown, &file)?;
+    let Some(text) = own else {
         out!("The taskman service isn't installed.");
         return Ok(0);
     };
@@ -549,6 +668,7 @@ fn uninstall() -> Result<i32, String> {
 }
 
 fn status() -> Result<i32, String> {
+    not_root()?;
     has_systemd()?;
     let user = User::me()?;
     let shown = show(&user)?;
@@ -564,21 +684,236 @@ fn status() -> Result<i32, String> {
         }
         None => {}
     }
-    let file = Path::new(&shown.fragment);
-    if let Ok(text) = std::fs::read_to_string(file)
+    if let Ok(text) = std::fs::read_to_string(&shown.fragment)
         && carries_path(&text)
     {
-        let when = std::fs::metadata(file)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|d| crate::util::ago_words(i64::try_from(d.as_secs()).unwrap_or(i64::MAX)));
-        let when = when.map(|w| format!(", {w}")).unwrap_or_default();
-        out!(
-            "PATH: the one taskman service install had{when}; run install again after changing it"
-        );
+        let when = path_recorded(&text)
+            .map(|at| format!(", {}", crate::util::ago_words(crate::util::now() - at)))
+            .unwrap_or_default();
+        out!("PATH: recorded when you installed{when}; run install again after changing it");
     }
     Ok(code)
+}
+
+// ---- the supervisor ---------------------------------------------------------------------------
+
+/// `recorded` (install's PATH) and then what `login` (the login shell's) adds to it, each folder
+/// once, relative and empty entries (the current folder) left out.
+pub fn merged_path(recorded: &str, login: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    recorded
+        .split(':')
+        .chain(login.split(':'))
+        .filter(|d| d.starts_with('/') && seen.insert(*d))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// What `/proc/PID/stat` (`text`) says of a process: its state letter and start time, by which a
+/// process whose pid is used again later isn't taken for it (proc_pid_stat(5): fields 3 and 22,
+/// after the command in parentheses, which may hold anything).
+pub fn stat_fields(text: &str) -> Option<(char, &str)> {
+    let rest = &text[text.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    Some((state, fields.nth(18)?))
+}
+
+/// A process the supervisor waits on, which isn't its child: tmux's.
+struct Watched {
+    pid: i32,
+    start: Option<String>,
+}
+
+impl Watched {
+    fn stat(pid: i32) -> Option<(char, String)> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat_fields(&text).map(|(state, start)| (state, start.to_string()))
+    }
+
+    fn new(pid: i32) -> Self {
+        Self { pid, start: Self::stat(pid).map(|(_, start)| start) }
+    }
+
+    /// Whether it has ended: gone, a zombie tmux hasn't reaped yet, or another process now.
+    fn ended(&self) -> bool {
+        match Self::stat(self.pid) {
+            None => true,
+            Some((state, start)) => matches!(state, 'Z' | 'X') || Some(start) != self.start,
+        }
+    }
+}
+
+/// How taskman ended, from what it left, for the supervisor's exit status: another taskman holding
+/// the state folder (`held`) is `HELD`; its heartbeat gone is a quit, 0; left behind, it crashed
+/// or was killed, 1. Not tmux's `pane_dead_status`: tmux 3.4 can miss the end of a pane's process
+/// under load (seen in 2 of 36 servers at once), leaving it unreaped with no status.
+pub fn ending(held: bool, heartbeat_left: bool) -> i32 {
+    match (held, heartbeat_left) {
+        (true, _) => HELD,
+        (false, false) => 0,
+        (false, true) => 1,
+    }
+}
+
+/// What the supervisor hears.
+enum Heard {
+    /// A signal asking it to stop: systemd stopping the unit, or the machine shutting down.
+    Stop,
+    /// taskman ended.
+    Ended,
+}
+
+/// `tmux -L SOCKET` with `args`.
+fn tmux(args: &[&str]) -> Command {
+    let mut cmd = Command::new("tmux");
+    cmd.args(["-L", SOCKET]).args(args);
+    cmd
+}
+
+/// Runs `tmux` with `args`, its output when it succeeds.
+fn tmux_out(args: &[&str]) -> Option<String> {
+    let out = proc::run(&mut tmux(args), CALL).ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// How often the supervisor looks whether taskman has ended.
+const WATCH: Duration = Duration::from_millis(500);
+
+/// `taskman service run`, which the unit runs: starts taskman in a tmux session on a server of its
+/// own, waits for it and ends as it did, so systemd sees a crash (and restarts it) and a quit (and
+/// doesn't). A stop signal has taskman quit as on `prefix q`, saving first, and waits for it,
+/// before the server goes; systemd kills what's left (KillMode=mixed) only once this ends. What it
+/// says goes to the journal (`journalctl --user -u taskman`).
+pub fn supervise(args: &[String]) -> i32 {
+    match supervise_with(args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("taskman service: {}", crate::untrusted::clean(&e));
+            1
+        }
+    }
+}
+
+fn supervise_with(args: &[String]) -> Result<i32, String> {
+    let mut recorded = None;
+    let mut lex = Lexer::new(args, USAGE);
+    while let Some(arg) = lex.next()? {
+        match arg {
+            Arg::Option("--path") => recorded = Some(lex.value()?.to_string()),
+            Arg::Option(_) => return Err(lex.unknown()),
+            Arg::Word(w) => return Err(format!("unknown argument {w}")),
+        }
+    }
+    // Before anything else, so a stop that comes while it starts isn't lost.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let signals = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    let mut caught = signal_hook::iterator::Signals::new(signals)
+        .map_err(|e| format!("couldn't catch signals: {e}"))?;
+    let stops = tx.clone();
+    std::thread::spawn(move || {
+        for _ in caught.forever() {
+            let _ = stops.send(Heard::Stop);
+        }
+    });
+
+    let exe =
+        std::env::current_exe().map_err(|e| format!("couldn't tell where taskman is: {e}"))?;
+    let exe = exe.to_str().ok_or("taskman's path isn't text")?.to_string();
+    let login = std::env::var("PATH").unwrap_or_default();
+    let path = merged_path(recorded.as_deref().unwrap_or(""), &login);
+
+    // A server left by a supervisor that was killed: its taskman would hold the state folder.
+    if tmux_out(&["has-session", "-t", SESSION]).is_some() {
+        eprintln!("taskman service: stopping the tmux server a stopped service left running");
+        let _ = tmux_out(&["kill-server"]);
+        let until = std::time::Instant::now() + Duration::from_secs(40);
+        while crate::store::locked() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    let mut start = tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        SESSION,
+        "-x",
+        "200",
+        "-y",
+        "50",
+        "-P",
+        "-F",
+        "#{pane_pid}",
+        "--",
+        &exe,
+        PANE_FLAG,
+        ";",
+        // In the same command sequence as the session, so it applies before taskman can end: the
+        // pane stays, for what it showed as it ended to go to the journal.
+        "set-option",
+        "-w",
+        "-t",
+        SESSION,
+        "remain-on-exit",
+        "on",
+    ]);
+    // The server's environment is every pane's.
+    for var in SYSTEMD_ENV {
+        start.env_remove(var);
+    }
+    start.env("PATH", &path);
+    let out = proc::run(&mut start, CALL).map_err(|e| format!("couldn't run tmux: {e}"))?;
+    let Ok(pid) = String::from_utf8_lossy(&out.stdout).trim().parse::<i32>() else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("tmux didn't start taskman: {err}"));
+    };
+    let taskman = Watched::new(pid);
+    let ended = tx;
+    std::thread::spawn(move || {
+        while !taskman.ended() {
+            std::thread::sleep(WATCH);
+        }
+        let _ = ended.send(Heard::Ended);
+    });
+
+    let mut stopping = false;
+    while let Ok(heard) = rx.recv() {
+        match heard {
+            Heard::Stop => {
+                // A second signal is a second SIGTERM for taskman, which then stops waiting for
+                // git.
+                stopping = true;
+                // SAFETY: kill sends a signal and touches no memory.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            Heard::Ended => break,
+        }
+    }
+    // The lock file names who took the lock. A lock still held in this taskman's name is a process
+    // it forked a moment before it was killed, which holds it until it runs its program.
+    let holder = std::fs::read_to_string(crate::store::state_dir().join("lock"))
+        .ok()
+        .and_then(|p| p.trim().parse::<i32>().ok());
+    let held = crate::store::locked() && holder != Some(pid);
+    let status = ending(held, crate::add::left_behind());
+    if status == HELD {
+        let who = holder.map(|p| format!(" (pid {p})")).unwrap_or_default();
+        eprintln!(
+            "taskman service: {}",
+            crate::store::already_running(&crate::store::state_dir(), &who)
+        );
+    } else if status != 0 && !stopping {
+        // What taskman said as it ended, which only the pane shows, if tmux kept it.
+        if let Some(screen) = tmux_out(&["capture-pane", "-p", "-J", "-t", SESSION]) {
+            for line in screen.lines().filter(|l| !l.trim().is_empty()) {
+                eprintln!("{}", crate::untrusted::line(line));
+            }
+        }
+        eprintln!("taskman service: taskman ended without quitting: it crashed or was killed");
+    }
+    let _ = tmux_out(&["kill-server"]);
+    Ok(if stopping { 0 } else { status })
 }
 
 #[cfg(test)]
@@ -587,7 +922,13 @@ mod tests {
     use proptest::prelude::*;
 
     fn start<'a>(exe: &'a str, path: Option<&'a str>, linger: bool) -> Start<'a> {
-        Start { exe: Path::new(exe), shell: Path::new("/bin/bash"), path, enabled_linger: linger }
+        Start {
+            exe: Path::new(exe),
+            shell: Path::new("/bin/bash"),
+            path,
+            path_at: 1_796_637_711,
+            enabled_linger: linger,
+        }
     }
 
     #[test]
@@ -641,6 +982,8 @@ mod tests {
             "ExecStart=/bin/bash -l -c \"exec /opt/taskman service run --path {path}\"\n"
         )));
         assert!(carries_path(&text));
+        assert!(text.starts_with(&format!("{HEADER}\n# PATH recorded at install: 2026-12-0")));
+        assert_eq!(path_recorded(&text), Some(1_796_637_711));
         // One a unit can't hold is left out, not mangled.
         for odd in ["", "/bin\n/usr/bin"] {
             let text = unit_text(&start("/opt/taskman", Some(odd), false)).unwrap();
@@ -654,12 +997,7 @@ mod tests {
         assert!(unit_text(&start("/opt/a\nb/taskman", None, false)).is_err());
         use std::os::unix::ffi::OsStrExt;
         let not_utf8 = std::ffi::OsStr::from_bytes(b"/opt/\xff/taskman");
-        let s = Start {
-            exe: Path::new(not_utf8),
-            shell: Path::new("/bin/bash"),
-            path: None,
-            enabled_linger: false,
-        };
+        let s = Start { exe: Path::new(not_utf8), ..start("/", None, false) };
         assert!(unit_text(&s).is_err());
     }
 
@@ -776,6 +1114,46 @@ mod tests {
             assert!(line.starts_with("systemd can't load the service ("), "{line}");
             assert_eq!(code, 3);
         }
+    }
+
+    #[test]
+    fn path_merge() {
+        assert_eq!(
+            merged_path("/home/t/.nvm/bin:/usr/bin:/bin", "/usr/local/bin:/usr/bin:/bin"),
+            "/home/t/.nvm/bin:/usr/bin:/bin:/usr/local/bin"
+        );
+        assert_eq!(merged_path("", "/usr/bin"), "/usr/bin");
+        assert_eq!(merged_path("/a::/b:.:rel", ":/a:x"), "/a:/b");
+    }
+
+    #[test]
+    fn keeps_the_path_folders() {
+        let dirs = ["/usr/bin", "/bin", "/home/t/.nvm/bin"];
+        let is_dir = |p: &Path| dirs.iter().any(|d| Path::new(d) == p);
+        assert_eq!(
+            kept_path(".:/usr/bin::rel/bin:/gone:/bin:/usr/bin:/home/t/.nvm/bin", is_dir)
+                .as_deref(),
+            Some("/usr/bin:/bin:/home/t/.nvm/bin")
+        );
+        assert_eq!(kept_path(".:rel:", is_dir), None);
+        assert_eq!(kept_path("", is_dir), None);
+    }
+
+    #[test]
+    fn process_stat() {
+        let stat = "4242 (task man) 7) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 3 0 \
+                    98765 1000 10 18446744073709551615";
+        assert_eq!(stat_fields(stat), Some(('S', "98765")));
+        assert_eq!(stat_fields("4242 (x) Z 1 2 3"), None);
+        assert_eq!(stat_fields("garbage"), None);
+    }
+
+    #[test]
+    fn how_it_ended() {
+        assert_eq!(ending(true, true), HELD);
+        assert_eq!(ending(true, false), HELD);
+        assert_eq!(ending(false, false), 0);
+        assert_eq!(ending(false, true), 1);
     }
 
     /// systemd's reading of one double-quoted word of a command line, from systemd.syntax(7) and

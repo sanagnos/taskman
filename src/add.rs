@@ -481,6 +481,12 @@ pub fn stale() {
     }
 }
 
+/// Whether a TUI that has ended left `alive` behind, as one that crashed or was killed does, where
+/// one that quit removes it. For the service's supervisor, as tmux can lose a pane's exit status.
+pub fn left_behind() -> bool {
+    alive_file().exists()
+}
+
 /// `main` is ending, however it ends; called before the state folder's lock goes. As `stopped`,
 /// except on a panic, which leaves `alive` for the next start to say this one crashed: its pid
 /// ends with the process, so the file says nothing runs from then on.
