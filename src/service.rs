@@ -11,7 +11,8 @@ use std::time::Duration;
 const USAGE: &str = "Usage: taskman service install|uninstall|status
 
 Runs taskman in the background on a Linux machine with systemd, in a tmux session that starts when
-the machine boots, with nobody logged in. Attach to it over ssh with: taskman attach
+the machine boots, with nobody logged in, once lingering is on (install turns it on where it can).
+Attach to it over ssh with: taskman attach
 
   install    set it up and start it. Its sessions get this shell's PATH; run install again
              after changing it
@@ -710,19 +711,22 @@ fn install() -> Result<i32, String> {
     let noted = before.as_deref().is_some_and(enabled_linger);
     let text = write(noted)?;
     systemctl(&["enable", UNIT], CALL)?;
-    if show(&user)?.running() {
+    let started = if show(&user)?.running() {
         out!("Installed again. taskman runs in the service already; the change applies when it");
         out!("next starts: quit it ({} q in it), then taskman attach starts it.", keys::prefix());
+        true
     } else if let Some(who) = another_holds_the_state() {
         // The service's taskman would only stop again, held (`HELD`).
         out!("Installed, but not started: another taskman is running{who} on the same state.");
         out!("Quit it ({} q), then taskman attach starts the service.", keys::prefix());
+        false
     } else {
         // A unit given up on (the start limit) starts again only once reset.
         let _ = systemctl(&["reset-failed", UNIT], CALL);
         systemctl(&["start", UNIT], CALL)?;
         out!("Installed: taskman runs in the background, in tmux.");
-    }
+        true
+    };
     out!("Attach with: taskman attach (and detach with tmux's prefix, then d)");
     if !carries_path(&text) {
         out!("This shell's PATH can't go in the service: its sessions get a login's PATH.");
@@ -734,7 +738,8 @@ fn install() -> Result<i32, String> {
         && let Err(e) = write(true)
     {
         let _ = call("loginctl", &["disable-linger", "--no-ask-password", &user.name], CALL);
-        return Err(format!("taskman runs now, but won't start when this machine boots: {e}"));
+        let now = if started { "taskman runs now" } else { "the service is set up" };
+        return Err(format!("{now}, but won't start when this machine boots: {e}"));
     }
     match linger {
         Linger::On | Linger::Turned => {
@@ -907,7 +912,7 @@ fn status() -> Result<i32, String> {
     let user = User::me()?;
     let shown = show(&user)?;
     if shown.load == "loaded" {
-        ours(&user, &shown)?;
+        ours(&user, &shown, true)?;
     }
     let (line, code) = report(&shown, monotonic_us());
     out!("{line}");
@@ -993,17 +998,49 @@ fn another_holds_the_state() -> Option<String> {
 }
 
 /// Fails when the taskman.service systemd loaded isn't one taskman wrote, in its own folder, as
-/// install and uninstall check: attach and status act on taskman's alone.
-fn ours(user: &User, shown: &Shown) -> Result<(), String> {
+/// install and uninstall check: attach and status act on taskman's alone. `read_only` for status,
+/// whose failure only says it leaves the unit alone, not what to change.
+fn ours(user: &User, shown: &Shown, read_only: bool) -> Result<(), String> {
     let file = unit_file(shown, unit_folder(user)?.join(UNIT));
-    if own_unit(&file)?.is_none() {
+    let checked = own_unit(&file).and_then(|own| {
         no_other_unit(shown, &file)?;
-        return Err(format!(
+        match own {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "systemd runs a taskman.service that taskman didn't make ({}): leaving it alone",
+                crate::store::tilde(Path::new(&shown.fragment))
+            )),
+        }
+    });
+    checked.map_err(|e| {
+        if !read_only {
+            return e;
+        }
+        let at =
+            if shown.fragment.is_empty() { file.clone() } else { shown.fragment.clone().into() };
+        format!(
             "systemd runs a taskman.service that taskman didn't make ({}): leaving it alone",
-            crate::store::tilde(Path::new(&shown.fragment))
-        ));
+            crate::store::tilde(&at)
+        )
+    })
+}
+
+/// Whether the service, whose tmux just ended under `taskman attach`, ended other than by a quit
+/// or a stop: systemd is starting it again, or gave up. Looks for up to 2 seconds, as the
+/// supervisor ends a moment after its tmux.
+fn ended_unexpectedly(user: &User) -> bool {
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match show(user).map(|s| s.active) {
+            Ok(a) if a == "activating" || a == "failed" => return true,
+            Ok(a) if a == "active" || a == "deactivating" || a == "reloading" => {}
+            _ => return false,
+        }
+        if std::time::Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    no_other_unit(shown, &file)
 }
 
 /// Starts the service if it isn't running, waits for its tmux session and becomes `tmux attach`.
@@ -1027,7 +1064,7 @@ fn attach_now() -> Result<i32, String> {
         }
         _ => return Err(report(&shown, 0).0),
     }
-    ours(&user, &shown)?;
+    ours(&user, &shown, false)?;
     if std::env::var("TMUX").is_ok_and(|t| !t.is_empty()) {
         return Err("this terminal is in tmux already: detach from it first, or nest the \
                     service's tmux in it with: TMUX= taskman attach"
@@ -1056,11 +1093,17 @@ fn attach_now() -> Result<i32, String> {
     let mut attach = Command::new("tmux");
     attach.args(["-N", "-L", SOCKET, "attach-session", "-t", SESSION]).env_remove("TMUX");
     let (code, err) = run_attached(attach)?;
-    // A server that ends while attached (a quit, a stop) has tmux say "[server exited]" on its
-    // output and exit 1: the end of taskman, not an error, so 0. One gone as it connects says why
-    // on stderr.
+    // A server that ends while attached has tmux say "[server exited]" on its output and exit 1:
+    // after a quit or a stop, taskman's end and not an error, so 0; after a crash, or taskman
+    // killed, systemd starts it again or gives up, which is. One gone as it connects says why on
+    // stderr.
     if code != 0 && tmux_out(&["has-session", "-t", SESSION]).is_none() {
         if err.trim().is_empty() {
+            if ended_unexpectedly(&user) {
+                return Err("taskman in the background ended unexpectedly: taskman service \
+                            status says why"
+                    .into());
+            }
             return Ok(0);
         }
         return Err(format!(

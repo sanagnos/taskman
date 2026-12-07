@@ -133,8 +133,11 @@ case "$*" in
     [ -e '{sd}/session' ] ;;
   "-N -L taskman attach-session -t taskman")
     # The server ends while attached: a quit, say. tmux says so on its output.
+    # With `attach-crash`, systemd starts it again; otherwise it was a quit.
     if [ -e '{sd}/attach-ends' ]; then
-      rm -f '{sd}/session'; echo "[server exited]"; exit 1
+      rm -f '{sd}/session'
+      if [ -e '{sd}/attach-crash' ]; then echo activating; else echo inactive; fi > '{sd}/active'
+      echo "[server exited]"; exit 1
     fi
     # Attached until a signal, which tmux takes as a detach.
     if [ -e '{sd}/attach-waits' ]; then
@@ -1089,11 +1092,17 @@ fn leaves_another_folders_unit_alone() {
 /// attach and status leave a unit taskman didn't write alone too: they say so, start nothing and
 /// report nothing of it.
 fn not_acted_on(dir: &Path, says: &str) {
-    for out in [attach(dir, &[]), service(dir, &["status"])] {
-        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
-        assert_eq!(stdout(&out), "");
-        assert!(stderr(&out).contains(says), "{}", stderr(&out));
-    }
+    let out = attach(dir, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert_eq!(stdout(&out), "");
+    assert!(stderr(&out).contains(says), "{}", stderr(&out));
+    // status only reads: it says it leaves the unit alone, not what to change.
+    let out = service(dir, &["status"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert_eq!(stdout(&out), "");
+    let said = stderr(&out);
+    assert!(said.contains("that taskman didn't make ("), "{said}");
+    assert!(said.contains("): leaving it alone"), "{said}");
     let changed = calls(dir).into_iter().filter(|c| !c.contains(" show")).collect::<Vec<_>>();
     assert!(changed.is_empty(), "{changed:?}");
 }
@@ -1525,6 +1534,21 @@ fn attach_ends_quietly_with_the_service() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(stdout(&out), "[server exited]\n");
     assert_eq!(stderr(&out), "");
+
+    // A crash: systemd starts it again, which attach says, and isn't a success.
+    std::fs::write(dir.join("sd/active"), "active").unwrap();
+    std::fs::write(dir.join("sd/session"), "").unwrap();
+    std::fs::write(dir.join("sd/attach-crash"), "").unwrap();
+    let out = attach(&dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "[server exited]\n");
+    assert!(
+        stderr(&out).contains(
+            "taskman in the background ended unexpectedly: taskman service status says why"
+        ),
+        "{}",
+        stderr(&out)
+    );
 }
 
 /// A signal for attach alone goes to its tmux, which detaches, so no client is left drawing over
