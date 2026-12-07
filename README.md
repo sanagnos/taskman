@@ -27,6 +27,7 @@ Prebuilt binaries cover macOS and Linux on x86_64 and arm64, WSL included ([Plat
 - **Claude Code**, installed and logged in (`claude` on your PATH), and **git**.
 - Optional: the **GitHub CLI** (`gh`, logged in) for the PR panel, and **Codex** (`codex`) to run some sessions in Codex instead.
 - Optional: your tracker's **GitHub integration**, to move tickets on their own as their PRs open and merge, and its **Claude Code plugin** (an MCP server in Codex) for sessions to comment on or move tickets themselves. taskman reads tickets without either.
+- Optional: **systemd** and **tmux** 3.2 or newer, on Linux, to run taskman in the background with `taskman service`.
 - A wide terminal: about 150 columns gives the session room beside the panels. It works down to 80x24, where the sidebar folds and the panels hide. On Windows, use Windows Terminal with WSL.
 
 ## Quick start

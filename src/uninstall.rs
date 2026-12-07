@@ -61,8 +61,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 fn uninstall(args: Args) -> Result<i32, String> {
-    service::not_inside("taskman uninstall")?;
     let service = service::installed()?;
+    // Only where there's a service to stop: a tmux of the user's own on the same socket name, or a
+    // unit of theirs named taskman.service, isn't one.
+    if service.is_some() {
+        service::not_inside("taskman uninstall")?;
+    }
     // The background service's taskman is stopped with the service, below; one on another machine
     // sharing the state folder can't be.
     let services = service.is_some()
@@ -141,9 +145,13 @@ fn uninstall(args: Args) -> Result<i32, String> {
         out!("");
         service.remove()?;
         if lock.is_none() && state == Ok(true) {
-            let held = |_| {
+            let held = |e: String| {
+                if !store::locked() {
+                    return e;
+                }
+                let who = service::lock_holder().map(|p| format!(" (pid {p})")).unwrap_or_default();
                 format!(
-                    "the service stopped, but a taskman still holds {}: quit it, then run \
+                    "the service stopped, but a taskman{who} still holds {}: quit it, then run \
                      taskman uninstall again",
                     tilde(&store::state_dir())
                 )

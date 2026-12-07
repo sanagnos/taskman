@@ -428,6 +428,13 @@ pub fn before() -> Before {
     Before::Crashed
 }
 
+/// Whether a TUI on another machine sharing the state folder keeps `alive` fresh: its lock and
+/// process can't be checked from here.
+pub fn running_elsewhere() -> bool {
+    let alive = std::fs::metadata(alive_file()).and_then(|m| m.modified()).ok();
+    running(alive, SystemTime::now()) && read_alive().is_some_and(|a| a.elsewhere())
+}
+
 /// Whether the TUI runs on this state folder, for a command leaving it a request: it holds the
 /// state folder's lock (`store::locked`) and hasn't removed `alive`, which it writes once it has
 /// the lock and removes as it quits, or it keeps `alive` fresh, as a release from before the lock
@@ -436,13 +443,6 @@ pub fn before() -> Before {
 /// by the heartbeat's age alone: that's the file's time on the wall clock, which can step forward
 /// by seconds (WSL resyncs its clock every half minute or so, by about 2.5 s), and a command would
 /// then say taskman isn't running while it is.
-/// Whether a TUI on another machine sharing the state folder keeps `alive` fresh: its lock and
-/// process can't be checked from here.
-pub fn running_elsewhere() -> bool {
-    let alive = std::fs::metadata(alive_file()).and_then(|m| m.modified()).ok();
-    running(alive, SystemTime::now()) && read_alive().is_some_and(|a| a.elsewhere())
-}
-
 pub fn tui_running() -> bool {
     let alive = std::fs::metadata(alive_file()).and_then(|m| m.modified()).ok();
     (alive.is_some() && store::locked())

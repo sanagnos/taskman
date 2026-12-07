@@ -132,6 +132,19 @@ case "$*" in
     fi
     [ -e '{sd}/session' ] ;;
   "-N -L taskman attach-session -t taskman")
+    # The server ends while attached: a quit, say. tmux says so on its output.
+    if [ -e '{sd}/attach-ends' ]; then
+      rm -f '{sd}/session'; echo "[server exited]"; exit 1
+    fi
+    # Attached until a signal, which tmux takes as a detach.
+    if [ -e '{sd}/attach-waits' ]; then
+      trap 'echo TERM > "{sd}/attach-signal"; kill $!; exit 0' TERM
+      trap 'echo HUP > "{sd}/attach-signal"; kill $!; exit 0' HUP
+      echo $$ > '{sd}/attach-pid'
+      # Its output elsewhere: should it outlive the trap's kill, it holds no pipe of attach's.
+      sleep 30 >/dev/null 2>&1 & wait $!
+      exit 0
+    fi
     # The server ended just before this connected.
     if [ -e '{sd}/attach-gone' ]; then
       rm -f '{sd}/session'
@@ -443,6 +456,12 @@ fn pane_pid(dir: &Path) -> i32 {
     stdout(&out.unwrap()).trim().parse().unwrap()
 }
 
+/// Whether `pid` has ended: gone, or a zombie not yet reaped.
+fn ended_process(pid: i32) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    stat.rsplit_once(") ").is_none_or(|(_, rest)| rest.starts_with(['Z', 'X']))
+}
+
 fn running(pid: i32) -> bool {
     // SAFETY: signal 0 checks the process exists, sending nothing.
     unsafe { libc::kill(pid, 0) == 0 }
@@ -529,7 +548,8 @@ fn a_stop_has_taskman_save_and_quit() {
     assert_eq!(code, Some(0), "{err}");
     // It quit as on ctrl+a q, which removes the heartbeat; a kill leaves it.
     assert!(!alive(&dir).exists());
-    assert!(!running(pid));
+    // Ended: a zombie until the server's end hands it to init to reap.
+    wait_for(&dir, "taskman's process to end", || ended_process(pid));
     assert!(!tmux(&dir).args(["has-session"]).output().unwrap().status.success());
 }
 
@@ -653,7 +673,7 @@ fn a_quit_ends_it_cleanly() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(err, "");
     assert!(!alive(&dir).exists());
-    assert!(!running(pid));
+    wait_for(&dir, "taskman's process to end", || ended_process(pid));
 }
 
 #[test]
@@ -1282,11 +1302,7 @@ fn uninstall_says_when_the_services_taskman_doesnt_stop() {
     let out = uninstall(&dir, &["--yes", "--purge"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stdout(&out).contains("Removed the taskman service."));
-    assert!(
-        stderr(&out).contains("the service stopped, but a taskman still holds"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(stderr(&out).contains("the service stopped, but a taskman (pid "), "{}", stderr(&out));
     assert!(dir.join("state/taskman/tickets.json").exists());
 }
 
@@ -1434,4 +1450,158 @@ fn uninstall_says_why_it_wont_remove_the_service() {
     assert!(said.contains("taskman.service is masked: unmask it"), "{said}");
     assert!(!said.contains("needs your user's systemd"), "{said}");
     assert!(dir.join("home/.config/systemd/user/taskman.service").exists());
+}
+
+/// A server that ends while attached (a quit, a stop) ends attach with tmux's own word for it.
+#[test]
+fn attach_ends_quietly_with_the_service() {
+    let dir = scratch_dir("attach-ends");
+    installed(&dir);
+    std::fs::write(dir.join("sd/active"), "active").unwrap();
+    std::fs::write(dir.join("sd/attach-ends"), "").unwrap();
+    let out = attach(&dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "[server exited]\n");
+    assert_eq!(stderr(&out), "");
+}
+
+/// A signal for attach alone goes to its tmux, which detaches, so no client is left drawing over
+/// the shell.
+#[test]
+fn a_signal_to_attach_reaches_tmux() {
+    let dir = scratch_dir("attach-signal");
+    installed(&dir);
+    std::fs::write(dir.join("sd/active"), "active").unwrap();
+    std::fs::write(dir.join("sd/attach-waits"), "").unwrap();
+    let mut cmd = taskman(&dir);
+    cmd.env("TASKMAN_TEST_SYSTEMD", "yes").env("XDG_RUNTIME_DIR", dir.join("run"));
+    cmd.env_remove("TMUX").arg("attach").stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let pid_file = dir.join("sd/attach-pid");
+    wait_for(&dir, "tmux to attach", || {
+        std::fs::read_to_string(&pid_file).is_ok_and(|p| !p.trim().is_empty())
+    });
+    let tmux: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let until = Instant::now() + LIMIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < until,
+            "attach didn't end; tmux got {:?} and is {}; {}",
+            std::fs::read_to_string(dir.join("sd/attach-signal")).ok(),
+            if running(tmux) { "running" } else { "gone" },
+            stuck(child.id())
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(std::fs::read_to_string(dir.join("sd/attach-signal")).unwrap(), "TERM\n");
+    assert_eq!(status.code(), Some(0));
+    wait_for(&dir, "tmux to end", || !running(tmux));
+}
+
+/// Without the service, a shell that looks like it's in one (a tmux of the user's own on the
+/// same socket name, a unit of theirs named taskman.service) uninstalls as usual.
+#[test]
+fn uninstall_looks_for_the_service_before_refusing() {
+    let dir = scratch_dir("uninstall-inside-none");
+    fake_systemd(&dir);
+    let cgroup = dir.join("cgroup");
+    std::fs::write(&cgroup, "0::/user.slice/user@1.service/app.slice/taskman.service\n").unwrap();
+    let out =
+        uninstall_with(&dir, &["--yes"], &[("TASKMAN_TEST_CGROUP", cgroup.to_str().unwrap())]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("inside"), "{}", stderr(&out));
+}
+
+/// Install too takes a unit taskman wrote that systemd loads from elsewhere as its own.
+#[test]
+fn install_writes_the_unit_where_systemd_loads_it() {
+    let dir = scratch_dir("install-moved");
+    installed(&dir);
+    let unit = dir.join("home/.config/systemd/user/taskman.service");
+    let old = dir.join("old/systemd/user/taskman.service");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::rename(&unit, &old).unwrap();
+    std::fs::write(dir.join("sd/moved"), old.to_str().unwrap()).unwrap();
+    let out = service(&dir, &["install"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!unit.exists());
+    assert!(
+        std::fs::read_to_string(&old).unwrap().starts_with("# Made by taskman service install")
+    );
+}
+
+/// A folder for the socket that others can use is left alone, said once, until it's fixed.
+#[test]
+fn a_socket_folder_others_can_use_is_left_alone() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-socket-folder");
+    let (child, _server) = supervisor(&dir, &[]);
+    drawn(&dir, &child);
+    // SAFETY: getuid reads no memory and can't fail.
+    let folder = dir.join(format!("tmux/tmux-{}", unsafe { libc::getuid() }));
+    let mode =
+        |m| std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(m));
+    std::fs::remove_file(folder.join("taskman")).unwrap();
+    mode(0o755).unwrap();
+    // Two looks or more, then the folder made right.
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(!folder.join("taskman").exists());
+    mode(0o700).unwrap();
+    wait_for(&dir, "the socket to be made again", || folder.join("taskman").exists());
+    // SAFETY: as above.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(err.matches("isn't yours alone").count(), 1, "{err}");
+    assert!(err.contains("tmux's socket was removed: making it again"), "{err}");
+}
+
+/// What process `pid` waits on, and who else holds its pipes: for a test that times out.
+fn stuck(pid: u32) -> String {
+    let mut said = Vec::new();
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+        let wchan = std::fs::read_to_string(task.path().join("wchan")).unwrap_or_default();
+        let stat = std::fs::read_to_string(task.path().join("stat")).unwrap_or_default();
+        said.push(format!(
+            "task {:?} {wchan} {}",
+            task.file_name(),
+            stat.split(' ').nth(2).unwrap_or("")
+        ));
+    }
+    let pipes: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .map(|l| l.display().to_string())
+        .filter(|l| l.starts_with("pipe:"))
+        .collect();
+    said.push(format!("pipes {pipes:?}"));
+    for proc in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = proc.file_name().to_string_lossy().into_owned();
+        if name.parse::<u32>().is_err() || name == pid.to_string() {
+            continue;
+        }
+        let held = std::fs::read_dir(proc.path().join("fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .any(|l| pipes.contains(&l.display().to_string()));
+        if held {
+            let cmd = std::fs::read(proc.path().join("cmdline")).unwrap_or_default();
+            said.push(format!(
+                "{name} holds one: {}",
+                String::from_utf8_lossy(&cmd).replace('\0', " ")
+            ));
+        }
+    }
+    said.join("; ")
 }

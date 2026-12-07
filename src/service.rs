@@ -624,6 +624,29 @@ fn own_unit(file: &Path) -> Result<Option<String>, String> {
 
 /// Fails when systemd would run a `taskman.service` other than taskman's at `file`: a mask, or
 /// one in another of its folders (an administrator's in /etc, a package's).
+/// Where taskman's unit is: `file`, in the user manager's config folder, unless systemd loads one
+/// taskman wrote from elsewhere (the same file reached through another path, say). Only in a
+/// folder this user can write to, so never /etc's or a package's.
+fn unit_file(shown: &Shown, file: PathBuf) -> PathBuf {
+    let fragment = PathBuf::from(&shown.fragment);
+    let writable = |dir: &Path| {
+        let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        // SAFETY: access reads the NUL-terminated path it's given and writes nothing.
+        unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 }
+    };
+    if fragment.is_absolute()
+        && fragment != file
+        && fragment.parent().is_some_and(writable)
+        && matches!(own_unit(&fragment), Ok(Some(_)))
+    {
+        fragment
+    } else {
+        file
+    }
+}
+
 fn no_other_unit(shown: &Shown, file: &Path) -> Result<(), String> {
     if shown.load == "masked" {
         return Err("taskman.service is masked: unmask it (systemctl --user unmask \
@@ -658,9 +681,10 @@ fn install() -> Result<i32, String> {
     not_root("sets up")?;
     has_systemd()?;
     let user = User::me()?;
-    let file = unit_folder(&user)?.join(UNIT);
+    let shown = show(&user)?;
+    let file = unit_file(&shown, unit_folder(&user)?.join(UNIT));
     let before = own_unit(&file)?;
-    no_other_unit(&show(&user)?, &file)?;
+    no_other_unit(&shown, &file)?;
     tmux_ok()?;
     let exe =
         std::env::current_exe().map_err(|e| format!("couldn't tell where taskman is: {e}"))?;
@@ -826,25 +850,7 @@ impl Installed {
         file: PathBuf,
         strict: bool,
     ) -> Result<Option<Self>, String> {
-        // One taskman wrote that systemd still reads from another folder: the manager's config
-        // folder moved since install. Only where it can be removed, unlike /etc.
-        let fragment = PathBuf::from(&shown.fragment);
-        let writable = |dir: &Path| {
-            let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
-                return false;
-            };
-            // SAFETY: access reads the NUL-terminated path it's given and writes nothing.
-            unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 }
-        };
-        let file = if fragment.is_absolute()
-            && fragment != file
-            && fragment.parent().is_some_and(writable)
-            && matches!(own_unit(&fragment), Ok(Some(_)))
-        {
-            fragment
-        } else {
-            file
-        };
+        let file = unit_file(shown, file);
         let own = if strict { own_unit(&file)? } else { own_unit(&file).unwrap_or(None) };
         if strict || own.is_some() {
             no_other_unit(shown, &file)?;
@@ -1016,7 +1022,9 @@ fn attach_now() -> Result<i32, String> {
     let mut attach = Command::new("tmux");
     attach.args(["-N", "-L", SOCKET, "attach-session", "-t", SESSION]).env_remove("TMUX");
     let (code, err) = run_attached(attach)?;
-    if code != 0 && tmux_out(&["has-session", "-t", SESSION]).is_none() {
+    // A server that ends while attached (a quit, a stop) has tmux say "[server exited]" on its
+    // output and exit 1, which needs nothing more; one gone as it connects says why on stderr.
+    if code != 0 && !err.trim().is_empty() && tmux_out(&["has-session", "-t", SESSION]).is_none() {
         return Err(format!(
             "the service's tmux ended as this attached ({}): run taskman attach again",
             err.trim()
@@ -1030,16 +1038,27 @@ fn attach_now() -> Result<i32, String> {
 /// and that output. Not exec'd, so taskman can say what a failure means, so a stop (tmux's prefix,
 /// then ctrl+z) stops taskman too, for the shell to see the job stopped and `fg` to continue both.
 fn run_attached(mut attach: Command) -> Result<(i32, String), String> {
-    let mut child =
-        attach.stderr(Stdio::piped()).spawn().map_err(|e| format!("couldn't run tmux: {e}"))?;
-    let reader = child.stderr.take().map(|mut stderr| {
+    // From before tmux starts, so a signal while it does isn't lost.
+    proc::forward_signals_soon();
+    let mut child = match attach.stderr(Stdio::piped()).spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            proc::forward_signals(0);
+            return Err(format!("couldn't run tmux: {e}"));
+        }
+    };
+    let (said, heard) = std::sync::mpsc::channel();
+    if let Some(mut stderr) = child.stderr.take() {
         std::thread::spawn(move || {
             let mut text = String::new();
             let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
-            text
-        })
-    });
+            let _ = said.send(text);
+        });
+    }
     let pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
+    // A signal for taskman alone (kill, timeout) goes to tmux, which detaches; taskman ends as it
+    // does, rather than leave it drawing over the shell.
+    proc::forward_signals(pid);
     let code = loop {
         let mut status = 0;
         // SAFETY: waitpid writes the status to a local it's given.
@@ -1065,7 +1084,9 @@ fn run_attached(mut attach: Command) -> Result<(i32, String), String> {
         }
         break 128 + libc::WTERMSIG(status);
     };
-    Ok((code, reader.and_then(|r| r.join().ok()).unwrap_or_default()))
+    proc::forward_signals(0);
+    // A moment for the rest of its output, not longer: something tmux started may hold the pipe.
+    Ok((code, heard.recv_timeout(Duration::from_secs(1)).unwrap_or_default()))
 }
 
 /// Fails when the service's taskman runs in a tmux this shell doesn't look in.
@@ -1340,7 +1361,7 @@ fn tmux_out(args: &[&str]) -> Option<String> {
 }
 
 /// The pid in the state folder's lock file: who last took the lock.
-fn lock_holder() -> Option<i32> {
+pub fn lock_holder() -> Option<i32> {
     let text = std::fs::read_to_string(crate::store::state_dir().join("lock")).ok()?;
     text.trim().parse().ok()
 }
@@ -1361,27 +1382,57 @@ const WATCH: Duration = Duration::from_millis(500);
 /// How often the supervisor looks whether the server's socket is still there.
 const SOCKET_WATCH: Duration = Duration::from_secs(5);
 
-/// Has the tmux server make its socket again when it's gone: removed with /tmp's old files
-/// (systemd-tmpfiles, after 10 or 30 days with nobody attaching), or by hand. Without it the
-/// service runs on with nothing to attach to. tmux makes its socket again on SIGUSR1, in a folder
-/// that must be there.
+/// Has the tmux server make its socket again when it's gone. systemd-tmpfiles leaves a live
+/// socket alone, but a cleaner that empties /tmp (tmpreaper, tmpwatch, a script) or a hand
+/// doesn't, and the service would run on with nothing to attach to. tmux makes its socket again
+/// on SIGUSR1 (tmux(1)), in a folder that must be there and, as tmux checks, be this user's alone.
+/// Says each change once, not every look.
 fn keep_the_socket(server: Watched) {
     let socket = socket_here();
     std::thread::spawn(move || {
+        let mut said: Option<String> = None;
         while !server.ended() {
             std::thread::sleep(SOCKET_WATCH);
-            if socket.symlink_metadata().is_ok() || server.ended() {
+            if server.ended() {
+                break;
+            }
+            if socket.symlink_metadata().is_ok() {
+                if said.take().is_some() {
+                    eprintln!("taskman service: tmux's socket is back");
+                }
                 continue;
             }
-            if let Some(folder) = socket.parent() {
+            let Some(folder) = socket.parent() else { break };
+            {
                 use std::os::unix::fs::DirBuilderExt;
                 let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder);
             }
-            eprintln!("taskman service: tmux's socket was removed: making it again");
-            // SAFETY: kill sends a signal and touches no memory.
-            unsafe { libc::kill(server.pid, libc::SIGUSR1) };
+            let says = if ours_alone(folder) {
+                // SAFETY: kill sends a signal and touches no memory.
+                unsafe { libc::kill(server.pid, libc::SIGUSR1) };
+                "tmux's socket was removed: making it again".to_string()
+            } else {
+                format!(
+                    "tmux's socket was removed, and its folder {} isn't yours alone: remove the \
+                     folder for it to be made again",
+                    folder.display()
+                )
+            };
+            if said.as_deref() != Some(says.as_str()) {
+                eprintln!("taskman service: {says}");
+                said = Some(says);
+            }
         }
     });
+}
+
+/// Whether `folder` is a folder (not a link) of this user's that no one else can use, as tmux
+/// wants its socket's.
+fn ours_alone(folder: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: getuid reads no memory and can't fail.
+    let uid = unsafe { libc::getuid() };
+    folder.symlink_metadata().is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
 }
 
 /// `taskman service run`, which the unit runs: starts taskman in a tmux session on a server of its
