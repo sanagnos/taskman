@@ -58,14 +58,15 @@ pub fn taskman(dir: &Path) -> Command {
     cmd
 }
 
-/// `dir/bin`, where tests put the commands they stub, with gh and the keychain tools (`security`,
-/// `secret-tool`) that fail saying they're stubbed, and the notification commands (`NOTIFIERS`),
+/// `dir/bin`, where tests put the commands they stub, with gh, the keychain tools (`security`,
+/// `secret-tool`) and systemd's (`systemctl`, `loginctl`, so no test reaches the machine's own
+/// services) that fail saying they're stubbed, and the notification commands (`NOTIFIERS`),
 /// which note their arguments in `dir/notified.<name>` (see `notified`), unless the test put its
 /// own there first. Returns the folder, which `taskman` puts first on PATH.
 pub fn stub_tools(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    for name in ["gh", "security", "secret-tool"] {
+    for name in ["gh", "security", "secret-tool", "systemctl", "loginctl"] {
         if !bin.join(name).exists() {
             script(
                 &bin,

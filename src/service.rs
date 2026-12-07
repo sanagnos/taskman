@@ -1,11 +1,22 @@
 //! `taskman service`: taskman as a systemd user service on a headless Linux machine, in a tmux
 //! session on a socket of its own, for the user to attach to over ssh (`taskman attach`). This file
-//! holds the unit file, what `systemctl show` says about it, and the commands and supervisor built
-//! on them. "A background service" in docs/design.md says why it's built this way.
+//! holds the unit file, what `systemctl show` says about it, and the commands built on them.
 
-#![expect(dead_code, reason = "the commands that use these come in the next commits")]
-
+use crate::cli::{Arg, Lexer, out};
+use crate::{keys, proc};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const USAGE: &str = "Usage: taskman service install|uninstall|status
+
+Runs taskman in the background on a Linux machine with systemd, in a tmux session that starts when
+the machine boots, with nobody logged in. Attach to it over ssh with: taskman attach
+
+  install    set it up and start it. Its sessions get this shell's PATH; run install again
+             after changing it
+  uninstall  stop it, as quitting taskman would, and remove it
+  status     whether it runs, and since when";
 
 /// The unit's name, for systemctl.
 pub const UNIT: &str = "taskman.service";
@@ -13,18 +24,23 @@ pub const UNIT: &str = "taskman.service";
 /// The tmux socket (`tmux -L`) the service's server listens on. One of its own, so the service
 /// never joins a tmux server an ssh login started, whose processes end with that login, and
 /// attaching never starts a server inside the login.
+#[expect(dead_code, reason = "the supervisor that uses it comes in the next commit")]
 pub const SOCKET: &str = "taskman";
 
 /// The tmux session taskman runs in, on `SOCKET`.
+#[expect(dead_code, reason = "the supervisor that uses it comes in the next commit")]
 pub const SESSION: &str = "taskman";
 
 /// The supervisor's exit status when another taskman holds the state folder: a restart can't
 /// change that, so the unit doesn't restart on it (`RestartPreventExitStatus`). EX_TEMPFAIL.
 pub const HELD: i32 = 75;
 
-/// What status says when the service stopped with `HELD`.
-const HELD_SAYS: &str =
-    "stopped: another taskman was running on the same state. Quit that one, then: taskman attach";
+/// How many starts systemd allows in `START_MINUTES` before it gives up on the unit, every start
+/// counted (systemd.unit(5)), not only the restarts after a crash.
+const START_BURST: u32 = 5;
+const START_MINUTES: u32 = 10;
+/// How long after a crash the unit starts again.
+const RESTART_SECS: u32 = 10;
 
 /// The line install puts in the unit when it turned lingering on, so uninstall turns it off only
 /// then: the unit file is where install's memory lives, as nothing goes into taskman's own state.
@@ -34,24 +50,47 @@ const LINGER_NOTE: &str = "# taskman-enabled-linger: yes";
 /// Any other (fish, csh, nushell) gets `/bin/sh -l`, which reads `~/.profile`.
 const POSIX_SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "yash"];
 
-/// The unit file for the taskman at `exe`, started through the user's login shell `shell` (from
-/// passwd), so it gets the PATH a login gives and nothing of the session that installed it.
-/// `enabled_linger` says install turned lingering on (`enabled_linger`). Fails for a path a unit
-/// file can't hold.
-pub fn unit_text(exe: &Path, shell: &Path, enabled_linger: bool) -> Result<String, String> {
-    let exe = exe
+/// How long a systemctl or loginctl call may take; a stop has the unit's own `TimeoutStopSec` and
+/// a margin.
+const CALL: Duration = Duration::from_secs(20);
+const STOP: Duration = Duration::from_secs(90);
+
+/// What the service's command line asks for besides the program: the shell it starts through and
+/// the PATH it carries.
+pub struct Start<'a> {
+    pub exe: &'a Path,
+    /// The user's login shell, from passwd.
+    pub shell: &'a Path,
+    /// The installing shell's PATH, put ahead of the login shell's by the supervisor: a login
+    /// shell reads `~/.profile`, never `~/.bashrc`, where installers such as nvm's put theirs, and
+    /// Debian's `/etc/profile` sets a fixed PATH, so a PATH in the unit's environment wouldn't
+    /// survive it. Left out when a unit file can't hold it.
+    pub path: Option<&'a str>,
+    /// Install turned lingering on (`enabled_linger`).
+    pub enabled_linger: bool,
+}
+
+/// The unit file for `start`, which runs taskman through the user's login shell, so it gets the
+/// environment a login gives and, of the session that installed it, only the PATH. Fails for a
+/// program path a unit file can't hold.
+pub fn unit_text(start: &Start) -> Result<String, String> {
+    let exe = start
+        .exe
         .to_str()
         .filter(|e| e.starts_with('/') && !e.chars().any(char::is_control))
-        .ok_or_else(|| format!("can't run taskman from {} as a service", exe.display()))?;
-    let run = format!("exec {} service run", sh_quote(exe));
-    let note = if enabled_linger { format!("{LINGER_NOTE}\n") } else { String::new() };
+        .ok_or_else(|| format!("can't run taskman from {} as a service", start.exe.display()))?;
+    let mut run = format!("exec {} service run", sh_quote(exe));
+    if let Some(path) = start.path.filter(|p| usable_path(p)) {
+        run.push_str(&format!(" --path {}", sh_quote(path)));
+    }
+    let note = if start.enabled_linger { format!("{LINGER_NOTE}\n") } else { String::new() };
     Ok(format!(
         "# Made by taskman service install; taskman service uninstall removes it.
 {note}[Unit]
 Description=taskman in tmux (attach with: taskman attach)
-# Five starts in ten minutes at most: a crash restarts it, a crash loop doesn't.
-StartLimitIntervalSec=10min
-StartLimitBurst=5
+# {START_BURST} starts in {START_MINUTES} minutes at most: a crash restarts it, a loop doesn't.
+StartLimitIntervalSec={START_MINUTES}min
+StartLimitBurst={START_BURST}
 
 [Service]
 # The supervisor: it starts taskman in tmux, waits for it and ends with its exit status.
@@ -67,20 +106,30 @@ TimeoutStopSec=45
 # One session's CLI killed for memory doesn't stop the rest.
 OOMPolicy=continue
 Restart=on-failure
-RestartSec=10
+RestartSec={RESTART_SECS}
 RestartPreventExitStatus={HELD}
 
 [Install]
 WantedBy=default.target
 ",
-        shell = login_shell(shell),
+        shell = login_shell(start.shell),
         run = systemd_quote(&run),
     ))
+}
+
+/// Whether a PATH can go in the unit: one line of text, which any PATH a shell has should be.
+fn usable_path(path: &str) -> bool {
+    !path.is_empty() && !path.chars().any(char::is_control)
 }
 
 /// Whether the unit file `text` says install turned lingering on.
 pub fn enabled_linger(text: &str) -> bool {
     text.lines().any(|l| l.trim_end() == LINGER_NOTE)
+}
+
+/// Whether the unit file `text` carries a PATH from install.
+fn carries_path(text: &str) -> bool {
+    text.lines().any(|l| l.starts_with("ExecStart=") && l.contains(" service run --path "))
 }
 
 /// The shell the unit runs: `shell` when it's a POSIX one at a path that needs no quoting, as
@@ -125,20 +174,24 @@ fn systemd_quote(s: &str) -> String {
     out
 }
 
-/// Where install writes the unit: the user manager's own folder for the user's units, from
-/// `systemctl --user show -P UnitPath` (`unit_path`), whose `XDG_CONFIG_HOME` may not be the
-/// installing shell's; `~/.config/systemd/user` when it names none in `home`.
-pub fn unit_dir(unit_path: &str, home: &Path) -> PathBuf {
+/// Where install writes the unit: the user manager's own folder for the user's configuration,
+/// `$XDG_CONFIG_HOME/systemd/user` as the manager sees it, which may not be as the installing
+/// shell does. systemd.unit(5) puts its `.control` sibling first in the manager's `UnitPath`
+/// (`unit_path`), outside the runtime folder (`runtime`, where the other `.control` is). Else
+/// `fallback`.
+pub fn unit_dir(unit_path: &str, runtime: Option<&Path>, fallback: &Path) -> PathBuf {
     unit_path
         .split_whitespace()
         .map(Path::new)
-        .find(|p| p.starts_with(home) && p.ends_with("systemd/user"))
-        .map_or_else(|| home.join(".config/systemd/user"), Path::to_path_buf)
+        .filter(|p| p.is_absolute() && !p.starts_with("/run"))
+        .filter(|p| runtime.is_none_or(|r| !p.starts_with(r)))
+        .find(|p| p.ends_with("systemd/user.control"))
+        .map_or_else(|| fallback.to_path_buf(), |p| p.with_file_name("user"))
 }
 
 /// The properties `systemctl show` is asked for (`Shown`).
-pub const SHOW: &str =
-    "LoadState,ActiveState,SubState,Result,NRestarts,ExecMainStatus,ActiveEnterTimestampMonotonic";
+const SHOW: &str = "LoadState,ActiveState,SubState,Result,NRestarts,ExecMainStatus,\
+    ActiveEnterTimestampMonotonic,FragmentPath";
 
 /// What `systemctl --user show taskman.service -p SHOW` says, read as `key=value` lines in any
 /// order. `--timestamp=unix` would need systemd 251; the monotonic time works on every version.
@@ -146,11 +199,14 @@ pub const SHOW: &str =
 pub struct Shown {
     pub load: String,
     pub active: String,
+    pub sub: String,
     pub result: String,
     pub restarts: u32,
     pub status: i32,
     /// When it last became active, in microseconds of CLOCK_MONOTONIC; 0 when it never has.
     pub since_us: u64,
+    /// The unit file systemd loaded it from; empty when there's none.
+    pub fragment: String,
 }
 
 pub fn parse_show(text: &str) -> Shown {
@@ -159,49 +215,370 @@ pub fn parse_show(text: &str) -> Shown {
         match key {
             "LoadState" => s.load = value.into(),
             "ActiveState" => s.active = value.into(),
+            "SubState" => s.sub = value.into(),
             "Result" => s.result = value.into(),
             "NRestarts" => s.restarts = value.parse().unwrap_or(0),
             "ExecMainStatus" => s.status = value.parse().unwrap_or(0),
             "ActiveEnterTimestampMonotonic" => s.since_us = value.parse().unwrap_or(0),
+            "FragmentPath" => s.fragment = value.into(),
             _ => {}
         }
     }
     s
 }
 
+impl Shown {
+    fn running(&self) -> bool {
+        matches!(self.active.as_str(), "active" | "reloading" | "refreshing")
+    }
+}
+
 /// What `taskman service status` says of the unit, and its exit status, as `systemctl is-active`
-/// gives them: 0 running, 3 not, 4 not installed. `now_us` is CLOCK_MONOTONIC's time.
+/// gives them: 0 running, 3 not, 4 not installed. `now_us` is CLOCK_MONOTONIC's time. A `Shown`
+/// with no `LoadState` is systemd not answering, which `show` makes an error before this.
 pub fn report(s: &Shown, now_us: u64) -> (String, i32) {
     const AGAIN: &str = "taskman attach starts it again";
     const LOG: &str = "journalctl --user -u taskman says why";
-    const LIMIT: &str = "stopped: it crashed 5 times in 10 minutes, so it was given up on";
-    if s.load == "not-found" {
-        return ("not installed: taskman service install sets it up".into(), 4);
-    }
-    match s.active.as_str() {
-        "active" | "reloading" => {
-            let mut line = "running".to_string();
-            if s.since_us > 0 {
-                let secs = now_us.saturating_sub(s.since_us) / 1_000_000;
-                let ago = crate::util::ago_words(i64::try_from(secs).unwrap_or(i64::MAX));
-                line = format!("running, started {ago}");
-            }
-            match s.restarts {
-                0 => {}
-                1 => line.push_str(" (restarted once after a crash)"),
-                n => line.push_str(&format!(" (restarted {n} times after a crash)")),
-            }
-            (line, 0)
+    match s.load.as_str() {
+        "loaded" => {}
+        "not-found" => return ("not installed: taskman service install sets it up".into(), 4),
+        load => {
+            let what = if load.is_empty() { "unknown" } else { load };
+            return (
+                format!(
+                    "systemd can't load the service ({what}): systemctl --user status taskman \
+                     says why"
+                ),
+                3,
+            );
         }
-        "activating" => ("starting".into(), 3),
-        "deactivating" => ("stopping".into(), 3),
-        _ if s.result == "start-limit-hit" => (format!("{LIMIT}. {LOG}; {AGAIN}"), 3),
-        _ if s.result == "exit-code" && s.status == HELD => (HELD_SAYS.into(), 3),
-        _ if s.result == "success" || s.result.is_empty() => {
-            (format!("stopped: taskman was quit; {AGAIN}"), 3)
-        }
-        _ => (format!("stopped: it failed ({}). {LOG}; {AGAIN}", s.result), 3),
     }
+    if s.running() {
+        let mut line = "running".to_string();
+        if s.since_us > 0 {
+            let secs = now_us.saturating_sub(s.since_us) / 1_000_000;
+            let ago = crate::util::ago_words(i64::try_from(secs).unwrap_or(i64::MAX));
+            line = format!("running, started {ago}");
+        }
+        match s.restarts {
+            0 => {}
+            1 => line.push_str(" (restarted once after a crash)"),
+            n => line.push_str(&format!(" (restarted {n} times after a crash)")),
+        }
+        return (line, 0);
+    }
+    let line = match (s.active.as_str(), s.sub.as_str(), s.result.as_str()) {
+        ("activating", "auto-restart" | "auto-restart-queued", _) => {
+            format!("restarting after a crash, in {RESTART_SECS}s or less")
+        }
+        ("activating", ..) => "starting".into(),
+        ("deactivating", ..) => "stopping".into(),
+        (_, _, "start-limit-hit") => format!(
+            "stopped: it was started {START_BURST} times in {START_MINUTES} minutes, so systemd \
+             stopped starting it. {LOG}; {AGAIN}"
+        ),
+        (_, _, "exit-code") if s.status == HELD => "stopped: another taskman was running on the \
+            same state. Quit that one, then: taskman attach"
+            .into(),
+        ("inactive", _, "success") => format!("stopped: taskman was quit; {AGAIN}"),
+        (_, _, result) => format!("stopped: it failed ({result}). {LOG}; {AGAIN}"),
+    };
+    (line, 3)
+}
+
+// ---- the commands ---------------------------------------------------------------------------
+
+pub fn run(args: &[String]) -> i32 {
+    crate::cli::run("service", USAGE, args, |args| {
+        let mut lex = Lexer::new(args, USAGE);
+        let mut command = None;
+        while let Some(arg) = lex.next()? {
+            match arg {
+                Arg::Word(w) if command.is_none() => command = Some(w),
+                Arg::Word(w) => return Err(format!("unknown argument {w}\n\n{USAGE}")),
+                Arg::Option(_) => return Err(lex.unknown()),
+            }
+        }
+        match command {
+            Some("install") => install(),
+            Some("uninstall") => uninstall(),
+            Some("status") => status(),
+            Some(other) => Err(format!("unknown command service {other}\n\n{USAGE}")),
+            None => Err(format!("say what to do\n\n{USAGE}")),
+        }
+    })
+}
+
+/// The user taskman runs as, from passwd rather than the environment, which `su` and `sudo` keep
+/// from the user before.
+struct User {
+    name: String,
+    shell: PathBuf,
+}
+
+impl User {
+    fn me() -> Result<Self, String> {
+        use std::ffi::CStr;
+        // SAFETY: getuid reads no memory and can't fail.
+        let uid = unsafe { libc::getuid() };
+        let mut buf = vec![0u8; 16 * 1024];
+        // SAFETY: a passwd of null pointers and zeros, which getpwuid_r fills in.
+        let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is to memory of this frame, `buf` with its length; the strings it
+        // leaves in `pw` point into `buf`, which outlives their reads below.
+        let rc = unsafe {
+            libc::getpwuid_r(uid, &raw mut pw, buf.as_mut_ptr().cast(), buf.len(), &raw mut found)
+        };
+        if rc != 0 || found.is_null() || pw.pw_name.is_null() {
+            return Err(format!("couldn't look up user {uid} in the system's user list"));
+        }
+        let text = |p: *const libc::c_char| {
+            // SAFETY: getpwuid_r succeeded, so a field that isn't null is a NUL-terminated string
+            // in `buf`.
+            (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+        };
+        Ok(Self {
+            name: text(pw.pw_name).unwrap_or_default(),
+            shell: PathBuf::from(text(pw.pw_shell).unwrap_or_default()),
+        })
+    }
+}
+
+/// Fails unless this machine runs systemd. `TASKMAN_TEST_SYSTEMD` (yes or no) stands in for
+/// systemd's own check in tests/service.rs, as test machines differ.
+fn has_systemd() -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err("taskman service is for Linux with systemd; elsewhere, run taskman in tmux \
+                    yourself"
+            .into());
+    }
+    let booted = match std::env::var("TASKMAN_TEST_SYSTEMD").as_deref() {
+        Ok("yes") => true,
+        Ok("no") => false,
+        // sd_booted(3)'s test.
+        _ => Path::new("/run/systemd/system").is_dir(),
+    };
+    if booted {
+        Ok(())
+    } else {
+        Err("taskman service needs systemd, and this machine doesn't run it".into())
+    }
+}
+
+/// Runs `program` with `args`, returning its output, or its error output when it fails.
+fn call(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let out = proc::run(Command::new(program).args(args), timeout).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("{program} isn't installed"),
+        _ => format!("{program} {}: {e}", args.join(" ")),
+    })?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if err.is_empty() { format!("{program} {} failed", args.join(" ")) } else { err })
+}
+
+/// `systemctl --user` with `args`.
+fn systemctl(args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut all = vec!["--user"];
+    all.extend_from_slice(args);
+    call("systemctl", &all, timeout)
+}
+
+/// The error for a user manager that doesn't answer, with what to do: under `su` or `sudo` there's
+/// no user session, and no `XDG_RUNTIME_DIR` to find it with.
+fn unreachable(user: &User, err: &str) -> String {
+    let mut msg = format!("couldn't reach your user's systemd: {err}");
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        msg.push_str(&format!(
+            "\nThis shell has no user session (no XDG_RUNTIME_DIR), as under su or sudo: log in \
+             as {} directly, over ssh, and run it there",
+            user.name
+        ));
+    }
+    msg
+}
+
+/// What systemd says of the unit; an error when the user manager doesn't answer.
+fn show(user: &User) -> Result<Shown, String> {
+    let text = systemctl(&["show", UNIT, "-p", SHOW], CALL).map_err(|e| unreachable(user, &e))?;
+    let shown = parse_show(&text);
+    if shown.load.is_empty() {
+        return Err(unreachable(user, "it said nothing of the taskman service"));
+    }
+    Ok(shown)
+}
+
+/// The folder install writes the unit in.
+fn unit_folder(user: &User) -> Result<PathBuf, String> {
+    let unit_path =
+        systemctl(&["show", "-P", "UnitPath"], CALL).map_err(|e| unreachable(user, &e))?;
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| crate::store::home().join(".config"));
+    Ok(unit_dir(&unit_path, runtime.as_deref(), &config.join("systemd/user")))
+}
+
+/// Whether the user lingers, which starts their manager, and so the service, at boot; None when
+/// loginctl doesn't say.
+fn lingers(user: &User) -> Option<bool> {
+    let out = call("loginctl", &["show-user", &user.name, "-p", "Linger", "--value"], CALL).ok()?;
+    match out.trim() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// What came of turning lingering on.
+#[derive(Debug, PartialEq)]
+enum Linger {
+    /// It was on already.
+    On,
+    /// Install turned it on.
+    Turned,
+    /// It's off, and turning it on was refused: without polkit, only root may.
+    Refused(String),
+}
+
+fn enable_linger(user: &User) -> Linger {
+    if lingers(user) == Some(true) {
+        return Linger::On;
+    }
+    match call("loginctl", &["enable-linger", "--no-ask-password", &user.name], CALL) {
+        Ok(_) => Linger::Turned,
+        Err(e) => Linger::Refused(e),
+    }
+}
+
+/// The time on CLOCK_MONOTONIC in microseconds, the clock of systemd's monotonic timestamps.
+fn monotonic_us() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes the timespec of this frame.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let micros = u64::try_from(ts.tv_nsec).unwrap_or(0) / 1000;
+    secs.saturating_mul(1_000_000).saturating_add(micros)
+}
+
+fn install() -> Result<i32, String> {
+    has_systemd()?;
+    let user = User::me()?;
+    let file = unit_folder(&user)?.join(UNIT);
+    call("tmux", &["-V"], CALL).map_err(|e| {
+        format!("taskman service runs taskman in tmux: install it with your package manager ({e})")
+    })?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("couldn't tell where taskman is: {e}"))?;
+    let before = std::fs::read_to_string(&file).ok();
+    let linger = enable_linger(&user);
+    let path = std::env::var("PATH").ok();
+    let text = unit_text(&Start {
+        exe: &exe,
+        shell: &user.shell,
+        path: path.as_deref(),
+        // A reinstall keeps what the first install did: lingering is on by then either way.
+        enabled_linger: before.as_deref().is_some_and(enabled_linger) || linger == Linger::Turned,
+    })?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("couldn't make {}: {e}", crate::store::tilde(dir)))?;
+    }
+    crate::store::write_atomic(&file, text.as_bytes())
+        .map_err(|e| format!("couldn't write {}: {e}", crate::store::tilde(&file)))?;
+    systemctl(&["daemon-reload"], CALL)?;
+    systemctl(&["enable", UNIT], CALL)?;
+    if show(&user)?.running() {
+        out!("Installed again. taskman runs in the service already; the change applies when it");
+        out!("next starts: quit it ({} q in it), then taskman attach starts it.", keys::prefix());
+    } else {
+        // A unit given up on (the start limit) starts again only once reset.
+        let _ = systemctl(&["reset-failed", UNIT], CALL);
+        systemctl(&["start", UNIT], CALL)?;
+        out!("Installed: taskman runs in the background, in tmux.");
+    }
+    out!("Attach with: taskman attach (and detach with tmux's prefix, then d)");
+    if !carries_path(&text) {
+        out!("This shell's PATH can't go in the service: its sessions get a login's PATH.");
+    }
+    match linger {
+        Linger::On | Linger::Turned => {
+            out!("It starts when this machine boots, with nobody logged in.");
+        }
+        Linger::Refused(e) => {
+            out!("It won't start when this machine boots until you run ({e}):");
+            out!("  sudo loginctl enable-linger {}", user.name);
+        }
+    }
+    Ok(0)
+}
+
+fn uninstall() -> Result<i32, String> {
+    has_systemd()?;
+    let user = User::me()?;
+    let shown = show(&user)?;
+    let file = if shown.fragment.is_empty() {
+        unit_folder(&user)?.join(UNIT)
+    } else {
+        PathBuf::from(&shown.fragment)
+    };
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        out!("The taskman service isn't installed.");
+        return Ok(0);
+    };
+    if shown.running() {
+        out!("Stopping taskman: it saves and quits as on {} q.", keys::prefix());
+    }
+    systemctl(&["disable", "--now", UNIT], STOP)?;
+    std::fs::remove_file(&file)
+        .map_err(|e| format!("couldn't remove {}: {e}", crate::store::tilde(&file)))?;
+    systemctl(&["daemon-reload"], CALL)?;
+    let _ = systemctl(&["reset-failed", UNIT], CALL);
+    out!("Removed the taskman service.");
+    if enabled_linger(&text) {
+        let off = call("loginctl", &["disable-linger", "--no-ask-password", &user.name], CALL);
+        if let Err(e) = off {
+            out!("Lingering, which install turned on, stays on until you run ({e}):");
+            out!("  sudo loginctl disable-linger {}", user.name);
+        }
+    }
+    Ok(0)
+}
+
+fn status() -> Result<i32, String> {
+    has_systemd()?;
+    let user = User::me()?;
+    let shown = show(&user)?;
+    let (line, code) = report(&shown, monotonic_us());
+    out!("{line}");
+    if shown.load != "loaded" {
+        return Ok(code);
+    }
+    match lingers(&user) {
+        Some(true) => out!("Starts at boot: yes"),
+        Some(false) => {
+            out!("Starts at boot: no, until you run: sudo loginctl enable-linger {}", user.name);
+        }
+        None => {}
+    }
+    let file = Path::new(&shown.fragment);
+    if let Ok(text) = std::fs::read_to_string(file)
+        && carries_path(&text)
+    {
+        let when = std::fs::metadata(file)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| crate::util::ago_words(i64::try_from(d.as_secs()).unwrap_or(i64::MAX)));
+        let when = when.map(|w| format!(", {w}")).unwrap_or_default();
+        out!(
+            "PATH: the one taskman service install had{when}; run install again after changing it"
+        );
+    }
+    Ok(code)
 }
 
 #[cfg(test)]
@@ -209,38 +586,81 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn start<'a>(exe: &'a str, path: Option<&'a str>, linger: bool) -> Start<'a> {
+        Start { exe: Path::new(exe), shell: Path::new("/bin/bash"), path, enabled_linger: linger }
+    }
+
     #[test]
     fn unit_file() {
-        let text =
-            unit_text(Path::new("/home/tester/.local/bin/taskman"), Path::new("/bin/bash"), false)
-                .unwrap();
-        let exec = text.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
+        let text = unit_text(&start("/home/tester/.local/bin/taskman", None, false)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
-            exec,
-            r#"ExecStart=/bin/bash -l -c "exec /home/tester/.local/bin/taskman service run""#
+            lines,
+            [
+                "# Made by taskman service install; taskman service uninstall removes it.",
+                "[Unit]",
+                "Description=taskman in tmux (attach with: taskman attach)",
+                "# 5 starts in 10 minutes at most: a crash restarts it, a loop doesn't.",
+                "StartLimitIntervalSec=10min",
+                "StartLimitBurst=5",
+                "",
+                "[Service]",
+                "# The supervisor: it starts taskman in tmux, waits for it and ends with its exit \
+                 status.",
+                "Type=exec",
+                r#"ExecStart=/bin/bash -l -c "exec /home/tester/.local/bin/taskman service run""#,
+                "WorkingDirectory=%h",
+                "# What the session that installed it may have left in the user manager.",
+                "UnsetEnvironment=SSH_AUTH_SOCK SSH_CONNECTION SSH_CLIENT SSH_TTY",
+                "UnsetEnvironment=DISPLAY WAYLAND_DISPLAY TMUX TMUX_PANE",
+                "# A stop signals the supervisor alone, which has taskman quit and save first.",
+                "KillMode=mixed",
+                "TimeoutStopSec=45",
+                "# One session's CLI killed for memory doesn't stop the rest.",
+                "OOMPolicy=continue",
+                "Restart=on-failure",
+                "RestartSec=10",
+                "RestartPreventExitStatus=75",
+                "",
+                "[Install]",
+                "WantedBy=default.target",
+            ]
         );
-        assert!(text.contains("\nKillMode=mixed\n"));
-        assert!(text.contains("\nRestart=on-failure\n"));
-        assert!(text.contains("\nRestartPreventExitStatus=75\n"));
-        assert!(text.contains("\nWantedBy=default.target\n"));
-        // StartLimit* belong in [Unit] since systemd 230; in [Service] they'd be the old names.
-        let unit = &text[text.find("[Unit]").unwrap()..text.find("[Service]").unwrap()];
-        assert!(unit.contains("StartLimitIntervalSec=10min") && unit.contains("StartLimitBurst=5"));
-        assert!(!enabled_linger(&text));
-        let noted = unit_text(Path::new("/opt/taskman"), Path::new("/bin/bash"), true).unwrap();
+        assert!(!enabled_linger(&text) && !carries_path(&text));
+        let noted = unit_text(&start("/opt/taskman", None, true)).unwrap();
         assert!(enabled_linger(&noted));
         // The note is a comment, ahead of the first section.
         assert!(noted.find(LINGER_NOTE).unwrap() < noted.find("[Unit]").unwrap());
     }
 
     #[test]
+    fn carries_the_installing_path() {
+        let path = "/home/tester/.nvm/versions/node/v22/bin:/usr/bin:/bin";
+        let text = unit_text(&start("/opt/taskman", Some(path), false)).unwrap();
+        assert!(text.contains(&format!(
+            "ExecStart=/bin/bash -l -c \"exec /opt/taskman service run --path {path}\"\n"
+        )));
+        assert!(carries_path(&text));
+        // One a unit can't hold is left out, not mangled.
+        for odd in ["", "/bin\n/usr/bin"] {
+            let text = unit_text(&start("/opt/taskman", Some(odd), false)).unwrap();
+            assert!(!carries_path(&text), "{odd:?}");
+        }
+    }
+
+    #[test]
     fn refuses_paths_a_unit_cannot_hold() {
-        let bash = Path::new("/bin/bash");
-        assert!(unit_text(Path::new("taskman"), bash, false).is_err());
-        assert!(unit_text(Path::new("/opt/a\nb/taskman"), bash, false).is_err());
+        assert!(unit_text(&start("taskman", None, false)).is_err());
+        assert!(unit_text(&start("/opt/a\nb/taskman", None, false)).is_err());
         use std::os::unix::ffi::OsStrExt;
         let not_utf8 = std::ffi::OsStr::from_bytes(b"/opt/\xff/taskman");
-        assert!(unit_text(Path::new(not_utf8), bash, false).is_err());
+        let s = Start {
+            exe: Path::new(not_utf8),
+            shell: Path::new("/bin/bash"),
+            path: None,
+            enabled_linger: false,
+        };
+        assert!(unit_text(&s).is_err());
     }
 
     #[test]
@@ -257,49 +677,54 @@ mod tests {
     }
 
     #[test]
-    fn unit_folder() {
-        let home = Path::new("/home/tester");
+    fn unit_folder_from_unit_path() {
+        let run = Some(Path::new("/run/user/1000"));
+        let fallback = Path::new("/home/tester/.config/systemd/user");
         let path = "/home/tester/.config/systemd/user.control /run/user/1000/systemd/user.control \
             /run/user/1000/systemd/transient /home/tester/.config/systemd/user /etc/systemd/user \
             /home/tester/.local/share/systemd/user /usr/lib/systemd/user";
-        assert_eq!(unit_dir(path, home), Path::new("/home/tester/.config/systemd/user"));
-        // The manager's own XDG_CONFIG_HOME, not the shell's.
-        let moved =
-            "/run/user/1000/systemd/user.control /home/tester/conf/systemd/user /etc/systemd/user";
-        assert_eq!(unit_dir(moved, home), Path::new("/home/tester/conf/systemd/user"));
-        assert_eq!(unit_dir("", home), Path::new("/home/tester/.config/systemd/user"));
+        assert_eq!(unit_dir(path, run, fallback), Path::new("/home/tester/.config/systemd/user"));
+        // The manager's own XDG_CONFIG_HOME, not the shell's, wherever it is.
+        let moved = "/run/user/1000/systemd/user.control /srv/conf/systemd/user.control \
+            /srv/conf/systemd/user /etc/systemd/user";
+        assert_eq!(unit_dir(moved, run, fallback), Path::new("/srv/conf/systemd/user"));
+        // A runtime folder elsewhere than /run.
+        let elsewhere = "/tmp/rt/systemd/user.control /home/t/c/systemd/user.control";
         assert_eq!(
-            unit_dir("/etc/systemd/user /home/testerx/systemd/user", home),
-            Path::new("/home/tester/.config/systemd/user")
+            unit_dir(elsewhere, Some(Path::new("/tmp/rt")), fallback),
+            Path::new("/home/t/c/systemd/user")
         );
+        // None named, or only the runtime one, or a relative one.
+        assert_eq!(unit_dir("", run, fallback), fallback);
+        assert_eq!(unit_dir("/run/user/1000/systemd/user.control", None, fallback), fallback);
+        assert_eq!(unit_dir("conf/systemd/user.control", run, fallback), fallback);
     }
 
     const MINUTE: u64 = 60_000_000;
 
-    fn shown(lines: &str) -> Shown {
-        parse_show(lines)
-    }
-
     #[test]
     fn reads_show_in_any_order() {
-        let a = shown(
+        let a = parse_show(
             "Result=success\nNRestarts=2\nExecMainStatus=0\nLoadState=loaded\nActiveState=active\n\
-             SubState=running\nActiveEnterTimestampMonotonic=1000\n",
+             SubState=running\nActiveEnterTimestampMonotonic=1000\nFragmentPath=/a=b/x.service\n",
         );
-        let b = shown(
-            "ActiveEnterTimestampMonotonic=1000\nActiveState=active\nLoadState=loaded\n\
-             NRestarts=2\nResult=success\nExecMainStatus=0\n",
+        let b = parse_show(
+            "FragmentPath=/a=b/x.service\nActiveEnterTimestampMonotonic=1000\n\
+             ActiveState=active\nLoadState=loaded\nNRestarts=2\nResult=success\nSubState=running\n\
+             ExecMainStatus=0\n",
         );
         assert_eq!(a, b);
         assert_eq!((a.restarts, a.since_us, a.active.as_str()), (2, 1000, "active"));
+        // An `=` in a value stays in it.
+        assert_eq!(a.fragment, "/a=b/x.service");
         // Garbage and an older systemd without a property read as the defaults.
-        assert_eq!(shown("NRestarts=\nnonsense\n=\n"), Shown::default());
+        assert_eq!(parse_show("NRestarts=\nnonsense\n=\n"), Shown::default());
     }
 
     #[test]
     fn status_lines() {
         let now = 1000 * MINUTE;
-        let report_of = |text: &str| report(&shown(text), now);
+        let report_of = |text: &str| report(&parse_show(text), now);
         assert_eq!(
             report_of("LoadState=not-found\nActiveState=inactive\nResult=success\n"),
             ("not installed: taskman service install sets it up".into(), 4)
@@ -317,32 +742,46 @@ mod tests {
             report_of("LoadState=loaded\nActiveState=active\nNRestarts=3\n").0,
             "running (restarted 3 times after a crash)"
         );
+        assert_eq!(report_of("LoadState=loaded\nActiveState=refreshing\n"), ("running".into(), 0));
         assert_eq!(report_of("LoadState=loaded\nActiveState=activating\n"), ("starting".into(), 3));
+        for sub in ["auto-restart", "auto-restart-queued"] {
+            let text = format!("LoadState=loaded\nActiveState=activating\nSubState={sub}\n");
+            assert_eq!(report_of(&text).0, "restarting after a crash, in 10s or less");
+        }
         assert_eq!(
             report_of("LoadState=loaded\nActiveState=inactive\nResult=success\n"),
             ("stopped: taskman was quit; taskman attach starts it again".into(), 3)
         );
-        let (limit, code) =
-            report_of("LoadState=loaded\nActiveState=failed\nResult=start-limit-hit\n");
-        assert!(limit.starts_with("stopped: it crashed 5 times in 10 minutes"), "{limit}");
-        assert_eq!(code, 3);
+        assert_eq!(
+            report_of("LoadState=loaded\nActiveState=failed\nResult=start-limit-hit\n").0,
+            "stopped: it was started 5 times in 10 minutes, so systemd stopped starting it. \
+             journalctl --user -u taskman says why; taskman attach starts it again"
+        );
         assert_eq!(
             report_of(
                 "LoadState=loaded\nActiveState=failed\nResult=exit-code\nExecMainStatus=75\n"
             )
             .0,
-            HELD_SAYS
+            "stopped: another taskman was running on the same state. Quit that one, then: \
+             taskman attach"
         );
         assert_eq!(
             report_of("LoadState=loaded\nActiveState=failed\nResult=signal\nExecMainStatus=9\n").0,
             "stopped: it failed (signal). journalctl --user -u taskman says why; \
              taskman attach starts it again"
         );
+        // Never "quit" when systemd can't load it, or said nothing.
+        for text in ["LoadState=masked\nActiveState=inactive\nResult=success\n", ""] {
+            let (line, code) = report_of(text);
+            assert!(line.starts_with("systemd can't load the service ("), "{line}");
+            assert_eq!(code, 3);
+        }
     }
 
     /// systemd's reading of one double-quoted word of a command line, from systemd.syntax(7) and
-    /// systemd.service(5): `%%` is resolved with the specifiers before the line is split, then the
-    /// quotes and C escapes, then `$$`. Only what `systemd_quote` writes.
+    /// systemd.service(5): the specifiers (`%%`), then the quotes and C escapes, then `$$` when the
+    /// command runs. A model of what `systemd_quote` writes only, which the review of this code
+    /// checked against systemd 255 itself (`systemd --test`); the VM check script runs the unit.
     fn systemd_unquote(word: &str) -> String {
         let word = word.replace("%%", "%");
         let inner = word.strip_prefix('"').and_then(|w| w.strip_suffix('"')).unwrap();
@@ -358,32 +797,56 @@ mod tests {
         out.replace("$$", "$")
     }
 
-    /// What sh makes of `word`, by asking it.
-    fn sh_unquote(word: &str) -> String {
+    /// What sh makes of `words`, one line per word, by asking it.
+    fn sh_words(words: &str) -> Vec<String> {
         let out = std::process::Command::new("/bin/sh")
-            .args(["-c", &format!("printf %s {word}")])
+            .args(["-c", &format!("printf '%s\\n' {words}")])
             .output()
             .unwrap();
-        String::from_utf8(out.stdout).unwrap()
+        String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect()
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
-        /// Any path, quotes, `%`, `$`, backslashes and spaces included, reaches sh as one word that
-        /// is the path again.
+        /// Any program path and PATH, quotes, `%`, `$`, backslashes and spaces included, reach sh
+        /// as words that are themselves again.
         #[test]
-        fn exec_start_round_trips(name in "[ -~\u{e9}\u{4e2d}]{1,24}") {
+        fn exec_start_round_trips(
+            name in "[ -~\u{e9}\u{4e2d}]{1,24}",
+            path in "[ -~\u{e9}]{1,24}",
+        ) {
             let exe = format!("/opt/{name}/taskman");
-            let text = unit_text(Path::new(&exe), Path::new("/bin/bash"), false).unwrap();
+            let text = unit_text(&start(&exe, Some(&path), false)).unwrap();
             let line = text.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
             let word = line.strip_prefix("ExecStart=/bin/bash -l -c ").unwrap();
             let command = systemd_unquote(word);
-            let quoted = command
-                .strip_prefix("exec ")
-                .and_then(|c| c.strip_suffix(" service run"))
-                .unwrap();
-            prop_assert_eq!(sh_unquote(quoted), exe);
+            let words = command.strip_prefix("exec ").unwrap();
+            prop_assert_eq!(
+                sh_words(words),
+                [exe, "service".into(), "run".into(), "--path".into(), path]
+            );
+        }
+
+        /// Any lines, in any order, read the same, and never panic.
+        #[test]
+        fn show_reads_any_order(
+            lines in proptest::collection::vec("[A-Za-z]{0,12}=[ -~]{0,16}|[ -~]{0,20}", 0..12),
+            seed in any::<u64>(),
+        ) {
+            // The last of a key repeated wins: keep each key once, so order can't matter.
+            let mut seen = std::collections::HashSet::new();
+            let lines: Vec<String> = lines
+                .into_iter()
+                .filter(|l| seen.insert(l.split_once('=').map_or(l.clone(), |(k, _)| k.into())))
+                .collect();
+            let mut shuffled = lines.clone();
+            let n = shuffled.len();
+            for i in 0..n {
+                let j = usize::try_from(seed.rotate_left(u32::try_from(i).unwrap())).unwrap() % n;
+                shuffled.swap(i, j);
+            }
+            prop_assert_eq!(parse_show(&lines.join("\n")), parse_show(&shuffled.join("\n")));
         }
     }
 }

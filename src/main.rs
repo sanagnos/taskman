@@ -364,6 +364,7 @@ fn main() -> anyhow::Result<()> {
         Some("resume") => Some(resume::run),
         Some("update") => Some(update::run),
         Some("uninstall") => Some(uninstall::run),
+        Some("service") => Some(service::run),
         _ => None,
     };
     if let Some(run) = command {
@@ -472,6 +473,12 @@ fn main() -> anyhow::Result<()> {
                 "       taskman uninstall    remove the program, and if you say so your data and tokens"
             );
             cli::out!("                            (--yes, --purge; --help for more)");
+            cli::out!(
+                "       taskman service CMD  run taskman in the background on a Linux machine with systemd,"
+            );
+            cli::out!(
+                "                            from boot: install, uninstall or status (--help for more)"
+            );
             cli::out!("       taskman --version    print the version");
             cli::out!(
                 "       taskman --licenses   print the licenses of the third-party code in the binary"
