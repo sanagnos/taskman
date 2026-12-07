@@ -116,16 +116,19 @@ started_pane() {
 taskman_pid() {
   wait_until 60 started_pane "${1:-}" && pane_pid
 }
-# A session's stub CLI writes its pid here as it starts. Removed at the end of before-reboot, so
-# a number from before the reboot, which some other process may have now, never counts.
+# A session's stub CLI writes its pid here as it starts, with the boot's id: a number from
+# another boot, which some other process may have now, never counts. Kept across a run again of
+# before-reboot, as install doesn't restart a service that runs.
 cli_pid_file="$record/cli.pid"
+boot_id=$(cat /proc/sys/kernel/random/boot_id)
 # Whether process $1 is the stub CLI: what it runs, not only that the pid is taken.
 is_cli() {
-  [ "$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)" = "sleep 1000000 " ]
+  [ "$(tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline")" = "sleep 1000000 " ]
 }
 cli_pid() {
-  local pid
-  pid=$(cat "$cli_pid_file" 2>/dev/null) && [ -n "$pid" ] && is_cli "$pid" && echo "$pid"
+  local pid boot
+  read -r pid boot 2>/dev/null <"$cli_pid_file" && [ -n "$pid" ] && [ "$boot" = "$boot_id" ] &&
+    is_cli "$pid" && echo "$pid"
 }
 in_the_unit() { grep -q '/taskman\.service$' "/proc/$1/cgroup" 2>/dev/null; }
 marker="$record/bin"
@@ -186,7 +189,7 @@ if [ "$phase" = before-reboot ]; then
   cat >"$marker/claude" <<EOF
 #!/bin/sh
 case "\$*" in *--version*) echo "2.1.0 (Claude Code)"; exit 0 ;; esac
-echo \$\$ > '$cli_pid_file'
+echo "\$\$ \$(cat /proc/sys/kernel/random/boot_id)" > '$cli_pid_file'
 exec sleep 1000000
 EOF
   chmod 755 "$marker/claude"
@@ -226,7 +229,6 @@ EOF
     fail "the session's CLI started"
     skip "the CLI's environment, PATH and cgroup: no CLI to look at"
   fi
-  rm -f "$cli_pid_file"
   summary | tee "$record/before-reboot.txt"
   echo
   echo "Now reboot (sudo reboot), wait a minute, log in over ssh again and run:"
@@ -317,20 +319,30 @@ if [ -z "$pid" ]; then
   skip "a SIGTERM from outside the service: no taskman to signal"
 else
   # It catches SIGTERM by now (taskman_pid): it saves and quits, which isn't the dialog's quit.
-  since=$(date '+%Y-%m-%d %H:%M:%S')
+  cursor=$(journalctl --user -u taskman -n 0 --show-cursor -q 2>/dev/null |
+    sed -n 's/^-- cursor: //p')
+  panics=$(wc -c 2>/dev/null <"$state/panics.log" || echo 0)
   kill -TERM "$pid"
   check "a SIGTERM from outside the service is a failure, started again" \
     wait_until 30 started_pane "$pid"
-  # How it ended, as the supervisor told the journal: a clean quit removes the heartbeat, so it
-  # says "without saying why"; a crash leaves it ("crashed or was killed").
-  said=$(journalctl --user -u taskman --since "$since" -o cat 2>/dev/null)
-  if printf '%s\n' "$said" | grep -q 'ended without saying why'; then
-    pass "the SIGTERM had taskman save and quit cleanly"
-  elif printf '%s\n' "$said" | grep -q 'crashed or was killed'; then
-    fail "the SIGTERM had taskman save and quit cleanly: the journal says it crashed"
+  # How it ended, as the supervisor told the journal. Taskman's shutdown removes the heartbeat
+  # first, so it says "without saying why"; killed outright, it leaves it ("crashed or was
+  # killed"). That shows the shutdown ran, not that the save worked: a panic in it is in
+  # panics.log, which shouldn't grow.
+  said=""
+  [ -n "$cursor" ] &&
+    said=$(journalctl --user -u taskman --after-cursor "$cursor" -o cat 2>/dev/null |
+      grep 'taskman service:')
+  if [ -z "$said" ]; then
+    skip "taskman quit on SIGTERM, not killed: no line from it in journalctl --user -u taskman"
+  elif printf '%s\n' "$said" | grep -q 'ended without saying why'; then
+    pass "taskman quit on SIGTERM, not killed"
   else
-    skip "the SIGTERM's clean quit: couldn't read it in journalctl --user -u taskman"
+    fail "taskman quit on SIGTERM, not killed: the journal says: $(printf '%s\n' "$said" |
+      tail -n1)"
   fi
+  check "the SIGTERM's shutdown wrote no panic" \
+    test "$(wc -c 2>/dev/null <"$state/panics.log" || echo 0)" -eq "$panics"
 fi
 
 kills=0
