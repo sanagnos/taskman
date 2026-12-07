@@ -130,6 +130,10 @@ cli_pid() {
   read -r pid boot 2>/dev/null <"$cli_pid_file" && [ -n "$pid" ] && [ "$boot" = "$boot_id" ] &&
     is_cli "$pid" && echo "$pid"
 }
+# Whether process $1 has ended: gone, or a zombie its parent hasn't reaped yet.
+ended() {
+  ! kill -0 "$1" 2>/dev/null || [ "$(cut -d' ' -f3 2>/dev/null <"/proc/$1/stat")" = Z ]
+}
 in_the_unit() { grep -q '/taskman\.service$' "/proc/$1/cgroup" 2>/dev/null; }
 marker="$record/bin"
 leaks="TASKMAN_VM_LEAK SSH_CONNECTION SSH_AUTH_SOCK SSH_TTY INVOCATION_ID JOURNAL_STREAM
@@ -321,14 +325,31 @@ else
   # It catches SIGTERM by now (taskman_pid): it saves and quits, which isn't the dialog's quit.
   cursor=$(journalctl --user -u taskman -n 0 --show-cursor -q 2>/dev/null |
     sed -n 's/^-- cursor: //p')
+  # The shutdown always saves, and a save renames a new file over tickets.json: a new inode once
+  # taskman has ended says the save ran. A panic in it, on taskman's main thread, goes to the pane,
+  # not panics.log, which has only other threads' (a session's reader, say). Both are read before
+  # the service starts taskman again (RestartSec), so nothing the next one does counts.
+  inode=$(stat -c %i "$state/tickets.json" 2>/dev/null)
   panics=$(wc -c 2>/dev/null <"$state/panics.log" || echo 0)
   kill -TERM "$pid"
+  if wait_until 30 ended "$pid"; then
+    if [ -z "$inode" ]; then
+      skip "taskman saved and quit on SIGTERM: there was no tickets.json before"
+    else
+      check "taskman saved and quit on SIGTERM" \
+        test "$(stat -c %i "$state/tickets.json" 2>/dev/null)" != "$inode"
+    fi
+    check "the SIGTERM's shutdown wrote no panic in panics.log" \
+      test "$(wc -c 2>/dev/null <"$state/panics.log" || echo 0)" -eq "$panics"
+  else
+    fail "taskman ended on SIGTERM"
+    skip "the SIGTERM's save and panics.log: taskman didn't end"
+  fi
   check "a SIGTERM from outside the service is a failure, started again" \
     wait_until 30 started_pane "$pid"
-  # How it ended, as the supervisor told the journal. Taskman's shutdown removes the heartbeat
+  # How it ended, as the supervisor told the journal. taskman's shutdown removes the heartbeat
   # first, so it says "without saying why"; killed outright, it leaves it ("crashed or was
-  # killed"). That shows the shutdown ran, not that the save worked: a panic in it is in
-  # panics.log, which shouldn't grow.
+  # killed"). The first line after the cursor is the ending's.
   said=""
   [ -n "$cursor" ] &&
     said=$(journalctl --user -u taskman --after-cursor "$cursor" -o cat 2>/dev/null |
@@ -339,10 +360,8 @@ else
     pass "taskman quit on SIGTERM, not killed"
   else
     fail "taskman quit on SIGTERM, not killed: the journal says: $(printf '%s\n' "$said" |
-      tail -n1)"
+      head -n1)"
   fi
-  check "the SIGTERM's shutdown wrote no panic" \
-    test "$(wc -c 2>/dev/null <"$state/panics.log" || echo 0)" -eq "$panics"
 fi
 
 kills=0
