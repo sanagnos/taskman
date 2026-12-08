@@ -354,8 +354,8 @@ impl Shown {
     }
 
     /// Whether systemd gave up starting it. An auto-restart the limit refuses leaves the unit
-    /// failed with the crash's own result (exit-code, say), as every systemd since 237 keeps a
-    /// unit's first failure, and as many restarts as starts are allowed (the first start counts).
+    /// failed with the crash's own result (exit-code, say), as systemd keeps a unit's first
+    /// failure, and as many restarts as starts are allowed (the first start counts).
     /// `start-limit-hit` is what a start by hand the limit refuses says, when the unit wasn't
     /// failed. With no limit (a drop-in's 0 for either), only that.
     fn gave_up(&self) -> bool {
@@ -1973,10 +1973,14 @@ mod tests {
             report_of("LoadState=loaded\nActiveState=failed\nResult=start-limit-hit\n").0,
             gave_up
         );
-        // An auto-restart refused at the limit: the crash's own result, kept (systemd 237 on).
+        // An auto-restart refused at the limit: the crash's own result, kept.
         let limited = "LoadState=loaded\nActiveState=failed\nResult=exit-code\nExecMainStatus=1\n\
                        NRestarts=5\nStartLimitBurst=5\nStartLimitIntervalUSec=10min\n";
         assert_eq!(report_of(limited).0, gave_up);
+        // A systemd that doesn't say its limit: the unit's own, 5 in 10 minutes.
+        let unsaid = "LoadState=loaded\nActiveState=failed\nResult=exit-code\nNRestarts=5\n";
+        assert_eq!(report_of(unsaid).0, gave_up);
+        assert!(report_of(&unsaid.replace("=5", "=4")).0.starts_with("stopped: it failed"));
         // Fewer restarts than that is a failure of another kind.
         assert_eq!(
             report_of(&limited.replace("NRestarts=5", "NRestarts=4")).0,

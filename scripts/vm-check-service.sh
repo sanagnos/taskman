@@ -370,7 +370,7 @@ else
 fi
 
 # Whether systemd gave up starting it. An auto-restart refused at the limit leaves the unit failed
-# with the crash's own result (systemd keeps a unit's first failure, since 237) and as many
+# with the crash's own result (systemd keeps a unit's first failure) and as many
 # restarts as starts are allowed; start-limit-hit is what a start by hand the limit refuses says.
 # The rule taskman service status uses, for the limit the unit sets.
 gave_up() {
