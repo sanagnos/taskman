@@ -369,18 +369,27 @@ else
   fi
 fi
 
+# Whether systemd gave up starting it. systemd 255 leaves an auto-restart refused at the limit
+# failed with the crash's own result and as many restarts as starts are allowed; versions that
+# say start-limit-hit say so. The same rule as taskman service status.
+gave_up() {
+  [ "$(prop ActiveState)" = failed ] && {
+    [ "$(prop Result)" = start-limit-hit ] ||
+      [ "$(prop NRestarts)" -ge "$(prop StartLimitBurst)" ] 2>/dev/null
+  }
+}
 kills=0
-while [ "$(prop Result)" != start-limit-hit ] && [ $kills -lt 10 ]; do
+while ! gave_up && [ $kills -lt 10 ]; do
   pid=$(taskman_pid) || break
   kill -9 "$pid"
   kills=$((kills + 1))
-  limited() { [ "$(prop Result)" = start-limit-hit ]; }
-  restarted_or_limited() { limited || started_pane "$pid"; }
-  wait_until 30 restarted_or_limited
+  restarted_or_given_up() { gave_up || started_pane "$pid"; }
+  wait_until 30 restarted_or_given_up
 done
-check "systemd gives up after repeated crashes ($kills kills)" \
-  sh -c "[ \"\$(systemctl --user show taskman.service -p Result --value)\" = start-limit-hit ]"
-check "status says why" sh -c "'$taskman' service status | grep -q 'started 5 times'"
+# Its restarts, not this loop's kills: the checks before it crashed it too.
+check "systemd gives up after repeated crashes ($(prop NRestarts) restarts, limit \
+$(prop StartLimitBurst))" gave_up
+check "status says why" sh -c "'$taskman' service status | grep -q 'so systemd stopped starting it'"
 
 # taskman attach needs a terminal: a detached tmux of the user's own gives it one, with TMUX
 # emptied, as attach refuses inside another tmux.

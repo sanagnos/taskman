@@ -52,10 +52,12 @@ case "$*" in
       printf 'LoadState=masked\nActiveState=inactive\nResult=success\n'
       echo "FragmentPath=/etc/systemd/user/taskman.service"
     elif [ -e '{unit}' ]; then
-      printf 'LoadState=loaded\nActiveState=%s\nSubState=%s\nResult=%s\nNRestarts=0\n' \
+      printf 'LoadState=loaded\nActiveState=%s\nSubState=%s\nResult=%s\nNRestarts=%s\n' \
         "$(cat '{sd}/active' 2>/dev/null || echo inactive)" \
         "$(cat '{sd}/sub' 2>/dev/null || echo x)" \
-        "$(cat '{sd}/result' 2>/dev/null || echo success)"
+        "$(cat '{sd}/result' 2>/dev/null || echo success)" \
+        "$(cat '{sd}/restarts' 2>/dev/null || echo 0)"
+      printf 'StartLimitBurst=5\nStartLimitIntervalUSec=10min\n'
       echo "FragmentPath={unit}"
       # What the next look sees: the service ending, say.
       if [ -e '{sd}/active-next' ]; then mv '{sd}/active-next' '{sd}/active'; fi
@@ -1485,15 +1487,21 @@ fn attach_says_where_the_services_tmux_is_once_it_starts() {
 fn attach_says_why_the_service_stopped() {
     let dir = scratch_dir("attach-limit");
     installed(&dir);
-    // Running, its session gone, then stopped for good after one crash too many.
-    std::fs::write(dir.join("sd/active"), "active").unwrap();
-    std::fs::write(dir.join("sd/active-next"), "failed").unwrap();
-    std::fs::write(dir.join("sd/result"), "start-limit-hit").unwrap();
-    std::fs::remove_file(dir.join("sd/session")).unwrap();
-    std::fs::write(dir.join("sd/session-after"), "1000000").unwrap();
-    let out = attach(&dir, &[]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("it was started 5 times in 10 minutes"), "{}", stderr(&out));
+    // Running, its session gone, then stopped for good after one crash too many: as systemd 255
+    // leaves it, the crash's result and as many restarts as the limit allows; then as a version
+    // that says start-limit-hit does.
+    for (result, restarts) in [("exit-code", "5"), ("start-limit-hit", "0")] {
+        std::fs::write(dir.join("sd/active"), "active").unwrap();
+        std::fs::write(dir.join("sd/active-next"), "failed").unwrap();
+        std::fs::write(dir.join("sd/result"), result).unwrap();
+        std::fs::write(dir.join("sd/restarts"), restarts).unwrap();
+        let _ = std::fs::remove_file(dir.join("sd/session"));
+        std::fs::write(dir.join("sd/session-after"), "1000000").unwrap();
+        let out = attach(&dir, &[]);
+        assert_eq!(out.status.code(), Some(1), "{result}");
+        let said = stderr(&out);
+        assert!(said.contains("it was started 5 times in 10 minutes"), "{result}: {said}");
+    }
 }
 
 #[test]
