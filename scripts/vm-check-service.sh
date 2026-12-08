@@ -369,9 +369,10 @@ else
   fi
 fi
 
-# Whether systemd gave up starting it. systemd 255 leaves an auto-restart refused at the limit
-# failed with the crash's own result and as many restarts as starts are allowed; versions that
-# say start-limit-hit say so. The same rule as taskman service status.
+# Whether systemd gave up starting it. An auto-restart refused at the limit leaves the unit failed
+# with the crash's own result (systemd keeps a unit's first failure, since 237) and as many
+# restarts as starts are allowed; start-limit-hit is what a start by hand the limit refuses says.
+# The rule taskman service status uses, for the limit the unit sets.
 gave_up() {
   [ "$(prop ActiveState)" = failed ] && {
     [ "$(prop Result)" = start-limit-hit ] ||
@@ -389,7 +390,9 @@ done
 # Its restarts, not this loop's kills: the checks before it crashed it too.
 check "systemd gives up after repeated crashes ($(prop NRestarts) restarts, limit \
 $(prop StartLimitBurst))" gave_up
-check "status says why" sh -c "'$taskman' service status | grep -q 'so systemd stopped starting it'"
+# The whole line, so real systemd's limit is seen read through: the unit sets 5 in 10min.
+check "status says why" \
+  sh -c "'$taskman' service status | grep -q 'started 5 times in 10 minutes, so systemd stopped'"
 
 # taskman attach needs a terminal: a detached tmux of the user's own gives it one, with TMUX
 # emptied, as attach refuses inside another tmux.

@@ -1487,9 +1487,9 @@ fn attach_says_where_the_services_tmux_is_once_it_starts() {
 fn attach_says_why_the_service_stopped() {
     let dir = scratch_dir("attach-limit");
     installed(&dir);
-    // Running, its session gone, then stopped for good after one crash too many: as systemd 255
-    // leaves it, the crash's result and as many restarts as the limit allows; then as a version
-    // that says start-limit-hit does.
+    // Running, its session gone, then stopped for good after one crash too many: an auto-restart
+    // refused at the limit leaves the crash's result and as many restarts as the limit allows;
+    // then a start by hand the limit refused, which says start-limit-hit.
     for (result, restarts) in [("exit-code", "5"), ("start-limit-hit", "0")] {
         std::fs::write(dir.join("sd/active"), "active").unwrap();
         std::fs::write(dir.join("sd/active-next"), "failed").unwrap();

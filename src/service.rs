@@ -321,9 +321,9 @@ pub struct Shown {
     pub since_us: u64,
     /// The unit file systemd loaded it from; empty when there's none.
     pub fragment: String,
-    /// How many starts systemd allows in `limit_interval`, as the unit (or a drop-in) sets it; 0
-    /// when not said.
-    pub limit_burst: u32,
+    /// How many starts systemd allows in `limit_interval`, as the unit (or a drop-in) sets it;
+    /// None when not said, and 0 for no limit.
+    pub limit_burst: Option<u32>,
     /// That interval as systemd writes it (`10min`); empty when not said.
     pub limit_interval: String,
 }
@@ -340,7 +340,7 @@ pub fn parse_show(text: &str) -> Shown {
             "ExecMainStatus" => s.status = value.parse().unwrap_or(0),
             "ActiveEnterTimestampMonotonic" => s.since_us = value.parse().unwrap_or(0),
             "FragmentPath" => s.fragment = value.into(),
-            "StartLimitBurst" => s.limit_burst = value.parse().unwrap_or(0),
+            "StartLimitBurst" => s.limit_burst = value.parse().ok(),
             "StartLimitIntervalUSec" => s.limit_interval = value.into(),
             _ => {}
         }
@@ -353,29 +353,33 @@ impl Shown {
         matches!(self.active.as_str(), "active" | "reloading" | "refreshing")
     }
 
-    /// Whether systemd gave up starting it: `start-limit-hit` where systemd says so (a start by
-    /// hand refused, older versions), and otherwise, as systemd 255 leaves an auto-restart refused
-    /// at the limit, failed with as many restarts as starts are allowed (the first start counts).
+    /// Whether systemd gave up starting it. An auto-restart the limit refuses leaves the unit
+    /// failed with the crash's own result (exit-code, say), as every systemd since 237 keeps a
+    /// unit's first failure, and as many restarts as starts are allowed (the first start counts).
+    /// `start-limit-hit` is what a start by hand the limit refuses says, when the unit wasn't
+    /// failed. With no limit (a drop-in's 0 for either), only that.
     fn gave_up(&self) -> bool {
-        let burst = if self.limit_burst > 0 { self.limit_burst } else { START_BURST };
-        self.active == "failed" && (self.result == "start-limit-hit" || self.restarts >= burst)
+        let burst = self.limit_burst.unwrap_or(START_BURST);
+        let limited = burst > 0 && self.limit_interval != "0";
+        self.active == "failed"
+            && (self.result == "start-limit-hit" || (limited && self.restarts >= burst))
     }
 
     /// The start limit in words: "5 times in 10 minutes".
     fn limit_words(&self) -> String {
-        if self.limit_burst == 0 {
+        let Some(burst) = self.limit_burst else {
             return format!("{START_BURST} times in {START_MINUTES} minutes");
-        }
+        };
         match span_words(&self.limit_interval) {
-            Some(span) => format!("{} times in {span}", self.limit_burst),
-            None => format!("{} times too quickly", self.limit_burst),
+            Some(span) => format!("{burst} times in {span}"),
+            None => format!("{burst} times too quickly"),
         }
     }
 }
 
 /// A time span as `systemctl show` writes one (`10min`, `1min 30s`, `2h`) in words: "10 minutes",
 /// "90 seconds", "2 hours". None for one it doesn't write so (`infinity`, sub-second parts).
-pub fn span_words(span: &str) -> Option<String> {
+fn span_words(span: &str) -> Option<String> {
     let mut secs: u64 = 0;
     for part in span.split_whitespace() {
         let digits = part.find(|c: char| !c.is_ascii_digit())?;
@@ -1964,12 +1968,12 @@ mod tests {
         );
         let gave_up = "stopped: it was started 5 times in 10 minutes, so systemd stopped starting \
                        it. journalctl --user -u taskman says why; taskman attach starts it again";
-        // Where systemd says so: older versions, or a start by hand the limit refused.
+        // A start by hand the limit refused, the unit not failed before.
         assert_eq!(
             report_of("LoadState=loaded\nActiveState=failed\nResult=start-limit-hit\n").0,
             gave_up
         );
-        // systemd 255: an auto-restart refused at the limit leaves the crash's own result.
+        // An auto-restart refused at the limit: the crash's own result, kept (systemd 237 on).
         let limited = "LoadState=loaded\nActiveState=failed\nResult=exit-code\nExecMainStatus=1\n\
                        NRestarts=5\nStartLimitBurst=5\nStartLimitIntervalUSec=10min\n";
         assert_eq!(report_of(limited).0, gave_up);
@@ -1987,6 +1991,10 @@ mod tests {
         assert!(report_of(&changed).0.starts_with("stopped: it was started 3 times in 90 seconds"));
         let forever = changed.replace("=1min 30s", "=infinity");
         assert!(report_of(&forever).0.starts_with("stopped: it was started 3 times too quickly"));
+        // No limit, by a drop-in's 0 for either: only a failure, however many restarts.
+        for off in [limited.replace("Burst=5", "Burst=0"), limited.replace("=10min", "=0")] {
+            assert!(report_of(&off).0.starts_with("stopped: it failed (exit-code)"), "{off}");
+        }
         assert_eq!(
             report_of(
                 "LoadState=loaded\nActiveState=failed\nResult=exit-code\nExecMainStatus=75\n"
