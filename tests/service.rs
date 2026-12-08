@@ -52,8 +52,9 @@ case "$*" in
       printf 'LoadState=masked\nActiveState=inactive\nResult=success\n'
       echo "FragmentPath=/etc/systemd/user/taskman.service"
     elif [ -e '{unit}' ]; then
-      printf 'LoadState=loaded\nActiveState=%s\nSubState=x\nResult=%s\nNRestarts=0\n' \
+      printf 'LoadState=loaded\nActiveState=%s\nSubState=%s\nResult=%s\nNRestarts=0\n' \
         "$(cat '{sd}/active' 2>/dev/null || echo inactive)" \
+        "$(cat '{sd}/sub' 2>/dev/null || echo x)" \
         "$(cat '{sd}/result' 2>/dev/null || echo success)"
       echo "FragmentPath={unit}"
       # What the next look sees: the service ending, say.
@@ -133,10 +134,12 @@ case "$*" in
     [ -e '{sd}/session' ] ;;
   "-N -L taskman attach-session -t taskman")
     # The server ends while attached: a quit, say. tmux says so on its output.
-    # With `attach-crash`, systemd starts it again; otherwise it was a quit.
+    # The unit is as `attach-active` says then, and as `attach-active-next` says at the next
+    # look; inactive, as after a quit, without them.
     if [ -e '{sd}/attach-ends' ]; then
       rm -f '{sd}/session'
-      if [ -e '{sd}/attach-crash' ]; then echo activating; else echo inactive; fi > '{sd}/active'
+      cat '{sd}/attach-active' 2>/dev/null > '{sd}/active' || echo inactive > '{sd}/active'
+      if [ -e '{sd}/attach-active-next' ]; then mv '{sd}/attach-active-next' '{sd}/active-next'; fi
       echo "[server exited]"; exit 1
     fi
     # Attached until a signal, which tmux takes as a detach.
@@ -1522,33 +1525,68 @@ fn uninstall_says_why_it_wont_remove_the_service() {
     assert!(dir.join("home/.config/systemd/user/taskman.service").exists());
 }
 
-/// A server that ends while attached (a quit, a stop) ends attach with tmux's own word for it.
+/// A server that ends while attached ends attach with tmux's own word for it: quietly with 0 after
+/// a quit or a stop, and with 1 and a line after a crash, which systemd restarts or gives up on.
 #[test]
 fn attach_ends_quietly_with_the_service() {
     let dir = scratch_dir("attach-ends");
     installed(&dir);
-    std::fs::write(dir.join("sd/active"), "active").unwrap();
     std::fs::write(dir.join("sd/attach-ends"), "").unwrap();
-    let out = attach(&dir, &[]);
-    // taskman's end, not an error.
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(stdout(&out), "[server exited]\n");
-    assert_eq!(stderr(&out), "");
+    // The unit as the server ends (`then`, its SubState `sub`) and at the next look (`next`).
+    let ends = |then: Option<&str>, sub: &str, next: Option<&str>| {
+        std::fs::write(dir.join("sd/active"), "active").unwrap();
+        std::fs::write(dir.join("sd/session"), "").unwrap();
+        std::fs::write(dir.join("sd/sub"), sub).unwrap();
+        for (file, state) in [("attach-active", then), ("attach-active-next", next)] {
+            match state {
+                Some(state) => std::fs::write(dir.join("sd").join(file), state).unwrap(),
+                None => drop(std::fs::remove_file(dir.join("sd").join(file))),
+            }
+        }
+        let out = attach(&dir, &[]);
+        assert_eq!(stdout(&out), "[server exited]\n");
+        out
+    };
+    let unexpected = |out: &Output| {
+        assert_eq!(out.status.code(), Some(1));
+        let said = stderr(out);
+        let line =
+            "taskman in the background ended unexpectedly: journalctl --user -u taskman says why";
+        assert!(said.contains(line), "{said}");
+    };
 
-    // A crash: systemd starts it again, which attach says, and isn't a success.
-    std::fs::write(dir.join("sd/active"), "active").unwrap();
-    std::fs::write(dir.join("sd/session"), "").unwrap();
-    std::fs::write(dir.join("sd/attach-crash"), "").unwrap();
-    let out = attach(&dir, &[]);
+    // A quit: taskman's end, not an error.
+    let out = ends(None, "dead", None);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stderr(&out), "");
+    // A crash: systemd starts it again after RestartSec.
+    unexpected(&ends(Some("activating"), "auto-restart", None));
+    // Still ending at the first look, then given up on (the start limit).
+    unexpected(&ends(Some("deactivating"), "stop-sigterm", Some("failed")));
+    // Started again by hand (systemctl restart): not a crash, looked past until it gives up.
+    let out = ends(Some("activating"), "start", Some("active"));
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stderr(&out), "");
+}
+
+/// status says why it can't read taskman's own unit, rather than that taskman didn't make it.
+#[test]
+fn status_says_when_the_unit_cant_be_read() {
+    // SAFETY: geteuid reads no memory and can't fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let dir = scratch_dir("status-unreadable");
+    let unit = fake_systemd(&dir);
+    assert!(service(&dir, &["install"]).status.success());
+    let mode = |m| std::fs::set_permissions(&unit, std::os::unix::fs::PermissionsExt::from_mode(m));
+    mode(0o000).unwrap();
+    let out = service(&dir, &["status"]);
+    mode(0o644).unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(stdout(&out), "[server exited]\n");
-    assert!(
-        stderr(&out).contains(
-            "taskman in the background ended unexpectedly: taskman service status says why"
-        ),
-        "{}",
-        stderr(&out)
-    );
+    let said = stderr(&out);
+    assert!(said.contains("couldn't read ") && said.contains("Permission denied"), "{said}");
+    assert!(!said.contains("didn't make"), "{said}");
 }
 
 /// A signal for attach alone goes to its tmux, which detaches, so no client is left drawing over

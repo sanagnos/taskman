@@ -606,21 +606,39 @@ const HEADER: &str = "# Made by taskman service install; taskman service uninsta
 /// there isn't taskman's (the user's own, or a link such as a mask): install and uninstall leave
 /// those alone, before changing anything.
 fn own_unit(file: &Path) -> Result<Option<String>, String> {
-    let not_ours = || {
-        format!(
-            "{} isn't a unit taskman made: rename or remove it, then run this again",
-            crate::store::tilde(file)
-        )
-    };
+    match read_unit(file)? {
+        Unit::None => Ok(None),
+        Unit::Ours(text) => Ok(Some(text)),
+        Unit::NotOurs => Err(not_taskmans(file)),
+    }
+}
+
+fn not_taskmans(file: &Path) -> String {
+    format!(
+        "{} isn't a unit taskman made: rename or remove it, then run this again",
+        crate::store::tilde(file)
+    )
+}
+
+/// What's at a unit's path.
+enum Unit {
+    None,
+    Ours(String),
+    /// A file of someone else's, or not a file (a link, such as a mask).
+    NotOurs,
+}
+
+/// What's at `file`; an error only when it can't be read.
+fn read_unit(file: &Path) -> Result<Unit, String> {
     match std::fs::symlink_metadata(file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Unit::None),
         Err(e) => return Err(format!("couldn't read {}: {e}", crate::store::tilde(file))),
-        Ok(m) if !m.file_type().is_file() => return Err(not_ours()),
+        Ok(m) if !m.file_type().is_file() => return Ok(Unit::NotOurs),
         Ok(_) => {}
     }
     let text = std::fs::read_to_string(file)
         .map_err(|e| format!("couldn't read {}: {e}", crate::store::tilde(file)))?;
-    if text.lines().next() == Some(HEADER) { Ok(Some(text)) } else { Err(not_ours()) }
+    Ok(if text.lines().next() == Some(HEADER) { Unit::Ours(text) } else { Unit::NotOurs })
 }
 
 /// Where taskman's unit is: `file`, in the user manager's config folder, unless systemd loads one
@@ -1002,17 +1020,8 @@ fn another_holds_the_state() -> Option<String> {
 /// whose failure only says it leaves the unit alone, not what to change.
 fn ours(user: &User, shown: &Shown, read_only: bool) -> Result<(), String> {
     let file = unit_file(shown, unit_folder(user)?.join(UNIT));
-    let checked = own_unit(&file).and_then(|own| {
-        no_other_unit(shown, &file)?;
-        match own {
-            Some(_) => Ok(()),
-            None => Err(format!(
-                "systemd runs a taskman.service that taskman didn't make ({}): leaving it alone",
-                crate::store::tilde(Path::new(&shown.fragment))
-            )),
-        }
-    });
-    checked.map_err(|e| {
+    // Only what says the unit isn't taskman's is put as status's; a read error stays what it is.
+    let not_ours = |e: String| {
         if !read_only {
             return e;
         }
@@ -1022,18 +1031,32 @@ fn ours(user: &User, shown: &Shown, read_only: bool) -> Result<(), String> {
             "systemd runs a taskman.service that taskman didn't make ({}): leaving it alone",
             crate::store::tilde(&at)
         )
-    })
+    };
+    let unit = read_unit(&file)?;
+    if matches!(unit, Unit::NotOurs) {
+        return Err(not_ours(not_taskmans(&file)));
+    }
+    no_other_unit(shown, &file).map_err(not_ours)?;
+    match unit {
+        Unit::Ours(_) => Ok(()),
+        Unit::None | Unit::NotOurs => Err(not_ours(format!(
+            "systemd runs a taskman.service that taskman didn't make ({}): leaving it alone",
+            crate::store::tilde(Path::new(&shown.fragment))
+        ))),
+    }
 }
 
 /// Whether the service, whose tmux just ended under `taskman attach`, ended other than by a quit
-/// or a stop: systemd is starting it again, or gave up. Looks for up to 2 seconds, as the
-/// supervisor ends a moment after its tmux.
+/// or a stop: systemd is to start it again after a failure (auto-restart, as `report` reads it),
+/// or gave up. Looks for up to 2 seconds, as the supervisor ends a moment after its tmux; a start
+/// of any other kind (`systemctl restart`) is looked past.
 fn ended_unexpectedly(user: &User) -> bool {
     let until = std::time::Instant::now() + Duration::from_secs(2);
     loop {
-        match show(user).map(|s| s.active) {
-            Ok(a) if a == "activating" || a == "failed" => return true,
-            Ok(a) if a == "active" || a == "deactivating" || a == "reloading" => {}
+        let Ok(shown) = show(user) else { return false };
+        match (shown.active.as_str(), shown.sub.as_str()) {
+            ("activating", "auto-restart" | "auto-restart-queued") | ("failed", _) => return true,
+            ("active" | "activating" | "deactivating" | "reloading" | "refreshing", _) => {}
             _ => return false,
         }
         if std::time::Instant::now() > until {
@@ -1100,8 +1123,8 @@ fn attach_now() -> Result<i32, String> {
     if code != 0 && tmux_out(&["has-session", "-t", SESSION]).is_none() {
         if err.trim().is_empty() {
             if ended_unexpectedly(&user) {
-                return Err("taskman in the background ended unexpectedly: taskman service \
-                            status says why"
+                return Err("taskman in the background ended unexpectedly: journalctl --user -u \
+                            taskman says why"
                     .into());
             }
             return Ok(0);
