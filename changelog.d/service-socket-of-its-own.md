@@ -1,0 +1,1 @@
+- The background service no longer starts if a tmux server it didn't start is already running on the socket its own would use (`tmux-UID/taskman` in `TMUX_TMPDIR` or /tmp): it leaves that server alone, and the journal says how to stop it. A server the service started and left behind when it was killed is still stopped at its next start.

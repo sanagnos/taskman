@@ -345,11 +345,9 @@ fn uninstall_unloads_and_removes_the_agent() {
     let said = stdout(&out);
     assert!(said.contains("Removed the taskman service."), "{said}");
     assert!(said.contains("Its log stays at ~/Library/Logs/taskman/service.log."), "{said}");
-    // Then a look for a tmux server a killed supervisor left.
-    assert_eq!(
-        acts(&dir),
-        [format!("launchctl bootout gui/UID/{LABEL}"), "tmux -L taskman list-sessions".into()]
-    );
+    // No tmux server recorded (`service-socket`), so none looked for: one on another socket may
+    // be someone else's.
+    assert_eq!(acts(&dir), [format!("launchctl bootout gui/UID/{LABEL}")]);
     assert!(!agent_file(&dir).exists());
     assert!(!state_file(&dir, "service-starts").exists());
     assert!(!state_file(&dir, "service-stopped").exists());
@@ -367,10 +365,14 @@ fn uninstall_with_nobody_logged_in_removes_the_file() {
         std::fs::remove_file(dir.join("ld").join(gone)).unwrap();
     }
     std::fs::write(dir.join("ld/nogui"), "").unwrap();
+    // A server its supervisor, killed, left running: stopped by the socket it recorded.
+    let sock = dir.join("left.sock");
+    let _left = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::fs::write(state_file(&dir, "service-socket"), sock.to_str().unwrap()).unwrap();
     let out = service(&dir, &["uninstall"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!agent_file(&dir).exists());
-    assert_eq!(acts(&dir), ["tmux -L taskman list-sessions"]);
+    assert_eq!(acts(&dir), [format!("tmux -S {} kill-server", sock.display())]);
 }
 
 #[test]

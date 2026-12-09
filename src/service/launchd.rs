@@ -611,9 +611,10 @@ impl Installation for InstalledAgent {
             }
             unload().map_err(|e| format!("couldn't stop the taskman service: {e}"))?;
         }
-        // A tmux server its supervisor didn't stop, killed before it could.
-        if tmux_out(&["list-sessions"]).is_some() && !service_taskman_holds_the_state() {
-            let _ = tmux_out(&["kill-server"]);
+        // A tmux server its supervisor didn't stop, killed before it could: by the socket it
+        // recorded, as this shell's TMUX_TMPDIR may not be the one the service started with.
+        if !service_taskman_holds_the_state() {
+            super::stop_recorded();
         }
         std::fs::remove_file(&self.file)
             .map_err(|e| format!("couldn't remove {}: {e}", crate::store::tilde(&self.file)))?;

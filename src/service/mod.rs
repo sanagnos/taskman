@@ -604,7 +604,6 @@ fn attach_now() -> Result<i32, String> {
     let manager = manager();
     manager.here()?;
     tmux_ok()?;
-    tmux_tmpdir_there()?;
     let service = manager.found()?;
     if std::env::var("TMUX").is_ok_and(|t| !t.is_empty()) {
         return Err("this terminal is in tmux already: detach from it first, or nest the \
@@ -730,37 +729,73 @@ fn elsewhere() -> Result<(), String> {
     Ok(())
 }
 
-/// Fails when `TMUX_TMPDIR` is set to a folder that isn't there: tmux would use /tmp instead,
-/// without a word, and `-L taskman` could reach a tmux server other than the service's, one a
-/// `kill-server` would end.
-fn tmux_tmpdir_there() -> Result<(), String> {
-    let value = std::env::var_os("TMUX_TMPDIR");
-    tmpdir_missing(value.as_deref(), Path::is_dir).map_or(Ok(()), Err)
-}
-
-/// What's wrong with `TMUX_TMPDIR` set to `value`, `is_dir` telling whether a folder is there; an
-/// empty one is unset, as tmux takes it.
-fn tmpdir_missing(
-    value: Option<&std::ffi::OsStr>,
-    is_dir: impl Fn(&Path) -> bool,
-) -> Option<String> {
-    let dir = Path::new(value.filter(|v| !v.is_empty())?);
-    (!is_dir(dir)).then(|| {
-        format!(
-            "TMUX_TMPDIR is {}, which isn't a folder, so tmux would use /tmp instead: make the \
-             folder, or change TMUX_TMPDIR where it's set",
-            crate::resume::quote(&dir.display().to_string())
-        )
-    })
-}
-
-/// Where this shell's tmux looks for the service's server: `TMUX_TMPDIR` or /tmp, then
-/// `tmux-UID/taskman`, as tmux finds a socket named with `-L`.
+/// Where this process's tmux puts the service's socket, `-L taskman`, as tmux (from 3.2) finds
+/// it: in `TMUX_TMPDIR` when its real path can be had, else in /tmp's, without a word; then
+/// `tmux-UID/taskman`. /tmp is `TASKMAN_TEST_TMUX_TMP` in tests, which mustn't look in the
+/// developer's own.
 fn socket_here() -> PathBuf {
+    let tmp =
+        test_var("TASKMAN_TEST_TMUX_TMP").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
     let dir = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty());
-    let dir = dir.map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    let dir = dir
+        .and_then(|d| std::fs::canonicalize(d).ok())
+        .unwrap_or_else(|| std::fs::canonicalize(&tmp).unwrap_or(tmp));
     // SAFETY: getuid reads no memory and can't fail.
     dir.join(format!("tmux-{}", unsafe { libc::getuid() })).join(SOCKET)
+}
+
+/// The file in the state folder that names the socket of the tmux server the service started,
+/// written once the supervisor has checked it's there (`started`): what a supervisor stops when
+/// one that was killed left the server, and the only one, as a server on another socket may be
+/// someone else's.
+const SOCKET_FILE: &str = "service-socket";
+
+/// The socket the service's tmux server was started on, as recorded (`SOCKET_FILE`).
+fn recorded_socket() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let said = std::fs::read(crate::store::state_dir().join(SOCKET_FILE)).ok()?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&said))).filter(|p| p.is_absolute())
+}
+
+/// Records `socket` as the service's tmux server's (`SOCKET_FILE`), replacing the file whole.
+fn record_socket(socket: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let file = crate::store::state_dir().join(SOCKET_FILE);
+    let part = file.with_extension("part");
+    std::fs::create_dir_all(crate::store::state_dir())
+        .and_then(|()| std::fs::write(&part, socket.as_os_str().as_bytes()))
+        .and_then(|()| std::fs::rename(&part, &file))
+        .map_err(|e| format!("couldn't note the tmux server's socket in {}: {e}", file.display()))
+}
+
+fn forget_socket() {
+    let _ = std::fs::remove_file(crate::store::state_dir().join(SOCKET_FILE));
+}
+
+/// Whether a server listens on the socket at `path`: it takes a connection. One whose server
+/// has gone refuses it.
+fn listening(path: &Path) -> bool {
+    is_socket(path) && std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// Stops the tmux server on the recorded socket (`SOCKET_FILE`), if one listens there: what a
+/// supervisor that was killed left. Nothing else, as a server on another socket may be someone
+/// else's. A record whose server has gone is forgotten. Whether it stopped one.
+fn stop_recorded() -> bool {
+    let Some(socket) = recorded_socket() else { return false };
+    if !listening(&socket) {
+        forget_socket();
+        return false;
+    }
+    let _ = tmux_out_on(Some(&socket), &["kill-server"]);
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while listening(&socket) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !listening(&socket) {
+        forget_socket();
+    }
+    true
 }
 
 /// The `TMUX_TMPDIR` that puts the service's socket at `socket`: two folders up.
@@ -832,26 +867,66 @@ struct Watched {
     pid: i32,
     /// What it was when the supervisor first looked.
     first: process::Read<process::Started>,
+    /// On Linux, the process itself (a pidfd), which a signal reaches whatever has its pid since.
+    #[cfg(target_os = "linux")]
+    fd: Option<std::os::fd::OwnedFd>,
 }
 
 impl Watched {
     fn new(pid: i32) -> Self {
-        Self { pid, first: process::started(pid) }
+        let first = process::started(pid);
+        #[cfg(target_os = "linux")]
+        {
+            // Taken after the first look and checked against it, so it's the process looked at.
+            let fd = pidfd::open(pid).filter(|_| still_it(&first, &process::started(pid)));
+            Self { pid, first, fd }
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self { pid, first }
     }
 
     fn ended(&self) -> bool {
         has_ended(&self.first, &process::started(self.pid))
     }
 
-    /// Whether the pid is surely still this process, so a signal to it reaches no other.
+    /// Whether the pid is still this process, by its start time.
     fn still_it(&self) -> bool {
         still_it(&self.first, &process::started(self.pid))
     }
 
-    /// Sends it `signal` if it's surely still this process; whether it was sent.
+    /// Sends it `signal`; whether it was sent. On Linux through its pidfd, which reaches only
+    /// it; elsewhere by its pid, only while its start time shows it's still this process
+    /// (`still_it`), checked just before.
     fn signal(&self, signal: libc::c_int) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = &self.fd {
+            return pidfd::signal(fd, signal);
+        }
         // SAFETY: kill sends a signal and touches no memory; the pid is above 0 (checked as read).
         self.still_it() && unsafe { libc::kill(self.pid, signal) } == 0
+    }
+}
+
+/// pidfds: a process itself, rather than a pid another process may have since.
+#[cfg(target_os = "linux")]
+mod pidfd {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    pub fn open(pid: i32) -> Option<OwnedFd> {
+        // SAFETY: pidfd_open takes a pid and flags, reads no memory, and returns a new descriptor
+        // or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        let fd = i32::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+        // SAFETY: a descriptor pidfd_open just made, owned by nothing else.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub fn signal(fd: &OwnedFd, signal: libc::c_int) -> bool {
+        let info = std::ptr::null::<libc::siginfo_t>();
+        // SAFETY: pidfd_send_signal reads the descriptor; `info` is null, so it reads no memory.
+        unsafe {
+            libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, info, 0u32) == 0
+        }
     }
 }
 
@@ -1020,12 +1095,17 @@ static SERVER_SOCKET: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// `tmux` with `args`, found on the supervisor's PATH in the supervisor: on the server it started
 /// (`SERVER_SOCKET`), else on `-L SOCKET`.
 fn tmux(args: &[&str]) -> Command {
+    tmux_on(SERVER_SOCKET.get().map(PathBuf::as_path), args)
+}
+
+/// `tmux` for the server on `socket`, by its path; with none, `-L taskman`.
+fn tmux_on(socket: Option<&Path>, args: &[&str]) -> Command {
     let mut cmd = Command::new("tmux");
     if let Some(path) = SUPERVISOR_PATH.get() {
         // A PATH set on the command is where the command is looked for too.
         cmd.env("PATH", path);
     }
-    match SERVER_SOCKET.get() {
+    match socket {
         Some(socket) => cmd.arg("-S").arg(socket),
         None => cmd.args(["-L", SOCKET]),
     };
@@ -1035,7 +1115,12 @@ fn tmux(args: &[&str]) -> Command {
 
 /// Runs `tmux` with `args`, its output when it succeeds.
 fn tmux_out(args: &[&str]) -> Option<String> {
-    let out = proc::run(&mut tmux(args), CALL).ok()?;
+    tmux_out_on(SERVER_SOCKET.get().map(PathBuf::as_path), args)
+}
+
+/// `tmux_out` for the server on `socket` (`tmux_on`).
+fn tmux_out_on(socket: Option<&Path>, args: &[&str]) -> Option<String> {
+    let out = proc::run(&mut tmux_on(socket, args), CALL).ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -1107,7 +1192,11 @@ fn keep_the_socket(server: Watched, socket: PathBuf) {
             } else if server.ended() {
                 break;
             } else {
-                left_alone(&server)
+                format!(
+                    "tmux's socket was removed, and taskman couldn't tell whether pid {} is still \
+                     the tmux server: not making it again",
+                    server.pid
+                )
             };
             if said.as_deref() != Some(says.as_str()) {
                 eprintln!("taskman service: {says}");
@@ -1153,11 +1242,11 @@ pub fn supervise(args: &[String]) -> i32 {
         && let Err(why) = count_start(crate::util::now())
     {
         eprintln!("taskman service: {why}; taskman attach starts it again");
-        // What a supervisor that was killed left, which nothing would stop now. Not with a
-        // TMUX_TMPDIR that isn't there, where the server tmux reached would be another.
-        if tmux_tmpdir_there().is_ok() && tmux_out(&["list-sessions"]).is_some() {
-            eprintln!("taskman service: stopping the tmux server a killed supervisor left");
-            let _ = tmux_out(&["kill-server"]);
+        // What a supervisor that was killed left, which nothing would stop now: by the socket it
+        // recorded, as this process has launchd's environment, not the login shell's whose
+        // TMUX_TMPDIR the server was started with.
+        if stop_recorded() {
+            eprintln!("taskman service: stopped the tmux server a killed supervisor left");
         }
         let _ = Stop::GaveUp(why).keep();
         return 0;
@@ -1246,8 +1335,6 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
             Arg::Word(w) => return Err(format!("unknown argument {w}")),
         }
     }
-    // Before any tmux: otherwise it could reach, and stop, a tmux server that isn't the service's.
-    tmux_tmpdir_there()?;
     // Before anything else, so a stop that comes while it starts isn't lost.
     let (tx, rx) = std::sync::mpsc::channel();
     let signals = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
@@ -1267,16 +1354,38 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     let path = merged_path(recorded.as_deref().unwrap_or(""), &login);
 
     // What a supervisor that was killed left: its tmux server, or its taskman still quitting after
-    // systemd killed the server. Either would hold the state folder.
-    // Any server on the socket, whatever its sessions: one a tmux.conf made a session in, say.
-    let leftover = tmux_out(&["list-sessions"]).is_some();
+    // systemd killed the server. Either would hold the state folder. The server only by the socket
+    // it recorded: a server elsewhere may be someone else's.
+    let leftover = stop_recorded();
     if leftover {
         eprintln!(
-            "taskman service: a tmux server from before (the service was killed) is still \
-                   running: stopping it"
+            "taskman service: a tmux server from before (the service was killed) was still \
+             running: stopped it"
         );
-        let _ = tmux_out(&["kill-server"]);
     }
+    // A server on the socket the service's would have that isn't the one recorded isn't the
+    // service's: left alone, and the service doesn't start, as its tmux would join that server.
+    let socket = socket_here();
+    if listening(&socket) {
+        let socket = crate::resume::quote(&socket.display().to_string());
+        return Err(format!(
+            "another tmux server is running on {socket}, the socket the service's tmux would \
+             use, and the service leaves it alone. If it's the service's from before an update, \
+             stop it with: tmux -S {socket} kill-server; else give the service a folder of its \
+             own with TMUX_TMPDIR in your profile"
+        ));
+    }
+    // Every call names the server by this path, its start included: what tmux prints of it may
+    // not be the path (it writes some characters as escapes, or `_` without a UTF-8 locale), and
+    // `taskman attach`'s `-L taskman` finds it there, as tmux reckons the same. `-S` doesn't make
+    // the folder, which `-L` does: made here as tmux makes it, and refused as tmux refuses it.
+    let folder = socket.parent().ok_or("tmux's socket has no folder")?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder);
+    }
+    tmux_would_use(folder)?;
+    let _ = SERVER_SOCKET.set(socket.clone());
     if leftover || service_taskman_holds_the_state() {
         let until = std::time::Instant::now() + Duration::from_secs(40);
         while crate::store::locked() && std::time::Instant::now() < until {
@@ -1296,6 +1405,8 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     // Off before the session, whatever the user's tmux.conf says: on, the detached session, or the
     // server, would end at once. The server is the service's own, so nothing of the user's changes.
     let mut set_bus = vec![
+        // What it prints in UTF-8, whatever the locale: the pids, at least, are read as written.
+        "-u",
         "start-server",
         ";",
         "set-option",
@@ -1358,28 +1469,24 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         // way to start the server.
         .env(SERVICE_VAR, std::process::id().to_string());
     let out = proc::run(&mut start, CALL).map_err(|e| format!("couldn't run tmux: {e}"))?;
-    let Some((pid, server, socket)) = started(&out.stdout) else {
+    let Some((pid, server)) = started(&out.stdout) else {
         return Err(didnt_start(&out.stdout, &out.stderr));
     };
     // A pid of 0 or less would name a group of processes to the signals sent to these.
     if pid <= 0 || server <= 0 {
         return Err(format!("tmux gave pids that name no process: {pid} {server}"));
     }
-    // What tmux printed isn't always the path: it writes characters other than plain ASCII as
-    // escapes (3.4) or `_` (without a UTF-8 locale, which a service may not have). Every later
-    // call names the server by this path, so a server it doesn't reach is ended now, by its pid.
-    let Some(socket) = socket.clone().filter(|s| is_socket(s)) else {
+    // A server no later call would reach, or someone else's socket: ended now, by its pid.
+    if let Err(why) = socket_is_ours(&socket) {
         end_server(&Watched::new(server));
-        let printed = socket.map(|s| s.display().to_string()).unwrap_or_default();
-        return Err(format!(
-            "tmux said its socket is {}, but there's none there (tmux changes characters other \
-             than plain ASCII in what it prints): give TMUX_TMPDIR a path in plain ASCII in your \
-             profile",
-            crate::resume::quote(&printed)
-        ));
-    };
-    let _ = SERVER_SOCKET.set(socket.clone());
+        return Err(why);
+    }
+    if let Err(e) = record_socket(&socket) {
+        eprintln!("taskman service: {e}");
+    }
     let taskman = Watched::new(pid);
+    // Its own, for the signals: `taskman` goes to the thread that watches it.
+    let asked = Watched::new(pid);
     keep_the_socket(Watched::new(server), socket);
     // For a forced stop, maybe hours from now: by then its pid may be another process's.
     let server = Watched::new(server);
@@ -1411,8 +1518,7 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
                             "taskman service: taskman is still quitting after {}s: asking it again",
                             again.as_secs()
                         );
-                        // SAFETY: kill sends a signal and touches no memory.
-                        unsafe { libc::kill(pid, libc::SIGTERM) };
+                        asked.signal(libc::SIGTERM);
                         continue;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -1431,8 +1537,7 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
             Some(Heard::Stop(at)) => {
                 // A second signal is a second SIGTERM for taskman too.
                 stopping.get_or_insert(at);
-                // SAFETY: kill sends a signal and touches no memory.
-                unsafe { libc::kill(pid, libc::SIGTERM) };
+                asked.signal(libc::SIGTERM);
             }
             Some(Heard::Ended) | None => break,
         }
@@ -1488,7 +1593,9 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         // A server its socket no longer reaches (removed less than `SOCKET_WATCH` before, or in a
         // folder that isn't the user's alone, so not made again): ended by its pid, as a forced
         // stop does; given a moment to end first when the kill-server reached it.
-        if tmux_out(&["kill-server"]).is_some() {
+        // Bounded: the server may be what's stuck, and it's ended by its pid next anyway.
+        let killed = proc::run(&mut tmux(&["kill-server"]), Duration::from_secs(5));
+        if killed.is_ok_and(|o| o.status.success()) {
             let until = std::time::Instant::now() + Duration::from_secs(1);
             while !server.ended() && std::time::Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(50));
@@ -1496,27 +1603,64 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         }
         end_server(&server);
     }
+    if server.ended() {
+        forget_socket();
+    }
     Ok(if stopping { 0 } else { status })
 }
 
-/// What the session's start has tmux print: a marker, taskman's pid, the server's and its socket.
-/// The marker tells the line from what a hook in the user's tmux.conf prints, before it
-/// (`after-set-option`) or after it (`after-new-session`).
-const STARTED_FORMAT: &str = "taskman-started #{pane_pid} #{pid} #{socket_path}";
+/// What the session's start has tmux print: a marker, taskman's pid and the server's. The marker
+/// tells the line from what a hook in the user's tmux.conf prints, before it (`after-set-option`)
+/// or after it (`after-new-session`).
+const STARTED_FORMAT: &str = "taskman-started #{pane_pid} #{pid}";
 
 /// What `new-session -P -F STARTED_FORMAT` printed, from the first line that has the marker:
-/// taskman's pid, the server's, and its socket's path as printed, which may hold spaces. The path
-/// is `None` when it isn't one; the pids are there whenever the line is, so a server that
-/// started can be ended.
-fn started(said: &[u8]) -> Option<(i32, i32, Option<PathBuf>)> {
-    use std::os::unix::ffi::OsStrExt;
+/// taskman's pid and the server's.
+fn started(said: &[u8]) -> Option<(i32, i32)> {
     let line = said.split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"taskman-started "))?;
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let mut parts = line.splitn(3, |&b| b == b' ');
-    let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse().ok();
-    let (pid, server) = (number()?, number()?);
-    let socket = parts.next().filter(|s| s.starts_with(b"/"));
-    Some((pid, server, socket.map(|s| PathBuf::from(std::ffi::OsStr::from_bytes(s)))))
+    let line = std::str::from_utf8(line).ok()?.trim_end();
+    let (pid, server) = line.split_once(' ')?;
+    Some((pid.parse().ok()?, server.parse().ok()?))
+}
+
+/// Fails, saying why, unless tmux would use `folder` for its socket: a folder (not a link) of this
+/// user's that others outside its group can't use, which is what tmux asks of one before it
+/// listens there with `-L`.
+fn tmux_would_use(folder: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let at = || crate::resume::quote(&folder.display().to_string());
+    let meta = folder
+        .symlink_metadata()
+        .map_err(|e| format!("couldn't make tmux's socket folder {}: {e}", at()))?;
+    // SAFETY: getuid reads no memory and can't fail.
+    let me = unsafe { libc::getuid() };
+    if !meta.is_dir() || meta.uid() != me || meta.mode() & 0o007 != 0 {
+        return Err(format!(
+            "tmux's socket folder {} isn't a folder of yours that others can't use, which tmux \
+             needs: remove it, or give the service a folder of its own with TMUX_TMPDIR in your \
+             profile",
+            at()
+        ));
+    }
+    Ok(())
+}
+
+/// Fails, saying why, unless the tmux server's socket is at `socket`, this user's, in a folder
+/// tmux would use (`tmux_would_use`).
+fn socket_is_ours(socket: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let at = crate::resume::quote(&socket.display().to_string());
+    let meta = socket
+        .symlink_metadata()
+        .map_err(|e| format!("tmux started, but its socket isn't at {at}: {e}"))?;
+    if !meta.file_type().is_socket() {
+        return Err(format!("tmux started, but {at} isn't a socket"));
+    }
+    // SAFETY: getuid reads no memory and can't fail.
+    if meta.uid() != unsafe { libc::getuid() } {
+        return Err(format!("tmux started, but its socket {at} is another user's"));
+    }
+    tmux_would_use(socket.parent().ok_or("tmux's socket has no folder")?)
 }
 
 /// Whether `path` is a socket (not a link to one).
@@ -1528,17 +1672,21 @@ fn is_socket(path: &Path) -> bool {
 /// What the supervisor says when tmux printed no line it can read as the session's start: what
 /// tmux said, and the start of what it printed, the parts that are there.
 fn didnt_start(printed: &[u8], err: &[u8]) -> String {
+    let cut = |text: &[u8]| {
+        let text = String::from_utf8_lossy(text);
+        let text = text.trim();
+        let cut: String = text.chars().take(200).collect();
+        let more = if cut.len() < text.len() { "…" } else { "" };
+        format!("{cut}{more}")
+    };
     let mut says = "tmux didn't start taskman".to_string();
-    let err = String::from_utf8_lossy(err);
-    if !err.trim().is_empty() {
-        says += &format!(": {}", err.trim());
+    let err = cut(err);
+    if !err.is_empty() {
+        says += &format!(": {err}");
     }
-    let printed = String::from_utf8_lossy(printed);
-    let printed = printed.trim();
+    let printed = cut(printed);
     if !printed.is_empty() {
-        let cut: String = printed.chars().take(200).collect();
-        let more = if cut.len() < printed.len() { "…" } else { "" };
-        says += &format!(" (it printed {cut:?}{more})");
+        says += &format!(" (it printed {printed:?})");
     }
     says
 }
@@ -1698,30 +1846,14 @@ mod tests {
     }
 
     #[test]
-    fn a_tmux_tmpdir_that_isnt_there_is_refused() {
-        use std::ffi::OsStr;
-        let there = |p: &Path| p == Path::new("/run/tmux");
-        assert_eq!(tmpdir_missing(None, there), None);
-        assert_eq!(tmpdir_missing(Some(OsStr::new("")), there), None, "empty is unset");
-        assert_eq!(tmpdir_missing(Some(OsStr::new("/run/tmux")), there), None);
-        let said = tmpdir_missing(Some(OsStr::new("/run/gone")), there).unwrap();
-        assert!(said.starts_with("TMUX_TMPDIR is /run/gone, which isn't a folder"), "{said}");
-    }
-
-    #[test]
     fn reads_what_tmux_started() {
-        let socket = Some(PathBuf::from("/tmp/my dir/tmux-1000/taskman"));
-        let line = b"taskman-started 12 34 /tmp/my dir/tmux-1000/taskman\n";
-        assert_eq!(started(line), Some((12, 34, socket)));
+        assert_eq!(started(b"taskman-started 12 34\n"), Some((12, 34)));
         // Hooks' lines before it and after it.
-        let hooked = Some((12, 34, Some(PathBuf::from("/s"))));
-        assert_eq!(started(b"set\n12 34 /x\ntaskman-started 12 34 /s\nmade\n"), hooked);
-        assert_eq!(started(b"taskman-started 12 34 /s\r\n"), hooked);
-        // Its pids without a path, for the server to be ended.
-        assert_eq!(started(b"taskman-started 12 34\n"), Some((12, 34, None)));
-        assert_eq!(started(b"taskman-started 12 34 taskman\n"), Some((12, 34, None)));
-        assert_eq!(started(b"12 34 /tmp/s\n"), None, "no marker");
-        assert_eq!(started(b"taskman-started x 34 /tmp/s\n"), None);
+        assert_eq!(started(b"set\n56 78\ntaskman-started 12 34\nmade\n"), Some((12, 34)));
+        assert_eq!(started(b"taskman-started 12 34\r\n"), Some((12, 34)));
+        assert_eq!(started(b"12 34\n"), None, "no marker");
+        assert_eq!(started(b"taskman-started x 34\n"), None);
+        assert_eq!(started(b"taskman-started 12\n"), None);
         assert_eq!(started(b""), None);
     }
 
@@ -1734,7 +1866,9 @@ mod tests {
             "tmux didn't start taskman (it printed \"hook said\")"
         );
         let long = didnt_start("é".repeat(300).as_bytes(), b"");
-        assert!(long.ends_with("\"…)") && long.matches('é').count() == 200, "{long}");
+        assert!(long.ends_with("…\")") && long.matches('é').count() == 200, "{long}");
+        let long = didnt_start(b"", "é".repeat(300).as_bytes());
+        assert!(long.ends_with('…') && long.matches('é').count() == 200, "{long}");
     }
 
     #[test]
@@ -1831,8 +1965,12 @@ mod tests {
         let mut child = Reaped(std::process::Command::new("sleep").arg("30").spawn().unwrap());
         let pid = i32::try_from(child.0.id()).unwrap();
         // The server it was watching started at another time: the pid is another process's now.
-        let server =
-            Watched { pid, first: process::Read::Got(process::Started::at("another start")) };
+        let server = Watched {
+            pid,
+            first: process::Read::Got(process::Started::at("another start")),
+            #[cfg(target_os = "linux")]
+            fd: None,
+        };
         let started = std::time::Instant::now();
         end_server(&server);
         assert!(started.elapsed() < Duration::from_millis(500));
