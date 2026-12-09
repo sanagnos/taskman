@@ -97,7 +97,7 @@ Seed `$S/state/taskman/tickets.json` and `$S/config.json` to set up a scenario. 
 ## Repository conventions
 
 - The crate is `taskman-app` (`taskman` is taken on crates.io); the binary is still `taskman`. It isn't on crates.io yet: the `vt100` fork in `[patch.crates-io]` can't be published as a dependency, so `cargo install` takes `--git`.
-- The repository's owner and name live in two places only: Cargo.toml's `repository` (the code reads `CARGO_PKG_REPOSITORY`) and `repo=` in `scripts/install.sh`. Docs spell the URL out, so a rename is a find-and-replace.
+- The repository's owner and name live in two places only: Cargo.toml's `repository` (the code reads `CARGO_PKG_REPOSITORY`) and `repo=` in `scripts/install.sh`. Docs spell the URL out, so a rename is a find-and-replace. The one exception is the macOS service's LaunchAgent label (`launchd::LABEL`, `io.github.sanagnos.taskman`), which spells them out on purpose: keep it as it is on a rename, or the agents already installed would be left behind, unseen by uninstall.
 - Commit messages: a summary line, then what changed and why.
 - Agent instructions live in this file only, so Claude Code and Codex get the same ones: `CLAUDE.md` is just an import of it, since Claude Code stops reading `AGENTS.md` on its own when a `CLAUDE.md` or `CLAUDE.local.md` exists. Don't put instructions in `CLAUDE.md`, or Codex won't see them.
 - Maintainers keep notes for their own checkouts in `CLAUDE.local.md`, which is gitignored.

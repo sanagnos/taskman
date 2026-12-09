@@ -29,6 +29,7 @@ mod markdown;
 mod net;
 mod notify;
 mod proc;
+mod process;
 mod proctree;
 #[cfg(test)]
 mod replay;
@@ -566,6 +567,14 @@ fn taskman() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
+    // tests/service.rs: a service's taskman that doesn't quit on a stop, which the supervisor
+    // bounds. Debug builds only. After every handler for these is registered (`Tty::open` too).
+    if pane && service::test_var("TASKMAN_TEST_PANE_IGNORES_STOPS").is_some() {
+        for sig in [SIGTERM, SIGHUP, SIGINT] {
+            // SAFETY: SIG_IGN needs no handler; it replaces the ones registered above.
+            unsafe { libc::signal(sig, libc::SIG_IGN) };
+        }
+    }
     let mut app = app::App::new(&exe, saved, config, wake);
     app.say_odd_limits();
     if before == add::Before::Crashed {

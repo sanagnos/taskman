@@ -20,14 +20,14 @@ It installs into `~/.local/bin`, checking every download against the release's c
 cargo install --locked --git https://github.com/sanagnos/taskman
 ```
 
-Prebuilt binaries cover macOS and Linux on x86_64 and arm64, WSL included ([Platforms](docs/guide.md#platforms)); elsewhere, build from source. The [guide](docs/guide.md#install) has other ways to install, and `taskman uninstall` removes it. On a Linux server you ssh into, `taskman service install` keeps it running in the background, from boot, in tmux (3.2 or newer), and `taskman attach` attaches to it ([guide](docs/guide.md#on-a-server-in-the-background-taskman-service)).
+Prebuilt binaries cover macOS and Linux on x86_64 and arm64, WSL included ([Platforms](docs/guide.md#platforms)); elsewhere, build from source. The [guide](docs/guide.md#install) has other ways to install, and `taskman uninstall` removes it. On a Linux server you ssh into, `taskman service install` keeps it running in the background, from boot, in tmux (3.2 or newer), and `taskman attach` attaches to it; on a Mac, it runs so while you're logged in ([guide](docs/guide.md#on-a-server-in-the-background-taskman-service)).
 
 ## Requirements
 
 - **Claude Code**, installed and logged in (`claude` on your PATH), and **git**.
 - Optional: the **GitHub CLI** (`gh`, logged in) for the PR panel, and **Codex** (`codex`) to run some sessions in Codex instead.
 - Optional: your tracker's **GitHub integration**, to move tickets on their own as their PRs open and merge, and its **Claude Code plugin** (an MCP server in Codex) for sessions to comment on or move tickets themselves. taskman reads tickets without either.
-- Optional: **systemd** and **tmux** 3.2 or newer, on Linux, to run taskman in the background with `taskman service`.
+- Optional: **tmux** 3.2 or newer, with **systemd** on Linux, to run taskman in the background with `taskman service`.
 - A wide terminal: about 150 columns gives the session room beside the panels. It works down to 80x24, where the sidebar folds and the panels hide. On Windows, use Windows Terminal with WSL.
 
 ## Quick start

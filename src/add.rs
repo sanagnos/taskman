@@ -465,13 +465,10 @@ fn hostname() -> Option<String> {
     .clone()
 }
 
-/// Whether process `pid` exists: `kill(pid, 0)` finds it, ours or another user's (EPERM).
+/// Whether process `pid` exists (`process::alive`).
 fn pid_alive(pid: u32) -> bool {
-    // 0 and what doesn't fit a pid_t would name a group of processes, not one.
-    let Some(pid) = i32::try_from(pid).ok().filter(|&p| p > 0) else { return false };
-    // SAFETY: signal 0 only checks that the process exists; nothing is sent, no memory is involved.
-    let found = unsafe { libc::kill(pid, 0) } == 0;
-    found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    // What doesn't fit a pid_t would name a group of processes, not one.
+    i32::try_from(pid).is_ok_and(crate::process::alive)
 }
 
 /// The TUI is quitting: commands from now on queue without waiting.

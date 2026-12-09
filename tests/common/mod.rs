@@ -53,7 +53,7 @@ pub fn taskman(dir: &Path) -> Command {
         .env("TASKMAN_CONFIG", dir.join("config.json"))
         .env("TASKMAN_NO_AUTOUPDATE", "1")
         // Not inside a background service the tests themselves run in, and not looking for one in
-        // the developer's own home (`service::inside_the_service`, `service::usual_unit`).
+        // the developer's own home (`Systemd::runs_this_process`, `systemd::usual_unit`).
         .env("TASKMAN_TEST_CGROUP", "/dev/null")
         .env("TASKMAN_TEST_PASSWD_HOME", &home)
         .env("HOME", &home)
