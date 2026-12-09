@@ -614,6 +614,81 @@ fn a_tmux_conf_ending_detached_sessions_doesnt_end_the_service() {
     assert_eq!(code, Some(0), "{err}");
 }
 
+/// Every SGR in `raw` that sets one of the first 8 colours in the short form (`30`-`37`,
+/// `40`-`47`), which a terminal showing bold in bright colours brightens.
+fn short_colours(raw: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (i, w) in raw.windows(3).enumerate() {
+        if w[..2] != *b"\x1b[" {
+            continue;
+        }
+        let params: Vec<u8> =
+            raw[i + 2..].iter().copied().take_while(|b| b.is_ascii_digit() || *b == b';').collect();
+        if raw.get(i + 2 + params.len()) != Some(&b'm') {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&params).into_owned();
+        // After 38 or 48, a 5 and the colour's number, which aren't SGRs of their own.
+        let mut parts = text.split(';');
+        while let Some(p) = parts.next() {
+            match p {
+                "38" | "48" => {
+                    let _ = (parts.next(), parts.next());
+                }
+                _ if p.len() == 2
+                    && (p.starts_with('3') || p.starts_with('4'))
+                    && p.as_bytes()[1] < b'8' =>
+                {
+                    found.push(text.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_services_tmux_sends_colours_as_taskman_wrote_them() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-colours");
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    // The user's own overrides come first; the service's last, so they win.
+    std::fs::write(dir.join("home/.tmux.conf"), "set -g terminal-overrides ',*:Tc'\n").unwrap();
+    // A ticket, whose selected card's name is cyan and bold; its session a stub.
+    common::project(&dir, &["ENG-1"]);
+    let stub = common::stub_session(&dir);
+    let (child, _server) =
+        supervisor_with(&dir, &[], &[("TASKMAN_CLAUDE", stub.to_str().unwrap())]);
+    drawn(&dir, &child);
+    let overrides = tmux(&dir).args(["show-options", "-g", "terminal-overrides"]).output();
+    let overrides = stdout(&overrides.unwrap());
+    let last = overrides.lines().last().unwrap_or_default();
+    assert!(last.contains("setaf=\\\\E[38;5;%p1%dm:setab=\\\\E[48;5;%p1%dm"), "{overrides}");
+
+    // A terminal attached to it gets taskman's colours as taskman writes them, `38;5;N`: the
+    // selected card's name and the footer's badge in a basic colour, bold, the status line too.
+    let mut cmd = tmux(&dir);
+    cmd.args(["attach-session", "-t", "taskman"]);
+    let raw = {
+        // A Tui removes the scratch folder as it's dropped: here, before the supervisor ends.
+        let mut tui = Tui::start("the_services_tmux_sends_colours", &dir, cmd, LIMIT);
+        tui.wait_text("stub ready for ENG-1");
+        let raw = tui.with(|t| t.raw.clone());
+        tui.send(b"\x02d");
+        tui.wait_exit();
+        raw
+    };
+    assert!(common::contains(&raw, b"\x1b[38;5;6m"), "no cyan in 38;5;6 form");
+    assert_eq!(short_colours(&raw), Vec::<String>::new());
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+}
+
 #[test]
 fn a_crash_ends_it_as_a_failure() {
     if !tmux_here() {

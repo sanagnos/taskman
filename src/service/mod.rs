@@ -147,6 +147,16 @@ const MANAGER_ENV: &[&str] = &[
 /// leaves the pane where it is; the pane gets the real address back (`set-environment`).
 const NO_BUS: &str = "unix:path=/dev/null";
 
+/// Has the service's tmux send colours on as taskman wrote them, `38;5;N`, rather than in the
+/// form terminfo's `setaf` gives: `30`-`37` for the first 8 and `90`-`97` for the next 8. tmux
+/// keeps only the colour and re-sends it, and a terminal that shows bold text in bright colours
+/// (Windows Terminal's default, macOS Terminal's "Use bright colors for bold text") brightens
+/// only the short form: the selected card's bold name turned bright cyan beside its plain bar.
+/// For every terminal (`*`): taskman run directly writes every colour as `38;5;N` (crossterm's
+/// form) whatever the terminal, so this can't show worse than that does. Set as the server
+/// starts, before any client attaches: tmux reads the overrides as a client attaches.
+const COLOURS_AS_SENT: &str = ",*:setaf=\\E[38;5;%p1%dm:setab=\\E[48;5;%p1%dm";
+
 /// How many starts the service is allowed in `START_MINUTES` before it's given up on, every start
 /// counted, not only the restarts after a crash: systemd's start limit for the unit
 /// (systemd.unit(5)), or the supervisor's own where the manager has none (`Starts`).
@@ -1244,6 +1254,12 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         "-g",
         "exit-unattached",
         "off",
+        ";",
+        // Last, so it wins over any the user's tmux.conf set.
+        "set-option",
+        "-ag",
+        "terminal-overrides",
+        COLOURS_AS_SENT,
         ";",
         "set-environment",
         "-g",
