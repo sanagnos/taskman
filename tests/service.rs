@@ -168,13 +168,9 @@ esac
 }
 
 fn service(dir: &Path, args: &[&str]) -> Output {
-    service_with(dir, args, &[])
-}
-
-fn service_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut cmd = taskman(dir);
     cmd.env("TASKMAN_TEST_SYSTEMD", "yes").env("XDG_RUNTIME_DIR", dir.join("run"));
-    cmd.envs(env.iter().copied()).arg("service").args(args).output().unwrap()
+    cmd.arg("service").args(args).output().unwrap()
 }
 
 fn stdout(out: &Output) -> String {
@@ -1546,47 +1542,88 @@ fn attach_starts_the_service_while_its_last_taskman_quits() {
     assert!(acts(&dir).contains(&"systemctl --user start taskman.service".to_string()));
 }
 
-/// The other kind of build's service, as `release` (a release's taskman attaching to a build from
-/// source's service) or not says, for attach and status: their tmux names differ, said at once
-/// rather than waited out, with the taskman the service runs.
-fn another_builds_service(release: bool) {
+/// A copy of the taskman under test at `dir/<sub>/taskman`, for a test that needs it at a path of
+/// its own, or runs it as a release (`TASKMAN_TEST_RELEASE_BUILD` goes on a copy only).
+fn copy_of(dir: &Path, sub: &str) -> PathBuf {
+    let program = dir.join(sub).join("taskman");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    // cp, not std::fs::copy: see tests/uninstall.rs's copy_to.
+    let copied = Command::new("cp").arg(env!("CARGO_BIN_EXE_taskman")).arg(&program).status();
+    assert!(copied.unwrap().success());
+    program
+}
+
+/// `program` run as `taskman(dir)` is, against the fake systemd, with `args` and `env`.
+fn run_copy(program: &Path, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(program);
+    test_env(&mut cmd, dir);
+    cmd.env("TASKMAN_TEST_SYSTEMD", "yes").env("XDG_RUNTIME_DIR", dir.join("run"));
+    cmd.env_remove("TMUX").envs(env.iter().copied()).args(args).output().unwrap()
+}
+
+/// A service whose tmux has the other kind of build's name, `name`, with its unit naming the
+/// taskman at `dir/<unit>/taskman`, attached to and asked of by `dir/<this>/taskman`, a release if
+/// `release`: said at once rather than waited out. Returns what attach and status said.
+fn other_service(release: bool, unit: &str, this: &str) -> (String, String) {
     let dir = scratch_dir("other-build");
-    installed(&dir);
+    fake_systemd(&dir);
+    let installer = copy_of(&dir, unit);
+    assert!(run_copy(&installer, &dir, &["service", "install"], &[]).status.success());
+    std::fs::remove_file(dir.join("calls")).unwrap();
     std::fs::remove_file(dir.join("sd/session")).unwrap();
-    let (theirs, ours, name) = match release {
-        true => ("a build from source", "a release", "taskman-dev"),
-        false => ("a release", "a build from source", "taskman"),
-    };
-    // Its server, beside where this build looks for its own: in the stand-in for /tmp.
+    let name = if release { "taskman-dev" } else { "taskman" };
+    // Its server, beside where this taskman looks for its own: in the stand-in for /tmp.
     let folder = dir.join(format!("tmp/tmux-{}", uid()));
     std::fs::create_dir_all(&folder).unwrap();
     let _listening = std::os::unix::net::UnixListener::bind(folder.join(name)).unwrap();
-    let runs = format!("{}, {theirs}", env!("CARGO_BIN_EXE_taskman"));
-    let release = if release { "1" } else { "" };
+    let program = if this == unit { installer } else { copy_of(&dir, this) };
+    let env = [("TASKMAN_TEST_RELEASE_BUILD", if release { "1" } else { "" })];
     let begun = Instant::now();
-    let out = attach(&dir, &[("TASKMAN_TEST_RELEASE_BUILD", release)]);
+    let out = run_copy(&program, &dir, &["attach"], &env);
     assert_eq!(out.status.code(), Some(1));
-    let said = stderr(&out);
-    assert!(said.contains(&format!("the service runs {runs} of taskman (its tmux is -L {name})")));
-    let switch = format!(" is {ours}. To switch to this one, run taskman service install");
-    assert!(said.contains(&switch), "{said}");
-    assert!(said.contains(&format!("tmux -N -L {name} attach -t taskman")), "{said}");
     assert!(begun.elapsed() < Duration::from_secs(5), "it waited");
     assert!(!acts(&dir).iter().any(|c| c.contains("start")), "{:?}", acts(&dir));
-    let status = service_with(&dir, &["status"], &[("TASKMAN_TEST_RELEASE_BUILD", release)]);
-    let said = stdout(&status);
-    assert!(said.contains(&format!("It runs {runs} of taskman, and this taskman")), "{said}");
-    assert!(said.contains(&format!(" is {ours}, whose attach can't reach it")), "{said}");
+    let attach = stderr(&out);
+    let afresh = format!("attach to it with: tmux -N -L {name} attach -t taskman, quit taskman");
+    assert!(attach.contains(&afresh), "{attach}");
+    let status = stdout(&run_copy(&program, &dir, &["service", "status"], &env));
+    assert!(status.contains(&afresh), "{status}");
+    (attach, status)
 }
 
 #[test]
 fn attach_says_when_the_service_runs_a_release() {
-    another_builds_service(false);
+    let (attach, status) = other_service(false, "a", "b");
+    // Quoted as it may be: the paths are checked by their ends.
+    let runs = ", a release (its tmux is -L taskman)";
+    assert!(attach.contains("the service runs ") && attach.contains(runs), "{attach}");
+    assert!(attach.contains("a/taskman") && !attach.contains("b/taskman"), "{attach}");
+    assert!(attach.contains("this taskman is a build from source: to switch, run taskman service"));
+    assert!(attach.contains("; or attach with: "), "{attach}");
+    assert!(status.contains("The service runs ") && status.contains(runs), "{status}");
+    assert!(status.contains("which this taskman, a build from source, can't attach to"));
 }
 
 #[test]
 fn attach_says_when_the_service_runs_a_build_from_source() {
-    another_builds_service(true);
+    let (attach, status) = other_service(true, "a", "b");
+    let runs = ", a build from source (its tmux is -L taskman-dev)";
+    assert!(attach.contains(runs) && attach.contains("this taskman is a release: to switch"));
+    assert!(status.contains(runs) && status.contains("this taskman, a release, can't"));
+}
+
+/// The service's unit names this taskman, but its tmux is from before: from a `cargo install` over
+/// v0.1.51, whose tmux was always `taskman`, or `taskman service install` with this one while the
+/// other ran. Starting afresh is all it takes.
+#[test]
+fn attach_says_when_the_services_tmux_is_from_before() {
+    let (attach, status) = other_service(false, "a", "a");
+    let before = "tmux is -L taskman, from a taskman started before this one was installed";
+    assert!(attach.contains(&format!("the service's {before}: start it afresh")), "{attach}");
+    assert!(status.contains(&format!("The service's {before}, so taskman attach")), "{status}");
+    for said in [&attach, &status] {
+        assert!(!said.contains("service install") && !said.contains("or attach with"), "{said}");
+    }
 }
 
 #[test]
@@ -1796,12 +1833,7 @@ fn release_copy(dir: &Path) -> (PathBuf, Command) {
         .unwrap();
     assert!(copied.success());
     let mut cmd = Command::new(&program);
-    for (k, v) in taskman(dir).get_envs() {
-        match v {
-            Some(v) => cmd.env(k, v),
-            None => cmd.env_remove(k),
-        };
-    }
+    test_env(&mut cmd, dir);
     cmd.env("TASKMAN_TEST_SYSTEMD", "yes")
         .env("XDG_RUNTIME_DIR", dir.join("run"))
         .env("TASKMAN_TEST_RELEASE_BUILD", "1")

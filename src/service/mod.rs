@@ -754,65 +754,88 @@ fn elsewhere() -> Result<(), String> {
     Ok(())
 }
 
-/// A service of the other kind of build from this taskman: a release's, attached to from a build
-/// from source, or the other way round, after a switch from one to the other or with both
-/// installed. Its tmux has the other's name (`label`), so attach here can't reach it.
+/// A service whose tmux has the name the other kind of build gives it (`label`), so attach here
+/// can't reach it: a release's, attached to from a build from source, or the other way round, with
+/// both installed; or one from before this taskman replaced the file the service runs (a
+/// `cargo install` over v0.1.51, whose tmux was always `taskman`, say), or before `taskman service
+/// install` named this one.
 struct OtherBuild {
     /// Its tmux's name.
     name: &'static str,
-    /// What it is, and what this taskman is: "a release", "a build from source".
+    /// Whether the taskman the service runs next, as install recorded it, is this one.
+    this_one: bool,
+    /// That taskman, when it can be read.
+    program: Option<String>,
+    /// What the service's taskman is ("a release", "a build from source"), and what this one is.
     theirs: &'static str,
     ours: &'static str,
-    /// The taskman it runs, when it can be read.
-    program: Option<String>,
 }
 
 impl OtherBuild {
+    /// How to start the service afresh, so it runs the taskman it names.
+    fn afresh(&self) -> String {
+        format!(
+            "attach to it with: tmux -N -L {} attach -t {SESSION}, quit taskman there, then run \
+             taskman attach",
+            self.name
+        )
+    }
+
+    /// What it runs: the program and what it is, or what it is.
     fn runs(&self) -> String {
         match &self.program {
             Some(p) => format!("{}, {}", crate::resume::quote(p), self.theirs),
-            None => self.theirs.to_string(),
+            None => self.theirs.into(),
         }
-    }
-
-    fn this(&self) -> String {
-        let this = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
-        if this.is_empty() { String::new() } else { format!(" ({})", crate::resume::quote(&this)) }
     }
 
     /// What attach says.
     fn attach_error(&self) -> String {
+        if self.this_one {
+            return format!(
+                "the service's tmux is -L {}, from a taskman started before this one was \
+                 installed: start it afresh ({})",
+                self.name,
+                self.afresh()
+            );
+        }
         let with = match &self.program {
-            Some(p) => format!("{} attach", crate::resume::quote(p)),
-            None => "the taskman the service runs".into(),
+            Some(p) => format!("; or attach with: {} attach", crate::resume::quote(p)),
+            None => String::new(),
         };
         format!(
-            "the service runs {} of taskman (its tmux is -L {}), and this taskman{} is {}. To \
-             switch to this one, run taskman service install with it, then quit taskman in the \
-             service (attach to it with: tmux -N -L {} attach -t {SESSION}) and run taskman \
-             attach again. Or attach with: {with}",
+            "the service runs {} (its tmux is -L {}), and this taskman is {}: to switch, run \
+             taskman service install with this one, then start the service afresh ({}){with}",
             self.runs(),
             self.name,
-            self.this(),
             self.ours,
-            self.name,
+            self.afresh(),
         )
     }
 
     /// What status says.
     fn status_line(&self) -> String {
+        if self.this_one {
+            return format!(
+                "The service's tmux is -L {}, from a taskman started before this one was \
+                 installed, so taskman attach can't reach it: start it afresh ({}).",
+                self.name,
+                self.afresh()
+            );
+        }
         format!(
-            "It runs {} of taskman, and this taskman{} is {}, whose attach can't reach it: run \
-             taskman service install with the one you use.",
+            "The service runs {} (its tmux is -L {}), which this taskman, {}, can't attach to: \
+             run taskman service install with this one, then start it afresh ({}).",
             self.runs(),
-            self.this(),
-            self.ours
+            self.name,
+            self.ours,
+            self.afresh()
         )
     }
 }
 
-/// The other kind of build's service, when one is there: its socket, beside where this taskman
-/// looks for the service's, takes a connection.
+/// The service, when its tmux has the other kind of build's name: its socket, beside where this
+/// taskman looks for the service's, takes a connection.
 fn other_build(service: &dyn Found) -> Option<OtherBuild> {
     let (name, theirs, ours) = match label() {
         "taskman" => ("taskman-dev", "a build from source", "a release"),
@@ -820,7 +843,12 @@ fn other_build(service: &dyn Found) -> Option<OtherBuild> {
     };
     let socket = socket_here().with_file_name(name);
     std::os::unix::net::UnixStream::connect(&socket).ok()?;
-    Some(OtherBuild { name, theirs, ours, program: service.program() })
+    // By their real paths: macOS doesn't always resolve current_exe's.
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let this = std::env::current_exe().ok().and_then(|e| real(&e));
+    let program = service.program();
+    let this_one = this.is_some() && program.as_deref().and_then(|p| real(Path::new(p))) == this;
+    Some(OtherBuild { name, this_one, program, theirs, ours })
 }
 
 /// Fails, saying what to do, when the service is the other kind of build's (`other_build`):
