@@ -733,12 +733,12 @@ fn a_tmux_conf_ending_detached_sessions_doesnt_end_the_service() {
     assert_eq!(code, Some(0), "{err}");
 }
 
-/// Every SGR in `raw` that sets one of the first 8 colours in the short form (`30`-`37`,
-/// `40`-`47`), which a terminal showing bold in bright colours brightens.
+/// Every SGR in `raw` that sets one of the first 16 colours in the short form (`30`-`37`,
+/// `40`-`47`, `90`-`97`, `100`-`107`), which a terminal showing bold in bright colours brightens.
 fn short_colours(raw: &[u8]) -> Vec<String> {
     let mut found = Vec::new();
-    for (i, w) in raw.windows(3).enumerate() {
-        if w[..2] != *b"\x1b[" {
+    for (i, w) in raw.windows(2).enumerate() {
+        if w != b"\x1b[" {
             continue;
         }
         let params: Vec<u8> =
@@ -747,24 +747,33 @@ fn short_colours(raw: &[u8]) -> Vec<String> {
             continue;
         }
         let text = String::from_utf8_lossy(&params).into_owned();
-        // After 38 or 48, a 5 and the colour's number, which aren't SGRs of their own.
-        let mut parts = text.split(';');
-        while let Some(p) = parts.next() {
-            match p {
-                "38" | "48" => {
-                    let _ = (parts.next(), parts.next());
-                }
-                _ if p.len() == 2
-                    && (p.starts_with('3') || p.starts_with('4'))
-                    && p.as_bytes()[1] < b'8' =>
-                {
+        let numbers: Vec<u32> = text.split(';').map(|p| p.parse().unwrap_or(0)).collect();
+        let mut at = 0;
+        while let Some(&n) = numbers.get(at) {
+            at += match (n, numbers.get(at + 1)) {
+                // A colour's own numbers, which aren't SGRs of their own: `5;N` and `2;R;G;B`.
+                (38 | 48, Some(5)) => 3,
+                (38 | 48, Some(2)) => 5,
+                (30..=37 | 40..=47 | 90..=97 | 100..=107, _) => {
                     found.push(text.clone());
+                    1
                 }
-                _ => {}
-            }
+                _ => 1,
+            };
         }
     }
     found
+}
+
+#[test]
+fn short_colours_are_told_from_the_long_ones() {
+    let none = Vec::<String>::new();
+    assert_eq!(short_colours(b"\x1b[38;5;6m\x1b[48;5;3m\x1b[1m\x1b[39m\x1b[49m\x1b[m"), none);
+    assert_eq!(short_colours(b"\x1b[38;2;31;32;33m\x1b[48;2;40;100;47m"), none, "truecolour");
+    assert_eq!(short_colours(b"\x1b[36m"), ["36"]);
+    assert_eq!(short_colours(b"x\x1b[1;30;43mx"), ["1;30;43", "1;30;43"]);
+    assert_eq!(short_colours(b"\x1b[96m\x1b[104m"), ["96", "104"]);
+    assert_eq!(short_colours(b"\x1b[38;5;6;36m"), ["38;5;6;36"]);
 }
 
 #[test]
@@ -774,18 +783,21 @@ fn the_services_tmux_sends_colours_as_taskman_wrote_them() {
     }
     let dir = scratch("service-colours");
     std::fs::create_dir_all(dir.join("home")).unwrap();
-    // The user's own overrides come first; the service's last, so they win.
-    std::fs::write(dir.join("home/.tmux.conf"), "set -g terminal-overrides ',*:Tc'\n").unwrap();
+    // The user's own overrides, one at an index of its own, whose setaf would undo the service's
+    // if it came after it.
+    let conf = "set -g terminal-overrides ',*:Tc'\n\
+                set -g 'terminal-overrides[5]' 'xterm*:setaf=\\E[3%p1%dm:setab=\\E[4%p1%dm'\n";
+    std::fs::write(dir.join("home/.tmux.conf"), conf).unwrap();
     // A ticket, whose selected card's name is cyan and bold; its session a stub.
     common::project(&dir, &["ENG-1"]);
     let stub = common::stub_session(&dir);
     let (child, _server) =
         supervisor_with(&dir, &[], &[("TASKMAN_CLAUDE", stub.to_str().unwrap())]);
     drawn(&dir, &child);
-    let overrides = tmux(&dir).args(["show-options", "-g", "terminal-overrides"]).output();
+    let overrides = tmux(&dir).args(["show-options", "-gv", "terminal-overrides"]).output();
     let overrides = stdout(&overrides.unwrap());
     let last = overrides.lines().last().unwrap_or_default();
-    assert!(last.contains("setaf=\\\\E[38;5;%p1%dm:setab=\\\\E[48;5;%p1%dm"), "{overrides}");
+    assert_eq!(last, "*:setaf=\\E[38;5;%p1%dm:setab=\\E[48;5;%p1%dm", "{overrides}");
 
     // A terminal attached to it gets taskman's colours as taskman writes them, `38;5;N`: the
     // selected card's name and the footer's badge in a basic colour, bold, the status line too.
@@ -802,6 +814,10 @@ fn the_services_tmux_sends_colours_as_taskman_wrote_them() {
         raw
     };
     assert!(common::contains(&raw, b"\x1b[38;5;6m"), "no cyan in 38;5;6 form");
+    // The hints' dark grey, the first of the bright 8.
+    assert!(common::contains(&raw, b"\x1b[38;5;8m"), "no dark grey in 38;5;8 form");
+    // tmux's own status line, green: a background.
+    assert!(common::contains(&raw, b"\x1b[48;5;2m"), "no green background in 48;5;2 form");
     assert_eq!(short_colours(&raw), Vec::<String>::new());
     // SAFETY: kill sends a signal and touches no memory.
     unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
