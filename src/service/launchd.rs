@@ -150,8 +150,9 @@ impl Manager for Launchd {
         User::me().ok().map(|user| agent_file(&user)).filter(|file| file.is_file())
     }
 
-    fn base(&self, names: &[String]) -> Option<super::tokens::Base> {
-        super::tokens::launchd_base("launchctl", names)
+    fn login_path(&self) -> &'static str {
+        // launchd's for a user's agents; the plist sets no PATH.
+        "/usr/bin:/bin:/usr/sbin:/sbin"
     }
 }
 

@@ -85,8 +85,10 @@ impl Manager for Systemd {
         usual_unit()
     }
 
-    fn base(&self, names: &[String]) -> Option<super::tokens::Base> {
-        super::tokens::systemd_base("systemctl", names)
+    fn login_path(&self) -> &'static str {
+        // systemd's own for a user's services; environment.d may change it, which the check's
+        // warning names.
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
     }
 }
 
