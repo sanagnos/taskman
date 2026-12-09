@@ -915,13 +915,26 @@ fn socket_here() -> PathBuf {
 }
 
 /// Stops a tmux server on the service's socket, whatever its sessions (one a tmux.conf made a
-/// session in, say): what a supervisor that was killed left. Whether there was one.
+/// session in, say), and waits up to 2 seconds for it to stop taking connections: what a
+/// supervisor killed outside a manager left, or one from before an update, whose server ran as a
+/// daemon. Whether there was one.
 fn stop_leftover() -> bool {
     if tmux_out(&["list-sessions"]).is_none() {
         return false;
     }
     let _ = tmux_out(&["kill-server"]);
+    let socket = SERVER_SOCKET.get().cloned().unwrap_or_else(socket_here);
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while listening(&socket) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     true
+}
+
+/// Whether a server takes connections on the socket at `path`. A raw connection, not a tmux
+/// client: one whose server has gone is refused.
+fn listening(path: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
 /// The `TMUX_TMPDIR` that puts the service's socket at `socket`: two folders up.
@@ -988,8 +1001,72 @@ pub fn merged_path(recorded: &str, login: &str) -> String {
         .join(":")
 }
 
-/// A process the supervisor waits on, which isn't its child: tmux's. Its start time tells it from
-/// a process that has its pid later.
+/// The tmux server, run in the foreground (`tmux -D`) as the supervisor's own child, so it's held
+/// by what holds the supervisor: the unit's cgroup under systemd, the job's process group under
+/// launchd, which ends it with the job however the job ends. Its pid is the server's until the
+/// supervisor reaps it, which only `status` and `signal` do, each holding the lock: a signal can't
+/// reach a process that has its pid since, and no start time is needed to tell.
+struct Server {
+    pid: i32,
+    child: std::sync::Mutex<std::process::Child>,
+}
+
+impl Server {
+    fn child(&self) -> std::sync::MutexGuard<'_, std::process::Child> {
+        self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How it ended, once it has (std keeps the status once it's reaped). One that can't be
+    /// waited on counts as ended, as nothing could signal it safely.
+    fn status(&self) -> Option<Result<std::process::ExitStatus, ()>> {
+        match self.child().try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(Ok(status)),
+            Err(_) => Some(Err(())),
+        }
+    }
+
+    fn ended(&self) -> bool {
+        self.status().is_some()
+    }
+
+    /// Waits up to `limit` for it to end; whether it has.
+    fn ends_within(&self, limit: Duration) -> bool {
+        let until = std::time::Instant::now() + limit;
+        while !self.ended() {
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
+    /// Sends it `signal` while it runs; whether it was sent.
+    fn signal(&self, signal: libc::c_int) -> bool {
+        let mut child = self.child();
+        // SAFETY: kill sends a signal and touches no memory. Not reaped (checked under the same
+        // lock, and nothing else waits on it), so the pid is still the server's.
+        matches!(child.try_wait(), Ok(None)) && unsafe { libc::kill(self.pid, signal) } == 0
+    }
+}
+
+/// How the tmux server ended, for the journal.
+fn ended_how(status: Result<std::process::ExitStatus, ()>) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match status {
+        Ok(s) if s.success() => "tmux's server ended".into(),
+        Ok(s) => match (s.code(), s.signal()) {
+            (Some(code), _) => format!("tmux's server exited with {code}"),
+            (None, Some(signal)) => format!("tmux's server was killed by signal {signal}"),
+            (None, None) => format!("tmux's server ended: {s}"),
+        },
+        Err(()) => "tmux's server can't be waited on".into(),
+    }
+}
+
+/// A process the supervisor waits on, which isn't its child: taskman, the pane's. Its start time
+/// tells it from a process that has its pid later.
 struct Watched {
     pid: i32,
     /// What it was when the supervisor first looked.
@@ -1283,7 +1360,7 @@ const SOCKET_WATCH: Duration = Duration::from_secs(5);
 /// doesn't, and the service would run on with nothing to attach to. tmux makes its socket again
 /// on SIGUSR1 (tmux(1)), in a folder that must be there and this user's alone (`ours_alone`).
 /// Says each change once, not every look.
-fn keep_the_socket(server: Watched, socket: PathBuf) {
+fn keep_the_socket(server: std::sync::Arc<Server>, socket: PathBuf) {
     std::thread::spawn(move || {
         let mut said: Option<String> = None;
         while !server.ended() {
@@ -1310,14 +1387,8 @@ fn keep_the_socket(server: Watched, socket: PathBuf) {
                 )
             } else if server.signal(libc::SIGUSR1) {
                 "tmux's socket was removed: making it again".to_string()
-            } else if server.ended() {
-                break;
             } else {
-                format!(
-                    "tmux's socket was removed, and taskman couldn't tell whether pid {} is still \
-                     the tmux server: not making it again",
-                    server.pid
-                )
+                break;
             };
             if said.as_deref() != Some(says.as_str()) {
                 eprintln!("taskman service: {says}");
@@ -1507,15 +1578,16 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     }
     let _ = Said::take();
 
+    let server = std::sync::Arc::new(start_server(&path)?);
     // The pane's user bus: the server's own can't be reached (`NO_BUS`).
     let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
     // Off before the session, whatever the user's tmux.conf says: on, the detached session, or the
     // server, would end at once. The server is the service's own, so nothing of the user's changes.
+    // `-N`: never a server of this client's own, should it come before the server listens.
     let mut set_bus = vec![
+        "-N",
         // What it prints in UTF-8, whatever the locale: the pids, at least, are read as written.
         "-u",
-        "start-server",
-        ";",
         "set-option",
         "-g",
         "destroy-unattached",
@@ -1539,61 +1611,87 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         None => set_bus.extend(["-u", "DBUS_SESSION_BUS_ADDRESS"]),
     }
     set_bus.push(";");
-    let mut start = tmux(&set_bus);
-    start.args([
-        "new-session",
-        "-d",
-        "-s",
-        SESSION,
-        "-x",
-        "200",
-        "-y",
-        "50",
-        "-P",
-        "-F",
-        STARTED_FORMAT,
-        "--",
-        &exe,
-        PANE_FLAG,
-        ";",
-        // In the same command sequence as the session, so it applies before taskman can end: the
-        // session stays after taskman, so a server that's gone tells its end from taskman's own.
-        "set-option",
-        "-w",
-        "-t",
-        SESSION,
-        "remain-on-exit",
-        "on",
-    ]);
-    // The server's environment is every pane's.
-    for var in MANAGER_ENV {
-        start.env_remove(var);
-    }
-    start
-        .env("PATH", &path)
-        .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
-        // Read only where the manager has no other way to tell (launchd), but set everywhere: one
-        // way to start the server.
-        .env(SERVICE_VAR, std::process::id().to_string());
-    let out = proc::run(&mut start, CALL).map_err(|e| format!("couldn't run tmux: {e}"))?;
-    let Some((pid, server)) = started(&out.stdout) else {
+    // Made anew for each try: `proc::run` adds to the command it's given.
+    let start = || {
+        let mut start = tmux(&set_bus);
+        start.args([
+            "new-session",
+            "-d",
+            "-s",
+            SESSION,
+            "-x",
+            "200",
+            "-y",
+            "50",
+            "-P",
+            "-F",
+            STARTED_FORMAT,
+            "--",
+            &exe,
+            PANE_FLAG,
+            ";",
+            // In the same command sequence as the session, so it applies before taskman can end:
+            // the session stays after taskman, so a server that's gone tells its end from
+            // taskman's own.
+            "set-option",
+            "-w",
+            "-t",
+            SESSION,
+            "remain-on-exit",
+            "on",
+        ]);
+        // As the server's: the session takes some of its environment from this client
+        // (`update-environment`).
+        server_env(&mut start, &path);
+        start
+    };
+    // The server loads the tmux.conf as its first client connects, and only that client's commands
+    // wait for it: so this is the first, and it's tried again until the server listens.
+    let until = std::time::Instant::now() + CALL;
+    let out = loop {
+        let out = proc::run(&mut start(), CALL).map_err(|e| format!("couldn't run tmux: {e}"));
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => {
+                end_server(&server);
+                return Err(e);
+            }
+        };
+        if out.status.success() || !not_listening_yet(&out.stderr) {
+            break out;
+        }
+        if let Some(status) = server.status() {
+            return Err(format!("{} as it started", ended_how(status)));
+        }
+        // tmux 3.2 goes on running without a word when it can't make its socket.
+        if std::time::Instant::now() > until {
+            end_server(&server);
+            let at = crate::resume::quote(&socket.display().to_string());
+            return Err(format!("tmux's server never listened on {at}"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let Some((pid, started_on)) = started(&out.stdout) else {
+        end_server(&server);
         return Err(didnt_start(&out.stdout, &out.stderr));
     };
-    // A pid of 0 or less would name a group of processes to the signals sent to these.
-    if pid <= 0 || server <= 0 {
-        return Err(format!("tmux gave pids that name no process: {pid} {server}"));
+    // A server another started on the socket between the leftover's stop and this one's start.
+    if started_on != server.pid {
+        end_server(&server);
+        return Err(format!(
+            "taskman started in another tmux server (pid {started_on}) on the service's socket, \
+             not the service's"
+        ));
     }
-    // A server no later call would reach, or someone else's socket: ended now, by its pid.
-    if let Err(why) = socket_is_ours(&socket) {
-        end_server(&Watched::new(server));
-        return Err(why);
+    // A pid of 0 or less would name a group of processes to the signals sent to it.
+    if pid <= 0 {
+        end_server(&server);
+        return Err(format!("tmux gave a pid that names no process: {pid}"));
     }
     let taskman = Watched::new(pid);
     // Its own, for the signals: `taskman` goes to the thread that watches it.
     let asked = Watched::new(pid);
-    keep_the_socket(Watched::new(server), socket);
-    // For a forced stop, maybe hours from now: by then its pid may be another process's.
-    let server = Watched::new(server);
+    keep_the_socket(server.clone(), socket);
     let ended = tx;
     std::thread::spawn(move || {
         while !taskman.ended() {
@@ -1603,8 +1701,9 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     });
 
     // A stop is bounded, so the supervisor always stops the server itself before the manager kills
-    // it (45s): launchd kills only the supervisor, and the server, a daemon, would live on with
-    // taskman and its sessions. taskman's second SIGTERM has it stop waiting for git.
+    // it (45s), and says so: what a kill leaves is ended too (the unit's cgroup, the job's process
+    // group), but without a word in the journal, and without the record a forced stop writes on
+    // macOS. taskman's second SIGTERM has it stop waiting for git.
     let (again, limit) = stop_bounds();
     let mut stopping: Option<std::time::Instant> = None;
     let mut asked_again = false;
@@ -1673,8 +1772,13 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     // it forked a moment before it was killed, which holds it until it runs its program.
     let holder = lock_holder();
     let held = crate::store::locked() && holder != Some(pid);
-    // By its pid, not by asking tmux: a socket removed meanwhile would make it look gone.
-    let server_gone = cut_off || server.ended();
+    // From the server itself, not by asking tmux: a socket removed meanwhile would make it look
+    // gone.
+    let server_status = server.status();
+    let server_gone = cut_off || server_status.is_some();
+    if !cut_off && let Some(status) = server_status {
+        eprintln!("taskman service: {}", ended_how(status));
+    }
     let end = Ending::read(held, Said::take(), server_gone, crate::add::left_behind());
     if end == Ending::Held {
         let who = holder.map(|p| format!(" (pid {p})")).unwrap_or_default();
@@ -1695,15 +1799,12 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     }
     if !cut_off {
         // A server its socket no longer reaches (removed less than `SOCKET_WATCH` before, or in a
-        // folder that isn't the user's alone, so not made again): ended by its pid, as a forced
+        // folder that isn't the user's alone, so not made again): ended by a signal, as a forced
         // stop does; given a moment to end first when the kill-server reached it.
-        // Bounded: the server may be what's stuck, and it's ended by its pid next anyway.
+        // Bounded: the server may be what's stuck, and it's signalled next anyway.
         let killed = proc::run(&mut tmux(&["kill-server"]), Duration::from_secs(5));
         if killed.is_ok_and(|o| o.status.success()) {
-            let until = std::time::Instant::now() + Duration::from_secs(1);
-            while !server.ended() && std::time::Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            server.ends_within(Duration::from_secs(1));
         }
         end_server(&server);
     }
@@ -1746,24 +1847,6 @@ fn tmux_would_use(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Fails, saying why, unless the tmux server's socket is at `socket`, this user's, in a folder
-/// tmux would use (`tmux_would_use`).
-fn socket_is_ours(socket: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let at = crate::resume::quote(&socket.display().to_string());
-    let meta = socket
-        .symlink_metadata()
-        .map_err(|e| format!("tmux started, but its socket isn't at {at}: {e}"))?;
-    if !meta.file_type().is_socket() {
-        return Err(format!("tmux started, but {at} isn't a socket"));
-    }
-    // SAFETY: getuid reads no memory and can't fail.
-    if meta.uid() != unsafe { libc::getuid() } {
-        return Err(format!("tmux started, but its socket {at} is another user's"));
-    }
-    tmux_would_use(socket.parent().ok_or("tmux's socket has no folder")?)
-}
-
 /// What the supervisor says when tmux printed no line it can read as the session's start: what
 /// tmux said, and the start of what it printed, the parts that are there.
 fn didnt_start(printed: &[u8], err: &[u8]) -> String {
@@ -1787,31 +1870,55 @@ fn didnt_start(printed: &[u8], err: &[u8]) -> String {
 }
 
 /// Ends the tmux `server` without asking tmux: SIGTERM, on which it hangs up its panes and exits,
-/// then SIGKILL a second later if it hasn't. Each only while the pid is surely still the server's
-/// (`Watched::still_it`), so a process that has its pid since gets no signal; when that can't be
-/// told, the process is left running, and the journal says so.
-fn end_server(server: &Watched) {
-    if server.ended() {
-        return;
-    }
-    if !server.signal(libc::SIGTERM) {
-        if !server.ended() {
-            eprintln!("taskman service: {}", left_alone(server));
-        }
-        return;
-    }
-    let until = std::time::Instant::now() + Duration::from_secs(1);
-    while !server.ended() && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if !server.ended() && !server.signal(libc::SIGKILL) && !server.ended() {
-        eprintln!("taskman service: {}", left_alone(server));
+/// then SIGKILL a second later if it hasn't, and a wait for it.
+fn end_server(server: &Server) {
+    if server.signal(libc::SIGTERM) && !server.ends_within(Duration::from_secs(1)) {
+        server.signal(libc::SIGKILL);
+        server.ends_within(Duration::from_secs(1));
     }
 }
 
-/// What the supervisor says when it can't tell whether the tmux server's pid is still the server's.
-fn left_alone(server: &Watched) -> String {
-    format!("couldn't tell whether pid {} is still the tmux server: left it running", server.pid)
+/// Starts the service's tmux server in the foreground (`tmux -D`), as the supervisor's child, on
+/// `SERVER_SOCKET`, with the panes' PATH (`path`). It takes no commands: the session is started by
+/// a client after it. What it writes to its stderr (that it couldn't make its socket, from tmux
+/// 3.3; a crash) goes to the journal, a line at a time: a pipe of the supervisor's own, so it
+/// holds none the supervisor's caller reads to its end.
+fn start_server(path: &str) -> Result<Server, String> {
+    let mut cmd = tmux(&["-D"]);
+    server_env(&mut cmd, path);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("couldn't run tmux: {e}"))?;
+    if let Some(err) = child.stderr.take() {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(err).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line);
+                eprintln!("taskman service: tmux: {}", crate::untrusted::clean(line.trim_end()));
+            }
+        });
+    }
+    let pid = i32::try_from(child.id()).map_err(|_| "tmux's pid is out of range".to_string())?;
+    Ok(Server { pid, child: std::sync::Mutex::new(child) })
+}
+
+/// The environment of the service's tmux server, which is every pane's: the manager's variables
+/// removed, the panes' PATH, a user bus that can't be reached (`NO_BUS`), and the supervisor's pid.
+fn server_env(cmd: &mut Command, path: &str) {
+    for var in MANAGER_ENV {
+        cmd.env_remove(var);
+    }
+    cmd.env("PATH", path)
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
+        // Read only where the manager has no other way to tell (launchd), but set everywhere: one
+        // way to start the server.
+        .env(SERVICE_VAR, std::process::id().to_string());
+}
+
+/// Whether what a tmux client wrote to its stderr says it couldn't reach a server: none listens
+/// on the socket yet, or the socket isn't there yet. tmux's own words, which no locale changes;
+/// what follows them (`strerror`) may be in any language.
+fn not_listening_yet(err: &[u8]) -> bool {
+    err.starts_with(b"no server running on ") || err.starts_with(b"error connecting to ")
 }
 
 /// How long the supervisor gives taskman to quit on a stop before it stops its tmux server.
@@ -2050,32 +2157,36 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_stop_spares_a_pid_used_again() {
-        /// Ends the child however the test ends, a failed assert included.
-        struct Reaped(std::process::Child);
-        impl Drop for Reaped {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let mut child = Reaped(std::process::Command::new("sleep").arg("30").spawn().unwrap());
-        let pid = i32::try_from(child.0.id()).unwrap();
-        // The server it was watching started at another time: the pid is another process's now.
-        let server = Watched {
-            pid,
-            first: process::Read::Got(process::Started::at("another start")),
-            #[cfg(target_os = "linux")]
-            fd: None,
-        };
-        let started = std::time::Instant::now();
+    fn ends_its_own_server_and_signals_none_once_reaped() {
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let server = Server { pid, child: std::sync::Mutex::new(child) };
+        assert!(!server.ended());
         end_server(&server);
-        assert!(started.elapsed() < Duration::from_millis(500));
-        assert_eq!(child.0.try_wait().unwrap(), None, "signalled a process that isn't the server");
-        // The same process, watched from its start, is ended.
-        let server = Watched::new(pid);
-        end_server(&server);
-        assert!(child.0.wait().unwrap().code().is_none(), "ended by a signal");
+        assert!(server.ended());
+        assert!(matches!(server.status(), Some(Ok(s)) if s.code().is_none()), "ended by a signal");
+        // Reaped: its pid may be another process's now.
+        assert!(!server.signal(0));
+    }
+
+    #[test]
+    fn says_how_the_server_ended() {
+        use std::os::unix::process::ExitStatusExt;
+        let ended = |raw| ended_how(Ok(std::process::ExitStatus::from_raw(raw)));
+        assert_eq!(ended(0), "tmux's server ended");
+        assert_eq!(ended(1 << 8), "tmux's server exited with 1");
+        assert_eq!(ended(libc::SIGKILL), "tmux's server was killed by signal 9");
+        assert_eq!(ended_how(Err(())), "tmux's server can't be waited on");
+    }
+
+    #[test]
+    fn tells_a_server_not_yet_listening() {
+        assert!(not_listening_yet(b"no server running on /tmp/tmux-1000/taskman\n"));
+        assert!(not_listening_yet(b"error connecting to /tmp/x (No such file or directory)\n"));
+        assert!(not_listening_yet(b"error connecting to /tmp/x (Datei nicht gefunden)\n"));
+        assert!(!not_listening_yet(b"unknown option -- N\n"));
+        assert!(!not_listening_yet(b"open terminal failed: not a terminal\n"));
+        assert!(!not_listening_yet(b""));
     }
 
     #[test]

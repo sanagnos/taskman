@@ -667,18 +667,31 @@ fn environment(pid: i32) -> Vec<String> {
 }
 
 /// Waits for taskman to have drawn its screen, so it has its terminal, and for the supervisor's
-/// tmux client, which started it, to have ended.
+/// tmux client, which started it, to have ended: its one child left is its tmux server.
 fn drawn(dir: &Path, supervisor: &Child) {
     pane_pid(dir);
     wait_for(dir, "taskman to draw", || {
         let screen = tmux(dir).args(["capture-pane", "-p", "-t", "taskman"]).output();
         screen.is_ok_and(|o| !stdout(&o).trim().is_empty())
     });
-    let id = supervisor.id();
+    let server = server_pid(dir).to_string();
     wait_for(dir, "the supervisor's tmux client to end", || {
-        let children = std::fs::read_to_string(format!("/proc/{id}/task/{id}/children"));
-        children.is_ok_and(|c| c.trim().is_empty())
+        children(supervisor.id()) == [server.as_str()]
     });
+}
+
+/// The pids of `pid`'s children.
+fn children(pid: u32) -> Vec<String> {
+    let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"));
+    children.unwrap_or_default().split_whitespace().map(str::to_string).collect()
+}
+
+/// `pid`'s process group.
+fn group(pid: u32) -> u32 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let (_, rest) = stat.rsplit_once(") ").unwrap();
+    // After the name: state, ppid, pgrp.
+    rest.split(' ').nth(2).unwrap().parse().unwrap()
 }
 
 /// The supervisor's tmux server's pid.
@@ -1115,6 +1128,44 @@ fn the_tmux_server_ending_is_a_failure() {
     let (code, err) = ended(&dir, child);
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("the tmux server ended, and taskman with it"), "{err}");
+    assert!(err.contains("taskman service: tmux's server was killed by signal 9"), "{err}");
+}
+
+#[test]
+fn the_tmux_server_is_the_supervisors_own_child() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-own-child");
+    let (child, _server) = supervisor(&dir, &[]);
+    drawn(&dir, &child);
+    let server = server_pid(&dir).cast_unsigned();
+    // `drawn` saw it as the supervisor's one child; and in its process group, which launchd ends
+    // with the supervisor.
+    assert_eq!(group(server), group(child.id()));
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    // Ended by the supervisor, so nothing about how it ended goes to the journal.
+    assert!(!err.contains("tmux's server"), "{err}");
+}
+
+#[test]
+fn what_tmux_says_as_it_fails_reaches_the_journal() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-tmux-says");
+    // A socket path longer than a socket's address holds (108 bytes on Linux): tmux -D says so
+    // and exits, before it's a server.
+    let long = dir.join("tmux").join("x".repeat(110));
+    std::fs::create_dir_all(&long).unwrap();
+    let (child, _server) = supervisor_with_os(&dir, &[], &[("TMUX_TMPDIR", long.as_os_str())]);
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("taskman service: tmux: error connecting to "), "{err}");
+    assert!(err.contains("tmux's server exited with 1 as it started"), "{err}");
 }
 
 #[test]
