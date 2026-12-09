@@ -768,19 +768,23 @@ fn short_colours(raw: &[u8]) -> Vec<String> {
         if w != b"\x1b[" {
             continue;
         }
-        let params: Vec<u8> =
-            raw[i + 2..].iter().copied().take_while(|b| b.is_ascii_digit() || *b == b';').collect();
+        let params: Vec<u8> = raw[i + 2..]
+            .iter()
+            .copied()
+            .take_while(|b| b.is_ascii_digit() || b";:".contains(b))
+            .collect();
         if raw.get(i + 2 + params.len()) != Some(&b'm') {
             continue;
         }
         let text = String::from_utf8_lossy(&params).into_owned();
-        let numbers: Vec<u32> = text.split(';').map(|p| p.parse().unwrap_or(0)).collect();
+        // `:` parts a parameter's own (`4:3`); taken as their own, as `;` parts are.
+        let numbers: Vec<u32> = text.split([';', ':']).map(|p| p.parse().unwrap_or(0)).collect();
         let mut at = 0;
         while let Some(&n) = numbers.get(at) {
             at += match (n, numbers.get(at + 1)) {
                 // A colour's own numbers, which aren't SGRs of their own: `5;N` and `2;R;G;B`.
-                (38 | 48, Some(5)) => 3,
-                (38 | 48, Some(2)) => 5,
+                (38 | 48 | 58, Some(5)) => 3,
+                (38 | 48 | 58, Some(2)) => 5,
                 (30..=37 | 40..=47 | 90..=97 | 100..=107, _) => {
                     found.push(text.clone());
                     1
@@ -801,6 +805,9 @@ fn short_colours_are_told_from_the_long_ones() {
     assert_eq!(short_colours(b"x\x1b[1;30;43mx"), ["1;30;43", "1;30;43"]);
     assert_eq!(short_colours(b"\x1b[96m\x1b[104m"), ["96", "104"]);
     assert_eq!(short_colours(b"\x1b[38;5;6;36m"), ["38;5;6;36"]);
+    // An underline's colour, and colons.
+    assert_eq!(short_colours(b"\x1b[58;5;35m\x1b[58;2;1;31;2m\x1b[4:3m"), none);
+    assert_eq!(short_colours(b"\x1b[4:3;36m"), ["4:3;36"]);
 }
 
 #[test]
@@ -841,9 +848,11 @@ fn the_services_tmux_sends_colours_as_taskman_wrote_them() {
         raw
     };
     assert!(common::contains(&raw, b"\x1b[38;5;6m"), "no cyan in 38;5;6 form");
-    // The hints' dark grey, the first of the bright 8.
+    // The hints' dark grey, the first of the bright 8: `DarkGray` while taskman's question about
+    // the terminal's colours goes unanswered, as it does with no client attached as it starts
+    // (src/theme.rs).
     assert!(common::contains(&raw, b"\x1b[38;5;8m"), "no dark grey in 38;5;8 form");
-    // tmux's own status line, green: a background.
+    // tmux's own status line, green (tmux's default status-style): a background.
     assert!(common::contains(&raw, b"\x1b[48;5;2m"), "no green background in 48;5;2 form");
     assert_eq!(short_colours(&raw), Vec::<String>::new());
     // SAFETY: kill sends a signal and touches no memory.
