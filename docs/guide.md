@@ -96,7 +96,7 @@ What stays, because it's yours, and the command lists it:
 
 To remove the data later, once the program is gone, or to remove taskman by hand (quit it first):
 
-- **The background service,** if you set one up: `taskman service uninstall` before removing the program. By hand, first look whether install turned lingering on (`grep taskman-enabled-linger ~/.config/systemd/user/taskman.service`); then `systemctl --user disable --now taskman.service`, `rm ~/.config/systemd/user/taskman.service` and `systemctl --user daemon-reload`; and, if it did, `loginctl disable-linger` (with `sudo` where the system's policy refuses it).
+- **The background service,** if you set one up: `taskman service uninstall` before removing the program. By hand, first look whether install turned lingering on (`grep taskman-enabled-linger ~/.config/systemd/user/taskman.service`); then `systemctl --user disable --now taskman.service`, `rm ~/.config/systemd/user/taskman.service` and `systemctl --user daemon-reload`; and, if it did, `loginctl disable-linger` (with `sudo` where the system's policy refuses it). On macOS, `launchctl bootout gui/$(id -u)/io.github.sanagnos.taskman`, then `rm ~/Library/LaunchAgents/io.github.sanagnos.taskman.plist`.
 - **The program:** `rm ~/.local/bin/taskman` for the install script's copy (or wherever `TASKMAN_BIN_DIR` put it; `command -v taskman` says where), or `cargo uninstall taskman-app` for a cargo install.
 - **Accounts, settings and tokens in files:** `rm -r ~/.config/taskman` (`$XDG_CONFIG_HOME/taskman` if that's set), or the file `TASKMAN_CONFIG` names and the `tokens` folder beside it.
 - **Projects, tickets and session state:** `rm -r ~/.local/state/taskman` (`$XDG_STATE_HOME/taskman` if that's set).
@@ -400,7 +400,7 @@ When you quit it there (`/exit`, `ctrl+d`, or closing the terminal), the ticket 
 
 ## On a server, in the background: `taskman service`
 
-On a Linux machine with systemd that you reach over ssh, taskman can run as a background service: in a tmux session of its own that starts when the machine boots, with nobody logged in, and runs on when your connection drops or sshd restarts. Its sessions keep working while you're away.
+On a Linux machine with systemd that you reach over ssh, taskman can run as a background service: in a tmux session of its own that starts when the machine boots, with nobody logged in, and runs on when your connection drops or sshd restarts. Its sessions keep working while you're away. On a Mac it runs while you're logged in to the Mac (see [On macOS](#on-macos)).
 
 ```bash
 taskman service install   # set it up and start it
@@ -409,7 +409,7 @@ taskman service status    # whether it runs, and since when
 taskman service uninstall # stop it, as quitting would, and remove it
 ```
 
-It needs systemd and tmux 3.2 or newer, so it's Linux only for now: on macOS, run taskman in tmux yourself. On WSL with systemd on, it installs and runs while WSL does, but WSL shuts its VM down when idle, so nothing runs from boot, and it isn't tested there. Run it as yourself, not with sudo, from a plain ssh login, and uninstall it from outside the service: a shell in the service's tmux would end with it.
+It needs tmux 3.2 or newer, and systemd on Linux or launchd on macOS. On WSL with systemd on, it installs and runs while WSL does, but WSL shuts its VM down when idle, so nothing runs from boot, and it isn't tested there. Run it as yourself, not with sudo, from a plain ssh login, and uninstall it from outside the service: a shell in the service's tmux would end with it.
 
 - **Starting at boot, and staying after you log out.** Your user's services start at boot with nobody logged in, and keep running once you log out, only with lingering on: without it, systemd stops the service about 10 seconds after your last login ends, and taskman saves and quits. `install` turns lingering on with `loginctl enable-linger`. Where the system's policy doesn't let a user do that, install still finishes, says the service runs only while you're logged in, and prints the command for an administrator: `sudo loginctl enable-linger NAME`. `service status` says so too. `service uninstall` turns lingering off again only if install turned it on.
 - **Attaching.** `taskman attach` starts the service if it's stopped, waits for it, then attaches. The service's tmux reads your `~/.tmux.conf`: if your tmux prefix is ctrl+a too, tmux takes it before taskman does, so change one of them (see [Another prefix](#another-prefix)). The same by hand, once it runs: `tmux -N -L taskman attach -t taskman`. It's tmux on a socket of its own (`-L taskman`), not your usual tmux server, so the service never joins a server your login started, whose processes end with the login. Inside another tmux, `TMUX= taskman attach` nests it.
@@ -422,6 +422,17 @@ It needs systemd and tmux 3.2 or newer, so it's Linux only for now: on macOS, ru
 - **Stopping and shutdown.** `systemctl --user stop taskman`, `service uninstall` and a shutdown have taskman save and quit as `ctrl+a q` does. systemd waits for that, up to 45 seconds. Ubuntu stops your whole user's services within 5 seconds at shutdown, though, and raising that needs an administrator. The save comes first and is written whole, so a reboot loses nothing saved. A worktree being created or removed at that moment can be cut short, as when a laptop loses power.
 
 `taskman uninstall` removes the service along with the program.
+
+### On macOS
+
+On a Mac, `taskman service install` sets taskman up as a LaunchAgent, `~/Library/LaunchAgents/io.github.sanagnos.taskman.plist`, which runs in your login session. Attaching, quitting, one taskman at a time, its environment and `TMUX_TMPDIR` are as above (the login shell is zsh's by default, which reads `~/.zprofile`, not `~/.zshrc`); these differ:
+
+- **It runs while you're logged in to the Mac.** It starts when you log in and stops when you log out, as taskman saves and quits; there's no lingering on macOS. ssh into a Mac nobody is logged in to and install refuses, saying so: log in at the Mac first, or turn on automatic login (System Settings > Users & Groups), which FileVault doesn't allow. With someone logged in, you can install, attach and uninstall over ssh, and `service status` works with nobody logged in too.
+- **Sleep pauses it.** The Mac sleeping pauses taskman and its sessions, which carry on when it wakes. To keep a Mac that's plugged in awake, turn on System Settings > Energy (or Battery > Options on a laptop) > "Prevent automatic sleeping when the display is off". taskman never changes that itself.
+- **"Background Items Added".** macOS says so when install sets the service up: that's taskman. If you turn taskman off in System Settings > General > Login Items & Extensions (Allow in the Background), it doesn't start at login, and install and `taskman attach` say to turn it back on there.
+- **Quitting and crashes.** `ctrl+a q` in the service quits taskman, and the service stays stopped until the next `taskman attach` or your next login. A crash starts it again after 10 seconds, up to 5 starts in 10 minutes; then it stops trying, `service status` says why, and `taskman attach` starts it again. Its output goes to `~/Library/Logs/taskman/service.log`, which `service uninstall` leaves.
+- **Files in Documents, Desktop and Downloads.** A project there, or on a network volume, is one macOS asks permission for: in the service, the request is taskman's own, not your terminal's. If its sessions can't read the project's files, allow taskman under System Settings > Privacy & Security > Files and Folders, or Full Disk Access (the `taskman` binary, from where you installed it), or keep projects elsewhere. An update may need that allowed again.
+- **The keychain.** The service runs in your login session, so it reads the login keychain your login unlocked: tokens saved there, and Claude Code's own login, work in its sessions also when you attach over ssh. Started by hand in an ssh session, taskman and Claude Code may find the keychain locked.
 
 ## Worktrees
 

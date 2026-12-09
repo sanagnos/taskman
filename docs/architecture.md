@@ -170,6 +170,7 @@ One thread draws the screen and feeds every session's terminal; everything slow 
 | `scripts/test-install.sh` | tests install.sh and `taskman update` against fake releases served locally, with a fake gh for the attestations |
 | `scripts/test-release.sh` | tests release.sh against a local origin, with gh, cargo, sleep and date faked |
 | `scripts/vm-check-service.sh` | the background service on a real systemd, for a person to run on a throwaway Linux VM (never a machine they use): install, environment and cgroup, a reboot, an sshd restart, a stop, crashes and the start limit, a quit, uninstall; refuses to run until told it's a throwaway machine |
+| `scripts/mac-check-service.sh` | the background service on a real launchd, for a person to run on a Mac in a user account made for it (never the one they use): install with a project in Documents, a crash's restart and the give-up, attach and quit, a logout and login, the Login Items switch, uninstall; it asks what it can't see (the notifications) |
 | `scripts/coverage.sh` | coverage per file through cargo-llvm-cov: the unit tests, `tests/` and test-install.sh; CI reports it on Linux |
 
 ### Docs
