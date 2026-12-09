@@ -2,6 +2,11 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.51 - 2026-12-09
+
+- On a Linux server with systemd, `taskman service install` runs taskman in the background, in tmux, from boot and with nobody logged in (with lingering on, which install turns on where the system allows it), restarting it after a crash; `taskman attach` attaches to it over ssh, starting it if it's stopped. `taskman service status` and `uninstall` go with it, and `taskman uninstall` removes the service too. Needs tmux 3.2 or newer.
+- On macOS, `taskman service install` runs taskman in the background, in tmux, as a LaunchAgent: it starts when you log in and stops when you log out, restarting it after a crash, and `taskman attach` attaches to it, over ssh too. `taskman service status`, `uninstall` and `taskman uninstall` work there as on Linux.
+
 ## 0.1.50 - 2026-12-07
 
 - Update serde_json, so a crafted JSON reply from a tracker or GitHub can't crash taskman.

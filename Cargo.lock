@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "taskman-app"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

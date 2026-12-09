@@ -1,1 +1,0 @@
-- On macOS, `taskman service install` runs taskman in the background, in tmux, as a LaunchAgent: it starts when you log in and stops when you log out, restarting it after a crash, and `taskman attach` attaches to it, over ssh too. `taskman service status`, `uninstall` and `taskman uninstall` work there as on Linux.
