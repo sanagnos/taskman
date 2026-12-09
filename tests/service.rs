@@ -429,6 +429,11 @@ const BUS: &str = "unix:path=/nonexistent/taskman-test-bus";
 /// `taskman service run` in `dir` with `args`, as the unit runs it but with systemd's variables
 /// made up, so the test sees them kept from taskman.
 fn supervisor(dir: &Path, args: &[&str]) -> (Child, Server) {
+    supervisor_with(dir, args, &[])
+}
+
+/// `supervisor`, with `env` set too.
+fn supervisor_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Child, Server) {
     std::fs::create_dir_all(dir.join("tmux")).unwrap();
     std::fs::create_dir_all(dir.join("run")).unwrap();
     let mut cmd = taskman(dir);
@@ -440,6 +445,7 @@ fn supervisor(dir: &Path, args: &[&str]) -> (Child, Server) {
         .env("MEMORY_PRESSURE_WATCH", "/sys/fs/cgroup/taskman.service/memory.pressure")
         .args(["service", "run"])
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -516,6 +522,13 @@ fn catches_sigterm(pid: u32) -> bool {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:")).unwrap_or("0");
     u64::from_str_radix(caught.trim(), 16).is_ok_and(|bits| bits & (1 << (libc::SIGTERM - 1)) != 0)
+}
+
+/// Whether `pid` ignores SIGTERM.
+fn ignores_sigterm(pid: i32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let ignored = status.lines().find_map(|l| l.strip_prefix("SigIgn:")).unwrap_or("0");
+    u64::from_str_radix(ignored.trim(), 16).is_ok_and(|bits| bits & (1 << (libc::SIGTERM - 1)) != 0)
 }
 
 /// Waits for the supervisor to end, returning its exit status and what it said.
@@ -710,6 +723,63 @@ fn a_quit_ends_it_cleanly() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(err, "");
     assert!(!alive(&dir).exists());
+    wait_for(&dir, "taskman's process to end", || ended_process(pid));
+}
+
+#[test]
+fn finds_tmux_on_the_path_install_recorded() {
+    if !tmux_here() {
+        return;
+    }
+    // tmux only on the recorded PATH, as Homebrew's on a Mac whose login shell doesn't set it up:
+    // the supervisor finds it there for all it does, its quit's kill-server included.
+    let dir = scratch_dir("service-tmux-path");
+    let tmux_bin = Command::new("sh").args(["-c", "command -v tmux"]).output().unwrap();
+    let folder = Path::new(stdout(&tmux_bin).trim()).parent().unwrap().display().to_string();
+    let bare = common::stub_tools(&dir).display().to_string();
+    let (child, _server) =
+        supervisor_with(&dir, &["--path", &format!("{folder}:/bin")], &[("PATH", &bare)]);
+    let pid = pane_pid(&dir);
+    let screen =
+        || stdout(&tmux(&dir).args(["capture-pane", "-p", "-t", "taskman"]).output().unwrap());
+    wait_for(&dir, "taskman to draw", || screen().contains("taskman"));
+    assert!(
+        tmux(&dir).args(["send-keys", "-t", "taskman", "C-a", "q"]).status().unwrap().success()
+    );
+    wait_for(&dir, "the quit dialog", || screen().contains("Quit taskman?"));
+    assert!(tmux(&dir).args(["send-keys", "-t", "taskman", "Enter"]).status().unwrap().success());
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    wait_for(&dir, "taskman's process to end", || ended_process(pid));
+    // No server left with a dead pane, which the next start would collide with.
+    assert!(!tmux(&dir).arg("list-sessions").output().unwrap().status.success());
+}
+
+#[test]
+fn a_stop_is_bounded() {
+    if !tmux_here() {
+        return;
+    }
+    // A taskman that doesn't quit (one ignoring stops): asked again, then its server stopped, within
+    // the time the manager gives the supervisor, scaled down.
+    let dir = scratch_dir("service-stop-bounded");
+    let env = [("TASKMAN_TEST_STOP_MS", "2000"), ("TASKMAN_TEST_PANE_IGNORES_STOPS", "1")];
+    let (child, _server) = supervisor_with(&dir, &[], &env);
+    let pid = pane_pid(&dir);
+    wait_for(&dir, "taskman to ignore SIGTERM", || ignores_sigterm(pid));
+    let id = i32::try_from(child.id()).unwrap();
+    // SAFETY: as above.
+    unsafe { libc::kill(id, libc::SIGTERM) };
+    let started = Instant::now();
+    let (code, err) = ended(&dir, child);
+    let took = started.elapsed();
+    // SAFETY: as above.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("taskman is still quitting after 1s: asking it again"), "{err}");
+    assert!(err.contains("taskman didn't quit in 2s: stopping its tmux server"), "{err}");
+    assert!(took >= Duration::from_millis(1900) && took < Duration::from_secs(15), "{took:?}");
+    assert!(!tmux(&dir).arg("list-sessions").output().unwrap().status.success());
     wait_for(&dir, "taskman's process to end", || ended_process(pid));
 }
 

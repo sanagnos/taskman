@@ -7,7 +7,7 @@
 //! user's; on macOS only its start time says so, and only root could read more of it. This file
 //! uses nothing of taskman's own, so its macOS half can be checked on its own.
 //!
-//! On macOS, the environment of a process the system restricts (a hardened or platform binary's,
+//! On macOS, the environment of a process the system restricts (a platform binary's, Apple's own,
 //! under System Integrity Protection) reads as empty: the kernel gives only its words.
 
 /// What reading a process gave.
@@ -407,25 +407,42 @@ mod tests {
         false
     }
 
+    /// What `a_child_as_it_runs` runs: this test binary, which waits.
+    #[test]
+    #[ignore = "a_child_as_it_runs runs it"]
+    fn waits_as_a_child() {
+        if std::env::var_os("TASKMAN_PROCESS_TEST").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    }
+
+    /// A child of this test binary, not a system program such as sleep, whose environment macOS
+    /// keeps to itself: taskman reads its own processes'.
     #[test]
     fn a_child_as_it_runs() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
+        let exe = std::env::current_exe().unwrap();
+        let name = "process::tests::waits_as_a_child";
+        let mut child = std::process::Command::new(&exe)
+            .args([name, "--exact", "--ignored", "--quiet"])
             .env("TASKMAN_PROCESS_TEST", "a value")
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let pid = i32::try_from(child.id()).unwrap();
-        // Until it has run sleep, it's a copy of this process.
-        let ran = wait_for(|| args(pid) == Read::Got(vec![b"sleep".to_vec(), b"30".to_vec()]));
+        let words: Words = [exe.as_os_str().as_encoded_bytes(), name.as_bytes()]
+            .into_iter()
+            .chain(["--exact", "--ignored", "--quiet"].map(str::as_bytes))
+            .map(<[u8]>::to_vec)
+            .collect();
+        // Until it has run, it's a copy of this process.
+        let ran = wait_for(|| args(pid) == Read::Got(words.clone()));
         let env = environment(pid);
         let first = started(pid);
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(ran, "never read its words: {:?}", args(pid));
         let Read::Got(env) = env else { panic!("couldn't read its environment: {env:?}") };
-        // macOS's sleep is a platform binary, whose environment the kernel may keep to itself.
-        let hidden = cfg!(target_os = "macos") && env.is_empty();
-        assert!(hidden || env.iter().any(|e| e == b"TASKMAN_PROCESS_TEST=a value"), "{env:?}");
+        assert!(env.iter().any(|e| e == b"TASKMAN_PROCESS_TEST=a value"), "{env:?}");
         assert!(matches!(first, Read::Got(_)));
         assert_eq!(started(pid), Read::Gone);
     }

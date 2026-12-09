@@ -15,8 +15,9 @@ use std::process::{Command, Output};
 const LABEL: &str = "io.github.sanagnos.taskman";
 
 /// A fake launchd in `dir/ld`: `nogui` for nobody logged in at the Mac, `loaded` while the agent
-/// is, `refuse` for a bootstrap that fails (the agent turned off in Login Items) and `start-stops`
-/// for a supervisor that gives up as it starts. Loading starts the service: its tmux session is
+/// is, `refuse` for a bootstrap that fails (the agent turned off in Login Items), `start-stops`
+/// for a supervisor that gives up as it starts and `never-starts` for an agent launchd loads but
+/// doesn't start. Loading starts the service: its tmux session is
 /// there (`session`). Every call goes to `dir/calls`, a line each. Returns the agent's file.
 fn fake_launchd(dir: &Path) -> PathBuf {
     let ld = dir.join("ld");
@@ -48,7 +49,9 @@ case "$1 $2" in
     gui
     if [ -e '{ld}/refuse' ]; then echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; fi
     touch '{ld}/loaded'; cp "$3" '{ld}/bootstrapped'
-    if [ -e '{ld}/start-stops' ]; then
+    if [ -e '{ld}/never-starts' ]; then
+      :
+    elif [ -e '{ld}/start-stops' ]; then
       mkdir -p "$(dirname '{stopped}')"
       printf 'gave-up\nit was started 5 times in 10 minutes\n' > '{stopped}'
     else
@@ -149,7 +152,13 @@ fn install_writes_the_agent_and_loads_it() {
     assert!(said.contains("Background Items Added"), "{said}");
     let agent = std::fs::read_to_string(&file).unwrap();
     assert!(agent.contains(&format!("<string>{LABEL}</string>")), "{agent}");
-    assert!(agent.contains(" service run --path "), "{agent}");
+    // taskman itself is the program, so macOS names it, going on through the login shell.
+    assert!(
+        agent.contains(
+            "<string>service</string>\n\t\t<string>run</string>\n\t\t<string>--login-shell</string>"
+        ),
+        "{agent}"
+    );
     // What launchd loaded is the file install wrote.
     assert_eq!(std::fs::read_to_string(dir.join("ld/bootstrapped")).unwrap(), agent);
     assert!(dir.join("home/Library/Logs/taskman").is_dir());
@@ -161,6 +170,54 @@ fn install_writes_the_agent_and_loads_it() {
             format!("launchctl bootstrap gui/UID {file}"),
         ]
     );
+}
+
+#[test]
+fn install_records_the_locale() {
+    let dir = scratch_dir("launchd-locale");
+    let file = fake_launchd(&dir);
+    let out = launchd(&dir).env("LANG", "en_GB.UTF-8").args(["service", "install"]).output();
+    assert!(out.unwrap().status.success());
+    let agent = std::fs::read_to_string(&file).unwrap();
+    let lang = "\t\t<key>LANG</key>\n\t\t<string>en_GB.UTF-8</string>\n";
+    assert!(agent.contains("<key>EnvironmentVariables</key>") && agent.contains(lang), "{agent}");
+}
+
+#[test]
+fn says_when_its_program_is_gone() {
+    let dir = scratch_dir("launchd-gone");
+    installed(&dir);
+    let file = agent_file(&dir);
+    let exe = env!("CARGO_BIN_EXE_taskman");
+    let agent = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, agent.replace(exe, "/nonexistent/taskman")).unwrap();
+    let out = service(&dir, &["status"]);
+    assert_eq!(out.status.code(), Some(3));
+    let said = stdout(&out);
+    assert!(said.starts_with("stopped: taskman isn't at /nonexistent/taskman any more"), "{said}");
+    let out = attach(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("can't start: taskman isn't at"), "{}", stderr(&out));
+}
+
+#[test]
+fn says_when_launchd_doesnt_start_it() {
+    let dir = scratch_dir("launchd-never");
+    fake_launchd(&dir);
+    std::fs::write(dir.join("ld/never-starts"), "").unwrap();
+    let out = service(&dir, &["install"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = service(&dir, &["status"]);
+    assert_eq!(stdout(&out).lines().next(), Some("starting"));
+    // A while later, with no start since the load.
+    let at = std::fs::read_to_string(state_file(&dir, "service-loaded")).unwrap();
+    let earlier = at.trim().parse::<i64>().unwrap() - 60;
+    std::fs::write(state_file(&dir, "service-loaded"), earlier.to_string()).unwrap();
+    let out = service(&dir, &["status"]);
+    assert_eq!(out.status.code(), Some(3));
+    let said = stdout(&out);
+    assert!(said.starts_with("stopped: launchd has it loaded but hasn't started it"), "{said}");
+    assert!(said.contains("Login Items & Extensions"), "{said}");
 }
 
 #[test]
@@ -352,6 +409,7 @@ fn attach_says_when_the_service_stops_as_it_starts() {
     let dir = scratch_dir("launchd-attach-stops");
     installed(&dir);
     std::fs::remove_file(dir.join("ld/session")).unwrap();
+    std::fs::write(state_file(&dir, "service-stopped"), "quit\n").unwrap();
     std::fs::write(dir.join("ld/start-stops"), "").unwrap();
     let out = attach(&dir);
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
@@ -423,4 +481,27 @@ fn the_supervisor_gives_up_after_five_starts_however_early_they_fail() {
     assert_eq!(out.status.code(), Some(3));
     let said = stdout(&out);
     assert!(said.starts_with("stopped: it was started 5 times in 10 minutes"), "{said}");
+}
+
+#[test]
+fn going_through_the_login_shell_counts_a_start_once() {
+    let dir = scratch_dir("launchd-login-shell");
+    installed(&dir);
+    std::fs::remove_file(dir.join("ld/session")).unwrap();
+    // As the agent runs it: through the login shell, which runs it again, counted.
+    let run = || {
+        let args = ["service", "run", "--login-shell", "/bin/sh", "--no-such-option"];
+        launchd(&dir).args(args).output().unwrap()
+    };
+    for start in 1..=5 {
+        let out = run();
+        assert_eq!(out.status.code(), Some(1), "start {start}: {}", stderr(&out));
+        // The second run, through the shell, read the option.
+        assert!(stderr(&out).contains("--no-such-option"), "{}", stderr(&out));
+        let starts = std::fs::read_to_string(state_file(&dir, "service-starts")).unwrap();
+        assert_eq!(starts.lines().count(), start, "{starts}");
+    }
+    let out = run();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("started 5 times in 10 minutes"), "{}", stderr(&out));
 }

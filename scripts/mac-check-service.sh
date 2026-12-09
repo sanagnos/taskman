@@ -189,6 +189,7 @@ case "\$*" in *--version*) echo "2.1.0 (Claude Code)"; exit 0 ;; esac
   echo "pwd \$(pwd)"
   if ls . >/dev/null 2>&1; then echo "readable yes"; else echo "readable no"; fi
   echo "PATH \$PATH"
+  echo "LANG \${LANG:-}"
 } > '$cli_file'
 exec sleep 1000000
 EOF
@@ -209,6 +210,7 @@ EOF
 
   check "install" "$taskman" service install
   check "the agent is in ~/Library/LaunchAgents" test -f "$agent"
+  check "the agent is a valid property list" plutil -lint -s "$agent"
   check "launchd has it loaded" loaded
   ask "Did macOS show a \"Background Items Added\" notification?"
   check "status says running" wait_until 30 status_says '^running'
@@ -227,6 +229,11 @@ EOF
       pass "the session's CLI can read its project in ~/Documents"
     else
       fail "the session's CLI can read its project in ~/Documents (macOS refused it)"
+    fi
+    if [ -z "${LANG:-}" ]; then
+      skip "the session's locale is this shell's: this shell sets no LANG"
+    else
+      check "the session's locale is this shell's ($LANG)" test "$(cli_says LANG)" = "$LANG"
     fi
     if cli_says PATH | tr ':' '\n' | grep -qxF "$marker"; then
       pass "the session's PATH has the one install recorded"
@@ -323,12 +330,16 @@ read -r shown
 note "Login Items shows taskman as: ${shown:-(nothing typed)}"
 await "Turn taskman off there."
 sleep 3
+note "turned off, taskman's service was: $(launchctl print "gui/$uid/$label" >/dev/null 2>&1 &&
+  echo "still loaded" || echo "unloaded")"
 out=$("$taskman" service install 2>&1)
 if printf '%s\n' "$out" | grep -q 'Login Items & Extensions'; then
   pass "with it turned off, install says where to turn it on"
 else
-  fail "with it turned off, install says where to turn it on; it said: $(printf '%s' "$out" |
-    head -n2 | tr '\n' ' ')"
+  # launchd may load it and never start it: status says so a while after.
+  note "turned off, install said: $(printf '%s' "$out" | head -n2 | tr '\n' ' ')"
+  check "with it turned off, status says where to turn it on" \
+    wait_until 40 status_says 'Login Items & Extensions'
 fi
 await "Turn taskman on again there."
 sleep 3

@@ -1,8 +1,8 @@
 //! `taskman service`: taskman as a background service, in a tmux session on a socket of its own,
 //! for the user to attach to over ssh (`taskman attach`). What differs between the service managers
-//! that run it is behind `Manager`: `systemd` on Linux. This file holds what they share: the
-//! commands' front, attach, and the supervisor the service runs, which starts taskman in tmux and
-//! ends as it did.
+//! that run it is behind `Manager`: `systemd` on Linux, `launchd` on macOS. This file holds what
+//! they share: the commands' front, attach, and the supervisor the service runs, which starts
+//! taskman in tmux and ends as it did.
 
 use crate::cli::{Arg, Lexer, out};
 use crate::{keys, proc, process};
@@ -38,7 +38,7 @@ The same by hand, once it runs: tmux -N -L taskman attach -t taskman";
 
 /// A variable the tests set (`TASKMAN_TEST_…`), read in debug builds only: a release never acts on
 /// one.
-fn test_var(name: &str) -> Option<std::ffi::OsString> {
+pub fn test_var(name: &str) -> Option<std::ffi::OsString> {
     if cfg!(debug_assertions) { std::env::var_os(name) } else { None }
 }
 
@@ -91,8 +91,9 @@ pub const SOCKET: &str = "taskman";
 /// The tmux session taskman runs in, on `SOCKET`.
 pub const SESSION: &str = "taskman";
 
-/// The supervisor's exit status when another taskman holds the state folder: a restart can't
-/// change that, so the unit doesn't restart on it (`RestartPreventExitStatus`). EX_TEMPFAIL.
+/// The supervisor's exit status, for systemd, when another taskman holds the state folder: a
+/// restart can't change that, so the unit doesn't restart on it (`RestartPreventExitStatus`).
+/// EX_TEMPFAIL. launchd gets 0 (`Manager::exit_status`).
 pub const HELD: i32 = 75;
 
 /// What the supervisor starts taskman with, marking it as the service's: it runs as it would
@@ -104,7 +105,12 @@ pub const PANE_FLAG: &str = "--service-pane";
 /// server and every CLI in them: tmux clears only `LISTEN_*`, a program seeing `JOURNAL_STREAM` may
 /// log as if to the journal, and one using `MEMORY_PRESSURE_WATCH` would watch the service's memory
 /// rather than its own. Not those every login has too (`PATH`, `HOME`, `XDG_RUNTIME_DIR`).
-const SYSTEMD_ENV: &[&str] = &[
+/// launchd's for its job (`XPC_SERVICE_NAME` says the job's label, which a program may take for its
+/// own) are dropped likewise.
+const MANAGER_ENV: &[&str] = &[
+    "XPC_SERVICE_NAME",
+    "XPC_FLAGS",
+    "LaunchInstanceID",
     "INVOCATION_ID",
     "JOURNAL_STREAM",
     "MANAGERPID",
@@ -153,8 +159,8 @@ const CALL: Duration = Duration::from_secs(20);
 // ---- the commands ---------------------------------------------------------------------------
 
 /// What differs between the service managers that run the service, each a type of its own:
-/// `systemd::Systemd` on Linux. The rest (the supervisor, its tmux, attach, what status says of a
-/// `State`) is shared.
+/// `systemd::Systemd` on Linux, `launchd::Launchd` on macOS. The rest (the supervisor, its tmux,
+/// attach, what status says of a `State`) is shared.
 trait Manager {
     /// Where and when the service runs, for the usage: lines of up to 100 columns.
     fn about(&self) -> &'static str;
@@ -937,9 +943,17 @@ enum Heard {
     Ended,
 }
 
-/// `tmux -L SOCKET` with `args`.
+/// The PATH the supervisor finds tmux on (`merged_path`): its own may be launchd's bare one, or a
+/// login shell's that lacks the folder tmux is in (Homebrew's, set up only in `~/.zshrc`, say).
+static SUPERVISOR_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// `tmux -L SOCKET` with `args`, found on the supervisor's PATH in the supervisor.
 fn tmux(args: &[&str]) -> Command {
     let mut cmd = Command::new("tmux");
+    if let Some(path) = SUPERVISOR_PATH.get() {
+        // A PATH set on the command is where the command is looked for too.
+        cmd.env("PATH", path);
+    }
     cmd.args(["-L", SOCKET]).args(args);
     cmd
 }
@@ -1045,13 +1059,39 @@ fn ours_alone(folder: &Path) -> bool {
 pub fn supervise(args: &[String]) -> i32 {
     let manager = manager();
     let limited = manager.limits_starts();
+    // Run by launchd, which starts taskman itself, so that macOS names taskman (in Login Items, and
+    // when it asks about files): it goes on through the login shell, counted (below) first.
+    let (login, args) = match args {
+        [flag, shell, rest @ ..] if flag == LOGIN_FLAG => (Some(shell.as_str()), rest),
+        _ => (None, args),
+    };
+    let counted = args.first().is_some_and(|a| a == COUNTED_FLAG);
+    let args = if counted { &args[1..] } else { args };
+    let recorded = args.windows(2).find(|w| w[0] == "--path").map_or("", |w| w[1].as_str());
+    let _ = SUPERVISOR_PATH.set(merged_path(recorded, &std::env::var("PATH").unwrap_or_default()));
     // First, where the manager has no start limit of its own: a failure that comes on every start
     // (an option an update changed, say) is counted too. Nothing runs yet, so a stop meanwhile
     // loses nothing.
-    if limited && let Err(why) = count_start(crate::util::now()) {
+    if limited
+        && !counted
+        && let Err(why) = count_start(crate::util::now())
+    {
         eprintln!("taskman service: {why}; taskman attach starts it again");
+        // What a supervisor that was killed left, which nothing would stop now.
+        if tmux_out(&["list-sessions"]).is_some() {
+            eprintln!("taskman service: stopping the tmux server a killed supervisor left");
+            let _ = tmux_out(&["kill-server"]);
+        }
         let _ = Stop::GaveUp(why).keep();
         return 0;
+    }
+    if let Some(shell) = login {
+        let e = through_login_shell(shell, args);
+        eprintln!("taskman service: {}", crate::untrusted::clean(&e));
+        if limited {
+            let _ = Stop::Failed(e).keep();
+        }
+        return 1;
     }
     match supervise_with(manager.as_ref(), limited, args) {
         Ok(code) => code,
@@ -1066,15 +1106,47 @@ pub fn supervise(args: &[String]) -> i32 {
     }
 }
 
-/// Counts a start at `now` (`Starts`), forgetting why the service stopped before; or why not: too
-/// many lately, or a count that can't be kept, which could never stop a loop.
+/// The supervisor's first options where launchd runs it: the login shell to go on through.
+pub const LOGIN_FLAG: &str = "--login-shell";
+
+/// The option the supervisor goes on through the login shell with: its start is counted already.
+const COUNTED_FLAG: &str = "--counted";
+
+/// Runs `taskman service run` with `args` again through `shell` as a login shell, so the service
+/// gets the user's environment; returns only why that failed.
+fn through_login_shell(shell: &str, args: &[String]) -> String {
+    use std::os::unix::process::CommandExt;
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return format!("couldn't tell where taskman is: {e}"),
+    };
+    let Some(exe) = exe.to_str() else { return "taskman's path isn't text".into() };
+    let e = Command::new(shell).args(["-l", "-c", &login_command(exe, args)]).exec();
+    format!("couldn't run the login shell {shell}: {e}")
+}
+
+/// What the login shell runs: taskman at `exe`, its start counted, with `args`.
+fn login_command(exe: &str, args: &[String]) -> String {
+    let mut run = format!("exec {} service run {COUNTED_FLAG}", sh_quote(exe));
+    for arg in args {
+        run.push(' ');
+        run.push_str(&sh_quote(arg));
+    }
+    run
+}
+
+/// Counts a start at `now` (`Starts`), or says why not: too many lately, or a count that can't be
+/// kept, which could never stop a loop. Why the service stopped before is forgotten, but for a
+/// failure: attach, which saw the session end, may read it after launchd has started it again.
 fn count_start(now: i64) -> Result<(), String> {
     let text = std::fs::read_to_string(Starts::file()).unwrap_or_default();
     let starts = Starts::read(&text, now).start(now)?;
     starts.keep().map_err(|e| {
         format!("it couldn't count its starts ({e}), so taskman stopped starting it")
     })?;
-    let _ = std::fs::remove_file(Stop::file());
+    if !matches!(Stop::kept(), Some(Stop::Failed(_))) {
+        let _ = std::fs::remove_file(Stop::file());
+    }
     Ok(())
 }
 
@@ -1192,12 +1264,14 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         "on",
     ]);
     // The server's environment is every pane's.
-    for var in SYSTEMD_ENV {
+    for var in MANAGER_ENV {
         start.env_remove(var);
     }
     start
         .env("PATH", &path)
         .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
+        // Read only where the manager has no other way to tell (launchd), but set everywhere: one
+        // way to start the server.
         .env(SERVICE_VAR, std::process::id().to_string());
     let out = proc::run(&mut start, CALL).map_err(|e| format!("couldn't run tmux: {e}"))?;
     let said = String::from_utf8_lossy(&out.stdout);
@@ -1220,19 +1294,51 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         let _ = ended.send(Heard::Ended);
     });
 
-    let mut stopping = false;
-    while let Ok(heard) = rx.recv() {
+    // A stop is bounded, so the supervisor always stops the server itself before the manager kills
+    // it (45s): launchd kills only the supervisor, and the server, a daemon, would live on with
+    // taskman and its sessions. taskman's second SIGTERM has it stop waiting for git.
+    let (again, limit) = stop_bounds();
+    let mut stopping: Option<std::time::Instant> = None;
+    let mut asked_again = false;
+    loop {
+        let heard = match stopping {
+            None => rx.recv().ok(),
+            Some(at) => {
+                let next = at + if asked_again { limit } else { again };
+                match rx.recv_timeout(next.saturating_duration_since(std::time::Instant::now())) {
+                    Ok(heard) => Some(heard),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !asked_again => {
+                        asked_again = true;
+                        eprintln!(
+                            "taskman service: taskman is still quitting after {}s: asking it again",
+                            again.as_secs()
+                        );
+                        // SAFETY: kill sends a signal and touches no memory.
+                        unsafe { libc::kill(pid, libc::SIGTERM) };
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        eprintln!(
+                            "taskman service: taskman didn't quit in {}s: stopping its tmux server",
+                            limit.as_secs()
+                        );
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                }
+            }
+        };
         match heard {
-            Heard::Stop => {
-                // A second signal is a second SIGTERM for taskman, which then stops waiting for
-                // git.
-                stopping = true;
+            Some(Heard::Stop) => {
+                // A second signal is a second SIGTERM for taskman too.
+                stopping.get_or_insert_with(std::time::Instant::now);
                 // SAFETY: kill sends a signal and touches no memory.
                 unsafe { libc::kill(pid, libc::SIGTERM) };
             }
-            Heard::Ended => break,
+            Some(Heard::Ended) | None => break,
         }
     }
+    let stopping = stopping.is_some();
     // The lock file names who took the lock. A lock still held in this taskman's name is a process
     // it forked a moment before it was killed, which holds it until it runs its program.
     let holder = lock_holder();
@@ -1258,6 +1364,15 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     }
     let _ = tmux_out(&["kill-server"]);
     Ok(if stopping { 0 } else { status })
+}
+
+/// How long the supervisor waits for taskman to quit on a stop before it asks again, and before
+/// it stops the tmux server: within the 45s the managers give it (`TimeoutStopSec`,
+/// `ExitTimeOut`). `TASKMAN_TEST_STOP_MS` sets the second, the first three quarters of it.
+fn stop_bounds() -> (Duration, Duration) {
+    let ms = test_var("TASKMAN_TEST_STOP_MS").and_then(|v| v.to_str()?.parse().ok());
+    let limit = ms.map_or(Duration::from_secs(40), Duration::from_millis);
+    (limit * 3 / 4, limit)
 }
 
 /// The supervisor's own count of its starts, where the manager doesn't limit them
@@ -1437,6 +1552,19 @@ mod tests {
     }
 
     #[test]
+    fn goes_on_through_the_login_shell() {
+        let args = ["--path".to_string(), "/x \"y\"/bin:/it's".to_string()];
+        assert_eq!(
+            login_command("/Users/a b/taskman", &args),
+            "exec '/Users/a b/taskman' service run --counted --path '/x \"y\"/bin:/it'\\''s'"
+        );
+        assert_eq!(
+            login_command("/usr/bin/taskman", &[]),
+            "exec /usr/bin/taskman service run --counted"
+        );
+    }
+
+    #[test]
     fn counts_starts() {
         let now = 1_000_000;
         let minute = 60;
@@ -1494,6 +1622,23 @@ mod tests {
         Starts::reset();
         assert_eq!(Stop::kept(), None);
         assert!(!Starts::file().exists());
+    }
+
+    #[test]
+    fn a_start_forgets_why_it_stopped_but_a_failure() {
+        std::fs::create_dir_all(crate::store::state_dir()).unwrap();
+        let now = 1_000_000;
+        Stop::Quit.keep().unwrap();
+        count_start(now).unwrap();
+        assert_eq!(Stop::kept(), None);
+        // Attach, which saw the session end, may look after launchd has started it again.
+        Stop::Failed("it crashed".into()).keep().unwrap();
+        count_start(now + 1).unwrap();
+        assert_eq!(Stop::kept(), Some(Stop::Failed("it crashed".into())));
+        assert_eq!(
+            Starts::read(&std::fs::read_to_string(Starts::file()).unwrap(), now + 1).0.len(),
+            2
+        );
     }
 
     #[test]
