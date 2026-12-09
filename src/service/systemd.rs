@@ -3,8 +3,8 @@
 //! `taskman service install`, `uninstall` and `status` built on them.
 
 use super::{
-    CALL, ENDING, Found, HELD, Installation, Manager, NOT_INSTALLED, User, another_holds_the_state,
-    call, not_inside, not_root, test_var, tmux_ok,
+    CALL, Ending, Found, HELD, Installation, Manager, NOT_INSTALLED, START_BURST, START_MINUTES,
+    State, Stop, User, another_holds_the_state, call, not_inside, not_root, test_var, tmux_ok,
 };
 use crate::cli::out;
 use crate::keys;
@@ -15,6 +15,12 @@ use std::time::Duration;
 pub struct Systemd;
 
 impl Manager for Systemd {
+    fn about(&self) -> &'static str {
+        "Runs taskman in the background on a Linux machine with systemd, in a tmux session that \
+         starts when\nthe machine boots, with nobody logged in, once lingering is on (install turns \
+         it on where it can)."
+    }
+
     fn install(&self) -> Result<i32, String> {
         install()
     }
@@ -54,6 +60,25 @@ impl Manager for Systemd {
         let cgroup = std::fs::read_to_string(file).unwrap_or_default();
         cgroup.lines().any(|l| l.ends_with(&format!("/{UNIT}")))
     }
+
+    fn log(&self) -> String {
+        LOG.into()
+    }
+
+    /// 0 for a quit, which `Restart=on-failure` leaves stopped; `HELD`, which it doesn't restart
+    /// (`RestartPreventExitStatus`); 1, a failure it restarts, within its start limit.
+    fn exit_status(&self, end: &Ending) -> i32 {
+        match end {
+            Ending::Quit => 0,
+            Ending::Held => HELD,
+            _ => 1,
+        }
+    }
+
+    /// systemd has a start limit of its own: the unit's.
+    fn limits_starts(&self) -> bool {
+        false
+    }
 }
 
 /// taskman's unit, as attach found it.
@@ -74,27 +99,12 @@ impl Found for Service {
         Ok(())
     }
 
-    fn stopped(&self, started: bool) -> Result<(), String> {
-        let shown = show(&self.user)?;
-        if shown.running() || shown.active == "activating" {
-            return Ok(());
-        }
-        let (line, _) = report(&shown, monotonic_us());
-        if started {
-            return Err(format!("the taskman service stopped as it started: {line}"));
-        }
-        if shown.result != "success" {
-            return Err(format!("the taskman service {line}"));
-        }
-        Err(ENDING.into())
+    fn state(&self) -> Result<State, String> {
+        Ok(state(&show(&self.user)?, monotonic_us()))
     }
 
     fn ended_unexpectedly(&self) -> bool {
         ended_unexpectedly(&self.user)
-    }
-
-    fn log(&self) -> String {
-        "journalctl --user -u taskman says why".into()
     }
 }
 
@@ -104,10 +114,6 @@ const STOP: Duration = Duration::from_secs(90);
 /// The unit's name, for systemctl.
 pub const UNIT: &str = "taskman.service";
 
-/// How many starts systemd allows in `START_MINUTES` before it gives up on the unit, every start
-/// counted (systemd.unit(5)), not only the restarts after a crash.
-const START_BURST: u32 = 5;
-const START_MINUTES: u32 = 10;
 /// How long after a crash the unit starts again.
 const RESTART_SECS: u32 = 10;
 
@@ -368,57 +374,45 @@ fn span_words(span: &str) -> Option<String> {
     Some(format!("{n} {unit}{}", if n == 1 { "" } else { "s" }))
 }
 
-/// What `taskman service status` says of the unit, and its exit status, as `systemctl is-active`
-/// gives them: 0 running, 3 not, 4 not installed. `now_us` is CLOCK_MONOTONIC's time. A `Shown`
+/// Where systemd keeps what went wrong, as `report` ends a sentence with it.
+const LOG: &str = "journalctl --user -u taskman says why";
+
+/// What systemd says of the unit, as a `State`. `now_us` is CLOCK_MONOTONIC's time. A `Shown`
 /// with no `LoadState` is systemd not answering, which `show` makes an error before this.
-pub fn report(s: &Shown, now_us: u64) -> (String, i32) {
-    const AGAIN: &str = "taskman attach starts it again";
-    const LOG: &str = "journalctl --user -u taskman says why";
+pub fn state(s: &Shown, now_us: u64) -> State {
     match s.load.as_str() {
         "loaded" => {}
-        "not-found" => return ("not installed: taskman service install sets it up".into(), 4),
+        "not-found" => return State::NotInstalled,
         load => {
             let what = if load.is_empty() { "unknown" } else { load };
-            return (
-                format!(
-                    "systemd can't load the service ({what}): systemctl --user status taskman \
-                     says why"
-                ),
-                3,
-            );
+            return State::Broken(format!(
+                "systemd can't load the service ({what}): systemctl --user status taskman says why"
+            ));
         }
     }
     if s.running() {
-        let mut line = "running".to_string();
-        if s.since_us > 0 {
-            let secs = now_us.saturating_sub(s.since_us) / 1_000_000;
-            let ago = crate::util::ago_words(i64::try_from(secs).unwrap_or(i64::MAX));
-            line = format!("running, started {ago}");
-        }
-        match s.restarts {
-            0 => {}
-            1 => line.push_str(" (restarted once after a crash)"),
-            n => line.push_str(&format!(" (restarted {n} times after a crash)")),
-        }
-        return (line, 0);
+        let for_secs = (s.since_us > 0).then(|| now_us.saturating_sub(s.since_us) / 1_000_000);
+        return State::Running { for_secs, restarts: s.restarts };
     }
-    let line = match (s.active.as_str(), s.sub.as_str(), s.result.as_str()) {
+    match (s.active.as_str(), s.sub.as_str(), s.result.as_str()) {
         ("activating", "auto-restart" | "auto-restart-queued", _) => {
-            format!("restarting after a crash, in {RESTART_SECS}s or less")
+            State::Restarting(RESTART_SECS)
         }
-        ("activating", ..) => "starting".into(),
-        ("deactivating", ..) => "stopping".into(),
-        (_, _, "exit-code") if s.status == HELD => "stopped: another taskman was running on the \
-            same state. Quit that one, then: taskman attach"
-            .into(),
-        _ if s.gave_up() => format!(
-            "stopped: it was started {}, so systemd stopped starting it. {LOG}; {AGAIN}",
+        ("activating", ..) => State::Starting,
+        ("deactivating", ..) => State::Stopping { failed: s.result != "success" },
+        (_, _, "exit-code") if s.status == HELD => State::Stopped(Stop::Held),
+        _ if s.gave_up() => State::Stopped(Stop::GaveUp(format!(
+            "it was started {}, so systemd stopped starting it",
             s.limit_words()
-        ),
-        ("inactive", _, "success") => format!("stopped: taskman was quit; {AGAIN}"),
-        (_, _, result) => format!("stopped: it failed ({result}). {LOG}; {AGAIN}"),
-    };
-    (line, 3)
+        ))),
+        ("inactive", _, "success") => State::Stopped(Stop::Quit),
+        (_, _, result) => State::Stopped(Stop::Failed(result.into())),
+    }
+}
+
+/// What `taskman service status` says of the unit, and its exit status (`service::report`).
+pub fn report(s: &Shown, now_us: u64) -> (String, i32) {
+    super::report(&state(s, now_us), LOG)
 }
 
 /// Fails unless this machine runs systemd. `TASKMAN_TEST_SYSTEMD` (yes or no) stands in for
@@ -1162,6 +1156,15 @@ mod tests {
             assert!(line.starts_with("systemd can't load the service ("), "{line}");
             assert_eq!(code, 3);
         }
+    }
+
+    #[test]
+    fn exit_statuses() {
+        let statuses = [Ending::Quit, Ending::Held, Ending::Unsaid, Ending::Crashed]
+            .map(|e| Systemd.exit_status(&e));
+        assert_eq!(statuses, [0, HELD, 1, 1]);
+        assert_eq!(Systemd.exit_status(&Ending::Failed("no config".into())), 1);
+        assert!(!Systemd.limits_starts());
     }
 
     #[test]

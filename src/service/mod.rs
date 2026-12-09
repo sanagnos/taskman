@@ -12,16 +12,21 @@ use std::time::Duration;
 
 mod systemd;
 
-const USAGE: &str = "Usage: taskman service install|uninstall|status
+/// `taskman service`'s usage, with what `manager` says of where and when the service runs.
+fn usage(manager: &dyn Manager) -> String {
+    format!(
+        "Usage: taskman service install|uninstall|status
 
-Runs taskman in the background on a Linux machine with systemd, in a tmux session that starts when
-the machine boots, with nobody logged in, once lingering is on (install turns it on where it can).
+{}
 Attach to it over ssh with: taskman attach
 
   install    set it up and start it. Its sessions get this shell's PATH; run install again
              after changing it
   uninstall  stop it, as quitting taskman would, and remove it
-  status     whether it runs, and since when";
+  status     whether it runs, and since when",
+        manager.about()
+    )
+}
 
 const ATTACH_USAGE: &str = "Usage: taskman attach
 
@@ -135,14 +140,23 @@ const SYSTEMD_ENV: &[&str] = &[
 /// leaves the pane where it is; the pane gets the real address back (`set-environment`).
 const NO_BUS: &str = "unix:path=/dev/null";
 
+/// How many starts the service is allowed in `START_MINUTES` before it's given up on, every start
+/// counted, not only the restarts after a crash: systemd's start limit for the unit
+/// (systemd.unit(5)), or the supervisor's own where the manager has none (`Starts`).
+const START_BURST: u32 = 5;
+const START_MINUTES: u32 = 10;
+
 /// How long a call to tmux or to the service manager may take.
 const CALL: Duration = Duration::from_secs(20);
 
 // ---- the commands ---------------------------------------------------------------------------
 
 /// What differs between the service managers that run the service, each a type of its own:
-/// `systemd::Systemd` on Linux. The rest (the supervisor, its tmux, attach) is shared.
+/// `systemd::Systemd` on Linux. The rest (the supervisor, its tmux, attach, what status says of a
+/// `State`) is shared.
 trait Manager {
+    /// Where and when the service runs, for the usage: lines of up to 100 columns.
+    fn about(&self) -> &'static str;
     /// `taskman service install`.
     fn install(&self) -> Result<i32, String>;
     /// `taskman service uninstall`.
@@ -158,6 +172,14 @@ trait Manager {
     /// Whether the manager runs this process as part of the service, as it does a CLI session of
     /// the service's taskman, which has no `TMUX`.
     fn runs_this_process(&self) -> bool;
+    /// Where to read what went wrong, as the end of a sentence: "journalctl ... says why".
+    fn log(&self) -> String;
+    /// The supervisor's exit status when taskman ended as `end`, which tells the manager whether
+    /// to start it again.
+    fn exit_status(&self, end: &Ending) -> i32;
+    /// Whether the supervisor counts its own starts, and gives up after too many, as the manager
+    /// doesn't (`Starts`).
+    fn limits_starts(&self) -> bool;
 }
 
 /// taskman's service as attach found it.
@@ -166,14 +188,116 @@ trait Found {
     fn running(&self) -> bool;
     /// Starts it, one given up on included.
     fn start(&self) -> Result<(), String>;
-    /// Fails, saying why, once the service has stopped, while attach waits for its tmux session.
-    /// `started`: whether attach started it, rather than finding it running with no session.
-    fn stopped(&self, started: bool) -> Result<(), String>;
+    /// What the manager says of it now.
+    fn state(&self) -> Result<State, String>;
     /// Whether the service, whose tmux just ended under `taskman attach`, ended other than by a
     /// quit or a stop.
     fn ended_unexpectedly(&self) -> bool;
-    /// Where to read what went wrong, as the end of a sentence: "journalctl ... says why".
-    fn log(&self) -> String;
+}
+
+/// What the manager says of the service, for `taskman service status` and attach.
+#[derive(Debug, PartialEq, Eq)]
+pub enum State {
+    NotInstalled,
+    /// The manager can't load it: the whole line, saying what to run.
+    Broken(String),
+    Running {
+        /// How long since it started, when the manager says.
+        for_secs: Option<u64>,
+        /// How many times it was started again after a crash.
+        restarts: u32,
+    },
+    Starting,
+    /// It crashed, and starts again within this many seconds.
+    Restarting(u32),
+    /// It's stopping; `failed`, after a failure.
+    Stopping {
+        failed: bool,
+    },
+    Stopped(Stop),
+}
+
+/// Why the service is stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// taskman was quit.
+    Quit,
+    /// Another taskman held the state, so the service's couldn't start (`HELD`).
+    Held,
+    /// It was started too often: "it was started 5 times in 10 minutes, so systemd stopped
+    /// starting it".
+    GaveUp(String),
+    /// It failed in another way, as the manager puts it ("exit-code").
+    Failed(String),
+}
+
+impl State {
+    /// Whether attach should go on waiting for its tmux session.
+    fn coming(&self) -> bool {
+        matches!(self, State::Running { .. } | State::Starting | State::Restarting(_))
+    }
+
+    /// Whether it stopped, or is stopping, after a failure.
+    fn failed(&self) -> bool {
+        match self {
+            State::Stopping { failed } => *failed,
+            State::Stopped(stop) => *stop != Stop::Quit,
+            _ => false,
+        }
+    }
+}
+
+/// What `taskman service status` says of `state`, and its exit status, as `systemctl is-active`
+/// gives them: 0 running, 3 not, 4 not installed. `log` says where to read why it failed.
+pub fn report(state: &State, log: &str) -> (String, i32) {
+    const AGAIN: &str = "taskman attach starts it again";
+    let line = match state {
+        State::NotInstalled => {
+            return ("not installed: taskman service install sets it up".into(), 4);
+        }
+        State::Running { for_secs, restarts } => {
+            let mut line = match for_secs {
+                Some(secs) => {
+                    let ago = crate::util::ago_words(i64::try_from(*secs).unwrap_or(i64::MAX));
+                    format!("running, started {ago}")
+                }
+                None => "running".to_string(),
+            };
+            match restarts {
+                0 => {}
+                1 => line.push_str(" (restarted once after a crash)"),
+                n => line.push_str(&format!(" (restarted {n} times after a crash)")),
+            }
+            return (line, 0);
+        }
+        State::Broken(line) => line.clone(),
+        State::Restarting(secs) => format!("restarting after a crash, in {secs}s or less"),
+        State::Starting => "starting".into(),
+        State::Stopping { .. } => "stopping".into(),
+        State::Stopped(Stop::Held) => "stopped: another taskman was running on the same state. \
+            Quit that one, then: taskman attach"
+            .into(),
+        State::Stopped(Stop::GaveUp(why)) => format!("stopped: {why}. {log}; {AGAIN}"),
+        State::Stopped(Stop::Quit) => format!("stopped: taskman was quit; {AGAIN}"),
+        State::Stopped(Stop::Failed(how)) => format!("stopped: it failed ({how}). {log}; {AGAIN}"),
+    };
+    (line, 3)
+}
+
+/// Fails, saying why, when the service in `state` has stopped while attach waits for its tmux
+/// session. `started`: whether attach started it, rather than finding it running with no session.
+fn stopped(state: &State, started: bool, log: &str) -> Result<(), String> {
+    if state.coming() {
+        return Ok(());
+    }
+    let (line, _) = report(state, log);
+    if started {
+        return Err(format!("the taskman service stopped as it started: {line}"));
+    }
+    if state.failed() {
+        return Err(format!("the taskman service {line}"));
+    }
+    Err(ENDING.into())
 }
 
 /// The manager that runs the service here.
@@ -190,22 +314,24 @@ const ENDING: &str = "taskman is ending (quit in another terminal, or stopped): 
      again in a moment to start it";
 
 pub fn run(args: &[String]) -> i32 {
-    crate::cli::run("service", USAGE, args, |args| {
-        let mut lex = Lexer::new(args, USAGE);
+    let manager = manager();
+    let usage = usage(manager.as_ref());
+    crate::cli::run("service", &usage, args, |args| {
+        let mut lex = Lexer::new(args, &usage);
         let mut command = None;
         while let Some(arg) = lex.next()? {
             match arg {
                 Arg::Word(w) if command.is_none() => command = Some(w),
-                Arg::Word(w) => return Err(format!("unknown argument {w}\n\n{USAGE}")),
+                Arg::Word(w) => return Err(format!("unknown argument {w}\n\n{usage}")),
                 Arg::Option(_) => return Err(lex.unknown()),
             }
         }
         match command {
-            Some("install") => manager().install(),
-            Some("uninstall") => manager().uninstall(),
-            Some("status") => manager().status(),
-            Some(other) => Err(format!("unknown command service {other}\n\n{USAGE}")),
-            None => Err(format!("say what to do\n\n{USAGE}")),
+            Some("install") => manager.install(),
+            Some("uninstall") => manager.uninstall(),
+            Some("status") => manager.status(),
+            Some(other) => Err(format!("unknown command service {other}\n\n{usage}")),
+            None => Err(format!("say what to do\n\n{usage}")),
         }
     })
 }
@@ -413,7 +539,7 @@ fn attach_now() -> Result<i32, String> {
             service.start()?;
             out!("Started taskman in the background.");
         }
-        wait_for_session(service.as_ref(), started)?;
+        wait_for_session(service.as_ref(), started, &manager.log())?;
     }
     // -N: should the server end before this connects, tmux would otherwise start one, in this
     // login, which the service's next start would then join.
@@ -429,7 +555,7 @@ fn attach_now() -> Result<i32, String> {
             if service.ended_unexpectedly() {
                 return Err(format!(
                     "taskman in the background ended unexpectedly: {}",
-                    service.log()
+                    manager.log()
                 ));
             }
             return Ok(0);
@@ -553,17 +679,17 @@ fn service_socket_elsewhere() -> Option<PathBuf> {
 
 /// Waits for the service's tmux session, failing with why when the service stops meanwhile.
 /// `started`: whether attach started it, rather than finding it running with no session.
-fn wait_for_session(service: &dyn Found, started: bool) -> Result<(), String> {
+/// `log` says where to read why it failed.
+fn wait_for_session(service: &dyn Found, started: bool, log: &str) -> Result<(), String> {
     let start = std::time::Instant::now();
     let mut said = false;
     while tmux_out(&["has-session", "-t", SESSION]).is_none() {
-        service.stopped(started)?;
+        stopped(&service.state()?, started, log)?;
         // Its taskman started, in a tmux this shell doesn't look in.
         elsewhere()?;
         if start.elapsed() > attach_wait() {
             return Err(format!(
-                "the taskman service runs, but its tmux session isn't there: {}",
-                service.log()
+                "the taskman service runs, but its tmux session isn't there: {log}"
             ));
         }
         if !said && start.elapsed() > Duration::from_secs(2) {
@@ -653,7 +779,7 @@ impl Said {
     }
 
     /// Written by the service's taskman (`PANE_FLAG`) as it ends. Best effort: unwritten, the
-    /// ending counts as a failure, and systemd starts it again.
+    /// ending counts as a failure, and the service manager starts it again.
     pub fn say(&self) {
         let file = crate::store::state_dir().join(SAID_FILE);
         let _ = crate::store::write_atomic(&file, self.text().as_bytes());
@@ -707,13 +833,12 @@ impl Ending {
         }
     }
 
-    /// The supervisor's exit status: 0 for a quit, which `Restart=on-failure` leaves stopped;
-    /// `HELD`, which it doesn't restart (`RestartPreventExitStatus`); 1, a failure it restarts.
-    pub fn status(&self) -> i32 {
+    /// Why the service is stopped after this ending, for the supervisor's record (`Stop::keep`).
+    fn stop(&self) -> Stop {
         match self {
-            Ending::Quit => 0,
-            Ending::Held => HELD,
-            _ => 1,
+            Ending::Quit => Stop::Quit,
+            Ending::Held => Stop::Held,
+            other => Stop::Failed(other.says().unwrap_or_default()),
         }
     }
 
@@ -851,8 +976,10 @@ pub fn supervise(args: &[String]) -> i32 {
 }
 
 fn supervise_with(args: &[String]) -> Result<i32, String> {
+    let manager = manager();
+    let usage = usage(manager.as_ref());
     let mut recorded = None;
-    let mut lex = Lexer::new(args, USAGE);
+    let mut lex = Lexer::new(args, &usage);
     while let Some(arg) = lex.next()? {
         match arg {
             Arg::Option("--path") => recorded = Some(lex.value()?.to_string()),
@@ -902,6 +1029,22 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     let _ = Said::take();
+    let limited = manager.limits_starts();
+    if limited {
+        let now = crate::util::now();
+        let text = std::fs::read_to_string(Starts::file()).unwrap_or_default();
+        match Starts::read(&text, now).start(now) {
+            Ok(starts) => {
+                starts.keep();
+                let _ = std::fs::remove_file(Stop::file());
+            }
+            Err(why) => {
+                eprintln!("taskman service: {why}; taskman attach starts it again");
+                Stop::GaveUp(why).keep();
+                return Ok(0);
+            }
+        }
+    }
 
     // The pane's user bus: the server's own can't be reached (`NO_BUS`).
     let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
@@ -1007,9 +1150,102 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
     {
         eprintln!("taskman service: {}", crate::untrusted::clean(&says));
     }
-    let status = end.status();
+    let status = manager.exit_status(&end);
+    if limited {
+        // A stop is taskman's quit, as the supervisor had it quit.
+        if stopping { Stop::Quit } else { end.stop() }.keep();
+    }
     let _ = tmux_out(&["kill-server"]);
     Ok(if stopping { 0 } else { status })
+}
+
+/// The supervisor's own count of its starts, where the manager doesn't limit them
+/// (`Manager::limits_starts`): their times in unix seconds, those in the last `START_MINUTES`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Starts(Vec<i64>);
+
+impl Starts {
+    /// The file the starts are kept in, in the state folder.
+    fn file() -> PathBuf {
+        crate::store::state_dir().join("service-starts")
+    }
+
+    /// The starts in `text` (a time on each line) that are in the last `START_MINUTES` at `now`;
+    /// any later than `now` too, as the clock was set back, so a loop can't hide behind it.
+    pub fn read(text: &str, now: i64) -> Self {
+        let since = now - i64::from(START_MINUTES) * 60;
+        Self(text.lines().filter_map(|l| l.trim().parse().ok()).filter(|&t| t > since).collect())
+    }
+
+    /// With a start at `now`, or why not: too many in the last `START_MINUTES`.
+    pub fn start(mut self, now: i64) -> Result<Self, String> {
+        if self.0.len() >= START_BURST as usize {
+            return Err(format!(
+                "it was started {START_BURST} times in {START_MINUTES} minutes, so taskman \
+                 stopped starting it"
+            ));
+        }
+        self.0.push(now);
+        Ok(self)
+    }
+
+    fn text(&self) -> String {
+        self.0.iter().map(|t| format!("{t}\n")).collect()
+    }
+
+    /// Best effort: a start that can't be kept isn't counted.
+    fn keep(&self) {
+        let _ = crate::store::write_atomic(&Self::file(), self.text().as_bytes());
+    }
+
+    /// Forgets the starts and why the service stopped, as for a start by hand: `taskman attach`
+    /// starting the service again after it gave up.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for launchd's attach, which comes next"))]
+    pub fn reset() {
+        let _ = std::fs::remove_file(Self::file());
+        let _ = std::fs::remove_file(Stop::file());
+    }
+}
+
+/// The supervisor's record of why the service stopped, where the manager can't say
+/// (`Manager::limits_starts`), for `taskman service status`: one line for the kind, then why.
+impl Stop {
+    fn file() -> PathBuf {
+        crate::store::state_dir().join("service-stopped")
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Stop::Quit => "quit\n".into(),
+            Stop::Held => "held\n".into(),
+            Stop::GaveUp(why) => format!("gave-up\n{why}\n"),
+            Stop::Failed(why) => format!("failed\n{why}\n"),
+        }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "for launchd's status, which comes next"))]
+    pub fn parse(text: &str) -> Option<Stop> {
+        let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+        let rest = rest.trim_end().to_string();
+        match first {
+            "quit" => Some(Stop::Quit),
+            "held" => Some(Stop::Held),
+            "gave-up" => Some(Stop::GaveUp(rest)),
+            "failed" => Some(Stop::Failed(rest)),
+            _ => None,
+        }
+    }
+
+    /// Best effort: unwritten, status can't say why.
+    fn keep(&self) {
+        let _ = crate::store::write_atomic(&Self::file(), self.text().as_bytes());
+    }
+
+    /// The last record the supervisor kept.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for launchd's status, which comes next"))]
+    fn kept() -> Option<Stop> {
+        Self::parse(&std::fs::read_to_string(Self::file()).ok()?)
+    }
 }
 
 #[cfg(test)]
@@ -1037,7 +1273,10 @@ mod tests {
         assert_eq!(read(true, None, true, true), Ending::Held);
         assert_eq!(read(true, failed(), false, false), Ending::Held);
         // A failed start or an error is a failure, whatever else it left.
-        assert_eq!(read(false, failed(), false, false).status(), 1);
+        assert_eq!(
+            read(false, failed(), false, false).stop(),
+            Stop::Failed("taskman couldn't start: couldn't read config.json".into())
+        );
         assert!(matches!(read(false, failed(), true, true), Ending::Failed(_)));
         // Unsaid: a signal from elsewhere, the server gone, a kill or crash. All restart.
         assert_eq!(read(false, None, true, false), Ending::ServerGone);
@@ -1045,13 +1284,106 @@ mod tests {
         assert_eq!(read(false, None, false, false), Ending::Unsaid);
         let errored = read(false, Some(Said::Errored("broken pipe".into())), false, true);
         assert_eq!(errored.says().unwrap(), "taskman stopped with an error: broken pipe");
-        let statuses = [Ending::Quit, Ending::Held, Ending::Unsaid, Ending::Crashed, errored];
-        assert_eq!(statuses.map(|e| e.status()), [0, HELD, 1, 1, 1]);
+        assert_eq!(Ending::Quit.stop(), Stop::Quit);
+        assert_eq!(Ending::Held.stop(), Stop::Held);
+        assert!(matches!(errored.stop(), Stop::Failed(why) if why.contains("broken pipe")));
         assert_eq!(Ending::Quit.says(), None);
         assert_eq!(Ending::Held.says(), None);
         assert_eq!(
             read(false, failed(), false, false).says().unwrap(),
             "taskman couldn't start: couldn't read config.json"
+        );
+    }
+
+    #[test]
+    fn counts_starts() {
+        let now = 1_000_000;
+        let minute = 60;
+        let text =
+            format!("{}\n{}\nnot a time\n{}\n", now - 11 * minute, now - 9 * minute, now + 5);
+        // Older than the window goes; a time ahead of the clock stays.
+        assert_eq!(Starts::read(&text, now), Starts(vec![now - 9 * minute, now + 5]));
+        let mut starts = Starts::read("", now);
+        for i in 0..5 {
+            starts = starts.start(now + i).unwrap();
+        }
+        assert_eq!(Starts::read(&starts.text(), now + 4).0.len(), 5);
+        assert_eq!(
+            starts.start(now + 5).unwrap_err(),
+            "it was started 5 times in 10 minutes, so taskman stopped starting it"
+        );
+        // Ten minutes after the first, there's room again.
+        let later = Starts::read(&Starts((0..5).map(|i| now + i).collect()).text(), now + 600);
+        assert!(later.start(now + 600).is_ok());
+    }
+
+    #[test]
+    fn keeps_why_it_stopped() {
+        let stops = [
+            Stop::Quit,
+            Stop::Held,
+            Stop::GaveUp("it was started 5 times in 10 minutes".into()),
+            Stop::Failed("taskman crashed or was killed".into()),
+        ];
+        for stop in stops {
+            assert_eq!(Stop::parse(&stop.text()), Some(stop));
+        }
+        assert_eq!(Stop::parse("stopping\n"), None);
+        assert_eq!(Stop::parse(""), None);
+    }
+
+    #[test]
+    fn the_supervisors_record_goes_with_a_reset() {
+        std::fs::create_dir_all(crate::store::state_dir()).unwrap();
+        Starts(vec![1, 2]).keep();
+        Stop::Held.keep();
+        assert_eq!(Stop::kept(), Some(Stop::Held));
+        Starts::reset();
+        assert_eq!(Stop::kept(), None);
+        assert!(!Starts::file().exists());
+    }
+
+    #[test]
+    fn status_and_attach_read_a_state() {
+        let log = "the log says why";
+        let report = |state| report(&state, log);
+        assert_eq!(report(State::NotInstalled).1, 4);
+        assert_eq!(report(State::Running { for_secs: None, restarts: 0 }), ("running".into(), 0));
+        assert_eq!(
+            report(State::Stopped(Stop::GaveUp(
+                "it was started 5 times in 10 minutes, so \
+                taskman stopped starting it"
+                    .into()
+            )))
+            .0,
+            "stopped: it was started 5 times in 10 minutes, so taskman stopped starting it. the \
+             log says why; taskman attach starts it again"
+        );
+        assert_eq!(report(State::Broken("can't load it".into())), ("can't load it".into(), 3));
+        // Attach waits while it runs or starts, and says why it stopped otherwise.
+        for coming in [
+            State::Starting,
+            State::Restarting(10),
+            State::Running { for_secs: Some(5), restarts: 1 },
+        ] {
+            assert_eq!(stopped(&coming, true, log), Ok(()));
+        }
+        assert_eq!(
+            stopped(&State::Stopped(Stop::Held), true, log).unwrap_err(),
+            "the taskman service stopped as it started: stopped: another taskman was running on \
+             the same state. Quit that one, then: taskman attach"
+        );
+        assert!(
+            stopped(&State::Stopped(Stop::Failed("signal".into())), false, log)
+                .unwrap_err()
+                .starts_with("the taskman service stopped: it failed (signal)")
+        );
+        for ending in [State::Stopped(Stop::Quit), State::Stopping { failed: false }] {
+            assert_eq!(stopped(&ending, false, log).unwrap_err(), ENDING);
+        }
+        assert_eq!(
+            stopped(&State::Stopping { failed: true }, false, log).unwrap_err(),
+            "the taskman service stopping"
         );
     }
 
