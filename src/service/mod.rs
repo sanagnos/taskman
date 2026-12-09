@@ -236,6 +236,8 @@ pub enum Stop {
     GaveUp(String),
     /// It failed in another way, as the manager puts it ("exit-code").
     Failed(String),
+    /// Stopped, taskman didn't quit in time, so the supervisor stopped its tmux server.
+    Forced,
 }
 
 impl State {
@@ -288,6 +290,9 @@ pub fn report(state: &State, log: &str) -> (String, i32) {
             .into(),
         State::Stopped(Stop::GaveUp(why)) => format!("stopped: {why}. {log}; {AGAIN}"),
         State::Stopped(Stop::Quit) => format!("stopped: taskman was quit; {AGAIN}"),
+        State::Stopped(Stop::Forced) => format!(
+            "stopped by force after {STOP_LIMIT_SECS}s: taskman didn't quit in time. {log}; {AGAIN}"
+        ),
         State::Stopped(Stop::Failed(how)) => format!("stopped: it failed ({how}). {log}; {AGAIN}"),
     };
     (line, 3)
@@ -937,8 +942,9 @@ impl Ending {
 
 /// What the supervisor hears.
 enum Heard {
-    /// A signal asking it to stop: systemd stopping the unit, or the machine shutting down.
-    Stop,
+    /// A signal asking it to stop (the manager stopping the service, the machine shutting down),
+    /// and when it came: the stop is bounded from then.
+    Stop(std::time::Instant),
     /// taskman ended.
     Ended,
 }
@@ -1177,7 +1183,7 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     let stops = tx.clone();
     std::thread::spawn(move || {
         for _ in caught.forever() {
-            let _ = stops.send(Heard::Stop);
+            let _ = stops.send(Heard::Stop(std::time::Instant::now()));
         }
     });
 
@@ -1201,13 +1207,13 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     if leftover || service_taskman_holds_the_state() {
         let until = std::time::Instant::now() + Duration::from_secs(40);
         while crate::store::locked() && std::time::Instant::now() < until {
-            if let Ok(Heard::Stop) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let Ok(Heard::Stop(_)) = rx.recv_timeout(Duration::from_millis(200)) {
                 return stopped_early();
             }
         }
     }
     // A stop that came meanwhile: no taskman to start only to stop it again.
-    if let Ok(Heard::Stop) = rx.try_recv() {
+    if let Ok(Heard::Stop(_)) = rx.try_recv() {
         return stopped_early();
     }
     let _ = Said::take();
@@ -1300,6 +1306,7 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     let (again, limit) = stop_bounds();
     let mut stopping: Option<std::time::Instant> = None;
     let mut asked_again = false;
+    let mut cut_off = false;
     loop {
         let heard = match stopping {
             None => rx.recv().ok(),
@@ -1322,6 +1329,7 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
                             "taskman service: taskman didn't quit in {}s: stopping its tmux server",
                             limit.as_secs()
                         );
+                        cut_off = true;
                         break;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
@@ -1329,9 +1337,9 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
             }
         };
         match heard {
-            Some(Heard::Stop) => {
+            Some(Heard::Stop(at)) => {
                 // A second signal is a second SIGTERM for taskman too.
-                stopping.get_or_insert_with(std::time::Instant::now);
+                stopping.get_or_insert(at);
                 // SAFETY: kill sends a signal and touches no memory.
                 unsafe { libc::kill(pid, libc::SIGTERM) };
             }
@@ -1339,11 +1347,15 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         }
     }
     let stopping = stopping.is_some();
+    // Cut off, the server first: the manager's 45s may be nearly up.
+    if cut_off {
+        end_server(server);
+    }
     // The lock file names who took the lock. A lock still held in this taskman's name is a process
     // it forked a moment before it was killed, which holds it until it runs its program.
     let holder = lock_holder();
     let held = crate::store::locked() && holder != Some(pid);
-    let server_gone = tmux_out(&["has-session", "-t", SESSION]).is_none();
+    let server_gone = cut_off || tmux_out(&["has-session", "-t", SESSION]).is_none();
     let end = Ending::read(held, Said::take(), server_gone, crate::add::left_behind());
     if end == Ending::Held {
         let who = holder.map(|p| format!(" (pid {p})")).unwrap_or_default();
@@ -1359,19 +1371,44 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     }
     let status = manager.exit_status(&end);
     if limited {
-        // A stop is taskman's quit, as the supervisor had it quit.
-        let _ = if stopping { Stop::Quit } else { end.stop() }.keep();
+        // A stop is taskman's quit, as the supervisor had it quit, unless it had to be forced.
+        let stop = match (stopping, cut_off) {
+            (true, true) => Stop::Forced,
+            (true, false) => Stop::Quit,
+            (false, _) => end.stop(),
+        };
+        let _ = stop.keep();
     }
-    let _ = tmux_out(&["kill-server"]);
+    if !cut_off {
+        let _ = tmux_out(&["kill-server"]);
+    }
     Ok(if stopping { 0 } else { status })
 }
+
+/// Ends the tmux server at `pid` without asking tmux: SIGTERM, on which it hangs up its panes and
+/// exits, then SIGKILL a second later if it hasn't.
+fn end_server(pid: i32) {
+    // SAFETY: kill sends a signal and touches no memory; `pid` is above 0 (checked as read).
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let until = std::time::Instant::now() + Duration::from_secs(1);
+    while process::alive(pid) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if process::alive(pid) {
+        // SAFETY: as above.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+}
+
+/// How long the supervisor gives taskman to quit on a stop before it stops its tmux server.
+const STOP_LIMIT_SECS: u64 = 40;
 
 /// How long the supervisor waits for taskman to quit on a stop before it asks again, and before
 /// it stops the tmux server: within the 45s the managers give it (`TimeoutStopSec`,
 /// `ExitTimeOut`). `TASKMAN_TEST_STOP_MS` sets the second, the first three quarters of it.
 fn stop_bounds() -> (Duration, Duration) {
     let ms = test_var("TASKMAN_TEST_STOP_MS").and_then(|v| v.to_str()?.parse().ok());
-    let limit = ms.map_or(Duration::from_secs(40), Duration::from_millis);
+    let limit = ms.map_or(Duration::from_secs(STOP_LIMIT_SECS), Duration::from_millis);
     (limit * 3 / 4, limit)
 }
 
@@ -1440,6 +1477,7 @@ impl Stop {
         match self {
             Stop::Quit => "quit\n".into(),
             Stop::Held => "held\n".into(),
+            Stop::Forced => "forced\n".into(),
             Stop::GaveUp(why) => format!("gave-up\n{why}\n"),
             Stop::Failed(why) => format!("failed\n{why}\n"),
         }
@@ -1456,6 +1494,7 @@ impl Stop {
         match first {
             "quit" => Some(Stop::Quit),
             "held" => Some(Stop::Held),
+            "forced" => Some(Stop::Forced),
             "gave-up" => Some(Stop::GaveUp(rest)),
             "failed" => Some(Stop::Failed(rest)),
             _ => None,
@@ -1596,6 +1635,7 @@ mod tests {
         let stops = [
             Stop::Quit,
             Stop::Held,
+            Stop::Forced,
             Stop::GaveUp("it was started 5 times in 10 minutes".into()),
             Stop::Failed("taskman crashed or was killed".into()),
         ];

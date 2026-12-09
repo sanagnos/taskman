@@ -96,8 +96,13 @@ impl Manager for Launchd {
         let user = User::me()?;
         let file = agent_file(&user);
         let Some(text) = own_agent(&file)? else { return Err(NOT_INSTALLED.into()) };
-        if let Some(gone) = program_gone(&text) {
-            return Err(format!("the taskman service can't start: {gone}"));
+        // One that runs, started before its program went, is attached to.
+        if !running_now()
+            && let Some(exe) = program_gone(&text)
+        {
+            return Err(format!(
+                "the taskman service can't start: taskman isn't at {exe} any more: {INSTALL_AGAIN}"
+            ));
         }
         Ok(Box::new(Service { file, loaded: loaded() }))
     }
@@ -166,8 +171,8 @@ fn logged_in() -> Result<(), String> {
     }
     match launchctl(&["print", &domain()]) {
         Ok(_) => Ok(()),
-        // "Could not find domain for port identifier": no login session.
-        Err(e) if e.contains("domain") => Err(NO_GUI.into()),
+        // "Could not find domain for port identifier", or nothing said: no login session.
+        Err(e) if e.contains("domain") || e.ends_with(" failed") => Err(NO_GUI.into()),
         Err(e) => Err(format!("launchctl couldn't read your login session: {e}")),
     }
 }
@@ -201,14 +206,16 @@ fn load(file: &Path) -> Result<(), String> {
     // Turns on an agent `launchctl disable` turned off, which loading would otherwise refuse.
     let _ = launchctl(&["enable", &target()]);
     let file = file.to_str().ok_or("the agent's path isn't text")?;
+    // Before the load, which may start it, and count its start, before bootstrap returns.
+    let _ = crate::store::write_atomic(&loaded_file(), crate::util::now().to_string().as_bytes());
     launchctl(&["bootstrap", &domain(), file]).map_err(|e| {
+        let _ = std::fs::remove_file(loaded_file());
         format!(
             "launchd wouldn't load taskman's service ({e}). If you turned taskman off in System \
              Settings > General > Login Items & Extensions (Allow in the Background), turn it on \
              there, then run this again"
         )
     })?;
-    let _ = crate::store::write_atomic(&loaded_file(), crate::util::now().to_string().as_bytes());
     Ok(())
 }
 
@@ -219,11 +226,22 @@ fn loaded_file() -> PathBuf {
 
 /// Whether launchd has had the agent loaded a while, and hasn't started it since.
 fn never_ran() -> bool {
-    let Some(at) = std::fs::read_to_string(loaded_file()).ok().and_then(|t| t.trim().parse().ok())
-    else {
-        return false;
-    };
-    crate::util::now() - at > NEVER_RAN_SECS && Starts::last().is_none_or(|last| last < at)
+    let at = std::fs::read_to_string(loaded_file()).ok().and_then(|t| t.trim().parse().ok());
+    at.is_some_and(|at| unstarted_since(at, NEVER_RAN_SECS))
+}
+
+/// Whether launchd hasn't started it again after the failure the supervisor recorded, a while
+/// after it would have: turned off under Login Items meanwhile, say.
+fn never_restarted() -> bool {
+    let at = std::fs::metadata(Stop::file()).and_then(|m| m.modified()).ok();
+    let at = at.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    at.and_then(|d| i64::try_from(d.as_secs()).ok())
+        .is_some_and(|at| unstarted_since(at, i64::from(THROTTLE_SECS) + NEVER_RAN_SECS))
+}
+
+/// Whether `wait` seconds have passed since `at` with no start counted since.
+fn unstarted_since(at: i64, wait: i64) -> bool {
+    crate::util::now() - at > wait && Starts::last().is_none_or(|last| last < at)
 }
 
 /// Whether taskman runs in the service: its tmux session is there, or the service's taskman holds
@@ -296,7 +314,8 @@ fn locale() -> Vec<(String, String)> {
     let mut vars: Vec<(String, String)> = std::env::vars()
         .filter(|(k, v)| {
             (k == "LANG"
-                || k.strip_prefix("LC_").is_some_and(|r| r.chars().all(|c| c.is_ascii_uppercase())))
+                || k.strip_prefix("LC_")
+                    .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_uppercase())))
                 && !v.is_empty()
                 && xml_text(v)
         })
@@ -379,7 +398,6 @@ pub fn plist_text(agent: &Plist) -> Result<String, String> {
     ))
 }
 
-/// When the agent's `text` says install recorded its PATH, in unix seconds.
 /// The program the agent in `text` runs: taskman, where install found it.
 fn program(text: &str) -> Option<String> {
     let rest = text.split_once("<key>ProgramArguments</key>")?.1;
@@ -387,16 +405,16 @@ fn program(text: &str) -> Option<String> {
     Some(unxml(word))
 }
 
-/// Why launchd can't start the agent in `text`, when its program is gone: moved, or removed
-/// without `taskman uninstall`. launchd's start fails before taskman can count it, so it says
-/// nothing of it.
+/// The program of the agent in `text`, when it's gone: moved, or removed without `taskman
+/// uninstall`. launchd's start then fails before taskman can count it, so it says nothing of it.
 fn program_gone(text: &str) -> Option<String> {
-    let exe = program(text)?;
-    (!Path::new(&exe).exists()).then(|| {
-        format!("taskman isn't at {exe} any more: run taskman service install with the one you use")
-    })
+    program(text).filter(|exe| !Path::new(exe).exists())
 }
 
+/// What to do about a program that's gone.
+const INSTALL_AGAIN: &str = "run taskman service install with the one you use";
+
+/// When the agent's `text` says install recorded its PATH, in unix seconds.
 fn path_recorded(text: &str) -> Option<i64> {
     text.lines()
         .find_map(|l| l.strip_prefix(PATH_NOTE))
@@ -471,6 +489,7 @@ fn state(load: Load) -> State {
         return State::Starting;
     }
     match Stop::kept() {
+        Some(Stop::Failed(_)) if never_restarted() => State::Broken(NOT_STARTED.into()),
         Some(Stop::Failed(_)) => State::Restarting(THROTTLE_SECS),
         Some(stop) => State::Stopped(stop),
         None if never_ran() => State::Broken(NOT_STARTED.into()),
@@ -617,11 +636,19 @@ fn status() -> Result<i32, String> {
         out!("{line}");
         return Ok(code);
     };
-    let (line, code) = match program_gone(&text) {
-        Some(gone) => (format!("stopped: {gone}"), 3),
-        None => super::report(&state(Load::now()), &Launchd.log()),
+    let gone = program_gone(&text);
+    let running = running_now();
+    let (line, code) = match &gone {
+        Some(exe) if !running => {
+            (format!("stopped: taskman isn't at {exe} any more: {INSTALL_AGAIN}"), 3)
+        }
+        _ => super::report(&state(Load::now()), &Launchd.log()),
     };
     out!("{line}");
+    if let Some(exe) = gone.filter(|_| running) {
+        out!("taskman isn't at {exe} any more, so it won't start again once it stops:");
+        out!("{INSTALL_AGAIN}.");
+    }
     out!("{RUNS_WHILE}.");
     if let Some(at) = path_recorded(&text) {
         let when = crate::util::ago_words(crate::util::now() - at);
@@ -665,7 +692,7 @@ impl Found for Service {
         loop {
             match Stop::kept() {
                 Some(Stop::Failed(_) | Stop::GaveUp(_)) => return true,
-                Some(Stop::Quit | Stop::Held) => return false,
+                Some(Stop::Quit | Stop::Held | Stop::Forced) => return false,
                 None => {}
             }
             if Instant::now() > until {
@@ -760,7 +787,7 @@ mod tests {
         let text = plist_text(&agent(here.to_str().unwrap(), None)).unwrap();
         assert_eq!(program_gone(&text), None);
         let text = plist_text(&agent("/nonexistent/taskman", None)).unwrap();
-        assert!(program_gone(&text).unwrap().starts_with("taskman isn't at /nonexistent/taskman"));
+        assert_eq!(program_gone(&text).as_deref(), Some("/nonexistent/taskman"));
     }
 
     #[test]

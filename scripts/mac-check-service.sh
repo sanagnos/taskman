@@ -288,7 +288,7 @@ EOF
   pid=$(taskman_pid)
   if [ -n "$pid" ]; then
     echo "$pid" >"$record/pid-before-logout"
-    stat -f '%i %m' "$state/tickets.json" >"$record/tickets-before-logout" 2>/dev/null
+    date +%s >"$record/time-before-logout"
   else
     fail "taskman runs before the logout"
     : >"$record/pid-before-logout"
@@ -311,10 +311,17 @@ if [ -n "$before" ] && ps -p "$before" -o comm= 2>/dev/null | grep -q 'taskman$'
 else
   pass "the taskman from before the logout ended"
 fi
-if [ -s "$record/tickets-before-logout" ]; then
-  check "it saved as the logout stopped it" \
-    test "$(stat -f '%i %m' "$state/tickets.json" 2>/dev/null)" != \
-    "$(cat "$record/tickets-before-logout")"
+# Saved between this script's first part and the login's start: by the logout's stop. A save
+# since by the new taskman hides it.
+before_logout=$(cat "$record/time-before-logout" 2>/dev/null)
+saved=$(stat -f %m "$state/tickets.json" 2>/dev/null)
+started=$(sort -n "$state/service-starts" 2>/dev/null | tail -n1)
+if [ -z "$before_logout" ] || [ -z "$saved" ] || [ -z "$started" ]; then
+  skip "it saved as the logout stopped it: no times to compare"
+elif [ "$saved" -gt "$started" ]; then
+  skip "it saved as the logout stopped it: taskman has saved again since the login"
+else
+  check "it saved as the logout stopped it" test "$saved" -ge "$before_logout"
 fi
 check "tickets.json is whole" json_ok "$state/tickets.json"
 if wait_until 30 cli_pid >/dev/null; then

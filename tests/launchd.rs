@@ -191,6 +191,12 @@ fn says_when_its_program_is_gone() {
     let exe = env!("CARGO_BIN_EXE_taskman");
     let agent = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, agent.replace(exe, "/nonexistent/taskman")).unwrap();
+    // Still running, started before it went: running, and attached to.
+    let out = service(&dir, &["status"]);
+    assert_eq!(stdout(&out).lines().next(), Some("running"));
+    assert!(stdout(&out).contains("so it won't start again once it stops:"), "{}", stdout(&out));
+    assert!(attach(&dir).status.success());
+    std::fs::remove_file(dir.join("ld/session")).unwrap();
     let out = service(&dir, &["status"]);
     assert_eq!(out.status.code(), Some(3));
     let said = stdout(&out);
@@ -218,6 +224,17 @@ fn says_when_launchd_doesnt_start_it() {
     let said = stdout(&out);
     assert!(said.starts_with("stopped: launchd has it loaded but hasn't started it"), "{said}");
     assert!(said.contains("Login Items & Extensions"), "{said}");
+
+    // A crash, then no start again: restarting, then not, a while after.
+    let record = state_file(&dir, "service-stopped");
+    std::fs::write(&record, "failed\nit crashed\n").unwrap();
+    let out = service(&dir, &["status"]);
+    assert_eq!(stdout(&out).lines().next(), Some("restarting after a crash, in 10s or less"));
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&record).unwrap().set_modified(earlier).unwrap();
+    let out = service(&dir, &["status"]);
+    let said = stdout(&out);
+    assert!(said.starts_with("stopped: launchd has it loaded but hasn't started it"), "{said}");
 }
 
 #[test]
@@ -290,6 +307,11 @@ fn status_says_what_launchd_and_the_supervisor_say() {
         (
             "gave-up\nit was started 5 times in 10 minutes, so taskman stopped starting it\n",
             "stopped: it was started 5 times in 10 minutes, so taskman stopped starting it. \
+             ~/Library/Logs/taskman/service.log says why; taskman attach starts it again",
+        ),
+        (
+            "forced\n",
+            "stopped by force after 40s: taskman didn't quit in time. \
              ~/Library/Logs/taskman/service.log says why; taskman attach starts it again",
         ),
         // A failure, which launchd follows with a start.
