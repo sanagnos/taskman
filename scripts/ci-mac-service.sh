@@ -141,7 +141,7 @@ if [ -n "$pid" ]; then
   check "the tmux server ($server) is the supervisor's ($supervisor) child" \
     test -n "$server" -a "$(ps -o ppid= -p "$server" | tr -d ' ')" = "$supervisor"
   check "in the supervisor's process group" \
-    test "$(ps -o pgid= -p "$server")" = "$(ps -o pgid= -p "$supervisor")"
+    test "$(ps -o pgid= -p "$server" | tr -d ' ')" = "$(ps -o pgid= -p "$supervisor" | tr -d ' ')"
   # What a session's CLI can reach from a pane: the login session's bootstrap namespace, the
   # pasteboard and the user's keychains (44: the item isn't there, so the keychain was searched).
   out="$HOME/ci-pane"

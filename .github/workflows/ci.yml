@@ -68,30 +68,7 @@ jobs:
         env:
           OS: ${{ matrix.os }}
         run: |
-          python3 -I - target/nextest/ci/junit.xml <<'EOF'
-          import os, sys, xml.etree.ElementTree as ET
-
-          run = ET.parse(sys.argv[1]).getroot()
-          failed, flaky = [], []
-          for case in run.iter("testcase"):
-              name = f"{case.get('classname').split('::', 1)[-1]} {case.get('name')}"
-              # A rerun keeps the first attempt's failure as <flakyFailure>; a test that failed
-              # in the end (or passed on the rerun where that counts as failing) has <failure>.
-              first = case.find("flakyFailure")
-              last = next((e for e in case if e.tag in ("failure", "error")), None)
-              if last is not None:
-                  failed.append((name, (last if first is None else first).get("message")))
-              elif first is not None:
-                  flaky.append((name, first.get("message")))
-                  print(f"::warning title=Flaky test::{name} failed, then passed on its rerun")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-              out.write(f"### Tests on {os.environ['OS']}: {run.get('tests')} run, "
-                        f"{len(failed)} failed, {len(flaky)} flaky\n")
-              for title, cases in (("Failed", failed), ("Failed, then passed on the rerun", flaky)):
-                  if cases:
-                      out.write(f"\n{title}:\n\n")
-                      out.writelines(f"- `{n}`: {m}\n" for n, m in cases)
-          EOF
+          python3 -I scripts/ci-junit-report.py target/nextest/ci/junit.xml "$OS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -105,7 +82,7 @@ jobs:
 
   # The supervisor's tests (tests/service.rs) on the oldest tmux the service runs on: Ubuntu 22.04's
   # is 3.2a, whose foreground server (`tmux -D`) differs from later ones (it goes on running without
-  # a word when it can't make its socket). The test job covers the tmux of ubuntu-24.04 (3.4) and
+  # a word when it can't make its socket, which a test drives). The test job covers the tmux of ubuntu-24.04 (3.4) and
   # Homebrew's on macOS (the latest).
   service-old-tmux:
     runs-on: ubuntu-22.04
@@ -128,6 +105,15 @@ jobs:
         with:
           tool: cargo-nextest@0.9.148
       - run: cargo nextest run --locked --profile ci --test service
+      - name: Report
+        if: ${{ !cancelled() && hashFiles('target/nextest/ci/junit.xml') != '' }}
+        run: python3 -I scripts/ci-junit-report.py target/nextest/ci/junit.xml "ubuntu-22.04, tmux 3.2"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: junit-old-tmux
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
 
   # The background service under macOS's real launchd (scripts/ci-mac-service.sh): install, a
   # crash and its restart, a quit, attach, an unload as at logout, the give-up after repeated

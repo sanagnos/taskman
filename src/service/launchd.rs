@@ -9,9 +9,9 @@
 //! what status reads, as `launchctl print`'s output isn't meant to be read by programs.
 
 use super::{
-    CALL, Ending, Found, Installation, LOGIN_FLAG, Manager, NOT_INSTALLED, SERVICE_VAR, SESSION,
-    Starts, State, Stop, User, another_holds_the_state, call, kept_path, login_shell, not_inside,
-    not_root, service_taskman_holds_the_state, test_var, tmux_ok, tmux_out, usable_path,
+    CALL, Ending, Found, Installation, LOGIN_FLAG, Manager, NOT_INSTALLED, SERVICE_VAR, Starts,
+    State, Stop, User, another_holds_the_state, call, kept_path, login_shell, not_inside, not_root,
+    service_taskman_holds_the_state, session_there, test_var, tmux_ok, usable_path,
 };
 use crate::cli::out;
 use crate::{keys, process};
@@ -256,7 +256,7 @@ fn unstarted_since(at: i64, wait: i64) -> bool {
 /// Whether taskman runs in the service: its tmux session is there, or the service's taskman holds
 /// the state, starting or quitting.
 fn running_now() -> bool {
-    tmux_out(&["has-session", "-t", SESSION]).is_some() || service_taskman_holds_the_state()
+    session_there() || service_taskman_holds_the_state()
 }
 
 /// The agent's file.
@@ -490,7 +490,7 @@ fn state(load: Load) -> State {
         }
         Load::Loaded => {}
     }
-    if tmux_out(&["has-session", "-t", SESSION]).is_some() {
+    if session_there() {
         let for_secs = Starts::last().and_then(|at| u64::try_from(crate::util::now() - at).ok());
         return State::Running { for_secs, restarts: 0 };
     }
@@ -619,6 +619,11 @@ impl Installation for InstalledAgent {
                 out!("Stopping taskman: it saves and quits as on {} q.", keys::prefix());
             }
             unload().map_err(|e| format!("couldn't stop the taskman service: {e}"))?;
+        }
+        // A tmux server from before the server was the supervisor's child (it ran as a daemon,
+        // which launchd doesn't end with the job), its supervisor killed before it could stop it.
+        if !service_taskman_holds_the_state() {
+            super::stop_leftover();
         }
         std::fs::remove_file(&self.file)
             .map_err(|e| format!("couldn't remove {}: {e}", crate::store::tilde(&self.file)))?;
