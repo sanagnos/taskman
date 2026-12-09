@@ -532,18 +532,32 @@ fn pidfd_ended(fd: &OwnedFd, limit: Duration) -> bool {
     }
 }
 
-/// Fails the test unless the taskman it runs is the build it was compiled with, as far as the
-/// supervisor goes: one that names its tmux server `taskman-dev` by its socket's path. Another
-/// worktree building into a shared target folder can put an older binary there, whose supervisor
-/// names the release's (`-L taskman`), which a test with no socket folder (`TMUX_TMPDIR` missing)
-/// would send to /tmp's, a real service's.
-fn this_build() {
-    static CHECKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let ok = *CHECKED.get_or_init(|| {
-        let out = Command::new(env!("CARGO_BIN_EXE_taskman")).args(["attach", "--help"]).output();
-        out.is_ok_and(|o| stdout(&o).contains("tmux -N -L taskman-dev attach"))
-    });
-    assert!(ok, "{} isn't this build's taskman: rebuild it", env!("CARGO_BIN_EXE_taskman"));
+/// A copy of the taskman under test, made once per test process and checked to be this build
+/// before any supervisor runs it: one that names its tmux server `taskman-dev` by its socket's path.
+/// The supervisor tests run the copy, so what was checked is what runs: another worktree building
+/// into a shared target folder can put an older binary in its place meanwhile, whose supervisor
+/// names the release's server (`-L taskman`), which a test with no socket folder (`TMUX_TMPDIR`
+/// missing) would send to /tmp's, a real service's.
+fn checked_taskman() -> &'static Path {
+    static COPY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    COPY.get_or_init(|| {
+        let program = scratch_dir("service-binary").join("taskman");
+        // cp, not std::fs::copy: see tests/uninstall.rs's copy_to.
+        let copied = Command::new("sh")
+            .args(["-c", r#"cp "$1" "$2.tmp" && mv "$2.tmp" "$2""#, "sh"])
+            .arg(env!("CARGO_BIN_EXE_taskman"))
+            .arg(&program)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        let usage = Command::new(&program).args(["attach", "--help"]).output().unwrap();
+        assert!(
+            stdout(&usage).contains("tmux -N -L taskman-dev attach"),
+            "{} isn't this build's taskman: rebuild it",
+            env!("CARGO_BIN_EXE_taskman")
+        );
+        program
+    })
 }
 
 /// The user bus the tests give the supervisor: one that isn't there, so tmux's systemd support
@@ -568,10 +582,15 @@ fn supervisor_with_os(
     args: &[&str],
     env: &[(&str, &std::ffi::OsStr)],
 ) -> (Child, Server) {
-    this_build();
     std::fs::create_dir_all(dir.join("tmux")).unwrap();
     std::fs::create_dir_all(dir.join("run")).unwrap();
-    let mut cmd = taskman(dir);
+    let mut cmd = Command::new(checked_taskman());
+    for (k, v) in taskman(dir).get_envs() {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
     cmd.env("TMUX_TMPDIR", dir.join("tmux"))
         .env("XDG_RUNTIME_DIR", dir.join("run"))
         .env("DBUS_SESSION_BUS_ADDRESS", BUS)
@@ -851,6 +870,12 @@ fn the_services_tmux_sends_colours_as_taskman_wrote_them() {
         std::fs::create_dir_all(&client).unwrap();
         let mut tui = Tui::start("the_services_tmux_sends_colours", &client, cmd, LIMIT);
         tui.wait_text("stub ready for ENG-1");
+        // tmux draws the whole screen on attach, the status line last, in as many writes as it
+        // takes: the screen can show the stub's line before the card's row has come.
+        let sent = |what: &[u8]| tui.with(|t| common::contains(&t.raw, what));
+        tui.wait_until("cyan, dark grey and green sent as 38;5;N and 48;5;N", || {
+            [&b"\x1b[38;5;6m"[..], b"\x1b[38;5;8m", b"\x1b[48;5;2m"].iter().all(|s| sent(s))
+        });
         let raw = tui.with(|t| t.raw.clone());
         tui.send(b"\x02d");
         tui.wait_exit();
@@ -1506,6 +1531,27 @@ fn attach_starts_the_service_while_its_last_taskman_quits() {
     let out = attach(&dir, &[]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(acts(&dir).contains(&"systemctl --user start taskman.service".to_string()));
+}
+
+/// A service running a release, attached to from a build from source (as after `cargo install`
+/// over a release's install): their tmux names differ, said at once rather than waited out.
+#[test]
+fn attach_says_when_the_service_runs_another_build() {
+    let dir = scratch_dir("attach-other-build");
+    installed(&dir);
+    std::fs::remove_file(dir.join("sd/session")).unwrap();
+    // The release's server, where this build would look for its own: in the stand-in for /tmp.
+    let folder = dir.join(format!("tmp/tmux-{}", uid()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let _listening = std::os::unix::net::UnixListener::bind(folder.join("taskman")).unwrap();
+    let begun = Instant::now();
+    let out = attach(&dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = stderr(&out);
+    assert!(said.contains("the service runs a release of taskman (its tmux is -L taskman)"));
+    assert!(said.contains("tmux -N -L taskman attach -t taskman"), "{said}");
+    assert!(begun.elapsed() < Duration::from_secs(5), "it waited");
+    assert!(!acts(&dir).iter().any(|c| c.contains("start")), "{:?}", acts(&dir));
 }
 
 #[test]

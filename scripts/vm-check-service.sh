@@ -62,6 +62,14 @@ read -r answer
 
 taskman="${TASKMAN:-$(command -v taskman || true)}"
 [ -x "$taskman" ] || refuse "no taskman on PATH; install it, or set TASKMAN to a binary."
+# The service's tmux, by the name the taskman under test gives it: a release's is `taskman`, a
+# build from source's `taskman-dev` (its `attach --help` says which).
+tmux_name=$("$taskman" attach --help | sed -n 's/.*tmux -N -L \([^ ]*\) attach.*/\1/p')
+[ -n "$tmux_name" ] || {
+  echo "Couldn't tell the service's tmux name from: $taskman attach --help" >&2
+  exit 1
+}
+svc_tmux() { tmux -L "$tmux_name" "$@"; }
 command -v tmux >/dev/null || refuse "tmux isn't installed."
 
 passes=0
@@ -99,8 +107,8 @@ wait_until() {
 }
 svc() { systemctl --user "$@"; }
 prop() { systemctl --user show taskman.service -p "$1" --value; }
-session_up() { tmux -L taskman has-session -t taskman 2>/dev/null; }
-pane_pid() { tmux -L taskman display-message -p -t taskman '#{pane_pid}' 2>/dev/null; }
+session_up() { svc_tmux has-session -t taskman 2>/dev/null; }
+pane_pid() { svc_tmux display-message -p -t taskman '#{pane_pid}' 2>/dev/null; }
 # Whether process $1 catches SIGTERM, which taskman does once it has started (after its heartbeat).
 catches_term() {
   local caught
@@ -270,7 +278,7 @@ if sudo systemctl restart ssh 2>/dev/null || sudo systemctl restart sshd; then
   pass "sshd restarted"
   sleep 3
   if [ -n "$pid" ]; then
-    check "taskman survives an sshd restart" sh -c "[ \"\$(tmux -L taskman display-message -p \
+    check "taskman survives an sshd restart" sh -c "[ \"\$(tmux -L '$tmux_name' display-message -p \
       -t taskman '#{pane_pid}')\" = '$pid' ] && kill -0 $pid"
   else
     skip "taskman survives an sshd restart: it wasn't running"
@@ -296,7 +304,7 @@ if svc stop taskman.service; then
     check "tickets.json is saved whole" \
       python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$state/tickets.json"
   fi
-  check "no tmux server is left" sh -c "! tmux -L taskman list-sessions 2>/dev/null"
+  check "no tmux server is left" sh -c "! tmux -L '$tmux_name' list-sessions 2>/dev/null"
   if [ -n "$cli" ]; then
     cli_ended() { ! is_cli "$cli"; }
     check "the session's CLI ended with it" cli_ended
@@ -403,10 +411,10 @@ if [ -z "$pid" ]; then
   fail "taskman runs after attach"
   skip "a quit: no taskman to quit"
 else
-  tmux -L taskman send-keys -t taskman C-a q
-  dialog() { tmux -L taskman capture-pane -p -t taskman | grep -q 'Quit taskman?'; }
+  svc_tmux send-keys -t taskman C-a q
+  dialog() { svc_tmux capture-pane -p -t taskman | grep -q 'Quit taskman?'; }
   if wait_until 20 dialog; then
-    tmux -L taskman send-keys -t taskman Enter
+    svc_tmux send-keys -t taskman Enter
     inactive() { [ "$(prop ActiveState)" = inactive ]; }
     check "a quit stops the service" wait_until 45 inactive
     sleep 15

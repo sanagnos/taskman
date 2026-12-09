@@ -622,6 +622,7 @@ fn attach_now() -> Result<i32, String> {
             .into());
     }
     if tmux_out(&["has-session", "-t", SESSION]).is_none() {
+        other_build()?;
         elsewhere()?;
         // The service's taskman would only stop again, held (`HELD`).
         if let Some(who) = another_holds_the_state() {
@@ -739,6 +740,28 @@ fn elsewhere() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Fails, saying what to do, when the service's tmux has the name the other kind of build gives it
+/// (`label`): a release's service and a build from source's attach, or the other way round, after
+/// an update from one to the other or with both installed. Its socket is there and takes a
+/// connection; without this, attach would wait for a session under its own name that never comes.
+fn other_build() -> Result<(), String> {
+    let (theirs, ours) = match label() {
+        "taskman" => ("a build from source", "a release"),
+        _ => ("a release", "a build from source"),
+    };
+    let other = if label() == "taskman" { "taskman-dev" } else { "taskman" };
+    let socket = socket_here().with_file_name(other);
+    if std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        return Ok(());
+    }
+    Err(format!(
+        "the service runs {theirs} of taskman (its tmux is -L {other}), and this is {ours}: \
+         restart the service to run this one (attach with: tmux -N -L {other} attach -t {SESSION}, \
+         quit taskman there, then run taskman attach again), or attach with the taskman the \
+         service runs"
+    ))
 }
 
 /// Where this process's tmux would put the service's socket for `-L` (`label`), as tmux (from 3.2)

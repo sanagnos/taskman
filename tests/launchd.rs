@@ -123,8 +123,11 @@ fn acts(dir: &Path) -> Vec<String> {
 /// The service's tmux socket, as taskman reckons it in a test: in the stand-in for /tmp
 /// (`TASKMAN_TEST_TMUX_TMP`), named as a development build names it.
 fn sock(dir: &Path) -> PathBuf {
+    // By its real path once it's there, as taskman takes it (/var is /private/var on a Mac).
+    let tmp = dir.join("tmp");
+    let tmp = std::fs::canonicalize(&tmp).unwrap_or(tmp);
     // SAFETY: getuid reads no memory and can't fail.
-    dir.join(format!("tmp/tmux-{}/taskman-dev", unsafe { libc::getuid() }))
+    tmp.join(format!("tmux-{}/taskman-dev", unsafe { libc::getuid() }))
 }
 
 /// A call with the user's id in its domain made `UID`, the same for every tester.
