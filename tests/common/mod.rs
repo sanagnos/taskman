@@ -452,8 +452,8 @@ impl Tui {
         Tui { child, dir: dir.to_path_buf(), term, writer, stop, reader, watchdog, leave: false }
     }
 
-    /// Leaves the scratch folder when dropped, for whatever else runs there to remove (the
-    /// supervisor's guard in tests/service.rs).
+    /// Leaves the scratch folder when dropped, for whatever else runs there to remove: only with
+    /// something that will (the supervisor's guard in tests/service.rs), or the folder is left.
     pub fn leave_folder(&mut self) {
         self.leave = true;
     }
@@ -592,8 +592,11 @@ impl Tui {
 
 impl Drop for Tui {
     fn drop(&mut self) {
-        // taskman first, while the reader still drains its output.
-        kill(self.child.id().cast_signed());
+        // taskman first, while the reader still drains its output. Only while it runs: once
+        // reaped (`wait_exit`), its pid may be another process's.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            kill(self.child.id().cast_signed());
+        }
         let _ = self.child.wait();
         stubs(&self.dir).into_iter().for_each(kill);
         self.stop.store(true, Ordering::Relaxed);
