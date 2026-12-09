@@ -10,8 +10,10 @@
 # printing the service's log.
 set -u
 
-[ "${CI:-}" = true ] || {
-  echo "Refusing: this is for CI's throwaway macOS runner (CI=true)." >&2
+# Set by GitHub on its own runners, not on a Mac of yours that exports CI.
+[ "${CI:-}" = true ] && [ "${GITHUB_ACTIONS:-}" = true ] &&
+  [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || {
+  echo "Refusing: this is for a throwaway macOS runner GitHub hosts." >&2
   exit 2
 }
 [ "$(uname -s)" = Darwin ] || {
@@ -77,6 +79,8 @@ attach() {
   wait_until 60 session_up
 }
 finish() {
+  # An exit outside a check (an error in this script) fails too.
+  local rc=$?
   tmux kill-session -t ci-attach 2>/dev/null
   if [ $fails -gt 0 ]; then
     echo
@@ -93,11 +97,12 @@ finish() {
   "$taskman" service uninstall >/dev/null 2>&1
   echo
   echo "$fails failed"
-  exit $((fails > 0))
+  [ $rc -eq 0 ] || echo "the script ended early, with status $rc"
+  exit $((fails > 0 || rc != 0))
 }
 trap finish EXIT
 
-check "someone is logged in (gui/$uid)" launchctl print "gui/$uid" >/dev/null
+check "someone is logged in (gui/$uid)" sh -c "launchctl print gui/$uid >/dev/null"
 check "install" "$taskman" service install
 check "the agent is a valid property list" plutil -lint "$agent"
 program=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$agent" 2>/dev/null)

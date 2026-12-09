@@ -685,14 +685,15 @@ impl Found for Service {
     }
 
     /// From the supervisor's record, which it writes before it stops its tmux server: a failure,
-    /// which launchd follows with a start, or a give-up. Looks for up to 2 seconds, as the
-    /// supervisor ends a moment after its tmux.
+    /// which launchd follows with a start, a give-up, or a stop taskman didn't quit on, as status
+    /// counts them (`State::failed`). Looks for up to 2 seconds, as the supervisor ends a moment
+    /// after its tmux.
     fn ended_unexpectedly(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
         loop {
             match Stop::kept() {
-                Some(Stop::Failed(_) | Stop::GaveUp(_)) => return true,
-                Some(Stop::Quit | Stop::Held | Stop::Forced) => return false,
+                Some(Stop::Failed(_) | Stop::GaveUp(_) | Stop::Forced) => return true,
+                Some(Stop::Quit | Stop::Held) => return false,
                 None => {}
             }
             if Instant::now() > until {

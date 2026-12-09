@@ -1292,6 +1292,8 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     }
     let taskman = Watched::new(pid);
     keep_the_socket(Watched::new(server));
+    // For a forced stop, maybe hours from now: by then its pid may be another process's.
+    let server = Watched::new(server);
     let ended = tx;
     std::thread::spawn(move || {
         while !taskman.ended() {
@@ -1347,9 +1349,13 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         }
     }
     let stopping = stopping.is_some();
-    // Cut off, the server first: the manager's 45s may be nearly up.
+    // Cut off, the record and then the server first: the manager's 45s may be nearly up, and an
+    // attached client reads the record as the server ends.
     if cut_off {
-        end_server(server);
+        if limited {
+            let _ = Stop::Forced.keep();
+        }
+        end_server(&server);
     }
     // The lock file names who took the lock. A lock still held in this taskman's name is a process
     // it forked a moment before it was killed, which holds it until it runs its program.
@@ -1370,14 +1376,9 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         eprintln!("taskman service: {}", crate::untrusted::clean(&says));
     }
     let status = manager.exit_status(&end);
-    if limited {
-        // A stop is taskman's quit, as the supervisor had it quit, unless it had to be forced.
-        let stop = match (stopping, cut_off) {
-            (true, true) => Stop::Forced,
-            (true, false) => Stop::Quit,
-            (false, _) => end.stop(),
-        };
-        let _ = stop.keep();
+    if limited && !cut_off {
+        // A stop is taskman's quit, as the supervisor had it quit.
+        let _ = if stopping { Stop::Quit } else { end.stop() }.keep();
     }
     if !cut_off {
         let _ = tmux_out(&["kill-server"]);
@@ -1385,18 +1386,22 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     Ok(if stopping { 0 } else { status })
 }
 
-/// Ends the tmux server at `pid` without asking tmux: SIGTERM, on which it hangs up its panes and
-/// exits, then SIGKILL a second later if it hasn't.
-fn end_server(pid: i32) {
-    // SAFETY: kill sends a signal and touches no memory; `pid` is above 0 (checked as read).
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+/// Ends the tmux `server` without asking tmux: SIGTERM, on which it hangs up its panes and exits,
+/// then SIGKILL a second later if it hasn't. Neither once it has ended, so a process that has its
+/// pid since gets no signal.
+fn end_server(server: &Watched) {
+    if server.ended() {
+        return;
+    }
+    // SAFETY: kill sends a signal and touches no memory; the pid is above 0 (checked as read).
+    unsafe { libc::kill(server.pid, libc::SIGTERM) };
     let until = std::time::Instant::now() + Duration::from_secs(1);
-    while process::alive(pid) && std::time::Instant::now() < until {
+    while !server.ended() && std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(50));
     }
-    if process::alive(pid) {
+    if !server.ended() {
         // SAFETY: as above.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+        unsafe { libc::kill(server.pid, libc::SIGKILL) };
     }
 }
 
