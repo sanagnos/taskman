@@ -52,3 +52,55 @@ fn a_terminal_that_does_not_say_is_dark() {
     tui.wait_text("colour ]11;rgb:1e1e/1e1e/1e1e");
     quit(&mut tui);
 }
+
+/// In tmux, where the background service runs taskman, the terminal is asked again when the focus
+/// comes back, as it does when a client attaches: its answer redraws light and is what sessions
+/// are told from then, and keys typed around it all reach the session.
+#[test]
+fn in_tmux_the_colours_come_again_with_the_focus() {
+    let dir = scratch_dir("theme-again");
+    project(&dir, &["ENG-1"]);
+    let mut cmd = stubbed(&dir);
+    // Only read for whether it's set: nothing reaches a tmux.
+    cmd.env("TMUX", "/nonexistent/tmux-socket,1,0");
+    let mut tui = Tui::start("theme-again", &dir, cmd, LIMIT);
+    tui.wait_text("stub ready for ENG-1");
+    let footer = |tui: &Tui| tui.with(|t| t.screen().cell(39, 0).map(|c| c.bgcolor()));
+    assert_eq!(footer(&tui), Some(vt100::Color::Idx(236)), "nothing answered at start");
+    let asked =
+        |tui: &Tui| tui.with(|t| t.raw.windows(7).filter(|w| w == b"\x1b]11;?\x07").count());
+    let before = asked(&tui);
+
+    tui.send(b"\x1b[I");
+    tui.wait_until("the colours asked for again", || asked(&tui) > before);
+    tui.send(b"ec\x1b]10;rgb:0000/0000/0000\x07\x1b]11;rgb:ffff/ffff/ffff\x07ho\r");
+    tui.wait_text("got: echo");
+    tui.wait_until("a light footer", || footer(&tui) == Some(vt100::Color::Idx(254)));
+
+    tui.send(b"colour\r");
+    tui.wait_text("colour ]11;rgb:ffff/ffff/ffff");
+    quit(&mut tui);
+}
+
+/// A client attaching to tmux at another size gives the pane a new size and the focus at once, and
+/// crossterm can read a focus report that comes with a resize only with the next input (seen with
+/// tmux 3.4; a pty here doesn't time them so): so the new size alone asks again too.
+#[test]
+fn in_tmux_the_colours_come_again_with_a_new_size() {
+    let dir = scratch_dir("theme-resize");
+    project(&dir, &["ENG-1"]);
+    let mut cmd = stubbed(&dir);
+    cmd.env("TMUX", "/nonexistent/tmux-socket,1,0");
+    let mut tui = Tui::start("theme-resize", &dir, cmd, LIMIT);
+    tui.wait_text("stub ready for ENG-1");
+    let asked =
+        |tui: &Tui| tui.with(|t| t.raw.windows(7).filter(|w| w == b"\x1b]11;?\x07").count());
+    let before = asked(&tui);
+
+    tui.resize(30, 120);
+    tui.wait_until("the colours asked for again", || asked(&tui) > before);
+    tui.send(b"\x1b]11;rgb:ffff/ffff/ffff\x07");
+    let footer = |tui: &Tui| tui.with(|t| t.screen().cell(29, 0).map(|c| c.bgcolor()));
+    tui.wait_until("a light footer", || footer(&tui) == Some(vt100::Color::Idx(254)));
+    quit(&mut tui);
+}

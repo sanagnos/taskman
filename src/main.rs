@@ -576,6 +576,7 @@ fn taskman() -> anyhow::Result<()> {
         }
     }
     let mut app = app::App::new(&exe, saved, config, wake);
+    app.in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
     app.say_odd_limits();
     if before == add::Before::Crashed {
         app.warn("taskman didn't quit cleanly last time: it was killed or crashed");
@@ -828,9 +829,14 @@ fn run(
         let size = terminal.size()?;
         app.tick(ratatui::layout::Rect::new(0, 0, size.width, size.height));
         // crossterm's resize events are dropped (`read_input`), so resizes are noticed here.
-        let resized = size != std::mem::replace(&mut last_size, size);
+        let was = std::mem::replace(&mut last_size, size);
+        let resized = size != was;
         if resized {
             app.dirty.store(true, Ordering::Relaxed);
+            // Not the first size, at start.
+            if was.width > 0 {
+                app.resized(Instant::now());
+            }
             // Read the resize before drawing at the new size, or a key typed after the redraw
             // could come with it (see `Tty`). Only while the terminal is there, as below.
             if tty.wait(Duration::ZERO) == Input::Gone {
@@ -859,7 +865,11 @@ fn run(
             last_draw = Instant::now();
         }
         // Not only with a frame: these come from the sessions and the poll, which needn't draw.
-        if !app.clipboard_out.is_empty() || app.bell || !app.notify_out.is_empty() {
+        if !app.clipboard_out.is_empty()
+            || app.bell
+            || !app.notify_out.is_empty()
+            || app.ask_colours
+        {
             let mut out = std::io::stdout();
             // One clipboard: only the last write of the pass would stay on it.
             if let Some(w) = app.clipboard_to_forward() {
@@ -870,6 +880,9 @@ fn run(
             }
             for escape in app.notify_out.drain(..) {
                 let _ = write!(out, "{escape}");
+            }
+            if std::mem::take(&mut app.ask_colours) {
+                let _ = out.write_all(theme::QUERY_AGAIN);
             }
             let _ = out.flush();
         }
@@ -903,16 +916,25 @@ fn run(
     }
 }
 
-/// Hands what crossterm has read to the app. Whether there was anything.
+/// Hands what crossterm has read to the app, less the colour replies it takes. Whether there was
+/// anything.
 fn read_input(app: &mut app::App) -> std::io::Result<bool> {
     if !event::poll(Duration::ZERO)? {
         return Ok(false);
     }
+    let mut input = Vec::new();
     loop {
-        on_event(app, event::read()?);
+        app.take_input(event::read()?, &mut input);
+        for ev in input.drain(..) {
+            on_event(app, ev);
+        }
         if !event::poll(Duration::ZERO)? {
             break;
         }
+    }
+    app.end_input(&mut input);
+    for ev in input {
+        on_event(app, ev);
     }
     Ok(true)
 }
@@ -924,7 +946,7 @@ fn on_event(app: &mut app::App, ev: Event) {
         Event::Key(k) => app.on_key(keys::normalize(k)),
         Event::Paste(s) => app.on_paste(&s),
         Event::Mouse(m) => app.on_mouse(m),
-        Event::FocusGained => app.focused = Some(true),
+        Event::FocusGained => app.focus_gained(Instant::now()),
         Event::FocusLost => app.focused = Some(false),
         Event::Resize(..) => {}
     }

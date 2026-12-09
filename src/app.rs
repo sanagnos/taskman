@@ -275,6 +275,15 @@ pub struct App {
     events_unrotated: bool,
     /// Whether the terminal has the focus, as it last said (focus reports); None until it does.
     pub focused: Option<bool>,
+    /// Whether taskman runs in tmux, which answers the colour queries with the attached client's
+    /// terminal's: so they're asked again when a client may have attached (`maybe_attached`).
+    pub in_tmux: bool,
+    /// Asking again since a client may have attached (`theme::Again`).
+    asking_again: Option<theme::Again>,
+    /// The colour replies being picked out of the input meanwhile.
+    catch: theme::Catch,
+    /// Ask the terminal for its colours on the next pass (`theme::QUERY_AGAIN`).
+    pub ask_colours: bool,
     /// Shows a notification (`notify::send`, run on a thread), returning whether it's left to the
     /// terminal; tests swap it so they never reach the desktop, and record what would have.
     notifier: Arc<Notifier>,
@@ -456,6 +465,10 @@ impl App {
             events_failed: false,
             events_unrotated: false,
             focused: None,
+            in_tmux: false,
+            asking_again: None,
+            catch: theme::Catch::default(),
+            ask_colours: false,
             notifier: Arc::new(crate::notify::send),
             clipboard: Arc::new(selection::copy),
             stop_background: Arc::new(background::stop),
@@ -865,7 +878,8 @@ impl App {
     /// a drag held at an edge. The event loop waits no longer, since nothing wakes it for these;
     /// the threads' replies (`sync::Sender`) and the sessions' output do wake it.
     pub fn tick_in(&self) -> Duration {
-        [self.selection_scrolls_in(), self.drag_scrolls_in()]
+        let again = self.asking_again.as_ref().and_then(|a| a.next_in(Instant::now()));
+        [self.selection_scrolls_in(), self.drag_scrolls_in(), again]
             .into_iter()
             .flatten()
             .fold(due_in(Some(self.last_status_poll), STATUS_EVERY), Duration::min)
@@ -892,6 +906,7 @@ impl App {
         }
         self.ensure_selected_session();
         self.sleep_tick(Instant::now());
+        self.ask_colours_again(Instant::now());
         self.take_clipboards();
         if let Some(tv) = self.tickets.get_mut(self.sel) {
             tv.status.seen = true;

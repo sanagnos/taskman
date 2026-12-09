@@ -840,3 +840,77 @@ fn forms_draw_on_a_tiny_screen() {
         draw(&mut app, w, h);
     }
 }
+
+/// What `take_input` hands on from `text`, read in one go, as the event loop does.
+fn read(app: &mut App, text: &str) -> Vec<crossterm::event::Event> {
+    let mut out = Vec::new();
+    for ev in crate::theme::as_crossterm_reads(text) {
+        app.take_input(ev, &mut out);
+    }
+    app.end_input(&mut out);
+    out
+}
+
+/// In tmux, the focus coming back or a new size (a client attaching) asks the terminal again for
+/// its colours;
+/// the reply redraws in them and is what sessions are told from then, and keys typed meanwhile
+/// all arrive.
+#[test]
+fn in_tmux_the_focus_coming_back_asks_for_the_colours_again() {
+    use crate::theme::Probe;
+    use std::time::{Duration, Instant};
+    let mut app = acme_app();
+    lay_out(&mut app, 160, 40);
+    attach(&mut app, "ENG-52", "");
+    let told = |app: &App| {
+        let tv = app.tickets.iter().find(|tv| tv.t.key == "ENG-52").unwrap();
+        tv.session.as_ref().unwrap().parser.lock().unwrap().callbacks().colours.bg
+    };
+    app.in_tmux = true;
+    let now = Instant::now();
+    app.focus_gained(now);
+    app.ask_colours_again(now + Duration::from_millis(50));
+    assert!(!app.ask_colours, "tmux doesn't know them yet");
+    app.ask_colours_again(now + Duration::from_millis(100));
+    assert!(std::mem::take(&mut app.ask_colours));
+    assert!(!app.theme.light);
+
+    app.dirty.store(false, std::sync::atomic::Ordering::Relaxed);
+    let typed = read(&mut app, "ab\x1b]11;rgb:ffff/ffff/ffff\x07c");
+    assert_eq!(typed, crate::theme::as_crossterm_reads("abc"));
+    assert!(app.theme.light);
+    assert!(app.dirty.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(told(&app), [255; 3]);
+    // Answered: no more queries.
+    app.ask_colours_again(now + Duration::from_secs(5));
+    assert!(!app.ask_colours);
+
+    // A new size asks again too: a client attaching gives one.
+    app.resized(now);
+    app.ask_colours_again(now + Duration::from_millis(100));
+    assert!(std::mem::take(&mut app.ask_colours));
+
+    // A reply with no colour in it changes nothing; neither does an fg alone change the bg.
+    let before = app.probe;
+    app.focus_gained(now);
+    app.ask_colours_again(now + Duration::from_millis(100));
+    read(&mut app, "\x1b]11;rgb:zz/zz/zz\x07");
+    assert_eq!(app.probe, before);
+    read(&mut app, "\x1b]10;rgb:1010/2020/3030\x07");
+    assert_eq!(app.probe, Probe { fg: Some([0x10, 0x20, 0x30]), ..before });
+}
+
+/// Run directly in a terminal, the focus coming back or a new size asks nothing, and Alt+] is a key as ever.
+#[test]
+fn outside_tmux_the_focus_coming_back_asks_nothing() {
+    use std::time::{Duration, Instant};
+    let mut app = acme_app();
+    let now = Instant::now();
+    app.focus_gained(now);
+    app.resized(now);
+    app.ask_colours_again(now + Duration::from_secs(1));
+    assert!(!app.ask_colours);
+    let typed = "\x1b]11;rgb:ffff/ffff/ffff\x07";
+    assert_eq!(read(&mut app, typed), crate::theme::as_crossterm_reads(typed));
+    assert!(!app.theme.light);
+}
