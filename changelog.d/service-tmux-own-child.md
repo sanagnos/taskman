@@ -1,0 +1,1 @@
+- The background service runs its tmux server as its own child rather than as a daemon, so on macOS a service that's killed outright no longer leaves tmux running with taskman and its sessions in it. When tmux's server ends by itself, the service's log says how (its exit status, or the signal that ended it).
