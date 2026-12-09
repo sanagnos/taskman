@@ -12,8 +12,8 @@
 
 mod common;
 
-use common::{Tui, scratch_dir, script, taskman};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use common::{Tui, pidfd, pidfd_ended, pidfd_signal, scratch_dir, script, taskman};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -417,15 +417,37 @@ fn socket(dir: &Path) -> PathBuf {
 /// scratch folder gone `-L taskman` would reach the developer's own background service, as it
 /// once did (and a `kill-server` ended it). With `-S` a missing socket is only "no server".
 fn tmux(dir: &Path) -> Command {
-    let mut cmd = Command::new("tmux");
+    let mut cmd = Command::new(common::tmux_guard().join("tmux"));
+    common::in_scratch(&mut cmd, dir);
     cmd.env_remove("TMUX").env_remove("TMUX_TMPDIR").arg("-S").arg(socket(dir));
     cmd
 }
 
-/// A test's scratch folder (`scratch_dir`), removed as the test ends, unless a supervisor ran in
-/// it (`SUPERVISED`): its `Server` guard removes it then, once the supervisor has surely ended.
-/// Not when the test binary is ended outright (a `Tui`'s watchdog, a runner's timeout), which
-/// runs no destructors: the folder is left, which is safe.
+/// Runs `cmd`, killing it if it takes longer than `limit`: a server that's stuck mustn't hold up
+/// the test's end.
+fn run_for(cmd: &mut Command, limit: Duration) {
+    let Ok(mut child) =
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    else {
+        return;
+    };
+    let until = Instant::now() + limit;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() > until {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.wait();
+}
+
+/// A test's scratch folder (`scratch_dir`), removed as a test that passed ends, once nothing it
+/// started runs on (`common::end_processes_of`), and failing it if the tests' tmux refused a call
+/// for it (`common::tmux_guard`). Not a folder a supervisor ran in (`SUPERVISED`): its `Server`
+/// guard removes it, once the supervisor has surely ended. A test that failed leaves it, as does
+/// one whose binary is ended outright (a `Tui`'s watchdog, a runner's timeout), which runs no
+/// destructors: safe, as its processes find their stubs and socket folder still there.
 struct Scratch(PathBuf);
 
 impl AsRef<Path> for Scratch {
@@ -443,7 +465,11 @@ impl std::ops::Deref for Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if !self.0.join(SUPERVISED).exists() {
+        if std::thread::panicking() {
+            return;
+        }
+        common::assert_no_refusals(&self.0);
+        if !self.0.join(SUPERVISED).exists() && common::end_processes_of(&self.0) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -459,10 +485,14 @@ const SUPERVISED: &str = "supervised";
 /// The supervisor in a scratch folder, its server and the folder, ended in that order as the test
 /// ends (but see `Scratch`). The supervisor first, asked to stop as the service manager would:
 /// it stops at any stage, its taskman and server included; else its server is stopped under it,
-/// then it's killed. Then any server left with the folder's socket folder. The folder last, and
-/// only once the supervisor has surely ended: a supervisor still starting names its server with
-/// `-L` and `TMUX_TMPDIR`, which with the folder gone would be /tmp's, the developer's own
-/// service (`tmux`). Else the folder is left.
+/// then it's killed. Then any server left (`Server::pid`'s), and every other process started for
+/// the test (`common::end_processes_of`): a tmux call in flight, a pane. The folder last, and only
+/// once nothing started for it runs on: a tmux call made with `TMUX_TMPDIR` the folder's would
+/// reach /tmp's server with the folder gone, the developer's own service (`tmux`). Else, and
+/// when the test failed, the folder is left. Two supervisors in one folder each have a guard:
+/// the second's removes the folder, which is safe only while the first has surely ended by
+/// then, as every test that has two waits for the first to end (`ended`) before it starts the
+/// second.
 struct Server {
     dir: PathBuf,
     /// The supervisor, as a pidfd: still that process however its pid is reaped and used again.
@@ -487,27 +517,21 @@ impl Drop for Server {
         let ended = pidfd_ended(fd, Duration::ZERO)
             || (pidfd_signal(fd, libc::SIGTERM) && pidfd_ended(fd, Duration::from_secs(10)))
             || {
-                let _ = tmux(&self.dir).arg("kill-server").output();
+                run_for(tmux(&self.dir).arg("kill-server"), Duration::from_secs(5));
                 pidfd_ended(fd, Duration::from_secs(5))
             }
             || (pidfd_signal(fd, libc::SIGKILL) && pidfd_ended(fd, Duration::from_secs(10)));
-        let _ = tmux(&self.dir).arg("kill-server").output();
-        if let Some(server) = self.server.lock().unwrap().as_ref() {
+        run_for(tmux(&self.dir).arg("kill-server"), Duration::from_secs(5));
+        if let Some(server) = self.server.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = pidfd_signal(server, libc::SIGTERM)
                 && pidfd_ended(server, Duration::from_secs(5))
                 || pidfd_signal(server, libc::SIGKILL);
         }
-        end_servers_in(&self.dir);
-        if ended {
+        let none_left = common::end_processes_of(&self.dir);
+        if ended && none_left && !std::thread::panicking() {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
-}
-
-/// Ends each tmux server started for `dir` (its `TMUX_TMPDIR` is the folder's) that's still
-/// running: one whose socket is gone, which nothing else reaches.
-fn end_servers_in(dir: &Path) {
-    end_servers_with(&dir.join("tmux"));
 }
 
 /// Ends each tmux server of this user's started with `TMUX_TMPDIR` set to `folder`.
@@ -541,41 +565,6 @@ fn servers_with(folder: &Path) -> Vec<(u32, OwnedFd)> {
     found
 }
 
-/// A pidfd for `pid`: for a child, before anything waits for it, so the pid is still its.
-fn pidfd(pid: u32) -> Option<OwnedFd> {
-    let pid = libc::pid_t::try_from(pid).ok()?;
-    // SAFETY: pidfd_open takes a pid and flags, reads no memory, and returns a new descriptor or
-    // -1.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
-    // SAFETY: a descriptor pidfd_open just made, owned by nothing else.
-    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(i32::try_from(fd).unwrap()) })
-}
-
-/// Sends `signal` to the process behind the pidfd `fd`; whether it was sent.
-fn pidfd_signal(fd: &OwnedFd, signal: libc::c_int) -> bool {
-    let info = std::ptr::null::<libc::siginfo_t>();
-    // SAFETY: pidfd_send_signal reads the descriptor; `info` is null, so it reads no memory.
-    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, info, 0u32) == 0 }
-}
-
-/// Whether the process behind the pidfd `fd` has ended, or ends within `limit`: the pidfd is
-/// readable once it has, reaped or not.
-fn pidfd_ended(fd: &OwnedFd, limit: Duration) -> bool {
-    let until = Instant::now() + limit;
-    loop {
-        let mut fds = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-        let left = until.saturating_duration_since(Instant::now());
-        let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
-        // SAFETY: poll reads and writes the one pollfd in `fds`, which outlives the call.
-        match unsafe { libc::poll(fds.as_mut_ptr(), 1, ms) } {
-            n if n > 0 => return true,
-            0 => return false,
-            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
-            _ => return false,
-        }
-    }
-}
-
 /// The user bus the tests give the supervisor: one that isn't there, so tmux's systemd support
 /// never reaches the developer's own user manager, whatever the test does.
 const BUS: &str = "unix:path=/nonexistent/taskman-test-bus";
@@ -590,6 +579,19 @@ fn supervisor(dir: &Path, args: &[&str]) -> (Child, Server) {
 fn supervisor_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Child, Server) {
     let env: Vec<_> = env.iter().map(|(k, v)| (*k, std::ffi::OsStr::new(v))).collect();
     supervisor_with_os(dir, args, &env)
+}
+
+/// `args` with the tests' tmux (`common::tmux_guard`) first on the PATH install recorded
+/// (`--path`), which the supervisor looks for tmux on before its own: added, unless it's there.
+fn guarded_path(args: &[&str]) -> Vec<String> {
+    let guard = common::tmux_guard().display().to_string();
+    let mut args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+    match args.iter().position(|a| a == "--path") {
+        Some(at) if args[at + 1].split(':').any(|d| d == guard) => {}
+        Some(at) => args[at + 1] = format!("{guard}:{}", args[at + 1]),
+        None => args.extend(["--path".to_string(), guard]),
+    }
+    args
 }
 
 /// `supervisor_with`, with values that needn't be text.
@@ -608,18 +610,20 @@ fn supervisor_with_os(
         .env("JOURNAL_STREAM", "8:12345")
         .env("MEMORY_PRESSURE_WATCH", "/sys/fs/cgroup/taskman.service/memory.pressure")
         .args(["service", "run"])
-        .args(args)
+        .args(guarded_path(args))
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    std::fs::write(dir.join(SUPERVISED), "").unwrap();
     let mut child = cmd.spawn().unwrap();
+    // Once there's a supervisor, so a folder with none is left to `Scratch`, which removes it.
+    std::fs::write(dir.join(SUPERVISED), "").unwrap();
     let Some(supervisor) = pidfd(child.id()) else {
+        let why = std::io::Error::last_os_error();
         // Before anything waits for it, so the pid is still the child's.
         let _ = child.kill();
         let _ = child.wait();
-        panic!("pidfd_open failed: these tests need Linux 5.3 or newer");
+        panic!("pidfd_open failed ({why}): these tests need Linux 5.3 or newer, and pidfd_open");
     };
     (child, Server { dir: dir.to_path_buf(), supervisor, server: std::sync::Mutex::new(None) })
 }
@@ -732,7 +736,8 @@ fn a_stop_has_taskman_save_and_quit() {
     // supervisor about the service.
     let env = environment(pid);
     let path = env.iter().find_map(|v| v.strip_prefix("PATH=")).unwrap();
-    assert!(path.starts_with("/installed/bin:/usr/bin:"), "{path}");
+    let installed = format!("{}:/installed/bin:/usr/bin:", common::tmux_guard().display());
+    assert!(path.starts_with(&installed), "{path}");
     assert!(path.split(':').filter(|d| *d == "/usr/bin").count() == 1, "{path}");
     for var in ["INVOCATION_ID=", "JOURNAL_STREAM=", "MEMORY_PRESSURE_WATCH="] {
         assert!(!env.iter().any(|v| v.starts_with(var)), "{var} reached taskman");
@@ -921,8 +926,8 @@ exec "$NOTE_REAL" "$@"
 "#;
 
 fn noting_tmux(dir: &Path) -> Noting {
-    let real = Command::new("sh").args(["-c", "command -v tmux"]).output().unwrap();
-    let real = stdout(&real).trim().to_string();
+    // The tests' own, which refuses what this lets by, should this be wrong.
+    let real = common::tmux_guard().join("tmux").display().to_string();
     let folder = dir.join("tmux");
     std::fs::create_dir_all(&folder).unwrap();
     // As tmux names it, `#{socket_path}`: the real path.
@@ -940,7 +945,8 @@ fn noting_tmux(dir: &Path) -> Noting {
         ("NOTE_FOLDER", text(&folder)),
         ("NOTE_REAL", real),
     ];
-    Noting { path: format!("{}:/usr/bin:/bin", wrap.display()), log, sock, env }
+    let path = format!("{}:{}:/usr/bin:/bin", wrap.display(), common::tmux_guard().display());
+    Noting { path, log, sock, env }
 }
 
 #[test]
@@ -1010,6 +1016,41 @@ fn a_socket_tmux_prints_otherwise_ends_the_server_it_started() {
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("but there's none there"), "{err}");
     assert!(servers_with(&folder).is_empty(), "the server it started runs on");
+}
+
+#[test]
+fn the_tests_tmux_reaches_only_the_tests_own_servers() {
+    let dir = scratch("service-tmux-guard");
+    std::fs::create_dir_all(dir.join("tmux")).unwrap();
+    let guarded = |env: &[(&str, &Path)], args: &[&str]| {
+        let mut cmd = Command::new(common::tmux_guard().join("tmux"));
+        common::in_scratch(&mut cmd, &dir);
+        cmd.env_remove("TMUX").env_remove("TMUX_TMPDIR").envs(env.iter().copied()).args(args);
+        cmd.output().unwrap().status.code()
+    };
+    // SAFETY: getuid reads no memory and can't fail.
+    let uid = unsafe { libc::getuid() };
+    let theirs = format!("/tmp/tmux-{uid}/taskman");
+    let mine = dir.join("tmux/x");
+    let gone = dir.join("gone");
+    // Only `has-session`, which changes nothing, should one get through.
+    let refused = [
+        guarded(&[], &["-L", "taskman", "has-session"]),
+        guarded(&[], &["-S", &theirs, "has-session"]),
+        guarded(&[], &["-S", &format!("{}/../../x", dir.display()), "has-session"]),
+        guarded(&[("TMUX_TMPDIR", &gone)], &["-L", "taskman", "has-session"]),
+        guarded(&[("TMUX_TMPDIR", Path::new("/tmp"))], &["has-session"]),
+        guarded(&[("TMUX", Path::new(&format!("{theirs},1,0")))], &["has-session"]),
+    ];
+    assert_eq!(refused, [Some(98); 6]);
+    assert_eq!(common::refusals(&dir).lines().count(), 6, "{}", common::refusals(&dir));
+    common::forget_refusals(&dir);
+    // Its own: passed on to tmux, which finds no server there.
+    let tmpdir = dir.join("tmux");
+    assert_eq!(guarded(&[("TMUX_TMPDIR", &tmpdir)], &["-L", "taskman", "has-session"]), Some(1));
+    assert_eq!(guarded(&[], &["-S", mine.to_str().unwrap(), "has-session"]), Some(1));
+    assert_eq!(guarded(&[], &["-V"]), Some(0));
+    assert_eq!(common::refusals(&dir), "");
 }
 
 #[test]
@@ -2104,7 +2145,8 @@ fn a_signal_to_attach_reaches_tmux() {
     let mut cmd = taskman(&dir);
     cmd.env("TASKMAN_TEST_SYSTEMD", "yes").env("XDG_RUNTIME_DIR", dir.join("run"));
     cmd.env_remove("TMUX").arg("attach").stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
+    let mut child = Reaped(cmd.spawn().unwrap());
+    let child = &mut child.0;
     let pid_file = dir.join("sd/attach-pid");
     wait_for(&dir, "tmux to attach", || {
         std::fs::read_to_string(&pid_file).is_ok_and(|p| !p.trim().is_empty())
@@ -2129,6 +2171,18 @@ fn a_signal_to_attach_reaches_tmux() {
     assert_eq!(std::fs::read_to_string(dir.join("sd/attach-signal")).unwrap(), "TERM\n");
     assert_eq!(status.code(), Some(0));
     wait_for(&dir, "tmux to end", || !running(tmux));
+}
+
+/// A child killed and waited for as it's dropped, however the test ends.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
 }
 
 /// Without the service, a shell that looks like it's in one (a tmux of the user's own on the

@@ -49,8 +49,13 @@ pub fn taskman(dir: &Path) -> Command {
     }
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let path =
-        format!("{}:{}", stub_tools(dir).display(), std::env::var("PATH").unwrap_or_default());
+    let path = format!(
+        "{}:{}:{}",
+        stub_tools(dir).display(),
+        tmux_guard().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    in_scratch(&mut cmd, dir);
     cmd.env("XDG_STATE_HOME", dir.join("state"))
         .env("TASKMAN_CONFIG", dir.join("config.json"))
         .env("TASKMAN_NO_AUTOUPDATE", "1")
@@ -63,6 +68,117 @@ pub fn taskman(dir: &Path) -> Command {
         .env("PATH", path);
     cmd
 }
+
+/// Says, for the tests' tmux (`tmux_guard`) and for the end of the test (`end_processes_of`),
+/// which test's scratch folder `cmd` runs for: `TASKMAN_TEST_SCRATCH`, and its real path.
+pub fn in_scratch(cmd: &mut Command, dir: &Path) {
+    let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    cmd.env("TASKMAN_TEST_SCRATCH", dir).env("TASKMAN_TEST_SCRATCH_REAL", real);
+}
+
+/// The folder of the tests' `tmux`, which `taskman` puts on PATH ahead of the real one: it passes
+/// a call on to the real tmux only when the server it would reach has its socket in the test's
+/// scratch folder (`in_scratch`): by `-S`; through `TMUX`, from a pane; or in `TMUX_TMPDIR`,
+/// which must be there, as tmux takes one that isn't for /tmp, where the developer's own servers
+/// are. It refuses any other, failing with 98 and noting it (`refusals`). Outside every scratch
+/// folder, so a folder removed while a test's process runs on leaves it on the PATH, ahead of
+/// the real tmux, rather than lets the real tmux be found.
+pub fn tmux_guard() -> &'static Path {
+    static GUARD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    GUARD.get_or_init(|| {
+        let guard = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tmux-guard");
+        std::fs::create_dir_all(guard.join("refused")).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let real = std::env::split_paths(&path)
+            .filter(|d| *d != guard)
+            .map(|d| d.join("tmux"))
+            .find(|t| t.is_file())
+            .map(|t| t.display().to_string())
+            .unwrap_or_default();
+        // As one write each: test binaries running at once write the same.
+        for (name, text) in [("real", real.as_str()), ("tmux", TMUX_GUARD)] {
+            let part = guard.join(format!("{name}.{}", std::process::id()));
+            std::fs::write(&part, text).unwrap();
+            if name == "tmux" {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::rename(&part, guard.join(name)).unwrap();
+        }
+        guard
+    })
+}
+
+/// What the tests' tmux refused for the test in `dir`, a line each.
+pub fn refusals(dir: &Path) -> String {
+    let name = dir.file_name().unwrap_or_default();
+    std::fs::read_to_string(tmux_guard().join("refused").join(name)).unwrap_or_default()
+}
+
+/// Forgets what the tests' tmux refused for the test in `dir`: for a test of the refusals.
+pub fn forget_refusals(dir: &Path) {
+    let name = dir.file_name().unwrap_or_default();
+    let _ = std::fs::remove_file(tmux_guard().join("refused").join(name));
+}
+
+/// Fails the test if the tests' tmux refused anything for it.
+pub fn assert_no_refusals(dir: &Path) {
+    let refused = refusals(dir);
+    assert!(
+        refused.is_empty(),
+        "the tests' tmux refused calls that could reach another server:\n{refused}"
+    );
+}
+
+const TMUX_GUARD: &str = r#"#!/bin/sh
+# The tests' tmux (tests/common, `tmux_guard`): the real one only for a server in the test's
+# scratch folder.
+here=${0%/*}
+real=$(cat "$here/real" 2>/dev/null)
+[ -n "$real" ] || { echo "tmux: not found" >&2; exit 127; }
+[ "$*" = -V ] && exec "$real" -V
+scratch=${TASKMAN_TEST_SCRATCH:-}
+refuse() {
+    why=$1
+    shift
+    name=${scratch##*/}
+    printf '%s: tmux %s (TMUX=%s TMUX_TMPDIR=%s)\n' "$why" "$*" "${TMUX-}" "${TMUX_TMPDIR-}" \
+        >> "$here/refused/${name:-unknown}"
+    echo "the tests' tmux refused ($why): tmux $*" >&2
+    exit 98
+}
+under() {
+    [ -n "$scratch" ] || return 1
+    case "$1" in */../*|*/..) return 1 ;; esac
+    case "$1" in "$scratch"/*|"${TASKMAN_TEST_SCRATCH_REAL:-$scratch}"/*) return 0 ;; esac
+    return 1
+}
+sock= label=
+options() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -S) sock=$2; shift 2 ;;
+            -L) label=$2; shift 2 ;;
+            -S?*) sock=${1#-S}; shift ;;
+            -L?*) label=${1#-L}; shift ;;
+            -f|-c|-T) shift 2 ;;
+            --) return ;;
+            -*) shift ;;
+            *) return ;;
+        esac
+    done
+}
+options "$@"
+if [ -n "$sock" ]; then
+    under "$sock" || refuse "-S outside the test's folder" "$@"
+elif [ -z "$label" ] && [ -n "${TMUX:-}" ]; then
+    under "${TMUX%%,*}" || refuse "TMUX outside the test's folder" "$@"
+else
+    under "${TMUX_TMPDIR:-}" || refuse "TMUX_TMPDIR outside the test's folder" "$@"
+    [ -d "$TMUX_TMPDIR" ] || refuse "TMUX_TMPDIR isn't there, so tmux would use /tmp" "$@"
+fi
+exec "$real" "$@"
+"#;
 
 /// `dir/bin`, where tests put the commands they stub, with gh, the keychain tools (`security`,
 /// `secret-tool`) and systemd's (`systemctl`, `loginctl`, so no test reaches the machine's own
@@ -379,6 +495,8 @@ pub struct Tui {
     watchdog: Watchdog,
     /// Whether dropping it leaves the scratch folder (`leave_folder`).
     leave: bool,
+    /// Whether taskman has been reaped, after which the watchdog doesn't signal its pid.
+    reaped: Arc<AtomicBool>,
 }
 
 impl Tui {
@@ -415,10 +533,15 @@ impl Tui {
         let (child, master) = spawn_in_pty(cmd);
         let pid = child.id().cast_signed();
         let d = dir.to_path_buf();
+        let reaped = Arc::new(AtomicBool::new(false));
+        let gone = reaped.clone();
         let watchdog = Watchdog::start(name, limit, move || {
             on_timeout();
-            kill(pid);
-            stubs(&d).into_iter().for_each(kill);
+            // Once reaped, its pid may be another process's.
+            if !gone.load(Ordering::Relaxed) {
+                kill(pid);
+            }
+            stubs(&d).into_iter().for_each(|pid| kill_stub(&d, pid));
         });
         let term = Arc::new(Mutex::new(Terminal {
             parser: vt100::Parser::new(dim(40), dim(160), 1000),
@@ -449,7 +572,8 @@ impl Tui {
             })
         };
         let reader = Some(reader);
-        Tui { child, dir: dir.to_path_buf(), term, writer, stop, reader, watchdog, leave: false }
+        let dir = dir.to_path_buf();
+        Tui { child, dir, term, writer, stop, reader, watchdog, leave: false, reaped }
     }
 
     /// Leaves the scratch folder when dropped, for whatever else runs there to remove: only with
@@ -525,6 +649,7 @@ impl Tui {
         let until = Instant::now() + WAIT;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
+                self.reaped.store(true, Ordering::Relaxed);
                 return status;
             }
             assert!(
@@ -598,13 +723,19 @@ impl Drop for Tui {
             kill(self.child.id().cast_signed());
         }
         let _ = self.child.wait();
-        stubs(&self.dir).into_iter().for_each(kill);
+        self.reaped.store(true, Ordering::Relaxed);
+        stubs(&self.dir).into_iter().for_each(|pid| kill_stub(&self.dir, pid));
         self.stop.store(true, Ordering::Relaxed);
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
-        if !self.leave {
-            let _ = std::fs::remove_dir_all(&self.dir);
+        // A test that failed leaves its folder, and with it the stubs first on its processes'
+        // PATH, should one of them run on; one that passed, once nothing of its runs on.
+        if !self.leave && !std::thread::panicking() {
+            assert_no_refusals(&self.dir);
+            if end_processes_of(&self.dir) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
         }
     }
 }
@@ -613,6 +744,129 @@ fn kill(pid: i32) {
     if pid > 0 {
         // SAFETY: sends a signal; no memory is involved.
         unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+}
+
+/// Kills `pid`, read from a stub's pid file in `dir`, if it's still a process of the test's: by
+/// then it may have ended, and its pid be another process's. On Linux, only one started for the
+/// test (`ours`); elsewhere, as it is.
+fn kill_stub(dir: &Path, pid: i32) {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(fd) = u32::try_from(pid).ok().and_then(pidfd) else { return };
+        if ours(dir, pid.cast_unsigned()) {
+            pidfd_signal(&fd, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    kill(pid);
+}
+
+/// Whether process `pid` was started for the test in `dir`: its environment names the folder
+/// (`in_scratch`, `taskman`'s state folder, or the folder's `tmux` as tmux's).
+#[cfg(target_os = "linux")]
+fn ours(dir: &Path, pid: u32) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let marks: Vec<Vec<u8>> = [
+        ("TASKMAN_TEST_SCRATCH=", dir.to_path_buf()),
+        ("XDG_STATE_HOME=", dir.join("state")),
+        ("TMUX_TMPDIR=", dir.join("tmux")),
+    ]
+    .iter()
+    .map(|(k, v)| [k.as_bytes(), v.as_os_str().as_bytes()].concat())
+    .collect();
+    let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+    env.split(|&b| b == 0).any(|v| marks.iter().any(|m| v == m.as_slice()))
+}
+
+/// Ends every process started for the test in `dir` (`ours`) that's still running, as the test
+/// ends: one left behind by a supervisor, a tmux server, a pane, a tmux call in flight, which
+/// would run on with the folder gone. Whether none is left, so the folder can be removed: not
+/// when it can't tell (/proc another pid namespace's, as in a sandbox that didn't mount its own).
+/// Elsewhere than Linux, it can't look: true.
+pub fn end_processes_of(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // In rounds: one ended may have started another meanwhile (a stub's loop).
+        for _ in 0..5 {
+            let Some(found) = processes_of(dir) else { return false };
+            if found.is_empty() {
+                return true;
+            }
+            for (_, fd) in &found {
+                let _ = pidfd_signal(fd, libc::SIGTERM) && pidfd_ended(fd, Duration::from_secs(5))
+                    || pidfd_signal(fd, libc::SIGKILL) && pidfd_ended(fd, Duration::from_secs(5));
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
+/// The processes started for the test in `dir` (`ours`), each with a pidfd taken before its
+/// environment was read, so a signal through it reaches the process read. None when /proc isn't
+/// this process's pid namespace's, where its pids would name other processes than pidfd_open's.
+#[cfg(target_os = "linux")]
+pub fn processes_of(dir: &Path) -> Option<Vec<(u32, OwnedFd)>> {
+    let me = std::fs::read_link("/proc/self").ok()?;
+    if me.to_str()? != std::process::id().to_string() {
+        return None;
+    }
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let Some(fd) = pidfd(pid) else { continue };
+        if ours(dir, pid) {
+            found.push((pid, fd));
+        }
+    }
+    Some(found)
+}
+
+/// A pidfd for `pid`: for a child, before anything waits for it, so the pid is still its.
+#[cfg(target_os = "linux")]
+pub fn pidfd(pid: u32) -> Option<OwnedFd> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: pidfd_open takes a pid and flags, reads no memory, and returns a new descriptor or
+    // -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    // SAFETY: a descriptor pidfd_open just made, owned by nothing else.
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(i32::try_from(fd).unwrap()) })
+}
+
+/// Sends `signal` to the process behind the pidfd `fd`; whether it was sent.
+#[cfg(target_os = "linux")]
+pub fn pidfd_signal(fd: &OwnedFd, signal: libc::c_int) -> bool {
+    let info = std::ptr::null::<libc::siginfo_t>();
+    // SAFETY: pidfd_send_signal reads the descriptor; `info` is null, so it reads no memory.
+    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, info, 0u32) == 0 }
+}
+
+/// Whether the process behind the pidfd `fd` has ended, or ends within `limit`: the pidfd is
+/// readable once it has, reaped or not.
+#[cfg(target_os = "linux")]
+pub fn pidfd_ended(fd: &OwnedFd, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    loop {
+        let mut fds = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        let left = until.saturating_duration_since(Instant::now());
+        let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: poll reads and writes the one pollfd in `fds`, which outlives the call.
+        match unsafe { libc::poll(fds.as_mut_ptr(), 1, ms) } {
+            n if n > 0 => return true,
+            0 => return false,
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return false,
+        }
     }
 }
 
