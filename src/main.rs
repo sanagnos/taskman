@@ -88,13 +88,13 @@ static CRASH_UNSAID: AtomicBool = AtomicBool::new(false);
 /// Whether this is the service's taskman (`service::PANE_FLAG`), which tells the supervisor how it
 /// ended (`service::Said`), and whether it has started: its terminal taken, the loop about to run.
 static SERVICE_PANE: AtomicBool = AtomicBool::new(false);
+static STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Whether this is the service's taskman (`SERVICE_PANE`).
-pub(crate) fn in_service() -> bool {
+/// Whether this process is the background service's taskman, the TUI in its tmux pane
+/// (`SERVICE_PANE`). Not a command a session there runs: `service::inside_the_service` says that.
+pub(crate) fn is_service_pane() -> bool {
     SERVICE_PANE.load(Ordering::Relaxed)
 }
-
-static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// For the service's taskman, the error it ends with, for the supervisor to journal: the pane's
 /// own output can be lost as its process exits.
@@ -923,7 +923,8 @@ fn run(
 }
 
 /// Hands what crossterm has read to the app, less the colour replies it takes. Whether there was
-/// anything.
+/// anything. Each event goes on as it comes, so one (a focus-in) can change how what follows is
+/// read: `read_as_the_loop_does` in app/events/settings.rs does the same for its tests.
 fn read_input(app: &mut app::App) -> std::io::Result<bool> {
     if !event::poll(Duration::ZERO)? {
         return Ok(false);

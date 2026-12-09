@@ -368,7 +368,7 @@ const ASK_AGAIN: [Duration; 4] = [
 ];
 
 /// When to ask tmux for the colours again after a client may have attached, until it says the
-/// background. Only when: the replies are taken whenever they come (`Catch`).
+/// background. It only says when to ask: `Catch` takes the replies whenever they come.
 #[derive(Debug)]
 pub struct Again {
     since: Instant,

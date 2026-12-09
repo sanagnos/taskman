@@ -531,9 +531,31 @@ fn login_shell(shell: &Path) -> &str {
     }
 }
 
-/// The shell the service starts taskman through, for the user running this (`login_shell`).
+/// The shell the service starts taskman through: the one its unit or agent records, which install
+/// wrote (a `chsh` since changes nothing until install runs again); else, when that can't be read,
+/// the one install would write now, from passwd (`/bin/sh` without even that).
 pub fn service_shell() -> String {
-    login_shell(&User::me().map(|u| u.shell).unwrap_or_default()).to_string()
+    let file = installed().ok().flatten().map(|i| i.file().to_path_buf());
+    let recorded = file.and_then(|f| std::fs::read_to_string(f).ok());
+    recorded.as_deref().and_then(recorded_shell).unwrap_or_else(|| {
+        login_shell(&User::me().map(|u| u.shell).unwrap_or_default()).to_string()
+    })
+}
+
+/// The shell in a unit's `ExecStart=` (`systemd::unit_text`), or after `LOGIN_FLAG` in an agent's
+/// arguments (`launchd::plist_text`); `login_shell` wrote either, so it needs no unquoting.
+fn recorded_shell(text: &str) -> Option<String> {
+    let unit = text.lines().find_map(|l| l.strip_prefix("ExecStart="));
+    let shell = match unit {
+        Some(start) => start.split_whitespace().next()?,
+        None => {
+            let flag = format!("<string>{LOGIN_FLAG}</string>");
+            let after = &text[text.find(&flag)? + flag.len()..];
+            let after = &after[after.find("<string>")? + "<string>".len()..];
+            &after[..after.find("</string>")?]
+        }
+    };
+    (shell.starts_with('/') && shell.chars().all(plain)).then(|| shell.to_string())
 }
 
 /// Characters a shell word and a unit's word take as they are.
@@ -1897,6 +1919,21 @@ impl Stop {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn reads_the_shell_install_recorded() {
+        let unit =
+            "[Service]\nType=simple\nExecStart=/usr/bin/zsh -l -c \"exec taskman service run\"\n";
+        assert_eq!(recorded_shell(unit).as_deref(), Some("/usr/bin/zsh"));
+        let plist = "\t<array>\n\t\t<string>/opt/homebrew/bin/taskman</string>\n\t\t<string>service\
+                     </string>\n\t\t<string>run</string>\n\t\t<string>--login-shell</string>\n\t\t\
+                     <string>/bin/bash</string>\n\t</array>";
+        assert_eq!(recorded_shell(plist).as_deref(), Some("/bin/bash"));
+        assert_eq!(recorded_shell("ExecStart=taskman service run"), None, "not a path");
+        assert_eq!(recorded_shell("<string>--login-shell</string>"), None);
+        assert_eq!(recorded_shell(""), None);
+    }
+
     #[test]
     fn path_merge() {
         assert_eq!(

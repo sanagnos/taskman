@@ -1231,6 +1231,8 @@ mod tests {
             let word = line.strip_prefix("ExecStart=/bin/bash -l -c ").unwrap();
             let command = systemd_unquote(word);
             let words = command.strip_prefix("exec ").unwrap();
+            // What an error in the service reads back as the shell it runs.
+            prop_assert_eq!(super::super::recorded_shell(&text), Some("/bin/bash".to_string()));
             prop_assert_eq!(
                 sh_words(words),
                 [exe, "service".into(), "run".into(), "--path".into(), path]

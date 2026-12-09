@@ -896,8 +896,8 @@ mod tests {
             ),
             (
                 "JIRA_API_TOKEN isn't set in taskman's background service: add export \
-                 JIRA_API_TOKEN=… to ~/.profile, which the service's login shell reads, then quit \
-                 taskman (ctrl+a q) and run taskman attach",
+                 JIRA_API_TOKEN=… to ~/.profile, which it reads as it starts through sh, then \
+                 quit taskman and run taskman attach",
                 "JIRA_API_TOKEN isn't set",
             ),
             ("the token command failed: locked; see the guide", "the token command failed: locked"),

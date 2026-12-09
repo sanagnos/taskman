@@ -915,8 +915,8 @@ fn outside_tmux_the_focus_coming_back_asks_nothing() {
     assert!(!app.theme.light);
 }
 
-/// What reaches the app from `events`, read in one go as `read_input` hands them on: each as it
-/// comes, so a focus-in can change how what follows is read.
+/// What reaches the app from `events`, read in one go as main.rs's `read_input` hands them on
+/// (keep the two alike): each as it comes, so a focus-in can change how what follows is read.
 fn read_as_the_loop_does(
     app: &mut App,
     events: Vec<crossterm::event::Event>,

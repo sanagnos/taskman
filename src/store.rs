@@ -920,12 +920,9 @@ fn resolve_token(source: &str, limit: std::time::Duration) -> Result<String, Str
     if let Some(var) = source.strip_prefix("env:") {
         let var = var.trim();
         return std::env::var(var).ok().filter(|v| !v.trim().is_empty()).ok_or_else(|| {
-            if crate::in_service() {
-                let file = login_file(&crate::service::service_shell(), &home());
-                return unset_in_service(var, &file);
-            }
+            let service = runs_in_the_service().then(crate::service::service_shell);
             let shell = std::env::var("SHELL").unwrap_or_default();
-            unset(var, &shell, bash_file(cfg!(target_os = "macos"), &home()))
+            unset_error(var, service.as_deref(), &shell, &home())
         });
     }
     if let Some(name) = crate::keychain::name_of(source) {
@@ -965,11 +962,11 @@ pub(crate) const NOT_IN_THE_SHELL: &str = " in the shell taskman started from";
 /// The same, in the background service's taskman.
 pub(crate) const NOT_IN_THE_SERVICE: &str = " in taskman's background service";
 
-/// The startup file bash reads in a new terminal. On macOS (`mac`), Terminal starts it as a login
-/// shell, as the background service does everywhere (`login_file`), which reads, as bash's manual puts it, the first of ~/.bash_profile, ~/.bash_login and
-/// ~/.profile in `home` that exists and is readable, and not ~/.bashrc: adding to a
-/// ~/.bash_profile that isn't there would make it, and bash would stop reading an existing
-/// ~/.profile.
+/// The startup file bash reads in a new terminal. On macOS (`mac`) Terminal starts bash as a login
+/// shell, as the background service does everywhere (`login_file`); a login bash reads, as bash's
+/// manual puts it, the first of ~/.bash_profile, ~/.bash_login and ~/.profile in `home` that
+/// exists and is readable, and not ~/.bashrc: adding to a ~/.bash_profile that isn't there would
+/// make it, and bash would stop reading an existing ~/.profile.
 fn bash_file(mac: bool, home: &Path) -> &'static str {
     if !mac {
         return "~/.bashrc";
@@ -999,6 +996,23 @@ fn unset(var: &str, shell: &str, bash: &str) -> String {
     )
 }
 
+/// Whether this runs in the background service: its taskman, or a command a session in it runs.
+/// There, variables come from the service's login shell. Never in unit tests, which may themselves
+/// run in a session of a service.
+fn runs_in_the_service() -> bool {
+    !cfg!(test) && (crate::is_service_pane() || crate::service::inside_the_service())
+}
+
+/// Why the variable `var` gave no token, and what to do. `service`: the shell the background
+/// service starts through (`service::service_shell`), when this runs in it; else `shell`, the
+/// user's, as taskman started from a terminal.
+fn unset_error(var: &str, service: Option<&str>, shell: &str, home: &Path) -> String {
+    match service {
+        Some(service) => unset_in_service(var, service, &login_file(service, home)),
+        None => unset(var, shell, bash_file(cfg!(target_os = "macos"), home)),
+    }
+}
+
 /// The file in `home` that `shell`, the background service's (`service::service_shell`), reads
 /// at start: the service starts taskman through it as a login shell, which reads neither ~/.bashrc
 /// nor ~/.zshrc.
@@ -1006,16 +1020,21 @@ pub fn login_file(shell: &str, home: &Path) -> String {
     match shell.rsplit('/').next() {
         Some("zsh") => "~/.zprofile".into(),
         Some("bash") => bash_file(true, home).into(),
+        // Outside its POSIX mode, which a login shell isn't in.
+        Some("yash") => "~/.yash_profile".into(),
         // sh, dash, ksh and the rest, and /bin/sh, which the service runs for other shells.
         _ => "~/.profile".into(),
     }
 }
 
-/// Why the variable `var` gave the background service's taskman no token: it's set where the
-/// service's login shell doesn't look, or not at all. `file` is the one it reads (`login_file`).
-fn unset_in_service(var: &str, file: &str) -> String {
+/// Why the variable `var` gave the background service no token: it's set where the service's
+/// `shell` doesn't look, or not at all. `file` is the one it reads (`login_file`). The shell is
+/// named, as for fish, csh or nushell the service starts through /bin/sh rather than the user's.
+fn unset_in_service(var: &str, shell: &str, file: &str) -> String {
+    let name = shell.rsplit('/').next().unwrap_or(shell);
     format!(
-        "{var} isn't set{NOT_IN_THE_SERVICE}: add export {var}=… to {file}, which the service's login shell reads, then quit taskman ({} q) and run taskman attach",
+        "{var} isn't set{NOT_IN_THE_SERVICE}: add export {var}=… to {file}, which it reads as it \
+         starts through {name}, then quit taskman ({} q) and run taskman attach",
         crate::keys::prefix()
     )
 }
@@ -1935,12 +1954,33 @@ mod tests {
         for shell in ["/bin/sh", "/usr/bin/dash", "/usr/bin/ksh"] {
             assert_eq!(login_file(shell, &home), "~/.profile", "{shell}");
         }
+        assert_eq!(login_file("/usr/bin/yash", &home), "~/.yash_profile");
+    }
+
+    /// In the service, the error names the file its shell reads and how to restart it; outside,
+    /// the user's shell's file and a new terminal, as before.
+    #[test]
+    fn an_unset_variable_in_the_service_says_where_it_reads_them() {
+        let home = scratch("unset-home");
+        let prefix = crate::keys::prefix();
         assert_eq!(
-            unset_in_service("JIRA_API_TOKEN", "~/.zprofile"),
+            unset_error("JIRA_API_TOKEN", Some("/bin/zsh"), "/bin/zsh", &home),
             format!(
-                "JIRA_API_TOKEN isn't set in taskman's background service: add export JIRA_API_TOKEN=… to ~/.zprofile, which the service's login shell reads, then quit taskman ({} q) and run taskman attach",
-                crate::keys::prefix()
+                "JIRA_API_TOKEN isn't set in taskman's background service: add export \
+                 JIRA_API_TOKEN=… to ~/.zprofile, which it reads as it starts through zsh, then \
+                 quit taskman ({prefix} q) and run taskman attach"
             )
+        );
+        // fish's user: the service runs /bin/sh, whatever their shell, so that's what's named.
+        let fish = unset_error("X", Some("/bin/sh"), "/usr/bin/fish", &home);
+        assert!(
+            fish.contains("add export X=… to ~/.profile, which it reads as it starts through sh,")
+        );
+        let bash = unset_error("X", Some("/bin/bash"), "/bin/bash", &home);
+        assert!(bash.contains("to ~/.bash_profile, which it reads as it starts through bash,"));
+        assert_eq!(
+            unset_error("X", None, "/bin/zsh", &home),
+            unset("X", "/bin/zsh", bash_file(cfg!(target_os = "macos"), &home))
         );
     }
 

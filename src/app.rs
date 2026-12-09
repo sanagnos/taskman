@@ -280,9 +280,9 @@ pub struct App {
     pub in_tmux: bool,
     /// Asking again since a client may have attached (`theme::Again`).
     asking_again: Option<theme::Again>,
-    /// The colour replies being picked out of the input (`take_input`), and what they said in the
-    /// read so far.
+    /// The colour replies being picked out of the input (`take_input`).
     catch: theme::Catch,
+    /// The colours taken in the read so far, applied at its end (`end_input`).
     replied: theme::Replies,
     /// Ask the terminal for its colours on the next pass (`theme::QUERY_AGAIN`).
     pub ask_colours: bool,

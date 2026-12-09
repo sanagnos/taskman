@@ -745,6 +745,8 @@ mod tests {
         ];
         let array: String = words.iter().map(|w| format!("\t\t<string>{w}</string>\n")).collect();
         assert!(text.contains(&format!("<array>\n{array}\t</array>")), "{text}");
+        // What an error in the service reads back as the shell it runs.
+        assert_eq!(super::super::recorded_shell(&text).as_deref(), Some("/bin/zsh"));
         assert!(text.contains("<key>SuccessfulExit</key>\n\t\t<false/>"));
         assert!(text.contains("<key>ThrottleInterval</key>\n\t<integer>10</integer>"));
         assert!(text.contains("<key>ExitTimeOut</key>\n\t<integer>45</integer>"));
