@@ -719,27 +719,34 @@ pub fn merged_path(recorded: &str, login: &str) -> String {
 /// a process that has its pid later.
 struct Watched {
     pid: i32,
-    start: Option<process::Started>,
+    /// What it was when the supervisor first looked.
+    first: process::Read<process::Started>,
 }
 
 impl Watched {
     fn new(pid: i32) -> Self {
-        let start = match process::started(pid) {
-            process::Read::Got(start) => Some(start),
-            process::Read::Gone | process::Read::Unknown => None,
-        };
-        Self { pid, start }
+        Self { pid, first: process::started(pid) }
     }
 
-    /// Whether it has ended: gone, a zombie tmux hasn't reaped yet, or another process now. One
-    /// that can't be read, now or when it was first seen, hasn't ended while its pid is there:
-    /// the supervisor would otherwise take a taskman that runs on for one that ended.
     fn ended(&self) -> bool {
-        match process::started(self.pid) {
-            process::Read::Gone => true,
-            process::Read::Got(start) => self.start.as_ref().is_some_and(|first| *first != start),
-            process::Read::Unknown => false,
-        }
+        has_ended(&self.first, &process::started(self.pid))
+    }
+}
+
+/// Whether a process the supervisor watches has ended, from what it was when first seen (`first`)
+/// and what it is now (`now`): gone (a zombie tmux hasn't reaped yet included), another user's,
+/// or a process that started at another time, which has its pid now. One that can't be read, now
+/// or when it was first seen, hasn't ended while its pid is there: the supervisor would otherwise
+/// take a taskman that runs on for one that ended.
+fn has_ended(
+    first: &process::Read<process::Started>,
+    now: &process::Read<process::Started>,
+) -> bool {
+    use process::Read::{Foreign, Gone, Got, Unknown};
+    match (first, now) {
+        (Gone | Foreign, _) | (_, Gone | Foreign) => true,
+        (Got(first), Got(now)) => first != now,
+        (Unknown, _) | (_, Unknown) => false,
     }
 }
 
@@ -892,12 +899,18 @@ pub fn lock_holder() -> Option<i32> {
 /// to let the state go rather than start a taskman that would only stop, held, and attach and
 /// install start the service rather than refuse.
 pub fn service_taskman_holds_the_state() -> bool {
-    crate::store::locked()
-        && lock_holder().is_some_and(|pid| match process::args(pid) {
-            process::Read::Got(args) => args.iter().any(|arg| arg == PANE_FLAG.as_bytes()),
-            process::Read::Gone => false,
-            process::Read::Unknown => true,
-        })
+    crate::store::locked() && lock_holder().is_some_and(|pid| the_services(&process::args(pid)))
+}
+
+/// Whether a process whose words are `args` is the service's taskman. Never another user's, as
+/// the service runs as this one; one of this user's that can't be read is (see
+/// `service_taskman_holds_the_state`).
+fn the_services(args: &process::Read<process::Words>) -> bool {
+    match args {
+        process::Read::Got(args) => args.iter().any(|arg| arg == PANE_FLAG.as_bytes()),
+        process::Read::Gone | process::Read::Foreign => false,
+        process::Read::Unknown => true,
+    }
 }
 
 /// How often the supervisor looks whether taskman has ended.
@@ -1105,10 +1118,14 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
     let out = proc::run(&mut start, CALL).map_err(|e| format!("couldn't run tmux: {e}"))?;
     let said = String::from_utf8_lossy(&out.stdout);
     let pids: Vec<i32> = said.split_whitespace().filter_map(|p| p.parse().ok()).collect();
+    // A pid of 0 or less would name a group of processes to the signals sent to these.
     let [pid, server] = pids[..] else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!("tmux didn't start taskman: {err}"));
     };
+    if pid <= 0 || server <= 0 {
+        return Err(format!("tmux gave pids that name no process: {}", said.trim()));
+    }
     let taskman = Watched::new(pid);
     keep_the_socket(Watched::new(server));
     let ended = tx;
@@ -1293,6 +1310,37 @@ mod tests {
             read(false, failed(), false, false).says().unwrap(),
             "taskman couldn't start: couldn't read config.json"
         );
+    }
+
+    #[test]
+    fn what_has_ended() {
+        use process::Read::{Foreign, Gone, Got, Unknown};
+        let at = |t: &str| Got(process::Started::at(t));
+        assert!(!has_ended(&at("1"), &at("1")));
+        // Its pid used again: another process now.
+        assert!(has_ended(&at("1"), &at("2")));
+        assert!(has_ended(&at("1"), &Gone));
+        assert!(has_ended(&at("1"), &Foreign));
+        // Gone or another user's when first seen: it had ended before the supervisor looked.
+        assert!(has_ended(&Gone, &at("1")));
+        assert!(has_ended(&Foreign, &Unknown));
+        // Unreadable, then or now, with its pid there: it runs on, as far as anyone can tell.
+        assert!(!has_ended(&Unknown, &at("1")));
+        assert!(!has_ended(&at("1"), &Unknown));
+        assert!(!has_ended(&Unknown, &Unknown));
+    }
+
+    #[test]
+    fn whose_taskman_holds_the_state() {
+        use process::Read::{Foreign, Gone, Got, Unknown};
+        let words = |w: &[&str]| Got(w.iter().map(|w| w.as_bytes().to_vec()).collect());
+        assert!(the_services(&words(&["/usr/local/bin/taskman", PANE_FLAG])));
+        assert!(!the_services(&words(&["/usr/local/bin/taskman"])));
+        assert!(!the_services(&words(&[])));
+        assert!(!the_services(&Gone));
+        // Another user's is never the service's, which runs as this one.
+        assert!(!the_services(&Foreign));
+        assert!(the_services(&Unknown));
     }
 
     #[test]

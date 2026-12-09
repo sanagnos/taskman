@@ -2,16 +2,20 @@
 //! the same one, what it was started with and its environment. The one place that reads them
 //! differently by operating system: /proc on Linux, `proc_pidinfo` and sysctl's `KERN_PROCARGS2`
 //! on macOS. What can't be read is `Read::Unknown`, never taken for an answer: callers decide what
-//! unknown means where acting on a wrong guess would kill or abandon something. This file uses
-//! nothing of taskman's own, so its macOS half can be checked on its own.
+//! unknown means where acting on a wrong guess would kill or abandon something. Another user's
+//! process is `Read::Foreign`, whatever can be read of it: taskman's own processes are this user's.
+//! This file uses nothing of taskman's own, so its macOS half can be checked on its own.
 
 /// What reading a process gave.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Read<T> {
-    /// There's no process with the pid, or only a zombie of it.
+    /// There's no process with the pid, or (for `started`) only a zombie of it.
     Gone,
     Got(T),
-    /// There's a process with the pid, but it couldn't be read.
+    /// The process is another user's.
+    Foreign,
+    /// There's a process of this user's with the pid, but it couldn't be read: a zombie's words
+    /// and environment, on macOS.
     Unknown,
 }
 
@@ -22,6 +26,14 @@ pub type Words = Vec<Vec<u8>>;
 /// used again from the same process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Started(String);
+
+#[cfg(test)]
+impl Started {
+    /// A start time of `text`, for tests.
+    pub fn at(text: &str) -> Self {
+        Self(text.into())
+    }
+}
 
 /// Whether process `pid` exists: `kill(pid, 0)` finds it, ours or another user's (EPERM). A zombie
 /// counts.
@@ -35,9 +47,24 @@ pub fn alive(pid: i32) -> bool {
     found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// For a reading that failed: `Gone` when there's no process, else `Unknown`.
+/// For a reading that failed: `Gone` when there's no process, `Foreign` when it's another user's
+/// (EPERM), else `Unknown`.
 fn failed<T>(pid: i32) -> Read<T> {
-    if alive(pid) { Read::Unknown } else { Read::Gone }
+    // SAFETY: signal 0 only checks that the process exists; nothing is sent, no memory is involved.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return Read::Unknown;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EPERM) => Read::Foreign,
+        Some(libc::ESRCH) => Read::Gone,
+        _ => Read::Unknown,
+    }
+}
+
+/// Whether `uid` is this process's user.
+fn mine(uid: libc::uid_t) -> bool {
+    // SAFETY: getuid reads no memory and can't fail.
+    uid == unsafe { libc::getuid() }
 }
 
 /// When process `pid` started; `Gone` for a zombie too.
@@ -78,8 +105,8 @@ pub fn nul_words(bytes: &[u8]) -> Words {
     bytes.split(|&b| b == 0).map(<[u8]>::to_vec).collect()
 }
 
-/// What /proc/PID/stat (`text`) says of a process: its state letter and start time (proc_pid_stat(5):
-/// fields 3 and 22, after the command in parentheses, which may hold anything).
+/// What /proc/PID/stat (`text`) says of a process: its state letter and start time
+/// (proc_pid_stat(5): fields 3 and 22, after the command in parentheses, which may hold anything).
 #[cfg_attr(
     all(not(target_os = "linux"), not(test)),
     expect(dead_code, reason = "Linux reads /proc; tested everywhere")
@@ -95,7 +122,9 @@ pub fn stat_fields(text: &str) -> Option<(char, &str)> {
 /// its environment. The layout, from xnu's `sysctl_procargsx` and what `ps` reads: the number of
 /// words as a native int, the program's path, NULs up to the first word, the words, then the
 /// environment, each ending with a NUL, the environment ending at an empty entry or the buffer's
-/// end. None for a buffer that doesn't hold that many words.
+/// end. The kernel's own strings (`ptr_munge=` and the like) follow it, and may read as entries
+/// too, so callers look for an entry by its name. None for a buffer that doesn't hold that many
+/// words. An empty first word reads as the padding after the path, as it does for `ps`.
 #[cfg_attr(
     all(not(target_os = "macos"), not(test)),
     expect(dead_code, reason = "macOS reads it; tested everywhere")
@@ -130,14 +159,24 @@ pub fn procargs2(buf: &[u8]) -> Option<(Words, Words)> {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{Read, Started, Words, failed, nul_words, stat_fields};
+    use super::{Read, Started, Words, failed, mine, nul_words, stat_fields};
+    use std::os::unix::fs::MetadataExt;
 
-    fn proc_file(pid: i32, name: &str) -> Result<Vec<u8>, ()> {
-        std::fs::read(format!("/proc/{pid}/{name}")).map_err(|_| ())
+    /// /proc/PID/`name`, or what the failure to read it means: another user's process is
+    /// `Foreign` whatever /proc shows of it.
+    fn proc_file<T>(pid: i32, name: &str) -> Result<Vec<u8>, Read<T>> {
+        let owner = std::fs::metadata(format!("/proc/{pid}")).map(|m| m.uid());
+        if owner.is_ok_and(|uid| !mine(uid)) {
+            return Err(Read::Foreign);
+        }
+        std::fs::read(format!("/proc/{pid}/{name}")).map_err(|_| failed(pid))
     }
 
     pub fn started(pid: i32) -> Read<Started> {
-        let Ok(bytes) = proc_file(pid, "stat") else { return failed(pid) };
+        let bytes = match proc_file(pid, "stat") {
+            Ok(bytes) => bytes,
+            Err(read) => return read,
+        };
         match stat_fields(&String::from_utf8_lossy(&bytes)) {
             Some(('Z' | 'X', _)) => Read::Gone,
             Some((_, start)) => Read::Got(Started(start.to_string())),
@@ -148,22 +187,25 @@ mod imp {
     pub fn args(pid: i32) -> Read<Words> {
         match proc_file(pid, "cmdline") {
             Ok(bytes) => Read::Got(nul_words(&bytes)),
-            Err(()) => failed(pid),
+            Err(read) => read,
         }
     }
 
     pub fn environment(pid: i32) -> Read<Words> {
         match proc_file(pid, "environ") {
             Ok(bytes) => Read::Got(nul_words(&bytes)),
-            Err(()) => failed(pid),
+            Err(read) => read,
         }
     }
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{Read, Started, Words, failed, procargs2};
+    use super::{Read, Started, Words, failed, mine, procargs2};
 
+    /// A non-zero `arg` has proc_pidinfo find a zombie too (xnu's `proc_pidinfo`: `findzomb`),
+    /// which then reads as `Gone`; with 0 it fails on one, which `kill` finds, and would read as
+    /// unknown.
     pub fn started(pid: i32) -> Read<Started> {
         // SAFETY: a struct of integers, which proc_pidinfo fills in.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -171,7 +213,7 @@ mod imp {
         let Ok(size_int) = libc::c_int::try_from(size) else { return Read::Unknown };
         // SAFETY: proc_pidinfo writes at most `size` bytes to `info`, which is that big.
         let wrote = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size_int)
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size_int)
         };
         if wrote != size_int {
             return failed(pid);
@@ -179,11 +221,15 @@ mod imp {
         if info.pbi_status == libc::SZOMB {
             return Read::Gone;
         }
+        if !mine(info.pbi_uid) {
+            return Read::Foreign;
+        }
         Read::Got(Started(format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec)))
     }
 
     /// What `KERN_PROCARGS2` gives for `pid`: its words and environment. Only for a process of
-    /// this user's (or for root); a zombie gives nothing.
+    /// this user's (or for root); a zombie gives nothing. When it fails, `started` says why: no
+    /// process, a zombie, another user's.
     fn procargs(pid: i32) -> Read<(Words, Words)> {
         let mut argmax: libc::c_int = 0;
         let mut size = std::mem::size_of::<libc::c_int>();
@@ -219,9 +265,18 @@ mod imp {
             )
         };
         if rc != 0 {
-            return failed(pid);
+            return match started(pid) {
+                Read::Gone => Read::Gone,
+                Read::Foreign => Read::Foreign,
+                Read::Got(_) | Read::Unknown => Read::Unknown,
+            };
         }
-        match procargs2(&buf[..size.min(buf.len())]) {
+        // A process whose words and environment fill the buffer: past it, the kernel gives the
+        // end of them rather than the start, so what's there may not be read as it's laid out.
+        if size >= buf.len() {
+            return Read::Unknown;
+        }
+        match procargs2(&buf[..size]) {
             Some(read) => Read::Got(read),
             None => Read::Unknown,
         }
@@ -231,6 +286,7 @@ mod imp {
         match procargs(pid) {
             Read::Got((args, _)) => Read::Got(args),
             Read::Gone => Read::Gone,
+            Read::Foreign => Read::Foreign,
             Read::Unknown => Read::Unknown,
         }
     }
@@ -239,6 +295,7 @@ mod imp {
         match procargs(pid) {
             Read::Got((_, env)) => Read::Got(env),
             Read::Gone => Read::Gone,
+            Read::Foreign => Read::Foreign,
             Read::Unknown => Read::Unknown,
         }
     }
@@ -326,22 +383,71 @@ mod tests {
         assert!(alive(me));
         assert!(matches!(started(me), Read::Got(_)));
         let Read::Got(words) = args(me) else { panic!("couldn't read this process's words") };
-        assert!(!words.is_empty());
-        let Read::Got(env) = environment(me) else { panic!("couldn't read its environment") };
-        assert!(env.iter().any(|e| e.starts_with(b"PATH=")));
+        let own: Vec<Vec<u8>> = std::env::args_os().map(|a| a.into_encoded_bytes()).collect();
+        assert_eq!(words, own);
         assert_eq!(started(0), Read::Gone);
         assert_eq!(args(-1), Read::Gone);
     }
 
+    /// Waits up to 5 seconds for `done`.
+    fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < until {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
     #[test]
-    fn an_ended_child_is_gone() {
+    fn a_child_as_it_runs() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .env("TASKMAN_PROCESS_TEST", "a value")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        // Until it has run sleep, it's a copy of this process.
+        let ran = wait_for(|| args(pid) == Read::Got(vec![b"sleep".to_vec(), b"30".to_vec()]));
+        let env = environment(pid);
+        let first = started(pid);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ran, "never read its words: {:?}", args(pid));
+        let Read::Got(env) = env else { panic!("couldn't read its environment: {env:?}") };
+        assert!(env.iter().any(|e| e == b"TASKMAN_PROCESS_TEST=a value"), "{env:?}");
+        assert!(matches!(first, Read::Got(_)));
+        assert_eq!(started(pid), Read::Gone);
+    }
+
+    #[test]
+    fn a_zombie_is_gone() {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = i32::try_from(child.id()).unwrap();
-        let before = started(pid);
+        // Not reaped: it stays a zombie, which `kill` still finds.
+        let gone = wait_for(|| started(pid) == Read::Gone);
+        let there = alive(pid);
         child.wait().unwrap();
-        assert_eq!(started(pid), Read::Gone);
-        // While it ran, or as a zombie before the wait.
-        assert!(matches!(before, Read::Got(_) | Read::Gone));
+        assert!(gone, "a zombie read as {:?}", started(pid));
+        assert!(there);
+    }
+
+    #[test]
+    fn another_users_process() {
+        // init, which is root's where these tests run; not as root, or in a container whose
+        // first process is the tester's.
+        // SAFETY: getuid reads no memory and can't fail.
+        let root = unsafe { libc::getuid() } == 0;
+        let own_init = std::fs::metadata("/proc/1")
+            .is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) != 0);
+        if root || own_init {
+            return;
+        }
+        assert_eq!(started(1), Read::Foreign);
+        assert_eq!(args(1), Read::Foreign);
+        assert_eq!(environment(1), Read::Foreign);
     }
 
     proptest! {

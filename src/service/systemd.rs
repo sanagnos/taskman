@@ -17,8 +17,8 @@ pub struct Systemd;
 impl Manager for Systemd {
     fn about(&self) -> &'static str {
         "Runs taskman in the background on a Linux machine with systemd, in a tmux session that \
-         starts when\nthe machine boots, with nobody logged in, once lingering is on (install turns \
-         it on where it can)."
+         starts when\nthe machine boots, with nobody logged in, once lingering is on (install \
+         turns it on where it can)."
     }
 
     fn install(&self) -> Result<i32, String> {
