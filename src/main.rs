@@ -29,6 +29,7 @@ mod markdown;
 mod net;
 mod notify;
 mod proc;
+mod process;
 mod proctree;
 #[cfg(test)]
 mod replay;

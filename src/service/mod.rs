@@ -5,7 +5,7 @@
 //! ends as it did.
 
 use crate::cli::{Arg, Lexer, out};
-use crate::{keys, proc};
+use crate::{keys, proc, process};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -172,8 +172,8 @@ trait Found {
     /// Whether the service, whose tmux just ended under `taskman attach`, ended other than by a
     /// quit or a stop.
     fn ended_unexpectedly(&self) -> bool;
-    /// Where to read what went wrong: "journalctl --user -u taskman says why".
-    fn log(&self) -> &'static str;
+    /// Where to read what went wrong, as the end of a sentence: "journalctl ... says why".
+    fn log(&self) -> String;
 }
 
 /// The manager that runs the service here.
@@ -182,8 +182,8 @@ fn manager() -> Box<dyn Manager> {
 }
 
 /// What attach says when the service isn't installed.
-const NOT_INSTALLED: &str = "taskman doesn't run in the background here yet: taskman service install sets it up and starts \
-     it";
+const NOT_INSTALLED: &str = "taskman doesn't run in the background here yet: taskman service \
+     install sets it up and starts it";
 
 /// What attach says when the service it found running stopped before its tmux session came.
 const ENDING: &str = "taskman is ending (quit in another terminal, or stopped): run taskman attach \
@@ -282,7 +282,7 @@ pub struct Installed(Box<dyn Installation>);
 
 /// What `Installed` is for each manager.
 trait Installation {
-    /// The file that sets it up: the unit file.
+    /// The file that sets it up (systemd's unit file, say).
     fn file(&self) -> &Path;
     /// Stops the service, its taskman saving and quitting as on `prefix q`, and removes it; says
     /// what it did.
@@ -422,8 +422,8 @@ fn attach_now() -> Result<i32, String> {
     let (code, err) = run_attached(attach)?;
     // A server that ends while attached has tmux say "[server exited]" on its output and exit 1:
     // after a quit or a stop, taskman's end and not an error, so 0; after a crash, or taskman
-    // killed, the manager starts it again or gives up, which is. One gone as it connects says why on
-    // stderr.
+    // killed, the manager starts it again or gives up, which is. One gone as it connects says why
+    // on stderr.
     if code != 0 && tmux_out(&["has-session", "-t", SESSION]).is_none() {
         if err.trim().is_empty() {
             if service.ended_unexpectedly() {
@@ -536,8 +536,8 @@ fn tmux_tmpdir_of(socket: &Path) -> PathBuf {
 /// the login shell's the service started from.
 fn service_socket_elsewhere() -> Option<PathBuf> {
     let pid = lock_holder()?;
-    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let tmux = env.split(|&b| b == 0).find_map(|v| v.strip_prefix(b"TMUX="))?;
+    let process::Read::Got(env) = process::environment(pid) else { return None };
+    let tmux = env.iter().find_map(|v| v.strip_prefix(b"TMUX="))?;
     let tmux = String::from_utf8_lossy(tmux);
     let socket = PathBuf::from(tmux.rsplitn(3, ',').nth(2)?);
     if socket.file_name().is_none_or(|n| n != SOCKET) {
@@ -589,37 +589,30 @@ pub fn merged_path(recorded: &str, login: &str) -> String {
         .join(":")
 }
 
-/// What `/proc/PID/stat` (`text`) says of a process: its state letter and start time, by which a
-/// process whose pid is used again later isn't taken for it (proc_pid_stat(5): fields 3 and 22,
-/// after the command in parentheses, which may hold anything).
-pub fn stat_fields(text: &str) -> Option<(char, &str)> {
-    let rest = &text[text.rfind(')')? + 1..];
-    let mut fields = rest.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    Some((state, fields.nth(18)?))
-}
-
-/// A process the supervisor waits on, which isn't its child: tmux's.
+/// A process the supervisor waits on, which isn't its child: tmux's. Its start time tells it from
+/// a process that has its pid later.
 struct Watched {
     pid: i32,
-    start: Option<String>,
+    start: Option<process::Started>,
 }
 
 impl Watched {
-    fn stat(pid: i32) -> Option<(char, String)> {
-        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        stat_fields(&text).map(|(state, start)| (state, start.to_string()))
-    }
-
     fn new(pid: i32) -> Self {
-        Self { pid, start: Self::stat(pid).map(|(_, start)| start) }
+        let start = match process::started(pid) {
+            process::Read::Got(start) => Some(start),
+            process::Read::Gone | process::Read::Unknown => None,
+        };
+        Self { pid, start }
     }
 
-    /// Whether it has ended: gone, a zombie tmux hasn't reaped yet, or another process now.
+    /// Whether it has ended: gone, a zombie tmux hasn't reaped yet, or another process now. One
+    /// that can't be read, now or when it was first seen, hasn't ended while its pid is there:
+    /// the supervisor would otherwise take a taskman that runs on for one that ended.
     fn ended(&self) -> bool {
-        match Self::stat(self.pid) {
-            None => true,
-            Some((state, start)) => matches!(state, 'Z' | 'X') || Some(start) != self.start,
+        match process::started(self.pid) {
+            process::Read::Gone => true,
+            process::Read::Got(start) => self.start.as_ref().is_some_and(|first| *first != start),
+            process::Read::Unknown => false,
         }
     }
 }
@@ -769,11 +762,16 @@ pub fn lock_holder() -> Option<i32> {
 
 /// Whether the state folder is held by the service's taskman (one started with `PANE_FLAG`): the
 /// service's, or one a supervisor that was killed left, still quitting.
+///
+/// A holder whose words can't be read counts as the service's: then the supervisor waits for it
+/// to let the state go rather than start a taskman that would only stop, held, and attach and
+/// install start the service rather than refuse.
 pub fn service_taskman_holds_the_state() -> bool {
     crate::store::locked()
-        && lock_holder().is_some_and(|pid| {
-            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            cmdline.split(|&b| b == 0).any(|arg| arg == PANE_FLAG.as_bytes())
+        && lock_holder().is_some_and(|pid| match process::args(pid) {
+            process::Read::Got(args) => args.iter().any(|arg| arg == PANE_FLAG.as_bytes()),
+            process::Read::Gone => false,
+            process::Read::Unknown => true,
         })
 }
 
@@ -1026,15 +1024,6 @@ mod tests {
         );
         assert_eq!(merged_path("", "/usr/bin"), "/usr/bin");
         assert_eq!(merged_path("/a::/b:.:rel", ":/a:x"), "/a:/b");
-    }
-
-    #[test]
-    fn process_stat() {
-        let stat = "4242 (task man) 7) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 3 0 \
-                    98765 1000 10 18446744073709551615";
-        assert_eq!(stat_fields(stat), Some(('S', "98765")));
-        assert_eq!(stat_fields("4242 (x) Z 1 2 3"), None);
-        assert_eq!(stat_fields("garbage"), None);
     }
 
     #[test]

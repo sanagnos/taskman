@@ -2,7 +2,14 @@
 //! manager runs (`Systemd`). The unit's text and quoting, what `systemctl show` says of it, and
 //! `taskman service install`, `uninstall` and `status` built on them.
 
-use super::*;
+use super::{
+    CALL, ENDING, Found, HELD, Installation, Manager, NOT_INSTALLED, User, another_holds_the_state,
+    call, not_inside, not_root, test_var, tmux_ok,
+};
+use crate::cli::out;
+use crate::keys;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// systemd's user manager, which runs the service on Linux.
 pub struct Systemd;
@@ -86,8 +93,8 @@ impl Found for Service {
         ended_unexpectedly(&self.user)
     }
 
-    fn log(&self) -> &'static str {
-        "journalctl --user -u taskman says why"
+    fn log(&self) -> String {
+        "journalctl --user -u taskman says why".into()
     }
 }
 
@@ -723,11 +730,11 @@ struct Installed {
     running: bool,
 }
 
-/// The service, for `taskman uninstall` (`service::installed`): None where there's no systemd, for root (whose service
-/// isn't the user's), and where there's no unit taskman made in its folder, a unit of the user's
-/// own there included, which stays. An error when it can't tell, with systemd not answering and a
-/// unit file where the user manager would have read it, or when another taskman.service shadows
-/// taskman's.
+/// The service, for `taskman uninstall` (`service::installed`): None where there's no systemd,
+/// for root (whose service isn't the user's), and where there's no unit taskman made in its
+/// folder, a unit of the user's own there included, which stays. An error when it can't tell,
+/// with systemd not answering and a unit file where the user manager would have read it, or when
+/// another taskman.service shadows taskman's.
 fn installed() -> Result<Option<Installed>, String> {
     // SAFETY: getuid reads no memory and can't fail.
     if unsafe { libc::getuid() } == 0 || has_systemd().is_err() {
