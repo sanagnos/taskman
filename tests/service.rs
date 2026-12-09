@@ -13,7 +13,7 @@
 mod common;
 
 use common::{Tui, scratch_dir, script, taskman};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -423,14 +423,51 @@ fn tmux(dir: &Path) -> Command {
     cmd
 }
 
-/// The supervisor's server, stopped however the test ends. Through `tmux`'s `-S`, so it's stopped
-/// or left alone, never another: a `Tui` dropped first removes the scratch folder, socket and all.
-struct Server(PathBuf);
+/// The supervisor in a scratch folder, its server and the folder, ended in that order however the
+/// test ends. The server through `tmux`'s `-S`, so it's that server or none, never another. The
+/// folder last, once the supervisor has ended: a supervisor still starting names its server with
+/// `-L` and `TMUX_TMPDIR`, which with the folder gone would be /tmp's, the developer's own
+/// service (`tmux`). A `Tui` removes the folder as it's dropped, so one attached to the server
+/// lives until the supervisor has ended.
+struct Server {
+    dir: PathBuf,
+    /// The supervisor, as a pidfd: still that process however its pid is reaped and used again.
+    supervisor: Option<OwnedFd>,
+}
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = tmux(&self.0).arg("kill-server").output();
+        let _ = tmux(&self.dir).arg("kill-server").output();
+        if let Some(fd) = &self.supervisor {
+            // It ends once its server has; else it's ended here.
+            if !pidfd_ended(fd, Duration::from_secs(10)) {
+                // SAFETY: pidfd_send_signal reads only the descriptor; no memory is passed.
+                unsafe {
+                    libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), libc::SIGKILL, 0, 0)
+                };
+                pidfd_ended(fd, Duration::from_secs(10));
+            }
+        }
+        // A server it started meanwhile.
+        let _ = tmux(&self.dir).arg("kill-server").output();
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// A pidfd for `pid`, a child not yet waited for, so the pid can't have been used again.
+fn pidfd(pid: u32) -> Option<OwnedFd> {
+    // SAFETY: pidfd_open takes a pid and flags, and returns a new descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    // SAFETY: a descriptor pidfd_open just made, owned by nothing else.
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(i32::try_from(fd).unwrap()) })
+}
+
+/// Whether the process behind the pidfd `fd` ends within `limit`: readable once it has.
+fn pidfd_ended(fd: &OwnedFd, limit: Duration) -> bool {
+    let mut fds = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+    let ms = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: poll reads and writes the one pollfd in `fds`, which outlives the call.
+    unsafe { libc::poll(fds.as_mut_ptr(), 1, ms) > 0 }
 }
 
 /// The user bus the tests give the supervisor: one that isn't there, so tmux's systemd support
@@ -460,7 +497,9 @@ fn supervisor_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Child, S
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    (cmd.spawn().unwrap(), Server(dir.to_path_buf()))
+    let child = cmd.spawn().unwrap();
+    let server = Server { dir: dir.to_path_buf(), supervisor: pidfd(child.id()) };
+    (child, server)
 }
 
 /// Waits up to `LIMIT` for `cond`, failing with `what` and the pane's screen.
@@ -672,15 +711,13 @@ fn the_services_tmux_sends_colours_as_taskman_wrote_them() {
     // selected card's name and the footer's badge in a basic colour, bold, the status line too.
     let mut cmd = tmux(&dir);
     cmd.args(["attach-session", "-t", "taskman"]);
-    let raw = {
-        // A Tui removes the scratch folder as it's dropped: here, before the supervisor ends.
-        let mut tui = Tui::start("the_services_tmux_sends_colours", &dir, cmd, LIMIT);
-        tui.wait_text("stub ready for ENG-1");
-        let raw = tui.with(|t| t.raw.clone());
-        tui.send(b"\x02d");
-        tui.wait_exit();
-        raw
-    };
+    let mut tui = Tui::start("the_services_tmux_sends_colours", &dir, cmd, LIMIT);
+    // Dropped before the server's guard, which removes the folder once the supervisor has ended.
+    tui.leave_folder();
+    tui.wait_text("stub ready for ENG-1");
+    let raw = tui.with(|t| t.raw.clone());
+    tui.send(b"\x02d");
+    tui.wait_exit();
     assert!(common::contains(&raw, b"\x1b[38;5;6m"), "no cyan in 38;5;6 form");
     assert_eq!(short_colours(&raw), Vec::<String>::new());
     // SAFETY: kill sends a signal and touches no memory.

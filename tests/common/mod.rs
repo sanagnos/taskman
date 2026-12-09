@@ -377,6 +377,8 @@ pub struct Tui {
     stop: Arc<AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
     watchdog: Watchdog,
+    /// Whether dropping it leaves the scratch folder (`leave_folder`).
+    leave: bool,
 }
 
 impl Tui {
@@ -446,7 +448,14 @@ impl Tui {
                 }
             })
         };
-        Tui { child, dir: dir.to_path_buf(), term, writer, stop, reader: Some(reader), watchdog }
+        let reader = Some(reader);
+        Tui { child, dir: dir.to_path_buf(), term, writer, stop, reader, watchdog, leave: false }
+    }
+
+    /// Leaves the scratch folder when dropped, for whatever else runs there to remove (the
+    /// supervisor's guard in tests/service.rs).
+    pub fn leave_folder(&mut self) {
+        self.leave = true;
     }
 
     /// Says what the test does next, for the note if it goes past its limit.
@@ -591,7 +600,9 @@ impl Drop for Tui {
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.leave {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
