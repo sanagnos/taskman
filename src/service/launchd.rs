@@ -620,10 +620,6 @@ impl Installation for InstalledAgent {
             }
             unload().map_err(|e| format!("couldn't stop the taskman service: {e}"))?;
         }
-        // A tmux server its supervisor didn't stop, killed before it could.
-        if !service_taskman_holds_the_state() {
-            super::stop_leftover();
-        }
         std::fs::remove_file(&self.file)
             .map_err(|e| format!("couldn't remove {}: {e}", crate::store::tilde(&self.file)))?;
         Starts::reset();

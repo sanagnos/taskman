@@ -1434,10 +1434,6 @@ pub fn supervise(args: &[String]) -> i32 {
         && let Err(why) = count_start(crate::util::now())
     {
         eprintln!("taskman service: {why}; taskman attach starts it again");
-        // What a supervisor that was killed left, which nothing would stop now.
-        if stop_leftover() {
-            eprintln!("taskman service: stopped the tmux server a killed supervisor left");
-        }
         let _ = Stop::GaveUp(why).keep();
         return 0;
     }

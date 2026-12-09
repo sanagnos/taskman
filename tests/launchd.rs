@@ -356,11 +356,8 @@ fn uninstall_unloads_and_removes_the_agent() {
     let said = stdout(&out);
     assert!(said.contains("Removed the taskman service."), "{said}");
     assert!(said.contains("Its log stays at ~/Library/Logs/taskman/service.log."), "{said}");
-    // Then a look for a tmux server a killed supervisor left.
-    assert_eq!(
-        acts(&dir),
-        [format!("launchctl bootout gui/UID/{LABEL}"), "tmux -S SOCK list-sessions".into()]
-    );
+    // Nothing else: launchd ends the job's tmux server with it, however the job ends.
+    assert_eq!(acts(&dir), [format!("launchctl bootout gui/UID/{LABEL}")]);
     assert!(!agent_file(&dir).exists());
     assert!(!state_file(&dir, "service-starts").exists());
     assert!(!state_file(&dir, "service-stopped").exists());
@@ -381,7 +378,7 @@ fn uninstall_with_nobody_logged_in_removes_the_file() {
     let out = service(&dir, &["uninstall"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!agent_file(&dir).exists());
-    assert_eq!(acts(&dir), ["tmux -S SOCK list-sessions"]);
+    assert!(acts(&dir).is_empty(), "{:?}", acts(&dir));
 }
 
 #[test]
