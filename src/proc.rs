@@ -163,6 +163,19 @@ pub fn stop_on_signals() {
     };
     std::thread::spawn(move || {
         for signal in signals.forever() {
+            if FORWARD_TO.load(Ordering::SeqCst) == FORWARD_SOON {
+                // Kept for the process once it has started; `forward_signals` sends it.
+                PENDING.store(signal, Ordering::SeqCst);
+            }
+            let to = FORWARD_TO.load(Ordering::SeqCst);
+            if to == FORWARD_SOON {
+                continue;
+            }
+            if to > 0 {
+                // SAFETY: kill sends a signal and touches no memory.
+                unsafe { libc::kill(to, signal) };
+                continue;
+            }
             if signal != libc::SIGTERM && HANDED_OFF.load(Ordering::Relaxed) {
                 continue;
             }
@@ -252,6 +265,33 @@ fn remove_leftovers() {
         if std::fs::remove_file(&path).is_err() {
             let _ = std::fs::remove_dir_all(&path);
         }
+    }
+}
+
+/// The process `stop_on_signals` passes its signals to, when there's one: 0 for none,
+/// `FORWARD_SOON` while it starts.
+static FORWARD_TO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+const FORWARD_SOON: i32 = -1;
+/// A signal that came while the process `FORWARD_TO` names was starting: 0 for none.
+static PENDING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Has `stop_on_signals` keep SIGINT, SIGTERM and SIGHUP for a process about to start, before
+/// it's started: a signal then would otherwise end the command and leave the process running.
+pub fn forward_signals_soon() {
+    PENDING.store(0, Ordering::SeqCst);
+    FORWARD_TO.store(FORWARD_SOON, Ordering::SeqCst);
+}
+
+/// Has `stop_on_signals` pass SIGINT, SIGTERM and SIGHUP to `pid` rather than end the command, for
+/// a command that runs `pid` in its terminal and ends once it does (`taskman attach`'s tmux),
+/// sending it any that came while it started; 0 stops passing them. A signal kept a moment before
+/// may reach `pid` twice, which a detach doesn't mind.
+pub fn forward_signals(pid: i32) {
+    FORWARD_TO.store(pid, Ordering::SeqCst);
+    let pending = PENDING.swap(0, Ordering::SeqCst);
+    if pid > 0 && pending > 0 {
+        // SAFETY: kill sends a signal and touches no memory.
+        unsafe { libc::kill(pid, pending) };
     }
 }
 

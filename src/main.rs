@@ -34,6 +34,7 @@ mod proctree;
 mod replay;
 mod resume;
 mod selection;
+mod service;
 mod session;
 mod session_ids;
 mod spend;
@@ -82,6 +83,20 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 /// in its first frame, once it holds the terminal. Until then, however it ends, it leaves `alive`
 /// for the next start to say so (`Running`, `quitting`).
 static CRASH_UNSAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether this is the service's taskman (`service::PANE_FLAG`), which tells the supervisor how it
+/// ended (`service::Said`), and whether it has started: its terminal taken, the loop about to run.
+static SERVICE_PANE: AtomicBool = AtomicBool::new(false);
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// For the service's taskman, the error it ends with, for the supervisor to journal: the pane's
+/// own output can be lost as its process exits.
+fn service_error(why: String) {
+    if SERVICE_PANE.load(Ordering::Relaxed) {
+        let started = STARTED.load(Ordering::Relaxed);
+        if started { service::Said::Errored(why) } else { service::Said::Failed(why) }.say();
+    }
+}
 
 /// Commands queue from now on: `alive` goes, or while the last crash is unsaid, is made stale.
 fn quitting() {
@@ -340,6 +355,14 @@ impl Gone {
 }
 
 fn main() -> anyhow::Result<()> {
+    let result = taskman();
+    if let Err(e) = &result {
+        service_error(format!("{e:#}"));
+    }
+    result
+}
+
+fn taskman() -> anyhow::Result<()> {
     let Some(args) =
         std::env::args_os().map(|a| a.into_string().ok()).collect::<Option<Vec<String>>>()
     else {
@@ -363,6 +386,9 @@ fn main() -> anyhow::Result<()> {
         Some("resume") => Some(resume::run),
         Some("update") => Some(update::run),
         Some("uninstall") => Some(uninstall::run),
+        // Not the supervisor: it stops on a signal only once taskman has quit.
+        Some("service") if args.get(2).is_none_or(|a| a != "run") => Some(service::run),
+        Some("attach") => Some(service::attach),
         _ => None,
     };
     if let Some(run) = command {
@@ -384,6 +410,10 @@ fn main() -> anyhow::Result<()> {
         // handler: Claude Code ends a run with SIGTERM, and what this has become by then is the
         // user's own command.
         Some("statusline") => std::process::exit(statusline::run(&args[2..])),
+        // The unit's supervisor (`service::supervise`), which starts the TUI below with
+        // `service::PANE_FLAG`.
+        Some("service") => std::process::exit(service::supervise(&args[3..])),
+        Some(service::PANE_FLAG) if args.len() == 2 => {}
         Some("-V" | "--version") => {
             cli::out!("taskman {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -471,6 +501,13 @@ fn main() -> anyhow::Result<()> {
                 "       taskman uninstall    remove the program, and if you say so your data and tokens"
             );
             cli::out!("                            (--yes, --purge; --help for more)");
+            cli::out!(
+                "       taskman service CMD  run taskman in the background on a Linux machine with systemd,"
+            );
+            cli::out!(
+                "                            from boot: install, uninstall or status (--help for more)"
+            );
+            cli::out!("       taskman attach       attach to it, starting it if it's stopped");
             cli::out!("       taskman --version    print the version");
             cli::out!(
                 "       taskman --licenses   print the licenses of the third-party code in the binary"
@@ -499,13 +536,24 @@ fn main() -> anyhow::Result<()> {
         None => {}
     }
 
+    let pane = args.get(1).is_some_and(|a| a == service::PANE_FLAG);
+    SERVICE_PANE.store(pane, Ordering::Relaxed);
     let exe = std::env::current_exe()?;
     // Before the alternate screen, so these stay on the terminal.
     let (running, saved, config, before) = match open_state() {
         Ok(state) => state,
         Err(e) => {
+            // Started by hand while the service's taskman runs: say how to reach that one.
+            let e =
+                if !pane && let Some(instead) = service::running_instead() { instead } else { e };
             eprintln!("taskman: {e}");
-            std::process::exit(1);
+            // The service's taskman can't start while another holds the state folder, and starting
+            // it again won't change that (`service::HELD`).
+            let held = pane && store::locked();
+            if !held {
+                service_error(e);
+            }
+            std::process::exit(if held { service::HELD } else { 1 });
         }
     };
     let signals = Signals::register()?;
@@ -514,6 +562,7 @@ fn main() -> anyhow::Result<()> {
         Err(e) => {
             drop(running);
             eprintln!("{}", no_terminal(&e));
+            service_error(no_terminal(&e));
             std::process::exit(1);
         }
     };
@@ -543,8 +592,15 @@ fn main() -> anyhow::Result<()> {
         // draws it: a run that ends before that still spends it, a tiny window. The heartbeat goes
         // as usual from here.
         CRASH_UNSAID.store(false, Ordering::Relaxed);
+        STARTED.store(true, Ordering::Relaxed);
         let result = run(&mut terminal, &mut app, enhanced, &signals, &tty);
-        if tty.wait(Duration::ZERO) == Input::Gone {
+        let gone = tty.wait(Duration::ZERO) == Input::Gone;
+        // Only the quit dialog is a quit: a signal or a closed terminal, also handled as one here,
+        // is the service's failure, which systemd answers by starting it again.
+        if pane && result.is_ok() && app.quit && !signals.received() && !gone {
+            service::Said::Quit.say();
+        }
+        if gone {
             detach_output();
             // A draw that failed was only how the loop found out (first, on macOS): quit as on
             // prefix q.

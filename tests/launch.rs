@@ -272,7 +272,14 @@ fn a_cli_that_cannot_start_says_so() {
     tui.wait_text("acme-cli isn't installed");
     assert!(!tui.text().contains("has ended"), "{}", tui.text());
 
-    std::fs::copy(dir.join("claude"), stub_tools(&dir).join("acme-cli")).unwrap();
+    // cp, not std::fs::copy: a process another test starts meanwhile would inherit the file open
+    // to write, and running it would fail ("Text file busy").
+    let copied = std::process::Command::new("cp")
+        .arg(dir.join("claude"))
+        .arg(stub_tools(&dir).join("acme-cli"))
+        .status()
+        .unwrap();
+    assert!(copied.success());
     tui.send(b"\r");
     tui.wait_text("stub ready for ENG-1");
     tui.quit();

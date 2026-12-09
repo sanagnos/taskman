@@ -52,20 +52,25 @@ pub fn taskman(dir: &Path) -> Command {
     cmd.env("XDG_STATE_HOME", dir.join("state"))
         .env("TASKMAN_CONFIG", dir.join("config.json"))
         .env("TASKMAN_NO_AUTOUPDATE", "1")
+        // Not inside a background service the tests themselves run in, and not looking for one in
+        // the developer's own home (`service::inside_the_service`, `service::usual_unit`).
+        .env("TASKMAN_TEST_CGROUP", "/dev/null")
+        .env("TASKMAN_TEST_PASSWD_HOME", &home)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("PATH", path);
     cmd
 }
 
-/// `dir/bin`, where tests put the commands they stub, with gh and the keychain tools (`security`,
-/// `secret-tool`) that fail saying they're stubbed, and the notification commands (`NOTIFIERS`),
+/// `dir/bin`, where tests put the commands they stub, with gh, the keychain tools (`security`,
+/// `secret-tool`) and systemd's (`systemctl`, `loginctl`, so no test reaches the machine's own
+/// services) that fail saying they're stubbed, and the notification commands (`NOTIFIERS`),
 /// which note their arguments in `dir/notified.<name>` (see `notified`), unless the test put its
 /// own there first. Returns the folder, which `taskman` puts first on PATH.
 pub fn stub_tools(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    for name in ["gh", "security", "secret-tool"] {
+    for name in ["gh", "security", "secret-tool", "systemctl", "loginctl"] {
         if !bin.join(name).exists() {
             script(
                 &bin,
@@ -208,14 +213,11 @@ pub fn answer_as_light(master: &mut std::fs::File, out: &[u8]) {
 
 /// A stub CLI for sessions: writes its pid to `pid_file` and sleeps.
 pub fn stub_cli(dir: &Path, pid_file: &Path) -> PathBuf {
-    let stub = dir.join("claude");
-    std::fs::write(
-        &stub,
-        format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 300\n", pid_file.display()),
+    script(
+        dir,
+        "claude",
+        &format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 300\n", pid_file.display()),
     )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    stub
 }
 
 pub fn scratch_dir(name: &str) -> PathBuf {
@@ -644,10 +646,21 @@ pub fn highlighted(screen: &vt100::Screen) -> String {
     lines.join("\n")
 }
 
+/// Writes executable `dir/name` with `text`, through a child process: a process another test
+/// starts meanwhile would inherit a file this one had open to write, and running the script
+/// would then fail ("Text file busy"), as for `cp` in tests/uninstall.rs.
 pub fn script(dir: &Path, name: &str, text: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, text).unwrap();
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(r#"cat > "$1.tmp" && chmod 755 "$1.tmp" && mv "$1.tmp" "$1""#)
+        .arg("sh")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success(), "couldn't write {}", path.display());
     path
 }
 

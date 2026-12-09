@@ -421,6 +421,20 @@ fn asks_about_the_program_then_the_data() {
     }
 }
 
+/// With --purge in a terminal, one question for the program and the data.
+#[test]
+fn asks_once_with_purge() {
+    let t = installed("uninstall-ask-purge");
+    let mut cmd = t.cmd();
+    cmd.args(["uninstall", "--purge"]);
+    let mut tui = Tui::start("asks_once_with_purge", &t.dir, cmd, LIMIT);
+    tui.wait_text("Remove taskman, with your projects, accounts, saved state and tokens? [y/N]");
+    tui.send(b"n\r");
+    tui.wait_text("Nothing was removed.");
+    assert_eq!(tui.wait_exit().code(), Some(1));
+    assert!(t.program.exists() && t.data_kept());
+}
+
 /// $HOME reached through a link: the program is still the install script's copy, shown under
 /// `~`, and the data is still taskman's own, removed with --purge.
 #[test]

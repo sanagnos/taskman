@@ -428,6 +428,13 @@ pub fn before() -> Before {
     Before::Crashed
 }
 
+/// Whether a TUI on another machine sharing the state folder keeps `alive` fresh: its lock and
+/// process can't be checked from here.
+pub fn running_elsewhere() -> bool {
+    let alive = std::fs::metadata(alive_file()).and_then(|m| m.modified()).ok();
+    running(alive, SystemTime::now()) && read_alive().is_some_and(|a| a.elsewhere())
+}
+
 /// Whether the TUI runs on this state folder, for a command leaving it a request: it holds the
 /// state folder's lock (`store::locked`) and hasn't removed `alive`, which it writes once it has
 /// the lock and removes as it quits, or it keeps `alive` fresh, as a release from before the lock
@@ -479,6 +486,12 @@ pub fn stale() {
     if let Ok(f) = std::fs::File::options().write(true).open(alive_file()) {
         let _ = f.set_modified(SystemTime::UNIX_EPOCH);
     }
+}
+
+/// Whether a TUI that has ended left `alive` behind, as one that crashed or was killed does, where
+/// one that quit removes it. For the service's supervisor, as tmux can lose a pane's exit status.
+pub fn left_behind() -> bool {
+    alive_file().exists()
 }
 
 /// `main` is ending, however it ends; called before the state folder's lock goes. As `stopped`,
