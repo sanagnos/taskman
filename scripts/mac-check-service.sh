@@ -69,10 +69,7 @@ taskman="${TASKMAN:-$(command -v taskman || true)}"
 # The service's tmux, by the name the taskman under test gives it: a release's is `taskman`, a
 # build from source's `taskman-dev` (its `attach --help` says which).
 tmux_name=$("$taskman" attach --help | sed -n 's/.*tmux -N -L \([^ ]*\) attach.*/\1/p')
-[ -n "$tmux_name" ] || {
-  echo "Couldn't tell the service's tmux name from: $taskman attach --help" >&2
-  exit 1
-}
+[ -n "$tmux_name" ] || refuse "couldn't tell the service's tmux name from: $taskman attach --help"
 svc_tmux() { tmux -L "$tmux_name" "$@"; }
 command -v tmux >/dev/null || refuse "tmux isn't installed (brew install tmux)."
 

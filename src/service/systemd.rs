@@ -89,6 +89,10 @@ struct Service {
 }
 
 impl Found for Service {
+    fn program(&self) -> Option<String> {
+        exec_program(&std::fs::read_to_string(&self.shown.fragment).ok()?)
+    }
+
     fn running(&self) -> bool {
         self.shown.running()
     }
@@ -192,6 +196,43 @@ WantedBy=default.target
         shell = login_shell(start.shell),
         run = systemd_quote(&run),
     ))
+}
+
+/// The taskman the unit in `text` runs, where install found it: `unit_text`'s `ExecStart`, its
+/// quoting undone.
+fn exec_program(text: &str) -> Option<String> {
+    let line = text.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+    let quoted = line.split_once(" -c \"")?.1.strip_suffix('"')?;
+    // `systemd_quote`, undone.
+    let mut run = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => run.push(chars.next()?),
+            '%' | '$' => {
+                run.push(c);
+                (chars.next()? == c).then_some(())?;
+            }
+            c => run.push(c),
+        }
+    }
+    // The word after `exec`, `sh_quote`'s quoting undone.
+    let mut exe = String::new();
+    let mut chars = run.strip_prefix("exec ")?.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => exe.push(c),
+                }
+            },
+            '\\' => exe.push(chars.next()?),
+            ' ' => break,
+            c => exe.push(c),
+        }
+    }
+    (!exe.is_empty()).then_some(exe)
 }
 
 /// Whether the unit file `text` says install turned lingering on.
@@ -925,6 +966,17 @@ mod tests {
         assert!(enabled_linger(&noted));
         // The note is a comment, ahead of the first section.
         assert!(noted.find(LINGER_NOTE).unwrap() < noted.find("[Unit]").unwrap());
+    }
+
+    #[test]
+    fn reads_the_program_the_unit_runs() {
+        for exe in ["/home/tester/.local/bin/taskman", "/opt/it's here/taskman", "/x/%h$y\"\\z/t"] {
+            for path in [None, Some("/usr/bin:/bin")] {
+                let text = unit_text(&start(exe, path, false)).unwrap();
+                assert_eq!(exec_program(&text).as_deref(), Some(exe), "{text}");
+            }
+        }
+        assert_eq!(exec_program("[Service]\nExecStart=/bin/true\n"), None);
     }
 
     #[test]

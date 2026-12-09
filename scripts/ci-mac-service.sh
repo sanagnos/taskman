@@ -32,7 +32,7 @@ label=io.github.sanagnos.taskman
 tmux_name=$("$taskman" attach --help | sed -n 's/.*tmux -N -L \([^ ]*\) attach.*/\1/p')
 [ -n "$tmux_name" ] || {
   echo "Couldn't tell the service's tmux name from: $taskman attach --help" >&2
-  exit 1
+  exit 2
 }
 svc_tmux() { tmux -L "$tmux_name" "$@"; }
 agent="$HOME/Library/LaunchAgents/$label.plist"

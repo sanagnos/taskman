@@ -221,6 +221,8 @@ trait Found {
     /// Whether the service, whose tmux just ended under `taskman attach`, ended other than by a
     /// quit or a stop.
     fn ended_unexpectedly(&self) -> bool;
+    /// The taskman the service runs, as install recorded it, when that can be read.
+    fn program(&self) -> Option<String>;
 }
 
 /// What the manager says of the service, for `taskman service status` and attach.
@@ -376,7 +378,17 @@ pub fn run(args: &[String]) -> i32 {
         match command {
             Some("install") => manager.install(),
             Some("uninstall") => manager.uninstall(),
-            Some("status") => manager.status(),
+            Some("status") => {
+                let code = manager.status()?;
+                // What its status can't see: a service attach here can't reach.
+                if tmux_out(&["has-session", "-t", SESSION]).is_none()
+                    && let Ok(service) = manager.found()
+                    && let Some(other) = other_build(service.as_ref())
+                {
+                    out!("{}", other.status_line());
+                }
+                Ok(code)
+            }
             Some(other) => Err(format!("unknown command service {other}\n\n{usage}")),
             None => Err(format!("say what to do\n\n{usage}")),
         }
@@ -622,7 +634,7 @@ fn attach_now() -> Result<i32, String> {
             .into());
     }
     if tmux_out(&["has-session", "-t", SESSION]).is_none() {
-        other_build()?;
+        refuse_other_build(service.as_ref())?;
         elsewhere()?;
         // The service's taskman would only stop again, held (`HELD`).
         if let Some(who) = another_holds_the_state() {
@@ -742,26 +754,82 @@ fn elsewhere() -> Result<(), String> {
     Ok(())
 }
 
-/// Fails, saying what to do, when the service's tmux has the name the other kind of build gives it
-/// (`label`): a release's service and a build from source's attach, or the other way round, after
-/// an update from one to the other or with both installed. Its socket is there and takes a
-/// connection; without this, attach would wait for a session under its own name that never comes.
-fn other_build() -> Result<(), String> {
-    let (theirs, ours) = match label() {
-        "taskman" => ("a build from source", "a release"),
-        _ => ("a release", "a build from source"),
-    };
-    let other = if label() == "taskman" { "taskman-dev" } else { "taskman" };
-    let socket = socket_here().with_file_name(other);
-    if std::os::unix::net::UnixStream::connect(&socket).is_err() {
-        return Ok(());
+/// A service of the other kind of build from this taskman: a release's, attached to from a build
+/// from source, or the other way round, after a switch from one to the other or with both
+/// installed. Its tmux has the other's name (`label`), so attach here can't reach it.
+struct OtherBuild {
+    /// Its tmux's name.
+    name: &'static str,
+    /// What it is, and what this taskman is: "a release", "a build from source".
+    theirs: &'static str,
+    ours: &'static str,
+    /// The taskman it runs, when it can be read.
+    program: Option<String>,
+}
+
+impl OtherBuild {
+    fn runs(&self) -> String {
+        match &self.program {
+            Some(p) => format!("{}, {}", crate::resume::quote(p), self.theirs),
+            None => self.theirs.to_string(),
+        }
     }
-    Err(format!(
-        "the service runs {theirs} of taskman (its tmux is -L {other}), and this is {ours}: \
-         restart the service to run this one (attach with: tmux -N -L {other} attach -t {SESSION}, \
-         quit taskman there, then run taskman attach again), or attach with the taskman the \
-         service runs"
-    ))
+
+    fn this(&self) -> String {
+        let this = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
+        if this.is_empty() { String::new() } else { format!(" ({})", crate::resume::quote(&this)) }
+    }
+
+    /// What attach says.
+    fn attach_error(&self) -> String {
+        let with = match &self.program {
+            Some(p) => format!("{} attach", crate::resume::quote(p)),
+            None => "the taskman the service runs".into(),
+        };
+        format!(
+            "the service runs {} of taskman (its tmux is -L {}), and this taskman{} is {}. To \
+             switch to this one, run taskman service install with it, then quit taskman in the \
+             service (attach to it with: tmux -N -L {} attach -t {SESSION}) and run taskman \
+             attach again. Or attach with: {with}",
+            self.runs(),
+            self.name,
+            self.this(),
+            self.ours,
+            self.name,
+        )
+    }
+
+    /// What status says.
+    fn status_line(&self) -> String {
+        format!(
+            "It runs {} of taskman, and this taskman{} is {}, whose attach can't reach it: run \
+             taskman service install with the one you use.",
+            self.runs(),
+            self.this(),
+            self.ours
+        )
+    }
+}
+
+/// The other kind of build's service, when one is there: its socket, beside where this taskman
+/// looks for the service's, takes a connection.
+fn other_build(service: &dyn Found) -> Option<OtherBuild> {
+    let (name, theirs, ours) = match label() {
+        "taskman" => ("taskman-dev", "a build from source", "a release"),
+        _ => ("taskman", "a release", "a build from source"),
+    };
+    let socket = socket_here().with_file_name(name);
+    std::os::unix::net::UnixStream::connect(&socket).ok()?;
+    Some(OtherBuild { name, theirs, ours, program: service.program() })
+}
+
+/// Fails, saying what to do, when the service is the other kind of build's (`other_build`):
+/// without this, attach would wait for a session under its own name that never comes.
+fn refuse_other_build(service: &dyn Found) -> Result<(), String> {
+    match other_build(service) {
+        Some(other) => Err(other.attach_error()),
+        None => Ok(()),
+    }
 }
 
 /// Where this process's tmux would put the service's socket for `-L` (`label`), as tmux (from 3.2)
@@ -823,7 +891,8 @@ fn wait_for_session(service: &dyn Found, started: bool, log: &str) -> Result<(),
     let mut said = false;
     while tmux_out(&["has-session", "-t", SESSION]).is_none() {
         stopped(&service.state()?, started, log)?;
-        // Its taskman started, in a tmux this shell doesn't look in.
+        // Its taskman started, in a tmux this shell doesn't look in, or another build's.
+        refuse_other_build(service)?;
         elsewhere()?;
         if start.elapsed() > attach_wait() {
             return Err(format!(

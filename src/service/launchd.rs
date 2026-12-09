@@ -664,6 +664,10 @@ struct Service {
 }
 
 impl Found for Service {
+    fn program(&self) -> Option<String> {
+        program(&std::fs::read_to_string(&self.file).ok()?)
+    }
+
     /// Running, or launchd starting it: a supervisor still in a slow login shell is left to start.
     fn running(&self) -> bool {
         self.loaded && state(Load::Loaded).coming()
