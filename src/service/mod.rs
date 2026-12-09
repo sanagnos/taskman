@@ -1401,7 +1401,8 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     // it forked a moment before it was killed, which holds it until it runs its program.
     let holder = lock_holder();
     let held = crate::store::locked() && holder != Some(pid);
-    let server_gone = cut_off || tmux_out(&["has-session", "-t", SESSION]).is_none();
+    // By its pid, not by asking tmux: a socket removed meanwhile would make it look gone.
+    let server_gone = cut_off || server.ended();
     let end = Ending::read(held, Said::take(), server_gone, crate::add::left_behind());
     if end == Ending::Held {
         let who = holder.map(|p| format!(" (pid {p})")).unwrap_or_default();
@@ -1422,6 +1423,14 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     }
     if !cut_off {
         let _ = tmux_out(&["kill-server"]);
+        // A server its socket no longer reaches (removed less than `SOCKET_WATCH` before, or in a
+        // folder that isn't the user's alone, so not made again): ended by its pid, as a forced
+        // stop does, once it has had a moment to end after the kill-server.
+        let until = std::time::Instant::now() + Duration::from_secs(1);
+        while !server.ended() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        end_server(&server);
     }
     Ok(if stopping { 0 } else { status })
 }

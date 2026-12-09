@@ -1920,6 +1920,7 @@ fn a_socket_folder_others_can_use_is_left_alone() {
     let dir = scratch_dir("service-socket-folder");
     let (child, _server) = supervisor(&dir, &[]);
     drawn(&dir, &child);
+    let server = server_pid(&dir);
     // SAFETY: getuid reads no memory and can't fail.
     let folder = dir.join(format!("tmux/tmux-{}", unsafe { libc::getuid() }));
     let mode =
@@ -1938,6 +1939,32 @@ fn a_socket_folder_others_can_use_is_left_alone() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(err.matches("isn't yours alone").count(), 1, "{err}");
     assert!(err.contains("tmux's socket was removed: making it again"), "{err}");
+    assert!(ended_process(server), "the server outlived the supervisor");
+}
+
+#[test]
+fn a_server_its_socket_no_longer_reaches_is_stopped_too() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-socket-gone");
+    let (child, _server) = supervisor(&dir, &[]);
+    drawn(&dir, &child);
+    let server = server_pid(&dir);
+    let pid = pane_pid(&dir);
+    wait_for(&dir, "taskman to catch signals", || catches_sigterm(pid.cast_unsigned()));
+    // In a folder others can use, so it isn't made again: the stop's kill-server misses.
+    // SAFETY: getuid reads no memory and can't fail.
+    let folder = dir.join(format!("tmux/tmux-{}", unsafe { libc::getuid() }));
+    std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::remove_file(folder.join("taskman")).unwrap();
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    // Not taken for the server ending, which would be a failure.
+    assert!(!err.contains("the tmux server ended"), "{err}");
+    wait_for(&dir, "the server to end", || ended_process(server));
 }
 
 /// What process `pid` waits on, and who else holds its pipes: for a test that times out.
