@@ -113,8 +113,9 @@ fn said(
             let also = interactive.map_or(String::new(), |i| format!(" and the top of {i}"));
             format!(
                 "Token variables set in this shell but not in the service, which starts through \
-                 {shell} and reads {file}: {}. Without them its tickets show no tracker title. Move their export lines to \
-                 {file} (or to a file only you can read, chmod 600, loaded from {file}{also}), \
+                 {shell} and reads {file}: {}. Without them its tickets show no tracker title. \
+                 Move their export lines to {file} (or to a file only you can read, chmod 600, \
+                 loaded from {file}{also}), \
                  then quit taskman in the service ({} q) and run taskman attach. {guide}",
                 missing.join(", "),
                 crate::keys::prefix()
@@ -145,7 +146,8 @@ pub fn warn() {
     let shell = service_shell();
     let path = std::env::var("PATH").unwrap_or_default();
     let checked = check(&shell, &user, &path, &names, LIMIT);
-    let file = store::login_file(&shell, &user.home);
+    let zdotdir = std::env::var_os("ZDOTDIR").map(std::path::PathBuf::from);
+    let file = store::login_file(&shell, &user.home, zdotdir.as_deref());
     let own = user.shell.to_string_lossy();
     let text = said(&checked, &names, &shell, &file, interactive_file(&own));
     if !text.is_empty() {
@@ -171,8 +173,10 @@ mod tests {
             r#"{"accounts": [
                 {"id": "jira-1", "provider": "jira", "site": "https://example.atlassian.net",
                  "token": "env:JIRA_TOKEN"},
-                {"id": "linear-1", "provider": "linear", "site": "acme", "token": " env: LINEAR_KEY "},
-                {"id": "linear-2", "provider": "linear", "site": "other", "token": "cmd:pass show x"},
+                {"id": "linear-1", "provider": "linear", "site": "acme",
+                 "token": " env: LINEAR_KEY "},
+                {"id": "linear-2", "provider": "linear", "site": "other",
+                 "token": "cmd:pass show x"},
                 {"id": "linear-3", "provider": "linear", "site": "odd", "token": "env:NOT A NAME"}
             ]}"#,
         )

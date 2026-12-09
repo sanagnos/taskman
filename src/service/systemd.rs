@@ -80,6 +80,10 @@ impl Manager for Systemd {
     fn limits_starts(&self) -> bool {
         false
     }
+
+    fn written(&self) -> Option<PathBuf> {
+        usual_unit()
+    }
 }
 
 /// taskman's unit, as attach found it.

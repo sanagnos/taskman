@@ -209,6 +209,9 @@ trait Manager {
     /// Whether the supervisor counts its own starts, and gives up after too many, as the manager
     /// doesn't (`Starts`).
     fn limits_starts(&self) -> bool;
+    /// The file install wrote (unit or agent), found by reading files only, never by asking the
+    /// manager, which may be slow to answer: for the shell it records (`service_shell`).
+    fn written(&self) -> Option<PathBuf>;
 }
 
 /// taskman's service as attach found it.
@@ -540,15 +543,15 @@ fn login_shell(shell: &Path) -> &str {
 /// wrote (a `chsh` since changes nothing until install runs again); else, when that can't be read,
 /// the one install would write now, from passwd (`/bin/sh` without even that).
 pub fn service_shell() -> String {
-    let file = installed().ok().flatten().map(|i| i.file().to_path_buf());
-    let recorded = file.and_then(|f| std::fs::read_to_string(f).ok());
+    let recorded = manager().written().and_then(|f| std::fs::read_to_string(f).ok());
     recorded.as_deref().and_then(recorded_shell).unwrap_or_else(|| {
         login_shell(&User::me().map(|u| u.shell).unwrap_or_default()).to_string()
     })
 }
 
 /// The shell in a unit's `ExecStart=` (`systemd::unit_text`), or after `LOGIN_FLAG` in an agent's
-/// arguments (`launchd::plist_text`); `login_shell` wrote either, so it needs no unquoting.
+/// arguments (`launchd::plist_text`): only one `login_shell` would write, which needs no
+/// unquoting. Anything else, as from a unit edited by hand, is None.
 fn recorded_shell(text: &str) -> Option<String> {
     let unit = text.lines().find_map(|l| l.strip_prefix("ExecStart="));
     let shell = match unit {
@@ -560,7 +563,7 @@ fn recorded_shell(text: &str) -> Option<String> {
             &after[..after.find("</string>")?]
         }
     };
-    (shell.starts_with('/') && shell.chars().all(plain)).then(|| shell.to_string())
+    (login_shell(Path::new(shell)) == shell).then(|| shell.to_string())
 }
 
 /// Characters a shell word and a unit's word take as they are.
@@ -1935,6 +1938,8 @@ mod tests {
                      <string>/bin/bash</string>\n\t</array>";
         assert_eq!(recorded_shell(plist).as_deref(), Some("/bin/bash"));
         assert_eq!(recorded_shell("ExecStart=taskman service run"), None, "not a path");
+        assert_eq!(recorded_shell("ExecStart=/usr/bin/env bash -l -c x"), None, "not a shell");
+        assert_eq!(recorded_shell("ExecStart=/usr/bin/fish -l -c x"), None, "never written");
         assert_eq!(recorded_shell("<string>--login-shell</string>"), None);
         assert_eq!(recorded_shell(""), None);
     }

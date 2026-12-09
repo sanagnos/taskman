@@ -145,6 +145,10 @@ impl Manager for Launchd {
     fn limits_starts(&self) -> bool {
         true
     }
+
+    fn written(&self) -> Option<PathBuf> {
+        User::me().ok().map(|user| agent_file(&user)).filter(|file| file.is_file())
+    }
 }
 
 /// The user's launchd domain: their login session's.
