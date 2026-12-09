@@ -89,6 +89,10 @@ fn agent_file(dir: &Path) -> PathBuf {
     dir.join(format!("home/Library/LaunchAgents/{LABEL}.plist"))
 }
 
+/// taskman run as with launchd. No test here starts a supervisor that gets to tmux (the one that
+/// runs `service run` stops at its option): one that did would need the tests' tmux first on its
+/// recorded `--path`, as tests/service.rs gives it, since a login shell's `path_helper` puts
+/// `/etc/paths` ahead of the PATH it was given.
 fn launchd(dir: &Path) -> Command {
     let mut cmd = taskman(dir);
     cmd.env("TASKMAN_TEST_MANAGER", "launchd").env_remove("TMUX");

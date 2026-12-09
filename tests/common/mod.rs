@@ -80,48 +80,63 @@ pub fn in_scratch(cmd: &mut Command, dir: &Path) {
 }
 
 /// The folder of the tests' `tmux`, which `taskman` puts on PATH ahead of the real one: it passes
-/// a call on to the real tmux only when the server it would reach has its socket in the test's
-/// scratch folder (`in_scratch`): by `-S`; through `TMUX`, from a pane; or in `TMUX_TMPDIR`,
-/// which must be there, as tmux takes one that isn't for /tmp, where the developer's own servers
-/// are. It refuses any other, failing with 98 and noting it (`refusals`). Outside every scratch
-/// folder, so a folder removed while a test's process runs on leaves it on the PATH, ahead of
-/// the real tmux, rather than lets the real tmux be found.
+/// a call on to the next tmux on the PATH only when the server it would reach has its socket in
+/// the test's scratch folder (`in_scratch`), by tmux's own rules: the last `-S`; else the last
+/// `-L`'s label (no `/` in it) in `TMUX_TMPDIR`, which must be there, as tmux takes one that
+/// isn't for /tmp, where the developer's own servers are; else `TMUX`, from a pane; else
+/// `TMUX_TMPDIR`'s `default`. Folders by their real paths, as tmux takes them. It refuses any
+/// other call, and one with an option it doesn't know, failing with 98 and noting it (`refusals`),
+/// whether or not tmux is installed. Outside every scratch folder, so a folder removed while a
+/// test's process runs on leaves it on the PATH, ahead of the real tmux, rather than lets the real
+/// tmux be found; and named after its text, written once, so test processes, and worktrees that
+/// share a target folder, never write over one that runs.
 pub fn tmux_guard() -> &'static Path {
     static GUARD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     GUARD.get_or_init(|| {
-        let guard = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tmux-guard");
-        std::fs::create_dir_all(guard.join("refused")).unwrap();
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let real = std::env::split_paths(&path)
-            .filter(|d| *d != guard)
-            .map(|d| d.join("tmux"))
-            .find(|t| t.is_file())
-            .map(|t| t.display().to_string())
-            .unwrap_or_default();
-        // As one write each: test binaries running at once write the same.
-        for (name, text) in [("real", real.as_str()), ("tmux", TMUX_GUARD)] {
-            let part = guard.join(format!("{name}.{}", std::process::id()));
-            std::fs::write(&part, text).unwrap();
-            if name == "tmux" {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // FNV-1a: the same for the same text on every run.
+        let hash = TMUX_GUARD.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let guard = tmp.join(format!("tmux-guard-{hash:016x}"));
+        if !guard.join("tmux").exists() {
+            use std::sync::atomic::AtomicUsize;
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let part = tmp.join(format!("tmux-guard-{hash:016x}.{}.{n}", std::process::id()));
+            std::fs::create_dir_all(part.join("refused")).unwrap();
+            script(&part, "tmux", TMUX_GUARD);
+            // Taken by the first to get there: one already there isn't written over.
+            if std::fs::rename(&part, &guard).is_err() {
+                let _ = std::fs::remove_dir_all(&part);
             }
-            std::fs::rename(&part, guard.join(name)).unwrap();
         }
+        assert!(guard.join("tmux").exists(), "no tests' tmux in {}", guard.display());
         guard
     })
 }
 
-/// What the tests' tmux refused for the test in `dir`, a line each.
-pub fn refusals(dir: &Path) -> String {
-    let name = dir.file_name().unwrap_or_default();
-    std::fs::read_to_string(tmux_guard().join("refused").join(name)).unwrap_or_default()
+/// Where the tests' tmux notes what it refused for the test in `dir`.
+fn refused_file(dir: &Path) -> PathBuf {
+    tmux_guard().join("refused").join(dir.file_name().unwrap_or_default())
 }
 
-/// Forgets what the tests' tmux refused for the test in `dir`: for a test of the refusals.
+/// What the tests' tmux refused for the test in `dir`, a line each, and for any process that
+/// didn't say which test it ran for, which is a mistake in the tests (`in_scratch`).
+pub fn refusals(dir: &Path) -> String {
+    let mine = std::fs::read_to_string(refused_file(dir)).unwrap_or_default();
+    let unknown = tmux_guard().join("refused/unknown");
+    let unknown = std::fs::read_to_string(&unknown).unwrap_or_default();
+    if unknown.is_empty() {
+        return mine;
+    }
+    format!("{mine}for no test (remove refused/unknown once it's fixed):\n{unknown}")
+}
+
+/// Forgets what the tests' tmux refused for the test in `dir`: for a test of the refusals, and as
+/// the folder is made, as an earlier run's test may have had its name.
 pub fn forget_refusals(dir: &Path) {
-    let name = dir.file_name().unwrap_or_default();
-    let _ = std::fs::remove_file(tmux_guard().join("refused").join(name));
+    let _ = std::fs::remove_file(refused_file(dir));
 }
 
 /// Fails the test if the tests' tmux refused anything for it.
@@ -134,53 +149,112 @@ pub fn assert_no_refusals(dir: &Path) {
 }
 
 const TMUX_GUARD: &str = r#"#!/bin/sh
-# The tests' tmux (tests/common, `tmux_guard`): the real one only for a server in the test's
-# scratch folder.
-here=${0%/*}
-real=$(cat "$here/real" 2>/dev/null)
-[ -n "$real" ] || { echo "tmux: not found" >&2; exit 127; }
-[ "$*" = -V ] && exec "$real" -V
+# The tests' tmux (tests/common, `tmux_guard`): the next tmux on the PATH, only for a server in
+# the test's scratch folder.
+here=$(cd "${0%/*}" && pwd -P)
 scratch=${TASKMAN_TEST_SCRATCH:-}
+real_scratch=${TASKMAN_TEST_SCRATCH_REAL:-$scratch}
+all="$*"
 refuse() {
-    why=$1
-    shift
     name=${scratch##*/}
-    printf '%s: tmux %s (TMUX=%s TMUX_TMPDIR=%s)\n' "$why" "$*" "${TMUX-}" "${TMUX_TMPDIR-}" \
+    printf '%s: tmux %s (TMUX=%s TMUX_TMPDIR=%s)\n' "$1" "$all" "${TMUX-}" "${TMUX_TMPDIR-}" \
         >> "$here/refused/${name:-unknown}"
-    echo "the tests' tmux refused ($why): tmux $*" >&2
+    echo "the tests' tmux refused ($1): tmux $all" >&2
     exit 98
 }
+# Whether path $1 is in the test's scratch folder, as named.
 under() {
     [ -n "$scratch" ] || return 1
-    case "$1" in */../*|*/..) return 1 ;; esac
-    case "$1" in "$scratch"/*|"${TASKMAN_TEST_SCRATCH_REAL:-$scratch}"/*) return 0 ;; esac
+    case "$1" in */../*|*/..|*/./*|*/.) return 1 ;; esac
+    case "$1" in "$scratch"/*|"$real_scratch"/*) return 0 ;; esac
     return 1
 }
-sock= label=
+# Whether folder $1 is in it by its real path, as tmux takes it; one that isn't there, by name.
+really_under() {
+    if [ -d "$1" ]; then
+        real=$(cd "$1" && pwd -P) || return 1
+        case "$real" in "$real_scratch"|"$real_scratch"/*) return 0 ;; esac
+        return 1
+    fi
+    under "$1"
+}
+# tmux's options, as getopt reads them: bundled, `--` ending them, the last -S and -L winning.
+sock= label= labelled=
 options() {
     while [ $# -gt 0 ]; do
         case "$1" in
-            -S) sock=$2; shift 2 ;;
-            -L) label=$2; shift 2 ;;
-            -S?*) sock=${1#-S}; shift ;;
-            -L?*) label=${1#-L}; shift ;;
-            -f|-c|-T) shift 2 ;;
-            --) return ;;
-            -*) shift ;;
-            *) return ;;
+            --) shift; break ;;
+            -?*) ;;
+            *) break ;;
         esac
+        word=${1#-}
+        shift
+        while [ -n "$word" ]; do
+            c=${word%"${word#?}"}
+            word=${word#?}
+            case "$c" in
+                [2CDdlNquUvV]) ;;
+                [cfLST])
+                    if [ -n "$word" ]; then
+                        value=$word
+                        word=
+                    elif [ $# -gt 0 ]; then
+                        value=$1
+                        shift
+                    else
+                        refuse "-$c without its value"
+                    fi
+                    case "$c" in
+                        S) sock=$value ;;
+                        L) label=$value labelled=yes ;;
+                    esac ;;
+                *) refuse "an option it doesn't know: -$c" ;;
+            esac
+        done
     done
 }
 options "$@"
-if [ -n "$sock" ]; then
-    under "$sock" || refuse "-S outside the test's folder" "$@"
-elif [ -z "$label" ] && [ -n "${TMUX:-}" ]; then
-    under "${TMUX%%,*}" || refuse "TMUX outside the test's folder" "$@"
+if [ "$all" = -V ]; then
+    :
+elif [ -n "$sock" ]; then
+    under "$sock" || refuse "-S outside the test's folder"
+    really_under "${sock%/*}" || refuse "-S outside the test's folder, by its real path"
 else
-    under "${TMUX_TMPDIR:-}" || refuse "TMUX_TMPDIR outside the test's folder" "$@"
-    [ -d "$TMUX_TMPDIR" ] || refuse "TMUX_TMPDIR isn't there, so tmux would use /tmp" "$@"
+    case "$label" in
+        */*) refuse "a -L label with a /" ;;
+    esac
+    if [ -n "$labelled" ] && [ -z "$label" ]; then
+        refuse "an empty -L label"
+    fi
+    if [ -z "$labelled" ] && [ -n "${TMUX:-}" ] && [ "${TMUX#,}" = "$TMUX" ]; then
+        under "${TMUX%%,*}" || refuse "TMUX outside the test's folder"
+    else
+        under "${TMUX_TMPDIR:-}" || refuse "TMUX_TMPDIR outside the test's folder"
+        [ -d "$TMUX_TMPDIR" ] || refuse "TMUX_TMPDIR isn't there, so tmux would use /tmp"
+        really_under "$TMUX_TMPDIR" || refuse "TMUX_TMPDIR outside the test's folder, by its real path"
+    fi
 fi
-exec "$real" "$@"
+# The next tmux on the PATH after this one (what's before it, as a test's own wrapper, runs this),
+# or the first if this isn't on it; never one of these.
+IFS=:
+after=
+for d in $PATH; do
+    [ "$(cd "$d" 2>/dev/null && pwd -P)" = "$here" ] && after=yes
+done
+seen=
+for d in $PATH; do
+    real_d=$(cd "$d" 2>/dev/null && pwd -P) || continue
+    if [ "$real_d" = "$here" ]; then
+        seen=yes
+        continue
+    fi
+    [ -z "$after" ] || [ -n "$seen" ] || continue
+    [ -x "$d/tmux" ] && [ ! -d "$d/tmux" ] || continue
+    case "${real_d##*/}" in tmux-guard-*) continue ;; esac
+    exec "$d/tmux" "$@"
+done
+echo "tmux: not found" >&2
+exit 127
 "#;
 
 /// `dir/bin`, where tests put the commands they stub, with gh, the keychain tools (`security`,
@@ -351,6 +425,7 @@ pub fn scratch_dir(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    forget_refusals(&dir);
     dir
 }
 
@@ -732,12 +807,15 @@ impl Drop for Tui {
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
-        // A test that failed leaves its folder, and with it the stubs first on its processes'
-        // PATH, should one of them run on; one that passed, once nothing of its runs on.
-        if !self.leave && !std::thread::panicking() {
-            assert_no_refusals(&self.dir);
-            if end_processes_of(&self.dir) {
-                let _ = std::fs::remove_dir_all(&self.dir);
+        // What the test started is ended, then the folder removed if nothing of it runs on. A
+        // test that failed leaves its folder, to look at.
+        if !self.leave {
+            let none_left = end_processes_of(&self.dir);
+            if !std::thread::panicking() {
+                assert_no_refusals(&self.dir);
+                if none_left {
+                    let _ = std::fs::remove_dir_all(&self.dir);
+                }
             }
         }
     }
@@ -796,9 +874,19 @@ pub fn end_processes_of(dir: &Path) -> bool {
             if found.is_empty() {
                 return true;
             }
+            // All asked at once, then a wait for all: a stopped one acts on SIGTERM once it goes on.
             for (_, fd) in &found {
-                let _ = pidfd_signal(fd, libc::SIGTERM) && pidfd_ended(fd, Duration::from_secs(5))
-                    || pidfd_signal(fd, libc::SIGKILL) && pidfd_ended(fd, Duration::from_secs(5));
+                pidfd_signal(fd, libc::SIGTERM);
+                pidfd_signal(fd, libc::SIGCONT);
+            }
+            let until = Instant::now() + Duration::from_secs(5);
+            for (_, fd) in &found {
+                if !pidfd_ended(fd, until.saturating_duration_since(Instant::now())) {
+                    pidfd_signal(fd, libc::SIGKILL);
+                }
+            }
+            for (_, fd) in &found {
+                pidfd_ended(fd, Duration::from_secs(5));
             }
         }
         false
@@ -819,6 +907,8 @@ pub fn processes_of(dir: &Path) -> Option<Vec<(u32, OwnedFd)>> {
     if me.to_str()? != std::process::id().to_string() {
         return None;
     }
+    // Without pidfds (Linux before 5.3, a seccomp filter), none would be found: it can't tell.
+    pidfd(std::process::id())?;
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|p| p.parse::<u32>().ok()) else {

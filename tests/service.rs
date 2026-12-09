@@ -422,8 +422,12 @@ fn tmux(dir: &Path) -> Command {
 
 /// The tests' tmux (`common::tmux_guard`) for the test in `dir`, for the server on `sock`.
 fn tmux_at(dir: &Path, sock: &Path) -> Command {
-    let mut cmd = Command::new(common::tmux_guard().join("tmux"));
+    let guard = common::tmux_guard();
+    let mut cmd = Command::new(guard.join("tmux"));
     common::in_scratch(&mut cmd, dir);
+    // First on the PATH of a server it starts too, and so of its panes.
+    let path = format!("{}:{}", guard.display(), std::env::var("PATH").unwrap_or_default());
+    cmd.env("PATH", path);
     cmd.env_remove("TMUX").env_remove("TMUX_TMPDIR").arg("-S").arg(sock);
     cmd
 }
@@ -470,11 +474,13 @@ impl std::ops::Deref for Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        // A supervisor's `Server` guard, dropped first, has ended it, and removed the folder.
+        let none_left = common::end_processes_of(&self.0);
         if std::thread::panicking() {
             return;
         }
         common::assert_no_refusals(&self.0);
-        if !self.0.join(SUPERVISED).exists() && common::end_processes_of(&self.0) {
+        if none_left && !self.0.join(SUPERVISED).exists() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -1025,6 +1031,10 @@ fn the_tests_tmux_reaches_only_the_tests_own_servers() {
     let theirs = format!("/tmp/tmux-{uid}/taskman");
     let mine = dir.join("tmux/x");
     let gone = dir.join("gone");
+    let mine_tmp = dir.join("tmux");
+    let pane = PathBuf::from(format!("{},1,0", mine.display()));
+    let link = dir.join("link");
+    std::os::unix::fs::symlink("/tmp", &link).unwrap();
     // Only `has-session`, which changes nothing, should one get through.
     let refused = [
         guarded(&[], &["-L", "taskman", "has-session"]),
@@ -1033,10 +1043,31 @@ fn the_tests_tmux_reaches_only_the_tests_own_servers() {
         guarded(&[("TMUX_TMPDIR", &gone)], &["-L", "taskman", "has-session"]),
         guarded(&[("TMUX_TMPDIR", Path::new("/tmp"))], &["has-session"]),
         guarded(&[("TMUX", Path::new(&format!("{theirs},1,0")))], &["has-session"]),
+        // Options bundled, as getopt takes them.
+        // -L, bundled, from a pane of the test's: tmux takes the label in /tmp, not the pane's.
+        guarded(&[("TMUX", &pane)], &["-NL", "taskman", "has-session"]),
+        guarded(&[], &["-uS", &theirs, "has-session"]),
+        guarded(&[], &["-uf", "/dev/null", "-S", &theirs, "has-session"]),
+        // The last -S wins.
+        guarded(&[], &["-S", mine.to_str().unwrap(), "-S", &theirs, "has-session"]),
+        // A label that's a path, out of the folder.
+        guarded(
+            &[("TMUX_TMPDIR", &mine_tmp)],
+            &["-L", &format!("../../../..{theirs}"), "has-session"],
+        ),
+        guarded(&[("TMUX_TMPDIR", &mine_tmp)], &["-L", "", "has-session"]),
+        // A link in the folder to /tmp, taken by its real path as tmux takes it.
+        guarded(&[("TMUX_TMPDIR", &link)], &["-L", "taskman", "has-session"]),
+        guarded(&[], &["-Z", "has-session"]),
+        guarded(&[], &["-S"]),
     ];
-    assert_eq!(refused, [Some(98); 6]);
-    assert_eq!(common::refusals(&dir).lines().count(), 6, "{}", common::refusals(&dir));
+    // Whether or not tmux is installed: it decides before it looks for one.
+    assert_eq!(refused, [Some(98); 15]);
+    assert_eq!(common::refusals(&dir).lines().count(), 15, "{}", common::refusals(&dir));
     common::forget_refusals(&dir);
+    if !tmux_here() {
+        return;
+    }
     // Its own: passed on to tmux, which finds no server there.
     let tmpdir = dir.join("tmux");
     assert_eq!(guarded(&[("TMUX_TMPDIR", &tmpdir)], &["-L", "taskman", "has-session"]), Some(1));
@@ -1090,6 +1121,11 @@ fn a_server_a_killed_supervisor_left_is_stopped_at_the_next_start() {
     assert_eq!(code, None, "killed");
     assert!(!ended_process(left), "the server went with it");
     let (child, _second) = supervisor(&dir, &[]);
+    // Its own server, not the one left: the heartbeat that one's taskman wrote may still be there.
+    wait_for(&dir, "a server of its own", || {
+        let out = tmux(&dir).args(["display-message", "-p", "#{pid}"]).output().unwrap();
+        stdout(&out).trim().parse::<i32>().is_ok_and(|pid| pid != left)
+    });
     drawn(&dir, &child);
     assert!(ended_process(left), "the server left runs on");
     // SAFETY: as above.
@@ -1259,7 +1295,8 @@ fn finds_tmux_on_the_path_install_recorded() {
         return;
     }
     // tmux only on the recorded PATH, as Homebrew's on a Mac whose login shell doesn't set it up:
-    // the supervisor finds it there for all it does, its quit's kill-server included.
+    // the supervisor finds it there for all it does, its quit's kill-server included. The tests'
+    // tmux, first on it, passes each call on to the next tmux on that PATH: this one.
     let dir = scratch("service-tmux-path");
     let tmux_bin = Command::new("sh").args(["-c", "command -v tmux"]).output().unwrap();
     let folder = Path::new(stdout(&tmux_bin).trim()).parent().unwrap().display().to_string();
