@@ -4,7 +4,8 @@
 
 use super::{
     CALL, Ending, Found, HELD, Installation, Manager, NOT_INSTALLED, START_BURST, START_MINUTES,
-    State, Stop, User, another_holds_the_state, call, not_inside, not_root, test_var, tmux_ok,
+    State, Stop, User, another_holds_the_state, call, kept_path, login_shell, not_inside, not_root,
+    sh_quote, test_var, tmux_ok, usable_path,
 };
 use crate::cli::out;
 use crate::keys;
@@ -125,10 +126,6 @@ const LINGER_NOTE: &str = "# taskman-enabled-linger: yes";
 /// time changes with an edit or a copy.
 const PATH_NOTE: &str = "# PATH recorded at install: ";
 
-/// Login shells the unit starts taskman through: those that take `-l -c` and quote as sh does.
-/// Any other (fish, csh, nushell) gets `/bin/sh -l`, which reads `~/.profile`.
-const POSIX_SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "yash"];
-
 /// What the service's command line asks for besides the program: the shell it starts through and
 /// the PATH it carries.
 pub struct Start<'a> {
@@ -197,11 +194,6 @@ WantedBy=default.target
     ))
 }
 
-/// Whether a PATH can go in the unit: one line of text, which any PATH a shell has should be.
-fn usable_path(path: &str) -> bool {
-    !path.is_empty() && !path.chars().any(char::is_control)
-}
-
 /// Whether the unit file `text` says install turned lingering on.
 pub fn enabled_linger(text: &str) -> bool {
     text.lines().any(|l| l.trim_end() == LINGER_NOTE)
@@ -215,30 +207,6 @@ fn path_recorded(text: &str) -> Option<i64> {
 /// Whether the unit file `text` carries a PATH from install.
 fn carries_path(text: &str) -> bool {
     text.lines().any(|l| l.starts_with("ExecStart=") && l.contains(" service run --path "))
-}
-
-/// The shell the unit runs: `shell` when it's a POSIX one at a path that needs no quoting, as
-/// systemd takes the program unquoted; `/bin/sh` otherwise.
-fn login_shell(shell: &Path) -> &str {
-    let posix =
-        shell.file_name().and_then(|n| n.to_str()).is_some_and(|n| POSIX_SHELLS.contains(&n));
-    match shell.to_str() {
-        Some(s) if posix && s.starts_with('/') && s.chars().all(plain) => s,
-        _ => "/bin/sh",
-    }
-}
-
-/// Characters a shell word and a unit's word take as they are.
-fn plain(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "/._+-,:@=".contains(c)
-}
-
-/// `s` as one sh word.
-fn sh_quote(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(plain) {
-        return s.into();
-    }
-    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// `s` as one word of a unit's command line (systemd.service(5), "Command lines"): double-quoted,
@@ -607,19 +575,6 @@ fn no_other_unit(shown: &Shown, file: &Path) -> Result<(), String> {
          this again",
         crate::store::tilde(fragment)
     ))
-}
-
-/// The installing shell's `path`, as the unit carries it: the folders in it that exist
-/// (`is_dir`), each once. `.`, empty and relative entries would be the folder of each session
-/// in the service, a worktree. None when no folder is left.
-pub fn kept_path(path: &str, is_dir: impl Fn(&Path) -> bool) -> Option<String> {
-    let mut seen = std::collections::HashSet::new();
-    let kept: Vec<&str> = path
-        .split(':')
-        .filter(|d| d.starts_with('/') && !d.chars().any(char::is_control))
-        .filter(|d| is_dir(Path::new(d)) && seen.insert(*d))
-        .collect();
-    (!kept.is_empty()).then(|| kept.join(":"))
 }
 
 fn install() -> Result<i32, String> {

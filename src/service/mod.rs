@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+mod launchd;
 mod systemd;
 
 /// `taskman service`'s usage, with what `manager` says of where and when the service runs.
@@ -300,10 +301,22 @@ fn stopped(state: &State, started: bool, log: &str) -> Result<(), String> {
     Err(ENDING.into())
 }
 
-/// The manager that runs the service here.
+/// The manager that runs the service here: launchd on macOS, systemd elsewhere.
+/// `TASKMAN_TEST_MANAGER` (launchd or systemd) picks one in tests, so tests/service.rs runs
+/// launchd's against a fake launchctl on Linux too.
 fn manager() -> Box<dyn Manager> {
-    Box::new(systemd::Systemd)
+    match test_var("TASKMAN_TEST_MANAGER").as_ref().and_then(|v| v.to_str()) {
+        Some("launchd") => Box::new(launchd::Launchd),
+        Some("systemd") => Box::new(systemd::Systemd),
+        _ if cfg!(target_os = "macos") => Box::new(launchd::Launchd),
+        _ => Box::new(systemd::Systemd),
+    }
 }
+
+/// The variable the supervisor sets to its pid in its tmux server's environment, which every pane
+/// and CLI session in it inherits: how a process tells it's inside the service where the manager
+/// has no other way (launchd).
+const SERVICE_VAR: &str = "TASKMAN_SERVICE_SUPERVISOR";
 
 /// What attach says when the service isn't installed.
 const NOT_INSTALLED: &str = "taskman doesn't run in the background here yet: taskman service \
@@ -447,6 +460,55 @@ pub fn not_inside(command: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+// ---- what every manager's service runs ------------------------------------------------------
+
+/// Login shells the service starts taskman through: those that take `-l -c` and quote as sh does.
+/// Any other (fish, csh, nushell) gets `/bin/sh -l`, which reads `~/.profile`.
+const POSIX_SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "yash"];
+
+/// Whether a PATH can go in the service's command line: one line of text, which any PATH a shell
+/// has should be.
+fn usable_path(path: &str) -> bool {
+    !path.is_empty() && !path.chars().any(char::is_control)
+}
+
+/// The shell the service runs: `shell` when it's a POSIX one at a path that needs no quoting, as
+/// systemd takes the program unquoted; `/bin/sh` otherwise.
+fn login_shell(shell: &Path) -> &str {
+    let posix =
+        shell.file_name().and_then(|n| n.to_str()).is_some_and(|n| POSIX_SHELLS.contains(&n));
+    match shell.to_str() {
+        Some(s) if posix && s.starts_with('/') && s.chars().all(plain) => s,
+        _ => "/bin/sh",
+    }
+}
+
+/// Characters a shell word and a unit's word take as they are.
+fn plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "/._+-,:@=".contains(c)
+}
+
+/// `s` as one sh word.
+fn sh_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(plain) {
+        return s.into();
+    }
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The installing shell's `path`, as the service carries it: the folders in it that exist
+/// (`is_dir`), each once. `.`, empty and relative entries would be the folder of each session
+/// in the service, a worktree. None when no folder is left.
+pub fn kept_path(path: &str, is_dir: impl Fn(&Path) -> bool) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let kept: Vec<&str> = path
+        .split(':')
+        .filter(|d| d.starts_with('/') && !d.chars().any(char::is_control))
+        .filter(|d| is_dir(Path::new(d)) && seen.insert(*d))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(":"))
 }
 
 // ---- attach ---------------------------------------------------------------------------------
@@ -979,18 +1041,30 @@ fn ours_alone(folder: &Path) -> bool {
 /// before the server goes; systemd kills what's left (KillMode=mixed) only once this ends. What it
 /// says goes to the journal (`journalctl --user -u taskman`).
 pub fn supervise(args: &[String]) -> i32 {
-    match supervise_with(args) {
+    let manager = manager();
+    match supervise_with(manager.as_ref(), args) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("taskman service: {}", crate::untrusted::clean(&e));
+            if manager.limits_starts() {
+                let _ = Stop::Failed(e).keep();
+            }
             1
         }
     }
 }
 
-fn supervise_with(args: &[String]) -> Result<i32, String> {
-    let manager = manager();
-    let usage = usage(manager.as_ref());
+fn supervise_with(manager: &dyn Manager, args: &[String]) -> Result<i32, String> {
+    let usage = usage(manager);
+    // Where the manager can't say why the service stopped, the supervisor keeps a record of it
+    // (`Stop::keep`), from the first moment it could stop.
+    let limited = manager.limits_starts();
+    let stopped_early = || {
+        if limited {
+            let _ = Stop::Quit.keep();
+        }
+        Ok(0)
+    };
     let mut recorded = None;
     let mut lex = Lexer::new(args, &usage);
     while let Some(arg) = lex.next()? {
@@ -1033,30 +1107,30 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
         let until = std::time::Instant::now() + Duration::from_secs(40);
         while crate::store::locked() && std::time::Instant::now() < until {
             if let Ok(Heard::Stop) = rx.recv_timeout(Duration::from_millis(200)) {
-                return Ok(0);
+                return stopped_early();
             }
         }
     }
     // A stop that came meanwhile: no taskman to start only to stop it again.
     if let Ok(Heard::Stop) = rx.try_recv() {
-        return Ok(0);
+        return stopped_early();
     }
     let _ = Said::take();
-    let limited = manager.limits_starts();
     if limited {
         let now = crate::util::now();
         let text = std::fs::read_to_string(Starts::file()).unwrap_or_default();
-        match Starts::read(&text, now).start(now) {
-            Ok(starts) => {
-                starts.keep();
-                let _ = std::fs::remove_file(Stop::file());
-            }
-            Err(why) => {
-                eprintln!("taskman service: {why}; taskman attach starts it again");
-                Stop::GaveUp(why).keep();
-                return Ok(0);
-            }
+        // A start that can't be counted gives up too: uncounted, a loop would never end.
+        let counted = Starts::read(&text, now).start(now).and_then(|starts| {
+            starts.keep().map_err(|e| {
+                format!("it couldn't count its starts ({e}), so taskman stopped starting it")
+            })
+        });
+        if let Err(why) = counted {
+            eprintln!("taskman service: {why}; taskman attach starts it again");
+            let _ = Stop::GaveUp(why).keep();
+            return Ok(0);
         }
+        let _ = std::fs::remove_file(Stop::file());
     }
 
     // The pane's user bus: the server's own can't be reached (`NO_BUS`).
@@ -1114,7 +1188,10 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
     for var in SYSTEMD_ENV {
         start.env_remove(var);
     }
-    start.env("PATH", &path).env("DBUS_SESSION_BUS_ADDRESS", NO_BUS);
+    start
+        .env("PATH", &path)
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
+        .env(SERVICE_VAR, std::process::id().to_string());
     let out = proc::run(&mut start, CALL).map_err(|e| format!("couldn't run tmux: {e}"))?;
     let said = String::from_utf8_lossy(&out.stdout);
     let pids: Vec<i32> = said.split_whitespace().filter_map(|p| p.parse().ok()).collect();
@@ -1170,7 +1247,7 @@ fn supervise_with(args: &[String]) -> Result<i32, String> {
     let status = manager.exit_status(&end);
     if limited {
         // A stop is taskman's quit, as the supervisor had it quit.
-        if stopping { Stop::Quit } else { end.stop() }.keep();
+        let _ = if stopping { Stop::Quit } else { end.stop() }.keep();
     }
     let _ = tmux_out(&["kill-server"]);
     Ok(if stopping { 0 } else { status })
@@ -1187,11 +1264,13 @@ impl Starts {
         crate::store::state_dir().join("service-starts")
     }
 
-    /// The starts in `text` (a time on each line) that are in the last `START_MINUTES` at `now`;
-    /// any later than `now` too, as the clock was set back, so a loop can't hide behind it.
+    /// The starts in `text` (a time on each line) that are in the last `START_MINUTES` at `now`,
+    /// and those up to as long after `now`: the clock set back a little doesn't hide a loop, and
+    /// set back by more doesn't stop the service starting until it catches up.
     pub fn read(text: &str, now: i64) -> Self {
-        let since = now - i64::from(START_MINUTES) * 60;
-        Self(text.lines().filter_map(|l| l.trim().parse().ok()).filter(|&t| t > since).collect())
+        let window = i64::from(START_MINUTES) * 60;
+        let near = |&t: &i64| t > now - window && t <= now + window;
+        Self(text.lines().filter_map(|l| l.trim().parse().ok()).filter(near).collect())
     }
 
     /// With a start at `now`, or why not: too many in the last `START_MINUTES`.
@@ -1210,14 +1289,18 @@ impl Starts {
         self.0.iter().map(|t| format!("{t}\n")).collect()
     }
 
-    /// Best effort: a start that can't be kept isn't counted.
-    fn keep(&self) {
-        let _ = crate::store::write_atomic(&Self::file(), self.text().as_bytes());
+    /// When the supervisor last started, as its count has it.
+    fn last() -> Option<i64> {
+        let text = std::fs::read_to_string(Self::file()).ok()?;
+        text.lines().filter_map(|l| l.trim().parse().ok()).max()
+    }
+
+    fn keep(&self) -> Result<(), String> {
+        crate::store::write_atomic(&Self::file(), self.text().as_bytes()).map_err(|e| e.to_string())
     }
 
     /// Forgets the starts and why the service stopped, as for a start by hand: `taskman attach`
     /// starting the service again after it gave up.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for launchd's attach, which comes next"))]
     pub fn reset() {
         let _ = std::fs::remove_file(Self::file());
         let _ = std::fs::remove_file(Stop::file());
@@ -1240,10 +1323,11 @@ impl Stop {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "for launchd's status, which comes next"))]
+    /// What's in a record. Why it failed may hold what taskman read from elsewhere (a tracker's
+    /// error, say), so it's cleaned, as status prints it.
     pub fn parse(text: &str) -> Option<Stop> {
         let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
-        let rest = rest.trim_end().to_string();
+        let rest = crate::untrusted::clean(rest.trim_end());
         match first {
             "quit" => Some(Stop::Quit),
             "held" => Some(Stop::Held),
@@ -1253,13 +1337,12 @@ impl Stop {
         }
     }
 
-    /// Best effort: unwritten, status can't say why.
-    fn keep(&self) {
-        let _ = crate::store::write_atomic(&Self::file(), self.text().as_bytes());
+    /// Unwritten, status can't say why.
+    fn keep(&self) -> Result<(), String> {
+        crate::store::write_atomic(&Self::file(), self.text().as_bytes()).map_err(|e| e.to_string())
     }
 
     /// The last record the supervisor kept.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for launchd's status, which comes next"))]
     fn kept() -> Option<Stop> {
         Self::parse(&std::fs::read_to_string(Self::file()).ok()?)
     }
@@ -1347,9 +1430,14 @@ mod tests {
     fn counts_starts() {
         let now = 1_000_000;
         let minute = 60;
-        let text =
-            format!("{}\n{}\nnot a time\n{}\n", now - 11 * minute, now - 9 * minute, now + 5);
-        // Older than the window goes; a time ahead of the clock stays.
+        let text = format!(
+            "{}\n{}\nnot a time\n{}\n{}\n",
+            now - 11 * minute,
+            now - 9 * minute,
+            now + 5,
+            now + 11 * minute
+        );
+        // Older than the window goes; a time a little ahead of the clock stays, one far ahead goes.
         assert_eq!(Starts::read(&text, now), Starts(vec![now - 9 * minute, now + 5]));
         let mut starts = Starts::read("", now);
         for i in 0..5 {
@@ -1377,14 +1465,18 @@ mod tests {
             assert_eq!(Stop::parse(&stop.text()), Some(stop));
         }
         assert_eq!(Stop::parse("stopping\n"), None);
+        assert_eq!(
+            Stop::parse("failed\ntaskman couldn't start: \x1b[2Jbad\n"),
+            Some(Stop::Failed(crate::untrusted::clean("taskman couldn't start: \x1b[2Jbad")))
+        );
         assert_eq!(Stop::parse(""), None);
     }
 
     #[test]
     fn the_supervisors_record_goes_with_a_reset() {
         std::fs::create_dir_all(crate::store::state_dir()).unwrap();
-        Starts(vec![1, 2]).keep();
-        Stop::Held.keep();
+        Starts(vec![1, 2]).keep().unwrap();
+        Stop::Held.keep().unwrap();
         assert_eq!(Stop::kept(), Some(Stop::Held));
         Starts::reset();
         assert_eq!(Stop::kept(), None);
