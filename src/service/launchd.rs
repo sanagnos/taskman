@@ -685,8 +685,8 @@ impl Found for Service {
     }
 
     /// From the supervisor's record, which it writes before it stops its tmux server: a failure,
-    /// which launchd follows with a start, a give-up, or a stop taskman didn't quit on, as status
-    /// counts them (`State::failed`). Looks for up to 2 seconds, as the supervisor ends a moment
+    /// which launchd follows with a start, a give-up, or a stop taskman didn't quit on (which
+    /// status counts as a failure too). Looks for up to 2 seconds, as the supervisor ends a moment
     /// after its tmux.
     fn ended_unexpectedly(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);

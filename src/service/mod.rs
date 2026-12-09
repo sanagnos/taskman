@@ -1350,10 +1350,16 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     }
     let stopping = stopping.is_some();
     // Cut off, the record and then the server first: the manager's 45s may be nearly up, and an
-    // attached client reads the record as the server ends.
+    // attached client reads the record as the server ends. The record waits a second at most: a
+    // state folder that hangs may be why taskman didn't quit, and the server must end regardless.
     if cut_off {
         if limited {
-            let _ = Stop::Forced.keep();
+            let (done, wrote) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = Stop::Forced.keep();
+                let _ = done.send(());
+            });
+            let _ = wrote.recv_timeout(Duration::from_secs(1));
         }
         end_server(&server);
     }
@@ -1580,6 +1586,23 @@ mod tests {
         assert!(!has_ended(&Unknown, &at("1")));
         assert!(!has_ended(&at("1"), &Unknown));
         assert!(!has_ended(&Unknown, &Unknown));
+    }
+
+    #[test]
+    fn a_forced_stop_spares_a_pid_used_again() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        // The server it was watching started at another time: the pid is another process's now.
+        let server =
+            Watched { pid, first: process::Read::Got(process::Started::at("another start")) };
+        let started = std::time::Instant::now();
+        end_server(&server);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(child.try_wait().unwrap(), None, "signalled a process that isn't the server");
+        // The same process, watched from its start, is ended.
+        let server = Watched::new(pid);
+        end_server(&server);
+        assert!(child.wait().unwrap().code().is_none(), "ended by a signal");
     }
 
     #[test]
