@@ -103,6 +103,32 @@ jobs:
       # The release script against a local origin, with gh and cargo faked.
       - run: scripts/test-release.sh
 
+  # The background service under macOS's real launchd (scripts/ci-mac-service.sh): install, a
+  # crash and its restart, a quit, attach, an unload as at logout, the give-up after repeated
+  # crashes, uninstall. tests/launchd.rs covers the rest against a fake launchctl, on both systems.
+  # The service needs someone logged in at the Mac, and GitHub's macOS runners have their user
+  # logged in: where nobody is, the job fails rather than skipping.
+  service-macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Someone logged in
+        run: |
+          launchctl print "gui/$(id -u)" >/dev/null || {
+            echo "::error::No login session (gui/$(id -u)) on this runner: the service can't run"
+            exit 1
+          }
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: brew install tmux
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+      - run: cargo build --locked
+      - run: scripts/ci-mac-service.sh
+
   # How much of the code the tests run, in the run's summary and as a notice on the pull request.
   # A report, not a gate: its failure leaves the run green, as cargo test has no rerun for a flaky
   # test the way nextest's ci profile has. Linux only, as macOS minutes are billed. With cargo test

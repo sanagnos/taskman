@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# CI's macOS service job: `taskman service` on the runner's real launchd. GitHub's macOS runners
+# are throwaway machines with their user logged in (the job checks `launchctl print gui/UID`
+# first); this changes that user's LaunchAgents and taskman state, so it refuses outside CI.
+#
+# It installs the service with the binary in TASKMAN (target/debug/taskman by default), checks the
+# agent and that launchd runs taskman, kills taskman and sees it started again, quits it from its
+# screen, attaches, unloads it as a logout would, has the supervisor give up after repeated
+# crashes, and uninstalls it. Each step prints PASS or FAIL; it exits 1 if any failed, after
+# printing the service's log.
+set -u
+
+[ "${CI:-}" = true ] || {
+  echo "Refusing: this is for CI's throwaway macOS runner (CI=true)." >&2
+  exit 2
+}
+[ "$(uname -s)" = Darwin ] || {
+  echo "Refusing: this is for macOS." >&2
+  exit 2
+}
+taskman="${TASKMAN:-$PWD/target/debug/taskman}"
+[ -x "$taskman" ] || {
+  echo "No taskman at $taskman: build it first (cargo build)." >&2
+  exit 2
+}
+uid=$(id -u)
+label=io.github.sanagnos.taskman
+agent="$HOME/Library/LaunchAgents/$label.plist"
+log="$HOME/Library/Logs/taskman/service.log"
+state="$HOME/.local/state/taskman"
+
+fails=0
+pass() { echo "PASS $*"; }
+fail() {
+  fails=$((fails + 1))
+  echo "FAIL $*"
+}
+check() { # check "what" command...: PASS when the command succeeds
+  local what="$1"
+  shift
+  if "$@"; then pass "$what"; else fail "$what"; fi
+}
+# Waits up to $1 seconds for the rest to succeed.
+wait_until() {
+  local until=$((SECONDS + $1))
+  shift
+  until "$@"; do
+    [ $SECONDS -lt $until ] || return 1
+    sleep 0.5
+  done
+}
+loaded() { launchctl print "gui/$uid/$label" >/dev/null 2>&1; }
+unloaded() { ! loaded; }
+status_says() { "$taskman" service status 2>&1 | grep -q "$1"; }
+session_up() { tmux -L taskman has-session -t taskman 2>/dev/null; }
+no_server() { ! tmux -L taskman list-sessions >/dev/null 2>&1; }
+pane_pid() { tmux -L taskman display-message -p -t taskman '#{pane_pid}' 2>/dev/null; }
+# Whether taskman's heartbeat is under 3 seconds old: it runs and holds the state.
+beating() {
+  local at
+  at=$(stat -f %m "$state/inbox/alive" 2>/dev/null) && [ $(($(date +%s) - at)) -lt 3 ]
+}
+# The pane's pid once it's taskman, running and not $1: a restarted one.
+started_pane() {
+  local pid
+  pid=$(pane_pid) && [ -n "$pid" ] && [ "$pid" != "${1:-}" ] &&
+    ps -p "$pid" -o comm= 2>/dev/null | grep -q 'taskman$' && beating
+}
+# The running taskman's pid, other than $1; empty after a minute without one.
+taskman_pid() {
+  wait_until 60 started_pane "${1:-}" && pane_pid
+}
+# Attaches from a tmux of the runner's own, which gives attach a terminal.
+attach() {
+  tmux kill-session -t ci-attach 2>/dev/null
+  tmux new-session -d -s ci-attach -x 120 -y 40 "TMUX= '$taskman' attach"
+  wait_until 60 session_up
+}
+finish() {
+  tmux kill-session -t ci-attach 2>/dev/null
+  if [ $fails -gt 0 ]; then
+    echo
+    echo "---- taskman service status"
+    "$taskman" service status 2>&1
+    echo "---- launchctl print gui/$uid/$label"
+    launchctl print "gui/$uid/$label" 2>&1 | head -n 60
+    echo "---- $log"
+    cat "$log" 2>/dev/null
+    echo "---- the agent"
+    cat "$agent" 2>/dev/null
+  fi
+  # Nothing left running on the runner, whatever failed.
+  "$taskman" service uninstall >/dev/null 2>&1
+  echo
+  echo "$fails failed"
+  exit $((fails > 0))
+}
+trap finish EXIT
+
+check "someone is logged in (gui/$uid)" launchctl print "gui/$uid" >/dev/null
+check "install" "$taskman" service install
+check "the agent is a valid property list" plutil -lint "$agent"
+program=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$agent" 2>/dev/null)
+check "the agent runs taskman itself ($program)" test "$program" = "$taskman"
+check "launchd has it loaded" loaded
+check "status says running" wait_until 60 status_says '^running'
+pid=$(taskman_pid)
+if [ -n "$pid" ]; then
+  pass "taskman runs in the service's tmux (pid $pid)"
+  check "a taskman started by hand points to the service" \
+    sh -c "'$taskman' </dev/null 2>&1 | grep -q 'running in the background already'"
+  kill -9 "$pid"
+  check "a killed taskman is started again" wait_until 60 started_pane "$pid"
+else
+  fail "taskman runs in the service's tmux"
+fi
+
+pid=$(taskman_pid)
+if [ -z "$pid" ]; then
+  fail "a quit: no taskman to quit"
+else
+  tmux -L taskman send-keys -t taskman C-a q
+  dialog() { tmux -L taskman capture-pane -p -t taskman | grep -q 'Quit taskman?'; }
+  if wait_until 20 dialog; then
+    tmux -L taskman send-keys -t taskman Enter
+    check "a quit stops the service" wait_until 45 status_says 'taskman was quit'
+    check "and leaves no tmux server" wait_until 10 no_server
+    sleep 15
+    check "and it stays stopped" no_server
+    check "launchd keeps it loaded" loaded
+  else
+    fail "the quit dialog opened"
+  fi
+fi
+
+check "taskman attach starts it again" attach
+pid=$(taskman_pid)
+if [ -z "$pid" ]; then
+  fail "taskman runs after attach"
+else
+  # As a logout does: launchd stops the job, and taskman saves and quits within ExitTimeOut.
+  t0=$SECONDS
+  launchctl bootout "gui/$uid/$label" 2>/dev/null
+  check "an unload stops it" wait_until 60 unloaded
+  check "within ExitTimeOut (took $((SECONDS - t0))s)" test $((SECONDS - t0)) -lt 45
+  check "and leaves no tmux server" wait_until 10 no_server
+  check "taskman quit, saving, rather than being killed" test ! -e "$state/inbox/alive"
+  recorded=$(head -n1 "$state/service-stopped" 2>/dev/null)
+  check "the supervisor recorded a quit ($recorded)" test "$recorded" = quit
+fi
+
+check "taskman attach loads and starts it again" attach
+tmux kill-session -t ci-attach 2>/dev/null
+# Until the supervisor gives up: 5 starts in 10 minutes, attach's included.
+kills=0
+gave_up() { status_says 'started 5 times in 10 minutes'; }
+while ! gave_up && [ $kills -lt 8 ]; do
+  pid=$(taskman_pid) || break
+  kill -9 "$pid"
+  kills=$((kills + 1))
+  restarted_or_given_up() { gave_up || started_pane "$pid"; }
+  wait_until 60 restarted_or_given_up
+done
+check "the service gives up after repeated crashes ($kills kills)" gave_up
+check "and leaves no tmux server" wait_until 10 no_server
+check "its log says why" grep -q 'stopped starting it' "$log"
+
+check "service uninstall" "$taskman" service uninstall
+check "the agent is gone" test ! -e "$agent"
+check "launchd no longer has it" unloaded
+check "no tmux server is left" no_server
+check "status says not installed" status_says '^not installed'
