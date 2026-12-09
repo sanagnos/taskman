@@ -1355,11 +1355,19 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     if cut_off {
         if limited {
             let (done, wrote) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            let writing = std::thread::Builder::new().spawn(move || {
                 let _ = Stop::Forced.keep();
                 let _ = done.send(());
             });
-            let _ = wrote.recv_timeout(Duration::from_secs(1));
+            match writing {
+                Ok(_) => {
+                    let _ = wrote.recv_timeout(Duration::from_secs(1));
+                }
+                // No thread to be had: written here, unbounded, rather than not at all.
+                Err(_) => {
+                    let _ = Stop::Forced.keep();
+                }
+            }
         }
         end_server(&server);
     }
@@ -1590,19 +1598,27 @@ mod tests {
 
     #[test]
     fn a_forced_stop_spares_a_pid_used_again() {
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        let pid = i32::try_from(child.id()).unwrap();
+        /// Ends the child however the test ends, a failed assert included.
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Reaped(std::process::Command::new("sleep").arg("30").spawn().unwrap());
+        let pid = i32::try_from(child.0.id()).unwrap();
         // The server it was watching started at another time: the pid is another process's now.
         let server =
             Watched { pid, first: process::Read::Got(process::Started::at("another start")) };
         let started = std::time::Instant::now();
         end_server(&server);
         assert!(started.elapsed() < Duration::from_millis(500));
-        assert_eq!(child.try_wait().unwrap(), None, "signalled a process that isn't the server");
+        assert_eq!(child.0.try_wait().unwrap(), None, "signalled a process that isn't the server");
         // The same process, watched from its start, is ended.
         let server = Watched::new(pid);
         end_server(&server);
-        assert!(child.wait().unwrap().code().is_none(), "ended by a signal");
+        assert!(child.0.wait().unwrap().code().is_none(), "ended by a signal");
     }
 
     #[test]

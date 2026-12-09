@@ -171,7 +171,7 @@ One thread draws the screen and feeds every session's terminal; everything slow 
 | `scripts/test-release.sh` | tests release.sh against a local origin, with gh, cargo, sleep and date faked |
 | `scripts/vm-check-service.sh` | the background service on a real systemd, for a person to run on a throwaway Linux VM (never a machine they use): install, environment and cgroup, a reboot, an sshd restart, a stop, crashes and the start limit, a quit, uninstall; refuses to run until told it's a throwaway machine |
 | `scripts/mac-check-service.sh` | the background service on a real launchd, for a person to run on a Mac in a user account made for it (never the one they use): install with a project in Documents, a crash's restart and the give-up, attach and quit, a logout and login, the Login Items switch, uninstall; it asks what it can't see (the notifications) |
-| `scripts/ci-mac-service.sh` | CI's `service-macos` job: the background service on a GitHub macOS runner's real launchd, with its user logged in (refuses outside CI): install, the agent's program and `plutil -lint`, a crash restarted, a quit, attach, an unload as at logout, the give-up, uninstall |
+| `scripts/ci-mac-service.sh` | CI's `service-macos` job: the background service on a GitHub macOS runner's real launchd, with its user logged in (refuses outside CI): install, the agent's program and `plutil -lint`, a crash restarted, a quit, attach, an unload as at logout, a forced stop (with the debug builds' test settings, through `launchctl setenv`), the give-up, uninstall |
 | `scripts/coverage.sh` | coverage per file through cargo-llvm-cov: the unit tests, `tests/` and test-install.sh; CI reports it on Linux |
 
 ### Docs

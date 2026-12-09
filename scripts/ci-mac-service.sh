@@ -5,9 +5,9 @@
 #
 # It installs the service with the binary in TASKMAN (target/debug/taskman by default), checks the
 # agent and that launchd runs taskman, kills taskman and sees it started again, quits it from its
-# screen, attaches, unloads it as a logout would, has the supervisor give up after repeated
-# crashes, and uninstalls it. Each step prints PASS or FAIL; it exits 1 if any failed, after
-# printing the service's log.
+# screen, attaches, unloads it as a logout would, stops by force a taskman that won't quit, has
+# the supervisor give up after repeated crashes, and uninstalls it. Each step prints PASS or FAIL;
+# it exits 1 if any failed, after printing the service's log.
 set -u
 
 # Set by GitHub on its own runners, not on a Mac of yours that exports CI.
@@ -78,10 +78,16 @@ attach() {
   tmux new-session -d -s ci-attach -x 120 -y 40 "TMUX= '$taskman' attach"
   wait_until 60 session_up
 }
+# The test settings below off again, for what launchd starts after them.
+forced_off() {
+  launchctl unsetenv TASKMAN_TEST_PANE_IGNORES_STOPS 2>/dev/null
+  launchctl unsetenv TASKMAN_TEST_STOP_MS 2>/dev/null
+}
 finish() {
   # An exit outside a check (an error in this script) fails too.
   local rc=$?
   tmux kill-session -t ci-attach 2>/dev/null
+  forced_off
   if [ $fails -gt 0 ]; then
     echo
     echo "---- taskman service status"
@@ -153,6 +159,28 @@ else
   recorded=$(head -n1 "$state/service-stopped" 2>/dev/null)
   check "the supervisor recorded a quit ($recorded)" test "$recorded" = quit
 fi
+
+# A taskman that won't quit, and a supervisor that waits 4 seconds rather than 40 for it: test
+# settings debug builds read, given to the jobs launchd starts from here on.
+launchctl setenv TASKMAN_TEST_PANE_IGNORES_STOPS 1
+launchctl setenv TASKMAN_TEST_STOP_MS 4000
+check "taskman attach loads it with a taskman that won't quit" attach
+if [ -z "$(taskman_pid)" ]; then
+  fail "taskman runs, ignoring stops"
+else
+  # A stop, as launchd's own: SIGTERM to the supervisor. It stays loaded, so status reads why.
+  t0=$SECONDS
+  launchctl kill 15 "gui/$uid/$label"
+  check "a stop ends it by force" wait_until 60 no_server
+  check "after the 4s bound (took $((SECONDS - t0))s)" test $((SECONDS - t0)) -lt 15
+  recorded=$(head -n1 "$state/service-stopped" 2>/dev/null)
+  check "the supervisor recorded a forced stop ($recorded)" test "$recorded" = forced
+  check "status says so" wait_until 10 status_says 'stopped by force'
+  sleep 15
+  check "and it isn't started again" no_server
+fi
+forced_off
+tmux kill-session -t ci-attach 2>/dev/null
 
 check "taskman attach loads and starts it again" attach
 tmux kill-session -t ci-attach 2>/dev/null
