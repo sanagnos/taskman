@@ -12,6 +12,7 @@ use std::time::Duration;
 
 mod launchd;
 mod systemd;
+mod tokens;
 
 /// `taskman service`'s usage, with what `manager` says of where and when the service runs.
 fn usage(manager: &dyn Manager) -> String {
@@ -376,7 +377,11 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         match command {
-            Some("install") => manager.install(),
+            Some("install") => manager.install().inspect(|&code| {
+                if code == 0 {
+                    tokens::warn();
+                }
+            }),
             Some("uninstall") => manager.uninstall(),
             Some("status") => {
                 let code = manager.status()?;
