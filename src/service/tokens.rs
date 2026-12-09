@@ -1,10 +1,12 @@
 //! What `service install` checks of the projects' tokens. The service starts taskman through the
 //! user's login shell, which reads ~/.profile or ~/.zprofile and not ~/.bashrc or ~/.zshrc: an
 //! `env:` variable exported only there is set in the shell installing the service and missing in
-//! the service, where every ticket would show no tracker title. So install runs the login shell as
-//! the service starts it after a reboot, with nothing of this shell's environment but the user's
-//! own variables and the manager's PATH, and asks whether each variable is set. Of what the shell
-//! prints, only the check's own lines are read; what it writes to errors goes nowhere.
+//! the service, where every ticket would show no tracker title. So install runs the login shell
+//! much as the service starts it, with nothing of this shell's environment but the user's own
+//! variables and the manager's PATH, and asks whether each variable is set. It can't tell what
+//! won't work at boot: a variable the login file fills from a password manager or the keyring is
+//! set now, while they're unlocked. Of what the shell prints, only the check's own lines are read;
+//! what it writes to errors goes nowhere.
 
 use super::{User, service_shell};
 use crate::cli::out;
@@ -87,6 +89,8 @@ fn check(
 ) -> (Checked, Option<PathBuf>) {
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", "exec \"$@\" 2>/dev/null", "sh", shell, "-l", "-c", &script(names)])
+        // Without XDG_RUNTIME_DIR and the bus's address on purpose, though the service has them: a
+        // profile's secret-tool would reach the keyring unlocked now, which is locked at boot.
         .env_clear()
         .env("HOME", &user.home)
         .env("USER", &user.name)
@@ -146,15 +150,15 @@ fn said(
         Checked::Missing(missing) if missing.is_empty() => String::new(),
         Checked::Missing(missing) => {
             let also = interactive.map_or(String::new(), |i| format!(" and the top of {i}"));
-            let unless = elsewhere.map_or(String::new(), |e| {
-                format!(" (unless you set them in {e}, which the service reads too)")
+            let elsewhere = elsewhere.map_or(String::new(), |e| {
+                format!(" Set in {e} instead, which this check doesn't see, they reach it too.")
             });
             format!(
-                "Token variables set in this shell but not in the service, which starts through \
-                 {shell} and reads {file}: {}{unless}. Without them its tickets show no tracker \
-                 title. Add their export lines to {file} too (or put them in a file only you can \
-                 read, chmod 600, loaded from {file}{also}), then quit taskman in the service \
-                 ({} q) and run taskman attach. {guide}",
+                "Token variables set in this shell but not by the service's login shell, which \
+                 is {shell} and reads {file}: {}. Without them the service's tickets show no \
+                 tracker title. Add their export lines to {file} too (or put them in a file only \
+                 you can read, chmod 600, loaded from {file}{also}), then quit taskman in the \
+                 service ({} q) and run taskman attach.{elsewhere} {guide}",
                 missing.join(", "),
                 crate::keys::prefix()
             )
@@ -347,8 +351,8 @@ mod tests {
         let one = Checked::Missing(names(&["LINEAR_KEY"]));
         let text = said(&one, &n, "/bin/bash", "~/.profile", Some("~/.bashrc"), None);
         assert!(text.starts_with(
-            "Token variables set in this shell but not in the service, which starts through bash \
-             and reads ~/.profile: LINEAR_KEY. "
+            "Token variables set in this shell but not by the service's login shell, which is \
+             bash and reads ~/.profile: LINEAR_KEY. "
         ));
         assert!(text.contains("Add their export lines to ~/.profile too"), "{text}");
         assert!(text.contains("loaded from ~/.profile and the top of ~/.bashrc)"), "{text}");
@@ -357,16 +361,15 @@ mod tests {
         let linux = Some("~/.config/environment.d");
         let text = said(&one, &n, "/bin/bash", "~/.profile", Some("~/.bashrc"), linux);
         assert!(
-            text.starts_with(
-                "Token variables set in this shell but not in the service, which starts through \
-                 bash and reads ~/.profile: LINEAR_KEY (unless you set them in \
-                 ~/.config/environment.d, which the service reads too). "
+            text.contains(
+                "run taskman attach. Set in ~/.config/environment.d instead, which this check \
+                 doesn't see, they reach it too. A cmd: token"
             ),
             "{text}"
         );
         // fish's user: the service starts through sh, and fish has no file to add to.
         let text = said(&one, &n, "/bin/sh", "~/.profile", None, None);
-        assert!(text.contains("starts through sh and reads ~/.profile"), "{text}");
+        assert!(text.contains("which is sh and reads ~/.profile"), "{text}");
         assert!(text.contains("loaded from ~/.profile)"), "{text}");
         let unknown = Checked::Unknown("it didn't finish within 5s".into());
         let text = said(&unknown, &n, "/bin/zsh", "~/.zprofile", Some("~/.zshrc"), None);

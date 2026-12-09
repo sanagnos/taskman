@@ -86,8 +86,8 @@ impl Manager for Systemd {
     }
 
     fn login_path(&self) -> &'static str {
-        // systemd's own for a user's services; environment.d may change it, which the check's
-        // warning names.
+        // The least systemd gives a user's services: distributions and environment.d add to it,
+        // which only makes the check warn where it needn't.
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
     }
 }
