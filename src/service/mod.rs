@@ -603,6 +603,7 @@ fn attach_now() -> Result<i32, String> {
     let manager = manager();
     manager.here()?;
     tmux_ok()?;
+    tmux_tmpdir_there()?;
     let service = manager.found()?;
     if std::env::var("TMUX").is_ok_and(|t| !t.is_empty()) {
         return Err("this terminal is in tmux already: detach from it first, or nest the \
@@ -726,6 +727,30 @@ fn elsewhere() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Fails when `TMUX_TMPDIR` is set to a folder that isn't there: tmux would use /tmp instead,
+/// without a word, and `-L taskman` could reach a tmux server other than the service's, one a
+/// `kill-server` would end.
+fn tmux_tmpdir_there() -> Result<(), String> {
+    let value = std::env::var_os("TMUX_TMPDIR");
+    tmpdir_missing(value.as_deref(), Path::is_dir).map_or(Ok(()), Err)
+}
+
+/// What's wrong with `TMUX_TMPDIR` set to `value`, `is_dir` telling whether a folder is there; an
+/// empty one is unset, as tmux takes it.
+fn tmpdir_missing(
+    value: Option<&std::ffi::OsStr>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    let dir = Path::new(value.filter(|v| !v.is_empty())?);
+    (!is_dir(dir)).then(|| {
+        format!(
+            "TMUX_TMPDIR is {}, which isn't a folder, so tmux would use /tmp instead: make the \
+             folder, or change TMUX_TMPDIR where it's set",
+            crate::resume::quote(&dir.display().to_string())
+        )
+    })
 }
 
 /// Where this shell's tmux looks for the service's server: `TMUX_TMPDIR` or /tmp, then
@@ -1103,8 +1128,9 @@ pub fn supervise(args: &[String]) -> i32 {
         && let Err(why) = count_start(crate::util::now())
     {
         eprintln!("taskman service: {why}; taskman attach starts it again");
-        // What a supervisor that was killed left, which nothing would stop now.
-        if tmux_out(&["list-sessions"]).is_some() {
+        // What a supervisor that was killed left, which nothing would stop now. Not with a
+        // TMUX_TMPDIR that isn't there, where the server tmux reached would be another.
+        if tmux_tmpdir_there().is_ok() && tmux_out(&["list-sessions"]).is_some() {
             eprintln!("taskman service: stopping the tmux server a killed supervisor left");
             let _ = tmux_out(&["kill-server"]);
         }
@@ -1195,6 +1221,8 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
             Arg::Word(w) => return Err(format!("unknown argument {w}")),
         }
     }
+    // Before any tmux: otherwise it could reach, and stop, a tmux server that isn't the service's.
+    tmux_tmpdir_there()?;
     // Before anything else, so a stop that comes while it starts isn't lost.
     let (tx, rx) = std::sync::mpsc::channel();
     let signals = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
@@ -1592,6 +1620,17 @@ mod tests {
         );
         assert_eq!(merged_path("", "/usr/bin"), "/usr/bin");
         assert_eq!(merged_path("/a::/b:.:rel", ":/a:x"), "/a:/b");
+    }
+
+    #[test]
+    fn a_tmux_tmpdir_that_isnt_there_is_refused() {
+        use std::ffi::OsStr;
+        let there = |p: &Path| p == Path::new("/run/tmux");
+        assert_eq!(tmpdir_missing(None, there), None);
+        assert_eq!(tmpdir_missing(Some(OsStr::new("")), there), None, "empty is unset");
+        assert_eq!(tmpdir_missing(Some(OsStr::new("/run/tmux")), there), None);
+        let said = tmpdir_missing(Some(OsStr::new("/run/gone")), there).unwrap();
+        assert!(said.starts_with("TMUX_TMPDIR is /run/gone, which isn't a folder"), "{said}");
     }
 
     #[test]

@@ -725,14 +725,10 @@ fn the_services_tmux_sends_colours_as_taskman_wrote_them() {
     assert_eq!(code, Some(0), "{err}");
 }
 
-#[test]
-fn after_its_start_the_supervisor_names_its_server_by_its_socket() {
-    if !tmux_here() {
-        return;
-    }
-    // Every call the supervisor makes noted by a tmux first on its PATH, which passes on only
-    // those for this test's server: by its socket, or with this test's socket folder.
-    let dir = scratch_dir("service-socket-calls");
+/// A tmux for the supervisor in `dir`, first on the PATH returned (its `--path`), that notes each
+/// call the supervisor makes in the file returned, and passes on only those for the test's own
+/// server: by its socket, also returned, or with the test's socket folder.
+fn noting_tmux(dir: &Path) -> (String, PathBuf, PathBuf) {
     let real = Command::new("sh").args(["-c", "command -v tmux"]).output().unwrap();
     let real = stdout(&real).trim().to_string();
     let folder = dir.join("tmux");
@@ -759,7 +755,16 @@ exec '{real}' "$@"
         folder = folder.display(),
     );
     script(&wrap, "tmux", &text);
-    let path = format!("{}:/usr/bin:/bin", wrap.display());
+    (format!("{}:/usr/bin:/bin", wrap.display()), log, sock)
+}
+
+#[test]
+fn after_its_start_the_supervisor_names_its_server_by_its_socket() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-socket-calls");
+    let (path, log, sock) = noting_tmux(&dir);
     let (child, _server) = supervisor(&dir, &["--path", &path]);
     drawn(&dir, &child);
     let pid = pane_pid(&dir);
@@ -775,6 +780,24 @@ exec '{real}' "$@"
     assert!(after.iter().any(|c| c.ends_with("kill-server")), "{calls:#?}");
     let by_socket = format!("-S {} ", sock.display());
     assert!(after.iter().all(|c| c.starts_with(&by_socket)), "{calls:#?}");
+}
+
+#[test]
+fn the_supervisor_refuses_a_tmux_tmpdir_that_isnt_there() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-tmpdir-gone");
+    let (path, log, _) = noting_tmux(&dir);
+    let gone = dir.join("gone");
+    let env = [("TMUX_TMPDIR", gone.to_str().unwrap())];
+    let (child, _server) = supervisor_with(&dir, &["--path", &path], &env);
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(1), "{err}");
+    let said = format!("taskman service: TMUX_TMPDIR is {}, which isn't a folder", gone.display());
+    assert!(err.contains(&said), "{err}");
+    // No tmux run at all: it would have reached /tmp's.
+    assert!(!log.exists(), "{}", std::fs::read_to_string(&log).unwrap_or_default());
 }
 
 #[test]
@@ -1006,6 +1029,20 @@ fn attach_attaches_to_the_running_service() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "attached; TMUX=unset\n");
     assert_eq!(acts(&dir), ["tmux -N -L taskman attach-session -t taskman"]);
+}
+
+#[test]
+fn attach_refuses_a_tmux_tmpdir_that_isnt_there() {
+    let dir = scratch_dir("attach-tmpdir-gone");
+    installed(&dir);
+    let gone = dir.join("gone");
+    let out = attach(&dir, &[("TMUX_TMPDIR", gone.to_str().unwrap())]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = stderr(&out);
+    assert!(said.contains(&format!("TMUX_TMPDIR is {}, which isn't a folder", gone.display())));
+    // tmux asked only its version: nothing that would reach /tmp's server.
+    let tmux: Vec<String> = calls(&dir).into_iter().filter(|c| c.starts_with("tmux")).collect();
+    assert!(tmux.is_empty(), "{tmux:?}");
 }
 
 #[test]
@@ -1260,6 +1297,7 @@ fn attach_says_where_the_services_tmux_is() {
     let tmux = format!("{},1,0", socket.display());
     let _service = ServiceTaskman::start_with(&dir, &[("TMUX", &tmux)]);
     let here = dir.join("here");
+    std::fs::create_dir_all(&here).unwrap();
     let out = attach(&dir, &[("TMUX_TMPDIR", here.to_str().unwrap())]);
     assert_eq!(out.status.code(), Some(1));
     let said = stderr(&out);
@@ -1718,6 +1756,7 @@ fn attach_says_where_the_services_tmux_is_once_it_starts() {
         })
     };
     let here = dir.join("here");
+    std::fs::create_dir_all(&here).unwrap();
     let begun = Instant::now();
     let out = attach(&dir, &[("TMUX_TMPDIR", here.to_str().unwrap())]);
     let _service = started.join().unwrap();
