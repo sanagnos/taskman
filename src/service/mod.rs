@@ -1306,14 +1306,14 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         // way to start the server.
         .env(SERVICE_VAR, std::process::id().to_string());
     let out = proc::run(&mut start, CALL).map_err(|e| format!("couldn't run tmux: {e}"))?;
-    let said = String::from_utf8_lossy(&out.stdout);
-    let Some((pid, server, socket)) = started(&said) else {
+    let Some((pid, server, socket)) = started(&out.stdout) else {
+        let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("tmux didn't start taskman: {err}"));
+        return Err(format!("tmux didn't start taskman: {err} (it printed: {said:?})"));
     };
     // A pid of 0 or less would name a group of processes to the signals sent to these.
     if pid <= 0 || server <= 0 {
-        return Err(format!("tmux gave pids that name no process: {}", said.trim()));
+        return Err(format!("tmux gave pids that name no process: {pid} {server}"));
     }
     let _ = SERVER_SOCKET.set(socket.clone());
     let taskman = Watched::new(pid);
@@ -1427,13 +1427,17 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
 }
 
 /// What `new-session -P -F "#{pane_pid} #{pid} #{socket_path}"` printed: taskman's pid, the
-/// server's and its socket, whose path may hold spaces.
-fn started(said: &str) -> Option<(i32, i32, PathBuf)> {
-    let mut parts = said.trim_end_matches(['\r', '\n']).splitn(3, ' ');
-    let pid = parts.next()?.parse().ok()?;
-    let server = parts.next()?.parse().ok()?;
-    let socket = parts.next().filter(|s| s.starts_with('/'))?;
-    Some((pid, server, PathBuf::from(socket)))
+/// server's and its socket, whose path may hold spaces and needn't be text. Its first line only:
+/// a hook in the user's tmux.conf (`session-created`, say) can print more after it.
+fn started(said: &[u8]) -> Option<(i32, i32, PathBuf)> {
+    use std::os::unix::ffi::OsStrExt;
+    let line = said.split(|&b| b == b'\n').next()?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let mut parts = line.splitn(3, |&b| b == b' ');
+    let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse().ok();
+    let (pid, server) = (number()?, number()?);
+    let socket = parts.next().filter(|s| s.starts_with(b"/"))?;
+    Some((pid, server, PathBuf::from(std::ffi::OsStr::from_bytes(socket))))
 }
 
 /// Ends the tmux `server` without asking tmux: SIGTERM, on which it hangs up its panes and exits,
@@ -1583,12 +1587,20 @@ mod tests {
 
     #[test]
     fn reads_what_tmux_started() {
+        use std::os::unix::ffi::OsStrExt;
         let socket = PathBuf::from("/tmp/my dir/tmux-1000/taskman");
-        assert_eq!(started("12 34 /tmp/my dir/tmux-1000/taskman\n"), Some((12, 34, socket)));
-        assert_eq!(started("12 34\n"), None, "no socket");
-        assert_eq!(started("12 34 taskman\n"), None, "not a path");
-        assert_eq!(started("x 34 /tmp/s\n"), None);
-        assert_eq!(started(""), None);
+        assert_eq!(started(b"12 34 /tmp/my dir/tmux-1000/taskman\n"), Some((12, 34, socket)));
+        // A hook's output after it.
+        let hooked = Some((12, 34, PathBuf::from("/s")));
+        assert_eq!(started(b"12 34 /s\nsession made\n"), hooked);
+        assert_eq!(started(b"12 34 /s\r\n"), hooked);
+        // Not text: kept as it is.
+        let odd = std::ffi::OsStr::from_bytes(b"/tmp/\xff/taskman");
+        assert_eq!(started(b"1 2 /tmp/\xff/taskman\n"), Some((1, 2, PathBuf::from(odd))));
+        assert_eq!(started(b"12 34\n"), None, "no socket");
+        assert_eq!(started(b"12 34 taskman\n"), None, "not a path");
+        assert_eq!(started(b"x 34 /tmp/s\n"), None);
+        assert_eq!(started(b""), None);
     }
 
     #[test]

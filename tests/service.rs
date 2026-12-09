@@ -408,9 +408,8 @@ fn tmux_here() -> bool {
 /// Where the supervisor's server in `dir` has its socket: `-L taskman` in the test's own socket
 /// folder (`TMUX_TMPDIR`).
 fn socket(dir: &Path) -> PathBuf {
-    use std::os::unix::fs::MetadataExt;
-    let uid = std::fs::metadata(dir).map_or(0, |m| m.uid());
-    dir.join(format!("tmux/tmux-{uid}/taskman"))
+    // SAFETY: getuid reads no memory and can't fail.
+    dir.join(format!("tmux/tmux-{}/taskman", unsafe { libc::getuid() }))
 }
 
 /// tmux on the supervisor's server in `dir`, named by its socket's whole path (`-S`), never with
@@ -724,6 +723,58 @@ fn the_services_tmux_sends_colours_as_taskman_wrote_them() {
     unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
     let (code, err) = ended(&dir, child);
     assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn after_its_start_the_supervisor_names_its_server_by_its_socket() {
+    if !tmux_here() {
+        return;
+    }
+    // Every call the supervisor makes noted by a tmux first on its PATH, which passes on only
+    // those for this test's server: by its socket, or with this test's socket folder.
+    let dir = scratch_dir("service-socket-calls");
+    let real = Command::new("sh").args(["-c", "command -v tmux"]).output().unwrap();
+    let real = stdout(&real).trim().to_string();
+    let folder = dir.join("tmux");
+    std::fs::create_dir_all(&folder).unwrap();
+    // As tmux names it, `#{socket_path}`: the real path.
+    // SAFETY: getuid reads no memory and can't fail.
+    let uid = unsafe { libc::getuid() };
+    let sock = std::fs::canonicalize(&folder).unwrap().join(format!("tmux-{uid}/taskman"));
+    let wrap = dir.join("wrap");
+    std::fs::create_dir_all(&wrap).unwrap();
+    let log = dir.join("tmux-calls");
+    let text = format!(
+        r#"#!/bin/sh
+# taskman in the pane calls tmux too (for its prefix), through its TMUX; the supervisor has none.
+[ -z "$TMUX" ] && printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  "-S {sock} "*) ;;
+  *) [ "$TMUX_TMPDIR" = '{folder}' ] || {{ echo "not this test's tmux: $*" >&2; exit 1; }} ;;
+esac
+exec '{real}' "$@"
+"#,
+        log = log.display(),
+        sock = sock.display(),
+        folder = folder.display(),
+    );
+    script(&wrap, "tmux", &text);
+    let path = format!("{}:/usr/bin:/bin", wrap.display());
+    let (child, _server) = supervisor(&dir, &["--path", &path]);
+    drawn(&dir, &child);
+    let pid = pane_pid(&dir);
+    wait_for(&dir, "taskman to catch signals", || catches_sigterm(pid.cast_unsigned()));
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let calls: Vec<&str> = calls.lines().collect();
+    let start = calls.iter().position(|c| c.contains("new-session")).expect("no start");
+    let after = &calls[start + 1..];
+    assert!(after.iter().any(|c| c.ends_with("kill-server")), "{calls:#?}");
+    let by_socket = format!("-S {} ", sock.display());
+    assert!(after.iter().all(|c| c.starts_with(&by_socket)), "{calls:#?}");
 }
 
 #[test]
