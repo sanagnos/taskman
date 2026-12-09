@@ -1,0 +1,2 @@
+- Stopping the background service now ends its tmux server also when the server's socket was removed, instead of leaving it and its sessions running.
+- In the background service, taskman crashing is no longer reported as "the tmux server ended" when the server's socket was removed.

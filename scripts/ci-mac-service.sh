@@ -27,6 +27,14 @@ taskman="${TASKMAN:-$PWD/target/debug/taskman}"
 }
 uid=$(id -u)
 label=io.github.sanagnos.taskman
+# The service's tmux, by the name the taskman under test gives it: a release's is `taskman`, a
+# build from source's `taskman-dev` (its `attach --help` says which).
+tmux_name=$("$taskman" attach --help | sed -n 's/.*tmux -N -L \([^ ]*\) attach.*/\1/p')
+[ -n "$tmux_name" ] || {
+  echo "Couldn't tell the service's tmux name from: $taskman attach --help" >&2
+  exit 2
+}
+svc_tmux() { tmux -L "$tmux_name" "$@"; }
 agent="$HOME/Library/LaunchAgents/$label.plist"
 log="$HOME/Library/Logs/taskman/service.log"
 state="$HOME/.local/state/taskman"
@@ -54,9 +62,9 @@ wait_until() {
 loaded() { launchctl print "gui/$uid/$label" >/dev/null 2>&1; }
 unloaded() { ! loaded; }
 status_says() { "$taskman" service status 2>&1 | grep -q "$1"; }
-session_up() { tmux -L taskman has-session -t taskman 2>/dev/null; }
-no_server() { ! tmux -L taskman list-sessions >/dev/null 2>&1; }
-pane_pid() { tmux -L taskman display-message -p -t taskman '#{pane_pid}' 2>/dev/null; }
+session_up() { svc_tmux has-session -t taskman 2>/dev/null; }
+no_server() { ! svc_tmux list-sessions >/dev/null 2>&1; }
+pane_pid() { svc_tmux display-message -p -t taskman '#{pane_pid}' 2>/dev/null; }
 # Whether taskman's heartbeat is under 3 seconds old: it runs and holds the state.
 beating() {
   local at
@@ -130,10 +138,10 @@ pid=$(taskman_pid)
 if [ -z "$pid" ]; then
   fail "a quit: no taskman to quit"
 else
-  tmux -L taskman send-keys -t taskman C-a q
-  dialog() { tmux -L taskman capture-pane -p -t taskman | grep -q 'Quit taskman?'; }
+  svc_tmux send-keys -t taskman C-a q
+  dialog() { svc_tmux capture-pane -p -t taskman | grep -q 'Quit taskman?'; }
   if wait_until 20 dialog; then
-    tmux -L taskman send-keys -t taskman Enter
+    svc_tmux send-keys -t taskman Enter
     check "a quit stops the service" wait_until 45 status_says 'taskman was quit'
     check "and leaves no tmux server" wait_until 10 no_server
     sleep 15
@@ -168,7 +176,7 @@ check "taskman attach loads it with a taskman that won't quit" attach
 pid=$(taskman_pid)
 if [ -z "$pid" ]; then
   fail "taskman runs, ignoring stops"
-elif ! tmux -L taskman show-environment -g TASKMAN_TEST_PANE_IGNORES_STOPS >/dev/null 2>&1; then
+elif ! svc_tmux show-environment -g TASKMAN_TEST_PANE_IGNORES_STOPS >/dev/null 2>&1; then
   fail "the test settings reached the service: launchctl setenv didn't reach launchd's job"
 else
   pass "the test settings reached the service"

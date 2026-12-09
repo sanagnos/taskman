@@ -13,7 +13,7 @@
 mod common;
 
 use common::{Tui, scratch_dir, script, taskman};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -127,14 +127,14 @@ esac
 [ "$*" = -V ] && {{ cat '{sd}/tmux-version' 2>/dev/null || echo 'tmux 3.4'; exit 0; }}
 echo "tmux $*" >> '{calls}'
 case "$*" in
-  "-L taskman has-session -t taskman")
+  "-S "*" has-session -t taskman")
     if [ -e '{sd}/session-after' ]; then
       left=$(($(cat '{sd}/session-after') - 1))
       echo $left > '{sd}/session-after'
       [ $left -le 0 ] && touch '{sd}/session'
     fi
     [ -e '{sd}/session' ] ;;
-  "-N -L taskman attach-session -t taskman")
+  "-N -S "*" attach-session -t taskman")
     # The server ends while attached: a quit, say. tmux says so on its output.
     # The unit is as `attach-active` says then, and as `attach-active-next` says at the next
     # look; inactive, as after a quit, without them.
@@ -405,21 +405,172 @@ fn tmux_here() -> bool {
     here
 }
 
-/// tmux on the supervisor's server in `dir`: a socket folder of the test's own (`TMUX_TMPDIR`),
-/// so it never meets the developer's tmux.
+/// Where the supervisor's server in `dir` has its socket: named as a development build names it
+/// (`taskman-dev`), in the test's own socket folder (`TMUX_TMPDIR`).
+fn socket(dir: &Path) -> PathBuf {
+    // SAFETY: getuid reads no memory and can't fail.
+    dir.join(format!("tmux/tmux-{}/taskman-dev", unsafe { libc::getuid() }))
+}
+
+/// tmux on the supervisor's server in `dir` (`tmux_at`).
 fn tmux(dir: &Path) -> Command {
+    tmux_at(&socket(dir))
+}
+
+/// tmux on the server on `sock`, by its path (`-S`), with neither `TMUX` nor `TMUX_TMPDIR` to lead
+/// it elsewhere: tmux takes a `TMUX_TMPDIR` that isn't there for /tmp, without a word, whereas a
+/// missing socket is only "no server". Every tmux call of the tests goes through here.
+fn tmux_at(sock: &Path) -> Command {
     let mut cmd = Command::new("tmux");
-    cmd.env("TMUX_TMPDIR", dir.join("tmux")).env_remove("TMUX").args(["-L", "taskman"]);
+    cmd.env_remove("TMUX").env_remove("TMUX_TMPDIR").arg("-S").arg(sock);
     cmd
 }
 
-/// The supervisor's server, stopped however the test ends.
-struct Server(PathBuf);
+/// Runs `cmd` for its output, killing it if it takes longer than `limit`: a server that's stuck
+/// mustn't hold up the test's end.
+fn output_for(cmd: &mut Command, limit: Duration) -> Option<Output> {
+    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    let child = child.ok()?;
+    let pid = child.id().cast_signed();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    match rx.recv_timeout(limit) {
+        Ok(out) => out.ok(),
+        Err(_) => {
+            // SAFETY: kill sends a signal and touches no memory; the child isn't reaped until the
+            // thread's wait returns, so the pid is still its.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            let _ = rx.recv();
+            None
+        }
+    }
+}
+
+/// The pid of the tmux server in `dir`, if one answers.
+fn server_pid_now(dir: &Path) -> Option<i32> {
+    let out = output_for(tmux(dir).args(["display-message", "-p", "#{pid}"]), LIMIT / 6)?;
+    stdout(&out).trim().parse().ok()
+}
+
+/// Waits up to `limit` for `pid` to end; whether it has.
+fn ends_within(pid: i32, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while !ended_process(pid) {
+        if Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// The supervisor in a scratch folder and its server, ended however the test ends, in the order
+/// tmux's own tests end theirs: the server stopped (`kill-server`), then a wait for it and the
+/// supervisor to end, then the folder removed; left, with what it holds, when the test failed or
+/// either runs on. The supervisor is asked to stop too, as systemd would, which stops it at any
+/// stage, a start included. Two supervisors in one folder each have a guard: every test that has
+/// two waits for the first to end before it starts the second.
+struct Server {
+    dir: PathBuf,
+    /// The supervisor, as a pidfd taken as it was started: that process however its pid is reaped
+    /// and used again.
+    supervisor: OwnedFd,
+}
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = tmux(&self.0).arg("kill-server").output();
+        let first = server_pid_now(&self.dir);
+        pidfd_signal(&self.supervisor, libc::SIGTERM);
+        let _ = output_for(tmux(&self.dir).arg("kill-server"), LIMIT / 6);
+        let supervisor_ended = pidfd_ended(&self.supervisor, LIMIT / 3)
+            || pidfd_signal(&self.supervisor, libc::SIGKILL)
+                && pidfd_ended(&self.supervisor, LIMIT / 3);
+        // One the supervisor started as it was asked to stop.
+        let then = server_pid_now(&self.dir);
+        if then.is_some() {
+            let _ = output_for(tmux(&self.dir).arg("kill-server"), LIMIT / 6);
+        }
+        let servers_ended = [first, then].into_iter().flatten().all(|p| ends_within(p, LIMIT / 3));
+        if supervisor_ended && servers_ended && !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
+}
+
+/// A pidfd for `pid`.
+fn pidfd(pid: u32) -> Option<OwnedFd> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: pidfd_open takes a pid and flags, reads no memory, and returns a new descriptor or
+    // -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    // SAFETY: a descriptor pidfd_open just made, owned by nothing else.
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(i32::try_from(fd).unwrap()) })
+}
+
+/// Sends `signal` to the process behind the pidfd `fd`; whether it was sent.
+fn pidfd_signal(fd: &OwnedFd, signal: libc::c_int) -> bool {
+    let info = std::ptr::null::<libc::siginfo_t>();
+    // SAFETY: pidfd_send_signal reads the descriptor; `info` is null, so it reads no memory.
+    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, info, 0u32) == 0 }
+}
+
+/// Whether the process behind the pidfd `fd` has ended, or ends within `limit`: the pidfd is
+/// readable once it has, reaped or not.
+fn pidfd_ended(fd: &OwnedFd, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    loop {
+        let mut fds = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        let left = until.saturating_duration_since(Instant::now());
+        let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: poll reads and writes the one pollfd in `fds`, which outlives the call.
+        match unsafe { libc::poll(fds.as_mut_ptr(), 1, ms) } {
+            n if n > 0 => return true,
+            0 => return false,
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return false,
+        }
+    }
+}
+
+/// The environment `taskman(dir)` gives, on `cmd`.
+fn test_env(cmd: &mut Command, dir: &Path) {
+    for (k, v) in taskman(dir).get_envs() {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+}
+
+/// A copy of the taskman under test in the test's folder `dir`, which goes with it, checked to name
+/// its tmux server `taskman-dev` before a supervisor runs it. The supervisor tests run the copy, so
+/// what was checked is what runs: another worktree building into a shared target folder can put an
+/// older binary in its place meanwhile, whose supervisor names the release's server (`-L taskman`),
+/// which a test with no socket folder (`TMUX_TMPDIR` missing) would send to /tmp's, a real
+/// service's. Any build that names `taskman-dev` also has the tests' stand-in for /tmp
+/// (`TASKMAN_TEST_TMUX_TMP`), in a debug build only.
+fn checked_taskman(dir: &Path) -> PathBuf {
+    if !cfg!(debug_assertions) {
+        panic!("the supervisor tests need a debug build");
+    }
+    let program = dir.join("taskman");
+    // cp, not std::fs::copy: see tests/uninstall.rs's copy_to.
+    let copied = Command::new("sh")
+        .args(["-c", r#"cp "$1" "$2.tmp" && mv "$2.tmp" "$2""#, "sh"])
+        .arg(env!("CARGO_BIN_EXE_taskman"))
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let mut usage = Command::new(&program);
+    test_env(&mut usage, dir);
+    let usage = usage.args(["attach", "--help"]).output().unwrap();
+    assert!(
+        stdout(&usage).contains("tmux -N -L taskman-dev attach"),
+        "{} doesn't name its tmux taskman-dev: rebuild it",
+        env!("CARGO_BIN_EXE_taskman")
+    );
+    program
 }
 
 /// The user bus the tests give the supervisor: one that isn't there, so tmux's systemd support
@@ -434,9 +585,20 @@ fn supervisor(dir: &Path, args: &[&str]) -> (Child, Server) {
 
 /// `supervisor`, with `env` set too.
 fn supervisor_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Child, Server) {
+    let env: Vec<_> = env.iter().map(|(k, v)| (*k, std::ffi::OsStr::new(v))).collect();
+    supervisor_with_os(dir, args, &env)
+}
+
+/// `supervisor_with`, with values that needn't be text.
+fn supervisor_with_os(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+) -> (Child, Server) {
     std::fs::create_dir_all(dir.join("tmux")).unwrap();
     std::fs::create_dir_all(dir.join("run")).unwrap();
-    let mut cmd = taskman(dir);
+    let mut cmd = Command::new(checked_taskman(dir));
+    test_env(&mut cmd, dir);
     cmd.env("TMUX_TMPDIR", dir.join("tmux"))
         .env("XDG_RUNTIME_DIR", dir.join("run"))
         .env("DBUS_SESSION_BUS_ADDRESS", BUS)
@@ -449,7 +611,15 @@ fn supervisor_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Child, S
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    (cmd.spawn().unwrap(), Server(dir.to_path_buf()))
+    let mut child = cmd.spawn().unwrap();
+    let Some(supervisor) = pidfd(child.id()) else {
+        let why = std::io::Error::last_os_error();
+        // Before anything waits for it, so the pid is still the child's.
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("pidfd_open failed ({why}): these tests need Linux 5.3 or newer");
+    };
+    (child, Server { dir: dir.to_path_buf(), supervisor })
 }
 
 /// Waits up to `LIMIT` for `cond`, failing with `what` and the pane's screen.
@@ -601,6 +771,298 @@ fn a_tmux_conf_ending_detached_sessions_doesnt_end_the_service() {
     unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
     let (code, err) = ended(&dir, child);
     assert_eq!(code, Some(0), "{err}");
+}
+
+/// Every SGR in `raw` (`\e[…m`), once each, in the order first sent: for a failure to show.
+fn sgrs(raw: &[u8]) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for (i, w) in raw.windows(2).enumerate() {
+        if w != b"\x1b[" {
+            continue;
+        }
+        let params: Vec<u8> = raw[i + 2..]
+            .iter()
+            .copied()
+            .take_while(|b| b.is_ascii_digit() || b";:".contains(b))
+            .collect();
+        if raw.get(i + 2 + params.len()) == Some(&b'm') {
+            let sgr = String::from_utf8_lossy(&params).into_owned();
+            if !seen.contains(&sgr) {
+                seen.push(sgr);
+            }
+        }
+    }
+    seen
+}
+
+/// Every SGR in `raw` that sets one of the first 16 colours in the short form (`30`-`37`,
+/// `40`-`47`, `90`-`97`, `100`-`107`), which a terminal showing bold in bright colours brightens.
+fn short_colours(raw: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (i, w) in raw.windows(2).enumerate() {
+        if w != b"\x1b[" {
+            continue;
+        }
+        let params: Vec<u8> = raw[i + 2..]
+            .iter()
+            .copied()
+            .take_while(|b| b.is_ascii_digit() || b";:".contains(b))
+            .collect();
+        if raw.get(i + 2 + params.len()) != Some(&b'm') {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&params).into_owned();
+        // `:` parts a parameter's own (`4:3`); taken as their own, as `;` parts are.
+        let numbers: Vec<u32> = text.split([';', ':']).map(|p| p.parse().unwrap_or(0)).collect();
+        let mut at = 0;
+        while let Some(&n) = numbers.get(at) {
+            at += match (n, numbers.get(at + 1)) {
+                // A colour's own numbers, which aren't SGRs of their own: `5;N` and `2;R;G;B`.
+                (38 | 48 | 58, Some(5)) => 3,
+                (38 | 48 | 58, Some(2)) => 5,
+                (30..=37 | 40..=47 | 90..=97 | 100..=107, _) => {
+                    found.push(text.clone());
+                    1
+                }
+                _ => 1,
+            };
+        }
+    }
+    found
+}
+
+#[test]
+fn short_colours_are_told_from_the_long_ones() {
+    let none = Vec::<String>::new();
+    assert_eq!(short_colours(b"\x1b[38;5;6m\x1b[48;5;3m\x1b[1m\x1b[39m\x1b[49m\x1b[m"), none);
+    assert_eq!(short_colours(b"\x1b[38;2;31;32;33m\x1b[48;2;40;100;47m"), none, "truecolour");
+    assert_eq!(short_colours(b"\x1b[36m"), ["36"]);
+    assert_eq!(short_colours(b"x\x1b[1;30;43mx"), ["1;30;43", "1;30;43"]);
+    assert_eq!(short_colours(b"\x1b[96m\x1b[104m"), ["96", "104"]);
+    assert_eq!(short_colours(b"\x1b[38;5;6;36m"), ["38;5;6;36"]);
+    // An underline's colour, and colons.
+    assert_eq!(short_colours(b"\x1b[58;5;35m\x1b[58;2;1;31;2m\x1b[4:3m"), none);
+    assert_eq!(short_colours(b"\x1b[4:3;36m"), ["4:3;36"]);
+}
+
+#[test]
+fn the_services_tmux_sends_colours_as_taskman_wrote_them() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-colours");
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    // The user's own overrides, one at an index of its own, whose setaf would undo the service's
+    // if it came after it.
+    let conf = "set -g terminal-overrides ',*:Tc'\n\
+                set -g 'terminal-overrides[5]' 'xterm*:setaf=\\E[3%p1%dm:setab=\\E[4%p1%dm'\n";
+    std::fs::write(dir.join("home/.tmux.conf"), conf).unwrap();
+    // A ticket, whose selected card's name is cyan and bold; its session a stub.
+    common::project(&dir, &["ENG-1"]);
+    let stub = common::stub_session(&dir);
+    let (child, _server) =
+        supervisor_with(&dir, &[], &[("TASKMAN_CLAUDE", stub.to_str().unwrap())]);
+    drawn(&dir, &child);
+    let overrides = tmux(&dir).args(["show-options", "-gv", "terminal-overrides"]).output();
+    let overrides = stdout(&overrides.unwrap());
+    let last = overrides.lines().last().unwrap_or_default();
+    assert_eq!(last, "*:setaf=\\E[38;5;%p1%dm:setab=\\E[48;5;%p1%dm", "{overrides}");
+
+    // A terminal attached to it gets taskman's colours as taskman writes them, `38;5;N`: the
+    // selected card's name and the footer's badge in a basic colour, bold, the status line too.
+    let mut cmd = tmux(&dir);
+    cmd.args(["attach-session", "-t", "taskman"]);
+    let raw = {
+        // A folder of its own, which it removes as it ends: the server's guard removes the test's.
+        let client = dir.join("client");
+        std::fs::create_dir_all(&client).unwrap();
+        let mut tui = Tui::start("the_services_tmux_sends_colours", &client, cmd, LIMIT);
+        tui.wait_text("stub ready for ENG-1");
+        // tmux draws the whole screen on attach, the status line last, in as many writes as it
+        // takes: the screen can show the stub's line before the card's row has come.
+        // Should one never come, the asserts below say what was sent instead.
+        let sent = |what: &[u8]| tui.with(|t| common::contains(&t.raw, what));
+        let _ = common::wait_until(|| {
+            [&b"\x1b[38;5;6m"[..], b"\x1b[38;5;8m", b"\x1b[48;5;2m"].iter().all(|s| sent(s))
+        });
+        let raw = tui.with(|t| t.raw.clone());
+        tui.send(b"\x02d");
+        tui.wait_exit();
+        raw
+    };
+    let seen = sgrs(&raw);
+    assert!(common::contains(&raw, b"\x1b[38;5;6m"), "no cyan in 38;5;6 form; it sent {seen:?}");
+    // The hints' dark grey, the first of the bright 8: `DarkGray` while taskman's question about
+    // the terminal's colours goes unanswered, as it does with no client attached as it starts
+    // (src/theme.rs).
+    assert!(
+        common::contains(&raw, b"\x1b[38;5;8m"),
+        "no dark grey in 38;5;8 form; it sent {seen:?}"
+    );
+    // tmux's own status line, green (tmux's default status-style): a background.
+    assert!(
+        common::contains(&raw, b"\x1b[48;5;2m"),
+        "no green background in 48;5;2 form; {seen:?}"
+    );
+    assert_eq!(short_colours(&raw), Vec::<String>::new());
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+/// A tmux for the supervisor in `dir`, first on its PATH (`Noting::path`, its `--path`), that
+/// notes each call the supervisor makes (`Noting::log`), then runs the real one.
+struct Noting {
+    path: String,
+    log: PathBuf,
+    /// The socket the supervisor's server should be on, as tmux names it: by its real path.
+    sock: PathBuf,
+    env: Vec<(&'static str, String)>,
+}
+
+impl Noting {
+    /// `env`, for `supervisor_with`.
+    fn env(&self) -> Vec<(&str, &str)> {
+        self.env.iter().map(|(k, v)| (*k, v.as_str())).collect()
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+const NOTING_TMUX: &str = r#"#!/bin/sh
+# taskman in the pane calls tmux too (for its prefix), through its TMUX; the supervisor has none.
+[ -z "$TMUX" ] && printf '%s\n' "$*" >> "$NOTE_LOG"
+exec "$NOTE_REAL" "$@"
+"#;
+
+fn noting_tmux(dir: &Path) -> Noting {
+    let real = Command::new("sh").args(["-c", "command -v tmux"]).output().unwrap();
+    let real = stdout(&real).trim().to_string();
+    let folder = dir.join("tmux");
+    std::fs::create_dir_all(&folder).unwrap();
+    // SAFETY: getuid reads no memory and can't fail.
+    let uid = unsafe { libc::getuid() };
+    let sock = std::fs::canonicalize(&folder).unwrap().join(format!("tmux-{uid}/taskman-dev"));
+    let wrap = dir.join("wrap");
+    std::fs::create_dir_all(&wrap).unwrap();
+    script(&wrap, "tmux", NOTING_TMUX);
+    let log = dir.join("tmux-calls");
+    let env = vec![("NOTE_LOG", log.to_str().unwrap().to_string()), ("NOTE_REAL", real)];
+    let path = format!("{}:/usr/bin:/bin", wrap.display());
+    Noting { path, log, sock, env }
+}
+
+#[test]
+fn the_supervisor_names_its_server_by_its_socket() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-socket-calls");
+    let noting = noting_tmux(&dir);
+    let (child, _server) = supervisor_with(&dir, &["--path", &noting.path], &noting.env());
+    drawn(&dir, &child);
+    let pid = pane_pid(&dir);
+    wait_for(&dir, "taskman to catch signals", || catches_sigterm(pid.cast_unsigned()));
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    let calls = noting.calls();
+    let calls: Vec<&str> = calls.lines().collect();
+    assert!(calls.iter().any(|c| c.contains("new-session")), "{calls:#?}");
+    assert!(calls.iter().any(|c| c.ends_with("kill-server")), "{calls:#?}");
+    // Every one, the start included, but asking its version.
+    let by_socket = format!("-S {} ", noting.sock.display());
+    assert!(calls.iter().all(|c| *c == "-V" || c.starts_with(&by_socket)), "{calls:#?}");
+}
+
+/// Starts the supervisor in `dir` with `TMUX_TMPDIR` set to `tmpdir`, checks its server runs on
+/// the socket tmux reckons from that (`sock`), then stops it.
+fn starts_and_stops_on(
+    dir: &Path,
+    tmpdir: &std::ffi::OsStr,
+    sock: &Path,
+    env: &[(&str, &std::ffi::OsStr)],
+) {
+    let mut all = vec![("TMUX_TMPDIR", tmpdir)];
+    all.extend_from_slice(env);
+    let (child, _server) = supervisor_with_os(dir, &[], &all);
+    wait_for(dir, "the server on its socket", || {
+        tmux_at(sock).args(["has-session", "-t", "taskman"]).status().is_ok_and(|s| s.success())
+    });
+    let pid = {
+        let out = tmux_at(sock).args(["display-message", "-p", "#{pane_pid}"]).output();
+        stdout(&out.unwrap()).trim().parse::<i32>().unwrap()
+    };
+    wait_for(dir, "taskman to catch signals", || catches_sigterm(pid.cast_unsigned()));
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    let listening = std::os::unix::net::UnixStream::connect(sock).is_ok();
+    assert!(!listening, "its server runs on");
+}
+
+#[test]
+fn a_socket_folder_whose_name_isnt_text_starts_and_stops() {
+    use std::os::unix::ffi::OsStrExt;
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-socket-odd");
+    // Not UTF-8, so tmux can't print it as it is (3.4 writes `\377`, without a UTF-8 locale `_`),
+    // and no UTF-8 locale.
+    let folder = dir.join(std::ffi::OsStr::from_bytes(b"t\xff"));
+    std::fs::create_dir_all(&folder).unwrap();
+    // SAFETY: getuid reads no memory and can't fail.
+    let sock = folder.join(format!("tmux-{}/taskman-dev", unsafe { libc::getuid() }));
+    let c = std::ffi::OsStr::new("C");
+    starts_and_stops_on(&dir, folder.as_os_str(), &sock, &[("LC_ALL", c), ("LANG", c)]);
+}
+
+#[test]
+fn a_tmux_tmpdir_that_isnt_there_is_no_reason_not_to_start() {
+    if !tmux_here() {
+        return;
+    }
+    // tmux takes /tmp's then, as the service's tmux does: here the stand-in for it that every
+    // test process has (`TASKMAN_TEST_TMUX_TMP`), not the developer's own.
+    let dir = scratch_dir("service-tmpdir-gone");
+    // SAFETY: getuid reads no memory and can't fail.
+    let sock = dir.join(format!("tmp/tmux-{}/taskman-dev", unsafe { libc::getuid() }));
+    starts_and_stops_on(&dir, dir.join("gone").as_os_str(), &sock, &[]);
+}
+
+#[test]
+fn a_server_a_killed_supervisor_left_is_stopped_at_the_next_start() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-killed-left");
+    let (child, _first) = supervisor(&dir, &[]);
+    drawn(&dir, &child);
+    let left = server_pid(&dir);
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGKILL) };
+    let (code, _) = ended(&dir, child);
+    assert_eq!(code, None, "killed");
+    assert!(!ended_process(left), "the server went with it");
+    let (child, _second) = supervisor(&dir, &[]);
+    // Its own server, not the one left: the heartbeat that one's taskman wrote may still be there.
+    wait_for(&dir, "a server of its own", || {
+        let out = tmux(&dir).args(["display-message", "-p", "#{pid}"]).output().unwrap();
+        stdout(&out).trim().parse::<i32>().is_ok_and(|pid| pid != left)
+    });
+    drawn(&dir, &child);
+    assert!(ended_process(left), "the server left runs on");
+    // SAFETY: as above.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("a tmux server from before (the service was killed)"), "{err}");
 }
 
 #[test]
@@ -821,7 +1283,13 @@ fn installed(dir: &Path) {
 /// The calls that change something or attach, without the `show`s and `has-session`s.
 fn acts(dir: &Path) -> Vec<String> {
     let watching = |c: &String| c.contains(" show") || c.contains("has-session");
-    calls(dir).into_iter().filter(|c| !watching(c)).collect()
+    let sock = dir.join(format!("tmp/tmux-{}/taskman-dev", uid())).display().to_string();
+    calls(dir).into_iter().filter(|c| !watching(c)).map(|c| c.replace(&sock, "SOCK")).collect()
+}
+
+fn uid() -> u32 {
+    // SAFETY: getuid reads no memory and can't fail.
+    unsafe { libc::getuid() }
 }
 
 #[test]
@@ -831,7 +1299,7 @@ fn attach_attaches_to_the_running_service() {
     let out = attach(&dir, &[]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "attached; TMUX=unset\n");
-    assert_eq!(acts(&dir), ["tmux -N -L taskman attach-session -t taskman"]);
+    assert_eq!(acts(&dir), ["tmux -N -S SOCK attach-session -t taskman"]);
 }
 
 #[test]
@@ -848,7 +1316,7 @@ fn attach_starts_a_stopped_service_first() {
         [
             "systemctl --user reset-failed taskman.service",
             "systemctl --user start taskman.service",
-            "tmux -N -L taskman attach-session -t taskman",
+            "tmux -N -S SOCK attach-session -t taskman",
         ]
     );
 }
@@ -890,12 +1358,13 @@ fn attach_in_tmux() {
     installed(&dir);
     // SAFETY: getuid reads no memory and can't fail.
     let uid = unsafe { libc::getuid() };
-    let ours = format!("/tmp/tmux-{uid}/taskman,4321,0");
+    // Sockets in the test's own folder, so nothing that follows TMUX meets a real server.
+    let ours = format!("{},4321,0", dir.join(format!("tmux/tmux-{uid}/taskman-dev")).display());
     let out = attach(&dir, &[("TMUX", &ours)]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("You're attached to it already."), "{}", stdout(&out));
     // In another tmux: not nested unasked, but `TMUX=` nests it.
-    let theirs = format!("/tmp/tmux-{uid}/default,4321,0");
+    let theirs = format!("{},4321,0", dir.join(format!("tmux/tmux-{uid}/default")).display());
     let out = attach(&dir, &[("TMUX", &theirs)]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("nest the service's tmux in it with: TMUX= taskman attach"));
@@ -991,7 +1460,8 @@ fn taskman_by_hand_points_to_the_service() {
     );
     // SAFETY: as above.
     let uid = unsafe { libc::getuid() };
-    let out = taskman(&dir).env("TMUX", format!("/tmp/tmux-{uid}/taskman,1,0")).output().unwrap();
+    let tmux = format!("{},1,0", dir.join(format!("tmux/tmux-{uid}/taskman-dev")).display());
+    let out = taskman(&dir).env("TMUX", tmux).output().unwrap();
     assert!(stderr(&out).contains("it runs in this tmux already"), "{}", stderr(&out));
 }
 
@@ -1072,6 +1542,90 @@ fn attach_starts_the_service_while_its_last_taskman_quits() {
     assert!(acts(&dir).contains(&"systemctl --user start taskman.service".to_string()));
 }
 
+/// A copy of the taskman under test at `dir/<sub>/taskman`, for a test that needs it at a path of
+/// its own, or runs it as a release (`TASKMAN_TEST_RELEASE_BUILD` goes on a copy only).
+fn copy_of(dir: &Path, sub: &str) -> PathBuf {
+    let program = dir.join(sub).join("taskman");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    // cp, not std::fs::copy: see tests/uninstall.rs's copy_to.
+    let copied = Command::new("cp").arg(env!("CARGO_BIN_EXE_taskman")).arg(&program).status();
+    assert!(copied.unwrap().success());
+    program
+}
+
+/// `program` run as `taskman(dir)` is, against the fake systemd, with `args` and `env`.
+fn run_copy(program: &Path, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(program);
+    test_env(&mut cmd, dir);
+    cmd.env("TASKMAN_TEST_SYSTEMD", "yes").env("XDG_RUNTIME_DIR", dir.join("run"));
+    cmd.env_remove("TMUX").envs(env.iter().copied()).args(args).output().unwrap()
+}
+
+/// A service whose tmux has the other kind of build's name, `name`, with its unit naming the
+/// taskman at `dir/<unit>/taskman`, attached to and asked of by `dir/<this>/taskman`, a release if
+/// `release`: said at once rather than waited out. Returns what attach and status said.
+fn other_service(release: bool, unit: &str, this: &str) -> (String, String) {
+    let dir = scratch_dir("other-build");
+    fake_systemd(&dir);
+    let installer = copy_of(&dir, unit);
+    assert!(run_copy(&installer, &dir, &["service", "install"], &[]).status.success());
+    std::fs::remove_file(dir.join("calls")).unwrap();
+    std::fs::remove_file(dir.join("sd/session")).unwrap();
+    let name = if release { "taskman-dev" } else { "taskman" };
+    // Its server, beside where this taskman looks for its own: in the stand-in for /tmp.
+    let folder = dir.join(format!("tmp/tmux-{}", uid()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let _listening = std::os::unix::net::UnixListener::bind(folder.join(name)).unwrap();
+    let program = if this == unit { installer } else { copy_of(&dir, this) };
+    let env = [("TASKMAN_TEST_RELEASE_BUILD", if release { "1" } else { "" })];
+    let begun = Instant::now();
+    let out = run_copy(&program, &dir, &["attach"], &env);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(begun.elapsed() < Duration::from_secs(5), "it waited");
+    assert!(!acts(&dir).iter().any(|c| c.contains("start")), "{:?}", acts(&dir));
+    let attach = stderr(&out);
+    let afresh = format!("attach to it with: tmux -N -L {name} attach -t taskman, quit taskman");
+    assert!(attach.contains(&afresh), "{attach}");
+    let status = stdout(&run_copy(&program, &dir, &["service", "status"], &env));
+    assert!(status.contains(&afresh), "{status}");
+    (attach, status)
+}
+
+#[test]
+fn attach_says_when_the_service_runs_a_release() {
+    let (attach, status) = other_service(false, "a", "b");
+    // Quoted as it may be: the paths are checked by their ends.
+    let runs = ", a release (its tmux is -L taskman)";
+    assert!(attach.contains("the service runs ") && attach.contains(runs), "{attach}");
+    assert!(attach.contains("a/taskman") && !attach.contains("b/taskman"), "{attach}");
+    assert!(attach.contains("this taskman is a build from source: to switch, run taskman service"));
+    assert!(attach.contains("; or attach with: "), "{attach}");
+    assert!(status.contains("The service runs ") && status.contains(runs), "{status}");
+    assert!(status.contains("which this taskman, a build from source, can't attach to"));
+}
+
+#[test]
+fn attach_says_when_the_service_runs_a_build_from_source() {
+    let (attach, status) = other_service(true, "a", "b");
+    let runs = ", a build from source (its tmux is -L taskman-dev)";
+    assert!(attach.contains(runs) && attach.contains("this taskman is a release: to switch"));
+    assert!(status.contains(runs) && status.contains("this taskman, a release, can't"));
+}
+
+/// The service's unit names this taskman, but its tmux is from before: from a `cargo install` over
+/// v0.1.51, whose tmux was always `taskman`, or `taskman service install` with this one while the
+/// other ran. Starting afresh is all it takes.
+#[test]
+fn attach_says_when_the_services_tmux_is_from_before() {
+    let (attach, status) = other_service(false, "a", "a");
+    let before = "tmux is -L taskman, from a taskman started before this one was installed";
+    assert!(attach.contains(&format!("the service's {before}: start it afresh")), "{attach}");
+    assert!(status.contains(&format!("The service's {before}, so taskman attach")), "{status}");
+    for said in [&attach, &status] {
+        assert!(!said.contains("service install") && !said.contains("or attach with"), "{said}");
+    }
+}
+
 #[test]
 fn attach_says_where_the_services_tmux_is() {
     let dir = scratch_dir("attach-elsewhere");
@@ -1081,11 +1635,12 @@ fn attach_says_where_the_services_tmux_is() {
     let uid = unsafe { libc::getuid() };
     let folder = dir.join(format!("other/tmux-{uid}"));
     std::fs::create_dir_all(&folder).unwrap();
-    let socket = folder.join("taskman");
+    let socket = folder.join("taskman-dev");
     let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let tmux = format!("{},1,0", socket.display());
     let _service = ServiceTaskman::start_with(&dir, &[("TMUX", &tmux)]);
     let here = dir.join("here");
+    std::fs::create_dir_all(&here).unwrap();
     let out = attach(&dir, &[("TMUX_TMPDIR", here.to_str().unwrap())]);
     assert_eq!(out.status.code(), Some(1));
     let said = stderr(&out);
@@ -1278,12 +1833,7 @@ fn release_copy(dir: &Path) -> (PathBuf, Command) {
         .unwrap();
     assert!(copied.success());
     let mut cmd = Command::new(&program);
-    for (k, v) in taskman(dir).get_envs() {
-        match v {
-            Some(v) => cmd.env(k, v),
-            None => cmd.env_remove(k),
-        };
-    }
+    test_env(&mut cmd, dir);
     cmd.env("TASKMAN_TEST_SYSTEMD", "yes")
         .env("XDG_RUNTIME_DIR", dir.join("run"))
         .env("TASKMAN_TEST_RELEASE_BUILD", "1")
@@ -1376,7 +1926,7 @@ fn uninstall_wont_run_inside_the_service() {
     installed(&dir);
     let unit = dir.join("home/.config/systemd/user/taskman.service");
     let uid = std::fs::metadata(&dir).unwrap().uid();
-    let tmux = format!("/tmp/tmux-{uid}/taskman,1234,0");
+    let tmux = format!("{},1234,0", dir.join(format!("tmux/tmux-{uid}/taskman-dev")).display());
     // A CLI session of the service's taskman has no TMUX, but is in the unit's cgroup.
     let cgroup = dir.join("cgroup");
     std::fs::write(&cgroup, "0::/user.slice/user@1.service/app.slice/taskman.service\n").unwrap();
@@ -1505,9 +2055,9 @@ fn a_removed_socket_is_made_again() {
     // SAFETY: getuid reads no memory and can't fail.
     let folder = dir.join(format!("tmux/tmux-{}", unsafe { libc::getuid() }));
     // As /tmp's cleaning would: the socket, then its folder left empty.
-    std::fs::remove_file(folder.join("taskman")).unwrap();
+    std::fs::remove_file(folder.join("taskman-dev")).unwrap();
     std::fs::remove_dir(&folder).unwrap();
-    wait_for(&dir, "the socket to be made again", || folder.join("taskman").exists());
+    wait_for(&dir, "the socket to be made again", || folder.join("taskman-dev").exists());
     let mode =
         std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&folder).unwrap().permissions());
     assert_eq!(mode & 0o777, 0o700);
@@ -1530,12 +2080,12 @@ fn attach_says_where_the_services_tmux_is_once_it_starts() {
     let uid = unsafe { libc::getuid() };
     let folder = dir.join(format!("other/tmux-{uid}"));
     std::fs::create_dir_all(&folder).unwrap();
-    let socket = folder.join("taskman");
+    let socket = folder.join("taskman-dev");
     let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let tmux = format!("{},1,0", socket.display());
     // The service's taskman, once attach has started the service.
     let started = {
-        let dir = dir.clone();
+        let dir = dir.to_path_buf();
         std::thread::spawn(move || {
             wait_for(&dir, "the service to start", || {
                 std::fs::read_to_string(dir.join("sd/active")).is_ok_and(|a| a.trim() == "active")
@@ -1544,6 +2094,7 @@ fn attach_says_where_the_services_tmux_is_once_it_starts() {
         })
     };
     let here = dir.join("here");
+    std::fs::create_dir_all(&here).unwrap();
     let begun = Instant::now();
     let out = attach(&dir, &[("TMUX_TMPDIR", here.to_str().unwrap())]);
     let _service = started.join().unwrap();
@@ -1678,7 +2229,8 @@ fn a_signal_to_attach_reaches_tmux() {
     let mut cmd = taskman(&dir);
     cmd.env("TASKMAN_TEST_SYSTEMD", "yes").env("XDG_RUNTIME_DIR", dir.join("run"));
     cmd.env_remove("TMUX").arg("attach").stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
+    let mut child = Reaped(cmd.spawn().unwrap());
+    let child = &mut child.0;
     let pid_file = dir.join("sd/attach-pid");
     wait_for(&dir, "tmux to attach", || {
         std::fs::read_to_string(&pid_file).is_ok_and(|p| !p.trim().is_empty())
@@ -1703,6 +2255,18 @@ fn a_signal_to_attach_reaches_tmux() {
     assert_eq!(std::fs::read_to_string(dir.join("sd/attach-signal")).unwrap(), "TERM\n");
     assert_eq!(status.code(), Some(0));
     wait_for(&dir, "tmux to end", || !running(tmux));
+}
+
+/// A child killed and waited for as it's dropped, however the test ends.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
 }
 
 /// Without the service, a shell that looks like it's in one (a tmux of the user's own on the
@@ -1746,24 +2310,83 @@ fn a_socket_folder_others_can_use_is_left_alone() {
     let dir = scratch_dir("service-socket-folder");
     let (child, _server) = supervisor(&dir, &[]);
     drawn(&dir, &child);
+    let server = server_pid(&dir);
     // SAFETY: getuid reads no memory and can't fail.
     let folder = dir.join(format!("tmux/tmux-{}", unsafe { libc::getuid() }));
     let mode =
         |m| std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(m));
     mode(0o755).unwrap();
-    std::fs::remove_file(folder.join("taskman")).unwrap();
+    std::fs::remove_file(folder.join("taskman-dev")).unwrap();
     // Two looks or more (every 5 s), then the folder made right. A sleep, not a wait: what's
     // checked is that nothing happens meanwhile.
     std::thread::sleep(Duration::from_secs(12));
-    assert!(!folder.join("taskman").exists());
+    assert!(!folder.join("taskman-dev").exists());
     mode(0o700).unwrap();
-    wait_for(&dir, "the socket to be made again", || folder.join("taskman").exists());
+    wait_for(&dir, "the socket to be made again", || folder.join("taskman-dev").exists());
     // SAFETY: as above.
     unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
     let (code, err) = ended(&dir, child);
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(err.matches("isn't yours alone").count(), 1, "{err}");
     assert!(err.contains("tmux's socket was removed: making it again"), "{err}");
+    wait_for(&dir, "the server to end", || ended_process(server));
+}
+
+#[test]
+fn a_server_its_socket_no_longer_reaches_is_stopped_too() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-socket-gone");
+    let (child, _server) = supervisor(&dir, &[]);
+    drawn(&dir, &child);
+    let server = server_pid(&dir);
+    let pid = pane_pid(&dir);
+    wait_for(&dir, "taskman to catch signals", || catches_sigterm(pid.cast_unsigned()));
+    // In a folder others can use, so it isn't made again: the stop's kill-server misses.
+    // SAFETY: getuid reads no memory and can't fail.
+    let folder = dir.join(format!("tmux/tmux-{}", unsafe { libc::getuid() }));
+    std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::remove_file(folder.join("taskman-dev")).unwrap();
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    wait_for(&dir, "the server to end", || ended_process(server));
+}
+
+#[test]
+fn a_crash_with_the_socket_gone_isnt_taken_for_the_server_ending() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-socket-gone-crash");
+    let (child, _server) = supervisor(&dir, &[]);
+    drawn(&dir, &child);
+    let server = server_pid(&dir);
+    // In a folder others can use, so it isn't made again: asked, tmux would say no server.
+    // SAFETY: getuid reads no memory and can't fail.
+    let folder = dir.join(format!("tmux/tmux-{}", unsafe { libc::getuid() }));
+    std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::remove_file(folder.join("taskman-dev")).unwrap();
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(pane_pid_of(server), libc::SIGKILL) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("taskman service: taskman crashed or was killed"), "{err}");
+    assert!(!err.contains("the tmux server ended"), "{err}");
+    wait_for(&dir, "the server to end", || ended_process(server));
+}
+
+/// The pid of the one child of the tmux server `server`: its pane's taskman. Read from /proc, as
+/// the server's socket may be gone.
+fn pane_pid_of(server: i32) -> i32 {
+    let children = format!("/proc/{server}/task/{server}/children");
+    let children = std::fs::read_to_string(children).unwrap();
+    let mut pids = children.split_whitespace();
+    let pid = pids.next().expect("the server has no child").parse().unwrap();
+    assert_eq!(pids.next(), None, "{children}");
+    pid
 }
 
 /// What process `pid` waits on, and who else holds its pipes: for a test that times out.

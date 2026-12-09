@@ -612,8 +612,8 @@ impl Installation for InstalledAgent {
             unload().map_err(|e| format!("couldn't stop the taskman service: {e}"))?;
         }
         // A tmux server its supervisor didn't stop, killed before it could.
-        if tmux_out(&["list-sessions"]).is_some() && !service_taskman_holds_the_state() {
-            let _ = tmux_out(&["kill-server"]);
+        if !service_taskman_holds_the_state() {
+            super::stop_leftover();
         }
         std::fs::remove_file(&self.file)
             .map_err(|e| format!("couldn't remove {}: {e}", crate::store::tilde(&self.file)))?;
@@ -664,6 +664,10 @@ struct Service {
 }
 
 impl Found for Service {
+    fn program(&self) -> Option<String> {
+        program(&std::fs::read_to_string(&self.file).ok()?)
+    }
+
     /// Running, or launchd starting it: a supervisor still in a slow login shell is left to start.
     fn running(&self) -> bool {
         self.loaded && state(Load::Loaded).coming()

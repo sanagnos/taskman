@@ -74,9 +74,9 @@ esac
 [ "$*" = -V ] && {{ echo 'tmux 3.4'; exit 0; }}
 echo "tmux $*" >> '{calls}'
 case "$*" in
-  "-L taskman has-session -t taskman"|"-L taskman list-sessions") [ -e '{ld}/session' ] ;;
-  "-L taskman kill-server") rm -f '{ld}/session' ;;
-  "-N -L taskman attach-session -t taskman") echo "attached" ;;
+  "-S "*" has-session -t taskman"|"-S "*" list-sessions") [ -e '{ld}/session' ] ;;
+  "-S "*" kill-server") rm -f '{ld}/session' ;;
+  "-N -S "*" attach-session -t taskman") echo "attached" ;;
   *) exit 1 ;;
 esac
 "#
@@ -116,7 +116,18 @@ fn stderr(out: &Output) -> String {
 fn acts(dir: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
     let looking = |c: &str| c.contains(" print ") || c.contains("has-session");
-    text.lines().filter(|c| !looking(c)).map(uid_free).collect()
+    let sock = sock(dir).display().to_string();
+    text.lines().filter(|c| !looking(c)).map(|c| uid_free(&c.replace(&sock, "SOCK"))).collect()
+}
+
+/// The service's tmux socket, as taskman reckons it in a test: in the stand-in for /tmp
+/// (`TASKMAN_TEST_TMUX_TMP`), named as a development build names it.
+fn sock(dir: &Path) -> PathBuf {
+    // By its real path once it's there, as taskman takes it (/var is /private/var on a Mac).
+    let tmp = dir.join("tmp");
+    let tmp = std::fs::canonicalize(&tmp).unwrap_or(tmp);
+    // SAFETY: getuid reads no memory and can't fail.
+    tmp.join(format!("tmux-{}/taskman-dev", unsafe { libc::getuid() }))
 }
 
 /// A call with the user's id in its domain made `UID`, the same for every tester.
@@ -348,7 +359,7 @@ fn uninstall_unloads_and_removes_the_agent() {
     // Then a look for a tmux server a killed supervisor left.
     assert_eq!(
         acts(&dir),
-        [format!("launchctl bootout gui/UID/{LABEL}"), "tmux -L taskman list-sessions".into()]
+        [format!("launchctl bootout gui/UID/{LABEL}"), "tmux -S SOCK list-sessions".into()]
     );
     assert!(!agent_file(&dir).exists());
     assert!(!state_file(&dir, "service-starts").exists());
@@ -370,7 +381,7 @@ fn uninstall_with_nobody_logged_in_removes_the_file() {
     let out = service(&dir, &["uninstall"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!agent_file(&dir).exists());
-    assert_eq!(acts(&dir), ["tmux -L taskman list-sessions"]);
+    assert_eq!(acts(&dir), ["tmux -S SOCK list-sessions"]);
 }
 
 #[test]
@@ -398,7 +409,7 @@ fn attach_attaches_to_the_running_service() {
     let out = attach(&dir);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "attached\n");
-    assert_eq!(acts(&dir), ["tmux -N -L taskman attach-session -t taskman"]);
+    assert_eq!(acts(&dir), ["tmux -N -S SOCK attach-session -t taskman"]);
 }
 
 #[test]
@@ -419,7 +430,7 @@ fn attach_loads_a_stopped_service_again_forgetting_its_starts() {
             format!("launchctl bootout gui/UID/{LABEL}"),
             format!("launchctl enable gui/UID/{LABEL}"),
             format!("launchctl bootstrap gui/UID {file}"),
-            "tmux -N -L taskman attach-session -t taskman".into(),
+            "tmux -N -S SOCK attach-session -t taskman".into(),
         ]
     );
     assert!(!state_file(&dir, "service-starts").exists());

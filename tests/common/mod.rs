@@ -27,6 +27,8 @@ pub fn taskman(dir: &Path) -> Command {
             k.starts_with("TASKMAN_")
                 || [
                     "TMUX",
+                    // Where tmux looks for its socket folder: a test that runs tmux names its own.
+                    "TMUX_TMPDIR",
                     "CLAUDECODE",
                     "NO_COLOR",
                     "COLORFGBG",
@@ -56,6 +58,9 @@ pub fn taskman(dir: &Path) -> Command {
         // the developer's own home (`Systemd::runs_this_process`, `systemd::usual_unit`).
         .env("TASKMAN_TEST_CGROUP", "/dev/null")
         .env("TASKMAN_TEST_PASSWD_HOME", &home)
+        // Where tmux falls back to for its socket folder, as taskman reckons it: not /tmp, where
+        // the developer's own servers are.
+        .env("TASKMAN_TEST_TMUX_TMP", dir.join("tmp"))
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("PATH", path);
