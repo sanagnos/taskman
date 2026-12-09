@@ -3,19 +3,23 @@
 //! differently by operating system: /proc on Linux, `proc_pidinfo` and sysctl's `KERN_PROCARGS2`
 //! on macOS. What can't be read is `Read::Unknown`, never taken for an answer: callers decide what
 //! unknown means where acting on a wrong guess would kill or abandon something. Another user's
-//! process is `Read::Foreign`, whatever can be read of it: taskman's own processes are this user's.
-//! This file uses nothing of taskman's own, so its macOS half can be checked on its own.
+//! process is `Read::Foreign`, whatever can be read of it, as taskman's own processes are this
+//! user's; on macOS only its start time says so, and only root could read more of it. This file
+//! uses nothing of taskman's own, so its macOS half can be checked on its own.
+//!
+//! On macOS, the environment of a process the system restricts (a hardened or platform binary's,
+//! under System Integrity Protection) reads as empty: the kernel gives only its words.
 
 /// What reading a process gave.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Read<T> {
-    /// There's no process with the pid, or (for `started`) only a zombie of it.
+    /// There's no process with the pid, or only a zombie of it (whose words and environment read
+    /// as empty on Linux instead).
     Gone,
     Got(T),
     /// The process is another user's.
     Foreign,
-    /// There's a process of this user's with the pid, but it couldn't be read: a zombie's words
-    /// and environment, on macOS.
+    /// There's a process of this user's with the pid, but it couldn't be read.
     Unknown,
 }
 
@@ -385,6 +389,8 @@ mod tests {
         let Read::Got(words) = args(me) else { panic!("couldn't read this process's words") };
         let own: Vec<Vec<u8>> = std::env::args_os().map(|a| a.into_encoded_bytes()).collect();
         assert_eq!(words, own);
+        let Read::Got(env) = environment(me) else { panic!("couldn't read its environment") };
+        assert!(env.iter().any(|e| e.starts_with(b"PATH=")), "{env:?}");
         assert_eq!(started(0), Read::Gone);
         assert_eq!(args(-1), Read::Gone);
     }
@@ -417,7 +423,9 @@ mod tests {
         child.wait().unwrap();
         assert!(ran, "never read its words: {:?}", args(pid));
         let Read::Got(env) = env else { panic!("couldn't read its environment: {env:?}") };
-        assert!(env.iter().any(|e| e == b"TASKMAN_PROCESS_TEST=a value"), "{env:?}");
+        // macOS's sleep is a platform binary, whose environment the kernel may keep to itself.
+        let hidden = cfg!(target_os = "macos") && env.is_empty();
+        assert!(hidden || env.iter().any(|e| e == b"TASKMAN_PROCESS_TEST=a value"), "{env:?}");
         assert!(matches!(first, Read::Got(_)));
         assert_eq!(started(pid), Read::Gone);
     }

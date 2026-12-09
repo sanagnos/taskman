@@ -238,12 +238,14 @@ impl State {
         matches!(self, State::Running { .. } | State::Starting | State::Restarting(_))
     }
 
-    /// Whether it stopped, or is stopping, after a failure.
+    /// Whether it stopped, or is stopping, after a failure, or the manager no longer has it as
+    /// it was (not installed, can't load it): anything but a quit, which attach puts as one.
     fn failed(&self) -> bool {
         match self {
             State::Stopping { failed } => *failed,
             State::Stopped(stop) => *stop != Stop::Quit,
-            _ => false,
+            State::NotInstalled | State::Broken(_) => true,
+            State::Running { .. } | State::Starting | State::Restarting(_) => false,
         }
     }
 }
@@ -1042,11 +1044,21 @@ fn ours_alone(folder: &Path) -> bool {
 /// says goes to the journal (`journalctl --user -u taskman`).
 pub fn supervise(args: &[String]) -> i32 {
     let manager = manager();
-    match supervise_with(manager.as_ref(), args) {
+    let limited = manager.limits_starts();
+    // First, where the manager has no start limit of its own: a failure that comes on every start
+    // (an option an update changed, say) is counted too. Nothing runs yet, so a stop meanwhile
+    // loses nothing.
+    if limited && let Err(why) = count_start(crate::util::now()) {
+        eprintln!("taskman service: {why}; taskman attach starts it again");
+        let _ = Stop::GaveUp(why).keep();
+        return 0;
+    }
+    match supervise_with(manager.as_ref(), limited, args) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("taskman service: {}", crate::untrusted::clean(&e));
-            if manager.limits_starts() {
+            // Started again, within the limit: what status says meanwhile.
+            if limited {
                 let _ = Stop::Failed(e).keep();
             }
             1
@@ -1054,11 +1066,22 @@ pub fn supervise(args: &[String]) -> i32 {
     }
 }
 
-fn supervise_with(manager: &dyn Manager, args: &[String]) -> Result<i32, String> {
+/// Counts a start at `now` (`Starts`), forgetting why the service stopped before; or why not: too
+/// many lately, or a count that can't be kept, which could never stop a loop.
+fn count_start(now: i64) -> Result<(), String> {
+    let text = std::fs::read_to_string(Starts::file()).unwrap_or_default();
+    let starts = Starts::read(&text, now).start(now)?;
+    starts.keep().map_err(|e| {
+        format!("it couldn't count its starts ({e}), so taskman stopped starting it")
+    })?;
+    let _ = std::fs::remove_file(Stop::file());
+    Ok(())
+}
+
+/// The supervisor, once its start is counted. `limited`: the manager has no start limit, so the
+/// supervisor keeps a record of why the service stopped (`Stop::keep`).
+fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Result<i32, String> {
     let usage = usage(manager);
-    // Where the manager can't say why the service stopped, the supervisor keeps a record of it
-    // (`Stop::keep`), from the first moment it could stop.
-    let limited = manager.limits_starts();
     let stopped_early = || {
         if limited {
             let _ = Stop::Quit.keep();
@@ -1116,22 +1139,6 @@ fn supervise_with(manager: &dyn Manager, args: &[String]) -> Result<i32, String>
         return stopped_early();
     }
     let _ = Said::take();
-    if limited {
-        let now = crate::util::now();
-        let text = std::fs::read_to_string(Starts::file()).unwrap_or_default();
-        // A start that can't be counted gives up too: uncounted, a loop would never end.
-        let counted = Starts::read(&text, now).start(now).and_then(|starts| {
-            starts.keep().map_err(|e| {
-                format!("it couldn't count its starts ({e}), so taskman stopped starting it")
-            })
-        });
-        if let Err(why) = counted {
-            eprintln!("taskman service: {why}; taskman attach starts it again");
-            let _ = Stop::GaveUp(why).keep();
-            return Ok(0);
-        }
-        let _ = std::fs::remove_file(Stop::file());
-    }
 
     // The pane's user bus: the server's own can't be reached (`NO_BUS`).
     let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
@@ -1264,12 +1271,12 @@ impl Starts {
         crate::store::state_dir().join("service-starts")
     }
 
-    /// The starts in `text` (a time on each line) that are in the last `START_MINUTES` at `now`,
-    /// and those up to as long after `now`: the clock set back a little doesn't hide a loop, and
-    /// set back by more doesn't stop the service starting until it catches up.
+    /// The starts in `text` (a time on each line) that are in the last `START_MINUTES` at `now`.
+    /// Not those after `now`, from a clock that was ahead: they'd stop the service starting until
+    /// the clock caught up with them.
     pub fn read(text: &str, now: i64) -> Self {
         let window = i64::from(START_MINUTES) * 60;
-        let near = |&t: &i64| t > now - window && t <= now + window;
+        let near = |&t: &i64| t > now - window && t <= now;
         Self(text.lines().filter_map(|l| l.trim().parse().ok()).filter(near).collect())
     }
 
@@ -1324,10 +1331,13 @@ impl Stop {
     }
 
     /// What's in a record. Why it failed may hold what taskman read from elsewhere (a tracker's
-    /// error, say), so it's cleaned, as status prints it.
+    /// error, say), so it's cleaned and put on one line, as status prints it in one.
     pub fn parse(text: &str) -> Option<Stop> {
         let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
-        let rest = crate::untrusted::clean(rest.trim_end());
+        let rest = crate::untrusted::clean(rest.trim_end())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         match first {
             "quit" => Some(Stop::Quit),
             "held" => Some(Stop::Held),
@@ -1437,8 +1447,8 @@ mod tests {
             now + 5,
             now + 11 * minute
         );
-        // Older than the window goes; a time a little ahead of the clock stays, one far ahead goes.
-        assert_eq!(Starts::read(&text, now), Starts(vec![now - 9 * minute, now + 5]));
+        // Only the window's: not older, nor ahead of the clock.
+        assert_eq!(Starts::read(&text, now), Starts(vec![now - 9 * minute]));
         let mut starts = Starts::read("", now);
         for i in 0..5 {
             starts = starts.start(now + i).unwrap();
@@ -1465,10 +1475,13 @@ mod tests {
             assert_eq!(Stop::parse(&stop.text()), Some(stop));
         }
         assert_eq!(Stop::parse("stopping\n"), None);
-        assert_eq!(
-            Stop::parse("failed\ntaskman couldn't start: \x1b[2Jbad\n"),
-            Some(Stop::Failed(crate::untrusted::clean("taskman couldn't start: \x1b[2Jbad")))
-        );
+        // Why it failed is what taskman said, which may hold another's text: one clean line.
+        let Some(Stop::Failed(why)) = Stop::parse("failed\ncouldn't start:\n\x1b[2Jbad\tthing\n")
+        else {
+            panic!("not read as a failure")
+        };
+        assert!(why.starts_with("couldn't start: "), "{why}");
+        assert!(!why.contains(['\n', '\t', '\x1b']), "{why}");
         assert_eq!(Stop::parse(""), None);
     }
 
@@ -1521,6 +1534,16 @@ mod tests {
         for ending in [State::Stopped(Stop::Quit), State::Stopping { failed: false }] {
             assert_eq!(stopped(&ending, false, log).unwrap_err(), ENDING);
         }
+        // Removed or broken while attach waits: said as it is, not as a quit.
+        assert_eq!(
+            stopped(
+                &State::Broken("systemd can't load the service (bad-setting)".into()),
+                false,
+                log
+            )
+            .unwrap_err(),
+            "the taskman service systemd can't load the service (bad-setting)"
+        );
         assert_eq!(
             stopped(&State::Stopping { failed: true }, false, log).unwrap_err(),
             "the taskman service stopping"

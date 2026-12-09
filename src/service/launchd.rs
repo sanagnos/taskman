@@ -437,6 +437,7 @@ fn install() -> Result<i32, String> {
         if was_loaded {
             unload()?;
         }
+        Starts::reset();
         out!("Installed, but not started: another taskman is running{who} on the same state.");
         out!("Quit it ({} q), then taskman attach starts the service.", keys::prefix());
     } else {
