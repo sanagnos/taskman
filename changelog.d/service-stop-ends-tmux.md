@@ -1,0 +1,1 @@
+- Stopping the background service, or quitting taskman in it, always ends its tmux server, also when the server's socket was removed.

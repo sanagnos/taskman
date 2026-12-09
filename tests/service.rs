@@ -467,6 +467,18 @@ struct Server {
     dir: PathBuf,
     /// The supervisor, as a pidfd: still that process however its pid is reaped and used again.
     supervisor: OwnedFd,
+    /// Its tmux server, as a pidfd, once a test has asked for its pid (`Server::pid`): ended last,
+    /// should a test that removes its socket fail before the supervisor has ended it.
+    server: std::sync::Mutex<Option<OwnedFd>>,
+}
+
+impl Server {
+    /// The tmux server's pid, kept as a pidfd for the guard to end it however the test ends.
+    fn pid(&self) -> i32 {
+        let pid = server_pid(&self.dir);
+        *self.server.lock().unwrap() = pidfd(pid.cast_unsigned());
+        pid
+    }
 }
 
 impl Drop for Server {
@@ -480,6 +492,11 @@ impl Drop for Server {
             }
             || (pidfd_signal(fd, libc::SIGKILL) && pidfd_ended(fd, Duration::from_secs(10)));
         let _ = tmux(&self.dir).arg("kill-server").output();
+        if let Some(server) = self.server.lock().unwrap().as_ref() {
+            let _ = pidfd_signal(server, libc::SIGTERM)
+                && pidfd_ended(server, Duration::from_secs(5))
+                || pidfd_signal(server, libc::SIGKILL);
+        }
         end_servers_in(&self.dir);
         if ended {
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -579,7 +596,7 @@ fn supervisor_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Child, S
         let _ = child.wait();
         panic!("pidfd_open failed: these tests need Linux 5.3 or newer");
     };
-    (child, Server { dir: dir.to_path_buf(), supervisor })
+    (child, Server { dir: dir.to_path_buf(), supervisor, server: std::sync::Mutex::new(None) })
 }
 
 /// Waits up to `LIMIT` for `cond`, failing with `what` and the pane's screen.
@@ -1812,8 +1829,9 @@ fn a_removed_socket_is_made_again() {
         return;
     }
     let dir = scratch("service-socket");
-    let (child, _server) = supervisor(&dir, &[]);
+    let (child, guard) = supervisor(&dir, &[]);
     drawn(&dir, &child);
+    guard.pid();
     // SAFETY: getuid reads no memory and can't fail.
     let folder = dir.join(format!("tmux/tmux-{}", unsafe { libc::getuid() }));
     // As /tmp's cleaning would: the socket, then its folder left empty.
@@ -2057,9 +2075,9 @@ fn a_socket_folder_others_can_use_is_left_alone() {
         return;
     }
     let dir = scratch("service-socket-folder");
-    let (child, _server) = supervisor(&dir, &[]);
+    let (child, guard) = supervisor(&dir, &[]);
     drawn(&dir, &child);
-    let server = server_pid(&dir);
+    let server = guard.pid();
     // SAFETY: getuid reads no memory and can't fail.
     let folder = dir.join(format!("tmux/tmux-{}", unsafe { libc::getuid() }));
     let mode =
@@ -2078,7 +2096,7 @@ fn a_socket_folder_others_can_use_is_left_alone() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(err.matches("isn't yours alone").count(), 1, "{err}");
     assert!(err.contains("tmux's socket was removed: making it again"), "{err}");
-    assert!(ended_process(server), "the server outlived the supervisor");
+    wait_for(&dir, "the server to end", || ended_process(server));
 }
 
 #[test]
@@ -2087,9 +2105,9 @@ fn a_server_its_socket_no_longer_reaches_is_stopped_too() {
         return;
     }
     let dir = scratch("service-socket-gone");
-    let (child, _server) = supervisor(&dir, &[]);
+    let (child, guard) = supervisor(&dir, &[]);
     drawn(&dir, &child);
-    let server = server_pid(&dir);
+    let server = guard.pid();
     let pid = pane_pid(&dir);
     wait_for(&dir, "taskman to catch signals", || catches_sigterm(pid.cast_unsigned()));
     // In a folder others can use, so it isn't made again: the stop's kill-server misses.
@@ -2101,9 +2119,41 @@ fn a_server_its_socket_no_longer_reaches_is_stopped_too() {
     unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
     let (code, err) = ended(&dir, child);
     assert_eq!(code, Some(0), "{err}");
-    // Not taken for the server ending, which would be a failure.
+    wait_for(&dir, "the server to end", || ended_process(server));
+}
+
+#[test]
+fn a_crash_with_the_socket_gone_isnt_taken_for_the_server_ending() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch("service-socket-gone-crash");
+    let (child, guard) = supervisor(&dir, &[]);
+    drawn(&dir, &child);
+    let server = guard.pid();
+    // In a folder others can use, so it isn't made again: asked, tmux would say no server.
+    // SAFETY: getuid reads no memory and can't fail.
+    let folder = dir.join(format!("tmux/tmux-{}", unsafe { libc::getuid() }));
+    std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::remove_file(folder.join("taskman")).unwrap();
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(pane_pid_of(server), libc::SIGKILL) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("taskman service: taskman crashed or was killed"), "{err}");
     assert!(!err.contains("the tmux server ended"), "{err}");
     wait_for(&dir, "the server to end", || ended_process(server));
+}
+
+/// The pid of the one child of the tmux server `server`: its pane's taskman. Read from /proc, as
+/// the server's socket may be gone.
+fn pane_pid_of(server: i32) -> i32 {
+    let children = format!("/proc/{server}/task/{server}/children");
+    let children = std::fs::read_to_string(children).unwrap();
+    let mut pids = children.split_whitespace();
+    let pid = pids.next().expect("the server has no child").parse().unwrap();
+    assert_eq!(pids.next(), None, "{children}");
+    pid
 }
 
 /// What process `pid` waits on, and who else holds its pipes: for a test that times out.

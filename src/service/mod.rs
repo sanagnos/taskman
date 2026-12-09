@@ -842,6 +842,28 @@ impl Watched {
     fn ended(&self) -> bool {
         has_ended(&self.first, &process::started(self.pid))
     }
+
+    /// Whether the pid is surely still this process, so a signal to it reaches no other.
+    fn still_it(&self) -> bool {
+        still_it(&self.first, &process::started(self.pid))
+    }
+
+    /// Sends it `signal` if it's surely still this process; whether it was sent.
+    fn signal(&self, signal: libc::c_int) -> bool {
+        // SAFETY: kill sends a signal and touches no memory; the pid is above 0 (checked as read).
+        self.still_it() && unsafe { libc::kill(self.pid, signal) } == 0
+    }
+}
+
+/// Whether a process the supervisor watches is surely still the one it first saw, from what it
+/// was then (`first`) and what it is now (`now`): only when both were read and it started at
+/// the same time. Not `!has_ended`, which takes one that can't be read for one that runs on:
+/// signalled, that could be another process of the user's that has its pid since.
+fn still_it(
+    first: &process::Read<process::Started>,
+    now: &process::Read<process::Started>,
+) -> bool {
+    matches!((first, now), (process::Read::Got(a), process::Read::Got(b)) if a == b)
 }
 
 /// Whether a process the supervisor watches has ended, from what it was when first seen (`first`)
@@ -1074,16 +1096,18 @@ fn keep_the_socket(server: Watched, socket: PathBuf) {
                 use std::os::unix::fs::DirBuilderExt;
                 let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder);
             }
-            let says = if ours_alone(folder) {
-                // SAFETY: kill sends a signal and touches no memory.
-                unsafe { libc::kill(server.pid, libc::SIGUSR1) };
-                "tmux's socket was removed: making it again".to_string()
-            } else {
+            let says = if !ours_alone(folder) {
                 format!(
                     "tmux's socket was removed, and its folder {} isn't yours alone: remove the \
                      folder for it to be made again",
                     folder.display()
                 )
+            } else if server.signal(libc::SIGUSR1) {
+                "tmux's socket was removed: making it again".to_string()
+            } else if server.ended() {
+                break;
+            } else {
+                left_alone(&server)
             };
             if said.as_deref() != Some(says.as_str()) {
                 eprintln!("taskman service: {says}");
@@ -1450,13 +1474,14 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         let _ = if stopping { Stop::Quit } else { end.stop() }.keep();
     }
     if !cut_off {
-        let _ = tmux_out(&["kill-server"]);
         // A server its socket no longer reaches (removed less than `SOCKET_WATCH` before, or in a
         // folder that isn't the user's alone, so not made again): ended by its pid, as a forced
-        // stop does, once it has had a moment to end after the kill-server.
-        let until = std::time::Instant::now() + Duration::from_secs(1);
-        while !server.ended() && std::time::Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(50));
+        // stop does; given a moment to end first when the kill-server reached it.
+        if tmux_out(&["kill-server"]).is_some() {
+            let until = std::time::Instant::now() + Duration::from_secs(1);
+            while !server.ended() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
         end_server(&server);
     }
@@ -1478,22 +1503,31 @@ fn started(said: &[u8]) -> Option<(i32, i32, PathBuf)> {
 }
 
 /// Ends the tmux `server` without asking tmux: SIGTERM, on which it hangs up its panes and exits,
-/// then SIGKILL a second later if it hasn't. Neither once it has ended, so a process that has its
-/// pid since gets no signal.
+/// then SIGKILL a second later if it hasn't. Each only while the pid is surely still the server's
+/// (`Watched::still_it`), so a process that has its pid since gets no signal; when that can't be
+/// told, the process is left running, and the journal says so.
 fn end_server(server: &Watched) {
     if server.ended() {
         return;
     }
-    // SAFETY: kill sends a signal and touches no memory; the pid is above 0 (checked as read).
-    unsafe { libc::kill(server.pid, libc::SIGTERM) };
+    if !server.signal(libc::SIGTERM) {
+        if !server.ended() {
+            eprintln!("taskman service: {}", left_alone(server));
+        }
+        return;
+    }
     let until = std::time::Instant::now() + Duration::from_secs(1);
     while !server.ended() && std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(50));
     }
-    if !server.ended() {
-        // SAFETY: as above.
-        unsafe { libc::kill(server.pid, libc::SIGKILL) };
+    if !server.ended() && !server.signal(libc::SIGKILL) && !server.ended() {
+        eprintln!("taskman service: {}", left_alone(server));
     }
+}
+
+/// What the supervisor says when it can't tell whether the tmux server's pid is still the server's.
+fn left_alone(server: &Watched) -> String {
+    format!("couldn't tell whether pid {} is still the tmux server: left it running", server.pid)
 }
 
 /// How long the supervisor gives taskman to quit on a stop before it stops its tmux server.
@@ -1700,6 +1734,21 @@ mod tests {
         assert!(!has_ended(&Unknown, &at("1")));
         assert!(!has_ended(&at("1"), &Unknown));
         assert!(!has_ended(&Unknown, &Unknown));
+    }
+
+    #[test]
+    fn only_a_process_surely_still_it_is_signalled() {
+        use process::Read::{Foreign, Gone, Got, Unknown};
+        let at = |t: &str| Got(process::Started::at(t));
+        assert!(still_it(&at("1"), &at("1")));
+        assert!(!still_it(&at("1"), &at("2")), "its pid used again");
+        // Neither ended nor surely it: left alone.
+        for (first, now) in [(at("1"), Unknown), (Unknown, at("1")), (Unknown, Unknown)] {
+            assert!(!has_ended(&first, &now) && !still_it(&first, &now));
+        }
+        for gone in [Gone, Foreign] {
+            assert!(!still_it(&at("1"), &gone) && !still_it(&gone, &at("1")));
+        }
     }
 
     #[test]
