@@ -38,7 +38,6 @@ fn status(dir: &Path, cgroup: &Path) -> String {
         // systemd's way of telling, also on macOS, where it isn't the manager.
         .env("TASKMAN_TEST_MANAGER", "systemd")
         .env("TASKMAN_TEST_CGROUP", cgroup)
-        .env_remove("TASKMAN_TEST_NOT_SET")
         .output()
         .unwrap();
     format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))

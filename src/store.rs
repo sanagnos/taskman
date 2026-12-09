@@ -1027,7 +1027,7 @@ fn unset_error(
 pub fn login_file(shell: &str, home: &Path, zdotdir: Option<&Path>) -> String {
     match shell.rsplit('/').next() {
         Some("zsh") => match zdotdir.filter(|d| d.is_absolute()) {
-            Some(dir) => format!("{}/.zprofile", tilde(dir)),
+            Some(dir) => tilde(&dir.join(".zprofile")),
             None => "~/.zprofile".into(),
         },
         Some("bash") => bash_file(true, home).into(),
@@ -1970,6 +1970,12 @@ mod tests {
         assert_eq!(login_file("/bin/zsh", &home, Some(zdotdir)), "~/.config/zsh/.zprofile");
         assert_eq!(login_file("/bin/bash", &home, Some(zdotdir)), "~/.profile", "zsh's only");
         assert_eq!(login_file("/bin/zsh", &home, Some(Path::new("zsh"))), "~/.zprofile");
+        let store_home = super::home();
+        assert_eq!(
+            login_file("/bin/zsh", &home, Some(&store_home)),
+            "~/.zprofile",
+            "ZDOTDIR=$HOME"
+        );
     }
 
     /// In the service, the error names the file its shell reads and how to restart it; outside,

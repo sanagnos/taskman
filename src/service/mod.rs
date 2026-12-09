@@ -212,6 +212,9 @@ trait Manager {
     /// The file install wrote (unit or agent), found by reading files only, never by asking the
     /// manager, which may be slow to answer: for the shell it records (`service_shell`).
     fn written(&self) -> Option<PathBuf>;
+    /// What the manager starts the service's login shell with, of the PATH and `names`
+    /// (`tokens::Base`), or None when it can't be asked. Install checks the tokens from it.
+    fn base(&self, names: &[String]) -> Option<tokens::Base>;
 }
 
 /// taskman's service as attach found it.

@@ -84,6 +84,10 @@ impl Manager for Systemd {
     fn written(&self) -> Option<PathBuf> {
         usual_unit()
     }
+
+    fn base(&self, names: &[String]) -> Option<super::tokens::Base> {
+        super::tokens::systemd_base("systemctl", names)
+    }
 }
 
 /// taskman's unit, as attach found it.

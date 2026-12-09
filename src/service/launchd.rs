@@ -149,6 +149,10 @@ impl Manager for Launchd {
     fn written(&self) -> Option<PathBuf> {
         User::me().ok().map(|user| agent_file(&user)).filter(|file| file.is_file())
     }
+
+    fn base(&self, names: &[String]) -> Option<super::tokens::Base> {
+        super::tokens::launchd_base("launchctl", names)
+    }
 }
 
 /// The user's launchd domain: their login session's.
