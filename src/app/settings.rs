@@ -317,7 +317,7 @@ impl App {
         }
     }
 
-    /// Takes what the terminal said about its colours, at start or since (`take_input`).
+    /// Takes what the terminal said about its colours, at start or since (`end_input`).
     pub fn set_probe(&mut self, probe: theme::Probe) {
         self.probe = probe;
         self.apply_theme();
@@ -352,10 +352,10 @@ impl App {
     }
 
     /// Puts `ev`, read from the terminal, in `out` as input, unless it's part of a colour reply
-    /// while one may come (`theme::Catch`).
+    /// (`theme::Catch`). In tmux only, and there whenever one comes: tmux may answer late, and
+    /// crossterm may read an answer only with later input, past any time a query could allow.
     pub fn take_input(&mut self, ev: Event, out: &mut Vec<Event>) {
-        if !self.asking_again.as_ref().is_some_and(|a| a.listening(Instant::now())) {
-            self.catch.flush(out);
+        if !self.in_tmux {
             out.push(ev);
             return;
         }
@@ -365,20 +365,24 @@ impl App {
         {
             again.answered();
         }
+        self.replied.fg = replies.fg.or(self.replied.fg);
+        self.replied.bg = replies.bg.or(self.replied.bg);
+    }
+
+    /// The end of what the terminal had to read: what `take_input` held is input after all, and
+    /// the colours it took apply, both at once, so no session is told a new one with an old one.
+    pub fn end_input(&mut self, out: &mut Vec<Event>) {
+        self.catch.flush(out);
+        let replied = std::mem::take(&mut self.replied);
         let probe = theme::Probe {
-            fg: replies.fg.or(self.probe.fg),
-            bg: replies.bg.or(self.probe.bg),
+            fg: replied.fg.or(self.probe.fg),
+            bg: replied.bg.or(self.probe.bg),
             ..self.probe
         };
         if probe != self.probe {
             self.set_probe(probe);
             self.dirty.store(true, Ordering::Relaxed);
         }
-    }
-
-    /// The end of what the terminal had to read: what `take_input` held is input after all.
-    pub fn end_input(&mut self, out: &mut Vec<Event>) {
-        self.catch.flush(out);
     }
 
     /// The theme from the setting and the terminal, drawn from the next frame on; running

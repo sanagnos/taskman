@@ -1,8 +1,9 @@
 //! The terminal's colours and the ones taskman draws with. At start taskman asks the terminal for
 //! its foreground and background (OSC 10 and 11), else reads COLORFGBG, else takes it to be dark;
 //! in tmux it asks again when the focus comes back or the size changes, as a client attaching
-//! gives (`Again`, `Catch`). The `theme` setting can say light or dark instead. The selection, hints, yellow and cyan text
-//! are chosen against that background, and sessions asking for the colours are told the same ones.
+//! gives (`Again`, `Catch`). The `theme` setting can say light or dark instead. The selection,
+//! hints, yellow and cyan text are chosen against that background, and sessions asking for the
+//! colours are told the same ones.
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::style::Color;
@@ -366,22 +367,18 @@ const ASK_AGAIN: [Duration; 4] = [
     Duration::from_secs(3),
 ];
 
-/// How long after a query a reply is still looked for.
-const REPLY_LIMIT: Duration = Duration::from_secs(1);
-
-/// Asking tmux for the colours again after a client may have attached, until it says the
-/// background.
+/// When to ask tmux for the colours again after a client may have attached, until it says the
+/// background. Only when: the replies are taken whenever they come (`Catch`).
 #[derive(Debug)]
 pub struct Again {
     since: Instant,
     sent: usize,
-    last: Option<Instant>,
     answered: bool,
 }
 
 impl Again {
     pub fn new(now: Instant) -> Self {
-        Again { since: now, sent: 0, last: None, answered: false }
+        Again { since: now, sent: 0, answered: false }
     }
 
     /// How long until the next query is due; None when there's none left to send.
@@ -395,14 +392,8 @@ impl Again {
         let due = self.next_in(now) == Some(Duration::ZERO);
         if due {
             self.sent += 1;
-            self.last = Some(now);
         }
         due
-    }
-
-    /// Whether a reply may still come: a query went lately.
-    pub fn listening(&self, now: Instant) -> bool {
-        self.last.is_some_and(|t| now < t + REPLY_LIMIT)
     }
 
     /// The background came back: no more queries.
@@ -480,11 +471,20 @@ fn reply_bytes(ev: &Event) -> Option<String> {
     }
 }
 
-/// Whether `text` starts an OSC 10 or 11 reply, or is one.
+/// Whether `text` starts an OSC 10 or 11 reply with a colour, as `parse_colour` reads it, or is
+/// one: `ESC ] 11;rgb:ffff/ffff/ffff`, ended by BEL or ST.
 fn could_be_reply(text: &[u8]) -> bool {
     let Some(body) = text.strip_prefix(b"\x1b]") else { return false };
-    let head = &body[..body.len().min(3)];
-    (b"10;".starts_with(head) || b"11;".starts_with(head)) && text.len() <= 64
+    let body = body.strip_suffix(b"\x07").or_else(|| body.strip_suffix(b"\x1b\\")).unwrap_or(body);
+    let (head, spec) = body.split_at(body.len().min(3));
+    let (kind, digits) = match spec.iter().position(|&b| b == b':') {
+        Some(colon) => spec.split_at(colon + 1),
+        None => (spec, &b""[..]),
+    };
+    (b"10;".starts_with(head) || b"11;".starts_with(head))
+        && (b"rgb:".starts_with(kind) || b"rgba:".starts_with(kind))
+        && digits.iter().all(|b| b.is_ascii_hexdigit() || *b == b'/')
+        && text.len() <= 64
 }
 
 /// `text` as crossterm reads it from the terminal (`Catch`): keys, one a character.
@@ -628,7 +628,6 @@ mod tests {
         let ms = Duration::from_millis;
         let mut a = Again::new(t0);
         assert_eq!(a.next_in(t0), Some(ms(100)));
-        assert!(!a.listening(t0), "nothing asked yet");
         assert!(!a.take_due(t0 + ms(99)));
         let mut sent = vec![];
         for at in (0..4000).step_by(10) {
@@ -638,15 +637,12 @@ mod tests {
         }
         assert_eq!(sent, [100, 300, 1000, 3000]);
         assert_eq!(a.next_in(t0 + ms(4000)), None, "no more after the last");
-        assert!(a.listening(t0 + ms(3990)), "a reply to the last may still come");
-        assert!(!a.listening(t0 + ms(4000)));
 
         let mut a = Again::new(t0);
         assert!(a.take_due(t0 + ms(100)));
         assert_eq!(a.next_in(t0 + ms(150)), Some(ms(150)));
         a.answered();
         assert_eq!(a.next_in(t0 + ms(150)), None);
-        assert!(a.listening(t0 + ms(150)), "a later reply is still taken");
     }
 
     #[test]

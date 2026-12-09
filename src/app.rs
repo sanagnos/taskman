@@ -280,8 +280,10 @@ pub struct App {
     pub in_tmux: bool,
     /// Asking again since a client may have attached (`theme::Again`).
     asking_again: Option<theme::Again>,
-    /// The colour replies being picked out of the input meanwhile.
+    /// The colour replies being picked out of the input (`take_input`), and what they said in the
+    /// read so far.
     catch: theme::Catch,
+    replied: theme::Replies,
     /// Ask the terminal for its colours on the next pass (`theme::QUERY_AGAIN`).
     pub ask_colours: bool,
     /// Shows a notification (`notify::send`, run on a thread), returning whether it's left to the
@@ -468,6 +470,7 @@ impl App {
             in_tmux: false,
             asking_again: None,
             catch: theme::Catch::default(),
+            replied: theme::Replies::default(),
             ask_colours: false,
             notifier: Arc::new(crate::notify::send),
             clipboard: Arc::new(selection::copy),

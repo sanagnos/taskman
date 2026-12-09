@@ -1,1 +1,1 @@
-- In tmux, taskman asks the terminal for its colours again when you attach (it gets the focus back or a new size), so the background service, started with nobody attached, draws in your terminal's colours once you attach, and its sessions are told them.
+- In tmux, taskman asks the terminal for its colours again when you attach (it gets the focus back or a new size), so the background service, started with nobody attached, draws in your terminal's colours once you attach; its sessions are told them when they next ask (Claude Code and Codex ask as they start).
