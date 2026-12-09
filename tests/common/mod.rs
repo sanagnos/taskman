@@ -27,6 +27,8 @@ pub fn taskman(dir: &Path) -> Command {
             k.starts_with("TASKMAN_")
                 || [
                     "TMUX",
+                    // Where a tmux without -S looks: a test that runs tmux names its own.
+                    "TMUX_TMPDIR",
                     "CLAUDECODE",
                     "NO_COLOR",
                     "COLORFGBG",

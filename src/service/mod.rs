@@ -953,14 +953,25 @@ enum Heard {
 /// login shell's that lacks the folder tmux is in (Homebrew's, set up only in `~/.zshrc`, say).
 static SUPERVISOR_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// `tmux -L SOCKET` with `args`, found on the supervisor's PATH in the supervisor.
+/// The socket of the server the supervisor started, once it has: every later call names it.
+/// `-L` finds a socket in `TMUX_TMPDIR`, but tmux takes /tmp instead, without a word, when that
+/// folder isn't there: should it be removed while the service runs, `-L` would reach another
+/// server, whose `kill-server` would end someone else's tmux.
+static SERVER_SOCKET: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// `tmux` with `args`, found on the supervisor's PATH in the supervisor: on the server it started
+/// (`SERVER_SOCKET`), else on `-L SOCKET`.
 fn tmux(args: &[&str]) -> Command {
     let mut cmd = Command::new("tmux");
     if let Some(path) = SUPERVISOR_PATH.get() {
         // A PATH set on the command is where the command is looked for too.
         cmd.env("PATH", path);
     }
-    cmd.args(["-L", SOCKET]).args(args);
+    match SERVER_SOCKET.get() {
+        Some(socket) => cmd.arg("-S").arg(socket),
+        None => cmd.args(["-L", SOCKET]),
+    };
+    cmd.args(args);
     cmd
 }
 
@@ -1008,8 +1019,7 @@ const SOCKET_WATCH: Duration = Duration::from_secs(5);
 /// doesn't, and the service would run on with nothing to attach to. tmux makes its socket again
 /// on SIGUSR1 (tmux(1)), in a folder that must be there and this user's alone (`ours_alone`).
 /// Says each change once, not every look.
-fn keep_the_socket(server: Watched) {
-    let socket = socket_here();
+fn keep_the_socket(server: Watched, socket: PathBuf) {
     std::thread::spawn(move || {
         let mut said: Option<String> = None;
         while !server.ended() {
@@ -1255,7 +1265,7 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         "50",
         "-P",
         "-F",
-        "#{pane_pid} #{pid}",
+        "#{pane_pid} #{pid} #{socket_path}",
         "--",
         &exe,
         PANE_FLAG,
@@ -1281,17 +1291,17 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         .env(SERVICE_VAR, std::process::id().to_string());
     let out = proc::run(&mut start, CALL).map_err(|e| format!("couldn't run tmux: {e}"))?;
     let said = String::from_utf8_lossy(&out.stdout);
-    let pids: Vec<i32> = said.split_whitespace().filter_map(|p| p.parse().ok()).collect();
-    // A pid of 0 or less would name a group of processes to the signals sent to these.
-    let [pid, server] = pids[..] else {
+    let Some((pid, server, socket)) = started(&said) else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!("tmux didn't start taskman: {err}"));
     };
+    // A pid of 0 or less would name a group of processes to the signals sent to these.
     if pid <= 0 || server <= 0 {
         return Err(format!("tmux gave pids that name no process: {}", said.trim()));
     }
+    let _ = SERVER_SOCKET.set(socket.clone());
     let taskman = Watched::new(pid);
-    keep_the_socket(Watched::new(server));
+    keep_the_socket(Watched::new(server), socket);
     // For a forced stop, maybe hours from now: by then its pid may be another process's.
     let server = Watched::new(server);
     let ended = tx;
@@ -1398,6 +1408,16 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         let _ = tmux_out(&["kill-server"]);
     }
     Ok(if stopping { 0 } else { status })
+}
+
+/// What `new-session -P -F "#{pane_pid} #{pid} #{socket_path}"` printed: taskman's pid, the
+/// server's and its socket, whose path may hold spaces.
+fn started(said: &str) -> Option<(i32, i32, PathBuf)> {
+    let mut parts = said.trim_end_matches(['\r', '\n']).splitn(3, ' ');
+    let pid = parts.next()?.parse().ok()?;
+    let server = parts.next()?.parse().ok()?;
+    let socket = parts.next().filter(|s| s.starts_with('/'))?;
+    Some((pid, server, PathBuf::from(socket)))
 }
 
 /// Ends the tmux `server` without asking tmux: SIGTERM, on which it hangs up its panes and exits,
@@ -1543,6 +1563,16 @@ mod tests {
         );
         assert_eq!(merged_path("", "/usr/bin"), "/usr/bin");
         assert_eq!(merged_path("/a::/b:.:rel", ":/a:x"), "/a:/b");
+    }
+
+    #[test]
+    fn reads_what_tmux_started() {
+        let socket = PathBuf::from("/tmp/my dir/tmux-1000/taskman");
+        assert_eq!(started("12 34 /tmp/my dir/tmux-1000/taskman\n"), Some((12, 34, socket)));
+        assert_eq!(started("12 34\n"), None, "no socket");
+        assert_eq!(started("12 34 taskman\n"), None, "not a path");
+        assert_eq!(started("x 34 /tmp/s\n"), None);
+        assert_eq!(started(""), None);
     }
 
     #[test]

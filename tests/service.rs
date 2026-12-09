@@ -405,15 +405,26 @@ fn tmux_here() -> bool {
     here
 }
 
-/// tmux on the supervisor's server in `dir`: a socket folder of the test's own (`TMUX_TMPDIR`),
-/// so it never meets the developer's tmux.
+/// Where the supervisor's server in `dir` has its socket: `-L taskman` in the test's own socket
+/// folder (`TMUX_TMPDIR`).
+fn socket(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata(dir).map_or(0, |m| m.uid());
+    dir.join(format!("tmux/tmux-{uid}/taskman"))
+}
+
+/// tmux on the supervisor's server in `dir`, named by its socket's whole path (`-S`), never with
+/// `-L`: tmux takes a `TMUX_TMPDIR` that isn't there for /tmp, without a word, so with the
+/// scratch folder gone `-L taskman` would reach the developer's own background service, as it
+/// once did (and a `kill-server` ended it). With `-S` a missing socket is only "no server".
 fn tmux(dir: &Path) -> Command {
     let mut cmd = Command::new("tmux");
-    cmd.env("TMUX_TMPDIR", dir.join("tmux")).env_remove("TMUX").args(["-L", "taskman"]);
+    cmd.env_remove("TMUX").env_remove("TMUX_TMPDIR").arg("-S").arg(socket(dir));
     cmd
 }
 
-/// The supervisor's server, stopped however the test ends.
+/// The supervisor's server, stopped however the test ends. Through `tmux`'s `-S`, so it's stopped
+/// or left alone, never another: a `Tui` dropped first removes the scratch folder, socket and all.
 struct Server(PathBuf);
 
 impl Drop for Server {
