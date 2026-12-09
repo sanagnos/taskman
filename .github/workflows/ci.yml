@@ -103,6 +103,32 @@ jobs:
       # The release script against a local origin, with gh and cargo faked.
       - run: scripts/test-release.sh
 
+  # The supervisor's tests (tests/service.rs) on the oldest tmux the service runs on: Ubuntu 22.04's
+  # is 3.2a, whose foreground server (`tmux -D`) differs from later ones (it goes on running without
+  # a word when it can't make its socket). The test job covers the tmux of ubuntu-24.04 (3.4) and
+  # Homebrew's on macOS (the latest).
+  service-old-tmux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
+      - name: tmux is 3.2
+        run: |
+          tmux -V
+          tmux -V | grep -q '^tmux 3\.2' || {
+            echo "::error::Expected tmux 3.2 on this runner"
+            exit 1
+          }
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.148
+      - run: cargo nextest run --locked --profile ci --test service
+
   # The background service under macOS's real launchd (scripts/ci-mac-service.sh): install, a
   # crash and its restart, a quit, attach, an unload as at logout, the give-up after repeated
   # crashes, uninstall. tests/launchd.rs covers the rest against a fake launchctl, on both systems.
