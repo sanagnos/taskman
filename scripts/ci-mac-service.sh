@@ -162,17 +162,25 @@ fi
 
 # A taskman that won't quit, and a supervisor that waits 4 seconds rather than 40 for it: test
 # settings debug builds read, given to the jobs launchd starts from here on.
-launchctl setenv TASKMAN_TEST_PANE_IGNORES_STOPS 1
-launchctl setenv TASKMAN_TEST_STOP_MS 4000
+check "launchctl setenv takes the test settings" sh -c \
+  'launchctl setenv TASKMAN_TEST_PANE_IGNORES_STOPS 1 && launchctl setenv TASKMAN_TEST_STOP_MS 4000'
 check "taskman attach loads it with a taskman that won't quit" attach
-if [ -z "$(taskman_pid)" ]; then
+pid=$(taskman_pid)
+if [ -z "$pid" ]; then
   fail "taskman runs, ignoring stops"
+elif ! tmux -L taskman show-environment -g TASKMAN_TEST_PANE_IGNORES_STOPS >/dev/null 2>&1; then
+  fail "the test settings reached the service: launchctl setenv didn't reach launchd's job"
 else
+  pass "the test settings reached the service"
   # A stop, as launchd's own: SIGTERM to the supervisor. It stays loaded, so status reads why.
   t0=$SECONDS
   launchctl kill 15 "gui/$uid/$label"
   check "a stop ends it by force" wait_until 60 no_server
-  check "after the 4s bound (took $((SECONDS - t0))s)" test $((SECONDS - t0)) -lt 15
+  took=$((SECONDS - t0))
+  # Not before the bound: a taskman that quit wouldn't show the forced stop.
+  check "after the 4s bound, not before (took ${took}s)" test $took -ge 3 -a $took -lt 15
+  check "the stuck taskman's own process ended" \
+    wait_until 15 sh -c "! kill -0 $pid 2>/dev/null"
   recorded=$(head -n1 "$state/service-stopped" 2>/dev/null)
   check "the supervisor recorded a forced stop ($recorded)" test "$recorded" = forced
   check "status says so" wait_until 10 status_says 'stopped by force'
