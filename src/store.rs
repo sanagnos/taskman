@@ -920,6 +920,10 @@ fn resolve_token(source: &str, limit: std::time::Duration) -> Result<String, Str
     if let Some(var) = source.strip_prefix("env:") {
         let var = var.trim();
         return std::env::var(var).ok().filter(|v| !v.trim().is_empty()).ok_or_else(|| {
+            if crate::in_service() {
+                let file = login_file(&crate::service::service_shell(), &home());
+                return unset_in_service(var, &file);
+            }
             let shell = std::env::var("SHELL").unwrap_or_default();
             unset(var, &shell, bash_file(cfg!(target_os = "macos"), &home()))
         });
@@ -958,8 +962,11 @@ const SEE_GUIDE: &str = "see Storing a token in taskman's guide";
 /// Where a variable a token needs wasn't set, in that error; the title form stops there.
 pub(crate) const NOT_IN_THE_SHELL: &str = " in the shell taskman started from";
 
+/// The same, in the background service's taskman.
+pub(crate) const NOT_IN_THE_SERVICE: &str = " in taskman's background service";
+
 /// The startup file bash reads in a new terminal. On macOS (`mac`), Terminal starts it as a login
-/// shell, which reads, as bash's manual puts it, the first of ~/.bash_profile, ~/.bash_login and
+/// shell, as the background service does everywhere (`login_file`), which reads, as bash's manual puts it, the first of ~/.bash_profile, ~/.bash_login and
 /// ~/.profile in `home` that exists and is readable, and not ~/.bashrc: adding to a
 /// ~/.bash_profile that isn't there would make it, and bash would stop reading an existing
 /// ~/.profile.
@@ -989,6 +996,27 @@ fn unset(var: &str, shell: &str, bash: &str) -> String {
     };
     format!(
         "{var} isn't set{NOT_IN_THE_SHELL}: add export {var}=… to {file}, then open a new terminal and start taskman there"
+    )
+}
+
+/// The file in `home` that `shell`, the background service's (`service::service_shell`), reads
+/// at start: the service starts taskman through it as a login shell, which reads neither ~/.bashrc
+/// nor ~/.zshrc.
+pub fn login_file(shell: &str, home: &Path) -> String {
+    match shell.rsplit('/').next() {
+        Some("zsh") => "~/.zprofile".into(),
+        Some("bash") => bash_file(true, home).into(),
+        // sh, dash, ksh and the rest, and /bin/sh, which the service runs for other shells.
+        _ => "~/.profile".into(),
+    }
+}
+
+/// Why the variable `var` gave the background service's taskman no token: it's set where the
+/// service's login shell doesn't look, or not at all. `file` is the one it reads (`login_file`).
+fn unset_in_service(var: &str, file: &str) -> String {
+    format!(
+        "{var} isn't set{NOT_IN_THE_SERVICE}: add export {var}=… to {file}, which the service's login shell reads, then quit taskman ({} q) and run taskman attach",
+        crate::keys::prefix()
     )
 }
 
@@ -1894,6 +1922,26 @@ mod tests {
         std::fs::remove_file(&profile).unwrap();
         std::fs::create_dir(&profile).unwrap();
         assert_eq!(bash_file(true, &home), "~/.bash_login");
+    }
+
+    /// The service starts taskman through a login shell, which reads its login files only.
+    #[test]
+    fn the_service_is_told_the_login_file() {
+        let home = scratch("login-home");
+        assert_eq!(login_file("/bin/zsh", &home), "~/.zprofile");
+        assert_eq!(login_file("/usr/bin/bash", &home), "~/.bash_profile", "none yet");
+        std::fs::write(home.join(".profile"), "").unwrap();
+        assert_eq!(login_file("/bin/bash", &home), "~/.profile");
+        for shell in ["/bin/sh", "/usr/bin/dash", "/usr/bin/ksh"] {
+            assert_eq!(login_file(shell, &home), "~/.profile", "{shell}");
+        }
+        assert_eq!(
+            unset_in_service("JIRA_API_TOKEN", "~/.zprofile"),
+            format!(
+                "JIRA_API_TOKEN isn't set in taskman's background service: add export JIRA_API_TOKEN=… to ~/.zprofile, which the service's login shell reads, then quit taskman ({} q) and run taskman attach",
+                crate::keys::prefix()
+            )
+        );
     }
 
     #[test]

@@ -531,6 +531,11 @@ fn login_shell(shell: &Path) -> &str {
     }
 }
 
+/// The shell the service starts taskman through, for the user running this (`login_shell`).
+pub fn service_shell() -> String {
+    login_shell(&User::me().map(|u| u.shell).unwrap_or_default()).to_string()
+}
+
 /// Characters a shell word and a unit's word take as they are.
 fn plain(c: char) -> bool {
     c.is_ascii_alphanumeric() || "/._+-,:@=".contains(c)

@@ -88,6 +88,12 @@ static CRASH_UNSAID: AtomicBool = AtomicBool::new(false);
 /// Whether this is the service's taskman (`service::PANE_FLAG`), which tells the supervisor how it
 /// ended (`service::Said`), and whether it has started: its terminal taken, the loop about to run.
 static SERVICE_PANE: AtomicBool = AtomicBool::new(false);
+
+/// Whether this is the service's taskman (`SERVICE_PANE`).
+pub(crate) fn in_service() -> bool {
+    SERVICE_PANE.load(Ordering::Relaxed)
+}
+
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// For the service's taskman, the error it ends with, for the supervisor to journal: the pane's
