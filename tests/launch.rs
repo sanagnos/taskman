@@ -310,7 +310,7 @@ fn as_account_on(dir: &Path, login: &str, host: &str, var: &str) -> PathBuf {
 case "$*" in
   "auth token --hostname HOST --user you-work") echo gho_mock_work_token;;
   "auth token --hostname HOST --user "*)
-    echo "no oauth token found for HOST account $6" >&2; exit 1;;
+    sleep 2; echo "no oauth token found for HOST account $6" >&2; exit 1;;
   *) echo "gh stub: no answer for $*" >&2; exit 1;;
 esac
 "#;
@@ -343,29 +343,18 @@ fn vars(dir: &Path, n: usize) -> Vec<String> {
     got.lines().map(String::from).collect()
 }
 
-/// The files `secret` is in, of those under the state folder and the arguments the CLI recorded
-/// (the stubs, which hold it to answer with, aside).
+/// The files under the test's folder `secret` is in, its state, config and home included: all
+/// but the stubs, which hold it to answer with.
 fn leaked(dir: &Path, secret: &str) -> Vec<PathBuf> {
+    let stubs = [stub_tools(dir).join("gh"), dir.join("claude-as")];
     let mut found = Vec::new();
-    let mut todo = vec![dir.join("state")];
-    for e in std::fs::read_dir(dir).unwrap().flatten() {
-        if e.file_name().to_string_lossy().starts_with("args") {
-            todo.push(e.path());
-        }
-    }
+    let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
-        if d.is_file() {
-            let bytes = std::fs::read(&d).unwrap_or_default();
-            if bytes.windows(secret.len()).any(|w| w == secret.as_bytes()) {
-                found.push(d);
-            }
-            continue;
-        }
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let path = e.path();
             match e.file_type() {
                 Ok(t) if t.is_dir() => todo.push(path),
-                Ok(t) if t.is_file() => {
+                Ok(t) if t.is_file() && !stubs.contains(&path) => {
                     let bytes = std::fs::read(&path).unwrap_or_default();
                     if bytes.windows(secret.len()).any(|w| w == secret.as_bytes()) {
                         found.push(path);
@@ -402,9 +391,8 @@ fn a_projects_gh_account_reaches_its_sessions() {
     let mut tui = Tui::start("launch-account", &dir, cmd, Duration::from_secs(90));
     assert_eq!(account(&tui, 0), "you-work");
     tui.wait_text("stub ready as you-work");
-    // The terminal's GITHUB_TOKEN would be another identity on github.com: taken out. The other
-    // kind of host's stays.
-    assert_eq!(vars(&dir, 0), ["GH_TOKEN", "GH_ENTERPRISE_TOKEN"]);
+    // gh takes GH_TOKEN first; the terminal's own variables stay, for tools that read only them.
+    assert_eq!(vars(&dir, 0), ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"]);
 
     tui.send(b"\x01t");
     tui.wait_text("ENG-1 is handed off");
@@ -415,11 +403,13 @@ fn a_projects_gh_account_reaches_its_sessions() {
         .env("TASKMAN_CLAUDE", dir.join("claude-as"))
         .env("CLAUDE_CONFIG_DIR", dir.join("claude-config"))
         .env("GH_TOKEN", "gho_mock_terminal_token")
+        .env("GITHUB_TOKEN", "gho_mock_terminal_token")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let resume = resume.spawn().unwrap();
     assert_eq!(account(&tui, 1), "you-work");
+    assert!(vars(&dir, 1).starts_with(&["GH_TOKEN".into(), "GITHUB_TOKEN".into()]));
     tui.wait_text("ENG-1 is running in another terminal");
     let pid: i32 =
         std::fs::read_to_string(dir.join("account1.pid")).unwrap().trim().parse().unwrap();
@@ -428,7 +418,7 @@ fn a_projects_gh_account_reaches_its_sessions() {
     let out = resume.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("reading gh's token for you-work"), "{said}");
-    assert!(!said.contains("active account"), "{said}");
+    assert!(!said.contains("without its gh account"), "{said}");
     assert!(!said.contains("gho_mock"), "{said}");
     tui.wait_text("ENG-1 is back");
     tui.quit();
@@ -437,8 +427,8 @@ fn a_projects_gh_account_reaches_its_sessions() {
     assert_eq!(leaked(&dir, "gho_mock_work_token"), Vec::<PathBuf>::new());
 }
 
-/// On a GitHub Enterprise Server host, the account's token goes in as GH_ENTERPRISE_TOKEN, over
-/// the terminal's GITHUB_ENTERPRISE_TOKEN; github.com's variable stays.
+/// On a GitHub Enterprise Server host, the account's token goes in as GH_ENTERPRISE_TOKEN, which
+/// gh takes over the terminal's GITHUB_ENTERPRISE_TOKEN; github.com's variable stays.
 #[test]
 fn a_projects_gh_account_on_an_enterprise_server_reaches_its_sessions() {
     let dir = scratch_dir("launch-account-enterprise");
@@ -454,13 +444,14 @@ fn a_projects_gh_account_on_an_enterprise_server_reaches_its_sessions() {
     let name = "launch-account-enterprise";
     let mut tui = Tui::start(name, &dir, cmd, Duration::from_secs(90));
     assert_eq!(account(&tui, 0), "you-work");
-    assert_eq!(vars(&dir, 0), ["GH_TOKEN", "GH_ENTERPRISE_TOKEN"]);
+    let vars = vars(&dir, 0);
+    assert_eq!(vars, ["GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]);
     tui.quit();
     assert_eq!(leaked(&dir, "gho_mock_work_token"), Vec::<PathBuf>::new());
 }
 
-/// A project whose own gh account gh isn't logged into still starts its sessions, as gh's active
-/// account, and says why.
+/// A project whose own gh account gh isn't logged into still starts its sessions, without the
+/// account, once gh answers however late, and says why.
 #[test]
 fn a_session_starts_without_a_gh_account_gh_isnt_logged_into() {
     let dir = scratch_dir("launch-account-gone");
@@ -471,11 +462,13 @@ fn a_session_starts_without_a_gh_account_gh_isnt_logged_into() {
         .env("GIT_ALLOW_PROTOCOL", "file")
         .env_remove("GH_TOKEN");
     let mut tui = Tui::start("launch-account-gone", &dir, cmd, Duration::from_secs(90));
+    // gh takes its time: the pane says what the session waits for, then it starts anyway.
+    tui.wait_text("Reading gh's token for you-gone");
     assert_eq!(account(&tui, 0), "none");
     // In the notices, which keep it whatever toast shows over it.
     tui.wait_text("stub ready as none");
     tui.send(b"\x01~");
-    tui.wait_text("ENG-1 started as gh's active account: gh has no token for you-gone");
+    tui.wait_text("ENG-1 runs without its gh account: gh has no token for you-gone");
     // Any key closes it; one taskman reads alone, so the next isn't taken for Alt and that key.
     tui.send(b"x");
     tui.wait_for("the notices closed", |s| (!s.contents().contains("Notices")).then_some(()));

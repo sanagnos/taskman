@@ -146,7 +146,8 @@ fn a_wakes_grace_goes_with_the_start_it_asked_for() {
     app.tickets[i].t.session_id = Some("sid-53".into());
     crate::store::Cli::Claude.leave_transcript("sid-53");
     let woken = app.tickets[i].woken;
-    let (_, watch, _) = app.starting(i, "ENG-53", "launch-3", std::time::Instant::now(), woken);
+    let (_, watch, _) =
+        app.starting(i, "ENG-53", "launch-3", std::time::Instant::now(), woken, None);
     assert!(!watch.fresh, "resumed, and not woken");
 }
 
@@ -159,9 +160,9 @@ fn a_woken_start_gets_the_grace() {
     app.tickets[i].t.session_id = Some("sid-53".into());
     crate::store::Cli::Claude.leave_transcript("sid-53");
     let now = std::time::Instant::now();
-    let (cmd, watch, _) = app.starting(i, "ENG-53", "launch-1", now, true);
+    let (cmd, watch, _) = app.starting(i, "ENG-53", "launch-1", now, true, None);
     assert!(cmd.get_argv().iter().any(|a| a == "--resume") && watch.fresh);
-    let (_, watch, _) = app.starting(i, "ENG-53", "launch-1", now, false);
+    let (_, watch, _) = app.starting(i, "ENG-53", "launch-1", now, false, None);
     assert!(!watch.fresh, "resumed, and not woken");
 }
 
@@ -270,7 +271,7 @@ fn a_session_a_wake_found_awake_is_kept_awake_under_the_cap() {
     app.take_inbox();
     started(&mut app, "ENG-53", "launch-2");
     let z = index(&app, "ENG-53");
-    app.tickets[z].watch = app.starting(z, "ENG-53", "launch-2", Instant::now(), true).1;
+    app.tickets[z].watch = app.starting(z, "ENG-53", "launch-2", Instant::now(), true, None).1;
     app.tickets[z].watch.baseline = Some(HashSet::new());
     app.sleep_tick(Instant::now() + Duration::from_secs(60));
     assert!(app.tickets[x].session.is_some(), "the session the agent was told is awake");

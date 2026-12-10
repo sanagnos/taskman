@@ -281,6 +281,14 @@ impl TicketView {
         self.gh_read.as_ref().is_some_and(|r| r.pending())
     }
 
+    /// Lets go of gh's answer for a start that went another way (refused, or started already):
+    /// the next start asks again.
+    pub(super) fn drop_gh_answer(&mut self) {
+        if !self.gh_pending() {
+            self.gh_read = None;
+        }
+    }
+
     /// The login of the project's own GitHub account its start waits for gh's token of.
     pub fn gh_pending_login(&self) -> Option<&str> {
         self.gh_read.as_ref().filter(|r| r.pending()).map(|r| r.login())

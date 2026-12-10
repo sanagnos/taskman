@@ -1071,5 +1071,5 @@ fn a_start_waiting_for_a_gh_token_holds_up_no_other() {
     app.ensure_selected_session();
     assert_eq!(app.tickets[eng70].away, Some(Away::Outside));
     assert!(app.tickets[eng70].gh_read.is_none(), "kept past its start");
-    assert_eq!(app.gh_reads, id, "asked again");
+    assert_eq!(app.gh_reads, id, "not asked again");
 }

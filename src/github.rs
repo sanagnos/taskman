@@ -335,7 +335,9 @@ impl Gh {
             Gh::LoggedOut => "gh isn't logged in; run gh auth login",
             Gh::Unanswered => "gh didn't answer in time (a locked keyring?); check gh auth status",
             Gh::NotAccount => {
-                "gh isn't logged in as the project's gh account: pick another in its settings, or log in to it with gh auth login, with --hostname for a host other than github.com (it becomes gh's active account)"
+                "gh isn't logged in as the project's gh account: pick another in its settings, \
+                 or log in to it with gh auth login, with --hostname for a host other than \
+                 github.com (it becomes gh's active account)"
             }
             Gh::TooOld => crate::gh_auth::TOO_OLD,
         }

@@ -578,7 +578,7 @@ fn resume(args: &[String]) -> Result<i32, String> {
     for (k, v) in &launch.env {
         cmd.env(k, v);
     }
-    for k in launch.unset.iter().chain(&app::NESTED_ENV) {
+    for k in app::NESTED_ENV {
         cmd.env_remove(k);
     }
     hold.share(&mut cmd);

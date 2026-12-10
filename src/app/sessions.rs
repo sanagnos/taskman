@@ -167,6 +167,7 @@ impl App {
                 self.start_session(i);
             } else {
                 self.tickets[i].woken = false;
+                self.tickets[i].drop_gh_answer();
             }
         }
     }
@@ -177,6 +178,7 @@ impl App {
         // wake's grace goes with the start (`woken`).
         if self.tickets[i].waiting() || self.tickets[i].away.is_some() {
             self.tickets[i].woken = false;
+            self.tickets[i].drop_gh_answer();
             return;
         }
         // Nor at its CLI's usage limit, unless the user asked for this one (`ask_for`): every
@@ -184,6 +186,7 @@ impl App {
         // asks.
         if self.held(&self.tickets[i]) {
             self.tickets[i].woken = false;
+            self.tickets[i].drop_gh_answer();
             return;
         }
         // Nor while its last CLI is still being reaped (a restart, say): the lock is taskman's,
@@ -199,8 +202,13 @@ impl App {
             return;
         }
         // gh's answer is this start's: one refused below goes with it, and a later start asks
-        // again.
-        let gh_read = self.tickets[i].gh_read.take();
+        // again. Err leaves the session as it would be without the account, and says why.
+        let gh = self.tickets[i].gh_read.take().and_then(|r| r.got);
+        let (token, without) = match gh {
+            Some(Ok(token)) => (Some(token), None),
+            Some(Err(e)) => (None, Some(super::launch::gh_token_notice(&self.tickets[i].t, &e))),
+            None => (None, None),
+        };
         // A wake's grace is for this start only, whether or not it then succeeds; one put off
         // above, by the reaping, keeps it for the try that follows.
         let woken = std::mem::take(&mut self.tickets[i].woken);
@@ -262,23 +270,14 @@ impl App {
         let area = self.areas.claude;
         let name = self.qualified(&self.tickets[i].t);
         let launch = super::launch::launch_id();
-        self.tickets[i].gh_read = gh_read;
-        let (cmd, watch, resumed) = self.starting(i, &name, &launch, Instant::now(), woken);
+        let (cmd, watch, resumed) =
+            self.starting(i, &name, &launch, Instant::now(), woken, token.as_ref());
         // What the status file says is an earlier start's: at taskman's next start it would pass
         // for the session's latest conversation (`take_leftover_status`).
         let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
         remove_status_at(&status);
         // So is a turn it left unfinished: this start's first turn begins afresh. Its log stays.
         let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
-        // A token that couldn't be read leaves the session as gh's active account: it starts
-        // anyway, as it did before the project named one, and says why. Either way the token
-        // was this start's, and goes with it.
-        let without = match self.tickets[i].gh_read.take().and_then(|r| r.got) {
-            Some(Err(e)) => {
-                Some(format!("{} started as gh's active account: {e}", self.tickets[i].t.display()))
-            }
-            _ => None,
-        };
         let wake = self.wake.clone();
         let (scrollback, colours) = (self.config.scrollback, self.theme.colours);
         match Session::spawn(cmd.clone(), &name, area.height, area.width, scrollback, wake, colours)
