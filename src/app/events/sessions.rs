@@ -1071,5 +1071,39 @@ fn a_start_waiting_for_a_gh_token_holds_up_no_other() {
     app.ensure_selected_session();
     assert_eq!(app.tickets[eng70].away, Some(Away::Outside));
     assert!(app.tickets[eng70].gh_read.is_none(), "kept past its start");
-    assert_eq!(app.gh_reads, id, "not asked again");
+    assert_eq!(app.gh_reads, id, "asked again");
+}
+
+/// gh's answer is its own start's: one whose start went another way (the session handed off or
+/// resumed elsewhere meanwhile, or started some other way) goes, and the next start asks afresh.
+#[test]
+fn a_gh_answer_no_start_took_goes() {
+    let (mut app, _) = at_eng_52();
+    app.projects[0].github_account = Some("you-work".into());
+    let i = index(&app, "ENG-70");
+    let token = crate::gh_auth::Token::fake("github.com", "gho_mock_work_token");
+    let answered = |app: &mut App| {
+        app.tickets[i].status.state = AgentState::NotStarted;
+        app.tickets[i].start = true;
+        app.ensure_selected_session();
+        assert!(app.tickets[i].gh_pending());
+        app.tx.send(Msg::GhToken(app.gh_reads, Ok(token.clone()))).unwrap();
+        app.drain_messages();
+        assert!(app.tickets[i].gh_read.is_some());
+    };
+
+    // Handed off, or resumed in another terminal, while gh answered.
+    answered(&mut app);
+    app.tickets[i].away = Some(Away::Outside);
+    app.ensure_selected_session();
+    assert!(app.tickets[i].gh_read.is_none(), "kept for a later start");
+    app.tickets[i].away = None;
+
+    // Started some other way meanwhile: the queue finds it running.
+    let reads = app.gh_reads;
+    answered(&mut app);
+    assert_eq!(app.gh_reads, reads + 1, "took the old answer");
+    app.tickets[i].status.state = AgentState::Exited;
+    app.ensure_selected_session();
+    assert!(app.tickets[i].gh_read.is_none(), "kept for a later start");
 }

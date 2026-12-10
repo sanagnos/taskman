@@ -337,7 +337,8 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                 Line::from(""),
                 Line::from(Span::styled(
                     format!(
-                        "The {} session for {} starts once gh answers: as {login}, or as gh's active account if it can't.",
+                        "The {} session for {} starts once gh answers: \
+                         as {login}, or without it if it can't.",
                         tv.t.cli.label(),
                         tv.t.display()
                     ),

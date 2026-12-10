@@ -610,7 +610,7 @@ impl App {
             eprintln!("taskman: reading gh's token for {shown}…");
             let host = crate::gh_auth::host_of(&app.projects[p]);
             match crate::gh_auth::token(&host, &login) {
-                Ok(t) => token = Some(t),
+                Ok(got) => token = Some(got),
                 Err(f) => eprintln!("taskman: {}", gh_token_notice(t, &f.message)),
             }
         }

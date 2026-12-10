@@ -980,8 +980,8 @@ pub fn fetch(
 /// listed for all of them in one query (`BATCH` at a time). A PR closed without merging isn't
 /// shown, so abandoned work doesn't look live. The PR found is fetched in full, with its review
 /// threads, unless it's the one the ticket shows and hasn't changed (`Wanted::shown`). `gh` runs
-/// gh with the given arguments (`|args| caller.run(args)`, a `Caller`); which repository `repo` is, git
-/// says (`default_repo`), and with none to name no lookup runs.
+/// gh with the given arguments (`|args| caller.run(args)`, a `Caller`); which repository `repo`
+/// is, git says (`default_repo`), and with none to name no lookup runs.
 pub fn fetch_all(
     repo: &Path,
     wanted: &[Wanted],

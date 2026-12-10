@@ -310,7 +310,7 @@ fn as_account_on(dir: &Path, login: &str, host: &str, var: &str) -> PathBuf {
 case "$*" in
   "auth token --hostname HOST --user you-work") echo gho_mock_work_token;;
   "auth token --hostname HOST --user "*)
-    sleep 2; echo "no oauth token found for HOST account $6" >&2; exit 1;;
+    sleep 5; echo "no oauth token found for HOST account $6" >&2; exit 1;;
   *) echo "gh stub: no answer for $*" >&2; exit 1;;
 esac
 "#;
