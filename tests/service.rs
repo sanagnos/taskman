@@ -997,6 +997,14 @@ fn the_quit_dialogs_d_detaches_only_the_terminal_that_pressed_it() {
         cmd.args(["attach-session", "-t", "taskman"]);
         let tui = Tui::start(name, &client, cmd, LIMIT);
         tui.wait_text("stub ready for ENG-1");
+        // Drawn at the terminal's size, which attaching gives the window: the header on the first
+        // row and the footer on the last above tmux's status line. A key sent before taskman has
+        // read the resize comes with it (tests/resize.rs).
+        tui.wait_for("taskman drawn at the terminal's size", |s| {
+            common::find(s, "taskman v").filter(|&(_, r)| r == 0)?;
+            let footer = |text| common::find(s, text).filter(|&(_, r)| r == 38);
+            footer("menu").or_else(|| footer("Detach with"))
+        });
         tui
     };
     let clients = || {
@@ -1010,7 +1018,9 @@ fn the_quit_dialogs_d_detaches_only_the_terminal_that_pressed_it() {
     };
     let mut one = attach("detach-one");
     one.step("the quit dialog");
-    one.send(b"\x01q");
+    one.send(b"\x01");
+    one.wait_text("press a command key");
+    one.send(b"q");
     one.wait_text("taskman keeps running");
     // Said once a terminal is attached: by its first key at the latest. Waited for before the
     // second terminal attaches, while the toast is surely still up.
@@ -1046,7 +1056,9 @@ fn the_quit_dialogs_d_detaches_only_the_terminal_that_pressed_it() {
 
     // Enter quits, as outside the service.
     two.step("quit");
-    two.send(b"\x01q");
+    two.send(b"\x01");
+    two.wait_text("press a command key");
+    two.send(b"q");
     two.wait_text("taskman keeps running");
     two.send(b"\r");
     two.wait_exit();

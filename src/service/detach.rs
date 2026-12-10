@@ -119,8 +119,9 @@ fn take_note(pane: &str) -> Vec<String> {
 }
 
 /// Detaches `presser`, unbinding `d` should it still be bound. With no note, the `d` came before
-/// the binding was made, just as the dialog opened: then tmux's guess (the client last active, which pressing the key made the presser) is
-/// what's left, and right unless another terminal was active since.
+/// the binding was made, just as the dialog opened: then tmux's guess (the client last active,
+/// which pressing the key made the presser) is what's left, and right unless another terminal
+/// was active since.
 fn detach(pane: &str, presser: Option<&str>) -> Vec<String> {
     let mut args = forget(pane);
     // `detach-client` last: it ends the commands after it.

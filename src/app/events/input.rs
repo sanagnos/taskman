@@ -282,10 +282,12 @@ fn the_service_says_how_to_detach_once_on_attach() {
     // An error on screen would hide it: it waits, unsaid, for the key that clears the error.
     let mut app = acme_app();
     in_service(&mut app);
+    // Saved unsaid, as the cases above saved it said.
+    app.save();
     app.error("Couldn't start ENG-52's session");
     app.focus_gained(std::time::Instant::now());
     assert!(toast(&app).is_some_and(|t| t.starts_with("Couldn't start")));
-    assert!(!app.prefs.detach_tip_shown);
+    assert!(!app.prefs.detach_tip_shown && !saved().ui.detach_tip_shown);
     app.on_key(key(KeyCode::Down));
     assert!(toast(&app).is_some_and(|t| t.starts_with("Detach with")));
     assert!(saved().ui.detach_tip_shown);
