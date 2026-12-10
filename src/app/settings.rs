@@ -350,6 +350,10 @@ impl App {
     /// brings comes with a new size, which crossterm reads only with the next input: so the tip
     /// may come with the first key.
     pub(super) fn say_how_to_detach(&mut self) {
+        // An error stays until a key, and would hide the tip: it waits for that key.
+        if self.toast.as_ref().is_some_and(|t| t.level == super::Level::Error) {
+            return;
+        }
         if self.in_service && !self.prefs.detach_tip_shown {
             self.prefs.detach_tip_shown = true;
             self.save();

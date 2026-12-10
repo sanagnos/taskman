@@ -133,8 +133,9 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
-        self.say_how_to_detach();
         self.dismiss_error();
+        // After the error goes, which would have hidden the tip.
+        self.say_how_to_detach();
         // A key ends a drag under way; Esc is all it does.
         if self.cancel_drag(key.code == KeyCode::Esc) {
             return;
@@ -230,7 +231,8 @@ impl App {
                 return;
             }
             // `d` detaches the terminal that pressed it, in the service only: each key only where
-            // it's offered.
+            // it's offered. Every `d` here must detach: the binding unbound itself as it ran, and
+            // the note it left would be taken for a later `d`'s.
             Mode::ConfirmQuit
                 if self.in_service
                     && key.code == KeyCode::Char(detach::KEY)

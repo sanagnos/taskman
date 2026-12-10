@@ -1009,17 +1009,16 @@ fn the_quit_dialogs_d_detaches_only_the_terminal_that_pressed_it() {
         stdout(&out).contains("@taskman-detach")
     };
     let mut one = attach("detach-one");
+    one.step("the quit dialog");
+    one.send(b"\x01q");
+    one.wait_text("taskman keeps running");
+    // Said once a terminal is attached: by its first key at the latest. Waited for before the
+    // second terminal attaches, while the toast is surely still up.
+    one.wait_text("Detach with ctrl+a q, then d");
     let mut two = attach("detach-two");
     wait_for(&dir, "both terminals attached", || clients().len() == 2);
     let session = common::stubs(&dir);
     assert_eq!(session.len(), 1, "{session:?}");
-
-    one.step("the quit dialog");
-    one.send(b"\x01q");
-    one.wait_text("taskman keeps running");
-    // Said once a terminal is attached: here with its first key, read with the focus the attach
-    // brought.
-    one.wait_text("Detach with ctrl+a q, then d");
     wait_for(&dir, "d bound", bound);
     let last_active = || {
         let out = tmux(&dir).args(["display-message", "-p", "#{client_pid}"]).output().unwrap();

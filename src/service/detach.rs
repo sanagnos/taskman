@@ -6,8 +6,9 @@
 //! any other terminal becomes by moving its mouse over the window (taskman asks for every motion,
 //! and tmux asks each attached terminal for it). A key binding knows: its commands run as the
 //! client that pressed the key, as tmux's own `prefix d` does. So while the dialog is open, `d` is
-//! bound in tmux's root table to note the presser's name on the pane it was sent to and then send
-//! the `d` on; taskman, reading the `d`, detaches the client noted on its own pane.
+//! bound in tmux's root table to note the presser's name on the pane it was sent to, unbind
+//! itself and send the `d` on; taskman, reading the `d`, detaches the client noted on its own
+//! pane.
 //!
 //! The steps run in order on one thread of their own (`step`), off the UI thread, each a call to
 //! tmux on the service's socket by its path (`-S`), from the pane's `TMUX`.
@@ -70,7 +71,10 @@ fn run(step: Step) -> bool {
         Step::Disarm => call(disarm(&pane)).is_some(),
         Step::Detach => {
             test_wait();
-            let presser = call(take_note(&pane)).filter(|p| !p.is_empty());
+            // A note that couldn't be read is no reason to guess: tmux's guess is only for a `d`
+            // that came before the binding, which leaves none.
+            let Some(note) = call(take_note(&pane)) else { return false };
+            let presser = (!note.is_empty()).then_some(note);
             call(detach(&pane, presser.as_deref())).is_some()
         }
     }
@@ -114,9 +118,8 @@ fn take_note(pane: &str) -> Vec<String> {
     words(&["show-options", "-pqv", "-t", pane, PRESSER])
 }
 
-/// Detaches `presser`, unbinding `d` should it still be bound (the `d` came before the binding
-/// was made, say). With no note, the `d` came before the binding was made, just as the dialog
-/// opened: then tmux's guess (the client last active, which pressing the key made the presser) is
+/// Detaches `presser`, unbinding `d` should it still be bound. With no note, the `d` came before
+/// the binding was made, just as the dialog opened: then tmux's guess (the client last active, which pressing the key made the presser) is
 /// what's left, and right unless another terminal was active since.
 fn detach(pane: &str, presser: Option<&str>) -> Vec<String> {
     let mut args = forget(pane);

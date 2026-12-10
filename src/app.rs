@@ -1124,6 +1124,9 @@ fn unsaved(path: &Path, e: &anyhow::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{quit_waits_for, take_leftover_status};
+    use crate::store::{self, Saved, Ticket};
+
     /// Only a detach that detached nobody says so, with the way out; binding and unbinding
     /// quietly.
     #[test]
@@ -1137,9 +1140,6 @@ mod tests {
             assert!(detach_reply(step, false).is_none() && detach_reply(step, true).is_none());
         }
     }
-
-    use super::{quit_waits_for, take_leftover_status};
-    use crate::store::{self, Saved, Ticket};
 
     #[test]
     fn says_which_removals_a_quit_waits_for() {
