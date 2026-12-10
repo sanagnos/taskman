@@ -333,9 +333,9 @@ impl Gh {
             Gh::NoRemote => "the repository has no GitHub remote",
             Gh::Missing => "gh isn't installed; get it from https://cli.github.com",
             Gh::LoggedOut => "gh isn't logged in; run gh auth login",
-            Gh::Unanswered => "gh didn't answer within 30s; check gh auth status",
+            Gh::Unanswered => "gh didn't answer in time (a locked keyring?); check gh auth status",
             Gh::NotAccount => {
-                "gh isn't logged in as the project's GitHub account; run gh auth login, or pick another in its settings"
+                "gh isn't logged in as the project's gh account: pick another in its settings, or log in to it with gh auth login (which makes it gh's active account)"
             }
             Gh::TooOld => crate::gh_auth::TOO_OLD,
         }
@@ -457,7 +457,9 @@ fn readiness(
             match token(h, login) {
                 Token::Yes => return Gh::Ready,
                 Token::NoGh => return if github { Gh::Missing } else { Gh::NoRemote },
-                Token::Old => return Gh::TooOld,
+                // Not for a folder whose remotes aren't GitHub's: gh has nothing to do there.
+                Token::Old if github => return Gh::TooOld,
+                Token::Old => {}
                 Token::TimedOut => timed_out = true,
                 Token::No => {}
             }
@@ -643,8 +645,9 @@ fn gh(dir: &Path, token: Option<&crate::gh_auth::Token>, args: &[&str]) -> Resul
 
 /// Runs a project's gh calls, as its own GitHub account when it names one
 /// (`Project::github_account`): that account's token is read from gh at the first call to each
-/// host, and kept for the calls after it, so make one for a batch of calls (a refresh, a command)
-/// rather than keeping it. With no account, gh's active one is used, as gh itself would.
+/// host, and kept for the calls after it, so one is made for a batch of calls (a refresh, a
+/// command, a tracker client) rather than kept. With no account, gh's active one is used, as gh
+/// itself would.
 pub(crate) struct Caller {
     dir: PathBuf,
     login: Option<String>,
@@ -654,6 +657,11 @@ pub(crate) struct Caller {
 impl Caller {
     pub(crate) fn new(dir: &Path, login: Option<&str>) -> Self {
         Self { dir: dir.into(), login: login.map(String::from), tokens: Default::default() }
+    }
+
+    /// The project folder it runs gh for.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// gh with `args`, which name their host (`--hostname`; github.com when they don't).
@@ -668,13 +676,14 @@ impl Caller {
             .and_then(|i| args.get(i + 1))
             .copied()
             .unwrap_or("github.com");
+        let host = &crate::gh_auth::normalize(host);
         let token = {
             let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
             match tokens.iter().find(|(h, _)| h == host) {
                 Some((_, t)) => t.clone(),
                 None => {
                     let t = crate::gh_auth::token(host, login).map_err(|f| f.message);
-                    tokens.push((host.to_string(), t.clone()));
+                    tokens.push((host.clone(), t.clone()));
                     t
                 }
             }
@@ -1570,6 +1579,10 @@ mod tests {
         assert_eq!(ready_as(&[(Some(alias), Some("you-work"))], &tokens).0, [Gh::Ready]);
         let old = [("github.com", Some("you-work"), Token::Old)];
         assert_eq!(ready_as(&folders[1..2], &old).0, [Gh::TooOld]);
+        // A folder with no GitHub remote has none, whatever gh's age.
+        let gitlab: &[&str] = &["gitlab.example.com"];
+        let old = [("gitlab.example.com", Some("you-work"), Token::Old)];
+        assert_eq!(ready_as(&[(Some(gitlab), Some("you-work"))], &old).0, [Gh::NoRemote]);
         assert!(Gh::NotAccount.saved() && Gh::TooOld.saved());
     }
 
@@ -1631,7 +1644,7 @@ mod tests {
         let mixed = [("git.example.com", Token::TimedOut), ("gitlab.example.com", Token::No)];
         let both: &[&str] = &["gitlab.example.com", "git.example.com"];
         assert_eq!(ready_with(&[Some(both)], &mixed).0, [Gh::Unanswered]);
-        assert!(Gh::Unanswered.why().contains(&format!("within {}s", GH_LIMIT.as_secs())));
+        assert!(Gh::Unanswered.why().contains("didn't answer in time"));
         assert!(!Gh::Unanswered.saved() && Gh::LoggedOut.saved() && Gh::Ready.saved());
     }
 

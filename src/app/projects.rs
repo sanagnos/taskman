@@ -29,21 +29,13 @@ const CHOICES_SHOWN: usize = 5;
 /// A project's own GitHub account, among those gh is logged into (`Project::github_account`).
 const GH_ACCOUNT: &str = "gh account";
 
-/// How long what gh listed is shown before Settings asks it again: it checks each account with
-/// GitHub, so not on every move through the list.
+/// How long what gh listed is shown before Settings asks it again, when the row is focused: it
+/// checks each account with GitHub. A failure is asked again sooner.
 const GH_ACCOUNTS_KEPT: Duration = Duration::from_secs(60);
+const GH_ACCOUNTS_FAILED_KEPT: Duration = Duration::from_secs(10);
 
 /// The accounts gh listed for a host, and when they were asked for; None while gh lists them.
 pub(super) type GhAccounts = (Instant, Option<Result<Vec<gh_auth::Account>, String>>);
-
-/// The host a project's gh calls go to: its remote's, as the PR panel reads it, else its GitHub
-/// Issues repository's, else github.com. Runs git.
-fn github_host(project: &Project) -> String {
-    github::default_repo(&project.repo)
-        .map(|r| r.host)
-        .or_else(|| project.tracker.as_ref()?.github_repo().map(|r| r.host))
-        .unwrap_or_else(|| "github.com".into())
-}
 
 /// What a project form's account can see to pick the ticket prefix from: Jira's projects or
 /// Linear's teams, listed in the background once it can sign in.
@@ -438,12 +430,14 @@ impl App {
         fields.push(Field::choice("Folder", vec![BESIDE.into(), INSIDE.into()], folder, ""));
         fields.push(Field::choice(GH_ACCOUNT, vec![], "", "").under("GitHub"));
         let mut form = Form::new(FormKind::ProjectSettings(p), "Project", fields);
-        self.fill_gh_accounts(&mut form, p);
         let n = self.tickets.iter().filter(|tv| tv.t.repo == proj.repo).count();
         let gh = self.gh(&proj.repo);
+        // Read on every open, so a `gh repo set-default` since shows; git once for the form.
+        let here = (gh != github::Gh::NotGit).then(|| github::default_repo(&proj.repo)).flatten();
+        form.gh_host = Some(gh_auth::host_from(here.as_ref().map(|r| r.host.as_str()), proj));
+        self.fill_gh_accounts(&mut form, p);
         let pr = match gh {
-            // Read on every open, so a `gh repo set-default` since shows.
-            github::Gh::Ready => match github::default_repo(&proj.repo) {
+            github::Gh::Ready => match here {
                 Some(r) if r.several => {
                     format!(
                         "PR panel: on · {}, through gh\nseveral remotes; run gh repo set-default in the repo to change",
@@ -538,6 +532,13 @@ impl App {
         show_project_rows(form, git, &self.config, self.keychain.as_ref());
         if let FormKind::ProjectSettings(p) = form.kind {
             worktree_hints(form, &self.projects[p].repo);
+            // gh checks each account with GitHub to list them: only once the row is focused.
+            if form.fields.get(form.focus).is_some_and(|f| f.label == GH_ACCOUNT)
+                && let Some(host) = form.gh_host.clone()
+            {
+                self.list_gh_accounts(&host);
+                self.fill_gh_accounts(form, p);
+            }
         }
         self.list_choices(form);
         let signs_in = self.sign_in(form).is_some();
@@ -699,17 +700,20 @@ impl App {
         choice_rows(form, true);
     }
 
-    /// Asks gh which accounts it's logged into on project `p`'s host, in the background, unless
-    /// it's listing them or did lately.
-    pub(super) fn list_gh_accounts(&mut self, p: usize) {
-        let Some(project) = self.projects.get(p) else { return };
-        let host = github_host(project);
-        if let Some((at, got)) = self.gh_accounts.get(&host) {
-            let fresh = matches!(got, Some(Ok(_))) && at.elapsed() < GH_ACCOUNTS_KEPT;
-            if got.is_none() || fresh {
+    /// Asks gh which accounts it's logged into on `host`, in the background, unless it's listing
+    /// them or did lately.
+    fn list_gh_accounts(&mut self, host: &str) {
+        if let Some((at, got)) = self.gh_accounts.get(host) {
+            let kept = match got {
+                None => return,
+                Some(Ok(_)) => GH_ACCOUNTS_KEPT,
+                Some(Err(_)) => GH_ACCOUNTS_FAILED_KEPT,
+            };
+            if at.elapsed() < kept {
                 return;
             }
         }
+        let host = host.to_string();
         self.gh_accounts.insert(host.clone(), (Instant::now(), None));
         // Unit tests answer with `Msg::GhAccounts` themselves: gh is never run.
         if cfg!(test) {
@@ -733,7 +737,7 @@ impl App {
         self.gh_accounts.insert(host.to_string(), (Instant::now(), Some(got)));
         let Mode::Settings(s) = &mut self.mode else { return };
         let FormKind::ProjectSettings(p) = s.form.kind else { return };
-        if github_host(&self.projects[p]) != host {
+        if s.form.gh_host.as_deref() != Some(host) {
             return;
         }
         let mut form =
@@ -750,7 +754,7 @@ impl App {
     fn fill_gh_accounts(&self, form: &mut Form, p: usize) {
         let project = &self.projects[p];
         let Some(i) = form.fields.iter().position(|f| f.label == GH_ACCOUNT) else { return };
-        let host = github_host(project);
+        let Some(host) = form.gh_host.clone() else { return };
         let f = &form.fields[i];
         let picked = match f.choices.is_empty() {
             true => project.github_account.clone(),
@@ -777,8 +781,12 @@ impl App {
         f.value = choices[at].clone();
         f.choices = choices;
         f.ids = ids;
+        let listing = self.gh_accounts.get(&host).is_some_and(|(_, got)| got.is_none());
         f.hint = match listed {
-            None => format!("listing gh's accounts on {shown}…"),
+            None if listing => format!("listing gh's accounts on {shown}…"),
+            None => format!(
+                "the PR panel, GitHub Issues and the project's sessions use it; gh's accounts on {shown} are listed here"
+            ),
             Some(Err(e)) => e.clone(),
             Some(Ok(a)) if a.is_empty() => {
                 format!("gh isn't logged in on {shown}; run gh auth login --hostname {shown}")
@@ -1097,7 +1105,6 @@ impl App {
             self.check_github(vec![self.projects[p].repo.clone()]);
         }
         self.toast(format!("Saved {}", self.projects[p].name));
-        self.list_gh_accounts(p);
         self.settings_show(SettingsItem::Project(p), self.project_settings_form(p), false);
     }
 

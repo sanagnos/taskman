@@ -328,12 +328,15 @@ fn a_projects_gh_account_is_one_gh_is_logged_into() {
     app.open_settings(crate::app::SettingsItem::Project(0), true);
     answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
     assert_eq!(field(&app, "gh account"), "gh's active account");
+    // Listed only once the row is focused: gh checks each account with GitHub.
+    assert!(hint_of(&app, "gh account").ends_with("gh's accounts on github.com are listed here"));
+    assert!(app.gh_accounts.is_empty());
+    focus(&mut app, "gh account");
     assert_eq!(hint_of(&app, "gh account"), "listing gh's accounts on github.com…");
     gh_lists(&mut app, "github.com", &["you", "you-work"]);
     let choices = &settings_form(&app).field("gh account").unwrap().choices;
     assert_eq!(choices, &["gh's active account", "you · active in gh", "you-work"]);
     assert!(hint_of(&app, "gh account").starts_with("←/→ to pick"));
-    focus(&mut app, "gh account");
     app.on_key(key(KeyCode::Right));
     app.on_key(key(KeyCode::Right));
     submit(&mut app);
@@ -380,6 +383,22 @@ fn a_gh_that_cant_list_its_accounts_says_why() {
         hint_of(&app, "gh account"),
         "gh isn't logged in on github.com; run gh auth login --hostname github.com"
     );
+}
+
+/// A readiness check made for the account a project had before it changed is dropped: it says
+/// nothing of the account it has now.
+#[test]
+fn a_check_for_a_projects_old_gh_account_is_dropped() {
+    let mut app = acme_app();
+    let acme = std::path::PathBuf::from("/src/acme");
+    app.projects[0].github_account = Some("you-work".into());
+    let check = |login: Option<&str>, gh| Msg::Gh(acme.clone(), login.map(String::from), gh);
+    app.tx.send(check(None, crate::github::Gh::LoggedOut)).unwrap();
+    app.drain_messages();
+    assert_eq!(app.gh(&acme), crate::github::Gh::Ready);
+    app.tx.send(check(Some("you-work"), crate::github::Gh::NotAccount)).unwrap();
+    app.drain_messages();
+    assert_eq!(app.gh(&acme), crate::github::Gh::NotAccount);
 }
 
 /// Fields a newer taskman wrote survive a project saved from its settings, which rebuilds the

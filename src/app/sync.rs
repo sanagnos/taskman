@@ -124,8 +124,9 @@ pub(super) enum Msg {
     /// The tickets a session's `taskman add --new` asked for, which the user approved, were
     /// created or not: the request's inbox id, the request, and each one's outcome in order.
     Created(String, add::Request, Vec<Result<crate::tracker::Created, String>>),
-    /// Whether a project's folder can show PRs, checked again.
-    Gh(PathBuf, github::Gh),
+    /// Whether a project's folder can show PRs, checked again, and the GitHub account of the
+    /// project's it was checked for (`Project::github_account`).
+    Gh(PathBuf, Option<String>, github::Gh),
     /// An account's token, read from its source (`env:`, `cmd:` or `keychain:`).
     Token(String, Result<String, String>),
     /// A form's check finished: the form's `checking` id and what it found, or Err when it
@@ -437,7 +438,9 @@ impl App {
                     self.toast_for(tip, Duration::from_secs(8));
                 }
                 // Saved, for the next start's first frame.
-                Msg::Gh(repo, gh) => changed |= self.gh_checked(repo, gh),
+                // Checked for another account, before the project's changed: stale.
+                Msg::Gh(repo, login, _) if login != self.github_login(&repo) => {}
+                Msg::Gh(repo, _, gh) => changed |= self.gh_checked(repo, gh),
                 Msg::Keychain(k) => self.keychain_probed(k),
                 Msg::Machine(m) => self.machine_found(m),
                 Msg::Turns(id, turns) => self.turns_read(&id, turns),
@@ -594,8 +597,8 @@ impl App {
         let folders: Vec<_> =
             repos.into_iter().map(|r| (r.clone(), self.github_login(&r))).collect();
         std::thread::spawn(move || {
-            for (repo, gh) in github::probe(&folders) {
-                let _ = tx.send(Msg::Gh(repo, gh));
+            for ((repo, gh), (_, login)) in github::probe(&folders).into_iter().zip(folders) {
+                let _ = tx.send(Msg::Gh(repo, login, gh));
             }
         });
     }
@@ -631,14 +634,14 @@ impl App {
         })
     }
 
-    /// Whether the folder can show PRs. Not yet checked counts as ready, for fetches and worktrees:
-    /// a failed fetch says otherwise. The PR panel waits for the check (`panels`).
     /// The GitHub account the project in `repo` names for its gh calls and sessions; None for gh's
     /// active account.
     pub fn github_login(&self, repo: &Path) -> Option<String> {
         self.projects.iter().find(|p| p.repo == repo)?.github_account.clone()
     }
 
+    /// Whether the folder can show PRs. Not yet checked counts as ready, for fetches and worktrees:
+    /// a failed fetch says otherwise. The PR panel waits for the check (`panels`).
     pub fn gh(&self, repo: &Path) -> github::Gh {
         self.github.get(repo).copied().unwrap_or(github::Gh::Ready)
     }

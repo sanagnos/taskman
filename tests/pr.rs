@@ -152,47 +152,59 @@ fn the_first_frame_draws_the_pr_panel_gh_last_allowed() {
     tui.quit();
 }
 
-/// A gh logged into two accounts on github.com, of which only `you-work` can see acme/web, and
-/// `you` is the active one. It notes each call in `dir/gh.calls` with the token variable it got,
-/// never its value, and answers the PR lookup only with you-work's token.
-fn stub_two_accounts(dir: &Path) {
+/// A gh logged into two accounts on `host`, of which only `you-work` can see acme/web, and `you`
+/// is the active one. It notes each call in `dir/gh.calls` with the token variables it got (their
+/// names, never their values: `[none]` for none), and answers the PR lookup only with you-work's
+/// token in `var`, with the recorded PRs moved to `host`.
+fn stub_two_accounts(dir: &Path, host: &str, var: &str) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github");
     let text = r#"#!/bin/sh
-tok=none
-[ -n "$GH_TOKEN" ] && tok=GH_TOKEN
-echo "[$tok] $*" | head -1 >> 'DIR/gh.calls'
+tok=
+for v in GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; do
+  eval "[ -n \"\${$v}\" ]" && tok="$tok${tok:+ }$v"
+done
+echo "[${tok:-none}] $*" | head -1 >> 'DIR/gh.calls'
 case "$*" in
-  "auth token --hostname github.com --user you-work") echo gho_mock_work_token; exit 0;;
-  "auth token --hostname github.com --user you") echo gho_mock_token; exit 0;;
-  "auth token --hostname github.com --user "*) echo "no oauth token found for github.com account $6" >&2; exit 1;;
+  "auth token --hostname HOST --user you-work") echo gho_mock_work_token; exit 0;;
+  "auth token --hostname HOST --user you") echo gho_mock_token; exit 0;;
+  "auth token --hostname HOST --user "*) echo "no oauth token found for HOST account $6" >&2; exit 1;;
   "auth token"*) echo gho_mock_token; exit 0;;
 esac
-if [ "$GH_TOKEN" != gho_mock_work_token ]; then
+if [ "$VAR" != gho_mock_work_token ]; then
   echo 'GraphQL: Could not resolve to a Repository with the name acme/web.' >&2; exit 1
 fi
 case "$*" in
-  "api graphql"*reviewThreads*) cat 'FIXTURES/pr-details.json';;
-  "api graphql"*pullRequests\(headRefName*) cat 'FIXTURES/pr-branch.json';;
-  "api graphql"*search\(*) cat 'FIXTURES/pr-search.json';;
+  "api graphql"*reviewThreads*) f=pr-details.json;;
+  "api graphql"*pullRequests\(headRefName*) f=pr-branch.json;;
+  "api graphql"*search\(*) f=pr-search.json;;
   *) echo "gh stub: no answer for $*" >&2; exit 1;;
 esac
+# The recorded PRs' URLs, on the host the stub stands in for.
+sed 's#https://github.com/#https://HOST/#g' "FIXTURES/$f"
 "#;
     let text = text
         .replace("DIR", &dir.display().to_string())
-        .replace("FIXTURES", &fixtures.display().to_string());
+        .replace("FIXTURES", &fixtures.display().to_string())
+        .replace("HOST", host)
+        .replace("VAR", var);
     script(&stub_tools(dir), "gh", &text);
 }
 
 /// A project on GitHub whose own gh account is `login`, with gh logged into two (`stub_two_accounts`).
 fn project_as(dir: &Path, login: &str) -> std::path::PathBuf {
+    project_on(dir, login, "github.com", "GH_TOKEN")
+}
+
+/// `project_as`, its remote on `host`, where gh takes a token from `var`.
+fn project_on(dir: &Path, login: &str, host: &str, var: &str) -> std::path::PathBuf {
     let repo = project(dir, &["ENG-52"]);
-    sh(&repo, "git init -q && git remote add origin https://github.com/acme/web.git");
+    sh(&repo, &format!("git init -q && git remote add origin https://{host}/acme/web.git"));
     let tickets = dir.join("state/taskman/tickets.json");
     let mut saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&tickets).unwrap()).unwrap();
     saved["projects"][0]["github_account"] = login.into();
     std::fs::write(&tickets, saved.to_string()).unwrap();
-    stub_two_accounts(dir);
+    stub_two_accounts(dir, host, var);
     repo
 }
 
@@ -223,6 +235,32 @@ fn the_pr_panel_uses_the_projects_own_gh_account() {
     tui.quit();
 }
 
+/// On a GitHub Enterprise Server the account's token goes in as GH_ENTERPRISE_TOKEN, and gh sees
+/// none of the user's own token variables, neither when asked for the token nor in the lookups.
+#[test]
+fn the_pr_panel_uses_the_projects_own_gh_account_on_an_enterprise_server() {
+    let dir = scratch_dir("pr-account-enterprise");
+    project_on(&dir, "you-work", "git.acme.test", "GH_ENTERPRISE_TOKEN");
+    let mut cmd = stubbed(&dir);
+    cmd.env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GITHUB_TOKEN", "gho_mock_user_token")
+        .env("GH_ENTERPRISE_TOKEN", "gho_mock_user_token");
+    let name = "the_pr_panel_uses_the_projects_own_gh_account_on_an_enterprise_server";
+    let mut tui = Tui::start(name, &dir, cmd, LIMIT);
+    tui.wait_text("stub ready for ENG-52");
+    tui.wait_text("GitHub PR #45 open");
+    let calls = std::fs::read_to_string(dir.join("gh.calls")).unwrap();
+    assert!(
+        calls.contains("[none] auth token --hostname git.acme.test --user you-work"),
+        "{calls}"
+    );
+    let lookups: Vec<&str> = calls.lines().filter(|l| l.contains("] api ")).collect();
+    assert!(!lookups.is_empty(), "{calls}");
+    let enterprise = "[GH_ENTERPRISE_TOKEN] api graphql --hostname git.acme.test ";
+    assert!(lookups.iter().all(|l| l.starts_with(enterprise)), "{calls}");
+    tui.quit();
+}
+
 /// A project whose own gh account gh isn't logged into has no PR panel, and says which to fix.
 #[test]
 fn a_gh_account_gh_isnt_logged_into_says_so() {
@@ -236,7 +274,7 @@ fn a_gh_account_gh_isnt_logged_into_says_so() {
     let saved = || std::fs::read_to_string(&tickets).unwrap_or_default();
     tui.wait_until("gh's answer saved", || saved().contains(r#""not_account""#));
     tui.send(b"\x01g\x01g");
-    tui.wait_text("No PR panel: gh isn't logged in as the project's GitHub account");
+    tui.wait_text("No PR panel: gh isn't logged in as the project's gh account");
     let calls = std::fs::read_to_string(dir.join("gh.calls")).unwrap();
     assert!(!calls.lines().any(|l| l.contains("] api ")), "{calls}");
     tui.quit();

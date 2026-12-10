@@ -263,14 +263,18 @@ impl Client {
         }
     }
 
-    /// The client for `project`'s tracker `tracker` when it needs no account of taskman's: GitHub
-    /// Issues runs gh as the project's own GitHub account, if it names one.
+    /// The client for `project`'s tracker `tracker` when it needs no account of taskman's.
     fn unsigned(tracker: &Tracker, project: &Project) -> Option<Client> {
-        match Client::new(tracker, &project.repo, None)? {
-            Client::Github(c) => {
-                Some(Client::Github(c.with_account(project.github_account.as_deref())))
-            }
-            c => Some(c),
+        let c = Client::new(tracker, &project.repo, None)?;
+        Some(c.with_github_account(project.github_account.as_deref()))
+    }
+
+    /// The same client, running gh as the project's own GitHub account (`login`; None for gh's
+    /// active one): GitHub Issues'. The others don't run gh.
+    pub fn with_github_account(self, login: Option<&str>) -> Client {
+        match self {
+            Client::Github(c) => Client::Github(c.with_account(login)),
+            Client::Jira(_) | Client::Linear(_) | Client::Local(_) => self,
         }
     }
 

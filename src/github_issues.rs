@@ -7,7 +7,7 @@ use crate::github;
 use crate::ticket_key;
 use crate::tracker::{self, COMMENTS, Comment, Created, FetchError, Issue, LinkedPr, Listed};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A repository on a GitHub host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,10 +139,11 @@ pub fn names_issue(input: &str, repo: &Repo) -> bool {
     matches!(key_from_input(input, "X", repo), Some(Ok(_)))
 }
 
-/// How gh is run: the real one in the project folder, or, in tests, recorded output.
+/// How gh is run: the real one for the project folder, as its account (one token read for the
+/// client's calls), or, in tests, recorded output.
 #[derive(Clone)]
 enum Runner {
-    Gh(PathBuf),
+    Gh(std::sync::Arc<github::Caller>),
     #[cfg(test)]
     Replay(std::sync::Arc<std::sync::Mutex<tests::Recording>>),
 }
@@ -184,12 +185,18 @@ const OPEN: &str = "query($owner: String!, $name: String!) {
 impl GithubConfig {
     /// The client for the repository `site` names, running gh in the project folder `dir`.
     pub fn new(site: &str, dir: &Path) -> Option<Self> {
-        Some(Self { repo: Repo::parse(site)?, runner: Runner::Gh(dir.to_path_buf()), login: None })
+        let runner = Runner::Gh(std::sync::Arc::new(github::Caller::new(dir, None)));
+        Some(Self { repo: Repo::parse(site)?, runner, login: None })
     }
 
     /// The same client, run as the project's own GitHub account; None for gh's active one.
     pub fn with_account(self, login: Option<&str>) -> Self {
-        Self { login: login.map(String::from), ..self }
+        let runner = match self.runner {
+            Runner::Gh(c) => Runner::Gh(std::sync::Arc::new(github::Caller::new(c.dir(), login))),
+            #[cfg(test)]
+            r => r,
+        };
+        Self { login: login.map(String::from), runner, ..self }
     }
 
     fn query(&self, query: &str, vars: &[(&str, String)]) -> Result<Value, FetchError> {
@@ -217,7 +224,7 @@ impl GithubConfig {
         match &self.runner {
             // A safety net: unit tests never run gh, even through an App's background fetch.
             Runner::Gh(_) if cfg!(test) => Err("unit tests don't run gh".into()),
-            Runner::Gh(dir) => github::Caller::new(dir, self.login.as_deref()).run(&args),
+            Runner::Gh(caller) => caller.run(&args),
             #[cfg(test)]
             Runner::Replay(r) => r.lock().unwrap().reply(&args),
         }
@@ -270,18 +277,19 @@ impl GithubConfig {
         }
         if let Some(login) = &self.login {
             let login = crate::untrusted::line(login);
-            let pick = "or pick another GitHub account in the project's settings";
+            let pick = "pick another gh account in the project's settings";
+            let active = "(it becomes gh's active account)";
             if lower.contains("could not resolve to a repository") || lower.contains("http 404") {
                 return FetchError::Other(format!(
-                    "gh can't see {repo} on {host} as {login}: it doesn't exist, or {login} can't reach it. Log in again with gh auth login -h {host} -s repo for a private repository, {pick}"
+                    "gh can't see {repo} on {host} as {login}: it doesn't exist, or {login} can't reach it; {pick}"
                 ));
             } else if lower.contains("http 401") || lower.contains("bad credentials") {
                 return FetchError::Auth(format!(
-                    "{host} rejected gh's login as {login}; run gh auth login -h {host}, {pick}"
+                    "{host} rejected gh's login as {login}; run gh auth login -h {host} {active}, or {pick}"
                 ));
             } else if lower.contains("scope") {
                 return FetchError::Auth(format!(
-                    "{login}'s token in gh can't read {repo}'s issues; run gh auth login -h {host} -s repo"
+                    "{login}'s token in gh can't read {repo}'s issues; run gh auth login -h {host} -s repo {active}"
                 ));
             } else if lower.contains("http 403") || lower.contains("resource not accessible") {
                 return FetchError::Auth(format!("{login} can't read {repo}'s issues; {pick}"));
@@ -666,19 +674,18 @@ pub(crate) mod tests {
             let e = cfg.with_account(Some("you-work")).fetch("WEB-45", |s| s.to_string());
             e.unwrap_err()
         };
-        let pick = "or pick another GitHub account in the project's settings";
+        let pick = "pick another gh account in the project's settings";
         assert_eq!(
             fetch(Ok(include_str!("../tests/fixtures/github/no-repository.json"))),
             Other(format!(
-                "gh can't see acme/web on github.com as you-work: it doesn't exist, or you-work can't reach it. Log in again with gh auth login -h github.com -s repo for a private repository, {pick}"
+                "gh can't see acme/web on github.com as you-work: it doesn't exist, or you-work can't reach it; {pick}"
             ))
         );
         assert_eq!(
             fetch(Err("HTTP 403: Resource not accessible by integration")),
             Auth(format!("you-work can't read acme/web's issues; {pick}"))
         );
-        let logged_out =
-            "gh isn't logged in as you-work on github.com: run gh auth login --hostname github.com";
+        let logged_out = "gh has no token for you-work on github.com (not logged in, or its keyring couldn't be read): run gh auth login --hostname github.com";
         assert_eq!(fetch(Err(logged_out)), Auth(logged_out.into()));
         for e in [fetch(Err("HTTP 401: Bad credentials")), fetch(Err("needs the scope repo"))] {
             assert!(e.to_string().contains("you-work"), "{e}");
