@@ -29,7 +29,7 @@ const CHOICES_SHOWN: usize = 5;
 /// A project's own GitHub account, among those gh is logged into (`Project::github_account`).
 const GH_ACCOUNT: &str = "gh account";
 
-/// How long what gh listed is shown before Settings asks it again, when the row is focused: it
+/// How long what gh listed is shown before Settings asks it again, as focus comes to the row: it
 /// checks each account with GitHub. A failure is asked again sooner.
 const GH_ACCOUNTS_KEPT: Duration = Duration::from_secs(60);
 const GH_ACCOUNTS_FAILED_KEPT: Duration = Duration::from_secs(10);
@@ -440,7 +440,8 @@ impl App {
         // Read on every open, so a `gh repo set-default` since shows. The gh account's host comes
         // from it, else is read once the row is focused (`gh_host`), not on every move here.
         let here = (gh == github::Gh::Ready).then(|| github::default_repo(&proj.repo)).flatten();
-        if gh == github::Gh::Ready || gh == github::Gh::NoRemote {
+        // Not for NoRemote: a GitHub Enterprise host gh isn't logged into says that too.
+        if gh == github::Gh::Ready || gh == github::Gh::NotGit {
             form.gh_host = Some(gh_auth::host_from(here.as_ref().map(|r| r.host.as_str()), proj));
         }
         self.fill_gh_accounts(&mut form, p);
@@ -729,10 +730,7 @@ impl App {
             && let Some(login) = self.github_login(repo)
             && !gh_auth::is_login(&login)
         {
-            let login = untrusted::line(&login);
-            return format!(
-                "{login} isn't a GitHub login: pick the project's gh account again in its settings"
-            );
+            return gh_auth::not_a_login(&login);
         }
         gh.why().to_string()
     }
@@ -822,12 +820,13 @@ impl App {
         f.ids = ids;
         let listing = known.is_some_and(|k| k.listing);
         f.hint = match (listed, shown) {
-            (_, None) => {
-                "the PR panel, GitHub Issues and the project's sessions use it; gh's accounts are listed here".into()
-            }
+            (_, None) => "the PR panel, GitHub Issues and the project's sessions use it; \
+                 gh's accounts are listed here"
+                .into(),
             (None | Some(Err(_)), Some(h)) if listing => format!("listing gh's accounts on {h}…"),
             (None, Some(h)) => format!(
-                "the PR panel, GitHub Issues and the project's sessions use it; gh's accounts on {h} are listed here"
+                "the PR panel, GitHub Issues and the project's sessions use it; \
+                 gh's accounts on {h} are listed here"
             ),
             (Some(Err(e)), _) => e.clone(),
             (Some(Ok(a)), Some(h)) if a.is_empty() => {

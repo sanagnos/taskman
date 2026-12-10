@@ -422,7 +422,7 @@ fn token(host: &str, login: Option<&str>) -> Token {
 }
 
 /// Whether `host` is a forge other than GitHub, whose remotes gh has nothing to do with.
-fn other_forge(host: &str) -> bool {
+pub(crate) fn other_forge(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     let first = host.split('.').next().unwrap_or("");
     matches!(first, "gitlab" | "bitbucket" | "codeberg" | "gitea" | "forgejo")
@@ -463,13 +463,18 @@ fn readiness(
         let i = asked.iter().position(|(a, l)| *a == h && l == login);
         i.and_then(|i| tokens.get(i).copied()).unwrap_or(Token::No)
     };
+    let asked_for = |hosts: &[String], login: &Option<String>| {
+        login.is_some() && hosts.iter().any(|h| !other_forge(h))
+    };
     let one = |hosts: &[String], login: &Option<String>| {
         let github = github(hosts);
         let mut timed_out = false;
         for h in hosts {
             match token(h, login) {
                 Token::Yes => return Gh::Ready,
-                Token::NoGh => return if github { Gh::Missing } else { Gh::NoRemote },
+                // With an account set, gh was asked for: a GitHub Enterprise host needs it too.
+                Token::NoGh if github || asked_for(hosts, login) => return Gh::Missing,
+                Token::NoGh => return Gh::NoRemote,
                 // gh too old to take an account says so for any host: a GitHub Enterprise one
                 // looks like any other, so only a known other forge's is passed over.
                 Token::Old if !other_forge(h) => return Gh::TooOld,
@@ -487,6 +492,8 @@ fn readiness(
             _ if timed_out => Gh::Unanswered,
             (true, _) if login.is_some() => Gh::NotAccount,
             (true, _) => Gh::LoggedOut,
+            // A GitHub Enterprise host looks like any other, but setting an account asked for gh.
+            (false, _) if asked_for(hosts, login) => Gh::NotAccount,
             (false, _) => Gh::NoRemote,
         }
     };
@@ -1570,6 +1577,17 @@ mod tests {
     }
 
     #[test]
+    fn knows_other_forges_by_their_hosts() {
+        for host in ["gitlab.com", "GITLAB.acme.com", "ssh.dev.azure.com", "git.sr.ht"] {
+            assert!(other_forge(host), "{host}");
+        }
+        let github = ["gitlab-mirror.acme.com", "github.gitlab.example", "acme.ghe.com"];
+        for host in github.into_iter().chain(["git.acme.test", "sr.ht.acme.com", "github.com"]) {
+            assert!(!other_forge(host), "{host}");
+        }
+    }
+
+    #[test]
     fn asks_for_the_projects_own_account() {
         let github: &[&str] = &["github.com"];
         let folders = [
@@ -1602,6 +1620,15 @@ mod tests {
             let old = [(host, Some("you-work"), Token::Old)];
             assert_eq!(ready_as(&[(Some(&[host][..]), Some("you-work"))], &old).0, [Gh::TooOld]);
         }
+        // With an account set, gh was asked for on any host but another forge's: a GitHub
+        // Enterprise one gh has no token for, or no gh, says so rather than "no GitHub remote".
+        let ghes: &[&str] = &["git.acme.test"];
+        let none: [(&str, Option<&str>, Token); 0] = [];
+        assert_eq!(ready_as(&[(Some(ghes), Some("you-work"))], &none).0, [Gh::NotAccount]);
+        let no_gh = [("git.acme.test", Some("you-work"), Token::NoGh)];
+        assert_eq!(ready_as(&[(Some(ghes), Some("you-work"))], &no_gh).0, [Gh::Missing]);
+        assert_eq!(ready_as(&[(Some(ghes), None)], &none).0, [Gh::NoRemote]);
+        assert_eq!(ready_as(&[(Some(gitlab), Some("you-work"))], &none).0, [Gh::NoRemote]);
         // ssh.github.com is github.com to gh: one token, asked for once.
         let ssh: &[&str] = &["ssh.github.com", "github.com"];
         let (ready, asked) = ready_as(&[(Some(ssh), Some("you-work"))], &tokens);

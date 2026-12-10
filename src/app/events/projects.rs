@@ -373,7 +373,9 @@ fn a_projects_gh_account_is_one_gh_is_logged_into() {
 fn gh_accounts_stay_listed_while_gh_is_asked_again() {
     let mut app = acme_app();
     let acme = std::path::PathBuf::from("/src/acme");
-    app.github.insert(acme.clone(), crate::github::Gh::LoggedOut);
+    // No GitHub remote as far as the check could tell: a GitHub Enterprise host gh isn't logged
+    // into says that too, so its host is read as well.
+    app.github.insert(acme.clone(), crate::github::Gh::NoRemote);
     app.open_settings(crate::app::SettingsItem::Project(0), true);
     answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
     assert_eq!(settings_form(&app).gh_host, None);

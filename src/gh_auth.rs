@@ -85,8 +85,15 @@ impl Token {
     }
 }
 
-/// The host a project's gh calls go to: its remote's, as the PR panel reads it, else its GitHub
-/// Issues repository's, else github.com; as gh names it in its logins (`normalize`). Runs git.
+/// Why a saved gh account `login` isn't taken: it isn't a GitHub login (edited in by hand).
+pub fn not_a_login(login: &str) -> String {
+    let login = crate::untrusted::line(login);
+    format!("{login} isn't a GitHub login: pick the project's gh account again in its settings")
+}
+
+/// The host a project's gh calls go to: its remote's, as the PR panel reads it, unless that's
+/// another forge's (`github::other_forge`), else its GitHub Issues repository's, else github.com;
+/// as gh names it in its logins (`normalize`). Runs git.
 pub fn host_of(project: &crate::store::Project) -> String {
     let remote = crate::github::default_repo(&project.repo).map(|r| r.host);
     host_from(remote.as_deref(), project)
@@ -94,8 +101,9 @@ pub fn host_of(project: &crate::store::Project) -> String {
 
 /// `host_of`, with the remote's host (`github::default_repo`) already read.
 pub fn host_from(remote: Option<&str>, project: &crate::store::Project) -> String {
+    let remote = remote.filter(|h| !crate::github::other_forge(h)).map(String::from);
     let tracker = || project.tracker.as_ref()?.github_repo().map(|r| r.host);
-    normalize(&remote.map(String::from).or_else(tracker).unwrap_or_else(|| "github.com".into()))
+    normalize(&remote.or_else(tracker).unwrap_or_else(|| "github.com".into()))
 }
 
 /// gh, asked about its own logins: with no token from the environment to override them, and
@@ -139,11 +147,7 @@ pub fn token(host: &str, login: &str) -> Result<Token, Failed> {
     }
     // Saved by the picker, so only a hand-edited one fails, which gh would take for a flag.
     if !is_login(login) {
-        let message = format!(
-            "{} isn't a GitHub login: pick the project's gh account again in its settings",
-            crate::untrusted::line(login)
-        );
-        return Err(Failed { why: Why::LoggedOut, message });
+        return Err(Failed { why: Why::LoggedOut, message: not_a_login(login) });
     }
     let host = &normalize(host);
     let args = ["auth", "token", "--hostname", host, "--user", login];
@@ -320,6 +324,18 @@ mod tests {
         assert_eq!(normalize("ghe.com"), "ghe.com");
         assert_eq!(normalize("git.acme.test"), "git.acme.test");
         assert_eq!(normalize("github.com-work"), "github.com-work");
+    }
+
+    #[test]
+    fn a_projects_host_is_its_github_remotes() {
+        let project: crate::store::Project =
+            serde_json::from_value(serde_json::json!({ "name": "acme", "repo": "/src/acme" }))
+                .unwrap();
+        assert_eq!(host_from(Some("git.acme.test"), &project), "git.acme.test");
+        assert_eq!(host_from(Some("ssh.github.com"), &project), "github.com");
+        // Another forge's remote has no gh logins: gh's default host is asked instead.
+        assert_eq!(host_from(Some("gitlab.example.com"), &project), "github.com");
+        assert_eq!(host_from(None, &project), "github.com");
     }
 
     #[test]
