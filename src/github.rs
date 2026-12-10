@@ -421,6 +421,16 @@ fn token(host: &str, login: Option<&str>) -> Token {
     }
 }
 
+/// Whether `host` is a forge other than GitHub, whose remotes gh has nothing to do with.
+fn other_forge(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let first = host.split('.').next().unwrap_or("");
+    matches!(first, "gitlab" | "bitbucket" | "codeberg" | "gitea" | "forgejo")
+        || ["sr.ht", "dev.azure.com", "visualstudio.com"]
+            .iter()
+            .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
 /// The hosts of `folder`'s remotes; None if it isn't a git repository.
 fn folder_hosts(folder: &Path) -> Option<Vec<String>> {
     let out = git(folder, &["remote", "-v"]).ok().filter(|o| o.status.success())?;
@@ -435,11 +445,13 @@ fn readiness(
     ask: impl FnOnce(&[(String, Option<String>)]) -> Vec<Token>,
 ) -> Vec<Gh> {
     let github = |hosts: &[String]| hosts.iter().any(|h| h.contains("github"));
+    // As gh names them, so ssh.github.com and github.com ask for one token once: two reads at
+    // once could be two keyring prompts.
     let mut asked: Vec<(String, Option<String>)> = Vec::new();
     for (hosts, login) in folders.iter().filter_map(|(h, l)| Some((h.as_ref()?, l))) {
         let alias = github(hosts).then(|| "github.com".to_string());
         for h in hosts.iter().cloned().chain(alias) {
-            let key = (h, login.clone());
+            let key = (crate::gh_auth::normalize(&h), login.clone());
             if !asked.contains(&key) {
                 asked.push(key);
             }
@@ -447,7 +459,8 @@ fn readiness(
     }
     let tokens = ask(&asked);
     let token = |h: &str, login: &Option<String>| {
-        let i = asked.iter().position(|(a, l)| a == h && l == login);
+        let h = crate::gh_auth::normalize(h);
+        let i = asked.iter().position(|(a, l)| *a == h && l == login);
         i.and_then(|i| tokens.get(i).copied()).unwrap_or(Token::No)
     };
     let one = |hosts: &[String], login: &Option<String>| {
@@ -457,8 +470,9 @@ fn readiness(
             match token(h, login) {
                 Token::Yes => return Gh::Ready,
                 Token::NoGh => return if github { Gh::Missing } else { Gh::NoRemote },
-                // Not for a folder whose remotes aren't GitHub's: gh has nothing to do there.
-                Token::Old if github => return Gh::TooOld,
+                // gh too old to take an account says so for any host: a GitHub Enterprise one
+                // looks like any other, so only a known other forge's is passed over.
+                Token::Old if !other_forge(h) => return Gh::TooOld,
                 Token::Old => {}
                 Token::TimedOut => timed_out = true,
                 Token::No => {}
@@ -1583,6 +1597,16 @@ mod tests {
         let gitlab: &[&str] = &["gitlab.example.com"];
         let old = [("gitlab.example.com", Some("you-work"), Token::Old)];
         assert_eq!(ready_as(&[(Some(gitlab), Some("you-work"))], &old).0, [Gh::NoRemote]);
+        // A GitHub Enterprise host looks like any other: too old there too.
+        for host in ["git.acme.test", "acme.ghe.com"] {
+            let old = [(host, Some("you-work"), Token::Old)];
+            assert_eq!(ready_as(&[(Some(&[host][..]), Some("you-work"))], &old).0, [Gh::TooOld]);
+        }
+        // ssh.github.com is github.com to gh: one token, asked for once.
+        let ssh: &[&str] = &["ssh.github.com", "github.com"];
+        let (ready, asked) = ready_as(&[(Some(ssh), Some("you-work"))], &tokens);
+        assert_eq!(ready, [Gh::Ready]);
+        assert_eq!(asked, [("github.com".into(), Some("you-work".into()))]);
         assert!(Gh::NotAccount.saved() && Gh::TooOld.saved());
     }
 

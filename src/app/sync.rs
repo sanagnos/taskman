@@ -438,7 +438,8 @@ impl App {
                     self.toast_for(tip, Duration::from_secs(8));
                 }
                 // Saved, for the next start's first frame.
-                // Checked for another account, before the project's changed: stale.
+                // Checked for the account the project had before: stale. Keyed on the account
+                // alone, as a host taskman changes comes with a save, which checks again.
                 Msg::Gh(repo, login, _) if login != self.github_login(&repo) => {}
                 Msg::Gh(repo, _, gh) => changed |= self.gh_checked(repo, gh),
                 Msg::Keychain(k) => self.keychain_probed(k),

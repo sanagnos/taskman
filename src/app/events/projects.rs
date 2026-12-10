@@ -367,6 +367,46 @@ fn a_projects_gh_account_is_one_gh_is_logged_into() {
     assert!(!file.contains("github_account"), "{file}");
 }
 
+/// Asking gh again keeps what it said last on show, so a pick isn't cut short; a project whose
+/// remote isn't read for its PR panel reads it for the gh account only once the row is focused.
+#[test]
+fn gh_accounts_stay_listed_while_gh_is_asked_again() {
+    let mut app = acme_app();
+    let acme = std::path::PathBuf::from("/src/acme");
+    app.github.insert(acme.clone(), crate::github::Gh::LoggedOut);
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
+    answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    assert_eq!(settings_form(&app).gh_host, None);
+    assert!(hint_of(&app, "gh account").ends_with("gh's accounts are listed here"));
+    focus(&mut app, "gh account");
+    assert_eq!(settings_form(&app).gh_host.as_deref(), Some("github.com"));
+    gh_lists(&mut app, "github.com", &["you", "you-work"]);
+    // Listed a while ago: focus coming back asks again, and the list stays meanwhile.
+    app.gh_accounts.get_mut("github.com").unwrap().at = None;
+    app.on_key(key(KeyCode::Tab));
+    focus(&mut app, "gh account");
+    assert!(app.gh_accounts["github.com"].listing);
+    let choices = &settings_form(&app).field("gh account").unwrap().choices;
+    assert_eq!(choices, &["gh's active account", "you · active in gh", "you-work"]);
+    assert!(hint_of(&app, "gh account").starts_with("←/→ to pick"));
+}
+
+/// A saved gh account that isn't a GitHub login, edited in by hand, says so where the PR panel
+/// would be.
+#[test]
+fn a_gh_account_that_isnt_a_login_says_so() {
+    let mut app = acme_app();
+    let acme = std::path::PathBuf::from("/src/acme");
+    app.projects[0].github_account = Some("--you".into());
+    app.github.insert(acme.clone(), crate::github::Gh::NotAccount);
+    let why = "--you isn't a GitHub login: pick the project's gh account again in its settings";
+    assert_eq!(app.no_pr_panel(&acme), why);
+    let note = app.project_settings_form(0).note.unwrap_or_default();
+    assert!(note.contains(&format!("No PR panel: {why}")), "{note}");
+    app.projects[0].github_account = Some("you-gone".into());
+    assert_eq!(app.no_pr_panel(&acme), crate::github::Gh::NotAccount.why());
+}
+
 /// A gh that can't list its accounts says why, and keeps the project's own.
 #[test]
 fn a_gh_that_cant_list_its_accounts_says_why() {

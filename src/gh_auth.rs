@@ -85,8 +85,14 @@ impl Token {
     }
 }
 
-/// The host a project's gh calls go to, given its remote's (`github::default_repo`): that, else
-/// its GitHub Issues repository's, else github.com; as gh names it in its logins (`normalize`).
+/// The host a project's gh calls go to: its remote's, as the PR panel reads it, else its GitHub
+/// Issues repository's, else github.com; as gh names it in its logins (`normalize`). Runs git.
+pub fn host_of(project: &crate::store::Project) -> String {
+    let remote = crate::github::default_repo(&project.repo).map(|r| r.host);
+    host_from(remote.as_deref(), project)
+}
+
+/// `host_of`, with the remote's host (`github::default_repo`) already read.
 pub fn host_from(remote: Option<&str>, project: &crate::store::Project) -> String {
     let tracker = || project.tracker.as_ref()?.github_repo().map(|r| r.host);
     normalize(&remote.map(String::from).or_else(tracker).unwrap_or_else(|| "github.com".into()))
@@ -443,7 +449,10 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(128))]
 
         #[test]
-        fn lines_give_only_logins_on_the_host(text in "\\PC{0,200}", login in "[a-z0-9][a-z0-9-]{0,20}") {
+        fn lines_give_only_logins_on_the_host(
+            text in "\\PC{0,200}",
+            login in "[a-z0-9][a-z0-9-]{0,20}",
+        ) {
             for a in from_lines(&text, "github.com").unwrap_or_default() {
                 prop_assert!(is_login(&a.login));
             }
@@ -461,7 +470,10 @@ mod tests {
         /// and only the host's.
         #[test]
         fn json_gives_each_login_on_the_host_once(
-            entries in proptest::collection::vec(("\\PC{0,12}|[a-z][a-z0-9-]{0,8}", any::<bool>()), 0..6),
+            entries in proptest::collection::vec(
+                ("\\PC{0,12}|[a-z][a-z0-9-]{0,8}", any::<bool>()),
+                0..6,
+            ),
             other in "[a-z]{1,8}",
         ) {
             let list: Vec<serde_json::Value> = entries
