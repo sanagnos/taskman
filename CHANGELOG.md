@@ -2,6 +2,11 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.54 - 2026-12-10
+
+- A project can work as its own GitHub account: pick it under GitHub, **gh account**, in the project's settings, from the accounts `gh` (2.40 or newer) is logged into. The PR panel, GitHub Issues and the project's sessions then use it, whatever gh's active account is, and taskman never switches it. Sessions get the account's token from gh as they start, so `gh` in them, and `git` over HTTPS through gh's credential helper, act as that account.
+- An approved PR's mark is now `✓`, as on passing checks. The heavy `✔` it replaces is drawn two cells wide by some terminals, over the letter after it (`✔ppr` for `✔appr`).
+
 ## 0.1.53 - 2026-12-10
 
 - In the background service, `ctrl+a q` now offers `d` to detach the terminal you pressed it in, leaving taskman and its sessions running; Enter still quits. taskman says how to detach the first time a terminal attaches. In the service, desktop notifications now follow your terminal's focus, as in a tmux with `focus-events` on.
