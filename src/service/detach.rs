@@ -21,21 +21,18 @@ const PRESSER: &str = "@taskman-detach";
 /// The quit dialog's key that detaches, as taskman and tmux both name it.
 pub const KEY: char = 'd';
 
-/// A step of the detach key, as the quit dialog opens and closes, or a question for its tip.
+/// A step of the detach key, as the quit dialog opens and closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// The dialog opened: bind the key.
     Arm,
     /// The dialog closed another way: unbind it.
     Disarm,
-    /// The dialog's `d`: unbind it and detach the client that pressed it.
+    /// The dialog's `d`: detach the client that pressed it.
     Detach,
-    /// Taskman's window changed size: is a terminal attached? A new size can come with none
-    /// (a tmux.conf's hook, say), and the focus an attach brings can be read late.
-    Attached,
 }
 
-/// Told whether a step did what it's for (`Detach`: a client detached; `Attached`: one is).
+/// Told whether a step did what it's for (`Detach`: a client detached).
 pub type Done = Box<dyn FnOnce(bool) + Send>;
 
 /// Whether this taskman can detach: it runs in the service's tmux, as the pane's `TMUX` and
@@ -76,8 +73,6 @@ fn run(step: Step) -> bool {
             let presser = call(take_note(&pane)).filter(|p| !p.is_empty());
             call(detach(&pane, presser.as_deref())).is_some()
         }
-        Step::Attached => call(words(&["list-clients", "-t", &pane, "-F", "#{client_name}"]))
-            .is_some_and(|clients| !clients.is_empty()),
     }
 }
 
@@ -94,14 +89,17 @@ fn test_wait() {
 
 /// Binds `d`, after forgetting any note an earlier opening left on taskman's pane `pane`. The
 /// binding's commands run as the client that pressed the key, on the pane it was sent to: noting
-/// its name there, then sending the `d` on. `\;` keeps the `;` for the binding rather than
+/// its name there, unbinding `d` so no other terminal's can change the note (the commands running
+/// hold their own copy), then sending the `d` on. `\;` keeps the `;` for the binding rather than
 /// ending `bind-key`.
 fn arm(pane: &str) -> Vec<String> {
     let key = KEY.to_string();
-    let note = ["set-option", "-pF", PRESSER, "#{client_name}", "\\;", "send-keys", &key];
+    let note = ["set-option", "-pF", PRESSER, "#{client_name}", "\\;"];
+    let unbind = ["unbind-key", "-n", &key, "\\;", "send-keys", &key];
     let mut args = forget(pane);
     args.extend(words(&["bind-key", "-n", &key]));
     args.extend(words(&note));
+    args.extend(words(&unbind));
     args
 }
 
@@ -111,29 +109,19 @@ fn disarm(pane: &str) -> Vec<String> {
     args
 }
 
-/// Unbinds `d` and reads the note in one call, so no `d` from another terminal can change it once
-/// it's read.
+/// Reads the note the binding left on taskman's pane `pane`.
 fn take_note(pane: &str) -> Vec<String> {
-    words(&[
-        "unbind-key",
-        "-qn",
-        &KEY.to_string(),
-        ";",
-        "show-options",
-        "-pqv",
-        "-t",
-        pane,
-        PRESSER,
-    ])
+    words(&["show-options", "-pqv", "-t", pane, PRESSER])
 }
 
-/// Detaches `presser`. With no note, the `d` came before the binding was made, just as the dialog
+/// Detaches `presser`, unbinding `d` should it still be bound (the `d` came before the binding
+/// was made, say). With no note, the `d` came before the binding was made, just as the dialog
 /// opened: then tmux's guess (the client last active, which pressing the key made the presser) is
 /// what's left, and right unless another terminal was active since.
 fn detach(pane: &str, presser: Option<&str>) -> Vec<String> {
     let mut args = forget(pane);
     // `detach-client` last: it ends the commands after it.
-    args.push("detach-client".into());
+    args.extend(words(&["unbind-key", "-qn", &KEY.to_string(), ";", "detach-client"]));
     if let Some(presser) = presser {
         args.extend(words(&["-t", presser]));
     }
@@ -166,9 +154,9 @@ fn here() -> Option<(PathBuf, String)> {
 mod tests {
     use super::*;
 
-    /// While the dialog is open, `d` notes its presser and goes on to the pane; the dialog's `d`
-    /// unbinds it and reads the note at once, then detaches the client noted, or the one tmux
-    /// takes for it without a note.
+    /// While the dialog is open, `d` notes its presser, unbinds itself and goes on to the pane;
+    /// the dialog's `d` reads the note, then detaches the client noted, or the one tmux takes for
+    /// it without a note, unbinding `d` should it still be bound.
     #[test]
     fn the_steps_commands() {
         let line = |args: Vec<String>| args.join(" ");
@@ -177,18 +165,15 @@ mod tests {
             line(arm("%0")),
             format!(
                 "{forget} bind-key -n d set-option -pF @taskman-detach #{{client_name}} \\; \
-                 send-keys d"
+                 unbind-key -n d \\; send-keys d"
             )
         );
         assert_eq!(line(disarm("%0")), format!("{forget} unbind-key -qn d"));
-        assert_eq!(
-            line(take_note("%0")),
-            "unbind-key -qn d ; show-options -pqv -t %0 @taskman-detach"
-        );
+        assert_eq!(line(take_note("%0")), "show-options -pqv -t %0 @taskman-detach");
         assert_eq!(
             line(detach("%0", Some("/dev/pts/3"))),
-            format!("{forget} detach-client -t /dev/pts/3")
+            format!("{forget} unbind-key -qn d ; detach-client -t /dev/pts/3")
         );
-        assert_eq!(line(detach("%0", None)), format!("{forget} detach-client"));
+        assert_eq!(line(detach("%0", None)), format!("{forget} unbind-key -qn d ; detach-client"));
     }
 }

@@ -133,6 +133,7 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        self.say_how_to_detach();
         self.dismiss_error();
         // A key ends a drag under way; Esc is all it does.
         if self.cancel_drag(key.code == KeyCode::Esc) {

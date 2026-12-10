@@ -233,7 +233,7 @@ Setting it up:
 - **macOS:** `osascript`'s notifications come from Script Editor, so clicking one opens it; if none show, allow Script Editor's in System Settings → Notifications. `brew install terminal-notifier` shows them as its own, and taskman uses it when it's there.
 - **Linux:** `notify-send` (`libnotify-bin` on Debian and Ubuntu) and a desktop that shows notifications, which GNOME, KDE and most others do.
 - **WSL:** nothing to install. The toast comes from Windows PowerShell, which Windows lists under Settings → System → Notifications; with Do not disturb on, it goes to the notification centre without showing.
-- **tmux:** `set -g focus-events on` in `~/.tmux.conf`, so taskman knows when you've left. For the terminal's own notifications from inside tmux (over SSH, or with Terminal only), also `set -g allow-passthrough on`; taskman passes them through tmux to the terminal outside it.
+- **tmux:** `set -g focus-events on` in `~/.tmux.conf`, so taskman knows when you've left. The background service's tmux has it on already, so there notifications follow your terminal's focus too. For the terminal's own notifications from inside tmux (over SSH, or with Terminal only), also `set -g allow-passthrough on`; taskman passes them through tmux to the terminal outside it.
 
 ### Notices
 

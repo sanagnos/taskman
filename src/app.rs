@@ -194,25 +194,26 @@ impl Scroll {
     }
 }
 
-/// The quit dialog's detach steps, run on their thread (`service::detach::step`): a detach that
-/// detached nobody says how to detach instead, and a terminal found attached says how to detach
-/// (`Msg::Attached`).
+/// The quit dialog's detach steps, run on their thread (`service::detach::step`), each reporting
+/// back what `detach_reply` says of it.
 fn detach_key(tx: &sync::Sender) -> Arc<dyn Fn(Step) + Send + Sync> {
     let tx = tx.clone();
     Arc::new(move |step| {
         let tx = tx.clone();
-        let done = move |ok: bool| match step {
-            Step::Detach if !ok => {
-                let why = "Couldn't detach: press tmux's prefix, then d".to_string();
-                let _ = tx.send(Msg::Toast(Level::Warn, why));
+        let done = move |ok: bool| {
+            if let Some(msg) = detach_reply(step, ok) {
+                let _ = tx.send(msg);
             }
-            Step::Attached if ok => {
-                let _ = tx.send(Msg::Attached);
-            }
-            _ => {}
         };
         crate::service::detach::step(step, Box::new(done));
     })
+}
+
+/// What a detach step that did (`ok`) or didn't do what it's for says: only a detach that
+/// detached nobody, which says how to detach instead.
+fn detach_reply(step: Step, ok: bool) -> Option<Msg> {
+    (step == Step::Detach && !ok)
+        .then(|| Msg::Toast(Level::Warn, "Couldn't detach: press tmux's prefix, then d".into()))
 }
 
 /// How long a dialog that opened by itself ignores keys.
@@ -1123,6 +1124,20 @@ fn unsaved(path: &Path, e: &anyhow::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Only a detach that detached nobody says so, with the way out; binding and unbinding
+    /// quietly.
+    #[test]
+    fn a_detach_that_failed_says_how_to_detach() {
+        use super::{Level, Msg, Step, detach_reply};
+        let warned = detach_reply(Step::Detach, false);
+        let Some(Msg::Toast(Level::Warn, why)) = warned else { panic!("no warning") };
+        assert_eq!(why, "Couldn't detach: press tmux's prefix, then d");
+        assert!(detach_reply(Step::Detach, true).is_none());
+        for step in [Step::Arm, Step::Disarm] {
+            assert!(detach_reply(step, false).is_none() && detach_reply(step, true).is_none());
+        }
+    }
+
     use super::{quit_waits_for, take_leftover_status};
     use crate::store::{self, Saved, Ticket};
 

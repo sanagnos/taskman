@@ -1673,8 +1673,10 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         COLOURS_SLOT,
         COLOURS_AS_SENT,
         ";",
-        // On, so a terminal attaching focuses taskman's pane, which is how taskman knows one has
-        // (`App::focus_gained`): to ask its colours again, and to say how to detach.
+        // On, so taskman's pane gets the focus as a terminal attaches, on tmux 3.2 (3.3 and later
+        // give it regardless), which is how taskman knows one has (`App::focus_gained`): to ask
+        // its colours again, and to say how to detach. On any tmux it passes on the terminal's own
+        // focus changes too, which notifications go by.
         "set-option",
         "-s",
         "focus-events",
