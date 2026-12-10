@@ -391,8 +391,10 @@ pub fn run(args: &[String]) -> i32 {
             Some("uninstall") => manager.uninstall(),
             Some("status") => {
                 let code = manager.status()?;
-                // What its status can't see: a service attach here can't reach.
-                if tmux_out(&["has-session", "-t", SESSION]).is_none()
+                // What its status can't see: a service attach here can't reach. Looked for once
+                // the service's taskman runs, as attach does (`session_there`).
+                if service_taskman_holds_the_state()
+                    && !session_there()
                     && let Ok(service) = manager.found()
                     && let Some(other) = other_build(service.as_ref())
                 {
@@ -941,42 +943,13 @@ fn listening(path: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
-/// The file in the state folder the supervisor writes (its pid) once the session's start has run,
-/// and removes as it starts and as it ends. A new tmux server loads the tmux.conf as its first
-/// client connects, and only that client's commands wait for it: the supervisor's start must be
-/// that client (`supervise_with`), so nothing else of taskman's asks the service's tmux anything
-/// while a start may be under way (`session_there`).
-const READY_FILE: &str = "service-ready";
-
-fn ready_file() -> PathBuf {
-    crate::store::state_dir().join(READY_FILE)
-}
-
-/// Says the session's start has run (`READY_FILE`), or that it hasn't.
-fn mark_ready(ready: bool) {
-    if ready {
-        // Before taskman's first start has made the state folder, maybe.
-        let _ = crate::store::private_dir(&crate::store::state_dir());
-        let _ = std::fs::write(ready_file(), std::process::id().to_string());
-    } else {
-        let _ = std::fs::remove_file(ready_file());
-    }
-}
-
-/// Whether a supervisor still running said its session's start ran: one that was killed leaves the
-/// file behind, for the next to remove as it starts.
-fn said_ready() -> bool {
-    let pid = std::fs::read_to_string(ready_file()).ok().and_then(|p| p.trim().parse().ok());
-    pid.is_some_and(crate::process::alive)
-}
-
 /// Whether the service's tmux session is there. Asks tmux only once that can't make this the
-/// first client of a server the supervisor is starting: the supervisor has said its start ran
-/// (`READY_FILE`), or the service's taskman holds the state (which a supervisor waits for to be
-/// let go before it starts a server, and one from before the file has); otherwise it isn't, yet.
+/// first client of a server the supervisor is starting: a new tmux server loads the tmux.conf as
+/// its first client connects, and only that client's commands wait for it, so the supervisor's
+/// start must be that client (`supervise_with`). The service's taskman runs in the pane that start
+/// made, so once it holds the state the start has run; until then the session isn't there, yet.
 pub fn session_there() -> bool {
-    (said_ready() || service_taskman_holds_the_state())
-        && tmux_out(&["has-session", "-t", SESSION]).is_some()
+    service_taskman_holds_the_state() && tmux_out(&["has-session", "-t", SESSION]).is_some()
 }
 
 /// The `TMUX_TMPDIR` that puts the service's socket at `socket`: two folders up.
@@ -1055,9 +1028,9 @@ struct Server {
     all_read: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
-/// Has what the tmux server wrote last reach the journal before the supervisor's own last words,
-/// as the supervisor ends however it ends: once the server has ended, a wait of half a second at
-/// most for the rest of its stderr, which ends as the server does.
+/// Has what the tmux server wrote last reach the journal before the error the supervisor ends with,
+/// as a failed start returns: once the server has ended, a wait of half a second at most for the
+/// rest of its stderr, which ends as the server does.
 struct Words(std::sync::Arc<Server>);
 
 impl Drop for Words {
@@ -1598,8 +1571,6 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     let login = std::env::var("PATH").unwrap_or_default();
     let path = merged_path(recorded.as_deref().unwrap_or(""), &login);
 
-    // Nothing asks the server tmux is about to start anything until its start has run.
-    mark_ready(false);
     // What a supervisor that was killed left: its tmux server, or its taskman still quitting after
     // systemd killed the server. Either would hold the state folder.
     let leftover = stop_leftover();
@@ -1640,8 +1611,9 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
     if listening(&socket) {
         let at = crate::resume::quote(&socket.display().to_string());
         return Err(format!(
-            "a tmux server on {at}, the service's socket, didn't stop, and the service's would \
-             join it: stop it with: tmux -S {at} kill-server"
+            "something on {at}, the service's socket, takes connections and didn't stop, and \
+             the service's tmux would join it: end the process listening there, or stop it with: \
+             tmux -S {at} kill-server"
         ));
     }
     let server = std::sync::Arc::new(start_server(&path)?);
@@ -1747,9 +1719,9 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         return Err(format!("{}{ended}", didnt_start(&out.stdout, &out.stderr)));
     };
     // A server another started on the socket since the check above: the session started there
-    // goes, so no taskman runs on unsupervised.
+    // goes, so no taskman runs on unsupervised. (The options the start set there stay.)
     if started_on != server.pid {
-        let _ = tmux_out(&["kill-session", "-t", SESSION]);
+        let _ = tmux_out(&["kill-session", "-t", &format!("={SESSION}")]);
         end_server(&server);
         return Err(format!(
             "taskman started in another tmux server (pid {started_on}) on the service's socket, \
@@ -1761,7 +1733,6 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         end_server(&server);
         return Err(format!("tmux gave a pid that names no process: {pid}"));
     }
-    mark_ready(true);
     let taskman = Watched::new(pid);
     // Its own, for the signals: `taskman` goes to the thread that watches it.
     let asked = Watched::new(pid);
@@ -1820,7 +1791,6 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         }
     }
     let stopping = stopping.is_some();
-    mark_ready(false);
     // Cut off, the record and then the server first: the manager's 45s may be nearly up, and an
     // attached client reads the record as the server ends. The record waits a second at most: a
     // state folder that hangs may be why taskman didn't quit, and the server must end regardless.

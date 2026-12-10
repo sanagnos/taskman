@@ -651,6 +651,56 @@ pub fn highlighted(screen: &vt100::Screen) -> String {
     lines.join("\n")
 }
 
+/// Shell functions for a fake service manager: `serve` starts a stand-in for the service's
+/// taskman, as taskman tells it (a process started with `--service-pane` that holds the state
+/// folder's lock, its pid written in it), and returns once it holds it; `unserve` ends it. The
+/// stand-in lives while `fake/serving` is there, 30 seconds at most. None starts while another
+/// process holds the lock (the supervisor waits for it), nor while `fake/no-serve` is there.
+pub fn fake_service_taskman(fake: &Path, state: &Path) -> String {
+    let hold = "open(my $f, \"+>>\", \"lock\") or die; flock($f, 2) or die; truncate($f, 0); \
+                select((select($f), $| = 1)[0]); print $f $$; \
+                for (1..600) { last unless -e $ARGV[0]; select(undef, undef, undef, 0.05) }";
+    r#"
+unserve() {
+  rm -f 'FAKE/serving'
+  p=$(cat 'FAKE/serving-pid' 2>/dev/null) || return 0
+  n=0; while kill -0 "$p" 2>/dev/null && [ $n -lt 250 ]; do sleep 0.02; n=$((n+1)); done
+  rm -f 'FAKE/serving-pid'
+}
+serve() {
+  unserve
+  [ -e 'FAKE/no-serve' ] && return 0
+  mkdir -p 'STATE'
+  flock -n -s 'STATE/lock' true || return 0
+  touch 'FAKE/serving'
+  (cd 'STATE' && exec perl -e 'HOLD' 'FAKE/serving' --service-pane) </dev/null >/dev/null 2>&1 &
+  echo $! > 'FAKE/serving-pid'
+  n=0; until [ "$(cat 'STATE/lock' 2>/dev/null)" = $! ] || [ $n -ge 250 ]; do
+    sleep 0.02; n=$((n+1))
+  done
+}
+"#
+    .replace("FAKE", &fake.display().to_string())
+    .replace("STATE", &state.display().to_string())
+    .replace("HOLD", hold)
+}
+
+/// Ends the stand-in for the service's taskman that `fake_service_taskman`'s `serve` started in
+/// `fake`, if it runs, and waits for it to be gone.
+pub fn unserve(fake: &Path) {
+    let _ = std::fs::remove_file(fake.join("serving"));
+    if let Ok(pid) = std::fs::read_to_string(fake.join("serving-pid"))
+        && let Ok(pid) = pid.trim().parse::<i32>()
+    {
+        let until = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = std::fs::remove_file(fake.join("serving-pid"));
+}
+
 /// Writes executable `dir/name` with `text`, through a child process: a process another test
 /// starts meanwhile would inherit a file this one had open to write, and running the script
 /// would then fail ("Text file busy"), as for `cp` in tests/uninstall.rs.

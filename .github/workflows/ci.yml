@@ -82,8 +82,8 @@ jobs:
 
   # The supervisor's tests (tests/service.rs) on the oldest tmux the service runs on: Ubuntu 22.04's
   # is 3.2a, whose foreground server (`tmux -D`) differs from later ones (it goes on running without
-  # a word when it can't make its socket, which a test drives). The test job covers the tmux of ubuntu-24.04 (3.4) and
-  # Homebrew's on macOS (the latest).
+  # a word when it can't make its socket, which a test drives). The test job covers the tmux of
+  # ubuntu-24.04 (3.4) and Homebrew's on macOS (the latest).
   service-old-tmux:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -107,7 +107,9 @@ jobs:
       - run: cargo nextest run --locked --profile ci --test service
       - name: Report
         if: ${{ !cancelled() && hashFiles('target/nextest/ci/junit.xml') != '' }}
-        run: python3 -I scripts/ci-junit-report.py target/nextest/ci/junit.xml "ubuntu-22.04, tmux 3.2"
+        run: |
+          python3 -I scripts/ci-junit-report.py target/nextest/ci/junit.xml \
+            "ubuntu-22.04, tmux 3.2"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

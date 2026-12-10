@@ -17,8 +17,9 @@ const LABEL: &str = "io.github.sanagnos.taskman";
 /// A fake launchd in `dir/ld`: `nogui` for nobody logged in at the Mac, `loaded` while the agent
 /// is, `refuse` for a bootstrap that fails (the agent turned off in Login Items), `start-stops`
 /// for a supervisor that gives up as it starts and `never-starts` for an agent launchd loads but
-/// doesn't start. Loading starts the service: its tmux session is
-/// there (`session`). Every call goes to `dir/calls`, a line each. Returns the agent's file.
+/// doesn't start. Loading starts the service: its tmux session is there (`session`), and a
+/// stand-in for its taskman holds the state (`fake_service_taskman`). Every call goes to
+/// `dir/calls`, a line each. Returns the agent's file.
 fn fake_launchd(dir: &Path) -> PathBuf {
     let ld = dir.join("ld");
     let bin = dir.join("bin");
@@ -26,6 +27,7 @@ fn fake_launchd(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(&bin).unwrap();
     let calls = dir.join("calls");
     let stopped = dir.join("state/taskman/service-stopped");
+    let serving = common::fake_service_taskman(&dir.join("ld"), &dir.join("state/taskman"));
     let (ld, calls, stopped) = (ld.display(), calls.display(), stopped.display());
     script(
         &bin,
@@ -33,6 +35,7 @@ fn fake_launchd(dir: &Path) -> PathBuf {
         &format!(
             r#"#!/bin/sh
 echo "launchctl $*" >> '{calls}'
+{serving}
 gui() {{
   if [ -e '{ld}/nogui' ]; then
     echo "Could not find domain for port identifier: 0x0" >&2; exit 113
@@ -55,12 +58,12 @@ case "$1 $2" in
       mkdir -p "$(dirname '{stopped}')"
       printf 'gave-up\nit was started 5 times in 10 minutes\n' > '{stopped}'
     else
-      touch '{ld}/session'
+      touch '{ld}/session'; serve
     fi ;;
   "bootout gui/"*)
     gui
     [ -e '{ld}/loaded' ] || {{ echo "Boot-out failed: 3: No such process" >&2; exit 3; }}
-    rm -f '{ld}/loaded' '{ld}/session' ;;
+    rm -f '{ld}/loaded' '{ld}/session'; unserve ;;
   *) echo "Unrecognized subcommand: $1" >&2; exit 64 ;;
 esac
 "#
@@ -73,19 +76,23 @@ esac
             r#"#!/bin/sh
 [ "$*" = -V ] && {{ echo 'tmux 3.4'; exit 0; }}
 echo "tmux $*" >> '{calls}'
+{serving}
 case "$*" in
   "-S "*" has-session -t taskman"|"-S "*" list-sessions") [ -e '{ld}/session' ] ;;
-  "-S "*" kill-server") rm -f '{ld}/session' ;;
+  "-S "*" kill-server") rm -f '{ld}/session'; unserve ;;
   "-N -S "*" attach-session -t taskman") echo "attached" ;;
   *) exit 1 ;;
 esac
 "#
         ),
     );
-    // A running service's supervisor has said its start ran (init's pid stands in for its own).
-    std::fs::create_dir_all(dir.join("state/taskman")).unwrap();
-    std::fs::write(dir.join("state/taskman/service-ready"), "1").unwrap();
     agent_file(dir)
+}
+
+/// The service's taskman and its tmux session gone, the agent still loaded.
+fn ended(dir: &Path) {
+    std::fs::remove_file(dir.join("ld/session")).unwrap();
+    common::unserve(&dir.join("ld"));
 }
 
 fn agent_file(dir: &Path) -> PathBuf {
@@ -210,7 +217,7 @@ fn says_when_its_program_is_gone() {
     assert_eq!(stdout(&out).lines().next(), Some("running"));
     assert!(stdout(&out).contains("so it won't start again once it stops:"), "{}", stdout(&out));
     assert!(attach(&dir).status.success());
-    std::fs::remove_file(dir.join("ld/session")).unwrap();
+    ended(&dir);
     let out = service(&dir, &["status"]);
     assert_eq!(out.status.code(), Some(3));
     let said = stdout(&out);
@@ -272,7 +279,7 @@ fn a_reinstall_loads_the_agent_again_unless_it_runs() {
     assert!(stdout(&out).contains("Installed again."), "{}", stdout(&out));
     assert_eq!(acts(&dir), Vec::<String>::new());
     // Loaded with nothing running, after a quit: loaded again, so launchd reads the new file.
-    std::fs::remove_file(dir.join("ld/session")).unwrap();
+    ended(&dir);
     std::fs::write(state_file(&dir, "service-stopped"), "quit\n").unwrap();
     let out = service(&dir, &["install"]);
     assert!(stdout(&out).contains("Installed: "), "{}", stdout(&out));
@@ -314,7 +321,7 @@ fn status_says_what_launchd_and_the_supervisor_say() {
     assert!(said.contains("PATH: recorded when you installed"), "{said}");
 
     // Stopped, as the supervisor's record says.
-    std::fs::remove_file(dir.join("ld/session")).unwrap();
+    ended(&dir);
     let record = state_file(&dir, "service-stopped");
     for (text, line) in [
         ("quit\n", "stopped: taskman was quit; taskman attach starts it again"),
@@ -419,7 +426,7 @@ fn attach_attaches_to_the_running_service() {
 fn attach_loads_a_stopped_service_again_forgetting_its_starts() {
     let dir = scratch_dir("launchd-attach-stopped");
     installed(&dir);
-    std::fs::remove_file(dir.join("ld/session")).unwrap();
+    ended(&dir);
     let why = "it was started 5 times in 10 minutes, so taskman stopped starting it";
     std::fs::write(state_file(&dir, "service-stopped"), format!("gave-up\n{why}\n")).unwrap();
     std::fs::write(state_file(&dir, "service-starts"), "1\n2\n3\n4\n5\n").unwrap();
@@ -444,7 +451,7 @@ fn attach_loads_a_stopped_service_again_forgetting_its_starts() {
 fn attach_says_when_the_service_stops_as_it_starts() {
     let dir = scratch_dir("launchd-attach-stops");
     installed(&dir);
-    std::fs::remove_file(dir.join("ld/session")).unwrap();
+    ended(&dir);
     std::fs::write(state_file(&dir, "service-stopped"), "quit\n").unwrap();
     std::fs::write(dir.join("ld/start-stops"), "").unwrap();
     let out = attach(&dir);
@@ -499,7 +506,7 @@ fn inside_the_service_is_told_by_the_supervisors_variable() {
 fn the_supervisor_gives_up_after_five_starts_however_early_they_fail() {
     let dir = scratch_dir("launchd-starts");
     installed(&dir);
-    std::fs::remove_file(dir.join("ld/session")).unwrap();
+    ended(&dir);
     let run = || launchd(&dir).args(["service", "run", "--no-such-option"]).output().unwrap();
     for start in 1..=5 {
         let out = run();
@@ -523,7 +530,7 @@ fn the_supervisor_gives_up_after_five_starts_however_early_they_fail() {
 fn going_through_the_login_shell_counts_a_start_once() {
     let dir = scratch_dir("launchd-login-shell");
     installed(&dir);
-    std::fs::remove_file(dir.join("ld/session")).unwrap();
+    ended(&dir);
     // As the agent runs it: through the login shell, which runs it again, counted.
     let run = || {
         let args = ["service", "run", "--login-shell", "/bin/sh", "--no-such-option"];
