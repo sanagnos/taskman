@@ -1,0 +1,1 @@
+- When the background service's tmux can't start, its own reason for it reaches the journal on a busy machine too, where it was sometimes lost.

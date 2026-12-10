@@ -1752,6 +1752,10 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         std::thread::sleep(Duration::from_millis(20));
     };
     let Some((pid, started_on)) = started(&out.stdout) else {
+        // A server failing as its client did (`error connecting`) ends by itself in a moment,
+        // saying why; under load the client can fail first, and a signal before tmux has set up
+        // its handlers would end it unheard.
+        server.ends_within(Duration::from_millis(500));
         // The server ending part-way (`lost server`, say): how, too.
         let ended = server.status().map(|s| format!(" ({})", ended_how(s))).unwrap_or_default();
         end_server(&server);
