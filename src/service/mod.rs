@@ -12,6 +12,7 @@ use std::time::Duration;
 
 mod launchd;
 mod systemd;
+mod tokens;
 
 /// `taskman service`'s usage, with what `manager` says of where and when the service runs.
 fn usage(manager: &dyn Manager) -> String {
@@ -208,6 +209,12 @@ trait Manager {
     /// Whether the supervisor counts its own starts, and gives up after too many, as the manager
     /// doesn't (`Starts`).
     fn limits_starts(&self) -> bool;
+    /// The file install wrote (unit or agent), found by reading files only, never by asking the
+    /// manager, which may be slow to answer: for the shell it records (`service_shell`).
+    fn written(&self) -> Option<PathBuf>;
+    /// The PATH the manager starts the service's login shell with, as it is after a reboot:
+    /// install checks the tokens from it (`tokens::warn`).
+    fn login_path(&self) -> &'static str;
 }
 
 /// taskman's service as attach found it.
@@ -376,7 +383,11 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         match command {
-            Some("install") => manager.install(),
+            Some("install") => manager.install().inspect(|&code| {
+                if code == 0 {
+                    tokens::warn();
+                }
+            }),
             Some("uninstall") => manager.uninstall(),
             Some("status") => {
                 let code = manager.status()?;
@@ -529,6 +540,33 @@ fn login_shell(shell: &Path) -> &str {
         Some(s) if posix && s.starts_with('/') && s.chars().all(plain) => s,
         _ => "/bin/sh",
     }
+}
+
+/// The shell the service starts taskman through: the one its unit or agent records, which install
+/// wrote (a `chsh` since changes nothing until install runs again); else, when that can't be read,
+/// the one install would write now, from passwd (`/bin/sh` without even that).
+pub fn service_shell() -> String {
+    let recorded = manager().written().and_then(|f| std::fs::read_to_string(f).ok());
+    recorded.as_deref().and_then(recorded_shell).unwrap_or_else(|| {
+        login_shell(&User::me().map(|u| u.shell).unwrap_or_default()).to_string()
+    })
+}
+
+/// The shell in a unit's `ExecStart=` (`systemd::unit_text`), or after `LOGIN_FLAG` in an agent's
+/// arguments (`launchd::plist_text`): only one `login_shell` would write, which needs no
+/// unquoting. Anything else, as from a unit edited by hand, is None.
+fn recorded_shell(text: &str) -> Option<String> {
+    let unit = text.lines().find_map(|l| l.strip_prefix("ExecStart="));
+    let shell = match unit {
+        Some(start) => start.split_whitespace().next()?,
+        None => {
+            let flag = format!("<string>{LOGIN_FLAG}</string>");
+            let after = &text[text.find(&flag)? + flag.len()..];
+            let after = &after[after.find("<string>")? + "<string>".len()..];
+            &after[..after.find("</string>")?]
+        }
+    };
+    (login_shell(Path::new(shell)) == shell).then(|| shell.to_string())
 }
 
 /// Characters a shell word and a unit's word take as they are.
@@ -1892,6 +1930,23 @@ impl Stop {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn reads_the_shell_install_recorded() {
+        let unit =
+            "[Service]\nType=simple\nExecStart=/usr/bin/zsh -l -c \"exec taskman service run\"\n";
+        assert_eq!(recorded_shell(unit).as_deref(), Some("/usr/bin/zsh"));
+        let plist = "\t<array>\n\t\t<string>/opt/homebrew/bin/taskman</string>\n\t\t<string>service\
+                     </string>\n\t\t<string>run</string>\n\t\t<string>--login-shell</string>\n\t\t\
+                     <string>/bin/bash</string>\n\t</array>";
+        assert_eq!(recorded_shell(plist).as_deref(), Some("/bin/bash"));
+        assert_eq!(recorded_shell("ExecStart=taskman service run"), None, "not a path");
+        assert_eq!(recorded_shell("ExecStart=/usr/bin/env bash -l -c x"), None, "not a shell");
+        assert_eq!(recorded_shell("ExecStart=/usr/bin/fish -l -c x"), None, "never written");
+        assert_eq!(recorded_shell("<string>--login-shell</string>"), None);
+        assert_eq!(recorded_shell(""), None);
+    }
+
     #[test]
     fn path_merge() {
         assert_eq!(

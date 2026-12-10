@@ -9,8 +9,9 @@ use super::sync::Msg;
 use super::{App, Field, Form, FormKind, Mode};
 use crate::store::Cli;
 use crate::{keys, limits, notify, spend, store, theme};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::time::Duration;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 /// One row of the Settings list.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -316,10 +317,72 @@ impl App {
         }
     }
 
-    /// Takes what the terminal said about its colours, at start.
+    /// Takes what the terminal said about its colours, at start or since (`end_input`).
     pub fn set_probe(&mut self, probe: theme::Probe) {
         self.probe = probe;
         self.apply_theme();
+    }
+
+    /// The focus came back: in tmux, perhaps a client attaching (`maybe_attached`).
+    pub fn focus_gained(&mut self, now: Instant) {
+        self.focused = Some(true);
+        self.maybe_attached(now);
+    }
+
+    /// The terminal's size changed: in tmux, perhaps a client attaching (`maybe_attached`).
+    pub fn resized(&mut self, now: Instant) {
+        self.maybe_attached(now);
+    }
+
+    /// In tmux, a client attaching gives the pane the focus and, unless it's the same size, a new
+    /// size; tmux answers the colour queries with its terminal's from about 50 ms later, so ask
+    /// again until it does. Both, as crossterm reads the focus report that comes with a resize
+    /// only with the next input, which the answer is.
+    fn maybe_attached(&mut self, now: Instant) {
+        if self.in_tmux {
+            self.asking_again = Some(theme::Again::new(now));
+        }
+    }
+
+    /// Asks for the colours on the next pass if it's time (`maybe_attached`).
+    pub(crate) fn ask_colours_again(&mut self, now: Instant) {
+        if self.asking_again.as_mut().is_some_and(|a| a.take_due(now)) {
+            self.ask_colours = true;
+        }
+    }
+
+    /// Puts `ev`, read from the terminal, in `out` as input, unless it's part of a colour reply
+    /// (`theme::Catch`). In tmux only, and there whenever one comes: tmux may answer late, and
+    /// crossterm may read an answer only with later input, past any time a query could allow.
+    pub fn take_input(&mut self, ev: Event, out: &mut Vec<Event>) {
+        if !self.in_tmux {
+            out.push(ev);
+            return;
+        }
+        let Some(replies) = self.catch.push(ev, out) else { return };
+        if replies.bg.is_some()
+            && let Some(again) = &mut self.asking_again
+        {
+            again.answered();
+        }
+        self.replied.fg = replies.fg.or(self.replied.fg);
+        self.replied.bg = replies.bg.or(self.replied.bg);
+    }
+
+    /// The end of what the terminal had to read: what `take_input` held is input after all, and
+    /// the colours it took apply, both at once, so no session is told a new one with an old one.
+    pub fn end_input(&mut self, out: &mut Vec<Event>) {
+        self.catch.flush(out);
+        let replied = std::mem::take(&mut self.replied);
+        let probe = theme::Probe {
+            fg: replied.fg.or(self.probe.fg),
+            bg: replied.bg.or(self.probe.bg),
+            ..self.probe
+        };
+        if probe != self.probe {
+            self.set_probe(probe);
+            self.dirty.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The theme from the setting and the terminal, drawn from the next frame on; running

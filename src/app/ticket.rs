@@ -641,7 +641,8 @@ fn short_reason(error: &str) -> String {
     };
     let clauses = || line.match_indices("; ").map(|(at, _)| at);
     let clause_end = clauses().find(|&at| !fix(at));
-    let cuts = [store::NOT_IN_THE_SHELL, " (", ". "].map(|p| line.find(p));
+    let cuts =
+        [store::NOT_IN_THE_SHELL, store::NOT_IN_THE_SERVICE, " (", ". "].map(|p| line.find(p));
     let trusted = line.find(NOT_TRUSTED).map(|at| at + NOT_TRUSTED.len());
     let cut = cuts.into_iter().flatten().chain(clause_end).chain(trusted).min();
     let clause = line[..cut.unwrap_or(line.len())].trim_end_matches(['.', ':']);
@@ -891,6 +892,12 @@ mod tests {
             (
                 "JIRA_API_TOKEN isn't set in the shell taskman started from: add export \
                  JIRA_API_TOKEN=… to ~/.zshrc, then open a new terminal and start taskman there",
+                "JIRA_API_TOKEN isn't set",
+            ),
+            (
+                "JIRA_API_TOKEN isn't set in taskman's background service: add export \
+                 JIRA_API_TOKEN=… to ~/.profile, which the service reads as it starts through \
+                 sh, then quit taskman and run taskman attach",
                 "JIRA_API_TOKEN isn't set",
             ),
             ("the token command failed: locked; see the guide", "the token command failed: locked"),

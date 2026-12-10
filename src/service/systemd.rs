@@ -80,6 +80,16 @@ impl Manager for Systemd {
     fn limits_starts(&self) -> bool {
         false
     }
+
+    fn written(&self) -> Option<PathBuf> {
+        usual_unit()
+    }
+
+    fn login_path(&self) -> &'static str {
+        // The least systemd gives a user's services: distributions and environment.d add to it,
+        // which only makes the check warn where it needn't.
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
+    }
 }
 
 /// taskman's unit, as attach found it.
@@ -1231,6 +1241,8 @@ mod tests {
             let word = line.strip_prefix("ExecStart=/bin/bash -l -c ").unwrap();
             let command = systemd_unquote(word);
             let words = command.strip_prefix("exec ").unwrap();
+            // What an error in the service reads back as the shell it runs.
+            prop_assert_eq!(super::super::recorded_shell(&text), Some("/bin/bash".to_string()));
             prop_assert_eq!(
                 sh_words(words),
                 [exe, "service".into(), "run".into(), "--path".into(), path]

@@ -1,8 +1,11 @@
 //! The terminal's colours and the ones taskman draws with. At start taskman asks the terminal for
 //! its foreground and background (OSC 10 and 11), else reads COLORFGBG, else takes it to be dark;
-//! the `theme` setting can say light or dark instead. The selection, hints, yellow and cyan text
-//! are chosen against that background, and sessions asking for the colours are told the same ones.
+//! in tmux it asks again when the focus comes back or the size changes, as a client attaching
+//! gives (`Again`, `Catch`). The `theme` setting can say light or dark instead. The selection,
+//! hints, yellow and cyan text are chosen against that background, and sessions asking for the
+//! colours are told the same ones.
 
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::style::Color;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::Cell;
@@ -351,6 +354,158 @@ pub fn ask(fd: RawFd) -> Probe {
     probe
 }
 
+/// The colour queries asked again once taskman runs. Without the device attributes: crossterm
+/// keeps that reply queued, unread, for good.
+pub const QUERY_AGAIN: &[u8] = b"\x1b]10;?\x07\x1b]11;?\x07";
+
+/// When to ask again after a client may have attached to tmux (`App::maybe_attached`): tmux
+/// learns the client's colours about 50 ms after it attaches, and doesn't answer until then.
+const ASK_AGAIN: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+];
+
+/// When to ask tmux for the colours again after a client may have attached, until it says the
+/// background. It only says when to ask: `Catch` takes the replies whenever they come.
+#[derive(Debug)]
+pub struct Again {
+    since: Instant,
+    sent: usize,
+    answered: bool,
+}
+
+impl Again {
+    pub fn new(now: Instant) -> Self {
+        Again { since: now, sent: 0, answered: false }
+    }
+
+    /// How long until the next query is due; None when there's none left to send.
+    pub fn next_in(&self, now: Instant) -> Option<Duration> {
+        let after = ASK_AGAIN.get(self.sent).filter(|_| !self.answered)?;
+        Some((self.since + *after).saturating_duration_since(now))
+    }
+
+    /// Whether a query is due at `now`, counting it as sent if so.
+    pub fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.next_in(now) == Some(Duration::ZERO);
+        if due {
+            self.sent += 1;
+        }
+        due
+    }
+
+    /// The background came back: no more queries.
+    pub fn answered(&mut self) {
+        self.answered = true;
+    }
+}
+
+/// Picks the terminal's colour replies out of crossterm's events. crossterm has no event for them:
+/// it reads `ESC ] 11;rgb:…` as Alt+], one key a character, then Ctrl+G (BEL) or Alt+\ (ST). Keys
+/// that could start a reply are held until they make one or can't; everything else, held keys
+/// included, is handed back in order, so no key is lost.
+#[derive(Debug, Default)]
+pub struct Catch {
+    held: Vec<Event>,
+    text: Vec<u8>,
+}
+
+impl Catch {
+    /// Takes `ev`, putting what's input into `out`. The replies when `ev` ends one.
+    pub fn push(&mut self, ev: Event, out: &mut Vec<Event>) -> Option<Replies> {
+        let Some(bytes) = reply_bytes(&ev) else {
+            self.flush(out);
+            out.push(ev);
+            return None;
+        };
+        self.text.extend_from_slice(bytes.as_bytes());
+        if !could_be_reply(&self.text) {
+            // What's held is input, and `ev` may start a reply of its own.
+            self.text.truncate(self.text.len() - bytes.len());
+            self.flush(out);
+            if could_be_reply(bytes.as_bytes()) {
+                self.text.extend_from_slice(bytes.as_bytes());
+                self.held.push(ev);
+            } else {
+                out.push(ev);
+            }
+            return None;
+        }
+        self.held.push(ev);
+        if !(self.text.ends_with(b"\x07") || self.text.ends_with(b"\x1b\\")) {
+            return None;
+        }
+        let replies = parse_replies(&self.text);
+        if replies.fg.is_none() && replies.bg.is_none() {
+            self.flush(out);
+            return None;
+        }
+        self.held.clear();
+        self.text.clear();
+        Some(replies)
+    }
+
+    /// Hands back what's held, at the end of a read: a terminal writes a reply whole.
+    pub fn flush(&mut self, out: &mut Vec<Event>) {
+        out.append(&mut self.held);
+        self.text.clear();
+    }
+}
+
+/// What `ev` is in a reply's bytes as crossterm read them, if it can be part of one.
+fn reply_bytes(ev: &Event) -> Option<String> {
+    let Event::Key(k) = ev else { return None };
+    if k.kind != KeyEventKind::Press {
+        return None;
+    }
+    match (k.code, k.modifiers) {
+        (KeyCode::Char(']'), KeyModifiers::ALT) => Some("\x1b]".into()),
+        (KeyCode::Char('\\'), KeyModifiers::ALT) => Some("\x1b\\".into()),
+        (KeyCode::Char('g'), KeyModifiers::CONTROL) => Some("\x07".into()),
+        (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) if c.is_ascii_graphic() => {
+            Some(c.into())
+        }
+        _ => None,
+    }
+}
+
+/// Whether `text` starts an OSC 10 or 11 reply with a colour, as `parse_colour` reads it, or is
+/// one: `ESC ] 11;rgb:ffff/ffff/ffff`, ended by BEL or ST.
+fn could_be_reply(text: &[u8]) -> bool {
+    let Some(body) = text.strip_prefix(b"\x1b]") else { return false };
+    let body = body.strip_suffix(b"\x07").or_else(|| body.strip_suffix(b"\x1b\\")).unwrap_or(body);
+    let (head, spec) = body.split_at(body.len().min(3));
+    let (kind, digits) = match spec.iter().position(|&b| b == b':') {
+        Some(colon) => spec.split_at(colon + 1),
+        None => (spec, &b""[..]),
+    };
+    (b"10;".starts_with(head) || b"11;".starts_with(head))
+        && (b"rgb:".starts_with(kind) || b"rgba:".starts_with(kind))
+        && digits.iter().all(|b| b.is_ascii_hexdigit() || *b == b'/')
+        && text.len() <= 64
+}
+
+/// `text` as crossterm reads it from the terminal (`Catch`): keys, one a character.
+#[cfg(test)]
+pub fn as_crossterm_reads(text: &str) -> Vec<Event> {
+    use crossterm::event::KeyEvent;
+    let mut out = Vec::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        let (code, mods) = match c {
+            '\x1b' => (KeyCode::Char(chars.next().unwrap()), KeyModifiers::ALT),
+            '\x07' => (KeyCode::Char('g'), KeyModifiers::CONTROL),
+            '\r' => (KeyCode::Enter, KeyModifiers::NONE),
+            c if c.is_ascii_uppercase() => (KeyCode::Char(c), KeyModifiers::SHIFT),
+            c => (KeyCode::Char(c), KeyModifiers::NONE),
+        };
+        out.push(Event::Key(KeyEvent::new(code, mods)));
+    }
+    out
+}
+
 thread_local! {
     /// The theme drawing uses, set by `ui::draw` from the App's: drawing helpers far from the App
     /// need it. Per thread, so tests drawing other themes side by side keep their own.
@@ -393,6 +548,101 @@ mod tests {
         assert_eq!(parse_colour(b"rgb:/0/0"), None);
         assert_eq!(parse_colour(b"#ffffff"), None);
         assert_eq!(parse_colour(b"rgb:8/80/800"), Some([0x88, 0x80, 0x80]));
+    }
+
+    const LIGHT_REPLY: &str = "\x1b]10;rgb:0000/0000/0000\x07\x1b]11;rgb:fafa/f0f0/e6e6\x07";
+
+    /// What `Catch` hands back as input from `text`, read in one go, and the replies it took.
+    fn catch(text: &str) -> (Vec<Event>, Vec<Replies>) {
+        let (mut c, mut out, mut replies) = (Catch::default(), Vec::new(), Vec::new());
+        for ev in as_crossterm_reads(text) {
+            replies.extend(c.push(ev, &mut out));
+        }
+        c.flush(&mut out);
+        (out, replies)
+    }
+
+    #[test]
+    fn the_replies_are_taken_out_of_the_keys_and_the_keys_kept_in_order() {
+        let (out, replies) = catch(&format!("ab{LIGHT_REPLY}c\x07\r"));
+        assert_eq!(out, as_crossterm_reads("abc\x07\r"));
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0].fg, Some([0; 3]));
+        assert_eq!(replies[1].bg, Some([0xfa, 0xf0, 0xe6]));
+        // Ended by ST, as some terminals do whatever the query's end.
+        let (out, replies) = catch("\x1b]11;rgb:ff/ff/ff\x1b\\x");
+        assert_eq!((out, replies[0].bg), (as_crossterm_reads("x"), Some(WHITE)));
+    }
+
+    #[test]
+    fn keys_that_only_look_like_a_reply_are_input() {
+        for typed in [
+            "\x1b]",                  // Alt+] on its own, the read's last key
+            "\x1b]\x1b]",             // twice
+            "\x1b]1x",                // then something else
+            "\x1b]12;rgb:0/0/0\x07",  // the cursor's colour, not asked for
+            "\x1b]11;rgb:zz/0/0\x07", // not a colour
+            "\x1b]11;?\x07",          // a query, not a reply
+            "\x1b]11;\x1b\\",         // nothing in it
+        ] {
+            assert_eq!(catch(typed), (as_crossterm_reads(typed), vec![]), "{typed:?}");
+        }
+        // A key no reply has, between: what was held goes first.
+        let mut c = Catch::default();
+        let mut out = Vec::new();
+        let mut keys = as_crossterm_reads("\x1b]1");
+        keys.push(Event::FocusGained);
+        for ev in keys.clone() {
+            assert_eq!(c.push(ev, &mut out), None);
+        }
+        assert_eq!(out, keys);
+        // A reply right after Alt+] typed.
+        let (out, replies) = catch(&format!("\x1b]{LIGHT_REPLY}"));
+        assert_eq!((out, replies.len()), (as_crossterm_reads("\x1b]"), 2));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Whatever is typed around a reply reaches the input whole and in order.
+        #[test]
+        fn typed_keys_around_a_reply_are_all_input(
+            before in "[a-z0-9;:/\\]\x07\x1b]{0,12}",
+            after in "[a-z0-9;:/\\]\x07\x1b]{0,12}",
+        ) {
+            // Typed escapes stand for Alt+ the next character, as in `as_crossterm_reads`.
+            let typed = |s: &str| if s.ends_with('\x1b') { format!("{s}x") } else { s.to_string() };
+            let (before, after) = (typed(&before), typed(&after));
+            prop_assume!(!format!("{before}{after}").contains("\x1b]1"));
+            let (out, replies) = catch(&format!("{before}{LIGHT_REPLY}{after}"));
+            let mut want = as_crossterm_reads(&before);
+            want.extend(as_crossterm_reads(&after));
+            prop_assert_eq!(out, want);
+            prop_assert_eq!(replies.len(), 2);
+        }
+    }
+
+    #[test]
+    fn asks_again_on_a_schedule_until_the_background_comes_back() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut a = Again::new(t0);
+        assert_eq!(a.next_in(t0), Some(ms(100)));
+        assert!(!a.take_due(t0 + ms(99)));
+        let mut sent = vec![];
+        for at in (0..4000).step_by(10) {
+            if a.take_due(t0 + ms(at)) {
+                sent.push(at);
+            }
+        }
+        assert_eq!(sent, [100, 300, 1000, 3000]);
+        assert_eq!(a.next_in(t0 + ms(4000)), None, "no more after the last");
+
+        let mut a = Again::new(t0);
+        assert!(a.take_due(t0 + ms(100)));
+        assert_eq!(a.next_in(t0 + ms(150)), Some(ms(150)));
+        a.answered();
+        assert_eq!(a.next_in(t0 + ms(150)), None);
     }
 
     #[test]
