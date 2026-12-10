@@ -129,6 +129,10 @@ Under **Worktrees**, a project with a tracker in a git repository says how its n
 - **Branch:** `{tracker}` (the default) is the tracker's own name: Linear's branch name (what "Copy git branch name" gives, like `you/eng-52-fix-login`), or `ENG-52-fix-login` for Jira, whose links need the key in capitals, and GitHub Issues. Or your team's convention, with `{KEY}`, `{key}` and `{slug}` (the title): `feature/{KEY}-{slug}`. It must include the key, so the tracker and taskman can link the branch. While it's focused, the presets are listed under it: ↑/↓ highlight one and Enter puts it in the field, to save or change.
 - **Folder:** beside the repository (the default, `~/src/acme-web-ENG-52`), or inside it like Claude Code's own `claude --worktree` (`~/src/acme-web/.claude/worktrees/ENG-52`). Inside, taskman adds the folder to `.git/info/exclude` so it doesn't show as untracked; your `.gitignore` is left alone.
 
+In a project's settings, under **GitHub**, a project in a git repository, or on GitHub Issues, picks the GitHub account it works as (see [Several GitHub accounts](#several-github-accounts)):
+
+- **gh account:** gh's active account (the default), or one of the accounts `gh` is logged into on the project's host. Once the row is focused, it lists them (the active one marked `· active in gh`); ←/→ picks one. The PR panel, GitHub Issues and the project's sessions use it.
+
 An **account** is a set of credentials: a provider, an email (Jira) and where the token comes from.
 
 - **Jira:** an API token (id.atlassian.com → Security → API tokens) belongs to you and works on every site you can reach, so one Jira account can serve all your Jira projects.
@@ -168,6 +172,19 @@ If your tracker's certificate comes from a company's own CA, or a proxy on your 
 Without access to the store, set `SSL_CERT_FILE` to a PEM file holding the CA, or `SSL_CERT_DIR` to a folder of them, in the environment taskman starts in. They replace what's trusted: Jira and Linear connections trust only what they hold, with neither the store nor the bundled list. So a file with just your CA won't reach a public tracker such as Linear, while a copy of the system's bundle with your CA added does both. If they yield no certificates between them (`SSL_CERT_FILE` set empty, a file that's missing or isn't a regular one, or over 5 s to read), nothing is trusted, and the error says why. Sessions inherit them, so tools in a session that read these variables, such as `gh`, read them too. Restart taskman after changing them.
 
 With neither set, a store that takes over 5 s to read leaves only the bundled list. A certificate that isn't trusted says so, with the host. `taskman update` and the background updater trust only the bundled list, and fall back to `gh` when that fails; `gh` and the install script's `curl` read the system's store and these variables themselves.
+
+### Several GitHub accounts
+
+`gh` keeps one active account per host, and `gh auth switch` changes it for every terminal at once. If you have work and personal accounts, set each project's **gh account** under GitHub in its settings instead: taskman then runs `gh` as that account for the project, whatever gh's active account is, and never switches it.
+
+- **Log in to each account with gh first:** `gh auth login` (with `--hostname` for a host other than github.com), with gh 2.40 or newer, which keeps several accounts per host. Logging in makes the new login gh's active account; `gh auth switch` changes that back. taskman uses the token gh already keeps for the account and stores nothing.
+- **The PR panel, GitHub Issues and `taskman status`** run `gh` as the account. If gh isn't logged in as it, the project's page and `ctrl+a g` say so, and what to run or pick.
+- **Sessions** get the account's token in their environment, read from gh as each session starts (its pane says so while gh answers): `GH_TOKEN`, or `GH_ENTERPRISE_TOKEN` on a GitHub Enterprise Server host. gh takes it over a `GITHUB_TOKEN` of your terminal's, so `gh`, and `git` over HTTPS through gh's credential helper (`gh auth setup-git`), act as the account in the session. The account's variable replaces your terminal's variable of the same name in the session; your terminal's other token variables stay, so tools that read only `GITHUB_TOKEN` (npm with GitHub Packages, say) keep the token you gave them. `taskman resume` does the same.
+- **If the token can't be read** (gh isn't logged in as the account, or its keyring is locked), the session starts as it would without the account: with your terminal's own `GH_TOKEN` or `GITHUB_TOKEN` if it has one, else as gh's active account. A notice says why (`ctrl+a ~` lists it again).
+- **A session keeps the token it started with,** after a logout or a change of account too: restart it (`ctrl+a R`) to take the new one.
+- **What it doesn't cover:** git over SSH, which uses your SSH key, and other credential helpers (the macOS keychain's, Git Credential Manager), which keep their own login. A `GH_TOKEN` in the `env` of your own or the repository's Claude Code settings wins over taskman's.
+- **The token is visible to everything the session runs:** its tools, MCP servers started by Claude Code, your hooks and status line, and an agent that prints its environment. That's no more than the session could already get with `gh auth token`. In the session, gh uses `GH_TOKEN` for github.com and every `*.ghe.com` host, in place of its own logins there, and `GH_ENTERPRISE_TOKEN` for every GitHub Enterprise Server host: a session that calls another host of the same kind sends it the project's token.
+- **Codex** 0.76 or newer passes the token on to the commands it runs, as its default `shell_environment_policy` keeps variables named `*TOKEN*`; older Codex, or a policy that filters it out, leaves its commands as they'd be without the account. Its MCP servers don't get it unless they list it (`env_vars`). To keep it from Codex's commands, add `exclude = ["GH_TOKEN", "GH_ENTERPRISE_TOKEN"]` under `[shell_environment_policy]` in `~/.codex/config.toml`; if your config uses `[shell_environment_policy.filters]` instead (Codex 0.146 or newer), put `"GH_TOKEN" = "exclude"` and `"GH_ENTERPRISE_TOKEN" = "exclude"` there, as the two can't be mixed.
 
 ## Use
 
@@ -648,7 +665,7 @@ A project whose work is tracked in its GitHub repository's issues can use them a
 - **Adding:** `n` lists the repository's open issues under the Ticket field, those assigned to you first, and narrows the list as you type a number or words of a title (see [Use](#use)); Enter adds the one issue that matches, or the one highlighted with ↑/↓. A closed issue isn't listed, but its number adds it, and its panel says it's closed.
 - **The panel** shows the issue's title, whether it's open or closed (and why: completed, not planned, duplicate), its labels and assignees, its body, the newest 100 comments and the pull requests that close it.
 - **The PR panel** shows the pull request GitHub links as closing the issue ("Fixes #12" in its description, or linked in the issue's sidebar) when there is an open or merged one, and otherwise finds it by branch and key as for other trackers.
-- **Several GitHub accounts:** `gh` uses its active account for the issue's host. If the panel says `gh` can't see the repository, switch with `gh auth switch`, or give the token access to private repositories with `gh auth refresh -s repo`.
+- **Several GitHub accounts:** pick the project's **gh account** in its settings (see [Several GitHub accounts](#several-github-accounts)); otherwise `gh` uses its active account for the issue's host. If the panel says `gh` can't see the repository, pick the account that can, or do what the panel says: for a private repository, give the account's token the `repo` scope with `gh auth login -h HOST -s repo` (which makes it gh's active account; `gh auth refresh -s repo` works only on the active one).
 
 ## When a session ends
 

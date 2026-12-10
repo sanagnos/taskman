@@ -13,6 +13,37 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// The token of a project's own GitHub account (`Project::github_account`) for one start of a
+/// ticket's session, which gets it in its environment, so gh and gh's git credential helper act
+/// as that account in it. Read afresh for each start, in the background (`App::gh_token_wait`),
+/// and let go with the start: never kept beyond it, nor written anywhere.
+pub(super) struct GhRead {
+    /// Which read it is (`App::gh_reads`): only its own answer is taken.
+    id: u64,
+    login: String,
+    /// None until gh answers. The answer is the start's that asked, however long gh took.
+    pub(super) got: Option<Result<crate::gh_auth::Token, String>>,
+}
+
+impl GhRead {
+    /// Whether the start waits for gh's answer.
+    pub(super) fn pending(&self) -> bool {
+        self.got.is_none()
+    }
+
+    /// The login it reads the token of, for the pane.
+    pub(super) fn login(&self) -> &str {
+        &self.login
+    }
+}
+
+/// What a start says when its project's own GitHub account's token couldn't be read (`why`): it
+/// runs as it would without the account (gh's active account, or a token the terminal set).
+pub(super) fn gh_token_notice(t: &Ticket, why: &str) -> String {
+    let name = crate::untrusted::line(t.display());
+    format!("{name} runs without its gh account: {why}")
+}
+
 /// How a session's CLI starts (`App::launch`): the pane builds its pseudo-terminal's command from
 /// it, and `taskman resume` a command in the user's own terminal.
 pub struct Launch {
@@ -347,24 +378,28 @@ impl App {
         start: &str,
         now: Instant,
         woken: bool,
+        gh: Option<&crate::gh_auth::Token>,
     ) -> (CommandBuilder, Watch, Option<PathBuf>) {
         let t = &self.tickets[i].t;
         let (resume, transcript) = self.resumes(t).unzip();
         // A woken session waits for the agent that woke it, whatever conversation it resumes.
         let fresh = resume.is_none() || woken;
-        (self.build_command(t, session, start, resume), Watch::new(now, fresh), transcript)
+        let cmd = self.build_command(t, session, start, resume, gh);
+        (cmd, Watch::new(now, fresh), transcript)
     }
 
     /// The command that starts `t`'s session in the pane, named `session`, as start `start`
-    /// (`launch_id`), resuming conversation `resume` (`resume_id`).
+    /// (`launch_id`), resuming conversation `resume` (`resume_id`), with `gh`, its project's own
+    /// GitHub account's token read for it, if any.
     pub(super) fn build_command(
         &self,
         t: &Ticket,
         session: &str,
         start: &str,
         resume: Option<&str>,
+        gh: Option<&crate::gh_auth::Token>,
     ) -> CommandBuilder {
-        let launch = self.launch(t, session, start, resume);
+        let launch = self.launch(t, session, start, resume, gh);
         let mut cmd = CommandBuilder::new(&launch.program);
         cmd.args(&launch.args);
         cmd.cwd(&launch.cwd);
@@ -387,9 +422,17 @@ impl App {
     }
 
     /// How `t`'s session starts, named `session`, as start `start` (`launch_id`) and resuming
-    /// `resume`: its CLI, folder, brief, hooks and environment. Shared by the pane and `taskman
-    /// resume`, so a session handed off to another terminal keeps all of them.
-    fn launch(&self, t: &Ticket, session: &str, start: &str, resume: Option<&str>) -> Launch {
+    /// `resume`, with `gh` (`build_command`): its CLI, folder, brief, hooks and environment.
+    /// Shared by the pane and `taskman resume`, so a session handed off to another terminal keeps
+    /// all of them.
+    fn launch(
+        &self,
+        t: &Ticket,
+        session: &str,
+        start: &str,
+        resume: Option<&str>,
+        gh: Option<&crate::gh_auth::Token>,
+    ) -> Launch {
         let brief = match &t.agent {
             Some(name) => self.agent_brief(t, name, session),
             None => {
@@ -496,6 +539,11 @@ impl App {
             }
         }
         env.push(("TASKMAN_STATUS_FILE", status.into()));
+        // gh prefers it to the terminal's GITHUB_TOKEN, which stays for the tools that read only
+        // that (npm's GitHub Packages, say): taking it out would break what works today.
+        if let Some(token) = gh {
+            env.push(token.env());
+        }
         // A fork with no conversation of its own yet starts as one, while the source's is there.
         let fork = t.fork.as_ref().filter(|f| resume.is_none() && t.cli.has_conversation(&f.from));
         let args = match fork {
@@ -552,10 +600,72 @@ impl App {
         let name = store::session_name(t, &saved.projects, &saved.tickets, &running);
         let mut app =
             Self::from_saved(exe, saved, config, update::Updater::disabled(), Default::default());
+        // Read now: `taskman resume` waits on nothing else. A token that can't be read leaves the
+        // session as it would be without the account, as in the pane, and says why.
+        let mut token = None;
+        if let Some(p) = app.project_of(t)
+            && let Some(login) = app.projects[p].github_account.clone()
+        {
+            let shown = crate::untrusted::line(&login);
+            eprintln!("taskman: reading gh's token for {shown}…");
+            let host = crate::gh_auth::host_of(&app.projects[p]);
+            match crate::gh_auth::token(&host, &login) {
+                Ok(got) => token = Some(got),
+                Err(f) => eprintln!("taskman: {}", gh_token_notice(t, &f.message)),
+            }
+        }
         // A running TUI's link is to its own binary, which the sessions it started use too.
         let bin = store::state_dir().join("bin");
         app.bin_dir = if bin.join("taskman").exists() { Some(bin) } else { link_bin(exe) };
-        Some(app.launch(t, &name, start, Some(&sid)))
+        Some(app.launch(t, &name, start, Some(&sid), token.as_ref()))
+    }
+
+    /// Whether ticket `i`'s session waits to start for its project's own GitHub account's token:
+    /// asks gh for it, in the background, unless it's asked already. Read afresh for each start,
+    /// so a login, logout or account changed since counts.
+    pub(super) fn gh_token_wait(&mut self, i: usize) -> bool {
+        let p = self.project_of(&self.tickets[i].t);
+        let Some(login) = p.and_then(|p| self.projects[p].github_account.clone()) else {
+            self.tickets[i].gh_read = None;
+            return false;
+        };
+        // Asked for this start, its answer is this start's, however long gh took: a read that
+        // timed out starts the session without the account, rather than asking again.
+        match &self.tickets[i].gh_read {
+            Some(r) if r.login == login => return r.pending(),
+            _ => {}
+        }
+        self.gh_reads += 1;
+        let id = self.gh_reads;
+        let read = GhRead { id, login: login.clone(), got: None };
+        self.tickets[i].gh_read = Some(read);
+        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Unit tests answer with `Msg::GhToken` themselves: gh is never run.
+        if cfg!(test) {
+            return true;
+        }
+        let Some(project) = self.project_of(&self.tickets[i].t).map(|p| self.projects[p].clone())
+        else {
+            return true;
+        };
+        let what = format!("reading gh's token for {login}");
+        let work = move || {
+            let host = crate::gh_auth::host_of(&project);
+            let got = crate::gh_auth::token(&host, &login).map_err(|f| f.message);
+            super::sync::Msg::GhToken(id, got)
+        };
+        self.reporter().spawn(what, work, move |e| super::sync::Msg::GhToken(id, Err(e)));
+        true
+    }
+
+    /// gh answered read `id`, for the start that asked: it goes ahead on this tick.
+    pub(super) fn gh_token_read(&mut self, id: u64, got: Result<crate::gh_auth::Token, String>) {
+        let read =
+            self.tickets.iter_mut().filter_map(|tv| tv.gh_read.as_mut()).find(|r| r.id == id);
+        if let Some(r) = read.filter(|r| r.pending()) {
+            r.got = Some(got);
+            self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Startup instructions for a project agent: what it is, its role, how to reach the
@@ -640,6 +750,74 @@ mod tests {
         }
     }
 
+    /// A project's own gh account reaches its session as its token, read for that start: not
+    /// before gh answers, and not for another account. An answer is its start's however late it
+    /// comes, so one that timed out starts the session without the account rather than asking
+    /// again.
+    #[test]
+    fn a_projects_gh_account_is_read_for_each_start() {
+        let mut app = acme_app();
+        let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+        assert!(!app.gh_token_wait(i), "no account, nothing to wait for");
+
+        app.projects[0].github_account = Some("you-work".into());
+        // Asked: the start waits, and asks once.
+        assert!(app.gh_token_wait(i));
+        assert!(app.gh_token_wait(i));
+        assert_eq!(app.gh_reads, 1);
+        let token = crate::gh_auth::Token::fake("github.com", "gho_mock_work_token");
+        // Another read's answer isn't this one's.
+        app.gh_token_read(7, Ok(token.clone()));
+        assert!(app.gh_token_wait(i));
+        // gh gave up after its minute: the start goes ahead without the account.
+        let late = "gh didn't answer for you-work on github.com in time";
+        app.gh_token_read(1, Err(late.into()));
+        assert!(!app.gh_token_wait(i));
+        assert_eq!(app.gh_reads, 1, "asked again");
+        let got = app.tickets[i].gh_read.take().and_then(|r| r.got);
+        assert_eq!(got.map(|g| g.map(|_| ())), Some(Err(late.to_string())));
+        let t = ticket_in(&app, "ENG-52");
+        assert_eq!(
+            gh_token_notice(&t, late),
+            format!("ENG-52 runs without its gh account: {late}")
+        );
+
+        // The next start asks afresh, and another account is asked for anew.
+        assert!(app.gh_token_wait(i));
+        assert_eq!(app.gh_reads, 2);
+        app.gh_token_read(2, Ok(token.clone()));
+        app.projects[0].github_account = Some("you".into());
+        assert!(app.gh_token_wait(i));
+        assert_eq!(app.gh_reads, 3);
+        // An answer no start took goes when its start goes another way.
+        app.gh_token_read(3, Ok(token));
+        app.tickets[i].drop_gh_answer();
+        assert!(app.tickets[i].gh_read.is_none());
+    }
+
+    /// The token read for a start goes in its environment as the variable gh reads for the host,
+    /// and the terminal's own GITHUB_TOKEN stays for the tools that read only that.
+    #[test]
+    fn a_gh_token_goes_in_the_sessions_environment() {
+        let app = acme_app();
+        let t = ticket_in(&app, "ENG-52");
+        let var = |l: &Launch, k: &str| {
+            let found = l.env.iter().find(|(n, _)| *n == k);
+            found.map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        let without = app.launch(&t, "ENG-52", "1-1", None, None);
+        assert_eq!(var(&without, "GH_TOKEN"), None);
+        let token = crate::gh_auth::Token::fake("github.com", "gho_mock_work_token");
+        let with = app.launch(&t, "ENG-52", "1-1", None, Some(&token));
+        assert_eq!(var(&with, "GH_TOKEN").as_deref(), Some("gho_mock_work_token"));
+        let enterprise = crate::gh_auth::Token::fake("git.acme.test", "gho_mock");
+        let with = app.launch(&t, "ENG-52", "1-1", None, Some(&enterprise));
+        assert_eq!(var(&with, "GH_ENTERPRISE_TOKEN").as_deref(), Some("gho_mock"));
+        assert_eq!(var(&with, "GH_TOKEN"), None);
+        let cmd = app.build_command(&t, "ENG-52", "1-1", None, Some(&token));
+        assert_eq!(cmd.get_env("GH_TOKEN").and_then(|v| v.to_str()), Some("gho_mock_work_token"));
+    }
+
     fn ticket_in(app: &App, key: &str) -> Ticket {
         app.tickets.iter().find(|tv| tv.t.key == key).unwrap().t.clone()
     }
@@ -647,7 +825,7 @@ mod tests {
     /// `key`'s launch in `app`, named as the pane would name it.
     fn launch_of(app: &App, key: &str) -> Launch {
         let t = ticket_in(app, key);
-        app.launch(&t, &app.qualified(&t), "1-1", None)
+        app.launch(&t, &app.qualified(&t), "1-1", None, None)
     }
 
     #[test]
@@ -731,7 +909,7 @@ mod tests {
             l.env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string_lossy().into_owned())
         };
 
-        let l = offline(saved(&t)).launch(&t, "ENG-52", "1-1", Some("abc"));
+        let l = offline(saved(&t)).launch(&t, "ENG-52", "1-1", Some("abc"), None);
         assert_eq!(l.cwd, Path::new("/src/acme-ENG-52"));
         assert_eq!(l.args[..2], ["--resume", "abc"]);
         assert!(l.args[3].contains("'/opt/taskman' hook working"), "the hooks run this binary");
@@ -747,11 +925,11 @@ mod tests {
 
         // The pane runs exactly that, in a terminal of its own.
         let app = offline(saved(&t));
-        let cmd = app.build_command(&t, "ENG-52", "1-1", app.resume_id(&t));
+        let cmd = app.build_command(&t, "ENG-52", "1-1", app.resume_id(&t), None);
         assert_eq!(cmd.get_cwd().map(Path::new), Some(Path::new("/src/acme-ENG-52")));
         let argv: Vec<String> =
             cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        let pane = app.launch(&t, "ENG-52", "1-1", None);
+        let pane = app.launch(&t, "ENG-52", "1-1", None, None);
         assert_eq!(argv[1..], pane.args[..], "no transcript, so the pane starts it fresh");
         assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm-256color"));
         assert_eq!(
@@ -761,7 +939,7 @@ mod tests {
         );
 
         t.cli = Cli::Codex;
-        let l = offline(saved(&t)).launch(&t, "ENG-52", "1-1", Some("abc"));
+        let l = offline(saved(&t)).launch(&t, "ENG-52", "1-1", Some("abc"), None);
         assert_eq!(l.program, std::env::var("TASKMAN_CODEX").unwrap_or_else(|_| "codex".into()));
         assert_eq!(l.args[l.args.len() - 2..], ["resume", "abc"]);
         assert!(
@@ -909,7 +1087,7 @@ mod tests {
         assert!(values.iter().zip(&hooks).all(|(v, h)| *v == h));
         assert!(brief(&l).ends_with(SANDBOX_STATUS_NOTE), "{}", brief(&l));
         // Resuming adds Codex's subcommand, after the overrides.
-        let resumed = app.launch(&ticket_in(&app, "ENG-61"), "ENG-61", "1-1", Some("sid-61"));
+        let resumed = app.launch(&ticket_in(&app, "ENG-61"), "ENG-61", "1-1", Some("sid-61"), None);
         assert_eq!(resumed.args[..l.args.len()], l.args[..]);
         assert_eq!(resumed.args[l.args.len()..], ["resume", "sid-61"]);
     }
@@ -918,7 +1096,7 @@ mod tests {
     fn the_pane_resumes_only_a_conversation_that_is_there_and_its_own() {
         let argv = |app: &App, key: &str| -> Vec<String> {
             let t = ticket_in(app, key);
-            let cmd = app.build_command(&t, &t.key, "1-1", app.resume_id(&t));
+            let cmd = app.build_command(&t, &t.key, "1-1", app.resume_id(&t), None);
             cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         let resumes = |app: &App, key: &str| argv(app, key).iter().any(|a| a.contains("resume"));
@@ -946,7 +1124,7 @@ mod tests {
     fn a_fork_starts_as_one_until_it_has_a_conversation_of_its_own() {
         let argv = |app: &App, key: &str| -> Vec<String> {
             let t = ticket_in(app, key);
-            let cmd = app.build_command(&t, &t.key, "1-1", app.resume_id(&t));
+            let cmd = app.build_command(&t, &t.key, "1-1", app.resume_id(&t), None);
             cmd.get_argv().iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect()
         };
         let mut app = acme_app();
@@ -1037,7 +1215,7 @@ mod tests {
         };
         Cli::Claude.leave_transcript("sid-52");
         let message =
-            |app: &App, t: &Ticket| app.launch(t, "acme-deep-dive", "1-1", None).args.pop();
+            |app: &App, t: &Ticket| app.launch(t, "acme-deep-dive", "1-1", None, None).args.pop();
         let said = message(&app, &fork_of("eng-52-login")).unwrap();
         assert!(
             said.contains(
@@ -1096,7 +1274,7 @@ mod tests {
         let mut app = acme_app();
         app.bin_dir = link_bin(Path::new("/opt/taskman"));
         let t = ticket_in(&app, "ENG-52");
-        let cmd = app.build_command(&t, "ENG-52", "1-1", app.resume_id(&t));
+        let cmd = app.build_command(&t, "ENG-52", "1-1", app.resume_id(&t), None);
         let env = |k: &str| cmd.get_env(k).map(|v| v.to_string_lossy().into_owned());
         assert_eq!(env("TASKMAN_TICKET").as_deref(), Some("ENG-52"));
         assert_eq!(env("TASKMAN_REPO").as_deref(), Some("/src/acme"));
@@ -1200,7 +1378,7 @@ mod tests {
             ),
             "{b}"
         );
-        let l = app.launch(&notes, &app.qualified(&notes), "1-1", None);
+        let l = app.launch(&notes, &app.qualified(&notes), "1-1", None, None);
         assert_eq!(after(&l.args, "--name"), "notes/ENG-52");
         let b = brief(&l);
         assert!(b.starts_with("This session is dedicated to ticket ENG-52. "), "{b}");
@@ -1475,7 +1653,7 @@ mod tests {
 
         Cli::Claude.leave_transcript("sid-52");
         let l = resume().unwrap();
-        let pane = offline(saved()).launch(&t, "ENG-52", "1-1", Some("sid-52"));
+        let pane = offline(saved()).launch(&t, "ENG-52", "1-1", Some("sid-52"), None);
         assert_eq!((&l.program, &l.args, &l.cwd), (&pane.program, &pane.args, &pane.cwd));
         // The same variables, and `taskman` on PATH is the binary that resumed it.
         let without_path =

@@ -320,6 +320,133 @@ fn a_projects_settings_list_its_teams_and_change_the_prefix() {
     assert_eq!((t.key.as_str(), t.account.as_deref()), ("OPS", Some("linear-1")));
 }
 
+/// A project's own gh account is picked among those gh is logged into on its host, saved by its
+/// login, and shown when gh no longer lists it; gh's active account saves none.
+#[test]
+fn a_projects_gh_account_is_one_gh_is_logged_into() {
+    let mut app = acme_app();
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
+    answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    assert_eq!(field(&app, "gh account"), "gh's active account");
+    // Listed only once the row is focused: gh checks each account with GitHub.
+    assert!(hint_of(&app, "gh account").ends_with("gh's accounts on github.com are listed here"));
+    assert!(app.gh_accounts.is_empty());
+    focus(&mut app, "gh account");
+    assert_eq!(hint_of(&app, "gh account"), "listing gh's accounts on github.com…");
+    gh_lists(&mut app, "github.com", &["you", "you-work"]);
+    let choices = &settings_form(&app).field("gh account").unwrap().choices;
+    assert_eq!(choices, &["gh's active account", "you · active in gh", "you-work"]);
+    assert!(hint_of(&app, "gh account").starts_with("←/→ to pick"));
+    app.on_key(key(KeyCode::Right));
+    app.on_key(key(KeyCode::Right));
+    submit(&mut app);
+    assert_eq!(toast(&app), Some("Saved acme"));
+    assert_eq!(saved().projects[0].github_account.as_deref(), Some("you-work"));
+    assert_eq!(field(&app, "gh account"), "you-work");
+    // Whether the PR panel can show PRs as the new account is checked again: here, of a folder
+    // that isn't there, so not a git repository (and gh isn't run).
+    let acme = std::path::PathBuf::from("/src/acme");
+    settle_until(&mut app, |a| a.gh(&acme) == crate::github::Gh::NotGit);
+    app.github.insert(acme, crate::github::Gh::Ready);
+
+    // Logged out of since: still the project's, and said to be logged out.
+    gh_lists(&mut app, "github.com", &["you"]);
+    assert_eq!(field(&app, "gh account"), "you-work · not logged in");
+    // Another host's listing changes nothing here.
+    gh_lists(&mut app, "git.acme.test", &["other"]);
+    assert_eq!(field(&app, "gh account"), "you-work · not logged in");
+
+    app.on_key(key(KeyCode::Enter));
+    answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    focus(&mut app, "gh account");
+    app.on_key(key(KeyCode::Right));
+    assert_eq!(field(&app, "gh account"), "gh's active account");
+    submit(&mut app);
+    assert_eq!(saved().projects[0].github_account, None);
+    let file = std::fs::read_to_string(store::state_dir().join("tickets.json")).unwrap();
+    assert!(!file.contains("github_account"), "{file}");
+}
+
+/// Asking gh again keeps what it said last on show, so a pick isn't cut short; a project whose
+/// remote isn't read for its PR panel reads it for the gh account only once the row is focused.
+#[test]
+fn gh_accounts_stay_listed_while_gh_is_asked_again() {
+    let mut app = acme_app();
+    let acme = std::path::PathBuf::from("/src/acme");
+    // No GitHub remote as far as the check could tell: a GitHub Enterprise host gh isn't logged
+    // into says that too, so its host is read as well.
+    app.github.insert(acme.clone(), crate::github::Gh::NoRemote);
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
+    answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    assert_eq!(settings_form(&app).gh_host, None);
+    assert!(hint_of(&app, "gh account").ends_with("gh's accounts are listed here"));
+    focus(&mut app, "gh account");
+    assert_eq!(settings_form(&app).gh_host.as_deref(), Some("github.com"));
+    // A folder that isn't a repository has its host with the form: it needs no git.
+    app.github.insert(acme.clone(), crate::github::Gh::NotGit);
+    assert_eq!(app.project_settings_form(0).gh_host.as_deref(), Some("github.com"));
+    app.github.insert(acme.clone(), crate::github::Gh::NoRemote);
+    gh_lists(&mut app, "github.com", &["you", "you-work"]);
+    // Listed a while ago: focus coming back asks again, and the list stays meanwhile.
+    app.gh_accounts.get_mut("github.com").unwrap().at = None;
+    app.on_key(key(KeyCode::Tab));
+    focus(&mut app, "gh account");
+    assert!(app.gh_accounts["github.com"].listing);
+    let choices = &settings_form(&app).field("gh account").unwrap().choices;
+    assert_eq!(choices, &["gh's active account", "you · active in gh", "you-work"]);
+    assert!(hint_of(&app, "gh account").starts_with("←/→ to pick"));
+}
+
+/// A saved gh account that isn't a GitHub login, edited in by hand, says so where the PR panel
+/// would be.
+#[test]
+fn a_gh_account_that_isnt_a_login_says_so() {
+    let mut app = acme_app();
+    let acme = std::path::PathBuf::from("/src/acme");
+    app.projects[0].github_account = Some("--you".into());
+    app.github.insert(acme.clone(), crate::github::Gh::NotAccount);
+    let why = "--you isn't a GitHub login: pick the project's gh account again in its settings";
+    assert_eq!(app.no_pr_panel(&acme), why);
+    let note = app.project_settings_form(0).note.unwrap_or_default();
+    assert!(note.contains(&format!("No PR panel: {why}")), "{note}");
+    app.projects[0].github_account = Some("you-gone".into());
+    assert_eq!(app.no_pr_panel(&acme), crate::github::Gh::NotAccount.why());
+}
+
+/// A gh that can't list its accounts says why, and keeps the project's own.
+#[test]
+fn a_gh_that_cant_list_its_accounts_says_why() {
+    let mut app = acme_app();
+    app.projects[0].github_account = Some("you-work".into());
+    app.open_settings(crate::app::SettingsItem::Project(0), false);
+    assert_eq!(field(&app, "gh account"), "you-work");
+    let e = crate::gh_auth::TOO_OLD.to_string();
+    gh_lists_failed(&mut app, "github.com", &e);
+    assert_eq!(field(&app, "gh account"), "you-work");
+    assert_eq!(hint_of(&app, "gh account"), e);
+    gh_lists(&mut app, "github.com", &[]);
+    assert_eq!(
+        hint_of(&app, "gh account"),
+        "gh isn't logged in on github.com; run gh auth login --hostname github.com"
+    );
+}
+
+/// A readiness check made for the account a project had before it changed is dropped: it says
+/// nothing of the account it has now.
+#[test]
+fn a_check_for_a_projects_old_gh_account_is_dropped() {
+    let mut app = acme_app();
+    let acme = std::path::PathBuf::from("/src/acme");
+    app.projects[0].github_account = Some("you-work".into());
+    let check = |login: Option<&str>, gh| Msg::Gh(acme.clone(), login.map(String::from), gh);
+    app.tx.send(check(None, crate::github::Gh::LoggedOut)).unwrap();
+    app.drain_messages();
+    assert_eq!(app.gh(&acme), crate::github::Gh::Ready);
+    app.tx.send(check(Some("you-work"), crate::github::Gh::NotAccount)).unwrap();
+    app.drain_messages();
+    assert_eq!(app.gh(&acme), crate::github::Gh::NotAccount);
+}
+
 /// Fields a newer taskman wrote survive a project saved from its settings, which rebuilds the
 /// project, and the save that writes the rest of tickets.json with it.
 #[test]

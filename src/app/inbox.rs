@@ -183,8 +183,9 @@ impl App {
             return;
         }
         let report = self.reporter();
+        let login = self.github_login(&req.repo);
         std::thread::spawn(move || {
-            report.send_lookups(&req.repo, ids, wanted);
+            report.send_lookups(&req.repo, login.as_deref(), ids, wanted);
             // After the lookups' messages, so the panels hold what they found.
             report.send(Msg::Close(id, req));
         });

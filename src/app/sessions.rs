@@ -137,6 +137,7 @@ impl App {
                     && tv.status.state == AgentState::NotStarted
                     && !tv.asleep
                     && !tv.waiting()
+                    && !tv.gh_pending()
                     && tv.away.is_none()
                     && !self.held(tv)
                     && self.tickets.iter().any(|a| {
@@ -152,9 +153,12 @@ impl App {
         // Not while its last CLI is still being reaped: `start_session` would refuse, and the
         // request would be lost. But for one held at its CLI's usage limit, which is refused
         // either way: at once, so a wake that waits for it is told now, not that it's starting.
+        // Nor while gh is asked for its token: it would hold up the rest until gh answers.
         if area.width > 0
-            && let Some(i) =
-                self.tickets.iter().position(|tv| tv.start && (!tv.reaping() || self.held(tv)))
+            && let Some(i) = self
+                .tickets
+                .iter()
+                .position(|tv| tv.start && !tv.gh_pending() && (!tv.reaping() || self.held(tv)))
         {
             self.tickets[i].start = false;
             // Not started yet, or asleep (`taskman wake`). Otherwise it started some other way
@@ -163,6 +167,7 @@ impl App {
                 self.start_session(i);
             } else {
                 self.tickets[i].woken = false;
+                self.tickets[i].drop_gh_answer();
             }
         }
     }
@@ -173,6 +178,7 @@ impl App {
         // wake's grace goes with the start (`woken`).
         if self.tickets[i].waiting() || self.tickets[i].away.is_some() {
             self.tickets[i].woken = false;
+            self.tickets[i].drop_gh_answer();
             return;
         }
         // Nor at its CLI's usage limit, unless the user asked for this one (`ask_for`): every
@@ -180,6 +186,7 @@ impl App {
         // asks.
         if self.held(&self.tickets[i]) {
             self.tickets[i].woken = false;
+            self.tickets[i].drop_gh_answer();
             return;
         }
         // Nor while its last CLI is still being reaped (a restart, say): the lock is taskman's,
@@ -188,6 +195,20 @@ impl App {
         if self.tickets[i].reaping() {
             return;
         }
+        // Nor before its project's own GitHub account's token is read for it, which goes in its
+        // environment: gh's answer wakes the loop, and the start queue tries again (`start`).
+        if self.gh_token_wait(i) {
+            self.tickets[i].start = true;
+            return;
+        }
+        // gh's answer is this start's: one refused below goes with it, and a later start asks
+        // again. Err leaves the session as it would be without the account, and says why.
+        let gh = self.tickets[i].gh_read.take().and_then(|r| r.got);
+        let (token, without) = match gh {
+            Some(Ok(token)) => (Some(token), None),
+            Some(Err(e)) => (None, Some(super::launch::gh_token_notice(&self.tickets[i].t, &e))),
+            None => (None, None),
+        };
         // A wake's grace is for this start only, whether or not it then succeeds; one put off
         // above, by the reaping, keeps it for the try that follows.
         let woken = std::mem::take(&mut self.tickets[i].woken);
@@ -249,7 +270,8 @@ impl App {
         let area = self.areas.claude;
         let name = self.qualified(&self.tickets[i].t);
         let launch = super::launch::launch_id();
-        let (cmd, watch, resumed) = self.starting(i, &name, &launch, Instant::now(), woken);
+        let (cmd, watch, resumed) =
+            self.starting(i, &name, &launch, Instant::now(), woken, token.as_ref());
         // What the status file says is an earlier start's: at taskman's next start it would pass
         // for the session's latest conversation (`take_leftover_status`).
         let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
@@ -272,6 +294,9 @@ impl App {
                 tv.status.started();
                 if let Some(transcript) = resumed {
                     self.read_limits(i, transcript);
+                }
+                if let Some(msg) = without {
+                    self.warn(msg);
                 }
             }
             // The pane says why; the toast only points there from another ticket.

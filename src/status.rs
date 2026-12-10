@@ -592,6 +592,8 @@ fn fetch_report(
 ) -> Report {
     let tracker = project.tracker.as_ref();
     let base = ticket.and_then(|t| t.base.clone());
+    // As the project's own GitHub account, if it names one: its token read once for both lookups.
+    let caller = github::Caller::new(&project.repo, project.github_account.as_deref());
     let (issue, base_pr, (wt, pr)) = std::thread::scope(|s| {
         let issue = s.spawn(|| match client {
             Ok(Some(c)) => Some(c.fetch(key, Text::Markdown).map_err(|e| explain_fetch(e, codex))),
@@ -602,7 +604,7 @@ fn fetch_report(
         let base_pr = s.spawn(|| {
             base.as_ref().and_then(|b| {
                 let closes = tracker.and_then(|t| t.closes(&b.key));
-                let gh = |args: &[&str]| github::gh(&project.repo, args);
+                let gh = |args: &[&str]| caller.run(args);
                 github::fetch(&project.repo, Some(&b.branch), &b.key, closes.as_ref(), gh).ok()
             })
         });
@@ -615,7 +617,7 @@ fn fetch_report(
                 wt.1.as_deref(),
                 key,
                 tracker.and_then(|t| t.closes(key)).as_ref(),
-                |args| github::gh(&project.repo, args),
+                |args| caller.run(args),
             )
             .map_err(|e| explain_gh(e, codex)),
         };
@@ -2827,7 +2829,7 @@ mod tests {
         assert!(open_twice.contains("is open in"), "{open_twice}");
         let errors = [
             no_account.to_string(),
-            github::gh(Path::new(odd), &["pr", "list"]).unwrap_err(),
+            github::Caller::new(Path::new(odd), None).run(&["pr", "list"]).unwrap_err(),
             local::find_in(&[], "ENG-1", Path::new(odd)).unwrap_err(),
             linked,
             open_twice,
