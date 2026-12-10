@@ -2,6 +2,10 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.53 - 2026-12-10
+
+- In the background service, `ctrl+a q` now offers `d` to detach the terminal you pressed it in, leaving taskman and its sessions running; Enter still quits. taskman says how to detach the first time a terminal attaches. In the service, desktop notifications now follow your terminal's focus, as in a tmux with `focus-events` on.
+
 ## 0.1.52 - 2026-12-10
 
 - In the background service (`taskman attach`), bold text keeps its colour: the selected card's name and the `ctrl+a` badge no longer turn brighter or grey in terminals that show bold in bright colours, such as Windows Terminal.
