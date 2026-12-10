@@ -1,1 +1,0 @@
-- In the background service (`taskman attach`), bold text keeps its colour: the selected card's name and the `ctrl+a` badge no longer turn brighter or grey in terminals that show bold in bright colours, such as Windows Terminal.

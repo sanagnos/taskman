@@ -2,6 +2,16 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.52 - 2026-12-10
+
+- In the background service (`taskman attach`), bold text keeps its colour: the selected card's name and the `ctrl+a` badge no longer turn brighter or grey in terminals that show bold in bright colours, such as Windows Terminal.
+- The background service names its tmux server by its socket's whole path, so a `TMUX_TMPDIR` folder removed while it runs no longer has it reach another tmux server in /tmp. A build from source names its service's tmux `taskman-dev`, so it never reaches a released taskman's service; after switching between a release and a build from source, run `taskman service install` with the one you now use and start the service afresh once (quit taskman in it, then `taskman attach`), as `taskman attach` and `taskman service status` say.
+- Stopping the background service now ends its tmux server also when the server's socket was removed, instead of leaving it and its sessions running.
+- In the background service, taskman crashing is no longer reported as "the tmux server ended" when the server's socket was removed.
+- In tmux, taskman asks the terminal for its colours again when you attach (it gets the focus back or a new size), so the background service, started with nobody attached, draws in your terminal's colours once you attach; its sessions are told them when they next ask (Claude Code and Codex ask as they start).
+- The background service: `taskman service install` checks that the service's login shell sets your projects' token variables, and names those set in your shell but missing in the service's, and the login file to add them to (`~/.profile`, `~/.bash_profile` or `~/.zprofile`). A missing token variable in the service, or in a command one of its sessions runs, now names that file and says to quit taskman and run `taskman attach`. The guide says which tokens work in the service: a file kept by the account form on Linux, where it can start at boot, and the Keychain on a Mac.
+- The background service runs its tmux server as its own child rather than as a daemon, so on macOS a service that's killed outright no longer leaves tmux running with taskman and its sessions in it. When tmux's server ends by itself, the service's log says how (its exit status, or the signal that ended it). If you set XDG_STATE_HOME, set it in your profile too: `taskman attach` now needs the service to use the same state folder as your shell, and says what to do when it doesn't.
+
 ## 0.1.51 - 2026-12-09
 
 - On a Linux server with systemd, `taskman service install` runs taskman in the background, in tmux, from boot and with nobody logged in (with lingering on, which install turns on where the system allows it), restarting it after a crash; `taskman attach` attaches to it over ssh, starting it if it's stopped. `taskman service status` and `uninstall` go with it, and `taskman uninstall` removes the service too. Needs tmux 3.2 or newer.
