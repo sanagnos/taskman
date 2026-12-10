@@ -894,7 +894,8 @@ fn the_services_tmux_sends_colours_as_taskman_wrote_them() {
     assert!(common::contains(&raw, b"\x1b[38;5;6m"), "no cyan in 38;5;6 form; it sent {seen:?}");
     // The hints' dark grey, the first of the bright 8: `DarkGray` while taskman's question about
     // the terminal's colours goes unanswered, as it does with no client attached as it starts
-    // (src/theme.rs).
+    // (src/theme.rs). taskman asks again once a client attaches, but tmux has drawn the screen
+    // it had by then, and this terminal doesn't answer anyway.
     assert!(
         common::contains(&raw, b"\x1b[38;5;8m"),
         "no dark grey in 38;5;8 form; it sent {seen:?}"
