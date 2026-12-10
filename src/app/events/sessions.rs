@@ -1099,7 +1099,7 @@ fn a_gh_answer_no_start_took_goes() {
     assert!(app.tickets[i].gh_read.is_none(), "kept for a later start");
     app.tickets[i].away = None;
 
-    // Started some other way meanwhile: the queue finds it running.
+    // Started some other way meanwhile: the queue finds it started already.
     let reads = app.gh_reads;
     answered(&mut app);
     assert_eq!(app.gh_reads, reads + 1, "took the old answer");
