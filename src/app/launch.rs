@@ -13,6 +13,16 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// The token of a project's own GitHub account (`Project::github_account`), which its sessions
+/// get in their environment, so gh and gh's git credential helper act as that account in them.
+/// Read in the background when clients are rebuilt (at the start, on `ctrl+a r`, when a project
+/// changes), as a session's start can't wait on gh; never written anywhere.
+pub(super) struct GhToken {
+    login: String,
+    /// None until the first read answers; a read again keeps the last answer meanwhile.
+    got: Option<Result<crate::gh_auth::Token, String>>,
+}
+
 /// How a session's CLI starts (`App::launch`): the pane builds its pseudo-terminal's command from
 /// it, and `taskman resume` a command in the user's own terminal.
 pub struct Launch {
@@ -496,6 +506,9 @@ impl App {
             }
         }
         env.push(("TASKMAN_STATUS_FILE", status.into()));
+        if let Some(Ok(token)) = self.gh_token(t) {
+            env.push(token.env());
+        }
         // A fork with no conversation of its own yet starts as one, while the source's is there.
         let fork = t.fork.as_ref().filter(|f| resume.is_none() && t.cli.has_conversation(&f.from));
         let args = match fork {
@@ -552,10 +565,88 @@ impl App {
         let name = store::session_name(t, &saved.projects, &saved.tickets, &running);
         let mut app =
             Self::from_saved(exe, saved, config, update::Updater::disabled(), Default::default());
+        // Read now: `taskman resume` waits on nothing else. A token that can't be read leaves the
+        // session as gh's active account, as in the pane, and says why.
+        if let Some(p) = app.project_of(t) {
+            let project = &app.projects[p];
+            if let Some(login) = project.github_account.clone() {
+                let host = crate::gh_auth::host_of(project);
+                let got = crate::gh_auth::token(&host, &login).map_err(|f| f.message);
+                if let Err(e) = &got {
+                    eprintln!("taskman: {e}; the session starts without gh account {login}");
+                }
+                app.gh_tokens.insert(project.repo.clone(), GhToken { login, got: Some(got) });
+            }
+        }
         // A running TUI's link is to its own binary, which the sessions it started use too.
         let bin = store::state_dir().join("bin");
         app.bin_dir = if bin.join("taskman").exists() { Some(bin) } else { link_bin(exe) };
         Some(app.launch(t, &name, start, Some(&sid)))
+    }
+
+    /// Reads the token of each project's own GitHub account in the background, for its sessions;
+    /// a token read before is kept until the new one comes, unless the account changed.
+    pub(super) fn read_gh_tokens(&mut self) {
+        let wanted: Vec<_> = self
+            .projects
+            .iter()
+            .filter_map(|p| Some((p.clone(), p.github_account.clone()?)))
+            .collect();
+        self.gh_tokens
+            .retain(|repo, t| wanted.iter().any(|(p, l)| p.repo == *repo && *l == t.login));
+        for (project, login) in wanted {
+            let repo = project.repo.clone();
+            self.gh_tokens
+                .entry(repo.clone())
+                .or_insert(GhToken { login: login.clone(), got: None });
+            // Unit tests answer with `Msg::GhToken` themselves: gh is never run.
+            if cfg!(test) {
+                continue;
+            }
+            let what = format!("reading gh's token for {login}");
+            let failed = (repo.clone(), login.clone());
+            let work = move || {
+                let host = crate::gh_auth::host_of(&project);
+                let got = crate::gh_auth::token(&host, &login).map_err(|f| f.message);
+                super::sync::Msg::GhToken(repo, login, got)
+            };
+            let fail = move |e| super::sync::Msg::GhToken(failed.0, failed.1, Err(e));
+            self.reporter().spawn(what, work, fail);
+        }
+    }
+
+    /// A project's own GitHub account's token came in, for its sessions started from now on.
+    pub(super) fn gh_token_read(
+        &mut self,
+        repo: &Path,
+        login: &str,
+        got: Result<crate::gh_auth::Token, String>,
+    ) {
+        if let Some(t) = self.gh_tokens.get_mut(repo).filter(|t| t.login == login) {
+            t.got = Some(got);
+        }
+    }
+
+    /// The token `t`'s sessions get, if its project names its own GitHub account: None while it's
+    /// still being read the first time, or for a project with none.
+    pub(super) fn gh_token(&self, t: &Ticket) -> Option<&Result<crate::gh_auth::Token, String>> {
+        let login = self.projects.get(self.project_of(t)?)?.github_account.as_ref()?;
+        let token = self.gh_tokens.get(&t.repo).filter(|g| g.login == *login)?;
+        token.got.as_ref()
+    }
+
+    /// Whether `t`'s session waits to start for its project's GitHub account's token, read for the
+    /// first time; asks for it if nothing has.
+    pub(super) fn waits_for_gh_token(&mut self, t: &Ticket) -> bool {
+        let Some(p) = self.project_of(t) else { return false };
+        let Some(login) = self.projects[p].github_account.clone() else { return false };
+        match self.gh_tokens.get(&t.repo) {
+            Some(g) if g.login == login => g.got.is_none(),
+            _ => {
+                self.read_gh_tokens();
+                true
+            }
+        }
     }
 
     /// Startup instructions for a project agent: what it is, its role, how to reach the
@@ -638,6 +729,49 @@ mod tests {
                 serde_json::from_str(arg.expect("no brief")).unwrap()
             }
         }
+    }
+
+    /// A project's own gh account reaches its sessions as its token, once read: not before, not
+    /// when it couldn't be read, and not for another project or account.
+    #[test]
+    fn a_projects_gh_account_goes_in_its_sessions_environment() {
+        let var = |l: &Launch| {
+            let found = l.env.iter().find(|(k, _)| *k == "GH_TOKEN");
+            found.map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        let mut app = acme_app();
+        let t = ticket_in(&app, "ENG-52");
+        assert!(!app.waits_for_gh_token(&t), "no account, nothing to wait for");
+        assert_eq!(var(&launch_of(&app, "ENG-52")), None);
+
+        app.projects[0].github_account = Some("you-work".into());
+        // Asked for the first time: the start waits, and the read is under way.
+        assert!(app.waits_for_gh_token(&t));
+        assert!(app.waits_for_gh_token(&t));
+        assert_eq!(app.gh_tokens.len(), 1);
+        let token = crate::gh_auth::Token::fake("github.com", "gho_mock_work_token");
+        let acme = Path::new("/src/acme");
+        // An answer for an account the project no longer has is dropped.
+        app.gh_token_read(acme, "you", Ok(token.clone()));
+        assert!(app.waits_for_gh_token(&t));
+        app.gh_token_read(acme, "you-work", Ok(token.clone()));
+        assert!(!app.waits_for_gh_token(&t));
+        assert_eq!(var(&launch_of(&app, "ENG-52")).as_deref(), Some("gho_mock_work_token"));
+
+        // One that couldn't be read: the session starts as gh's active account.
+        app.gh_token_read(acme, "you-work", Err("gh has no token for you-work".into()));
+        assert!(!app.waits_for_gh_token(&t));
+        assert_eq!(var(&launch_of(&app, "ENG-52")), None);
+
+        // Another account: read again, and the old one's token isn't used meanwhile.
+        app.gh_token_read(acme, "you-work", Ok(token));
+        app.projects[0].github_account = Some("you".into());
+        assert!(app.waits_for_gh_token(&t));
+        assert_eq!(var(&launch_of(&app, "ENG-52")), None);
+        // None: what was read for it goes.
+        app.projects[0].github_account = None;
+        app.read_gh_tokens();
+        assert!(app.gh_tokens.is_empty());
     }
 
     fn ticket_in(app: &App, key: &str) -> Ticket {

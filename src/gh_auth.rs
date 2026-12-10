@@ -75,6 +75,11 @@ impl Token {
         Token { var: var_for(host), value: value.into() }
     }
 
+    /// The variable and its value, for a session's environment.
+    pub fn env(&self) -> (&'static str, std::ffi::OsString) {
+        (self.var, (&self.value).into())
+    }
+
     /// Has `cmd` run gh as the account, and as no other: gh's other token variables, from the
     /// user's own environment, are taken out.
     pub fn apply(&self, cmd: &mut Command) {
@@ -370,6 +375,7 @@ mod tests {
         };
         let gh = env(&t);
         assert_eq!(set(&gh), "GH_TOKEN");
+        assert_eq!(t.env().0, "GH_TOKEN");
         assert_eq!(gh.iter().filter(|(_, v)| v.is_none()).count(), 3, "{gh:?}");
         let enterprise = env(&Token::fake("git.acme.test", "gho_secret"));
         assert_eq!(set(&enterprise), "GH_ENTERPRISE_TOKEN");

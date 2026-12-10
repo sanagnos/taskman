@@ -284,3 +284,107 @@ fn a_cli_that_cannot_start_says_so() {
     tui.wait_text("stub ready for ENG-1");
     tui.quit();
 }
+
+/// Project acme as in `fixture`, on GitHub, naming `login` as its own gh account, with a gh
+/// logged into `you-work` only (in the stub tools' folder), and a CLI, `claude-as` (as `stubbed`
+/// writes its own `claude`), that records each start's
+/// account (`account<N>`: `you-work` when it got you-work's token, `other` for another token,
+/// `none` without one; never the token) and `account<N>.pid`. Returns the repo.
+fn as_account(dir: &Path, login: &str) -> PathBuf {
+    let repo = fixture(dir);
+    common::sh(&repo, "git init -q && git remote add origin https://github.com/acme/web.git");
+    let tickets = dir.join("state/taskman/tickets.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&tickets).unwrap()).unwrap();
+    saved["projects"][0]["github_account"] = login.into();
+    std::fs::write(&tickets, saved.to_string()).unwrap();
+    let gh = r#"#!/bin/sh
+case "$*" in
+  "auth token --hostname github.com --user you-work") echo gho_mock_work_token;;
+  "auth token --hostname github.com --user "*) echo "no oauth token found for github.com account $6" >&2; exit 1;;
+  *) echo "gh stub: no answer for $*" >&2; exit 1;;
+esac
+"#;
+    script(&stub_tools(dir), "gh", gh);
+    let cli = r#"#!/bin/sh
+d='DIR'
+n=$(ls "$d" | grep -c '^account[0-9]*$')
+case "$GH_TOKEN" in
+  gho_mock_work_token) a=you-work;;
+  '') a=none;;
+  *) a=other;;
+esac
+echo $$ > "$d/account$n.pid"
+echo "$a" > "$d/account$n.part" && mv "$d/account$n.part" "$d/account$n"
+echo "stub ready as $a"
+exec sleep 300
+"#;
+    script(dir, "claude-as", &cli.replace("DIR", &dir.display().to_string()));
+    repo
+}
+
+/// The account start `n` recorded, once it has.
+fn account(tui: &Tui, n: usize) -> String {
+    let path = tui.dir.join(format!("account{n}"));
+    tui.wait_until(&format!("start {n} not recorded"), || path.exists());
+    std::fs::read_to_string(path).unwrap().trim().to_string()
+}
+
+/// A project's own gh account reaches its sessions as GH_TOKEN: in the pane, and through
+/// `taskman resume`, over a GH_TOKEN of the terminal's own.
+#[test]
+fn a_projects_gh_account_reaches_its_sessions() {
+    let dir = scratch_dir("launch-account");
+    let repo = as_account(&dir, "you-work");
+    let mut cmd = stubbed(&dir);
+    cmd.env("TASKMAN_CLAUDE", dir.join("claude-as"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude-config"))
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GH_TOKEN", "gho_mock_terminal_token");
+    let mut tui = Tui::start("launch-account", &dir, cmd, Duration::from_secs(90));
+    assert_eq!(account(&tui, 0), "you-work");
+    tui.wait_text("stub ready as you-work");
+
+    tui.send(b"\x01t");
+    tui.wait_text("ENG-1 is handed off");
+    let mut resume = common::taskman(&dir);
+    resume
+        .args(["resume", "ENG-1"])
+        .current_dir(&repo)
+        .env("TASKMAN_CLAUDE", dir.join("claude-as"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude-config"))
+        .env("GH_TOKEN", "gho_mock_terminal_token")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let resume = resume.spawn().unwrap();
+    assert_eq!(account(&tui, 1), "you-work");
+    tui.wait_text("ENG-1 is running in another terminal");
+    let pid: i32 =
+        std::fs::read_to_string(dir.join("account1.pid")).unwrap().trim().parse().unwrap();
+    // SAFETY: sends a signal; no memory is involved.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let out = resume.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("gh account"), "{said}");
+    assert!(!said.contains("gho_mock"), "{said}");
+    tui.wait_text("ENG-1 is back");
+    tui.quit();
+}
+
+/// A project whose own gh account gh isn't logged into still starts its sessions, as gh's active
+/// account, and says why.
+#[test]
+fn a_session_starts_without_a_gh_account_gh_isnt_logged_into() {
+    let dir = scratch_dir("launch-account-gone");
+    as_account(&dir, "you-gone");
+    let mut cmd = stubbed(&dir);
+    cmd.env("TASKMAN_CLAUDE", dir.join("claude-as"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude-config"))
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env_remove("GH_TOKEN");
+    let mut tui = Tui::start("launch-account-gone", &dir, cmd, Duration::from_secs(90));
+    assert_eq!(account(&tui, 0), "none");
+    tui.wait_text("started as gh's active account: gh has no token for you-gone on github.com");
+    tui.quit();
+}

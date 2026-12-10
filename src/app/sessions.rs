@@ -188,6 +188,12 @@ impl App {
         if self.tickets[i].reaping() {
             return;
         }
+        // Nor before its project's own GitHub account's token is read, which goes in its
+        // environment: a moment, and the next tick tries again (`start`), as for the reaping.
+        if self.waits_for_gh_token(&self.tickets[i].t.clone()) {
+            self.tickets[i].start = true;
+            return;
+        }
         // A wake's grace is for this start only, whether or not it then succeeds; one put off
         // above, by the reaping, keeps it for the try that follows.
         let woken = std::mem::take(&mut self.tickets[i].woken);
@@ -256,6 +262,12 @@ impl App {
         remove_status_at(&status);
         // So is a turn it left unfinished: this start's first turn begins afresh. Its log stays.
         let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
+        // A token that couldn't be read leaves the session as gh's active account: it starts
+        // anyway, as it did before the project named one, and says why.
+        let without = match self.gh_token(&self.tickets[i].t) {
+            Some(Err(e)) => Some(format!("{} started as gh's active account: {e}", name)),
+            _ => None,
+        };
         let wake = self.wake.clone();
         let (scrollback, colours) = (self.config.scrollback, self.theme.colours);
         match Session::spawn(cmd.clone(), &name, area.height, area.width, scrollback, wake, colours)
@@ -272,6 +284,9 @@ impl App {
                 tv.status.started();
                 if let Some(transcript) = resumed {
                     self.read_limits(i, transcript);
+                }
+                if let Some(msg) = without {
+                    self.warn(msg);
                 }
             }
             // The pane says why; the toast only points there from another ticket.

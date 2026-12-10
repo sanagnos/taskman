@@ -360,6 +360,9 @@ pub struct App {
     /// The accounts gh is logged into, by host, for a project's GitHub account picker, with when
     /// they were asked for; None while gh lists them.
     gh_accounts: std::collections::HashMap<String, projects::GhAccounts>,
+    /// The token of each project's own GitHub account, by folder, for its sessions' environment
+    /// (`App::read_gh_tokens`): in memory only.
+    gh_tokens: std::collections::HashMap<PathBuf, launch::GhToken>,
     /// Each project's default branch, read from git once.
     default_branches:
         std::cell::RefCell<std::collections::HashMap<PathBuf, crate::worktree::DefaultBranch>>,
@@ -530,6 +533,7 @@ impl App {
             form_worktrees: Default::default(),
             open_issues: Default::default(),
             gh_accounts: Default::default(),
+            gh_tokens: Default::default(),
             default_branches: Default::default(),
             github,
             gh_unanswered: Default::default(),
@@ -748,6 +752,7 @@ impl App {
     /// Reads the tokens not read yet, in the background, and builds the clients projects need
     /// (`tracker::Clients::rebuild`). Runs at startup and whenever accounts or projects change.
     fn rebuild_clients(&mut self) {
+        self.read_gh_tokens();
         let report = self.reporter();
         self.trackers.rebuild(&self.config, &self.projects, move |a| {
             let what = format!("reading the token of {}", a.label());
