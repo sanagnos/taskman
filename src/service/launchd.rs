@@ -9,9 +9,9 @@
 //! what status reads, as `launchctl print`'s output isn't meant to be read by programs.
 
 use super::{
-    CALL, Ending, Found, Installation, LOGIN_FLAG, Manager, NOT_INSTALLED, SERVICE_VAR, SESSION,
-    Starts, State, Stop, User, another_holds_the_state, call, kept_path, login_shell, not_inside,
-    not_root, service_taskman_holds_the_state, test_var, tmux_ok, tmux_out, usable_path,
+    CALL, Ending, Found, Installation, LOGIN_FLAG, Manager, NOT_INSTALLED, SERVICE_VAR, Starts,
+    State, Stop, User, another_holds_the_state, call, kept_path, login_shell, not_inside, not_root,
+    service_taskman_holds_the_state, session_there, test_var, tmux_ok, usable_path,
 };
 use crate::cli::out;
 use crate::{keys, process};
@@ -97,7 +97,7 @@ impl Manager for Launchd {
         let file = agent_file(&user);
         let Some(text) = own_agent(&file)? else { return Err(NOT_INSTALLED.into()) };
         // One that runs, started before its program went, is attached to.
-        if !running_now()
+        if !service_taskman_holds_the_state()
             && let Some(exe) = program_gone(&text)
         {
             return Err(format!(
@@ -251,12 +251,6 @@ fn never_restarted() -> bool {
 /// Whether `wait` seconds have passed since `at` with no start counted since.
 fn unstarted_since(at: i64, wait: i64) -> bool {
     crate::util::now() - at > wait && Starts::last().is_none_or(|last| last < at)
-}
-
-/// Whether taskman runs in the service: its tmux session is there, or the service's taskman holds
-/// the state, starting or quitting.
-fn running_now() -> bool {
-    tmux_out(&["has-session", "-t", SESSION]).is_some() || service_taskman_holds_the_state()
 }
 
 /// The agent's file.
@@ -490,7 +484,7 @@ fn state(load: Load) -> State {
         }
         Load::Loaded => {}
     }
-    if tmux_out(&["has-session", "-t", SESSION]).is_some() {
+    if session_there() {
         let for_secs = Starts::last().and_then(|at| u64::try_from(crate::util::now() - at).ok());
         return State::Running { for_secs, restarts: 0 };
     }
@@ -537,7 +531,7 @@ fn install() -> Result<i32, String> {
     crate::store::write_atomic(&file, text.as_bytes())
         .map_err(|e| format!("couldn't write {}: {e}", crate::store::tilde(&file)))?;
     let was_loaded = loaded();
-    if was_loaded && running_now() {
+    if was_loaded && service_taskman_holds_the_state() {
         out!("Installed again. taskman runs in the service already; the change applies when it");
         out!("next starts: quit it ({} q in it), then taskman attach starts it.", keys::prefix());
     } else if let Some(who) = another_holds_the_state() {
@@ -615,15 +609,16 @@ impl Installation for InstalledAgent {
     /// no login session there's nothing loaded: only the file goes.
     fn remove(&self) -> Result<(), String> {
         if logged_in().is_ok() && loaded() {
-            if running_now() {
+            if service_taskman_holds_the_state() {
                 out!("Stopping taskman: it saves and quits as on {} q.", keys::prefix());
             }
             unload().map_err(|e| format!("couldn't stop the taskman service: {e}"))?;
         }
-        // A tmux server its supervisor didn't stop, killed before it could.
-        if !service_taskman_holds_the_state() {
-            super::stop_leftover();
-        }
+        // A tmux server from before the server was the supervisor's child (it ran as a daemon,
+        // which launchd doesn't end with the job), its supervisor killed before it could stop it:
+        // with its taskman, still holding the state. Unloaded, the service has no server of its
+        // own.
+        super::stop_leftover();
         std::fs::remove_file(&self.file)
             .map_err(|e| format!("couldn't remove {}: {e}", crate::store::tilde(&self.file)))?;
         Starts::reset();
@@ -646,7 +641,7 @@ fn status() -> Result<i32, String> {
         return Ok(code);
     };
     let gone = program_gone(&text);
-    let running = running_now();
+    let running = service_taskman_holds_the_state();
     let (line, code) = match &gone {
         Some(exe) if !running => {
             (format!("stopped: taskman isn't at {exe} any more: {INSTALL_AGAIN}"), 3)

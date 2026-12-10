@@ -33,6 +33,7 @@ fn fake_systemd(dir: &Path) -> PathBuf {
     let unit = units.join("taskman.service");
     let calls = dir.join("calls");
     let state = dir.join("state/taskman");
+    let serving = common::fake_service_taskman(&dir.join("sd"), &state);
     let (sd, unit, calls, units) = (sd.display(), unit.display(), calls.display(), units.display());
     let state = state.display();
     script(
@@ -41,6 +42,7 @@ fn fake_systemd(dir: &Path) -> PathBuf {
         &format!(
             r#"#!/bin/sh
 echo "systemctl $*" >> '{calls}'
+{serving}
 if [ -e '{sd}/unreachable' ]; then
   echo "Failed to connect to bus: No medium found" >&2; exit 1
 fi
@@ -81,12 +83,13 @@ case "$*" in
       echo activating > '{sd}/active'; echo active > '{sd}/active-next'; exit 0
     fi
     echo active > '{sd}/active'
+    serve
     [ -e '{sd}/session-after' ] || touch '{sd}/session' ;;
   "--user disable --now taskman.service")
     if [ -e '{sd}/stop-fails' ]; then
       echo "Job for taskman.service failed." >&2; exit 1
     fi
-    echo inactive > '{sd}/active'; rm -f '{sd}/session'
+    echo inactive > '{sd}/active'; rm -f '{sd}/session'; unserve
     # The service's taskman quits: here, the process holding the state folder's lock.
     if [ -e '{sd}/stop-kills' ]; then
       kill "$(cat '{state}/lock')"
@@ -126,6 +129,7 @@ esac
             r#"#!/bin/sh
 [ "$*" = -V ] && {{ cat '{sd}/tmux-version' 2>/dev/null || echo 'tmux 3.4'; exit 0; }}
 echo "tmux $*" >> '{calls}'
+{serving}
 case "$*" in
   "-S "*" has-session -t taskman")
     if [ -e '{sd}/session-after' ]; then
@@ -667,18 +671,31 @@ fn environment(pid: i32) -> Vec<String> {
 }
 
 /// Waits for taskman to have drawn its screen, so it has its terminal, and for the supervisor's
-/// tmux client, which started it, to have ended.
+/// tmux client, which started it, to have ended: its one child left is its tmux server.
 fn drawn(dir: &Path, supervisor: &Child) {
     pane_pid(dir);
     wait_for(dir, "taskman to draw", || {
         let screen = tmux(dir).args(["capture-pane", "-p", "-t", "taskman"]).output();
         screen.is_ok_and(|o| !stdout(&o).trim().is_empty())
     });
-    let id = supervisor.id();
+    let server = server_pid(dir).to_string();
     wait_for(dir, "the supervisor's tmux client to end", || {
-        let children = std::fs::read_to_string(format!("/proc/{id}/task/{id}/children"));
-        children.is_ok_and(|c| c.trim().is_empty())
+        children(supervisor.id()) == [server.as_str()]
     });
+}
+
+/// The pids of `pid`'s children.
+fn children(pid: u32) -> Vec<String> {
+    let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"));
+    children.unwrap_or_default().split_whitespace().map(str::to_string).collect()
+}
+
+/// `pid`'s process group.
+fn group(pid: u32) -> u32 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let (_, rest) = stat.rsplit_once(") ").unwrap();
+    // After the name: state, ppid, pgrp.
+    rest.split(' ').nth(2).unwrap().parse().unwrap()
 }
 
 /// The supervisor's tmux server's pid.
@@ -766,6 +783,46 @@ fn a_tmux_conf_ending_detached_sessions_doesnt_end_the_service() {
     drawn(&dir, &child);
     let pid = pane_pid(&dir);
     wait_for(&dir, "taskman to catch signals", || catches_sigterm(pid.cast_unsigned()));
+    assert!(tmux(&dir).args(["has-session", "-t", "taskman"]).status().unwrap().success());
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn attach_leaves_the_tmux_conf_to_the_supervisors_start() {
+    if !tmux_here() {
+        return;
+    }
+    // A tmux.conf with a command tmux waits for, as plugin managers have: what comes after it
+    // applies after the supervisor's start only if that start isn't the server's first client.
+    // attach polling for the session as the service starts comes first only by chance;
+    // `attach_asks_tmux_nothing_until_the_services_taskman_holds_the_state` is the sure check.
+    let dir = scratch_dir("service-conf-wait");
+    installed(&dir);
+    std::fs::write(dir.join("sd/active"), "failed").unwrap();
+    // The real supervisor's taskman, not the fake's; the real tmux, for attach as for it.
+    std::fs::write(dir.join("sd/no-serve"), "").unwrap();
+    common::unserve(&dir.join("sd"));
+    std::fs::remove_file(dir.join("bin/tmux")).unwrap();
+    let conf = "run-shell 'sleep 1'\nset -g history-limit 12345\nset -g destroy-unattached on\n";
+    std::fs::write(dir.join("home/.tmux.conf"), conf).unwrap();
+    let (done, attached) = std::sync::mpsc::channel();
+    let attaching = dir.clone();
+    std::thread::spawn(move || {
+        let tmpdir = attaching.join("tmux").display().to_string();
+        let _ = done.send(attach(&attaching, &[("TMUX_TMPDIR", &tmpdir)]));
+    });
+    wait_for(&dir, "attach to start the service", || {
+        calls(&dir).iter().any(|c| c == "systemctl --user start taskman.service")
+    });
+    let (child, _server) = supervisor(&dir, &[]);
+    drawn(&dir, &child);
+    // Done once the session was there: it has no terminal to attach with.
+    attached.recv_timeout(LIMIT).expect("attach to end");
+    let pane = tmux(&dir).args(["display", "-p", "-t", "taskman", "#{history_limit}"]).output();
+    assert_eq!(stdout(&pane.unwrap()).trim(), "12345");
     assert!(tmux(&dir).args(["has-session", "-t", "taskman"]).status().unwrap().success());
     // SAFETY: kill sends a signal and touches no memory.
     unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
@@ -1115,6 +1172,107 @@ fn the_tmux_server_ending_is_a_failure() {
     let (code, err) = ended(&dir, child);
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("the tmux server ended, and taskman with it"), "{err}");
+    assert!(err.contains("taskman service: tmux's server was killed by signal 9"), "{err}");
+}
+
+#[test]
+fn the_tmux_server_is_the_supervisors_own_child() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-own-child");
+    let (child, _server) = supervisor(&dir, &[]);
+    drawn(&dir, &child);
+    let server = server_pid(&dir).cast_unsigned();
+    // `drawn` saw it as the supervisor's one child; and in its process group, which launchd ends
+    // with the supervisor.
+    assert_eq!(group(server), group(child.id()));
+    // SAFETY: kill sends a signal and touches no memory.
+    unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    // Ended by the supervisor, so nothing about how it ended goes to the journal.
+    assert!(!err.contains("tmux's server"), "{err}");
+}
+
+#[test]
+fn a_server_that_wont_stop_on_the_socket_is_refused() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-wont-stop");
+    // Something on the socket that takes connections and no tmux command: kill-server can't
+    // stop it, and tmux -D would join it.
+    let sock = socket(&dir);
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    std::fs::set_permissions(
+        sock.parent().unwrap(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            drop(conn);
+        }
+    });
+    let (child, _server) = supervisor(&dir, &[]);
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("the service's socket, takes connections and didn't stop"), "{err}");
+    assert!(!alive(&dir).exists(), "taskman started");
+}
+
+#[test]
+fn a_server_that_cant_make_its_socket_is_a_failed_start() {
+    if !tmux_here() {
+        return;
+    }
+    // SAFETY: geteuid reads no memory and can't fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("root writes in any folder: skipping");
+        return;
+    }
+    let dir = scratch_dir("service-no-socket");
+    // A socket folder tmux would use, but can't write in: tmux 3.3 and later say so and exit;
+    // 3.2 runs on without a word, until the supervisor stops waiting for it.
+    let folder = socket(&dir).parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&folder).unwrap();
+    let mode =
+        |m| std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(m));
+    mode(0o500).unwrap();
+    let (child, _server) = supervisor_with(&dir, &[], &[("TASKMAN_TEST_LISTEN_MS", "5000")]);
+    let (code, err) = ended(&dir, child);
+    mode(0o700).unwrap();
+    assert_eq!(code, Some(1), "{err}");
+    let version = Command::new("tmux").arg("-V").output().unwrap();
+    if stdout(&version).starts_with("tmux 3.2") {
+        assert!(err.contains("tmux's server never listened on "), "{err}");
+    } else {
+        assert!(err.contains("taskman service: tmux: error creating "), "{err}");
+        assert!(err.contains("tmux's server exited with 1 as it started"), "{err}");
+    }
+}
+
+#[test]
+fn what_tmux_says_as_it_fails_reaches_the_journal() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-tmux-says");
+    // A socket path longer than a socket's address holds (108 bytes on Linux): tmux -D says so
+    // and exits, before it's a server, and the supervisor's start client fails as it does, with no
+    // second try.
+    let long = dir.join("tmux").join("x".repeat(110));
+    std::fs::create_dir_all(&long).unwrap();
+    let (child, _server) = supervisor_with_os(&dir, &[], &[("TMUX_TMPDIR", long.as_os_str())]);
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("taskman service: tmux: error connecting to "), "{err}");
+    // Whichever is seen first: the server gone, or the client's words for the same failure.
+    let start_failed = err.contains("tmux's server exited with 1 as it started")
+        || err.contains("tmux didn't start taskman: error connecting to ");
+    assert!(start_failed, "{err}");
 }
 
 #[test]
@@ -1323,6 +1481,23 @@ fn attach_starts_a_stopped_service_first() {
 }
 
 #[test]
+fn attach_asks_tmux_nothing_until_the_services_taskman_holds_the_state() {
+    let dir = scratch_dir("attach-not-ready");
+    installed(&dir);
+    std::fs::write(dir.join("sd/active"), "failed").unwrap();
+    std::fs::remove_file(dir.join("sd/session")).unwrap();
+    // A supervisor that never gets as far as starting taskman.
+    std::fs::write(dir.join("sd/no-serve"), "").unwrap();
+    common::unserve(&dir.join("sd"));
+    let out = attach(&dir, &[("TASKMAN_TEST_ATTACH_WAIT_MS", "1000")]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("its tmux session isn't there"), "{}", stderr(&out));
+    // Not even a look: it could be the first client of a server the supervisor is starting.
+    let tmux: Vec<_> = calls(&dir).into_iter().filter(|c| c.starts_with("tmux ")).collect();
+    assert!(tmux.is_empty(), "{tmux:?}");
+}
+
+#[test]
 fn attach_says_when_the_service_stops_as_it_starts() {
     let dir = scratch_dir("attach-stops");
     installed(&dir);
@@ -1381,6 +1556,7 @@ fn attach_leaves_another_taskman_on_the_state_alone() {
     installed(&dir);
     std::fs::write(dir.join("sd/active"), "inactive").unwrap();
     std::fs::remove_file(dir.join("sd/session")).unwrap();
+    common::unserve(&dir.join("sd"));
     std::fs::create_dir_all(dir.join("state/taskman")).unwrap();
     let lock = std::fs::File::create(dir.join("state/taskman/lock")).unwrap();
     // SAFETY: flock on a file this test holds open.
@@ -1419,6 +1595,8 @@ impl ServiceTaskman {
     }
 
     fn hold(dir: &Path, env: &[(&str, &str)], arg: &str) -> Self {
+        // In place of the fake systemd's.
+        common::unserve(&dir.join("sd"));
         let state = dir.join("state/taskman");
         std::fs::create_dir_all(&state).unwrap();
         let code = r#"open(my $f, ">", "lock") or die; flock($f, 2) or die;
@@ -1505,6 +1683,20 @@ fn attach_gives_up_on_a_session_that_never_comes() {
         stderr(&out).contains("the taskman service runs, but its tmux session isn't there"),
         "{}",
         stderr(&out)
+    );
+    // A state folder the service doesn't share: where to set it (the login file of the shell
+    // running the tests), and how to start it afresh.
+    let said = stderr(&out);
+    assert!(
+        said.contains("the service has a different state folder from this shell's: set it in ~/."),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            " too. Then start the service afresh: attach to it with: tmux -N -L taskman-dev \
+             attach -t taskman, quit taskman there, then run taskman attach"
+        ),
+        "{said}"
     );
     // It was running: nothing to start.
     assert!(!acts(&dir).iter().any(|c| c.contains("start")), "{:?}", acts(&dir));
