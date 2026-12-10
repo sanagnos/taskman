@@ -8,6 +8,7 @@ use super::ticket::merged_head;
 use super::tickets::{Closed, left_open};
 use super::{ASK_ARMS, AgentState, App, Away, FormKind, HelpView, LinkList, Mode, SettingsItem};
 use crate::selection;
+use crate::service::detach;
 use crate::session::Session;
 use crate::store::{self, UiPrefs};
 use crate::ui;
@@ -133,6 +134,8 @@ impl App {
             return;
         }
         self.dismiss_error();
+        // After the error goes, which would have hidden the tip.
+        self.say_how_to_detach();
         // A key ends a drag under way; Esc is all it does.
         if self.cancel_drag(key.code == KeyCode::Esc) {
             return;
@@ -225,6 +228,17 @@ impl App {
                     SettingsItem::Account(i.min(self.config.accounts.len().saturating_sub(1))),
                     false,
                 );
+                return;
+            }
+            // `d` detaches the terminal that pressed it, in the service only: each key only where
+            // it's offered. Every `d` here must detach: the binding unbound itself as it ran, and
+            // the note it left would be taken for a later `d`'s.
+            Mode::ConfirmQuit
+                if self.in_service
+                    && key.code == KeyCode::Char(detach::KEY)
+                    && key.modifiers.is_empty() =>
+            {
+                self.detach();
                 return;
             }
             // A dialog waits for Enter (yes) or Esc (cancel), so a stray key can't answer it.

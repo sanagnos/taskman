@@ -645,6 +645,15 @@ fn prefix_menu() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
+/// In the background service, `q` quits or detaches.
+#[test]
+fn prefix_menu_in_the_service() {
+    let mut app = acme_app();
+    crate::app::test_support::in_service(&mut app);
+    app.on_key(crate::app::test_support::ctrl('a'));
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
 /// The menu is sized to the whole screen: narrower, a row that doesn't fit goes on under its
 /// first command.
 #[test]
@@ -714,6 +723,15 @@ fn help_at_60_columns() {
 #[test]
 fn quit_dialog() {
     let mut app = acme_app();
+    app.mode = Mode::ConfirmQuit;
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// In the background service, the quit dialog offers to detach first.
+#[test]
+fn quit_dialog_in_the_service() {
+    let mut app = acme_app();
+    crate::app::test_support::in_service(&mut app);
     app.mode = Mode::ConfirmQuit;
     assert_snapshot!(draw(&mut app, 80, 24));
 }

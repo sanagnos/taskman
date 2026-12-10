@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+pub mod detach;
 mod launchd;
 mod systemd;
 mod tokens;
@@ -36,10 +37,11 @@ fn attach_usage() -> String {
         "Usage: taskman attach
 
 Attaches this terminal to taskman running in the background (taskman service install), starting
-it first if it's stopped. Detach with tmux's prefix, then d: taskman runs on.
+it first if it's stopped. Detach with {p} q, then d, or tmux's prefix, then d: taskman runs on.
 
 The same by hand, once it runs: tmux -N -L {} attach -t {SESSION}",
-        label()
+        label(),
+        p = keys::prefix(),
     )
 }
 
@@ -515,7 +517,8 @@ pub fn not_inside(command: &str) -> Result<(), String> {
     if inside_the_service() {
         return Err(format!(
             "this shell runs inside taskman's background service, which {command} stops: detach \
-             (tmux's prefix, then d), then run it again from outside"
+             ({} q, then d, or tmux's prefix, then d), then run it again from outside",
+            keys::prefix()
         ));
     }
     Ok(())
@@ -603,14 +606,20 @@ pub fn kept_path(path: &str, is_dir: impl Fn(&Path) -> bool) -> Option<String> {
 /// pid and the session's number, with commas between), names the service's server: a socket
 /// named `label()` in tmux's folder for user `uid`, wherever `TMUX_TMPDIR` put that.
 pub fn inside_service(tmux_env: &str, uid: u32) -> bool {
+    service_socket(tmux_env, uid).is_some()
+}
+
+/// The service's socket in `tmux_env`, when it names the service's server (`inside_service`).
+fn service_socket(tmux_env: &str, uid: u32) -> Option<&Path> {
     // From the end: a socket's path may hold a comma.
     let mut parts = tmux_env.rsplitn(3, ',');
     let socket = match (parts.next(), parts.next(), parts.next()) {
         (Some(_), Some(_), Some(socket)) => Path::new(socket),
-        _ => return false,
+        _ => return None,
     };
-    socket.file_name().is_some_and(|n| n == label())
-        && socket.parent().and_then(Path::file_name).is_some_and(|n| *n == *format!("tmux-{uid}"))
+    let ours = socket.file_name().is_some_and(|n| n == label())
+        && socket.parent().and_then(Path::file_name).is_some_and(|n| *n == *format!("tmux-{uid}"));
+    ours.then_some(socket)
 }
 
 /// Whether this shell runs in the service's tmux.
@@ -660,7 +669,10 @@ fn another_holds_the_state() -> Option<String> {
 /// Never starts a tmux server of its own: one started here would be this login's, and end with it.
 fn attach_now() -> Result<i32, String> {
     if in_the_service() {
-        out!("You're attached to it already. Detach with tmux's prefix, then d.");
+        out!(
+            "You're attached to it already. Detach with {} q, then d, or tmux's prefix, then d.",
+            keys::prefix()
+        );
         return Ok(0);
     }
     not_root("attaches to")?;
@@ -1660,6 +1672,15 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         "-g",
         COLOURS_SLOT,
         COLOURS_AS_SENT,
+        ";",
+        // On, so taskman's pane gets the focus as a terminal attaches, on tmux 3.2 (3.3 and later
+        // give it regardless), which is how taskman knows one has (`App::focus_gained`): to ask
+        // its colours again, and to say how to detach. On any tmux it passes on the terminal's own
+        // focus changes too, which notifications go by.
+        "set-option",
+        "-s",
+        "focus-events",
+        "on",
         ";",
         "set-environment",
         "-g",

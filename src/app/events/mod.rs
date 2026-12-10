@@ -6,8 +6,8 @@
 use super::sessions::HAND_OFF_WAIT;
 use super::test_support::{
     acme_app, ago, answer_choices, attach, attach_crashed, attach_ended, attach_slow, browser,
-    ctrl, draw, key, lay_out, long_sidebar, offline, panicking, reaped, sent, settle, settle_until,
-    toast,
+    ctrl, draw, in_service, key, lay_out, long_sidebar, offline, panicking, reaped, sent, settle,
+    settle_until, toast,
 };
 use super::{AgentState, App, Away, Gone, Hit, Mode, sync::Msg};
 use crate::store::{self, Saved};

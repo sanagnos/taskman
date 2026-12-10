@@ -225,7 +225,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.apply_selection(f.buffer_mut());
     draw_selecting(f, app);
     if app.prefix && matches!(app.mode, Mode::Normal) {
-        draw_prefix_menu(f, a.footer);
+        draw_prefix_menu(f, a.footer, app.in_service);
     }
     dialogs::draw_dialog(f, app);
 }

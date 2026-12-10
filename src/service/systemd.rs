@@ -677,7 +677,7 @@ fn install() -> Result<i32, String> {
         out!("Installed: taskman runs in the background, in tmux.");
         true
     };
-    out!("Attach with: taskman attach (and detach with tmux's prefix, then d)");
+    out!("Attach with: taskman attach (and detach with {} q, then d)", crate::keys::prefix());
     if !carries_path(&text) {
         out!("This shell's PATH can't go in the service: its sessions get a login's PATH.");
     }

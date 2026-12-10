@@ -21,6 +21,7 @@
 
 use crate::background;
 use crate::selection::{self, Panel, Selection};
+use crate::service::detach::Step;
 use crate::store::{self, Config, Project, Saved, Ticket, UiPrefs};
 use crate::tracker::{self, Access};
 use crate::ui::{self, Areas};
@@ -193,6 +194,28 @@ impl Scroll {
     }
 }
 
+/// The quit dialog's detach steps, run on their thread (`service::detach::step`), each reporting
+/// back what `detach_reply` says of it.
+fn detach_key(tx: &sync::Sender) -> Arc<dyn Fn(Step) + Send + Sync> {
+    let tx = tx.clone();
+    Arc::new(move |step| {
+        let tx = tx.clone();
+        let done = move |ok: bool| {
+            if let Some(msg) = detach_reply(step, ok) {
+                let _ = tx.send(msg);
+            }
+        };
+        crate::service::detach::step(step, Box::new(done));
+    })
+}
+
+/// What a detach step that did (`ok`) or didn't do what it's for says: only a detach that
+/// detached nobody, which says how to detach instead.
+fn detach_reply(step: Step, ok: bool) -> Option<Msg> {
+    (step == Step::Detach && !ok)
+        .then(|| Msg::Toast(Level::Warn, "Couldn't detach: press tmux's prefix, then d".into()))
+}
+
 /// How long a dialog that opened by itself ignores keys.
 pub const ASK_ARMS: Duration = Duration::from_millis(1500);
 
@@ -278,6 +301,16 @@ pub struct App {
     /// Whether taskman runs in tmux, which answers the colour queries with the attached client's
     /// terminal's: so they're asked again when a client may have attached (`maybe_attached`).
     pub in_tmux: bool,
+    /// Whether this is the background service's taskman (`crate::is_service_pane`), in the
+    /// service's tmux (`service::detach::available`): its quit dialog can detach the terminal
+    /// that pressed `d` instead.
+    pub in_service: bool,
+    /// Whether `d` is bound in the service's tmux for the quit dialog (`keep_detach_key`).
+    detach_armed: bool,
+    /// Runs a step of the quit dialog's detach key (`service::detach::step`, on a thread of its
+    /// own), warning when a detach fails; tests swap it so they never reach a tmux, and record
+    /// the steps.
+    pub(crate) detach_key: Arc<dyn Fn(crate::service::detach::Step) + Send + Sync>,
     /// Asking again since a client may have attached (`theme::Again`).
     asking_again: Option<theme::Again>,
     /// The colour replies being picked out of the input (`take_input`).
@@ -468,6 +501,9 @@ impl App {
             events_unrotated: false,
             focused: None,
             in_tmux: false,
+            in_service: false,
+            detach_armed: false,
+            detach_key: detach_key(&tx),
             asking_again: None,
             catch: theme::Catch::default(),
             replied: theme::Replies::default(),
@@ -785,6 +821,29 @@ impl App {
         self.quit = true;
     }
 
+    /// In the service, binds the quit dialog's detach key in tmux while the dialog is open, and
+    /// unbinds it once it's closed, however it closed (`service::detach`). Run after each event
+    /// and each pass's messages, the only ways the dialog opens or closes. Not as taskman ends:
+    /// the supervisor ends the service's tmux then, and the binding with it.
+    pub fn keep_detach_key(&mut self) {
+        let open = self.in_service && matches!(self.mode, Mode::ConfirmQuit);
+        if open != self.detach_armed {
+            self.detach_armed = open;
+            let step = if open { Step::Arm } else { Step::Disarm };
+            (self.detach_key)(step);
+        }
+    }
+
+    /// The quit dialog's `d`, in the service: detaches the terminal that pressed it
+    /// (`service::detach`), while taskman and its sessions run on for any other terminal attached
+    /// and the next `taskman attach`.
+    pub(super) fn detach(&mut self) {
+        self.mode = Mode::Normal;
+        // The detach unbinds the key, after the binding on the same thread.
+        self.detach_armed = false;
+        (self.detach_key)(Step::Detach);
+    }
+
     /// Stops every session, together (`session::stop_all`), so quitting takes a moment in all
     /// rather than one per session, and waits for the CLIs of sessions stopped earlier that are
     /// still being reaped, so none runs on unattended.
@@ -1067,6 +1126,20 @@ fn unsaved(path: &Path, e: &anyhow::Error) -> String {
 mod tests {
     use super::{quit_waits_for, take_leftover_status};
     use crate::store::{self, Saved, Ticket};
+
+    /// Only a detach that detached nobody says so, with the way out; binding and unbinding
+    /// quietly.
+    #[test]
+    fn a_detach_that_failed_says_how_to_detach() {
+        use super::{Level, Msg, Step, detach_reply};
+        let warned = detach_reply(Step::Detach, false);
+        let Some(Msg::Toast(Level::Warn, why)) = warned else { panic!("no warning") };
+        assert_eq!(why, "Couldn't detach: press tmux's prefix, then d");
+        assert!(detach_reply(Step::Detach, true).is_none());
+        for step in [Step::Arm, Step::Disarm] {
+            assert!(detach_reply(step, false).is_none() && detach_reply(step, true).is_none());
+        }
+    }
 
     #[test]
     fn says_which_removals_a_quit_waits_for() {

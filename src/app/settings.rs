@@ -59,6 +59,14 @@ pub(super) fn prefix_tip(prefix: keys::Prefix, tmux: Option<&str>, screen: bool)
     ))
 }
 
+/// How to leave the service's taskman running, said once as a terminal first attaches.
+pub(super) fn detach_tip(prefix: keys::Prefix) -> String {
+    format!(
+        "Detach with {prefix} q, then d (or tmux's prefix, then d): taskman and its sessions keep \
+         running"
+    )
+}
+
 /// What else the prefix key is used for, under its field in Settings.
 pub(super) fn prefix_hint(p: keys::Prefix) -> String {
     format!("{}. {p} a sends {p} itself to the session", p.conflict())
@@ -327,11 +335,30 @@ impl App {
     pub fn focus_gained(&mut self, now: Instant) {
         self.focused = Some(true);
         self.maybe_attached(now);
+        // The service's tmux sends taskman's pane the focus only while a terminal is attached.
+        self.say_how_to_detach();
     }
 
     /// The terminal's size changed: in tmux, perhaps a client attaching (`maybe_attached`).
     pub fn resized(&mut self, now: Instant) {
         self.maybe_attached(now);
+    }
+
+    /// In the service, as a focus or a key says a terminal is attached: says how to detach, once
+    /// ever, as its keys stay in the quit dialog. The service's taskman starts with none attached,
+    /// so a tip at start would go unseen, and a new size can come with none. The focus an attach
+    /// brings comes with a new size, which crossterm reads only with the next input: so the tip
+    /// may come with the first key.
+    pub(super) fn say_how_to_detach(&mut self) {
+        // An error stays until a key, and would hide the tip: it waits for that key.
+        if self.toast.as_ref().is_some_and(|t| t.level == super::Level::Error) {
+            return;
+        }
+        if self.in_service && !self.prefs.detach_tip_shown {
+            self.prefs.detach_tip_shown = true;
+            self.save();
+            self.toast_for(detach_tip(keys::prefix()), Duration::from_secs(8));
+        }
     }
 
     /// In tmux, a client attaching gives the pane the focus and, unless it's the same size, a new
