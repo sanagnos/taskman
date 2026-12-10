@@ -151,6 +151,8 @@ enum Runner {
 pub struct GithubConfig {
     pub repo: Repo,
     runner: Runner,
+    /// The project's own GitHub account (`Project::github_account`); None for gh's active one.
+    login: Option<String>,
 }
 
 const ISSUE: &str = "query($owner: String!, $name: String!, $number: Int!, $comments: Int!) {
@@ -182,7 +184,12 @@ const OPEN: &str = "query($owner: String!, $name: String!) {
 impl GithubConfig {
     /// The client for the repository `site` names, running gh in the project folder `dir`.
     pub fn new(site: &str, dir: &Path) -> Option<Self> {
-        Some(Self { repo: Repo::parse(site)?, runner: Runner::Gh(dir.to_path_buf()) })
+        Some(Self { repo: Repo::parse(site)?, runner: Runner::Gh(dir.to_path_buf()), login: None })
+    }
+
+    /// The same client, run as the project's own GitHub account; None for gh's active one.
+    pub fn with_account(self, login: Option<&str>) -> Self {
+        Self { login: login.map(String::from), ..self }
     }
 
     fn query(&self, query: &str, vars: &[(&str, String)]) -> Result<Value, FetchError> {
@@ -210,7 +217,7 @@ impl GithubConfig {
         match &self.runner {
             // A safety net: unit tests never run gh, even through an App's background fetch.
             Runner::Gh(_) if cfg!(test) => Err("unit tests don't run gh".into()),
-            Runner::Gh(dir) => github::gh(dir, &args),
+            Runner::Gh(dir) => github::Caller::new(dir, self.login.as_deref()).run(&args),
             #[cfg(test)]
             Runner::Replay(r) => r.lock().unwrap().reply(&args),
         }
@@ -240,6 +247,7 @@ impl GithubConfig {
             let refused = lower.contains("http 4") || lower.contains("error connecting");
             let unrun = e == github::Gh::Missing.why()
                 || e == github::Gh::LoggedOut.why()
+                || crate::gh_auth::unread(&e)
                 || e.starts_with("could not run gh");
             if refused || unrun {
                 self.explain(&e)
@@ -250,12 +258,35 @@ impl GithubConfig {
         Ok(parse_created(&out, prefix, &place)?)
     }
 
-    /// What a failed call means and what to do about it. gh's active account is the one used, and
-    /// people often have two (work and personal), so access errors name the repository and host.
-    /// gh's error text is all it says, so the kind is read from it.
+    /// What a failed call means and what to do about it. gh's active account is the one used
+    /// unless the project names its own, and people often have two (work and personal), so access
+    /// errors name the repository, the host and the project's account. gh's error text is all it
+    /// says, so the kind is read from it.
     fn explain(&self, e: &str) -> FetchError {
         let (repo, host) = (self.repo.spec(), &self.repo.host);
         let lower = e.to_lowercase();
+        if crate::gh_auth::unread(e) {
+            return FetchError::Auth(e.to_string());
+        }
+        if let Some(login) = &self.login {
+            let login = crate::untrusted::line(login);
+            let pick = "or pick another GitHub account in the project's settings";
+            if lower.contains("could not resolve to a repository") || lower.contains("http 404") {
+                return FetchError::Other(format!(
+                    "gh can't see {repo} on {host} as {login}: it doesn't exist, or {login} can't reach it. Log in again with gh auth login -h {host} -s repo for a private repository, {pick}"
+                ));
+            } else if lower.contains("http 401") || lower.contains("bad credentials") {
+                return FetchError::Auth(format!(
+                    "{host} rejected gh's login as {login}; run gh auth login -h {host}, {pick}"
+                ));
+            } else if lower.contains("scope") {
+                return FetchError::Auth(format!(
+                    "{login}'s token in gh can't read {repo}'s issues; run gh auth login -h {host} -s repo"
+                ));
+            } else if lower.contains("http 403") || lower.contains("resource not accessible") {
+                return FetchError::Auth(format!("{login} can't read {repo}'s issues; {pick}"));
+            }
+        }
         // gh's errors can run over lines ("error connecting to …", then advice); a panel shows
         // one line.
         let one_line = || {
@@ -444,8 +475,11 @@ pub(crate) mod tests {
                 .collect(),
             calls: Vec::new(),
         }));
-        let cfg =
-            GithubConfig { repo: Repo::parse(site).unwrap(), runner: Runner::Replay(rec.clone()) };
+        let cfg = GithubConfig {
+            repo: Repo::parse(site).unwrap(),
+            runner: Runner::Replay(rec.clone()),
+            login: None,
+        };
         (cfg, rec)
     }
 
@@ -621,6 +655,35 @@ pub(crate) mod tests {
             cfg.fetch("WEB", |s| s.to_string()).unwrap_err(),
             Other("WEB has no issue number".into())
         );
+    }
+
+    /// A project with its own GitHub account: errors name it, and send to its settings rather than
+    /// to gh auth switch, which wouldn't change what the project uses.
+    #[test]
+    fn says_which_account_couldnt_see_the_issue() {
+        let fetch = |reply: Result<&str, &str>| {
+            let (cfg, _) = replay("acme/web", vec![reply]);
+            let e = cfg.with_account(Some("you-work")).fetch("WEB-45", |s| s.to_string());
+            e.unwrap_err()
+        };
+        let pick = "or pick another GitHub account in the project's settings";
+        assert_eq!(
+            fetch(Ok(include_str!("../tests/fixtures/github/no-repository.json"))),
+            Other(format!(
+                "gh can't see acme/web on github.com as you-work: it doesn't exist, or you-work can't reach it. Log in again with gh auth login -h github.com -s repo for a private repository, {pick}"
+            ))
+        );
+        assert_eq!(
+            fetch(Err("HTTP 403: Resource not accessible by integration")),
+            Auth(format!("you-work can't read acme/web's issues; {pick}"))
+        );
+        let logged_out =
+            "gh isn't logged in as you-work on github.com: run gh auth login --hostname github.com";
+        assert_eq!(fetch(Err(logged_out)), Auth(logged_out.into()));
+        for e in [fetch(Err("HTTP 401: Bad credentials")), fetch(Err("needs the scope repo"))] {
+            assert!(e.to_string().contains("you-work"), "{e}");
+            assert!(!e.to_string().contains("gh auth switch"), "{e}");
+        }
     }
 
     #[test]

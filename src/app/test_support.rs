@@ -586,6 +586,24 @@ pub(crate) fn answer_choices(app: &mut App, got: Result<&[(&str, &str)], &str>) 
     }
 }
 
+/// gh's answer to the listing of its accounts on `host`, as its thread sends it: `logins`, the
+/// first the active one. The listing itself never runs gh in unit tests.
+pub(crate) fn gh_lists(app: &mut App, host: &str, logins: &[&str]) {
+    let accounts = logins
+        .iter()
+        .enumerate()
+        .map(|(i, l)| crate::gh_auth::Account { login: l.to_string(), active: i == 0 })
+        .collect();
+    app.tx.send(super::sync::Msg::GhAccounts(host.into(), Ok(accounts))).unwrap();
+    app.drain_messages();
+}
+
+/// gh failing to list its accounts on `host`, saying `e`.
+pub(crate) fn gh_lists_failed(app: &mut App, host: &str, e: &str) {
+    app.tx.send(super::sync::Msg::GhAccounts(host.into(), Err(e.into()))).unwrap();
+    app.drain_messages();
+}
+
 /// The toast showing, if any.
 pub(crate) fn toast(app: &App) -> Option<&str> {
     app.toast.as_ref().map(|t| t.msg.as_str())

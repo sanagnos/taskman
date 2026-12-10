@@ -1087,6 +1087,24 @@ fn project_settings_branch_presets() {
     assert_snapshot!(crate::app::test_support::draw_cursor(&mut app, 120, 40));
 }
 
+/// A project's own gh account, picked among the accounts gh listed on its host.
+#[test]
+fn project_settings_gh_account() {
+    let mut app = acme_app();
+    app.projects[0].github_account = Some("you-work".into());
+    app.open_settings(SettingsItem::Project(0), true);
+    crate::app::test_support::answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    crate::app::test_support::gh_lists(&mut app, "github.com", &["you", "you-work"]);
+    for _ in 0..20 {
+        let Mode::Settings(s) = &app.mode else { panic!("Settings closed") };
+        if s.form.fields[s.form.focus].label == "gh account" {
+            break;
+        }
+        app.on_key(crate::app::test_support::key(KeyCode::Tab));
+    }
+    assert_snapshot!(crate::app::test_support::draw_cursor(&mut app, 120, 40));
+}
+
 // ---- first run: a new project with Jira, signed in, to its Jira project ---------------------
 
 /// A first run's app: no projects, and a keychain if `keychain`.

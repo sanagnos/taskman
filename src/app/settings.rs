@@ -206,7 +206,10 @@ impl App {
         v
     }
 
-    fn form_for(&self, item: SettingsItem) -> Box<Form> {
+    fn form_for(&mut self, item: SettingsItem) -> Box<Form> {
+        if let SettingsItem::Project(p) = item {
+            self.list_gh_accounts(p);
+        }
         match item {
             SettingsItem::General => self.general_form(),
             SettingsItem::Project(p) => self.project_settings_form(p),
@@ -234,7 +237,8 @@ impl App {
         if matches!(self.mode, Mode::Settings(_)) {
             self.mode = Mode::Normal;
         }
-        self.settings_show(item, self.form_for(item), editing);
+        let form = self.form_for(item);
+        self.settings_show(item, form, editing);
         if editing {
             self.project_form_opened();
         }

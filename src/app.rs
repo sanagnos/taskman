@@ -357,6 +357,9 @@ pub struct App {
     form_worktrees: std::cell::RefCell<Option<(PathBuf, github::Worktrees)>>,
     /// Each project's open issues for the Add form, by folder, with when they were asked for.
     open_issues: std::collections::HashMap<PathBuf, (Instant, add_form::OpenIssues)>,
+    /// The accounts gh is logged into, by host, for a project's GitHub account picker, with when
+    /// they were asked for; None while gh lists them.
+    gh_accounts: std::collections::HashMap<String, projects::GhAccounts>,
     /// Each project's default branch, read from git once.
     default_branches:
         std::cell::RefCell<std::collections::HashMap<PathBuf, crate::worktree::DefaultBranch>>,
@@ -526,6 +529,7 @@ impl App {
             heartbeat_at: None,
             form_worktrees: Default::default(),
             open_issues: Default::default(),
+            gh_accounts: Default::default(),
             default_branches: Default::default(),
             github,
             gh_unanswered: Default::default(),

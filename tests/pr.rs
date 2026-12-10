@@ -151,3 +151,93 @@ fn the_first_frame_draws_the_pr_panel_gh_last_allowed() {
     tui.wait_until("gh answered", || dir.join("gh-answered").exists());
     tui.quit();
 }
+
+/// A gh logged into two accounts on github.com, of which only `you-work` can see acme/web, and
+/// `you` is the active one. It notes each call in `dir/gh.calls` with the token variable it got,
+/// never its value, and answers the PR lookup only with you-work's token.
+fn stub_two_accounts(dir: &Path) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github");
+    let text = r#"#!/bin/sh
+tok=none
+[ -n "$GH_TOKEN" ] && tok=GH_TOKEN
+echo "[$tok] $*" | head -1 >> 'DIR/gh.calls'
+case "$*" in
+  "auth token --hostname github.com --user you-work") echo gho_mock_work_token; exit 0;;
+  "auth token --hostname github.com --user you") echo gho_mock_token; exit 0;;
+  "auth token --hostname github.com --user "*) echo "no oauth token found for github.com account $6" >&2; exit 1;;
+  "auth token"*) echo gho_mock_token; exit 0;;
+esac
+if [ "$GH_TOKEN" != gho_mock_work_token ]; then
+  echo 'GraphQL: Could not resolve to a Repository with the name acme/web.' >&2; exit 1
+fi
+case "$*" in
+  "api graphql"*reviewThreads*) cat 'FIXTURES/pr-details.json';;
+  "api graphql"*pullRequests\(headRefName*) cat 'FIXTURES/pr-branch.json';;
+  "api graphql"*search\(*) cat 'FIXTURES/pr-search.json';;
+  *) echo "gh stub: no answer for $*" >&2; exit 1;;
+esac
+"#;
+    let text = text
+        .replace("DIR", &dir.display().to_string())
+        .replace("FIXTURES", &fixtures.display().to_string());
+    script(&stub_tools(dir), "gh", &text);
+}
+
+/// A project on GitHub whose own gh account is `login`, with gh logged into two (`stub_two_accounts`).
+fn project_as(dir: &Path, login: &str) -> std::path::PathBuf {
+    let repo = project(dir, &["ENG-52"]);
+    sh(&repo, "git init -q && git remote add origin https://github.com/acme/web.git");
+    let tickets = dir.join("state/taskman/tickets.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&tickets).unwrap()).unwrap();
+    saved["projects"][0]["github_account"] = login.into();
+    std::fs::write(&tickets, saved.to_string()).unwrap();
+    stub_two_accounts(dir);
+    repo
+}
+
+/// A project that names its own gh account has its PR panel looked up as that account, with its
+/// token from gh in the call's environment, whichever account gh has active; the token is never
+/// saved or shown.
+#[test]
+fn the_pr_panel_uses_the_projects_own_gh_account() {
+    let dir = scratch_dir("pr-account");
+    project_as(&dir, "you-work");
+    let mut cmd = stubbed(&dir);
+    cmd.env("GIT_ALLOW_PROTOCOL", "file");
+    let mut tui = Tui::start("the_pr_panel_uses_the_projects_own_gh_account", &dir, cmd, LIMIT);
+    tui.wait_text("stub ready for ENG-52");
+    tui.wait_text("GitHub PR #45 open");
+    tui.wait_text("Sign in with a magic link");
+    let calls = std::fs::read_to_string(dir.join("gh.calls")).unwrap();
+    assert!(calls.contains("[none] auth token --hostname github.com --user you-work"), "{calls}");
+    let lookups: Vec<&str> = calls.lines().filter(|l| l.contains("] api ")).collect();
+    assert!(!lookups.is_empty(), "{calls}");
+    assert!(lookups.iter().all(|l| l.starts_with("[GH_TOKEN] ")), "{calls}");
+    assert!(!tui.text().contains("gho_mock"), "the token on screen:\n{}", tui.text());
+    let state = dir.join("state/taskman/tickets.json");
+    for file in [state, dir.join("config.json")] {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        assert!(!text.contains("gho_mock"), "the token in {}", file.display());
+    }
+    tui.quit();
+}
+
+/// A project whose own gh account gh isn't logged into has no PR panel, and says which to fix.
+#[test]
+fn a_gh_account_gh_isnt_logged_into_says_so() {
+    let dir = scratch_dir("pr-account-gone");
+    project_as(&dir, "you-gone");
+    let mut cmd = stubbed(&dir);
+    cmd.env("GIT_ALLOW_PROTOCOL", "file");
+    let mut tui = Tui::start("a_gh_account_gh_isnt_logged_into_says_so", &dir, cmd, LIMIT);
+    tui.wait_text("stub ready for ENG-52");
+    let tickets = dir.join("state/taskman/tickets.json");
+    let saved = || std::fs::read_to_string(&tickets).unwrap_or_default();
+    tui.wait_until("gh's answer saved", || saved().contains(r#""not_account""#));
+    tui.send(b"\x01g\x01g");
+    tui.wait_text("No PR panel: gh isn't logged in as the project's GitHub account");
+    let calls = std::fs::read_to_string(dir.join("gh.calls")).unwrap();
+    assert!(!calls.lines().any(|l| l.contains("] api ")), "{calls}");
+    tui.quit();
+}

@@ -318,6 +318,10 @@ pub enum Gh {
     LoggedOut,
     /// `gh auth token` didn't answer within `GH_LIMIT`: a locked keyring, a stalled proxy.
     Unanswered,
+    /// gh isn't logged in as the project's own GitHub account (`Project::github_account`).
+    NotAccount,
+    /// The project names a GitHub account, and gh is older than its multiple accounts.
+    TooOld,
 }
 
 impl Gh {
@@ -330,6 +334,10 @@ impl Gh {
             Gh::Missing => "gh isn't installed; get it from https://cli.github.com",
             Gh::LoggedOut => "gh isn't logged in; run gh auth login",
             Gh::Unanswered => "gh didn't answer within 30s; check gh auth status",
+            Gh::NotAccount => {
+                "gh isn't logged in as the project's GitHub account; run gh auth login, or pick another in its settings"
+            }
+            Gh::TooOld => crate::gh_auth::TOO_OLD,
         }
     }
 
@@ -345,6 +353,7 @@ impl Gh {
             e if e == Gh::NotGit.why() => Some(Gh::NotGit),
             e if e == Gh::Missing.why() => Some(Gh::Missing),
             e if e == Gh::LoggedOut.why() => Some(Gh::LoggedOut),
+            e if e == Gh::TooOld.why() => Some(Gh::TooOld),
             _ => None,
         }
     }
@@ -356,20 +365,26 @@ pub fn is_note(e: &str) -> bool {
 }
 
 /// Checks `folders` without the network: their remotes' hosts, then `gh auth token` for them,
-/// which reads gh's own login. gh can take a second to answer, so each host is asked once however
-/// many folders share it, and the hosts all at once.
-pub fn probe(folders: &[PathBuf]) -> Vec<(PathBuf, Gh)> {
-    let hosts: Vec<Option<Vec<String>>> = std::thread::scope(|s| {
-        let handles: Vec<_> = folders.iter().map(|f| s.spawn(move || folder_hosts(f))).collect();
-        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+/// which reads gh's own login: the folder's project's own account (`Project::github_account`),
+/// else gh's active one. gh can take a second to answer, so each host and account is asked once
+/// however many folders share them, and all of them at once.
+pub fn probe(folders: &[(PathBuf, Option<String>)]) -> Vec<(PathBuf, Gh)> {
+    let hosts: Vec<(Option<Vec<String>>, Option<String>)> = std::thread::scope(|s| {
+        let handles: Vec<_> =
+            folders.iter().map(|(f, _)| s.spawn(move || folder_hosts(f))).collect();
+        let joined = handles.into_iter().zip(folders);
+        joined.map(|(h, (_, login))| (h.join().ok().flatten(), login.clone())).collect()
     });
     let ready = readiness(&hosts, |asked| {
         std::thread::scope(|s| {
-            let handles: Vec<_> = asked.iter().map(|h| s.spawn(move || token(h))).collect();
+            let handles: Vec<_> = asked
+                .iter()
+                .map(|(h, login)| s.spawn(move || token(h, login.as_deref())))
+                .collect();
             handles.into_iter().map(|h| h.join().unwrap_or(Token::No)).collect()
         })
     });
-    folders.iter().cloned().zip(ready).collect()
+    folders.iter().map(|(f, _)| f.clone()).zip(ready).collect()
 }
 
 /// What `gh auth token` said for a host.
@@ -381,9 +396,23 @@ enum Token {
     NoGh,
     /// gh didn't answer in time.
     TimedOut,
+    /// gh is older than its multiple accounts, asked for one.
+    Old,
 }
 
-fn token(host: &str) -> Token {
+/// Whether gh has a token for `host`: `login`'s, or its active account's.
+fn token(host: &str, login: Option<&str>) -> Token {
+    if let Some(login) = login {
+        return match crate::gh_auth::token(host, login) {
+            Ok(_) => Token::Yes,
+            Err(f) => match f.why {
+                crate::gh_auth::Why::Missing => Token::NoGh,
+                crate::gh_auth::Why::TimedOut => Token::TimedOut,
+                crate::gh_auth::Why::TooOld => Token::Old,
+                crate::gh_auth::Why::LoggedOut | crate::gh_auth::Why::Other => Token::No,
+            },
+        };
+    }
     match proc::run(&mut gh_command(&["auth", "token", "--hostname", host]), GH_LIMIT) {
         Ok(o) if o.status.success() => Token::Yes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Token::NoGh,
@@ -398,49 +427,54 @@ fn folder_hosts(folder: &Path) -> Option<Vec<String>> {
     Some(remote_hosts(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// Each folder's readiness from its remotes' hosts (None: not a git repository), with `ask` called
-/// once, on every host any folder needs, each once, for their tokens in that order.
+/// Each folder's readiness from its remotes' hosts (None: not a git repository) and the account
+/// its project names, with `ask` called once, on every host and account any folder needs, each
+/// once, for their tokens in that order.
 fn readiness(
-    folders: &[Option<Vec<String>>],
-    ask: impl FnOnce(&[String]) -> Vec<Token>,
+    folders: &[(Option<Vec<String>>, Option<String>)],
+    ask: impl FnOnce(&[(String, Option<String>)]) -> Vec<Token>,
 ) -> Vec<Gh> {
     let github = |hosts: &[String]| hosts.iter().any(|h| h.contains("github"));
-    let mut asked: Vec<String> = Vec::new();
-    for hosts in folders.iter().flatten() {
+    let mut asked: Vec<(String, Option<String>)> = Vec::new();
+    for (hosts, login) in folders.iter().filter_map(|(h, l)| Some((h.as_ref()?, l))) {
         let alias = github(hosts).then(|| "github.com".to_string());
         for h in hosts.iter().cloned().chain(alias) {
-            if !asked.contains(&h) {
-                asked.push(h);
+            let key = (h, login.clone());
+            if !asked.contains(&key) {
+                asked.push(key);
             }
         }
     }
     let tokens = ask(&asked);
-    let token = |h: &str| {
-        let i = asked.iter().position(|a| a == h);
+    let token = |h: &str, login: &Option<String>| {
+        let i = asked.iter().position(|(a, l)| a == h && l == login);
         i.and_then(|i| tokens.get(i).copied()).unwrap_or(Token::No)
     };
-    let one = |hosts: &[String]| {
+    let one = |hosts: &[String], login: &Option<String>| {
         let github = github(hosts);
         let mut timed_out = false;
         for h in hosts {
-            match token(h) {
+            match token(h, login) {
                 Token::Yes => return Gh::Ready,
                 Token::NoGh => return if github { Gh::Missing } else { Gh::NoRemote },
+                Token::Old => return Gh::TooOld,
                 Token::TimedOut => timed_out = true,
                 Token::No => {}
             }
         }
         // An SSH alias like github.com-work is resolved by gh to github.com, which may be logged in.
-        match (github, token("github.com")) {
+        match (github, token("github.com", login)) {
             (true, Token::Yes) => Gh::Ready,
+            (true, Token::Old) => Gh::TooOld,
             (true, Token::TimedOut) => Gh::Unanswered,
             // Any host's: a GitHub Enterprise host looks like any other.
             _ if timed_out => Gh::Unanswered,
+            (true, _) if login.is_some() => Gh::NotAccount,
             (true, _) => Gh::LoggedOut,
             (false, _) => Gh::NoRemote,
         }
     };
-    folders.iter().map(|f| f.as_deref().map_or(Gh::NotGit, one)).collect()
+    folders.iter().map(|(f, login)| f.as_deref().map_or(Gh::NotGit, |f| one(f, login))).collect()
 }
 
 /// The hosts of `git remote -v`'s URLs, each once.
@@ -578,27 +612,74 @@ fn pick_repo(remotes: &[Remote], resolved: &str) -> Option<DefaultRepo> {
     Some(DefaultRepo { name, host, several })
 }
 
-/// Runs gh for the project whose folder is `dir`, which must still be there. Never in that
-/// folder: there gh would ask git which repository it's in, and git would go by whatever the
-/// folder's `.git` says. Every call names its repository and host in `args` instead (`list_args`,
-/// the queries by owner and name), so gh runs where there is none to find.
-pub(crate) fn gh(dir: &Path, args: &[&str]) -> Result<String, String> {
+/// Runs gh for the project whose folder is `dir`, which must still be there, as the account
+/// `token` is for, else gh's active one. Never in that folder: there gh would ask git which
+/// repository it's in, and git would go by whatever the folder's `.git` says. Every call names
+/// its repository and host in `args` instead (`list_args`, the queries by owner and name), so gh
+/// runs where there is none to find.
+fn gh(dir: &Path, token: Option<&crate::gh_auth::Token>, args: &[&str]) -> Result<String, String> {
     // Moved or deleted: not a reason to say gh is missing, which sticks until taskman restarts.
     if !dir.is_dir() {
         return Err(gone(dir));
     }
-    let out =
-        proc::run(gh_command(args).env("NO_COLOR", "1"), GH_LIMIT).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Gh::Missing.why().to_string(),
-            std::io::ErrorKind::TimedOut => {
-                format!("gh {}: {e}; the next refresh tries again", args[..2].join(" "))
-            }
-            _ => format!("could not run gh: {e}"),
-        })?;
+    let mut cmd = gh_command(args);
+    cmd.env("NO_COLOR", "1");
+    if let Some(t) = token {
+        t.apply(&mut cmd);
+    }
+    let out = proc::run(&mut cmd, GH_LIMIT).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Gh::Missing.why().to_string(),
+        std::io::ErrorKind::TimedOut => {
+            format!("gh {}: {e}; the next refresh tries again", args[..2].join(" "))
+        }
+        _ => format!("could not run gh: {e}"),
+    })?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(gh_error(String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// Runs a project's gh calls, as its own GitHub account when it names one
+/// (`Project::github_account`): that account's token is read from gh at the first call to each
+/// host, and kept for the calls after it, so make one for a batch of calls (a refresh, a command)
+/// rather than keeping it. With no account, gh's active one is used, as gh itself would.
+pub(crate) struct Caller {
+    dir: PathBuf,
+    login: Option<String>,
+    tokens: std::sync::Mutex<Vec<(String, Result<crate::gh_auth::Token, String>)>>,
+}
+
+impl Caller {
+    pub(crate) fn new(dir: &Path, login: Option<&str>) -> Self {
+        Self { dir: dir.into(), login: login.map(String::from), tokens: Default::default() }
+    }
+
+    /// gh with `args`, which name their host (`--hostname`; github.com when they don't).
+    pub(crate) fn run(&self, args: &[&str]) -> Result<String, String> {
+        let Some(login) = &self.login else { return gh(&self.dir, None, args) };
+        if !self.dir.is_dir() {
+            return Err(gone(&self.dir));
+        }
+        let host = args
+            .iter()
+            .position(|a| *a == "--hostname")
+            .and_then(|i| args.get(i + 1))
+            .copied()
+            .unwrap_or("github.com");
+        let token = {
+            let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            match tokens.iter().find(|(h, _)| h == host) {
+                Some((_, t)) => t.clone(),
+                None => {
+                    let t = crate::gh_auth::token(host, login).map_err(|f| f.message);
+                    tokens.push((host.to_string(), t.clone()));
+                    t
+                }
+            }
+        };
+        gh(&self.dir, Some(&token?), args)
     }
 }
 
@@ -867,7 +948,7 @@ pub fn fetch(
 /// listed for all of them in one query (`BATCH` at a time). A PR closed without merging isn't
 /// shown, so abandoned work doesn't look live. The PR found is fetched in full, with its review
 /// threads, unless it's the one the ticket shows and hasn't changed (`Wanted::shown`). `gh` runs
-/// gh with the given arguments (`|args| github::gh(repo, args)`); which repository `repo` is, git
+/// gh with the given arguments (`|args| caller.run(args)`, a `Caller`); which repository `repo` is, git
 /// says (`default_repo`), and with none to name no lookup runs.
 pub fn fetch_all(
     repo: &Path,
@@ -1419,23 +1500,77 @@ mod tests {
     fn a_folder_thats_gone_isnt_gh_missing() {
         // gh never runs: the folder fails before it would start, installed or not.
         let gone = crate::store::state_dir().join("acme-moved");
-        let e = gh(&gone, &["pr", "list"]).unwrap_err();
+        let e = gh(&gone, None, &["pr", "list"]).unwrap_err();
         assert!(e.ends_with("acme-moved is gone"), "{e}");
         assert_eq!(Gh::from_error(&e), None);
+        // Nor is its account's token read for it.
+        let caller = Caller::new(&gone, Some("you-work"));
+        assert!(
+            caller
+                .run(&["api", "graphql", "--hostname", "github.com"])
+                .unwrap_err()
+                .ends_with("acme-moved is gone")
+        );
+        assert!(caller.tokens.lock().unwrap().is_empty());
     }
 
     /// `readiness` with gh answering from `tokens`, by host; returns what it found and the hosts
     /// gh was asked about.
     fn ready_with(folders: &[Option<&[&str]>], tokens: &[(&str, Token)]) -> (Vec<Gh>, Vec<String>) {
-        let folders: Vec<Option<Vec<String>>> =
-            folders.iter().map(|f| f.map(|h| h.iter().map(|h| h.to_string()).collect())).collect();
+        let folders: Vec<_> = folders.iter().map(|f| (*f, None)).collect();
+        let (ready, asked) =
+            ready_as(&folders, &tokens.iter().map(|(h, t)| (*h, None, *t)).collect::<Vec<_>>());
+        (ready, asked.into_iter().map(|(h, _)| h).collect())
+    }
+
+    /// `readiness` for folders whose projects may name an account, with gh answering from
+    /// `tokens`, by host and account.
+    fn ready_as(
+        folders: &[(Option<&[&str]>, Option<&str>)],
+        tokens: &[(&str, Option<&str>, Token)],
+    ) -> (Vec<Gh>, Vec<(String, Option<String>)>) {
+        let folders: Vec<(Option<Vec<String>>, Option<String>)> = folders
+            .iter()
+            .map(|(f, l)| {
+                (f.map(|h| h.iter().map(|h| h.to_string()).collect()), l.map(String::from))
+            })
+            .collect();
         let mut asked = Vec::new();
-        let ready = readiness(&folders, |hosts| {
-            asked = hosts.to_vec();
-            let answer = |h: &String| tokens.iter().find(|(t, _)| t == h).map(|(_, a)| *a);
-            hosts.iter().map(|h| answer(h).unwrap_or(Token::No)).collect()
+        let ready = readiness(&folders, |keys| {
+            asked = keys.to_vec();
+            let answer = |(h, l): &(String, Option<String>)| {
+                tokens.iter().find(|(t, tl, _)| t == h && tl.map(String::from) == *l).map(|t| t.2)
+            };
+            keys.iter().map(|k| answer(k).unwrap_or(Token::No)).collect()
         });
         (ready, asked)
+    }
+
+    #[test]
+    fn asks_for_the_projects_own_account() {
+        let github: &[&str] = &["github.com"];
+        let folders = [
+            (Some(github), None),
+            (Some(github), Some("you-work")),
+            (Some(github), Some("you-work")),
+        ];
+        let tokens =
+            [("github.com", None, Token::Yes), ("github.com", Some("you-work"), Token::No)];
+        let (ready, asked) = ready_as(&folders, &tokens);
+        // gh's active account can see it; the account the second and third name isn't logged in.
+        assert_eq!(ready, [Gh::Ready, Gh::NotAccount, Gh::NotAccount]);
+        assert_eq!(
+            asked,
+            [("github.com".into(), None), ("github.com".into(), Some("you-work".into()))]
+        );
+        let tokens = [("github.com", Some("you-work"), Token::Yes)];
+        assert_eq!(ready_as(&folders[1..2], &tokens).0, [Gh::Ready]);
+        // Through an SSH alias too.
+        let alias: &[&str] = &["github.com-work"];
+        assert_eq!(ready_as(&[(Some(alias), Some("you-work"))], &tokens).0, [Gh::Ready]);
+        let old = [("github.com", Some("you-work"), Token::Old)];
+        assert_eq!(ready_as(&folders[1..2], &old).0, [Gh::TooOld]);
+        assert!(Gh::NotAccount.saved() && Gh::TooOld.saved());
     }
 
     #[test]
