@@ -132,8 +132,8 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
         }
         Mode::ConfirmQuit => {
             let resume = if app.in_service {
-                "Running sessions stop, and the background service with them; they resume at the \
-                 next taskman attach."
+                "Running sessions stop, and the background service with them; they resume when the \
+                 service next starts."
             } else {
                 "Running sessions stop; they resume when you reopen taskman."
             };
@@ -992,7 +992,7 @@ const YES_NO: &[(&str, &str)] = &[("Enter", "yes"), ("Esc", "cancel")];
 
 /// The quit dialog's keys in the background service, `d` being `service::detach::KEY`.
 const DETACH_QUIT: &[(&str, &str)] =
-    &[("d", "detach, keep it running"), ("Enter", "quit"), ("Esc", "cancel")];
+    &[("d", "detach (taskman keeps running)"), ("Enter", "quit"), ("Esc", "cancel")];
 
 /// The question, a blank line, the body, a blank line and the keys, for a dialog `width` columns
 /// wide inside. No trimming when wrapping, so indented body lines keep their indent.
@@ -1762,6 +1762,8 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
 const HELP_W: usize = 78;
 
 fn draw_help(f: &mut Frame, app: &mut App) {
+    // The quit dialog offers detach in the background service.
+    let quit = if app.in_service { "quit, or detach (taskman keeps running)" } else { "quit" };
     let Mode::Help(view) = &mut app.mode else { return };
     let p = prefix();
     let (again, send) = (p.to_string(), format!("send {p} itself to the session"));
@@ -1834,7 +1836,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
                     "settings: prefix, updates, sessions, theme, notifications, projects, accounts",
                 ),
                 ("~", "notices: what the footer showed, newest first"),
-                ("q", "quit"),
+                ("q", quit),
                 ("a", &send),
             ],
         ),

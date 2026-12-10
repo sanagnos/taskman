@@ -21,7 +21,7 @@ const PRESSER: &str = "@taskman-detach";
 /// The quit dialog's key that detaches, as taskman and tmux both name it.
 pub const KEY: char = 'd';
 
-/// A step of the detach key, as the quit dialog opens and closes.
+/// A step of the detach key, as the quit dialog opens and closes, or a question for its tip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// The dialog opened: bind the key.
@@ -30,41 +30,55 @@ pub enum Step {
     Disarm,
     /// The dialog's `d`: unbind it and detach the client that pressed it.
     Detach,
+    /// Taskman's window changed size: is a terminal attached? A new size can come with none
+    /// (a tmux.conf's hook, say), and the focus an attach brings can be read late.
+    Attached,
 }
 
-/// Runs `step` on the detach thread, after any step before it: a `Detach` that came before the
-/// `Arm` it follows had bound the key would leave it bound.
-pub fn step(step: Step) {
-    static STEPS: std::sync::OnceLock<std::sync::Mutex<mpsc::Sender<Step>>> =
-        std::sync::OnceLock::new();
+/// Told whether a step did what it's for (`Detach`: a client detached; `Attached`: one is).
+pub type Done = Box<dyn FnOnce(bool) + Send>;
+
+/// Whether this taskman can detach: it runs in the service's tmux, as the pane's `TMUX` and
+/// `TMUX_PANE` say. Never a tmux of the user's own, should `--service-pane` be run by hand in one.
+pub fn available() -> bool {
+    here().is_some()
+}
+
+/// Runs `step` on the detach thread, then `done`. The steps go in order: one overtaking the one
+/// before it (an `Arm` landing after its `Detach`) would leave `d` bound.
+pub fn step(step: Step, done: Done) {
+    type Steps = std::sync::Mutex<mpsc::Sender<(Step, Done)>>;
+    static STEPS: std::sync::OnceLock<Steps> = std::sync::OnceLock::new();
     let steps = STEPS.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<(Step, Done)>();
         std::thread::spawn(move || {
-            for step in rx {
-                run(step);
+            for (step, done) in rx {
+                done(run(step));
             }
         });
         std::sync::Mutex::new(tx)
     });
-    let _ = steps.lock().map(|tx| tx.send(step));
+    let _ = steps.lock().map(|tx| tx.send((step, done)));
 }
 
-/// Runs `step` now, waiting for tmux, as taskman quits with the dialog open.
-pub fn run(step: Step) {
-    let Some((socket, pane)) = here() else { return };
-    let run = |args: &[String]| {
-        let out = crate::proc::run(&mut super::tmux_on(&socket, &strs(args)), super::CALL).ok()?;
+/// Runs `step`, waiting for tmux; whether it did what it's for.
+fn run(step: Step) -> bool {
+    let Some((socket, pane)) = here() else { return false };
+    let call = |args: Vec<String>| {
+        let out = crate::proc::run(&mut super::tmux_on(&socket, &strs(&args)), super::CALL).ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    if step == Step::Detach {
-        test_wait();
+    match step {
+        Step::Arm => call(arm(&pane)).is_some(),
+        Step::Disarm => call(disarm(&pane)).is_some(),
+        Step::Detach => {
+            test_wait();
+            let presser = call(take_note(&pane)).filter(|p| !p.is_empty());
+            call(detach(&pane, presser.as_deref())).is_some()
+        }
+        Step::Attached => call(words(&["list-clients", "-t", &pane, "-F", "#{client_name}"]))
+            .is_some_and(|clients| !clients.is_empty()),
     }
-    let presser = if step == Step::Detach {
-        run(&words(&["show-options", "-pqv", "-t", &pane, PRESSER])).filter(|p| !p.is_empty())
-    } else {
-        None
-    };
-    run(&commands(step, &pane, presser.as_deref()));
 }
 
 /// tests/service.rs: the detach waits up to 10 seconds for the file `TASKMAN_TEST_DETACH_WAITS`
@@ -78,40 +92,56 @@ fn test_wait() {
     }
 }
 
-/// The tmux commands for `step`, on taskman's pane `pane`; for `Detach`, the client noted as the
-/// presser, if one was.
-fn commands(step: Step, pane: &str, presser: Option<&str>) -> Vec<String> {
+/// Binds `d`, after forgetting any note an earlier opening left on taskman's pane `pane`. The
+/// binding's commands run as the client that pressed the key, on the pane it was sent to: noting
+/// its name there, then sending the `d` on. `\;` keeps the `;` for the binding rather than
+/// ending `bind-key`.
+fn arm(pane: &str) -> Vec<String> {
     let key = KEY.to_string();
-    // The note goes first, so one left by an earlier opening can't be taken for this one's.
-    let mut args = words(&["set-option", "-pu", "-t", pane, PRESSER, ";"]);
-    match step {
-        // Each command as the client that pressed the key, on the pane it was sent to. `\;`
-        // keeps the `;` for the binding rather than ending `bind-key`.
-        Step::Arm => args.extend(words(&[
-            "bind-key",
-            "-n",
-            &key,
-            "set-option",
-            "-pF",
-            PRESSER,
-            "#{client_name}",
-            "\\;",
-            "send-keys",
-            &key,
-        ])),
-        Step::Disarm => args.extend(words(&["unbind-key", "-qn", &key])),
-        Step::Detach => {
-            // `detach-client` last: it ends the commands after it.
-            args.extend(words(&["unbind-key", "-qn", &key, ";", "detach-client"]));
-            // No note: the `d` came before the binding was made, just as the dialog opened. Then
-            // tmux's guess (the client last active, which pressing the key made the presser) is
-            // what's left, and right unless another terminal was active since.
-            if let Some(presser) = presser {
-                args.extend(words(&["-t", presser]));
-            }
-        }
+    let note = ["set-option", "-pF", PRESSER, "#{client_name}", "\\;", "send-keys", &key];
+    let mut args = forget(pane);
+    args.extend(words(&["bind-key", "-n", &key]));
+    args.extend(words(&note));
+    args
+}
+
+fn disarm(pane: &str) -> Vec<String> {
+    let mut args = forget(pane);
+    args.extend(words(&["unbind-key", "-qn", &KEY.to_string()]));
+    args
+}
+
+/// Unbinds `d` and reads the note in one call, so no `d` from another terminal can change it once
+/// it's read.
+fn take_note(pane: &str) -> Vec<String> {
+    words(&[
+        "unbind-key",
+        "-qn",
+        &KEY.to_string(),
+        ";",
+        "show-options",
+        "-pqv",
+        "-t",
+        pane,
+        PRESSER,
+    ])
+}
+
+/// Detaches `presser`. With no note, the `d` came before the binding was made, just as the dialog
+/// opened: then tmux's guess (the client last active, which pressing the key made the presser) is
+/// what's left, and right unless another terminal was active since.
+fn detach(pane: &str, presser: Option<&str>) -> Vec<String> {
+    let mut args = forget(pane);
+    // `detach-client` last: it ends the commands after it.
+    args.push("detach-client".into());
+    if let Some(presser) = presser {
+        args.extend(words(&["-t", presser]));
     }
     args
+}
+
+fn forget(pane: &str) -> Vec<String> {
+    words(&["set-option", "-pu", "-t", pane, PRESSER, ";"])
 }
 
 fn words(w: &[&str]) -> Vec<String> {
@@ -122,18 +152,14 @@ fn strs(w: &[String]) -> Vec<&str> {
     w.iter().map(String::as_str).collect()
 }
 
-/// The service's socket and taskman's pane, from the pane's `TMUX` and `TMUX_PANE`.
+/// The service's socket and taskman's pane, from the pane's `TMUX`, when it names the service's
+/// server (`service::inside_service`), and `TMUX_PANE`.
 fn here() -> Option<(PathBuf, String)> {
-    let socket = socket_of(&std::env::var("TMUX").ok()?)?;
+    let tmux = std::env::var("TMUX").ok()?;
+    // SAFETY: getuid reads no memory and can't fail.
+    let socket = super::service_socket(&tmux, unsafe { libc::getuid() })?.to_path_buf();
     let pane = std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty())?;
     Some((socket, pane))
-}
-
-/// The socket's path in a `TMUX` value: socket, server pid, session, the socket's path possibly
-/// holding a comma.
-fn socket_of(tmux: &str) -> Option<PathBuf> {
-    let socket = tmux.rsplitn(3, ',').nth(2)?;
-    (!socket.is_empty()).then(|| PathBuf::from(socket))
 }
 
 #[cfg(test)]
@@ -141,34 +167,28 @@ mod tests {
     use super::*;
 
     /// While the dialog is open, `d` notes its presser and goes on to the pane; the dialog's `d`
-    /// detaches the client noted, or the one tmux takes for it without a note.
+    /// unbinds it and reads the note at once, then detaches the client noted, or the one tmux
+    /// takes for it without a note.
     #[test]
     fn the_steps_commands() {
-        let line = |step, presser| commands(step, "%0", presser).join(" ");
+        let line = |args: Vec<String>| args.join(" ");
         let forget = "set-option -pu -t %0 @taskman-detach ;";
         assert_eq!(
-            line(Step::Arm, None),
+            line(arm("%0")),
             format!(
                 "{forget} bind-key -n d set-option -pF @taskman-detach #{{client_name}} \\; \
                  send-keys d"
             )
         );
-        assert_eq!(line(Step::Disarm, None), format!("{forget} unbind-key -qn d"));
+        assert_eq!(line(disarm("%0")), format!("{forget} unbind-key -qn d"));
         assert_eq!(
-            line(Step::Detach, Some("/dev/pts/3")),
-            format!("{forget} unbind-key -qn d ; detach-client -t /dev/pts/3")
+            line(take_note("%0")),
+            "unbind-key -qn d ; show-options -pqv -t %0 @taskman-detach"
         );
-        assert_eq!(line(Step::Detach, None), format!("{forget} unbind-key -qn d ; detach-client"));
-    }
-
-    #[test]
-    fn the_socket_is_tmuxs_first_part() {
         assert_eq!(
-            socket_of("/tmp/tmux-1000/taskman,123,0"),
-            Some("/tmp/tmux-1000/taskman".into())
+            line(detach("%0", Some("/dev/pts/3"))),
+            format!("{forget} detach-client -t /dev/pts/3")
         );
-        assert_eq!(socket_of("/tmp/a,b/taskman,123,0"), Some("/tmp/a,b/taskman".into()));
-        assert_eq!(socket_of("123,0"), None);
-        assert_eq!(socket_of(",123,0"), None);
+        assert_eq!(line(detach("%0", None)), format!("{forget} detach-client"));
     }
 }

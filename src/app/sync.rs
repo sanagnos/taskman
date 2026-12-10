@@ -143,6 +143,9 @@ pub(super) enum Msg {
     OpenIssues(super::add_form::Listing, Result<Vec<crate::tracker::Listed>, String>),
     /// The multiplexer taskman runs in has the same prefix (`prefix_tip`).
     PrefixTip(String),
+    /// In the service, a terminal is attached (`detach::Step::Attached`): time to say how to
+    /// detach, if that's still to say.
+    Attached,
     /// The OS keychain to save tokens to, or None: there's none.
     Keychain(Option<crate::keychain::Keychain>),
     /// A session's process tree was looked at (`App::scan`): its ticket, the start it belongs to,
@@ -427,6 +430,7 @@ impl App {
                     // Shown once, at start, so it stays longer than a toast's 4s.
                     self.toast_for(tip, Duration::from_secs(8));
                 }
+                Msg::Attached => self.say_how_to_detach(),
                 // Saved, for the next start's first frame.
                 Msg::Gh(repo, gh) => changed |= self.gh_checked(repo, gh),
                 Msg::Keychain(k) => self.keychain_probed(k),

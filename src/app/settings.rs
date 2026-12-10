@@ -7,6 +7,7 @@ use super::limit::Unit;
 use super::sleep::{after_choices, after_label, cap_choices, cap_label};
 use super::sync::Msg;
 use super::{App, Field, Form, FormKind, Mode};
+use crate::service::detach::Step;
 use crate::store::Cli;
 use crate::{keys, limits, notify, spend, store, theme};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -335,11 +336,31 @@ impl App {
     pub fn focus_gained(&mut self, now: Instant) {
         self.focused = Some(true);
         self.maybe_attached(now);
+        // The service's tmux sends taskman's pane the focus only while a terminal is attached
+        // (`focus-events`).
+        self.say_how_to_detach();
     }
 
     /// The terminal's size changed: in tmux, perhaps a client attaching (`maybe_attached`).
     pub fn resized(&mut self, now: Instant) {
         self.maybe_attached(now);
+        // The focus that comes with an attach is read only with the next input (crossterm drops
+        // input that comes with a resize), and a new size can come with no terminal attached: so
+        // tmux is asked (`Msg::Attached`).
+        if self.in_service && !self.prefs.detach_tip_shown {
+            (self.detach_key)(Step::Attached);
+        }
+    }
+
+    /// In the service, once a terminal is attached: says how to detach, once ever, as its keys
+    /// stay in the quit dialog. The service's taskman starts with none attached, so a tip at start
+    /// would go unseen.
+    pub(super) fn say_how_to_detach(&mut self) {
+        if self.in_service && !self.prefs.detach_tip_shown {
+            self.prefs.detach_tip_shown = true;
+            self.save();
+            self.toast_for(detach_tip(keys::prefix()), Duration::from_secs(8));
+        }
     }
 
     /// In tmux, a client attaching gives the pane the focus and, unless it's the same size, a new
@@ -349,13 +370,6 @@ impl App {
     fn maybe_attached(&mut self, now: Instant) {
         if self.in_tmux {
             self.asking_again = Some(theme::Again::new(now));
-        }
-        // The service's taskman starts with no terminal attached, so a tip at start would go
-        // unseen: it's said as one first attaches, once, as its keys stay in the quit dialog.
-        if self.in_service && !self.prefs.detach_tip_shown {
-            self.prefs.detach_tip_shown = true;
-            self.save();
-            self.toast_for(detach_tip(keys::prefix()), Duration::from_secs(8));
         }
     }
 

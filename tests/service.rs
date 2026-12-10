@@ -1003,9 +1003,13 @@ fn the_quit_dialogs_d_detaches_only_the_terminal_that_pressed_it() {
         let out = tmux(&dir).args(["list-clients", "-F", "#{client_pid}"]).output().unwrap();
         stdout(&out).lines().map(|l| l.parse::<u32>().unwrap()).collect::<Vec<_>>()
     };
-    let bound = || tmux(&dir).args(["list-keys", "-T", "root", "d"]).output().unwrap().status;
+    // By what it runs, as a version may list a key that isn't bound without failing.
+    let bound = || {
+        let out = tmux(&dir).args(["list-keys", "-T", "root", "d"]).output().unwrap();
+        stdout(&out).contains("@taskman-detach")
+    };
     let mut one = attach("detach-one");
-    // Said as the first terminal attaches.
+    // Said as the first terminal attaches, which focuses taskman's pane.
     one.wait_text("Detach with ctrl+a q, then d");
     let mut two = attach("detach-two");
     wait_for(&dir, "both terminals attached", || clients().len() == 2);
@@ -1014,8 +1018,8 @@ fn the_quit_dialogs_d_detaches_only_the_terminal_that_pressed_it() {
 
     one.step("the quit dialog");
     one.send(b"\x01q");
-    one.wait_text("detach, keep it running");
-    wait_for(&dir, "d bound", || bound().success());
+    one.wait_text("taskman keeps running");
+    wait_for(&dir, "d bound", bound);
     let last_active = || {
         let out = tmux(&dir).args(["display-message", "-p", "#{client_pid}"]).output().unwrap();
         stdout(&out).trim().parse::<u32>().ok()
@@ -1023,7 +1027,7 @@ fn the_quit_dialogs_d_detaches_only_the_terminal_that_pressed_it() {
     one.send(b"d");
     wait_for(&dir, "the dialog closed", || {
         let screen = tmux(&dir).args(["capture-pane", "-p", "-t", "taskman"]).output();
-        !stdout(&screen.unwrap()).contains("detach, keep it running")
+        !stdout(&screen.unwrap()).contains("taskman keeps running")
     });
     assert_eq!(last_active(), Some(one.child.id()));
     // Before taskman detaches, the other terminal's mouse moves over the window: it's now the
@@ -1035,15 +1039,15 @@ fn the_quit_dialogs_d_detaches_only_the_terminal_that_pressed_it() {
     one.step("detached");
     one.wait_exit();
     assert_eq!(clients(), [two.child.id()]);
-    wait_for(&dir, "d unbound", || !bound().success());
+    wait_for(&dir, "d unbound", || !bound());
     assert!(running(pane) && alive(&dir).exists());
     assert!(session.iter().all(|&pid| running(pid)), "the session stopped");
-    two.wait_until("the dialog closed", || !two.text().contains("detach, keep it running"));
+    two.wait_until("the dialog closed", || !two.text().contains("taskman keeps running"));
 
     // Enter quits, as outside the service.
     two.step("quit");
     two.send(b"\x01q");
-    two.wait_text("detach, keep it running");
+    two.wait_text("taskman keeps running");
     two.send(b"\r");
     two.wait_exit();
     let (code, err) = ended(&dir, child);

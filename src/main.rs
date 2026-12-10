@@ -583,7 +583,7 @@ fn taskman() -> anyhow::Result<()> {
     }
     let mut app = app::App::new(&exe, saved, config, wake);
     app.in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
-    app.in_service = pane;
+    app.in_service = pane && service::detach::available();
     app.say_odd_limits();
     if before == add::Before::Crashed {
         app.warn("taskman didn't quit cleanly last time: it was killed or crashed");
@@ -641,7 +641,6 @@ fn shutdown(mut app: app::App, signals: &Signals) {
     quitting();
     app.request_quit();
     app.stop_sessions();
-    app.unbind_detach_key();
     let until = Instant::now() + QUIT_WAIT;
     let mut said = false;
     while !app.may_quit() && Instant::now() < until && !signals.again() {

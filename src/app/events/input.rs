@@ -254,19 +254,35 @@ fn outside_the_service_d_doesnt_answer_the_quit_dialog() {
     assert!(steps.lock().unwrap().is_empty());
 }
 
-/// The service's taskman says how to detach as a terminal first attaches (the focus or a new size),
-/// naming taskman's prefix, and only that once, as it's saved.
+/// The service's taskman says how to detach as a terminal first attaches, which the focus coming
+/// says (a new size can come with none attached), naming taskman's prefix, and only that once, as
+/// it's saved.
 #[test]
 fn the_service_says_how_to_detach_once_on_attach() {
+    use crate::service::detach::Step;
     let mut app = acme_app();
-    in_service(&mut app);
+    let steps = in_service(&mut app);
+    // A new size asks tmux whether a terminal is attached; none is, so nothing's said.
     app.resized(std::time::Instant::now());
+    assert_eq!(*steps.lock().unwrap(), [Step::Attached]);
+    assert_eq!(toast(&app), None);
+    // One is.
+    app.tx.send(Msg::Attached).unwrap();
+    app.drain_messages();
     let tip = toast(&app).unwrap().to_string();
     assert!(tip.starts_with("Detach with ctrl+a q, then d"), "{tip}");
     assert!(saved().ui.detach_tip_shown);
     app.toast = None;
     app.focus_gained(std::time::Instant::now());
+    app.resized(std::time::Instant::now());
     assert_eq!(toast(&app), None);
+    assert_eq!(steps.lock().unwrap().len(), 1, "asked again once said");
+
+    // The focus says one is attached.
+    let mut app = acme_app();
+    in_service(&mut app);
+    app.focus_gained(std::time::Instant::now());
+    assert!(toast(&app).is_some_and(|t| t.starts_with("Detach with")));
 
     // Outside the service, never.
     let mut app = acme_app();

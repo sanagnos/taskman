@@ -194,6 +194,27 @@ impl Scroll {
     }
 }
 
+/// The quit dialog's detach steps, run on their thread (`service::detach::step`): a detach that
+/// detached nobody says how to detach instead, and a terminal found attached says how to detach
+/// (`Msg::Attached`).
+fn detach_key(tx: &sync::Sender) -> Arc<dyn Fn(Step) + Send + Sync> {
+    let tx = tx.clone();
+    Arc::new(move |step| {
+        let tx = tx.clone();
+        let done = move |ok: bool| match step {
+            Step::Detach if !ok => {
+                let why = "Couldn't detach: press tmux's prefix, then d".to_string();
+                let _ = tx.send(Msg::Toast(Level::Warn, why));
+            }
+            Step::Attached if ok => {
+                let _ = tx.send(Msg::Attached);
+            }
+            _ => {}
+        };
+        crate::service::detach::step(step, Box::new(done));
+    })
+}
+
 /// How long a dialog that opened by itself ignores keys.
 pub const ASK_ARMS: Duration = Duration::from_millis(1500);
 
@@ -279,15 +300,15 @@ pub struct App {
     /// Whether taskman runs in tmux, which answers the colour queries with the attached client's
     /// terminal's: so they're asked again when a client may have attached (`maybe_attached`).
     pub in_tmux: bool,
-    /// Whether this is the background service's taskman (`crate::is_service_pane`): its quit
-    /// dialog can detach the terminal that opened it instead (`service::detach`).
+    /// Whether this is the background service's taskman (`crate::is_service_pane`), in the
+    /// service's tmux (`service::detach::available`): its quit dialog can detach the terminal
+    /// that pressed `d` instead.
     pub in_service: bool,
     /// Whether `d` is bound in the service's tmux for the quit dialog (`keep_detach_key`).
     detach_armed: bool,
-    /// Whether the detach key has been bound since start, so it's unbound as taskman ends.
-    detach_bound: bool,
     /// Runs a step of the quit dialog's detach key (`service::detach::step`, on a thread of its
-    /// own); tests swap it so they never reach a tmux, and record the steps.
+    /// own), warning when a detach fails; tests swap it so they never reach a tmux, and record
+    /// the steps.
     pub(crate) detach_key: Arc<dyn Fn(crate::service::detach::Step) + Send + Sync>,
     /// Asking again since a client may have attached (`theme::Again`).
     asking_again: Option<theme::Again>,
@@ -481,8 +502,7 @@ impl App {
             in_tmux: false,
             in_service: false,
             detach_armed: false,
-            detach_bound: false,
-            detach_key: Arc::new(crate::service::detach::step),
+            detach_key: detach_key(&tx),
             asking_again: None,
             catch: theme::Catch::default(),
             replied: theme::Replies::default(),
@@ -802,12 +822,12 @@ impl App {
 
     /// In the service, binds the quit dialog's detach key in tmux while the dialog is open, and
     /// unbinds it once it's closed, however it closed (`service::detach`). Run after each event
-    /// and each pass's messages, the only ways the dialog opens or closes.
+    /// and each pass's messages, the only ways the dialog opens or closes. Not as taskman ends:
+    /// the supervisor ends the service's tmux then, and the binding with it.
     pub fn keep_detach_key(&mut self) {
         let open = self.in_service && matches!(self.mode, Mode::ConfirmQuit);
         if open != self.detach_armed {
             self.detach_armed = open;
-            self.detach_bound = true;
             let step = if open { Step::Arm } else { Step::Disarm };
             (self.detach_key)(step);
         }
@@ -821,16 +841,6 @@ impl App {
         // The detach unbinds the key, after the binding on the same thread.
         self.detach_armed = false;
         (self.detach_key)(Step::Detach);
-    }
-
-    /// As taskman ends: unbinds the detach key, waiting for tmux, should it have been bound since
-    /// start, as a quit, a signal or a closed terminal can end taskman with the dialog open or
-    /// before the thread unbinds it. A binding left behind (taskman crashed) is harmless: it still
-    /// sends `d` on, and goes with the service's tmux.
-    pub fn unbind_detach_key(&self) {
-        if self.detach_bound {
-            crate::service::detach::run(Step::Disarm);
-        }
     }
 
     /// Stops every session, together (`session::stop_all`), so quitting takes a moment in all

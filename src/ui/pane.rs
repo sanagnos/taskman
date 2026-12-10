@@ -760,8 +760,10 @@ fn mode_keys(
 
 /// The everyday commands after the prefix, shown while it waits for its key: a row for each kind,
 /// by what the keys act on, in Help's order. Help lists every key; the footer names it and Esc.
-pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect) {
+pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool) {
     let again = format!("{} tab", prefix().short());
+    // The quit dialog offers detach there.
+    let quit = if in_service { "quit / detach" } else { "quit" };
     let groups: [(&str, &[(&str, &str)]); 8] = [
         ("New", &[("n", "ticket / agent"), ("P", "project"), ("A", "account")]),
         (
@@ -787,7 +789,7 @@ pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect) {
                 ("r", "refresh"),
             ],
         ),
-        ("General", &[(",", "settings"), ("~", "notices"), ("?", "help"), ("q", "quit")]),
+        ("General", &[(",", "settings"), ("~", "notices"), ("?", "help"), ("q", quit)]),
     ];
     // The commands start a space after the longest title, and a group that doesn't fit the
     // screen goes on in a row of its own, under its first command.

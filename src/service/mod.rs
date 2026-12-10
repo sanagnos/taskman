@@ -606,14 +606,20 @@ pub fn kept_path(path: &str, is_dir: impl Fn(&Path) -> bool) -> Option<String> {
 /// pid and the session's number, with commas between), names the service's server: a socket
 /// named `label()` in tmux's folder for user `uid`, wherever `TMUX_TMPDIR` put that.
 pub fn inside_service(tmux_env: &str, uid: u32) -> bool {
+    service_socket(tmux_env, uid).is_some()
+}
+
+/// The service's socket in `tmux_env`, when it names the service's server (`inside_service`).
+fn service_socket(tmux_env: &str, uid: u32) -> Option<&Path> {
     // From the end: a socket's path may hold a comma.
     let mut parts = tmux_env.rsplitn(3, ',');
     let socket = match (parts.next(), parts.next(), parts.next()) {
         (Some(_), Some(_), Some(socket)) => Path::new(socket),
-        _ => return false,
+        _ => return None,
     };
-    socket.file_name().is_some_and(|n| n == label())
-        && socket.parent().and_then(Path::file_name).is_some_and(|n| *n == *format!("tmux-{uid}"))
+    let ours = socket.file_name().is_some_and(|n| n == label())
+        && socket.parent().and_then(Path::file_name).is_some_and(|n| *n == *format!("tmux-{uid}"));
+    ours.then_some(socket)
 }
 
 /// Whether this shell runs in the service's tmux.
@@ -1666,6 +1672,13 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         "-g",
         COLOURS_SLOT,
         COLOURS_AS_SENT,
+        ";",
+        // On, so a terminal attaching focuses taskman's pane, which is how taskman knows one has
+        // (`App::focus_gained`): to ask its colours again, and to say how to detach.
+        "set-option",
+        "-s",
+        "focus-events",
+        "on",
         ";",
         "set-environment",
         "-g",
