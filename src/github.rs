@@ -112,7 +112,7 @@ impl ReviewState {
 
     pub fn glyph(&self) -> &'static str {
         match self {
-            ReviewState::Approved => "✔",
+            ReviewState::Approved => "✓",
             ReviewState::ChangesRequested => "✎",
             ReviewState::Dismissed => "–",
             ReviewState::Commented | ReviewState::Pending => "💬",
@@ -137,7 +137,7 @@ impl Decision {
     pub fn glyph(&self) -> Option<&'static str> {
         match self {
             Decision::Unset => None,
-            Decision::Approved => Some("✔"),
+            Decision::Approved => Some("✓"),
             Decision::ChangesRequested => Some("✎"),
             Decision::ReviewRequired => Some("◌"),
             Decision::Other(_) => Some("?"),
@@ -1767,6 +1767,10 @@ mod tests {
         assert_eq!(decision.to_string(), "needs triage");
         assert_eq!(PrState::parse("LOCKED\n> ok").to_string(), "locked > ok");
         assert_eq!(Decision::Unset.glyph(), None);
+        // U+2713, not the emoji-capable U+2714, which some terminals draw two cells wide over the
+        // letter after it.
+        assert_eq!(Decision::Approved.glyph(), Some("✓"));
+        assert_eq!(ReviewState::Approved.glyph(), "✓");
     }
 
     #[test]
