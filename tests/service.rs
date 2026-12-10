@@ -1684,6 +1684,19 @@ fn attach_gives_up_on_a_session_that_never_comes() {
         "{}",
         stderr(&out)
     );
+    // A state folder the service doesn't share: where to set it (the login file of the shell
+    // running the tests), and how to start it afresh.
+    let said = stderr(&out);
+    assert!(
+        said.contains("the service has a different state folder from this shell's: set it in ~/.")
+    );
+    assert!(
+        said.contains(
+            " too, then start the service afresh: attach to it with: tmux -N -L taskman-dev \
+             attach -t taskman, quit taskman there, then run taskman attach"
+        ),
+        "{said}"
+    );
     // It was running: nothing to start.
     assert!(!acts(&dir).iter().any(|c| c.contains("start")), "{:?}", acts(&dir));
 }

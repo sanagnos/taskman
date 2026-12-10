@@ -814,11 +814,7 @@ struct OtherBuild {
 impl OtherBuild {
     /// How to start the service afresh, so it runs the taskman it names.
     fn afresh(&self) -> String {
-        format!(
-            "attach to it with: tmux -N -L {} attach -t {SESSION}, quit taskman there, then run \
-             taskman attach",
-            self.name
-        )
+        afresh(self.name)
     }
 
     /// What it runs: the program and what it is, or what it is.
@@ -872,6 +868,15 @@ impl OtherBuild {
             self.afresh()
         )
     }
+}
+
+/// How to start the service afresh, its tmux server named `name`: from inside it, which attach
+/// can't always reach.
+fn afresh(name: &str) -> String {
+    format!(
+        "attach to it with: tmux -N -L {name} attach -t {SESSION}, quit taskman there, then run \
+         taskman attach"
+    )
 }
 
 /// The service, when its tmux has the other kind of build's name: its socket, beside where this
@@ -989,12 +994,20 @@ fn wait_for_session(service: &dyn Found, started: bool, log: &str) -> Result<(),
         refuse_other_build(service)?;
         elsewhere()?;
         if start.elapsed() > attach_wait() {
-            // Asked only once the service's taskman holds this shell's state folder, which
-            // another XDG_STATE_HOME in the login shell the service starts through moves.
+            // Asked only once the service's taskman holds this shell's state folder: an
+            // XDG_STATE_HOME the service's login shell doesn't share puts it elsewhere, and attach
+            // waits until this. The running service keeps its folder until it starts again.
+            let zdotdir = std::env::var_os("ZDOTDIR").map(PathBuf::from);
+            let file = User::me().map_or_else(
+                |_| "your login file".to_string(),
+                |u| crate::store::login_file(&service_shell(), &u.home, zdotdir.as_deref()),
+            );
             return Err(format!(
                 "the taskman service runs, but its tmux session isn't there: {log}. If \
-                 XDG_STATE_HOME is set only in ~/.bashrc or ~/.zshrc, the service uses another \
-                 state folder than this shell: set it in your login file too"
+                 XDG_STATE_HOME is set only in ~/.bashrc or ~/.zshrc, the service has a different \
+                 state folder from this shell's: set it in {file} too, then start the service \
+                 afresh: {}",
+                afresh(label())
             ));
         }
         if !said && start.elapsed() > Duration::from_secs(2) {
