@@ -1688,11 +1688,12 @@ fn attach_gives_up_on_a_session_that_never_comes() {
     // running the tests), and how to start it afresh.
     let said = stderr(&out);
     assert!(
-        said.contains("the service has a different state folder from this shell's: set it in ~/.")
+        said.contains("the service has a different state folder from this shell's: set it in ~/."),
+        "{said}"
     );
     assert!(
         said.contains(
-            " too, then start the service afresh: attach to it with: tmux -N -L taskman-dev \
+            " too. Then start the service afresh: attach to it with: tmux -N -L taskman-dev \
              attach -t taskman, quit taskman there, then run taskman attach"
         ),
         "{said}"

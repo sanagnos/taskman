@@ -41,6 +41,9 @@ pub fn taskman(dir: &Path) -> Command {
                     // What a tracker's connection trusts (`net::trusted`).
                     "SSL_CERT_FILE",
                     "SSL_CERT_DIR",
+                    // Where zsh, the service's shell perhaps, reads its login file
+                    // (`store::login_file`).
+                    "ZDOTDIR",
                 ]
                 .contains(&k)
         }) {

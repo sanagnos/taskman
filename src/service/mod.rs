@@ -994,9 +994,10 @@ fn wait_for_session(service: &dyn Found, started: bool, log: &str) -> Result<(),
         refuse_other_build(service)?;
         elsewhere()?;
         if start.elapsed() > attach_wait() {
-            // Asked only once the service's taskman holds this shell's state folder: an
-            // XDG_STATE_HOME the service's login shell doesn't share puts it elsewhere, and attach
-            // waits until this. The running service keeps its folder until it starts again.
+            // tmux is asked for the session only once the service's taskman holds this shell's
+            // state folder: an XDG_STATE_HOME the service's login shell doesn't share puts it
+            // elsewhere, and attach waits until this. The running service keeps its folder until
+            // it starts again.
             let zdotdir = std::env::var_os("ZDOTDIR").map(PathBuf::from);
             let file = User::me().map_or_else(
                 |_| "your login file".to_string(),
@@ -1005,7 +1006,7 @@ fn wait_for_session(service: &dyn Found, started: bool, log: &str) -> Result<(),
             return Err(format!(
                 "the taskman service runs, but its tmux session isn't there: {log}. If \
                  XDG_STATE_HOME is set only in ~/.bashrc or ~/.zshrc, the service has a different \
-                 state folder from this shell's: set it in {file} too, then start the service \
+                 state folder from this shell's: set it in {file} too. Then start the service \
                  afresh: {}",
                 afresh(label())
             ));
