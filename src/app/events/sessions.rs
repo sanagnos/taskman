@@ -1031,3 +1031,79 @@ fn a_resumed_codex_session_shows_its_last_reading_before_its_first_turn() {
     assert_eq!(line(&app), "Claude: 28% · Codex: 2%");
     assert!(!file.exists());
 }
+
+/// A start waiting for gh to answer for its project's own account's token holds up no other: the
+/// next in the queue starts meanwhile, and it starts once gh answers, reading the token afresh
+/// for a later start.
+#[test]
+fn a_start_waiting_for_a_gh_token_holds_up_no_other() {
+    let (mut app, _) = at_eng_52();
+    app.projects[0].github_account = Some("you-work".into());
+    let (eng70, writer) = (index(&app, "ENG-70"), index(&app, "notes-writer"));
+    for i in [eng70, writer] {
+        app.tickets[i].status.state = AgentState::NotStarted;
+        app.tickets[i].start = true;
+    }
+    // Each is resumed in another terminal, so the start is seen without a CLI started.
+    let _held = held_outside("ENG-70");
+    let notes = resume::owner_file("/src/notes".as_ref(), "notes-writer");
+    let mut writer_held = resume::take(&notes).unwrap().unwrap();
+    writer_held.write("outside 4242");
+
+    app.ensure_selected_session();
+    assert!(app.tickets[eng70].gh_pending() && app.tickets[eng70].start);
+    let screen = draw(&mut app, 120, 30);
+    assert!(!screen.contains("Reading gh's token"), "ENG-52 is selected: {screen}");
+    // ENG-70 waits for gh; the notes agent, after it in the queue, goes ahead.
+    app.ensure_selected_session();
+    assert_eq!(app.tickets[writer].away, Some(Away::Outside));
+    assert_eq!(app.tickets[eng70].away, None);
+    app.select(eng70);
+    let screen = draw(&mut app, 120, 30);
+    assert!(screen.contains("Reading gh's token for you-work…"), "{screen}");
+
+    // gh answers: ENG-70 goes ahead on the next tick, and the token goes with the start.
+    let id = app.gh_reads;
+    let token = crate::gh_auth::Token::fake("github.com", "gho_mock_work_token");
+    app.tx.send(Msg::GhToken(id, Ok(token))).unwrap();
+    app.drain_messages();
+    assert!(!app.tickets[eng70].gh_pending());
+    app.ensure_selected_session();
+    assert_eq!(app.tickets[eng70].away, Some(Away::Outside));
+    assert!(app.tickets[eng70].gh_read.is_none(), "kept past its start");
+    assert_eq!(app.gh_reads, id, "asked again");
+}
+
+/// gh's answer is its own start's: one whose start went another way (the session handed off or
+/// resumed elsewhere meanwhile, or started some other way) goes, and the next start asks afresh.
+#[test]
+fn a_gh_answer_no_start_took_goes() {
+    let (mut app, _) = at_eng_52();
+    app.projects[0].github_account = Some("you-work".into());
+    let i = index(&app, "ENG-70");
+    let token = crate::gh_auth::Token::fake("github.com", "gho_mock_work_token");
+    let answered = |app: &mut App| {
+        app.tickets[i].status.state = AgentState::NotStarted;
+        app.tickets[i].start = true;
+        app.ensure_selected_session();
+        assert!(app.tickets[i].gh_pending());
+        app.tx.send(Msg::GhToken(app.gh_reads, Ok(token.clone()))).unwrap();
+        app.drain_messages();
+        assert!(app.tickets[i].gh_read.is_some());
+    };
+
+    // Handed off, or resumed in another terminal, while gh answered.
+    answered(&mut app);
+    app.tickets[i].away = Some(Away::Outside);
+    app.ensure_selected_session();
+    assert!(app.tickets[i].gh_read.is_none(), "kept for a later start");
+    app.tickets[i].away = None;
+
+    // Started some other way meanwhile: the queue finds it started already.
+    let reads = app.gh_reads;
+    answered(&mut app);
+    assert_eq!(app.gh_reads, reads + 1, "took the old answer");
+    app.tickets[i].status.state = AgentState::Exited;
+    app.ensure_selected_session();
+    assert!(app.tickets[i].gh_read.is_none(), "kept for a later start");
+}

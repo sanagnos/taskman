@@ -43,6 +43,15 @@ fn ticket_with_its_panels() {
     assert_snapshot!(draw(&mut app, 160, 40));
 }
 
+/// A session waits for gh to answer for its project's own account's token, which starts it.
+#[test]
+fn session_waiting_for_its_gh_token() {
+    let mut app = acme_app();
+    crate::app::test_support::waits_for_gh_token(&mut app, "ENG-70", "you-work");
+    select(&mut app, "ENG-70");
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
 #[test]
 fn ticket_on_a_small_screen() {
     let mut app = acme_app();
@@ -1084,6 +1093,24 @@ fn project_settings_branch_presets() {
     }
     app.on_key(key(KeyCode::Down));
     app.on_key(key(KeyCode::Down));
+    assert_snapshot!(crate::app::test_support::draw_cursor(&mut app, 120, 40));
+}
+
+/// A project's own gh account, picked among the accounts gh listed on its host.
+#[test]
+fn project_settings_gh_account() {
+    let mut app = acme_app();
+    app.projects[0].github_account = Some("you-work".into());
+    app.open_settings(SettingsItem::Project(0), true);
+    crate::app::test_support::answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    crate::app::test_support::gh_lists(&mut app, "github.com", &["you", "you-work"]);
+    for _ in 0..20 {
+        let Mode::Settings(s) = &app.mode else { panic!("Settings closed") };
+        if s.form.fields[s.form.focus].label == "gh account" {
+            break;
+        }
+        app.on_key(crate::app::test_support::key(KeyCode::Tab));
+    }
     assert_snapshot!(crate::app::test_support::draw_cursor(&mut app, 120, 40));
 }
 

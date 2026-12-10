@@ -14,6 +14,7 @@ mod close;
 mod coding_cli;
 mod events;
 mod events_log;
+mod gh_auth;
 mod git;
 mod github;
 mod github_issues;

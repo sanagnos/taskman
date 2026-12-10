@@ -124,8 +124,9 @@ pub(super) enum Msg {
     /// The tickets a session's `taskman add --new` asked for, which the user approved, were
     /// created or not: the request's inbox id, the request, and each one's outcome in order.
     Created(String, add::Request, Vec<Result<crate::tracker::Created, String>>),
-    /// Whether a project's folder can show PRs, checked again.
-    Gh(PathBuf, github::Gh),
+    /// Whether a project's folder can show PRs, checked again, and the GitHub account of the
+    /// project's it was checked for (`Project::github_account`).
+    Gh(PathBuf, Option<String>, github::Gh),
     /// An account's token, read from its source (`env:`, `cmd:` or `keychain:`).
     Token(String, Result<String, String>),
     /// A form's check finished: the form's `checking` id and what it found, or Err when it
@@ -139,6 +140,11 @@ pub(super) enum Msg {
     /// What a project form's account can see to pick the ticket prefix from: the listing's id
     /// (`Choices`), and the list.
     Choices(u64, Result<Vec<crate::tracker::Choice>, String>),
+    /// The accounts gh is logged into on a host, for a project's GitHub account picker.
+    GhAccounts(String, Result<Vec<crate::gh_auth::Account>, String>),
+    /// The token of a project's own GitHub account, for one start of a session: the read's id
+    /// (`App::gh_token_wait`), and the token or why it couldn't be read.
+    GhToken(u64, Result<crate::gh_auth::Token, String>),
     /// A project's open issues, for the Add form: the request that listed them, and the list.
     OpenIssues(super::add_form::Listing, Result<Vec<crate::tracker::Listed>, String>),
     /// The multiplexer taskman runs in has the same prefix (`prefix_tip`).
@@ -246,12 +252,13 @@ impl Reporter {
     pub(super) fn send_lookups(
         &self,
         repo: &Path,
+        login: Option<&str>,
         ids: Vec<(u64, String)>,
         wanted: Vec<github::Wanted>,
     ) {
         let keys: Vec<&str> = ids.iter().map(|(_, k)| k.as_str()).collect();
         let what = format!("looking up the PRs of {}", keys.join(", "));
-        let found = match self.reported(&what, || pr_lookups(repo, wanted)) {
+        let found = match self.reported(&what, || pr_lookups(repo, login, wanted)) {
             Ok(found) => found,
             Err(e) => ids.iter().map(|_| (Err(e.clone()), None)).collect(),
         };
@@ -275,8 +282,13 @@ pub(super) type LookedUp = (Result<github::Lookup, String>, Option<(PathBuf, Str
 
 /// Looks up the PRs of tickets in `repo`, in order: one that `closes` each one's issue, else on
 /// its worktree's branch, else on the branch it remembers; each with the worktree git found for
-/// it. git lists the worktrees once, and gh lists the PRs of them all in one query.
-pub(super) fn pr_lookups(repo: &Path, mut wanted: Vec<github::Wanted>) -> Vec<LookedUp> {
+/// it. git lists the worktrees once, and gh lists the PRs of them all in one query, as the
+/// project's own GitHub account (`login`) when it names one.
+pub(super) fn pr_lookups(
+    repo: &Path,
+    login: Option<&str>,
+    mut wanted: Vec<github::Wanted>,
+) -> Vec<LookedUp> {
     let list = github::worktrees(repo).unwrap_or_default();
     let worktrees: Vec<_> = wanted.iter().map(|w| github::pick_worktree(&list, &w.key)).collect();
     for (w, wt) in wanted.iter_mut().zip(&worktrees) {
@@ -284,7 +296,8 @@ pub(super) fn pr_lookups(repo: &Path, mut wanted: Vec<github::Wanted>) -> Vec<Lo
             w.branch = Some(b.clone());
         }
     }
-    let found = github::fetch_all(repo, &wanted, |args| github::gh(repo, args));
+    let caller = github::Caller::new(repo, login);
+    let found = github::fetch_all(repo, &wanted, |args| caller.run(args));
     found.into_iter().zip(worktrees).collect()
 }
 
@@ -428,7 +441,10 @@ impl App {
                     self.toast_for(tip, Duration::from_secs(8));
                 }
                 // Saved, for the next start's first frame.
-                Msg::Gh(repo, gh) => changed |= self.gh_checked(repo, gh),
+                // Checked for the account the project had before: stale. Keyed on the account
+                // alone, as a host taskman changes comes with a save, which checks again.
+                Msg::Gh(repo, login, _) if login != self.github_login(&repo) => {}
+                Msg::Gh(repo, _, gh) => changed |= self.gh_checked(repo, gh),
                 Msg::Keychain(k) => self.keychain_probed(k),
                 Msg::Machine(m) => self.machine_found(m),
                 Msg::Turns(id, turns) => self.turns_read(&id, turns),
@@ -459,6 +475,8 @@ impl App {
                 }
                 Msg::OpenIssues(listing, res) => self.open_issues_listed(listing, res),
                 Msg::Choices(id, got) => self.choices_listed(id, got),
+                Msg::GhAccounts(host, got) => self.gh_accounts_listed(&host, got),
+                Msg::GhToken(id, got) => self.gh_token_read(id, got),
                 Msg::Checked(id, check) => {
                     let form = match &mut self.mode {
                         Mode::Form(f) => f,
@@ -535,7 +553,8 @@ impl App {
                 wanted.push(github::Wanted { key: tv.t.key.clone(), branch, closes, shown });
             }
             let report = report.clone();
-            std::thread::spawn(move || report.send_lookups(&repo, ids, wanted));
+            let login = self.github_login(&repo);
+            std::thread::spawn(move || report.send_lookups(&repo, login.as_deref(), ids, wanted));
         }
     }
 
@@ -580,9 +599,11 @@ impl App {
     /// installed or logged in, or a remote added, since.
     pub(super) fn check_github(&self, repos: Vec<PathBuf>) {
         let tx = self.tx.clone();
+        let folders: Vec<_> =
+            repos.into_iter().map(|r| (r.clone(), self.github_login(&r))).collect();
         std::thread::spawn(move || {
-            for (repo, gh) in github::probe(&repos) {
-                let _ = tx.send(Msg::Gh(repo, gh));
+            for ((repo, gh), (_, login)) in github::probe(&folders).into_iter().zip(folders) {
+                let _ = tx.send(Msg::Gh(repo, login, gh));
             }
         });
     }
@@ -616,6 +637,12 @@ impl App {
                 keys::prefix()
             )
         })
+    }
+
+    /// The GitHub account the project in `repo` names for its gh calls and sessions; None for gh's
+    /// active account.
+    pub fn github_login(&self, repo: &Path) -> Option<String> {
+        self.projects.iter().find(|p| p.repo == repo)?.github_account.clone()
     }
 
     /// Whether the folder can show PRs. Not yet checked counts as ready, for fetches and worktrees:

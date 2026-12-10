@@ -89,7 +89,7 @@ impl App {
         } else if !self.github.contains_key(&tv.t.repo) {
             "The PR panel shows once gh is checked, in a moment".to_string()
         } else {
-            format!("No PR panel: {}", self.gh(&tv.t.repo).why())
+            format!("No PR panel: {}", self.no_pr_panel(&tv.t.repo))
         };
         self.warn(msg);
     }

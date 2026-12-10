@@ -259,6 +259,11 @@ pub struct Form {
     /// The ticket prefix a project form filled in itself, which it may change again until the user
     /// types another.
     pub(super) suggested: Option<String>,
+    /// A project's settings: the host its gh account is one of gh's logins on
+    /// (`gh_auth::host_from`), read once a form, as it can run git: with the form when that needs
+    /// no more git (a Ready project's remote is read anyway; a folder that isn't a repository has
+    /// none), else when the row is first focused.
+    pub(super) gh_host: Option<String>,
     /// What the General form's "Spent so far" showed when it opened, taskman's own estimate: only
     /// another value is a correction to it.
     pub(super) spent: Option<String>,
@@ -282,6 +287,7 @@ impl Form {
             stored: None,
             choices: None,
             suggested: None,
+            gh_host: None,
             spent: None,
             view: Cell::default(),
         }

@@ -263,13 +263,28 @@ impl Client {
         }
     }
 
+    /// The client for `project`'s tracker `tracker` when it needs no account of taskman's.
+    fn unsigned(tracker: &Tracker, project: &Project) -> Option<Client> {
+        let c = Client::new(tracker, &project.repo, None)?;
+        Some(c.with_github_account(project.github_account.as_deref()))
+    }
+
+    /// The same client, running gh as the project's own GitHub account (`login`; None for gh's
+    /// active one): GitHub Issues'. The others don't run gh.
+    pub fn with_github_account(self, login: Option<&str>) -> Client {
+        match self {
+            Client::Github(c) => Client::Github(c.with_account(login)),
+            Client::Jira(_) | Client::Linear(_) | Client::Local(_) => self,
+        }
+    }
+
     /// The project's client for the CLI commands, from the same account choice and token sources
     /// as the TUI, reading the token now; None for a project without a tracker. A token that
     /// can't be read is `Auth`, whatever its command printed.
     pub fn for_project(config: &Config, project: &Project) -> Result<Option<Client>, FetchError> {
         let Some(t) = &project.tracker else { return Ok(None) };
         if !t.provider.needs_account() {
-            return Ok(Client::new(t, &project.repo, None));
+            return Ok(Client::unsigned(t, project));
         }
         let Some(i) = config.account_for(t) else {
             return Err(FetchError::Auth(format!(
@@ -719,7 +734,7 @@ impl Clients {
         let Some(p) = project else { return Access::NoTracker };
         let Some(tracker) = &p.tracker else { return Access::NoTracker };
         if !tracker.provider.needs_account() {
-            return Client::new(tracker, &p.repo, None).map_or(Access::NoTracker, Access::Client);
+            return Client::unsigned(tracker, p).map_or(Access::NoTracker, Access::Client);
         }
         let Some(i) = config.account_for(tracker) else {
             return Access::NoAccount(tracker.provider, tracker.site.clone());

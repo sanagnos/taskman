@@ -97,6 +97,10 @@ pub struct Project {
     pub closed_agents: Vec<ClosedAgent>,
     #[serde(default, skip_serializing_if = "WorktreePrefs::is_default")]
     pub worktrees: WorktreePrefs,
+    /// The gh account its GitHub calls and sessions use, by login (`gh_auth`); None for gh's
+    /// active account. The host is each call's own: the remote's, or GitHub Issues' repository's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_account: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -2059,6 +2063,7 @@ mod tests {
             collapsed: false,
             closed_agents: Vec::new(),
             worktrees,
+            github_account: None,
             extra: Default::default(),
         };
         let reload = |p: Project| {

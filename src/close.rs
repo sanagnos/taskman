@@ -395,6 +395,7 @@ mod tests {
             collapsed: false,
             closed_agents: vec![],
             worktrees: Default::default(),
+            github_account: None,
             extra: Default::default(),
         }
     }

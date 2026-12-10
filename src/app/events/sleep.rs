@@ -321,7 +321,7 @@ fn past_the_cap_a_new_conversation_waits_for_its_first_turn() {
         let start = Instant::now();
         // What `start_session` starts it with: the watch is fresh just when the command doesn't
         // resume.
-        let (cmd, watch, _) = app.starting(i, "ENG-53", "launch-1", start, false);
+        let (cmd, watch, _) = app.starting(i, "ENG-53", "launch-1", start, false, None);
         let argv: Vec<_> =
             cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(argv.iter().any(|a| a == "--resume"), resumes, "{argv:?}");
