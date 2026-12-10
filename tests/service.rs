@@ -969,6 +969,90 @@ fn the_services_tmux_sends_colours_as_taskman_wrote_them() {
     assert_eq!(code, Some(0), "{err}");
 }
 
+/// In the service, `ctrl+a q` then `d` detaches only the terminal that pressed it, even when
+/// another attached was active since (its mouse moved): that one stays attached, and taskman and
+/// its sessions run on. Enter there still quits, saving, and the supervisor ends.
+#[test]
+fn the_quit_dialogs_d_detaches_only_the_terminal_that_pressed_it() {
+    if !tmux_here() {
+        return;
+    }
+    let dir = scratch_dir("service-detach");
+    common::project(&dir, &["ENG-1"]);
+    let stub = common::stub_session(&dir);
+    // The detach waits for this, so the test can make the other terminal active first.
+    let go = dir.join("detach-go");
+    let env = [
+        ("TASKMAN_CLAUDE", stub.to_str().unwrap()),
+        ("TASKMAN_TEST_DETACH_WAITS", go.to_str().unwrap()),
+    ];
+    let (child, _server) = supervisor_with(&dir, &[], &env);
+    drawn(&dir, &child);
+    let pane = pane_pid(&dir);
+    let attach = |name: &'static str| {
+        // A folder of its own, which it removes as it ends: the server's guard removes the test's.
+        let client = dir.join(name);
+        std::fs::create_dir_all(&client).unwrap();
+        let mut cmd = tmux(&dir);
+        cmd.args(["attach-session", "-t", "taskman"]);
+        let tui = Tui::start(name, &client, cmd, LIMIT);
+        tui.wait_text("stub ready for ENG-1");
+        tui
+    };
+    let clients = || {
+        let out = tmux(&dir).args(["list-clients", "-F", "#{client_pid}"]).output().unwrap();
+        stdout(&out).lines().map(|l| l.parse::<u32>().unwrap()).collect::<Vec<_>>()
+    };
+    let bound = || tmux(&dir).args(["list-keys", "-T", "root", "d"]).output().unwrap().status;
+    let mut one = attach("detach-one");
+    // Said as the first terminal attaches.
+    one.wait_text("Detach with ctrl+a q, then d");
+    let mut two = attach("detach-two");
+    wait_for(&dir, "both terminals attached", || clients().len() == 2);
+    let session = common::stubs(&dir);
+    assert_eq!(session.len(), 1, "{session:?}");
+
+    one.step("the quit dialog");
+    one.send(b"\x01q");
+    one.wait_text("detach, keep it running");
+    wait_for(&dir, "d bound", || bound().success());
+    let last_active = || {
+        let out = tmux(&dir).args(["display-message", "-p", "#{client_pid}"]).output().unwrap();
+        stdout(&out).trim().parse::<u32>().ok()
+    };
+    one.send(b"d");
+    wait_for(&dir, "the dialog closed", || {
+        let screen = tmux(&dir).args(["capture-pane", "-p", "-t", "taskman"]).output();
+        !stdout(&screen.unwrap()).contains("detach, keep it running")
+    });
+    assert_eq!(last_active(), Some(one.child.id()));
+    // Before taskman detaches, the other terminal's mouse moves over the window: it's now the
+    // client tmux last saw active, which a bare `detach-client` would take for the one to detach
+    // (as tmux does here, run with no client of its own).
+    two.send(b"\x1b[<35;20;10M");
+    wait_for(&dir, "the other terminal last active", || last_active() == Some(two.child.id()));
+    std::fs::write(&go, "").unwrap();
+    one.step("detached");
+    one.wait_exit();
+    assert_eq!(clients(), [two.child.id()]);
+    wait_for(&dir, "d unbound", || !bound().success());
+    assert!(running(pane) && alive(&dir).exists());
+    assert!(session.iter().all(|&pid| running(pid)), "the session stopped");
+    two.wait_until("the dialog closed", || !two.text().contains("detach, keep it running"));
+
+    // Enter quits, as outside the service.
+    two.step("quit");
+    two.send(b"\x01q");
+    two.wait_text("detach, keep it running");
+    two.send(b"\r");
+    two.wait_exit();
+    let (code, err) = ended(&dir, child);
+    assert_eq!(code, Some(0), "{err}");
+    // As on ctrl+a q: saved, the heartbeat removed.
+    assert!(!alive(&dir).exists());
+    wait_for(&dir, "taskman's process to end", || ended_process(pane));
+}
+
 /// A tmux for the supervisor in `dir`, first on its PATH (`Noting::path`, its `--path`), that
 /// notes each call the supervisor makes (`Noting::log`), then runs the real one.
 struct Noting {

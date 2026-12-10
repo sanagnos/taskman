@@ -413,6 +413,9 @@ pub struct UiPrefs {
     /// The tip that tmux or screen uses the same prefix has been shown, once.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub prefix_tip_shown: bool,
+    /// The tip on how to detach from the background service has been shown, once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub detach_tip_shown: bool,
     /// Whether each project's folder could show PRs when last checked (`github::probe`), by
     /// folder, so the first frame draws the PR panel without waiting for gh. Read into the app at
     /// start (`App::github`) and written from it at each save.
@@ -444,6 +447,7 @@ impl Default for UiPrefs {
             show_gh: true,
             codex_explained: false,
             prefix_tip_shown: false,
+            detach_tip_shown: false,
             github: BTreeMap::new(),
             extra: Extra::new(),
         }

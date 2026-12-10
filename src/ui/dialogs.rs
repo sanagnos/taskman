@@ -131,8 +131,13 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
             );
         }
         Mode::ConfirmQuit => {
-            let resume = "Running sessions stop; they resume when you reopen taskman.";
-            let detail = match app.quit_would_wait_for().as_slice() {
+            let resume = if app.in_service {
+                "Running sessions stop, and the background service with them; they resume at the \
+                 next taskman attach."
+            } else {
+                "Running sessions stop; they resume when you reopen taskman."
+            };
+            let quit = match app.quit_would_wait_for().as_slice() {
                 [] => resume.to_string(),
                 [one] => format!("{resume} It quits once {one}'s worktree is removed."),
                 many => format!(
@@ -140,7 +145,12 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                     join_and(&many.iter().map(|s| s.to_string()).collect::<Vec<_>>())
                 ),
             };
-            draw_confirm(f, "Quit taskman?", &detail);
+            if app.in_service {
+                let body = vec![Line::from(Span::styled(quit, dim()))];
+                draw_confirm_lines(f, "Quit taskman?", body, DETACH_QUIT);
+            } else {
+                draw_confirm(f, "Quit taskman?", &quit);
+            }
         }
         Mode::ConfirmRestart((repo, key)) => {
             let Some(tv) = app.tickets.iter().find(|tv| tv.t.is(repo, key)) else { return };
@@ -979,6 +989,10 @@ const DIALOG_PAD_W: u16 = 4;
 const DIALOG_PAD_H: u16 = 2;
 
 const YES_NO: &[(&str, &str)] = &[("Enter", "yes"), ("Esc", "cancel")];
+
+/// The quit dialog's keys in the background service, `d` being `service::detach::KEY`.
+const DETACH_QUIT: &[(&str, &str)] =
+    &[("d", "detach, keep it running"), ("Enter", "quit"), ("Esc", "cancel")];
 
 /// The question, a blank line, the body, a blank line and the keys, for a dialog `width` columns
 /// wide inside. No trimming when wrapping, so indented body lines keep their indent.

@@ -718,6 +718,15 @@ fn quit_dialog() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
+/// In the background service, the quit dialog offers to detach first.
+#[test]
+fn quit_dialog_in_the_service() {
+    let mut app = acme_app();
+    crate::app::test_support::in_service(&mut app);
+    app.mode = Mode::ConfirmQuit;
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
 /// A closed ticket's worktree is still being removed: quitting waits for it, and says so.
 #[test]
 fn quit_dialog_waiting_for_a_worktree_removal() {

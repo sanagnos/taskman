@@ -1,0 +1,1 @@
+- In the background service, `ctrl+a q` now offers `d` to detach the terminal you pressed it in, leaving taskman and its sessions running; Enter still quits. taskman says how to detach the first time a terminal attaches.

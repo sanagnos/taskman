@@ -583,6 +583,7 @@ fn taskman() -> anyhow::Result<()> {
     }
     let mut app = app::App::new(&exe, saved, config, wake);
     app.in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    app.in_service = pane;
     app.say_odd_limits();
     if before == add::Before::Crashed {
         app.warn("taskman didn't quit cleanly last time: it was killed or crashed");
@@ -640,6 +641,7 @@ fn shutdown(mut app: app::App, signals: &Signals) {
     quitting();
     app.request_quit();
     app.stop_sessions();
+    app.unbind_detach_key();
     let until = Instant::now() + QUIT_WAIT;
     let mut said = false;
     while !app.may_quit() && Instant::now() < until && !signals.again() {
@@ -834,6 +836,7 @@ fn run(
     loop {
         let size = terminal.size()?;
         app.tick(ratatui::layout::Rect::new(0, 0, size.width, size.height));
+        app.keep_detach_key();
         // crossterm's resize events are dropped (`read_input`), so resizes are noticed here.
         let was = std::mem::replace(&mut last_size, size);
         let resized = size != was;
@@ -957,6 +960,7 @@ fn on_event(app: &mut app::App, ev: Event) {
         Event::FocusLost => app.focused = Some(false),
         Event::Resize(..) => {}
     }
+    app.keep_detach_key();
     if redraw {
         app.dirty.store(true, Ordering::Relaxed);
     }

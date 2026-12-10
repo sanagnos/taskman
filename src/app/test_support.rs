@@ -44,6 +44,7 @@ pub(crate) fn offline(saved: Saved) -> App {
     app.clipboard = Arc::new(|_| crate::selection::Copied::Osc52);
     app.stop_background = Arc::new(|_| Err("no claude in tests".into()));
     app.open_url = Arc::new(|_| false);
+    app.detach_key = Arc::new(|_| {});
     app.notifier = Arc::new(|_, _| false);
     // As a CLI would answer that can fork, with no version known.
     app.probe_fork =
@@ -616,6 +617,19 @@ pub(crate) fn notifications(app: &mut App) -> Opened {
         true
     });
     shown
+}
+
+/// Makes the App the background service's, with a detach key that reaches no tmux and notes each
+/// step it's given; returns them.
+pub(crate) fn in_service(
+    app: &mut App,
+) -> Arc<std::sync::Mutex<Vec<crate::service::detach::Step>>> {
+    app.in_service = true;
+    app.in_tmux = true;
+    let steps = Arc::<std::sync::Mutex<Vec<_>>>::default();
+    let notes = steps.clone();
+    app.detach_key = Arc::new(move |step| notes.lock().unwrap().push(step));
+    steps
 }
 
 /// What a fake session was sent, as text.

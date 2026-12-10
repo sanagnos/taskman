@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+pub mod detach;
 mod launchd;
 mod systemd;
 mod tokens;
@@ -36,10 +37,11 @@ fn attach_usage() -> String {
         "Usage: taskman attach
 
 Attaches this terminal to taskman running in the background (taskman service install), starting
-it first if it's stopped. Detach with tmux's prefix, then d: taskman runs on.
+it first if it's stopped. Detach with {p} q, then d, or tmux's prefix, then d: taskman runs on.
 
 The same by hand, once it runs: tmux -N -L {} attach -t {SESSION}",
-        label()
+        label(),
+        p = keys::prefix(),
     )
 }
 
@@ -515,7 +517,8 @@ pub fn not_inside(command: &str) -> Result<(), String> {
     if inside_the_service() {
         return Err(format!(
             "this shell runs inside taskman's background service, which {command} stops: detach \
-             (tmux's prefix, then d), then run it again from outside"
+             ({} q, then d, or tmux's prefix, then d), then run it again from outside",
+            keys::prefix()
         ));
     }
     Ok(())
@@ -660,7 +663,10 @@ fn another_holds_the_state() -> Option<String> {
 /// Never starts a tmux server of its own: one started here would be this login's, and end with it.
 fn attach_now() -> Result<i32, String> {
     if in_the_service() {
-        out!("You're attached to it already. Detach with tmux's prefix, then d.");
+        out!(
+            "You're attached to it already. Detach with {} q, then d, or tmux's prefix, then d.",
+            keys::prefix()
+        );
         return Ok(0);
     }
     not_root("attaches to")?;

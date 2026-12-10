@@ -59,6 +59,14 @@ pub(super) fn prefix_tip(prefix: keys::Prefix, tmux: Option<&str>, screen: bool)
     ))
 }
 
+/// How to leave the service's taskman running, said once as a terminal first attaches.
+pub(super) fn detach_tip(prefix: keys::Prefix) -> String {
+    format!(
+        "Detach with {prefix} q, then d (or tmux's prefix, then d): taskman and its sessions keep \
+         running"
+    )
+}
+
 /// What else the prefix key is used for, under its field in Settings.
 pub(super) fn prefix_hint(p: keys::Prefix) -> String {
     format!("{}. {p} a sends {p} itself to the session", p.conflict())
@@ -341,6 +349,13 @@ impl App {
     fn maybe_attached(&mut self, now: Instant) {
         if self.in_tmux {
             self.asking_again = Some(theme::Again::new(now));
+        }
+        // The service's taskman starts with no terminal attached, so a tip at start would go
+        // unseen: it's said as one first attaches, once, as its keys stay in the quit dialog.
+        if self.in_service && !self.prefs.detach_tip_shown {
+            self.prefs.detach_tip_shown = true;
+            self.save();
+            self.toast_for(detach_tip(keys::prefix()), Duration::from_secs(8));
         }
     }
 

@@ -200,6 +200,81 @@ fn quitting_asks_first_and_saves() {
     assert_eq!(saved().tickets.len(), app.tickets.len());
 }
 
+/// In the background service the quit dialog's `d` detaches the terminal that pressed it: taskman
+/// runs on, unsaved as a quit would save. `d` is bound in the service's tmux while the dialog is
+/// open, whichever way it closes; Enter still quits.
+#[test]
+fn in_the_service_d_detaches_and_enter_still_quits() {
+    use crate::service::detach::Step::{Arm, Detach, Disarm};
+    let mut app = acme_app();
+    let steps = in_service(&mut app);
+    let opened = |app: &mut App| {
+        prefix(app, KeyCode::Char('q'));
+        app.keep_detach_key();
+        assert!(matches!(app.mode, Mode::ConfirmQuit));
+    };
+    let answer = |app: &mut App, code| {
+        app.on_key(key(code));
+        app.keep_detach_key();
+    };
+    opened(&mut app);
+    // Another key with it is no answer, nor is a capital.
+    app.on_key(ctrl('d'));
+    app.on_key(key(KeyCode::Char('D')));
+    assert!(matches!(app.mode, Mode::ConfirmQuit));
+    answer(&mut app, KeyCode::Char('d'));
+    assert!(matches!(app.mode, Mode::Normal) && !app.quit);
+    assert_eq!(*steps.lock().unwrap(), [Arm, Detach]);
+
+    opened(&mut app);
+    answer(&mut app, KeyCode::Esc);
+    assert!(matches!(app.mode, Mode::Normal) && !app.quit);
+    assert_eq!(steps.lock().unwrap()[2..], [Arm, Disarm]);
+
+    opened(&mut app);
+    answer(&mut app, KeyCode::Enter);
+    assert!(app.quit && app.may_quit());
+    assert_eq!(saved().tickets.len(), app.tickets.len());
+    assert_eq!(steps.lock().unwrap()[4..], [Arm, Disarm]);
+}
+
+/// Outside the service the quit dialog is as it was: `d` answers nothing and binds nothing.
+#[test]
+fn outside_the_service_d_doesnt_answer_the_quit_dialog() {
+    let mut app = acme_app();
+    let steps = in_service(&mut app);
+    app.in_service = false;
+    prefix(&mut app, KeyCode::Char('q'));
+    app.keep_detach_key();
+    app.on_key(key(KeyCode::Char('d')));
+    app.keep_detach_key();
+    assert!(matches!(app.mode, Mode::ConfirmQuit) && !app.quit);
+    app.on_key(key(KeyCode::Esc));
+    app.keep_detach_key();
+    assert!(steps.lock().unwrap().is_empty());
+}
+
+/// The service's taskman says how to detach as a terminal first attaches (the focus or a new size),
+/// naming taskman's prefix, and only that once, as it's saved.
+#[test]
+fn the_service_says_how_to_detach_once_on_attach() {
+    let mut app = acme_app();
+    in_service(&mut app);
+    app.resized(std::time::Instant::now());
+    let tip = toast(&app).unwrap().to_string();
+    assert!(tip.starts_with("Detach with ctrl+a q, then d"), "{tip}");
+    assert!(saved().ui.detach_tip_shown);
+    app.toast = None;
+    app.focus_gained(std::time::Instant::now());
+    assert_eq!(toast(&app), None);
+
+    // Outside the service, never.
+    let mut app = acme_app();
+    app.in_tmux = true;
+    app.focus_gained(std::time::Instant::now());
+    assert_eq!(toast(&app), None);
+}
+
 /// A signal, or the terminal going, quits through the same path as the dialog's Enter.
 #[test]
 fn a_quit_requested_without_the_dialog_saves_and_stops_the_sessions() {
