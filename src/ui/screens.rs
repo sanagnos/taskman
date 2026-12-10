@@ -43,6 +43,15 @@ fn ticket_with_its_panels() {
     assert_snapshot!(draw(&mut app, 160, 40));
 }
 
+/// A session waits for gh to answer for its project's own account's token, which starts it.
+#[test]
+fn session_waiting_for_its_gh_token() {
+    let mut app = acme_app();
+    crate::app::test_support::waits_for_gh_token(&mut app, "ENG-70", "you-work");
+    select(&mut app, "ENG-70");
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
 #[test]
 fn ticket_on_a_small_screen() {
     let mut app = acme_app();

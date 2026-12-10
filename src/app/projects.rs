@@ -438,9 +438,10 @@ impl App {
         let n = self.tickets.iter().filter(|tv| tv.t.repo == proj.repo).count();
         let gh = self.gh(&proj.repo);
         // Read on every open, so a `gh repo set-default` since shows. The gh account's host comes
-        // from it, else is read once the row is focused (`gh_host`), not on every move here.
+        // with it, or with no git for a folder that isn't a repository; else it's read once the
+        // row is focused (`gh_host`), not on every move here. Not with the form for NoRemote: a
+        // GitHub Enterprise host gh isn't logged into says that too.
         let here = (gh == github::Gh::Ready).then(|| github::default_repo(&proj.repo)).flatten();
-        // Not for NoRemote: a GitHub Enterprise host gh isn't logged into says that too.
         if gh == github::Gh::Ready || gh == github::Gh::NotGit {
             form.gh_host = Some(gh_auth::host_from(here.as_ref().map(|r| r.host.as_str()), proj));
         }

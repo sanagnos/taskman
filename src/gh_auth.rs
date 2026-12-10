@@ -80,6 +80,14 @@ impl Token {
         (self.var, (&self.value).into())
     }
 
+    /// The variable gh reads for the same hosts after this one, which tools other than gh read.
+    pub fn shadows(&self) -> &'static str {
+        match self.var {
+            "GH_ENTERPRISE_TOKEN" => "GITHUB_ENTERPRISE_TOKEN",
+            _ => "GITHUB_TOKEN",
+        }
+    }
+
     /// Has `cmd` run gh as the account, and as no other: gh's other token variables, from the
     /// user's own environment, are taken out.
     pub fn apply(&self, cmd: &mut Command) {

@@ -598,6 +598,16 @@ pub(crate) fn gh_lists(app: &mut App, host: &str, logins: &[&str]) {
     app.drain_messages();
 }
 
+/// `key`'s session, of a project with its own gh account `login`, waits for gh to answer for its
+/// token (`App::gh_token_wait`).
+pub(crate) fn waits_for_gh_token(app: &mut App, key: &str, login: &str) {
+    let i = app.tickets.iter().position(|tv| tv.t.key == key).unwrap();
+    let p = app.project_of(&app.tickets[i].t).unwrap();
+    app.projects[p].github_account = Some(login.into());
+    app.tickets[i].status.state = AgentState::NotStarted;
+    assert!(app.gh_token_wait(i));
+}
+
 /// gh failing to list its accounts on `host`, saying `e`.
 pub(crate) fn gh_lists_failed(app: &mut App, host: &str, e: &str) {
     app.tx.send(super::sync::Msg::GhAccounts(host.into(), Err(e.into()))).unwrap();

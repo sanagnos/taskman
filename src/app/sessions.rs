@@ -137,6 +137,7 @@ impl App {
                     && tv.status.state == AgentState::NotStarted
                     && !tv.asleep
                     && !tv.waiting()
+                    && !tv.gh_pending()
                     && tv.away.is_none()
                     && !self.held(tv)
                     && self.tickets.iter().any(|a| {
@@ -152,9 +153,12 @@ impl App {
         // Not while its last CLI is still being reaped: `start_session` would refuse, and the
         // request would be lost. But for one held at its CLI's usage limit, which is refused
         // either way: at once, so a wake that waits for it is told now, not that it's starting.
+        // Nor while gh is asked for its token: it would hold up the rest until gh answers.
         if area.width > 0
-            && let Some(i) =
-                self.tickets.iter().position(|tv| tv.start && (!tv.reaping() || self.held(tv)))
+            && let Some(i) = self
+                .tickets
+                .iter()
+                .position(|tv| tv.start && !tv.gh_pending() && (!tv.reaping() || self.held(tv)))
         {
             self.tickets[i].start = false;
             // Not started yet, or asleep (`taskman wake`). Otherwise it started some other way
@@ -188,12 +192,15 @@ impl App {
         if self.tickets[i].reaping() {
             return;
         }
-        // Nor before its project's own GitHub account's token is read, which goes in its
-        // environment: a moment, and the next tick tries again (`start`), as for the reaping.
-        if self.waits_for_gh_token(&self.tickets[i].t.clone()) {
+        // Nor before its project's own GitHub account's token is read for it, which goes in its
+        // environment: gh's answer wakes the loop, and the start queue tries again (`start`).
+        if self.gh_token_wait(i) {
             self.tickets[i].start = true;
             return;
         }
+        // gh's answer is this start's: one refused below goes with it, and a later start asks
+        // again.
+        let gh_read = self.tickets[i].gh_read.take();
         // A wake's grace is for this start only, whether or not it then succeeds; one put off
         // above, by the reaping, keeps it for the try that follows.
         let woken = std::mem::take(&mut self.tickets[i].woken);
@@ -255,6 +262,7 @@ impl App {
         let area = self.areas.claude;
         let name = self.qualified(&self.tickets[i].t);
         let launch = super::launch::launch_id();
+        self.tickets[i].gh_read = gh_read;
         let (cmd, watch, resumed) = self.starting(i, &name, &launch, Instant::now(), woken);
         // What the status file says is an earlier start's: at taskman's next start it would pass
         // for the session's latest conversation (`take_leftover_status`).
@@ -263,9 +271,12 @@ impl App {
         // So is a turn it left unfinished: this start's first turn begins afresh. Its log stays.
         let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
         // A token that couldn't be read leaves the session as gh's active account: it starts
-        // anyway, as it did before the project named one, and says why.
-        let without = match self.gh_token(&self.tickets[i].t) {
-            Some(Err(e)) => Some(format!("{} started as gh's active account: {e}", name)),
+        // anyway, as it did before the project named one, and says why. Either way the token
+        // was this start's, and goes with it.
+        let without = match self.tickets[i].gh_read.take().and_then(|r| r.got) {
+            Some(Err(e)) => {
+                Some(format!("{} started as gh's active account: {e}", self.tickets[i].t.display()))
+            }
             _ => None,
         };
         let wake = self.wake.clone();

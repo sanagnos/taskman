@@ -124,6 +124,8 @@ pub struct TicketView {
     pub(super) clipboard_warned: Vec<(crate::session::Refused, Instant)>,
     /// What `taskman events` was last told of it (`App::note_events`).
     pub(super) feed: super::feed::Feed,
+    /// Its project's own GitHub account's token, read for the start under way (`GhRead`).
+    pub(super) gh_read: Option<super::launch::GhRead>,
 }
 
 /// A session that ended because its conversation runs as a Claude background session.
@@ -187,6 +189,7 @@ impl TicketView {
             fresh_gh: Vec::new(),
             clipboard_warned: Vec::new(),
             feed: Default::default(),
+            gh_read: None,
         }
     }
 
@@ -271,6 +274,16 @@ impl TicketView {
     /// Whether its session is down and the user hasn't asked for that: not started yet or asleep.
     pub(super) fn dormant(&self) -> bool {
         self.session.is_none() && (self.status.state == AgentState::NotStarted || self.asleep)
+    }
+
+    /// Whether its start waits for gh to answer for its project's own account's token.
+    pub fn gh_pending(&self) -> bool {
+        self.gh_read.as_ref().is_some_and(|r| r.pending())
+    }
+
+    /// The login of the project's own GitHub account its start waits for gh's token of.
+    pub fn gh_pending_login(&self) -> Option<&str> {
+        self.gh_read.as_ref().filter(|r| r.pending()).map(|r| r.login())
     }
 
     /// Whether its last session's CLI is still on its way out: hung up, but not reaped yet.

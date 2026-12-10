@@ -329,6 +329,26 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             ];
             f.render_widget(Paragraph::new(text).alignment(Alignment::Center), area);
         }
+        (None, None) if tv.gh_pending() => {
+            let login = untrusted::line(tv.gh_pending_login().unwrap_or_default());
+            let text = vec![
+                Line::from(""),
+                Line::from(format!("{} Reading gh's token for {login}…", spinner()).bold()),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!(
+                        "The {} session for {} starts as {login} once gh answers.",
+                        tv.t.cli.label(),
+                        tv.t.display()
+                    ),
+                    dim(),
+                )),
+            ];
+            f.render_widget(
+                Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+                area,
+            );
+        }
         _ if tv.background.is_some() => {
             let Some(b) = &tv.background else { return };
             let mut text = vec![

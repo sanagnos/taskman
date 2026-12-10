@@ -142,9 +142,9 @@ pub(super) enum Msg {
     Choices(u64, Result<Vec<crate::tracker::Choice>, String>),
     /// The accounts gh is logged into on a host, for a project's GitHub account picker.
     GhAccounts(String, Result<Vec<crate::gh_auth::Account>, String>),
-    /// The token of a project's own GitHub account, for its sessions: the project's folder, the
-    /// account, and the token or why it couldn't be read.
-    GhToken(PathBuf, String, Result<crate::gh_auth::Token, String>),
+    /// The token of a project's own GitHub account, for one start of a session: the read's id
+    /// (`App::gh_token_wait`), and the token or why it couldn't be read.
+    GhToken(u64, Result<crate::gh_auth::Token, String>),
     /// A project's open issues, for the Add form: the request that listed them, and the list.
     OpenIssues(super::add_form::Listing, Result<Vec<crate::tracker::Listed>, String>),
     /// The multiplexer taskman runs in has the same prefix (`prefix_tip`).
@@ -476,7 +476,7 @@ impl App {
                 Msg::OpenIssues(listing, res) => self.open_issues_listed(listing, res),
                 Msg::Choices(id, got) => self.choices_listed(id, got),
                 Msg::GhAccounts(host, got) => self.gh_accounts_listed(&host, got),
-                Msg::GhToken(repo, login, got) => self.gh_token_read(&repo, &login, got),
+                Msg::GhToken(id, got) => self.gh_token_read(id, got),
                 Msg::Checked(id, check) => {
                     let form = match &mut self.mode {
                         Mode::Form(f) => f,

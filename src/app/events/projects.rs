@@ -382,6 +382,10 @@ fn gh_accounts_stay_listed_while_gh_is_asked_again() {
     assert!(hint_of(&app, "gh account").ends_with("gh's accounts are listed here"));
     focus(&mut app, "gh account");
     assert_eq!(settings_form(&app).gh_host.as_deref(), Some("github.com"));
+    // A folder that isn't a repository has its host with the form: it needs no git.
+    app.github.insert(acme.clone(), crate::github::Gh::NotGit);
+    assert_eq!(app.project_settings_form(0).gh_host.as_deref(), Some("github.com"));
+    app.github.insert(acme.clone(), crate::github::Gh::NoRemote);
     gh_lists(&mut app, "github.com", &["you", "you-work"]);
     // Listed a while ago: focus coming back asks again, and the list stays meanwhile.
     app.gh_accounts.get_mut("github.com").unwrap().at = None;
