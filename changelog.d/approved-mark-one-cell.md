@@ -1,0 +1,1 @@
+- An approved PR's mark is now `✓`, as on passing checks. The heavy `✔` it replaces is drawn two cells wide by some terminals, over the letter after it (`✔ppr` for `✔appr`).
