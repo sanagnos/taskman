@@ -79,8 +79,8 @@ beating() {
 # The pane's pid once it's taskman, running and not $1: a restarted one.
 started_pane() {
   local pid
-  pid=$(pane_pid) && [ -n "$pid" ] && [ "$pid" != "${1:-}" ] &&
-    ps -p "$pid" -o comm= 2>/dev/null | grep -q 'taskman$' && beating
+  beating && pid=$(pane_pid) && [ -n "$pid" ] && [ "$pid" != "${1:-}" ] &&
+    ps -p "$pid" -o comm= 2>/dev/null | grep -q 'taskman$'
 }
 # The running taskman's pid, other than $1; empty after a minute without one.
 taskman_pid() {
@@ -146,7 +146,9 @@ if [ -n "$pid" ]; then
   # pasteboard and the user's keychains (44: the item isn't there, so the keychain was searched).
   out="$HOME/ci-pane"
   rm -rf "$out" && mkdir -p "$out"
-  svc_tmux new-window -d -t taskman "launchctl managername >'$out/manager' 2>&1;
+  # `taskman:`, the session: `taskman` alone is its window, named after taskman, whose index is
+  # in use.
+  svc_tmux new-window -d -t taskman: "launchctl managername >'$out/manager' 2>&1;
     echo ci-\$\$ >'$out/want'; cat '$out/want' | pbcopy; pbpaste >'$out/paste' 2>&1;
     security find-generic-password -s taskman-ci-none >/dev/null 2>&1; echo \$? >'$out/keychain';
     touch '$out/done'"

@@ -671,7 +671,9 @@ serve() {
   unserve
   [ -e 'FAKE/no-serve' ] && return 0
   mkdir -p 'STATE'
-  flock -n -s 'STATE/lock' true || return 0
+  # Free, as taskman tells it (a shared lock taken at once). Perl, as macOS has no flock(1).
+  perl -e 'open(my $f, "<", $ARGV[0]) or exit 0; exit(flock($f, 5) ? 0 : 1)' 'STATE/lock' \
+    || return 0
   touch 'FAKE/serving'
   (cd 'STATE' && exec perl -e 'HOLD' 'FAKE/serving' --service-pane) </dev/null >/dev/null 2>&1 &
   echo $! > 'FAKE/serving-pid'

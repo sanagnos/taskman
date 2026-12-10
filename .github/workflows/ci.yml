@@ -82,8 +82,8 @@ jobs:
 
   # The supervisor's tests (tests/service.rs) on the oldest tmux the service runs on: Ubuntu 22.04's
   # is 3.2a, whose foreground server (`tmux -D`) differs from later ones (it goes on running without
-  # a word when it can't make its socket, which a test drives). The test job covers the tmux of
-  # ubuntu-24.04 (3.4) and Homebrew's on macOS (the latest).
+  # a word when it can't make its socket, which a test drives). The test job covers ubuntu-24.04's
+  # (3.4); service-macos runs the service on Homebrew's (the latest).
   service-old-tmux:
     runs-on: ubuntu-22.04
     timeout-minutes: 30

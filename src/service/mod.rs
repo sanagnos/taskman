@@ -989,8 +989,12 @@ fn wait_for_session(service: &dyn Found, started: bool, log: &str) -> Result<(),
         refuse_other_build(service)?;
         elsewhere()?;
         if start.elapsed() > attach_wait() {
+            // Asked only once the service's taskman holds this shell's state folder, which
+            // another XDG_STATE_HOME in the login shell the service starts through moves.
             return Err(format!(
-                "the taskman service runs, but its tmux session isn't there: {log}"
+                "the taskman service runs, but its tmux session isn't there: {log}. If \
+                 XDG_STATE_HOME is set only in ~/.bashrc or ~/.zshrc, the service uses another \
+                 state folder than this shell: set it in your login file too"
             ));
         }
         if !said && start.elapsed() > Duration::from_secs(2) {
