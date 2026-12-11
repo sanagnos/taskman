@@ -5,6 +5,11 @@
 #[cfg(not(unix))]
 compile_error!("taskman needs macOS or Linux (use WSL on Windows)");
 
+/// Counts what drawing allocates, for `ui::work`; the unit tests only.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: ui::work::Counting = ui::work::Counting;
+
 mod add;
 mod app;
 mod backend;
