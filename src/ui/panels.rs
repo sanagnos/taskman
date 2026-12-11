@@ -1156,24 +1156,37 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let area = Rect::new(2, 1, 34, 20);
-        let title = vec![Span::raw(" GitHub "), Span::raw("PR #7"), Span::raw(" ")];
-        let head = Head {
-            title: panel_head(title, PR_URL, false),
-            status: Line::from(" updated just now "),
-            hint: " p open ".into(),
-        };
-        let body = Built::new(pr_lines(&pr, |_| false), inner_width(area));
-        let mut cut = 0;
-        for scroll in 0..=body.max_scroll() {
-            let mut buf = Buffer::empty(area);
-            draw_panel(&mut buf, area, &head, &body, scroll);
-            assert_eq!(buf, drawn_whole(area, &head, &body.lines, scroll), "scrolled {scroll}");
-            let (shown, above) = body.shown(scroll.into(), 18);
-            if above > 0 && body.lines.lines[shown.start].to_string().contains(LONG) {
-                cut += 1;
-            }
+        let mut lines = pr_lines(&pr, |_| false);
+        // Rows with no link, where the second draw is skipped while the title has none either.
+        for n in 0..20 {
+            lines.push(format!("Plain line {n}."));
         }
-        assert!(cut >= 6, "views that start part-way into a line with a link: {cut}");
+        let body = Built::new(lines, inner_width(area));
+        // The border's number links while the panel has no title line.
+        for titled in [false, true] {
+            let title = vec![Span::raw(" GitHub "), Span::raw("PR #7"), Span::raw(" ")];
+            let head = Head {
+                title: panel_head(title, PR_URL, titled),
+                status: Line::from(" updated just now "),
+                hint: " p open ".into(),
+            };
+            let (mut cut, mut plain) = (0, 0);
+            for scroll in 0..=body.max_scroll() {
+                let mut buf = Buffer::empty(area);
+                draw_panel(&mut buf, area, &head, &body, scroll);
+                let whole = drawn_whole(area, &head, &body.lines, scroll);
+                assert_eq!(buf, whole, "scrolled {scroll}, titled {titled}");
+                let (shown, above) = body.shown(scroll.into(), 18);
+                if above > 0 && body.lines.lines[shown.start].to_string().contains(LONG) {
+                    cut += 1;
+                }
+                if !body.lines.links_in(&shown) {
+                    plain += 1;
+                }
+            }
+            assert!(cut >= 6, "views that start part-way into a line with a link: {cut}");
+            assert!(plain > 0, "views with no link");
+        }
     }
 
     /// A line of words, wide characters, URLs, spaces and tabs.
