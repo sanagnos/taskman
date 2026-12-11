@@ -103,16 +103,22 @@ impl Built {
     }
 
     /// Counts the rows each line wraps to at `width`, as the panel draws them: each line wraps on
-    /// its own, so a line's rows don't depend on the others.
+    /// its own, so a line's rows don't depend on the others. One that fits is one row, which
+    /// spares most lines a wrapper of their own, and its buffers.
     fn wrap(&mut self, width: u16) {
         if self.width == width && !self.starts.is_empty() {
             return;
         }
+        let cols = width.max(1);
         let mut at = 0;
         self.starts.clear();
         for l in &self.lines.lines {
             self.starts.push(at);
-            at += Paragraph::new(borrowed(l)).wrap(Wrap { trim: false }).line_count(width.max(1));
+            at += if l.width() <= usize::from(cols) {
+                1
+            } else {
+                Paragraph::new(borrowed(l)).wrap(Wrap { trim: false }).line_count(cols)
+            };
         }
         self.starts.push(at);
         self.width = width;
