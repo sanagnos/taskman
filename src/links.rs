@@ -292,6 +292,11 @@ impl Linked {
         &self.urls
     }
 
+    /// Whether any of lines `shown` links somewhere.
+    pub fn links_in(&self, shown: &std::ops::Range<usize>) -> bool {
+        self.spans.iter().any(|(line, _, _)| shown.contains(line))
+    }
+
     /// Lines `shown` of the same text, unstyled but for each linked span, coloured by its URL's
     /// number (its index plus `base` plus one), so where it was drawn can be read back from the
     /// cells.
@@ -1007,6 +1012,7 @@ mod tests {
         assert_eq!(coded[2].spans[0].style.fg, Some(code(1)), "z, linked to a's URL last");
         // From the second line: the links keep their numbers and move up with their lines.
         let coded = a.coded(0, 1..3);
+        assert!(a.links_in(&(1..3)) && !a.links_in(&(1..2)));
         assert_eq!(coded.len(), 2);
         assert_eq!(coded[0].spans[0].style.fg, None);
         assert_eq!(coded[1].spans[0].style.fg, Some(code(1)));

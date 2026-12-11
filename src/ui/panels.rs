@@ -42,7 +42,9 @@ enum Which {
 
 impl PanelLines {
     /// The panel's lines built from `view` by `build`, wrapped to `width`: those of the last frame
-    /// when `view` hashes as it did then. `build` must read nothing but `view`.
+    /// when `view` hashes as it did then. `build` reads only `view`, and the globals its `Common`
+    /// copies (the theme, through `dim`, `yellow` and `accent`; the clock, through `ago`): anything
+    /// else it comes to read goes into the view or `Common`, or the panel shows it late.
     fn get<V: Hash>(
         &mut self,
         which: Which,
@@ -214,8 +216,8 @@ fn status_color(category: &str) -> Color {
     }
 }
 
-/// What the tracker panel's lines are built from: `tracker_lines` reads nothing else, so while this
-/// hashes the same they're kept (`PanelLines`).
+/// What the tracker panel's lines are built from: `tracker_lines` reads only this and the globals
+/// `Common` copies, so while it hashes the same they're kept (`PanelLines::get`).
 #[derive(Hash)]
 struct TrackerView<'a> {
     /// Why there's no issue to show: no account picked (the provider and site), or the account's
@@ -470,7 +472,8 @@ fn draw_panel(buf: &mut Buffer, area: Rect, head: &Head, body: &Built, scroll: u
     };
     let (title, lines) = (&head.title, &body.lines);
     let urls: Vec<&str> = title.urls().iter().chain(lines.urls()).map(String::as_str).collect();
-    let coded = (!urls.is_empty()).then(|| {
+    // A panel scrolled to a stretch with no links needs no second draw.
+    let coded = (!title.urls().is_empty() || lines.links_in(&shown)).then(|| {
         let mut coded = Buffer::empty(area);
         draw(
             &mut coded,
@@ -879,8 +882,8 @@ fn body_lines(out: &mut Linked, body: &str, pad: &str) {
     }
 }
 
-/// What the PR panel's lines are built from: `gh_lines` reads nothing else, so while this hashes
-/// the same they're kept (`PanelLines`).
+/// What the PR panel's lines are built from: `gh_lines` reads only this and the globals `Common`
+/// copies, so while it hashes the same they're kept (`PanelLines::get`).
 #[derive(Hash)]
 struct GhView<'a> {
     /// A stacked ticket's standing, above the PR.
@@ -1173,6 +1176,9 @@ mod tests {
         assert!(cut >= 6, "views that start part-way into a line with a link: {cut}");
     }
 
+    /// A line of words, wide characters, URLs, spaces and tabs.
+    const LINE: &str = "([a-z]{1,12}|日本|https://x\\.example/[a-z/]{0,30}| {1,3}|\t)*";
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
 
@@ -1180,7 +1186,7 @@ mod tests {
         /// and `shown` finds the line each row is in.
         #[test]
         fn a_panels_rows_add_up_line_by_line(
-            lines in proptest::collection::vec("([a-z]{1,12}|日本|https://x\\.example/[a-z/]{0,30}| {1,3}|\t)*", 0..12),
+            lines in proptest::collection::vec(LINE, 0..12),
             width in 1u16..30,
         ) {
             let mut linked = Linked::default();
@@ -1199,8 +1205,8 @@ mod tests {
         }
     }
 
-    /// The screen `w` by 100, where all of the tracker and PR panels show, with its colours; and how
-    /// many times the panels' lines were built.
+    /// The screen `w` by 100, where all of the tracker and PR panels show, with its colours; and
+    /// how many times the panels' lines were built.
     fn panels(app: &mut App, w: u16) -> (String, usize) {
         (crate::app::test_support::draw_colours(app, w, 100), app.panel_lines.builds)
     }
@@ -1222,7 +1228,7 @@ mod tests {
         fn pr(app: &mut App) -> &mut Pr {
             tv(app).pr.data.as_mut().unwrap().as_mut().unwrap()
         }
-        let changes: [(&str, Change); 17] = [
+        let changes: [(&str, Change); 18] = [
             ("the description", |app| issue(app).description.push_str("\nAnd on a phone.")),
             ("a comment", |app| issue(app).comments[0].body = "Moved to the spec.".into()),
             ("a new comment", |app| {
@@ -1235,6 +1241,9 @@ mod tests {
             ("comments seen", |app| tv(app).t.seen_jira = Some(vec!["c1".into(), "c2".into()])),
             ("the issue loading", |app| tv(app).jira.data = None),
             ("no account", |app| app.config.accounts.clear()),
+            ("the token failing", |app| {
+                crate::app::test_support::token_failed(app, "ACME_LINEAR_TOKEN is not set");
+            }),
             ("a light terminal", |app| {
                 let probe = crate::theme::Probe { fg: None, bg: Some([255; 3]), colorfgbg: None };
                 app.theme = crate::theme::Theme::new(crate::theme::Setting::Auto, &probe);
@@ -1260,18 +1269,40 @@ mod tests {
             }),
             ("the PR loading", |app| tv(app).pr.data = None),
         ];
-        for (what, change) in changes {
-            let mut app = acme_app();
-            panels(&mut app, 160);
-            attach(&mut app, "ENG-52", "");
-            let (before, builds) = panels(&mut app, 160);
-            change(&mut app);
-            let (kept, built) = panels(&mut app, 160);
+        // `app` changed by `change` shows the change, built again, as built afresh.
+        let rebuilt = |what: &str, app: &mut App, change: &dyn Fn(&mut App)| {
+            let (before, builds) = panels(app, 160);
+            change(app);
+            let (kept, built) = panels(app, 160);
             assert!(built > builds, "{what}: not built again");
             assert_ne!(kept, before, "{what}: shows no change");
             app.panel_lines = PanelLines::default();
-            assert_eq!(kept, panels(&mut app, 160).0, "{what}");
+            assert_eq!(kept, panels(app, 160).0, "{what}");
+        };
+        let eng_52 = || {
+            let mut app = acme_app();
+            panels(&mut app, 160);
+            attach(&mut app, "ENG-52", "");
+            app
+        };
+        for (what, change) in changes {
+            rebuilt(what, &mut eng_52(), &change);
         }
+        // The PR closed earlier, then which one it was.
+        let mut app = eng_52();
+        tv(&mut app).pr.data = Some(None);
+        rebuilt("the closed PR", &mut app, &|app| tv(app).closed_pr = Some(128));
+        // ENG-53 is stacked on ENG-52, whose PR merges.
+        let mut app = eng_52();
+        app.select(app.tickets.iter().position(|tv| tv.t.key == "ENG-53").unwrap());
+        rebuilt("the base merged", &mut app, &|app| {
+            let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+            let pr = app.tickets[i].pr.data.as_mut().unwrap().as_mut().unwrap();
+            pr.state = crate::github::PrState::Merged;
+        });
+        // A Local files ticket's path needs a board on disk and a poll to find its file, so it's
+        // keyed directly (`a_views_every_field_keys_its_lines`); likewise the issue's URL, which
+        // the screen's text doesn't show.
         // Narrower, the same lines are wrapped again.
         let mut app = acme_app();
         panels(&mut app, 160);
@@ -1325,6 +1356,39 @@ mod tests {
         assert_eq!(builds(&view(Common { prefix: other, ..at(2) }, Some("⠙"))), 4);
         let theme = Theme { light: !theme.light, ..theme };
         assert_eq!(builds(&view(Common { theme, ..at(2) }, Some("⠙"))), 5);
+    }
+
+    /// Each of a tracker view's fields keys its lines, those the screen tests can't change among
+    /// them: the issue's URL, which links but isn't shown, and a Local files ticket's path.
+    #[test]
+    fn a_views_every_field_keys_its_lines() {
+        let app = crate::app::test_support::acme_app();
+        let tv = &app.tickets[0];
+        let view = |url, file: Option<&str>, account| TrackerView {
+            account,
+            issue: tv.jira.data.as_ref(),
+            error: None,
+            url,
+            file: file.map(String::from),
+            local: false,
+            show_comments: true,
+            new: tv.new_jira(),
+            spinner: None,
+            common: Common { prefix: Prefix::default(), theme: Theme::default(), minute: 1 },
+        };
+        let mut lines = PanelLines::default();
+        let mut builds = |v: &TrackerView| {
+            lines.get(Which::Tracker, v, 30, tracker_lines);
+            lines.builds
+        };
+        let url = "https://linear.app/acme/issue/ENG-52";
+        assert_eq!(builds(&view(url, None, None)), 1);
+        assert_eq!(builds(&view(url, None, None)), 1);
+        assert_eq!(builds(&view("https://linear.app/acme/issue/ENG-53", None, None)), 2);
+        assert_eq!(builds(&view(url, Some("plan/doing/WP-2.md"), None)), 3);
+        assert_eq!(builds(&view(url, Some("plan/done/WP-2.md"), None)), 4);
+        assert_eq!(builds(&view(url, None, Some(Err("no token")))), 5);
+        assert_eq!(builds(&view(url, None, Some(Ok(("Linear", "acme".into()))))), 6);
     }
 
     /// What a frame costs beside a long ticket and a busy PR, scrolled to the top and to the end,
