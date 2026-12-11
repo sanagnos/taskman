@@ -15,7 +15,7 @@
 //!   frames are their events, one each; `background_output` and `idle` test the loop's decision.
 //! - Bytes: what goes to the terminal, through the same terminal as taskman's own (`backend`,
 //!   `links::Runs`, colours forced on as `main` forces them), so ratatui's diff counts: a cell
-//!   changed for nothing costs bytes. Only the size is fixed (`Sized`), never asked of a terminal.
+//!   changed for nothing costs bytes. Only the size is fixed (`FixedSize`), never asked of a terminal.
 //! - Allocations: made on the scenario's own thread during `Terminal::draw`, which is the work of
 //!   building a frame (its lines, layouts and markdown) where the bytes are only what changed.
 //!   Each scenario runs on a thread of its own, so thread-local state (ratatui's layout cache) is
@@ -23,11 +23,12 @@
 //!   They hold for the test profile only: an optimised build (`cargo test --release`) can leave
 //!   allocations out, and fails.
 //!
-//! What would vary from run to run is fixed in each frame, as `ui::drop_colours` edits it: the
-//! spinner, which follows the clock, steps a frame each frame, and the version in the sidebar is
-//! blanked in the style of the cell after it, so a longer version changes no count. Times are
-//! relative to now and in the middle of their age bucket (`test_support::iso`), and the screens
-//! have fixed sizes.
+//! What would vary from run to run is fixed in each frame's buffer before it's written, where
+//! `main` applies `ui::drop_colours`: the spinner, which follows the clock, steps once a frame, in
+//! every scenario, so its cell is rewritten in each. The sidebar draws the version 0.0.0 in the
+//! unit tests (`sidebar::VERSION`), as the version's length would move the allocations: a release
+//! changes no count. Times are relative to now and in the middle of their age bucket
+//! (`test_support::iso`), and the screens have fixed sizes.
 
 use crate::app::App;
 use crate::app::test_support::{
@@ -128,12 +129,12 @@ struct Work {
 
 /// taskman's own terminal (`backend::Backend`) at a fixed size: crossterm would ask the terminal
 /// the tests run in, or `tput`, and nothing else is asked of the terminal.
-struct Sized {
+struct FixedSize {
     inner: crate::backend::Backend<crate::links::Runs<Bytes>>,
     size: Size,
 }
 
-impl ratatui::backend::Backend for Sized {
+impl ratatui::backend::Backend for FixedSize {
     type Error = io::Error;
 
     fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
@@ -187,10 +188,8 @@ impl ratatui::backend::Backend for Sized {
 /// A scenario under way: the app, and the terminal it draws to, as taskman's event loop has them.
 struct Run {
     app: App,
-    term: Terminal<Sized>,
+    term: Terminal<FixedSize>,
     bytes: Rc<Cell<u64>>,
-    /// The version's cells, as `fix` looks for them.
-    version: Vec<String>,
     work: Work,
 }
 
@@ -199,14 +198,13 @@ impl Run {
         let bytes = Rc::new(Cell::new(0));
         let inner = crate::backend::Backend::new(crate::links::Runs::new(Bytes(bytes.clone())));
         // Full screen, as main.rs has it: `Terminal::draw` resizes it when the size changes.
-        let term = Terminal::new(Sized { inner, size: Size::new(w, h) }).unwrap();
+        let term = Terminal::new(FixedSize { inner, size: Size::new(w, h) }).unwrap();
         // The default branches, which the sidebar asks for, are looked for on disk once a
         // project: not drawing's work, and what's found depends on the machine.
         for p in &app.projects {
             app.default_branch_of(&p.repo);
         }
-        let version = cells(&format!("v{}", env!("CARGO_PKG_VERSION")));
-        let mut run = Self { app, term, bytes, version, work: Work::default() };
+        let mut run = Self { app, term, bytes, work: Work::default() };
         run.draw();
         run
     }
@@ -217,11 +215,11 @@ impl Run {
         let Size { width, height } = self.term.backend().size;
         lay_out(&mut self.app, width, height);
         self.app.take_redraw();
-        let (app, version, frame) = (&mut self.app, &self.version, self.work.frames);
+        let (app, frame) = (&mut self.app, self.work.frames);
         let (drawn, n) = allocations(|| {
             self.term.draw(|f| {
                 super::draw(f, app);
-                uncounted(|| fix(f.buffer_mut(), frame, version));
+                uncounted(|| fix(f.buffer_mut(), frame));
             })
         });
         drawn.unwrap();
@@ -284,35 +282,13 @@ impl Run {
     }
 }
 
-/// The cells `text` takes, a character each.
-fn cells(text: &str) -> Vec<String> {
-    text.chars().map(String::from).collect()
-}
-
-/// Sets what would vary from run to run in a frame: the spinner shows the step for the frame's
-/// number, rather than the clock's, and the version's cells are blanks in the style of the cell
-/// after them, so that it draws the same whatever its length.
-fn fix(buf: &mut Buffer, frame: u64, version: &[String]) {
+/// Sets the spinner to the step for the frame's number, rather than the clock's.
+fn fix(buf: &mut Buffer, frame: u64) {
     let spinner = super::SPINNER;
     let step = spinner[usize::try_from(frame).unwrap_or(0) % spinner.len()];
-    let area = buf.area;
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            if spinner.contains(&buf[(x, y)].symbol()) {
-                buf[(x, y)].set_symbol(step);
-            }
-            let cells = x..area.right();
-            if cells.len() >= version.len()
-                && version.iter().zip(cells.clone()).all(|(c, x)| buf[(x, y)].symbol() == c)
-            {
-                let end = cells.clone().nth(version.len()).unwrap_or(area.right());
-                let mut blank =
-                    if end < area.right() { buf[(end, y)].clone() } else { BufferCell::default() };
-                blank.set_symbol(" ");
-                for x in x..end {
-                    buf[(x, y)] = blank.clone();
-                }
-            }
+    for cell in &mut buf.content {
+        if spinner.contains(&cell.symbol()) {
+            cell.set_symbol(step);
         }
     }
 }
@@ -505,9 +481,13 @@ fn compare(expected: &[(String, String, u64)], found: &[(String, &str, u64)]) ->
             Some(_) => {}
         }
     }
-    for (s, m, _) in expected {
+    for (i, (s, m, _)) in expected.iter().enumerate() {
         if !found.iter().any(|(fs, fm, _)| fs == s && fm == m) {
             out.push(format!("{s} {m}: in the file, but no scenario counts it"));
+        }
+        // As a merge could leave it: only the first would be compared.
+        if expected[..i].iter().any(|(es, em, _)| es == s && em == m) {
+            out.push(format!("{s} {m}: in the file twice"));
         }
     }
     out
@@ -539,7 +519,7 @@ fn drawing_work() {
 
 #[test]
 fn compares_counts_either_way() {
-    let expected = parse("# note\nidle bytes 100\nidle frames 5\ngone bytes 1\n");
+    let expected = parse("# note\nidle bytes 100\nidle frames 5\ngone bytes 1\nidle frames 4\n");
     let found = [("idle".to_string(), "bytes", 150), ("idle".to_string(), "frames", 4)];
     assert_eq!(
         compare(&expected, &found),
@@ -547,35 +527,24 @@ fn compares_counts_either_way() {
             "idle bytes: 100 -> 150 (+50, +50.0%), higher: drawing does more work",
             "idle frames: 5 -> 4 (-1, -20.0%), lower: tighten the file",
             "gone bytes: in the file, but no scenario counts it",
+            "idle frames: in the file twice",
         ]
     );
     let lines = [("idle".to_string(), "bytes", 7)];
     assert_eq!(compare(&parse(&render(&lines)), &lines), Vec::<String>::new());
 }
 
-/// A version of any length draws the same, as the sidebar's title draws it: a release whose
-/// version is longer moves no count.
+/// The sidebar draws 0.0.0 rather than the version, so a release changes no count: a longer
+/// version would take an allocation more in each frame. The version is fixed when the tests are
+/// built, so one binary can't draw two; this checks the one drawn is the fixed one.
 #[test]
-fn draws_the_version_the_same_whatever_its_length() {
-    use ratatui::style::Style;
-    use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Paragraph, Widget as _};
-    let title = |version: &str| {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 1));
-        let spans = vec![
-            Span::styled(" taskman", Style::new().bold()),
-            Span::styled(format!(" v{version}"), Style::new().dark_gray()),
-        ];
-        Paragraph::new(Line::from(spans)).render(buf.area, &mut buf);
-        fix(&mut buf, 0, &cells(&format!("v{version}")));
-        buf
-    };
-    let fixed = title("0.1.99");
-    let row: String = (0..30).map(|x| fixed[(x, 0)].symbol()).collect();
-    assert_eq!(row, format!("{:30}", " taskman"));
-    // Not only its symbols but their styles: cell for cell, the same frame.
-    assert_eq!(fixed, title("0.1.100"));
-    assert_eq!(fixed, title("1.0.0"));
+fn draws_a_fixed_version() {
+    let mut app = acme_app();
+    lay_out(&mut app, 160, 40);
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
+    term.draw(|f| super::draw(f, &mut app)).unwrap();
+    let screen = term.backend().to_string();
+    assert!(screen.contains(" taskman v0.0.0 "), "{screen}");
 }
 
 /// The spinner shows the step for the frame's number, whichever the clock gave.
@@ -583,6 +552,6 @@ fn draws_the_version_the_same_whatever_its_length() {
 fn steps_the_spinner_with_the_frame() {
     let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
     buf.set_string(0, 0, super::SPINNER[3], ratatui::style::Style::default());
-    fix(&mut buf, 5, &cells("v0.1.0"));
+    fix(&mut buf, 5);
     assert_eq!(buf[(0, 0)].symbol(), super::SPINNER[5]);
 }

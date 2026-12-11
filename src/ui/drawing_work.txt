@@ -3,23 +3,23 @@
 # either way fails drawing_work. Rewrite it with
 # TASKMAN_UPDATE_DRAWING_WORK=1 cargo test drawing_work
 idle                 frames       11
-idle                 bytes        6545
-idle                 allocations  12593
+idle                 bytes        6551
+idle                 allocations  12604
 streaming            frames       21
-streaming            bytes        13558
-streaming            allocations  24044
+streaming            bytes        13564
+streaming            allocations  24065
 background_output    frames       1
-background_output    bytes        6065
-background_output    allocations  1233
+background_output    bytes        6071
+background_output    allocations  1234
 long_panel           frames       21
-long_panel           bytes        30787
-long_panel           allocations  85637
+long_panel           bytes        30793
+long_panel           allocations  85658
 pane_scrollback      frames       22
-pane_scrollback      bytes        15678
-pane_scrollback      allocations  25159
+pane_scrollback      bytes        15684
+pane_scrollback      allocations  25181
 resize               frames       3
-resize               bytes        16942
-resize               allocations  3697
+resize               bytes        16960
+resize               allocations  3700
 long_sidebar         frames       61
-long_sidebar         bytes        177307
-long_sidebar         allocations  168749
+long_sidebar         bytes        177313
+long_sidebar         allocations  168810
