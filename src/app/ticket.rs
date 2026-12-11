@@ -332,24 +332,33 @@ impl TicketView {
 
     /// Whether the panels mark a Jira comment `●`: not read yet, or read on this visit.
     pub fn is_new_jira(&self, id: &str) -> bool {
-        self.fresh_jira.iter().any(|s| s == id) || unseen(self.t.seen_jira.as_ref(), id)
+        self.new_jira().is(id)
     }
 
     /// `prefixed_id` is `c:<comment id>` or `r:<review id>`.
     pub fn is_new_gh(&self, prefixed_id: &str) -> bool {
-        self.fresh_gh.iter().any(|s| s == prefixed_id)
-            || unseen(self.t.seen_gh.as_ref(), prefixed_id)
+        self.new_gh().is(prefixed_id)
+    }
+
+    /// What `is_new_jira` reads.
+    pub fn new_jira(&self) -> New<'_> {
+        New { fresh: &self.fresh_jira, seen: self.t.seen_jira.as_deref() }
+    }
+
+    /// What `is_new_gh` reads.
+    pub fn new_gh(&self) -> New<'_> {
+        New { fresh: &self.fresh_gh, seen: self.t.seen_gh.as_deref() }
     }
 
     /// Tracker comments, and PR comments and reviews, that arrived since the ticket was last
     /// selected.
     pub fn new_counts(&self) -> (usize, usize) {
-        let count = |ids: Option<Vec<String>>, seen: Option<&Vec<String>>| {
+        let count = |ids: Option<Vec<String>>, seen: Option<&[String]>| {
             ids.unwrap_or_default().iter().filter(|id| unseen(seen, id)).count()
         };
         (
-            count(self.jira_ids(), self.t.seen_jira.as_ref()),
-            count(self.gh_ids(), self.t.seen_gh.as_ref()),
+            count(self.jira_ids(), self.t.seen_jira.as_deref()),
+            count(self.gh_ids(), self.t.seen_gh.as_deref()),
         )
     }
 
@@ -752,8 +761,22 @@ fn cut_label(label: &str) -> Option<String> {
         .or_else(|| cut(end))
 }
 
+/// What tells which of a ticket's tracker comments, or of its PR's comments and reviews, the
+/// panels mark new: all of it, so the panels' lines can be kept while it hashes the same.
+#[derive(Clone, Copy, Hash)]
+pub struct New<'a> {
+    fresh: &'a [String],
+    seen: Option<&'a [String]>,
+}
+
+impl New<'_> {
+    pub fn is(&self, id: &str) -> bool {
+        self.fresh.iter().any(|s| s == id) || unseen(self.seen, id)
+    }
+}
+
 /// Whether `id` arrived after `seen` was first filled; nothing is new before the first fetch.
-fn unseen(seen: Option<&Vec<String>>, id: &str) -> bool {
+fn unseen(seen: Option<&[String]>, id: &str) -> bool {
     seen.is_some_and(|seen| !seen.iter().any(|s| s == id))
 }
 

@@ -1319,7 +1319,11 @@ fn draw_scrolled(f: &mut Frame, area: Rect, text: &Scrolled, view: &mut Scroll) 
         |lines| Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((first as u16, 0));
     if !body.urls().is_empty() {
         let mut coded = ratatui::buffer::Buffer::empty(shown);
-        ratatui::widgets::Widget::render(paragraph(body.coded(0)), shown, &mut coded);
+        ratatui::widgets::Widget::render(
+            paragraph(body.coded(0, 0..body.lines.len())),
+            shown,
+            &mut coded,
+        );
         f.render_widget(paragraph(body.lines.clone()), shown);
         let urls: Vec<&str> = body.urls().iter().map(String::as_str).collect();
         crate::links::mark_coded(f.buffer_mut(), &coded, shown, &urls);

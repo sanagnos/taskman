@@ -18,7 +18,7 @@ fn git(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
     crate::git::run(dir, args, GIT_LIMIT)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CheckState {
     Fail,
     Pending,
@@ -26,7 +26,7 @@ pub enum CheckState {
     Skipped,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Check {
     pub name: String,
     pub state: CheckState,
@@ -40,7 +40,7 @@ pub struct Check {
 macro_rules! states {
     ($(#[$doc:meta])* $ty:ident { $($v:ident = $name:literal,)* }) => {
         $(#[$doc])*
-        #[derive(Clone, Debug, PartialEq, Eq)]
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         pub enum $ty {
             $($v,)*
             Other(String),
@@ -154,7 +154,7 @@ impl Decision {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Review {
     pub id: String,
     pub author: String,
@@ -164,7 +164,7 @@ pub struct Review {
     pub url: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Hash)]
 pub struct PrComment {
     pub id: String,
     pub author: String,
@@ -173,7 +173,7 @@ pub struct PrComment {
     pub url: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Pr {
     pub number: u64,
     pub title: String,
@@ -206,7 +206,7 @@ pub struct Pr {
 /// a push, and its check state the checks, which move neither. Mergeability moves when the base
 /// does (a conflict after another PR merged), and the draft flag and review decision are read too,
 /// as the sidebar shows them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Stamp {
     pub updated: String,
     pub head: String,
@@ -267,7 +267,7 @@ impl Pr {
 }
 
 /// An inline review thread: comments on a line of a file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Thread {
     pub path: String,
     /// The line in the PR's latest diff; for an outdated thread, the line it was left on.
@@ -282,7 +282,7 @@ pub struct Thread {
 }
 
 /// A PR's newest review threads.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Hash)]
 pub struct Threads {
     /// Oldest first.
     pub list: Vec<Thread>,

@@ -19,6 +19,7 @@ use crate::app::{AgentState, App, Away, Mode, TicketView};
 use crate::github::{CheckState, Decision, Pr, PrState, ReviewState};
 use crate::store::UiPrefs;
 use pane::{draw_claude, draw_footer, draw_header, draw_prefix_menu, draw_selecting};
+pub use panels::PanelLines;
 use panels::{draw_board, draw_gh, draw_jira};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;

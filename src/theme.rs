@@ -77,7 +77,7 @@ impl Probe {
 }
 
 /// The colours a session is told when it asks (OSC 10 and 11).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Colours {
     pub fg: Rgb,
     pub bg: Rgb,
@@ -105,7 +105,7 @@ impl Colours {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Theme {
     pub light: bool,
     pub colours: Colours,

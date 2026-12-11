@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// The key that starts a taskman command; every other key goes to the session. A short list
 /// rather than any key, since each has to reach taskman unchanged from every terminal, and one
 /// Claude or the terminal needs would be lost (the reason each is noted).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 #[repr(u8)]
 pub enum Prefix {
     #[default]

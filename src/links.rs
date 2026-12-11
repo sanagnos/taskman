@@ -292,20 +292,26 @@ impl Linked {
         &self.urls
     }
 
-    /// The same text, unstyled but for each linked span, coloured by its URL's number (its index
-    /// plus `base` plus one), so where it was drawn can be read back from the cells.
-    pub fn coded(&self, base: usize) -> Vec<Line<'static>> {
-        let mut lines: Vec<Line<'static>> = self
-            .lines
+    /// Whether any of lines `shown` links somewhere.
+    pub fn links_in(&self, shown: &std::ops::Range<usize>) -> bool {
+        self.spans.iter().any(|(line, _, _)| shown.contains(line))
+    }
+
+    /// Lines `shown` of the same text, unstyled but for each linked span, coloured by its URL's
+    /// number (its index plus `base` plus one), so where it was drawn can be read back from the
+    /// cells.
+    pub fn coded(&self, base: usize, shown: std::ops::Range<usize>) -> Vec<Line<'_>> {
+        let mut lines: Vec<Line> = self.lines[shown.clone()]
             .iter()
             .map(|l| {
-                let spans =
-                    l.spans.iter().map(|s| Span::raw(s.content.clone())).collect::<Vec<_>>();
+                let spans = l.spans.iter().map(|s| Span::raw(&*s.content)).collect::<Vec<_>>();
                 Line { spans, alignment: l.alignment, ..Default::default() }
             })
             .collect();
         for &(line, span, url) in &self.spans {
-            if let Some(s) = lines[line].spans.get_mut(span) {
+            if let Some(s) =
+                line.checked_sub(shown.start).and_then(|l| lines.get_mut(l)?.spans.get_mut(span))
+            {
                 s.style = Style::new().fg(code(base + url + 1));
             }
         }
@@ -976,7 +982,7 @@ mod tests {
         );
         // One URL, numbered once; the escape's own URL is only text now, found as any other.
         assert_eq!(l.urls(), ["https://example.com/a", "https://evil.example/"]);
-        let coded = l.coded(3);
+        let coded = l.coded(3, 0..1);
         let fg = |i: usize| coded[0].spans[i].style.fg;
         assert_eq!((fg(2), fg(4), fg(6)), (Some(code(4)), Some(code(5)), Some(code(4))));
         assert_eq!((fg(1), fg(3), fg(7)), (None, None, None));
@@ -999,11 +1005,17 @@ mod tests {
         b.link(0, "https://example.com/a");
         a.append(b);
         assert_eq!(a.urls(), ["https://example.com/a", "https://example.com/b"]);
-        let coded = a.coded(0);
+        let coded = a.coded(0, 0..3);
         assert_eq!(coded.len(), 3);
         assert_eq!(coded[0].spans[0].style.fg, Some(code(1)));
         assert_eq!(coded[1].spans[0].style.fg, None);
         assert_eq!(coded[2].spans[0].style.fg, Some(code(1)), "z, linked to a's URL last");
+        // From the second line: the links keep their numbers and move up with their lines.
+        let coded = a.coded(0, 1..3);
+        assert!(a.links_in(&(1..3)) && !a.links_in(&(1..2)));
+        assert_eq!(coded.len(), 2);
+        assert_eq!(coded[0].spans[0].style.fg, None);
+        assert_eq!(coded[1].spans[0].style.fg, Some(code(1)));
     }
 
     #[test]

@@ -1,0 +1,1 @@
+- A long ticket or PR open beside a busy session takes far less CPU: the tracker and PR panels keep their lines between frames instead of rebuilding them up to 60 times a second.
