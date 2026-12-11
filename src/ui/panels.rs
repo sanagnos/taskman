@@ -103,8 +103,11 @@ impl Built {
     }
 
     /// Counts the rows each line wraps to at `width`, as the panel draws them: each line wraps on
-    /// its own, so a line's rows don't depend on the others. One that fits is one row, which
-    /// spares most lines a wrapper of their own, and its buffers.
+    /// its own, so a line's rows don't depend on the others. One no wider than the panel, measured
+    /// as ratatui's wrapper measures it (`util::line_width`, grapheme by grapheme, where a string's
+    /// own width can be less), is one row, which spares most lines a wrapper of their own. That
+    /// holds while no line has a zero-width space, which `untrusted` cleans out of others' text:
+    /// the wrapper ends a full row at one, and a second after it starts another.
     fn wrap(&mut self, width: u16) {
         if self.width == width && !self.starts.is_empty() {
             return;
@@ -114,7 +117,7 @@ impl Built {
         self.starts.clear();
         for l in &self.lines.lines {
             self.starts.push(at);
-            at += if l.width() <= usize::from(cols) {
+            at += if crate::util::line_width(l) <= usize::from(cols) {
                 1
             } else {
                 Paragraph::new(borrowed(l)).wrap(Wrap { trim: false }).line_count(cols)
@@ -1195,8 +1198,11 @@ mod tests {
         }
     }
 
-    /// A line of words, wide characters, URLs, spaces and tabs.
-    const LINE: &str = "([a-z]{1,12}|日本|https://x\\.example/[a-z/]{0,30}| {1,3}|\t)*";
+    /// A line of words, wide characters, URLs, spaces and tabs, and graphemes whose string is
+    /// narrower or wider than its parts: a ligature, a coeng, a sound mark, a combining accent,
+    /// joiners and an emoji's presentation.
+    const LINE: &str = "([a-z]{1,12}|日本|https://x\\.example/[a-z/]{0,30}| {1,3}|\t\
+        |لا|ក្ក|ｶﾞ|e\u{301}|👩\u{200D}💻|⚠\u{FE0F}|א\u{200D}ל)*";
 
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
@@ -1220,6 +1226,34 @@ mod tests {
                 let (shown, above) = built.shown(row, 1);
                 proptest::prop_assert_eq!(built.starts[shown.start] + usize::from(above), row);
                 proptest::prop_assert!(row < built.starts[shown.start + 1]);
+            }
+        }
+    }
+
+    /// Lines at the widths where a line's string is narrower than its graphemes, or just fits:
+    /// counted as ratatui's wrapper counts them, so the rows below them start where it puts them.
+    #[test]
+    fn a_lines_rows_are_counted_as_the_wrapper_counts_them() {
+        let cases: &[(&str, &[u16])] = &[
+            ("لالالا", &[3, 4, 6]),
+            ("ｶﾞｶﾞ", &[2, 3, 4, 5, 6]),
+            ("ក្កក្ក", &[2, 3, 4]),
+            ("abc", &[3]),
+            ("abc ", &[4]),
+            ("日本", &[3, 4]),
+            ("", &[1]),
+            ("   ", &[3]),
+        ];
+        for &(text, widths) in cases {
+            for &width in widths {
+                let line = Line::from(text);
+                let rows =
+                    Paragraph::new(line.clone()).wrap(Wrap { trim: false }).line_count(width);
+                let mut lines = Linked::default();
+                lines.push(line);
+                lines.push("x");
+                let built = Built::new(lines, width);
+                assert_eq!(built.starts, [0, rows, rows + 1], "{text:?} at {width}");
             }
         }
     }
