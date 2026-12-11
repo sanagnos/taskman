@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Hash)]
 pub struct Issue {
     pub summary: String,
     pub status: String,
@@ -33,14 +33,14 @@ pub struct Issue {
     pub prs: Vec<LinkedPr>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct LinkedPr {
     pub number: u64,
     pub state: crate::github::PrState,
     pub url: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Comment {
     pub id: String,
     pub author: String,

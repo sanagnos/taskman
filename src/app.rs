@@ -74,7 +74,7 @@ pub use poll::{AgentState, Status};
 pub use reorder::Piece;
 pub use settings::{Settings, SettingsItem};
 pub use sync::Remote;
-pub use ticket::{Away, Blocked, TicketView};
+pub use ticket::{Away, Blocked, New, TicketView};
 
 /// Stops a Claude background session by its id.
 type Stopper = dyn Fn(&str) -> Result<(), String> + Send + Sync;
@@ -251,6 +251,8 @@ pub struct App {
     pub sidebar_hits: Vec<(Rect, Hit)>,
     /// How far the sidebar's list is scrolled; see `ui::sidebar::draw_sidebar`.
     pub sidebar_scroll: ui::SidebarScroll,
+    /// The tracker and PR panels' lines, kept between frames.
+    pub panel_lines: ui::PanelLines,
     /// A press in the sidebar that may become a drag to reorder it; see `reorder.rs`.
     pub drag: Option<reorder::Drag>,
     /// The project whose header was last clicked or dragged, until a card is selected; see
@@ -488,6 +490,7 @@ impl App {
             areas: Areas::default(),
             sidebar_hits: Vec::new(),
             sidebar_scroll: ui::SidebarScroll::default(),
+            panel_lines: ui::PanelLines::default(),
             drag: None,
             header_project: None,
             toast: None,

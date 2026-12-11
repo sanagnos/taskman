@@ -255,6 +255,53 @@ fn a_selection_held_past_a_panel_scrolls_only_as_far_as_its_lines_go() {
     assert!(!took_dirty(&app));
 }
 
+/// A panel draws only the lines in view, from part-way into the first, but its selection copies
+/// from all of them: across a wrapped line's rows joined, and up into rows scrolled above the view
+/// as the selection is held past its top.
+#[test]
+fn a_selection_in_a_scrolled_panel_copies_rows_out_of_view() {
+    let (mut app, _sent) = at_eng_52();
+    let para = |n: usize| {
+        format!(
+            "Paragraph {n} says the link expires after fifteen minutes and works once, \
+             on whichever device it is opened on first."
+        )
+    };
+    let issue = app.tickets[app.sel].jira.data.as_mut().unwrap();
+    issue.description = (0..30).map(para).collect::<Vec<_>>().join("\n");
+    let screen = draw(&mut app, 160, 40);
+    let r = app.areas.jira.unwrap();
+    let (x, top) = (r.x + 2, r.y + 1);
+    // Scrolled to the second row of paragraph 2.
+    let row = screen.lines().position(|l| l.contains("Paragraph 2 ")).unwrap();
+    app.tickets[app.sel].jira_scroll = u16::try_from(row).unwrap() - top + 1;
+    let screen = draw(&mut app, 160, 40);
+    let rows: Vec<&str> = screen.lines().collect();
+    assert!(!rows[usize::from(top)].contains("Paragraph"), "{screen}");
+    // Four rows: paragraph 2's rows from the view's top, then paragraph 3's.
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, top);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), r.right() - 3, top + 3);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), r.right() - 3, top + 3);
+    draw(&mut app, 160, 40);
+    settle(&mut app);
+    let copied = decoded(&app.clipboard_out);
+    let (first, second) = copied[0].split_once('\n').unwrap();
+    assert!(para(2).ends_with(first) && !first.starts_with("Paragraph"), "{copied:?}");
+    let width = usize::from(r.width - 4);
+    assert!(para(3).starts_with(second.trim_end()) && second.len() > width, "{copied:?}");
+    // Held above the panel, the selection scrolls it up a row, into paragraph 2's first.
+    app.clipboard_out.clear();
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, top + 1);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x, r.y);
+    draw(&mut app, 160, 40);
+    app.follow_selection();
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x, r.y);
+    draw(&mut app, 160, 40);
+    settle(&mut app);
+    let copied = decoded(&app.clipboard_out);
+    assert!(copied[0].starts_with("Paragraph 2 says"), "{copied:?}");
+}
+
 // ---- the mouse -----------------------------------------------------------------------------
 
 #[test]
