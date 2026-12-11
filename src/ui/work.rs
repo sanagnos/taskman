@@ -8,34 +8,39 @@
 //! TASKMAN_UPDATE_DRAWING_WORK=1 cargo test drawing_work
 //! ```
 //!
-//! Counts, not timings, which a busy CI runner would make flaky. Each is exact and the same on
-//! every run and OS:
-//! - Frames: a scenario draws when the event loop would, as `run` in main.rs decides without its
-//!   timers: after a change that asks for a frame (`App::dirty`, the selected session's output),
-//!   and where a scenario says so, for the frame the loop draws once a second whatever happened.
+//! Counts, not timings, which a busy CI runner would make flaky. Each is exact:
+//! - Frames: a scenario draws when the event loop would, as `run` in main.rs decides, but without
+//!   `tick`: after a change that asks for a frame (`App::dirty`, the selected session's output),
+//!   and in `idle`, the frames the loop draws in a second with nothing happening. Most scenarios'
+//!   frames are their events, one each; `background_output` and `idle` test the loop's decision.
 //! - Bytes: what goes to the terminal, through the same terminal as taskman's own (`backend`,
-//!   `links::Runs`), so ratatui's diff counts: a cell changed for nothing costs bytes.
+//!   `links::Runs`, colours forced on as `main` forces them), so ratatui's diff counts: a cell
+//!   changed for nothing costs bytes. Only the size is fixed (`Sized`), never asked of a terminal.
 //! - Allocations: made on the scenario's own thread during `Terminal::draw`, which is the work of
 //!   building a frame (its lines, layouts and markdown) where the bytes are only what changed.
 //!   Each scenario runs on a thread of its own, so thread-local state (ratatui's layout cache) is
 //!   always as new, whether the runner gives a test a thread (cargo test) or a process (nextest).
+//!   They hold for the test profile only: an optimised build (`cargo test --release`) can leave
+//!   allocations out, and fails.
 //!
-//! What varies the bytes from run to run is fixed in each frame, as `ui::drop_colours` edits it:
-//! the spinner, which follows the clock, shows its first frame, and the version in the sidebar is
-//! blanked, so a release whose version is longer changes no count. Times are relative to now and
-//! in the middle of their age bucket (`test_support::iso`), and the screens have fixed sizes.
+//! What would vary from run to run is fixed in each frame, as `ui::drop_colours` edits it: the
+//! spinner, which follows the clock, steps a frame each frame, and the version in the sidebar is
+//! blanked in the style of the cell after it, so a longer version changes no count. Times are
+//! relative to now and in the middle of their age bucket (`test_support::iso`), and the screens
+//! have fixed sizes.
 
 use crate::app::App;
 use crate::app::test_support::{
     HOUR, MIN, acme_app, attach, ctrl, iso, key, lay_out, long_sidebar,
 };
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::{Terminal, TerminalOptions, Viewport};
+use ratatui::Terminal;
+use ratatui::backend::{ClearType, WindowSize};
+use ratatui::buffer::{Buffer, Cell as BufferCell};
+use ratatui::layout::{Position, Rect, Size};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::io::Write;
+use std::io::{self, Write};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
@@ -54,6 +59,14 @@ fn note() {
     if COUNTING.try_with(Cell::get).unwrap_or(false) {
         let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
     }
+}
+
+/// Runs `f` with this thread's allocations not counted.
+fn uncounted<T>(f: impl FnOnce() -> T) -> T {
+    let was = COUNTING.replace(false);
+    let out = f();
+    COUNTING.set(was);
+    out
 }
 
 /// The allocations `f` makes on this thread.
@@ -113,22 +126,87 @@ struct Work {
     allocations: u64,
 }
 
+/// taskman's own terminal (`backend::Backend`) at a fixed size: crossterm would ask the terminal
+/// the tests run in, or `tput`, and nothing else is asked of the terminal.
+struct Sized {
+    inner: crate::backend::Backend<crate::links::Runs<Bytes>>,
+    size: Size,
+}
+
+impl ratatui::backend::Backend for Sized {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a BufferCell)>,
+    {
+        self.inner.draw(content)
+    }
+
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        self.inner.append_lines(n)
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.inner.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.inner.show_cursor()
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        Err(io::Error::other("a scenario asked the terminal where its cursor is"))
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        self.inner.set_cursor_position(position)
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        Ok(self.size)
+    }
+
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        Ok(WindowSize { columns_rows: self.size, pixels: Size::default() })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// A scenario under way: the app, and the terminal it draws to, as taskman's event loop has them.
 struct Run {
     app: App,
-    term: Terminal<crate::backend::Backend<crate::links::Runs<Bytes>>>,
-    size: (u16, u16),
+    term: Terminal<Sized>,
     bytes: Rc<Cell<u64>>,
+    /// The version's cells, as `fix` looks for them.
+    version: Vec<String>,
     work: Work,
 }
 
 impl Run {
     fn new(app: App, w: u16, h: u16) -> Self {
         let bytes = Rc::new(Cell::new(0));
-        let backend = crate::backend::Backend::new(crate::links::Runs::new(Bytes(bytes.clone())));
-        let viewport = Viewport::Fixed(Rect::new(0, 0, w, h));
-        let term = Terminal::with_options(backend, TerminalOptions { viewport }).unwrap();
-        let mut run = Self { app, term, size: (w, h), bytes, work: Work::default() };
+        let inner = crate::backend::Backend::new(crate::links::Runs::new(Bytes(bytes.clone())));
+        // Full screen, as main.rs has it: `Terminal::draw` resizes it when the size changes.
+        let term = Terminal::new(Sized { inner, size: Size::new(w, h) }).unwrap();
+        // The default branches, which the sidebar asks for, are looked for on disk once a
+        // project: not drawing's work, and what's found depends on the machine.
+        for p in &app.projects {
+            app.default_branch_of(&p.repo);
+        }
+        let version = cells(&format!("v{}", env!("CARGO_PKG_VERSION")));
+        let mut run = Self { app, term, bytes, version, work: Work::default() };
         run.draw();
         run
     }
@@ -136,14 +214,14 @@ impl Run {
     /// A frame, as the event loop draws one.
     fn draw(&mut self) {
         // Laid out first, as `tick` lays it out before each frame: `ui::draw` then finds it done.
-        let (w, h) = self.size;
-        lay_out(&mut self.app, w, h);
+        let Size { width, height } = self.term.backend().size;
+        lay_out(&mut self.app, width, height);
         self.app.take_redraw();
-        let app = &mut self.app;
+        let (app, version, frame) = (&mut self.app, &self.version, self.work.frames);
         let (drawn, n) = allocations(|| {
             self.term.draw(|f| {
                 super::draw(f, app);
-                fix(f.buffer_mut());
+                uncounted(|| fix(f.buffer_mut(), frame, version));
             })
         });
         drawn.unwrap();
@@ -154,6 +232,16 @@ impl Run {
     /// A frame if the event loop would draw one now, after what came since the last.
     fn pass(&mut self) {
         if self.app.dirty.load(Ordering::Relaxed) || self.app.selected_fresh() {
+            self.draw();
+        }
+    }
+
+    /// The frames the event loop draws in a second with nothing happening: at the spinner's
+    /// pace while the last frame showed one (`ui::animated`), else one, for the ages.
+    fn second(&mut self) {
+        let mut ms = 0;
+        while ms < 1000 {
+            ms += if super::animated() { 100 } else { 1000 };
             self.draw();
         }
     }
@@ -175,10 +263,10 @@ impl Run {
         self.event(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
     }
 
-    /// The terminal takes a new size, as the event loop finds it: cleared, and drawn again.
+    /// The terminal takes a new size, as the event loop finds it: the next frame clears the
+    /// screen and draws it all (`Terminal::autoresize`).
     fn resize(&mut self, w: u16, h: u16) {
-        self.size = (w, h);
-        self.term.resize(Rect::new(0, 0, w, h)).unwrap();
+        self.term.backend_mut().size = Size::new(w, h);
         self.app.resized(std::time::Instant::now());
         self.app.dirty.store(true, Ordering::Relaxed);
         self.pass();
@@ -196,24 +284,33 @@ impl Run {
     }
 }
 
-/// Sets what would vary from run to run in a frame: the spinner shows its first frame, and the
-/// version's cells are blanks.
-fn fix(buf: &mut Buffer) {
+/// The cells `text` takes, a character each.
+fn cells(text: &str) -> Vec<String> {
+    text.chars().map(String::from).collect()
+}
+
+/// Sets what would vary from run to run in a frame: the spinner shows the step for the frame's
+/// number, rather than the clock's, and the version's cells are blanks in the style of the cell
+/// after them, so that it draws the same whatever its length.
+fn fix(buf: &mut Buffer, frame: u64, version: &[String]) {
     let spinner = super::SPINNER;
-    let version: Vec<String> =
-        format!("v{}", env!("CARGO_PKG_VERSION")).chars().map(String::from).collect();
+    let step = spinner[usize::try_from(frame).unwrap_or(0) % spinner.len()];
     let area = buf.area;
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
-            if spinner[1..].contains(&buf[(x, y)].symbol()) {
-                buf[(x, y)].set_symbol(spinner[0]);
+            if spinner.contains(&buf[(x, y)].symbol()) {
+                buf[(x, y)].set_symbol(step);
             }
             let cells = x..area.right();
             if cells.len() >= version.len()
                 && version.iter().zip(cells.clone()).all(|(c, x)| buf[(x, y)].symbol() == c)
             {
-                for x in cells.take(version.len()) {
-                    buf[(x, y)].set_symbol(" ");
+                let end = cells.clone().nth(version.len()).unwrap_or(area.right());
+                let mut blank =
+                    if end < area.right() { buf[(end, y)].clone() } else { BufferCell::default() };
+                blank.set_symbol(" ");
+                for x in x..end {
+                    buf[(x, y)] = blank.clone();
                 }
             }
         }
@@ -239,12 +336,10 @@ fn step(i: usize) -> String {
     )
 }
 
-/// Nothing happens: the loop draws once a second, for the ages.
+/// A second with nothing happening, while ENG-61 works and its card's spinner turns.
 fn idle() -> Work {
     let mut run = eng_52();
-    for _ in 0..5 {
-        run.draw();
-    }
+    run.second();
     run.done()
 }
 
@@ -377,9 +472,10 @@ fn parse(text: &str) -> Vec<(String, String, u64)> {
 
 fn render(lines: &[(String, &str, u64)]) -> String {
     let mut out = String::from(
-        "# The work drawing does in each scenario of src/ui/work.rs: frames drawn, bytes written to\n\
-         # the terminal, allocations while drawing. Exact: a change either way fails drawing_work.\n\
-         # Rewrite it with TASKMAN_UPDATE_DRAWING_WORK=1 cargo test drawing_work\n",
+        "# The work drawing does in each scenario of src/ui/work.rs: frames drawn,\n\
+         # bytes written to the terminal, allocations while drawing. Exact: a change\n\
+         # either way fails drawing_work. Rewrite it with\n\
+         # TASKMAN_UPDATE_DRAWING_WORK=1 cargo test drawing_work\n",
     );
     for (s, m, n) in lines {
         out.push_str(&format!("{s:<20} {m:<12} {n}\n"));
@@ -419,6 +515,8 @@ fn compare(expected: &[(String, String, u64)], found: &[(String, &str, u64)]) ->
 
 #[test]
 fn drawing_work() {
+    // As `main` does: under NO_COLOR, crossterm would write each colour as a reset.
+    crossterm::style::force_color_output(true);
     let found: Vec<(&str, Work)> = SCENARIOS
         .iter()
         .map(|&(name, scenario)| (name, std::thread::spawn(scenario).join().unwrap()))
@@ -455,15 +553,36 @@ fn compares_counts_either_way() {
     assert_eq!(compare(&parse(&render(&lines)), &lines), Vec::<String>::new());
 }
 
+/// A version of any length draws the same, as the sidebar's title draws it: a release whose
+/// version is longer moves no count.
 #[test]
-fn fixes_the_spinner_and_the_version() {
-    let area = Rect::new(0, 0, 30, 1);
-    let mut buf = Buffer::empty(area);
-    let text = format!(" taskman v{} {}", env!("CARGO_PKG_VERSION"), super::SPINNER[3]);
-    buf.set_string(0, 0, &text, ratatui::style::Style::default());
-    fix(&mut buf);
-    let blank = " ".repeat(env!("CARGO_PKG_VERSION").len() + 1);
-    let fixed = format!(" taskman {blank} {}", super::SPINNER[0]);
-    let row: String = (0..30).map(|x| buf[(x, 0)].symbol()).collect();
-    assert_eq!(row.trim_end(), fixed);
+fn draws_the_version_the_same_whatever_its_length() {
+    use ratatui::style::Style;
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Paragraph, Widget as _};
+    let title = |version: &str| {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 1));
+        let spans = vec![
+            Span::styled(" taskman", Style::new().bold()),
+            Span::styled(format!(" v{version}"), Style::new().dark_gray()),
+        ];
+        Paragraph::new(Line::from(spans)).render(buf.area, &mut buf);
+        fix(&mut buf, 0, &cells(&format!("v{version}")));
+        buf
+    };
+    let fixed = title("0.1.99");
+    let row: String = (0..30).map(|x| fixed[(x, 0)].symbol()).collect();
+    assert_eq!(row, format!("{:30}", " taskman"));
+    // Not only its symbols but their styles: cell for cell, the same frame.
+    assert_eq!(fixed, title("0.1.100"));
+    assert_eq!(fixed, title("1.0.0"));
+}
+
+/// The spinner shows the step for the frame's number, whichever the clock gave.
+#[test]
+fn steps_the_spinner_with_the_frame() {
+    let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
+    buf.set_string(0, 0, super::SPINNER[3], ratatui::style::Style::default());
+    fix(&mut buf, 5, &cells("v0.1.0"));
+    assert_eq!(buf[(0, 0)].symbol(), super::SPINNER[5]);
 }

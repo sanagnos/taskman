@@ -1,24 +1,25 @@
-# The work drawing does in each scenario of src/ui/work.rs: frames drawn, bytes written to
-# the terminal, allocations while drawing. Exact: a change either way fails drawing_work.
-# Rewrite it with TASKMAN_UPDATE_DRAWING_WORK=1 cargo test drawing_work
-idle                 frames       6
-idle                 bytes        6197
-idle                 allocations  6991
+# The work drawing does in each scenario of src/ui/work.rs: frames drawn,
+# bytes written to the terminal, allocations while drawing. Exact: a change
+# either way fails drawing_work. Rewrite it with
+# TASKMAN_UPDATE_DRAWING_WORK=1 cargo test drawing_work
+idle                 frames       11
+idle                 bytes        6545
+idle                 allocations  12593
 streaming            frames       21
-streaming            bytes        12969
-streaming            allocations  24277
+streaming            bytes        13558
+streaming            allocations  24044
 background_output    frames       1
-background_output    bytes        6072
-background_output    allocations  1266
+background_output    bytes        6065
+background_output    allocations  1233
 long_panel           frames       21
-long_panel           bytes        30174
-long_panel           allocations  85870
+long_panel           bytes        30787
+long_panel           allocations  85637
 pane_scrollback      frames       22
-pane_scrollback      bytes        15034
-pane_scrollback      allocations  25402
+pane_scrollback      bytes        15678
+pane_scrollback      allocations  25159
 resize               frames       3
-resize               bytes        27465
-resize               allocations  3752
+resize               bytes        16942
+resize               allocations  3697
 long_sidebar         frames       61
-long_sidebar         bytes        176917
-long_sidebar         allocations  169382
+long_sidebar         bytes        177307
+long_sidebar         allocations  168749
