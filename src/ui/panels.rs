@@ -1222,7 +1222,8 @@ mod tests {
 
     /// A line of words, wide characters, URLs, spaces and tabs, and graphemes whose string is
     /// narrower or wider than its parts: a ligature, a coeng, a sound mark, a combining accent,
-    /// joiners and an emoji's presentation.
+    /// joiners and an emoji's presentation. (The `\` ending its first line continues the Rust
+    /// string; it's no escape in the pattern.)
     const LINE: &str = "([a-z]{1,12}|日本|https://x\\.example/[a-z/]{0,30}| {1,3}|\t\
         |لا|ក្ក|ｶﾞ|e\u{301}|👩\u{200D}💻|⚠\u{FE0F}|א\u{200D}ל)*";
 
@@ -1293,6 +1294,8 @@ mod tests {
     fn the_panels_lines_are_built_again_when_what_they_show_changes() {
         use crate::app::test_support::{acme_app, attach};
         use crate::github::CheckState;
+        // A minute turning would build them again, where the test says nothing should.
+        fix_minute(crate::util::now() / 60);
         type Change = fn(&mut App);
         fn tv(app: &mut App) -> &mut crate::app::TicketView {
             &mut app.tickets[app.sel]
@@ -1388,8 +1391,7 @@ mod tests {
         assert_ne!(kept, before);
         app.panel_lines = PanelLines::default();
         assert_eq!(kept, panels(&mut app, 150).0);
-        // Nothing changed, nothing's built: the minute fixed, as a turning one builds them again.
-        fix_minute(crate::util::now() / 60);
+        // Nothing changed, nothing's built.
         let mut app = acme_app();
         let (_, builds) = panels(&mut app, 160);
         assert_eq!(panels(&mut app, 160).1, builds);
