@@ -406,6 +406,8 @@ fn pr_spans(app: &App, tv: &TicketView) -> Vec<Span<'static>> {
 
 #[cfg(test)]
 mod screens;
+#[cfg(test)]
+pub(crate) mod work;
 
 #[cfg(test)]
 mod tests {
