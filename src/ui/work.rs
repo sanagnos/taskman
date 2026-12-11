@@ -29,7 +29,8 @@
 //! every scenario, so its cell is rewritten in each. The sidebar draws the version 0.0.0 in the
 //! unit tests (`sidebar::VERSION`), as the version's length would move the allocations: a release
 //! changes no count. Times are relative to now and in the middle of their age bucket
-//! (`test_support::iso`), and the screens have fixed sizes.
+//! (`test_support::iso`), the minute the tracker and PR panels keep their lines for is fixed
+//! (`panels::fix_minute`), and the screens have fixed sizes.
 
 use crate::app::App;
 use crate::app::test_support::{
@@ -205,6 +206,9 @@ impl Run {
         for p in &app.projects {
             app.default_branch_of(&p.repo);
         }
+        // The panels keep their lines while the minute holds: one turning mid-scenario would
+        // build them again, so it's fixed for the scenario's thread.
+        super::panels::fix_minute(crate::util::now() / 60);
         let mut run = Self { app, term, bytes, work: Work::default() };
         run.draw();
         run

@@ -83,8 +83,30 @@ struct Common {
 
 impl Common {
     fn now() -> Self {
-        Common { prefix: prefix(), theme: crate::theme::current(), minute: crate::util::now() / 60 }
+        Common { prefix: prefix(), theme: crate::theme::current(), minute: minute() }
     }
+}
+
+fn minute() -> i64 {
+    #[cfg(test)]
+    if let Some(minute) = MINUTE.get() {
+        return minute;
+    }
+    crate::util::now() / 60
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The minute the panels' lines are keyed by, when a test has fixed it (`fix_minute`).
+    static MINUTE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Keys the panels' lines on this thread by `minute`, whatever the clock says: a test counting
+/// what a drawing does (`ui::work`) would otherwise see them built again if a minute turned while
+/// it ran. The ages in them still follow the clock, in the middle of their buckets.
+#[cfg(test)]
+pub(super) fn fix_minute(minute: i64) {
+    MINUTE.set(Some(minute));
 }
 
 /// A panel's lines, and the row each starts on wrapped to the panel's width.
@@ -1366,16 +1388,11 @@ mod tests {
         assert_ne!(kept, before);
         app.panel_lines = PanelLines::default();
         assert_eq!(kept, panels(&mut app, 150).0);
-        // Nothing changed, nothing's built; a minute on, the ages may have moved.
+        // Nothing changed, nothing's built: the minute fixed, as a turning one builds them again.
+        fix_minute(crate::util::now() / 60);
         let mut app = acme_app();
-        for _ in 0..3 {
-            let (minute, (_, builds)) = (crate::util::now() / 60, panels(&mut app, 160));
-            let (_, again) = panels(&mut app, 160);
-            if crate::util::now() / 60 == minute {
-                assert_eq!(again, builds);
-                break;
-            }
-        }
+        let (_, builds) = panels(&mut app, 160);
+        assert_eq!(panels(&mut app, 160).1, builds);
     }
 
     /// Beside the data, the minute (the ages), the prefix the hints name, the colours and the
