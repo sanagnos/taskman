@@ -15,7 +15,8 @@
 //!   frames are their events, one each; `background_output` and `idle` test the loop's decision.
 //! - Bytes: what goes to the terminal, through the same terminal as taskman's own (`backend`,
 //!   `links::Runs`, colours forced on as `main` forces them), so ratatui's diff counts: a cell
-//!   changed for nothing costs bytes. Only the size is fixed (`FixedSize`), never asked of a terminal.
+//!   changed for nothing costs bytes. Only the size is fixed (`FixedSize`), never asked of a
+//!   terminal.
 //! - Allocations: made on the scenario's own thread during `Terminal::draw`, which is the work of
 //!   building a frame (its lines, layouts and markdown) where the bytes are only what changed.
 //!   Each scenario runs on a thread of its own, so thread-local state (ratatui's layout cache) is
