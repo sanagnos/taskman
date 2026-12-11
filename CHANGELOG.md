@@ -2,6 +2,10 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.55 - 2026-12-11
+
+- A long ticket or PR open beside a busy session takes far less CPU: the tracker and PR panels keep their lines between frames instead of rebuilding them up to 60 times a second.
+
 ## 0.1.54 - 2026-12-10
 
 - A project can work as its own GitHub account: pick it under GitHub, **gh account**, in the project's settings, from the accounts `gh` (2.40 or newer) is logged into. The PR panel, GitHub Issues and the project's sessions then use it, whatever gh's active account is, and taskman never switches it. Sessions get the account's token from gh as they start, so `gh` in them, and `git` over HTTPS through gh's credential helper, act as that account.
