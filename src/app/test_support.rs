@@ -426,19 +426,16 @@ pub(crate) fn removing(app: &mut App, names: &[&str]) -> std::sync::mpsc::Sender
 }
 
 /// Draws the App on a screen `w` by `h` and returns it as text, one quoted line per row. The
-/// spinner shows its first frame and the version 0.0.0 (in the sidebar and in Help & feedback's bug
-/// link), so neither changes a snapshot, and links (OSC 8, see `links::mark`) are left out to keep
-/// it readable.
+/// spinner shows its first frame and Help & feedback's bug link the version 0.0.0, which the
+/// sidebar draws in the unit tests, so neither changes a snapshot, and links (OSC 8, see
+/// `links::mark`) are left out to keep it readable.
 pub(crate) fn draw(app: &mut App, w: u16, h: u16) -> String {
     lay_out(app, w, h);
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| ui::draw(f, app)).unwrap();
-    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let fixed = format!("{:<1$}", "v0.0.0", version.len());
     let named = format!("taskman {}", env!("CARGO_PKG_VERSION"));
     let named_fixed = format!("{:<1$}", "taskman 0.0.0", named.len());
     without_links(&term.backend().to_string())
-        .replace(&version, &fixed)
         .replace(&named, &named_fixed)
         .chars()
         .map(|c| if ui::SPINNER.iter().any(|f| f.starts_with(c)) { '⠋' } else { c })
@@ -458,23 +455,12 @@ pub(crate) fn draw_cursor(app: &mut App, w: u16, h: u16) -> String {
 }
 
 /// As `draw`, followed by the screen's colours: a letter a cell for each pair of foreground and
-/// background (`.` for the terminal's own), and what each letter is. A version longer than 0.0.0
-/// takes more cells than `draw`'s `v0.0.0`; those show as `.`, so the map doesn't change with it.
+/// background (`.` for the terminal's own), and what each letter is.
 pub(crate) fn draw_colours(app: &mut App, w: u16, h: u16) -> String {
     let text = draw(app, w, h);
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| ui::draw(f, app)).unwrap();
     let buf = term.backend().buffer();
-    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let mut extra = std::collections::HashSet::new();
-    for y in 0..h {
-        let row: Vec<&str> = (0..w).map(|x| buf[(x, y)].symbol()).collect();
-        // Cells, not bytes: the box drawing before the version takes several bytes a cell.
-        let found = row.windows(version.len()).position(|cells| cells.concat() == version);
-        if let Some(start) = found {
-            extra.extend((start + "v0.0.0".len()..start + version.len()).map(|x| (x, y)));
-        }
-    }
     let letter = |i: usize| char::from(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"[i]);
     let mut pairs = Vec::new();
     let mut map = String::new();
@@ -483,9 +469,7 @@ pub(crate) fn draw_colours(app: &mut App, w: u16, h: u16) -> String {
         for x in 0..w {
             let cell = &buf[(x, y)];
             let pair = (cell.fg, cell.bg);
-            if pair == (ratatui::style::Color::Reset, ratatui::style::Color::Reset)
-                || extra.contains(&(usize::from(x), y))
-            {
+            if pair == (ratatui::style::Color::Reset, ratatui::style::Color::Reset) {
                 map.push('.');
                 continue;
             }

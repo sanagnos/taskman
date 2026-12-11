@@ -210,10 +210,14 @@ pub(super) fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+/// The version the title shows: 0.0.0 in the unit tests, so that a release changes neither a
+/// snapshot nor the work drawing does (`ui::work`), which a longer version would.
+const VERSION: &str = if cfg!(test) { "0.0.0" } else { env!("CARGO_PKG_VERSION") };
+
 /// The name, then the version in grey (a terminal can't do a smaller font); the version is
 /// dropped when the collapsed sidebar has no room for it. A new release is on the line under it.
 fn draw_title(f: &mut Frame, app: &App, inner: Rect) {
-    let version = format!(" v{}", env!("CARGO_PKG_VERSION"));
+    let version = format!(" v{VERSION}");
     let mut title = vec![Span::styled(" taskman", Style::new().bold())];
     if inner.width as usize >= 8 + width(&version) {
         title.push(Span::styled(version, dim()));
