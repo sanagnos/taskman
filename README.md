@@ -111,6 +111,7 @@ If you see that after a CLI update, [open an issue](https://github.com/sanagnos/
 - [Security](SECURITY.md): what taskman trusts, and how to report a vulnerability.
 - [Architecture](docs/architecture.md): a map of the code, for contributors.
 - [Contributing](CONTRIBUTING.md) and the [changelog](CHANGELOG.md).
+- [Sponsor](https://github.com/sponsors/sanagnos): support taskman's development.
 
 taskman is an independent project, not affiliated with or endorsed by Anthropic or OpenAI.
 
