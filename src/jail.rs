@@ -950,7 +950,7 @@ fn open_folder(dir: Option<&OwnedFd>, name: &OsStr) -> std::io::Result<(OwnedFd,
     Ok((OwnedFd::from(file), (m.dev(), m.ino())))
 }
 
-fn open_at(dir: Option<&OwnedFd>, name: &OsStr, flags: i32) -> std::io::Result<OwnedFd> {
+pub(crate) fn open_at(dir: Option<&OwnedFd>, name: &OsStr, flags: i32) -> std::io::Result<OwnedFd> {
     use std::os::fd::FromRawFd;
     let c = std::ffi::CString::new(name.as_bytes())
         .map_err(|_| std::io::Error::other("a path with a NUL in it"))?;

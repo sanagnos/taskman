@@ -193,6 +193,7 @@ impl App {
             base: None,
             pending_worktree: None,
             fork: None,
+            clone: None,
             prompt_snapshot_off: false,
             extra: Default::default(),
         });
@@ -319,6 +320,7 @@ impl App {
             base: None,
             pending_worktree: None,
             fork: None,
+            clone: None,
             prompt_snapshot_off: prompt_snapshot_off.unwrap_or(false),
             extra: Default::default(),
         };

@@ -232,6 +232,10 @@ pub struct Ticket {
     /// transcript is there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<Fork>,
+    /// The id of the record of this ticket's sandboxed clone (`clone::Record`), which the ticket
+    /// points at, never at a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone: Option<String>,
     /// A fork whose CLI records its system prompt (Claude's `--system-prompt-snapshot`): its
     /// history carries the source's record, which every resume would send again in place of its
     /// own brief, so each of its starts turns recording off (`Cli::no_prompt_snapshot`).
@@ -458,26 +462,41 @@ impl Default for UiPrefs {
     }
 }
 
-/// The format of tickets.json and config.json this build writes, and the newest it reads: a file
-/// of a newer format is refused (`read_json`) rather than misread, and one with none is format 1.
-/// A new field doesn't raise it, since builds that don't know a field keep it (`Extra`); a change
-/// older builds would misread does, and is a breaking release.
-pub const FORMAT: u64 = 1;
+/// The newest format of tickets.json and config.json this build reads: a file of a newer format is
+/// refused (`read_json`) rather than misread, and one with none is format 1. A new field doesn't
+/// raise it, since builds that don't know a field keep it (`Extra`); a change older builds would
+/// misread does. Format 2 is written only for a state that uses sandboxed sessions' clones
+/// (`Format::of`), which older builds must refuse rather than run a clone unsandboxed: every other
+/// state is still written in format 1, so the raise breaks only a downgrade after opting in.
+pub const FORMAT: u64 = 2;
 
-/// A saved file's `format`, written as this build's `FORMAT` whatever the file said: `read_json`
-/// has refused a newer one, and an older one was read into this build's shape.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Format;
+/// A saved file's `format`: what the state needs (`Format::of`) rather than what the file said,
+/// as `read_json` has refused a newer one and an older one was read into this build's shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Format(u64);
+
+impl Default for Format {
+    fn default() -> Self {
+        Format(1)
+    }
+}
+
+impl Format {
+    /// tickets.json's format for a state with `clones`: 2 while it has any, else 1.
+    pub fn of(clones: &[crate::clone::Record]) -> Format {
+        Format(if clones.is_empty() { 1 } else { 2 })
+    }
+}
 
 impl Serialize for Format {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_u64(FORMAT)
+        s.serialize_u64(self.0)
     }
 }
 
 impl<'de> Deserialize<'de> for Format {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        u64::deserialize(d).map(|_| Format)
+        u64::deserialize(d).map(Format)
     }
 }
 
@@ -498,6 +517,9 @@ pub struct Saved {
     pub selected: usize,
     #[serde(default)]
     pub ui: UiPrefs,
+    /// Sandboxed sessions' clones (`clone::Record`), each owned by a ticket.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clones: Vec<crate::clone::Record>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -688,7 +710,25 @@ fn repo_hash(repo: &Path) -> String {
 }
 
 pub fn load() -> Result<Saved, String> {
-    read_json(&state_dir().join("tickets.json"))
+    let path = state_dir().join("tickets.json");
+    let saved: Saved = read_json(&path)?;
+    if let Some(why) = old_sandbox_state(&saved) {
+        return Err(format!("couldn't read {}: {why}", tilde(&path)));
+    }
+    Ok(saved)
+}
+
+/// Why a state is one a development build of sandboxed sessions wrote, in a shape this build
+/// doesn't read, if so: its clones in the tickets (`sandbox_clone`) or a list of closed ones
+/// (`clones_left`), which this build would drop and so lose track of.
+fn old_sandbox_state(saved: &Saved) -> Option<String> {
+    let old = saved.extra.contains_key("clones_left")
+        || saved.tickets.iter().any(|t| t.extra.contains_key("sandbox_clone"));
+    old.then(|| {
+        "it holds sandboxed clones as an earlier development build saved them; close those \
+         tickets with that build first"
+            .to_string()
+    })
 }
 
 /// Reads a saved file, or the default when there is none yet. Any other failure is an error and
@@ -1244,7 +1284,7 @@ fn scrollback() -> usize {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            format: Format,
+            format: Format::default(),
             accounts: Vec::new(),
             auto_update: true,
             prefix: crate::keys::Prefix::default(),
@@ -1463,11 +1503,11 @@ mod tests {
     #[test]
     fn refuses_a_newer_format_and_leaves_the_file() {
         // Read first, whatever else in the file this build can't read either.
-        let newer = r#"{"format": 2, "projects": [{"name": "acme", "repo": "/src/acme", "tracker": {"provider": "youtrack", "site": "acme"}}]}"#;
+        let newer = r#"{"format": 3, "projects": [{"name": "acme", "repo": "/src/acme", "tracker": {"provider": "youtrack", "site": "acme"}}]}"#;
         let (res, kept) = read::<Saved>("format", newer);
         let e = res.unwrap_err();
         assert!(
-            e.contains("format 2") && e.contains("newer taskman wrote it, run that one"),
+            e.contains("format 3") && e.contains("newer taskman wrote it, run that one"),
             "{e}"
         );
         assert!(kept);
@@ -1525,6 +1565,47 @@ mod tests {
             let (config, _) = read::<Config>(&format!("{name}-config"), json);
             assert_eq!(serde_json::to_value(config.unwrap()).unwrap()["format"], 1);
         }
+    }
+
+    /// A state with no clones is written as before, in format 1 with no `clones` or `clone`; one
+    /// with a clone in format 2, which reads back the same.
+    #[test]
+    fn only_a_state_with_clones_is_written_in_format_2() {
+        let plain =
+            r#"{"projects":[],"tickets":[{"key":"ENG-52","repo":"/src/acme","cwd":"/src/acme"}]}"#;
+        let (saved, _) = read::<Saved>("format-plain", plain);
+        let mut saved = saved.unwrap();
+        saved.format = Format::of(&saved.clones);
+        let text = serde_json::to_string(&saved).unwrap();
+        assert!(text.starts_with(r#"{"format":1,"#), "{text}");
+        assert!(!text.contains("clone"), "{text}");
+        let record = r#"{"id":"0123456789abcdef","owner":{"repo":"/src/acme","key":"ENG-52"},"path":"/c/ENG-52","real":"/c/ENG-52","token":"fedcba9876543210","branch":"eng-52","default":"main","stage":"ready"}"#;
+        let with = format!(
+            r#"{{"format":2,"tickets":[{{"key":"ENG-52","repo":"/src/acme","cwd":"/c/ENG-52","clone":"0123456789abcdef"}}],"clones":[{record}]}}"#
+        );
+        let (saved, _) = read::<Saved>("format-clones", &with);
+        let mut saved = saved.unwrap();
+        assert_eq!(saved.clones[0].stage, crate::clone::Stage::Ready);
+        assert_eq!(saved.tickets[0].clone.as_deref(), Some("0123456789abcdef"));
+        saved.format = Format::of(&saved.clones);
+        let again = serde_json::to_value(&saved).unwrap();
+        assert_eq!(again["format"], 2);
+        assert_eq!(again["clones"][0], serde_json::from_str::<serde_json::Value>(record).unwrap());
+    }
+
+    /// A state an earlier development build of sandboxed sessions wrote is refused, not read with
+    /// its clones dropped.
+    #[test]
+    fn refuses_an_old_development_sandbox_state() {
+        let mut saved: Saved = serde_json::from_str(
+            r#"{"format":2,"tickets":[{"key":"ENG-52","repo":"/a","cwd":"/b","sandbox_clone":"/b"}]}"#,
+        )
+        .unwrap();
+        assert!(old_sandbox_state(&saved).unwrap().contains("earlier development build"));
+        saved.tickets.clear();
+        assert_eq!(old_sandbox_state(&saved), None);
+        saved.extra.insert("clones_left".into(), serde_json::json!(["/b"]));
+        assert!(old_sandbox_state(&saved).is_some());
     }
 
     /// tickets.json and config.json with a field this build doesn't know in each struct, as a

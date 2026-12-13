@@ -238,6 +238,8 @@ pub struct App {
     pub prefix: bool,
     pub mode: Mode,
     pub projects: Vec<Project>,
+    /// Sandboxed sessions' clones, as saved (`clone::Record`): written by this thread alone.
+    pub clones: Vec<crate::clone::Record>,
     pub config: Config,
     /// The accounts' tokens, the tracker clients built from them, and Local files boards' listings.
     trackers: tracker::Clients,
@@ -450,6 +452,8 @@ impl App {
             },
         );
         let mut app = Self::from_saved(exe, saved, config, update::Updater::new(exe), wake);
+        // From here the guard goes by the records in memory, not the file.
+        crate::clone::hand_over(&app.clones);
         app.load_spend();
         app.bin_dir = link_bin(exe);
         app.rebuild_clients();
@@ -483,6 +487,7 @@ impl App {
             prefix: false,
             mode: Mode::Normal,
             projects: saved.projects,
+            clones: saved.clones,
             config,
             trackers: Default::default(),
             dirty: Arc::new(AtomicBool::new(true)),
@@ -590,11 +595,15 @@ impl App {
                     .collect(),
                 ..self.prefs.clone()
             },
-            format: store::Format,
+            format: store::Format::of(&self.clones),
+            clones: self.clones.clone(),
             extra: self.unknown.clone(),
         };
         let path = store::state_dir().join("tickets.json");
         let res = store::save(&saved);
+        if res.is_ok() {
+            crate::clone::hand_over(&self.clones);
+        }
         self.save_errors[0] = res.as_ref().err().map(|e| unsaved(&path, e));
         res.map_err(|e| format!("couldn't save {}: {e}", store::tilde(&path)))
     }

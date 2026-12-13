@@ -15,6 +15,8 @@ mod app;
 mod backend;
 mod background;
 mod cli;
+#[cfg_attr(not(test), expect(dead_code, reason = "the clone worker in the next part uses it"))]
+mod clone;
 mod close;
 mod coding_cli;
 mod events;

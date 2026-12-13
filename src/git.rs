@@ -89,9 +89,10 @@ fn plain() -> Command {
 }
 
 /// Whether git may run in `dir` of the project at `repo` at all: the one place for a rule about
-/// where taskman never runs git. There is none yet.
-fn allowed(_repo: &Path, _dir: &Path) -> io::Result<()> {
-    Ok(())
+/// where taskman never runs git. Never with a sandboxed session's own clone as either
+/// (`clone::allowed`).
+fn allowed(repo: &Path, dir: &Path) -> io::Result<()> {
+    crate::clone::allowed(repo, dir)
 }
 
 /// `git -C dir args`, given up after `limit`.
