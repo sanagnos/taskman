@@ -185,10 +185,11 @@ fn own_folders(repo: &Path) -> io::Result<Found> {
 }
 
 /// The git folders of the project at `repo`, as `own_folders` finds them: its git folder and its
-/// common folder, which a `.git` file can put anywhere. None when it isn't a repository. Looks at
-/// the disk, so not for the UI thread.
-pub fn project_git_folders(repo: &Path) -> Vec<PathBuf> {
-    own_folders(repo).map(|f| vec![f.git_dir, f.common]).unwrap_or_default()
+/// common folder, which a `.git` file can put anywhere. Found each time it's asked, as a `.git`
+/// file can change; Err when they can't be (the folder gone, a `.git` that names nothing).
+/// Looks at the disk, so not for the UI thread.
+pub fn project_git_folders(repo: &Path) -> io::Result<Vec<PathBuf>> {
+    own_folders(repo).map(|f| vec![f.git_dir, f.common])
 }
 
 /// The common folder of the repository at `repo` (`own_folders`): where its branches are, and

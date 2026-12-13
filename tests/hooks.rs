@@ -408,8 +408,10 @@ fn start_hook(
     let begun = format!("{{\"head\":\"{head}\",\"ts\":1}}\n");
     std::fs::write(status.with_extension("turn.jsonl"), begun).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    // In the scratch folder, where a relative state folder would lead.
     let mut child = taskman(dir)
         .args(words)
+        .current_dir(dir)
         .env("TASKMAN_STATUS_FILE", &status)
         .env("TASKMAN_CWD", repo)
         .env("PATH", path)
@@ -452,12 +454,21 @@ fn only_a_sandboxed_hook_goes_by_the_saved_clones() {
     assert!(run(&["hook", "done"]), "a sandbox-off hook's git didn't run");
     let folder = state.to_str().unwrap();
     assert!(!run(&["sandbox-hook", folder, "done"]), "a sandboxed hook ran git unguarded");
-    // One that's elsewhere, as the environment might say, isn't read: there's none there.
+    // The command line's folder and the environment's hold different states, so a hook that read
+    // the environment's would do otherwise: none in the one named, and the environment's fine.
     let elsewhere = dir.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    assert!(!run(&["sandbox-hook", elsewhere.to_str().unwrap(), "done"]));
+    let named = elsewhere.to_str().unwrap();
     std::fs::write(state.join("tickets.json"), "{}").unwrap();
-    assert!(run(&["sandbox-hook", folder, "done"]), "a sandboxed hook's git didn't run");
+    assert!(!run(&["sandbox-hook", named, "done"]), "the environment's state folder was read");
+    // The one named fine, and the environment's not.
+    std::fs::write(elsewhere.join("tickets.json"), "{}").unwrap();
+    std::fs::write(state.join("tickets.json"), "not json").unwrap();
+    assert!(run(&["sandbox-hook", named, "done"]), "the named state folder wasn't read");
+    // A folder that isn't a full path, or none at all, refuses, whatever the environment's says.
+    std::fs::write(state.join("tickets.json"), "{}").unwrap();
+    assert!(!run(&["sandbox-hook", "state/taskman", "done"]), "a relative folder was read");
+    assert!(!run(&["sandbox-hook", "", "done"]), "no folder at all was taken for one");
 }
 
 /// A hook the CLI ends with SIGTERM, as Claude Code does one past its limit, stops the git it was

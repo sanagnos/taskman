@@ -85,6 +85,7 @@ const ISOLATED: &str = r#"
         case $n in 0|1|2) continue ;; esac
         [ -L "$f" ] && echo "holds descriptor $n"
     done
+    set -f
     for pair in $TASKMAN_NS; do
         n=${pair%%=*}
         inside=$(readlink "/proc/$$/ns/$n")
@@ -113,14 +114,19 @@ const NAMESPACES: [&str; 7] = ["user", "mnt", "net", "ipc", "uts", "pid", "cgrou
 /// machine's drives (`sandbox::drives`) to look for, and taskman's own namespaces and seccomp
 /// filter count to compare with.
 fn isolation_check(marker: &Path, home: &Path) -> Result<Command, String> {
-    let drives = crate::sandbox::drives()?;
-    let ns: Vec<String> = NAMESPACES
+    isolation_check_with(marker, home, &crate::sandbox::drives()?)
+}
+
+/// `isolation_check` with the drives given. Each of taskman's namespaces must be read: one left
+/// out would never be compared.
+fn isolation_check_with(marker: &Path, home: &Path, drives: &[PathBuf]) -> Result<Command, String> {
+    let ns = NAMESPACES
         .iter()
-        .filter_map(|n| {
-            let to = std::fs::read_link(format!("/proc/self/ns/{n}")).ok()?;
-            Some(format!("{n}={}", to.to_string_lossy()))
+        .map(|n| match std::fs::read_link(format!("/proc/self/ns/{n}")) {
+            Ok(to) => Ok(format!("{n}={}", to.to_string_lossy())),
+            Err(e) => Err(format!("couldn't read taskman's own {n} namespace to compare: {e}")),
         })
-        .collect();
+        .collect::<Result<Vec<String>, String>>()?;
     let filters = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
@@ -459,8 +465,8 @@ fn try_jail(
             Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).contains(expect) => {}
             Ok(o) if n == 0 => {
                 return Err(format!(
-                    "bubblewrap couldn't start a jail: {}; the jail needs /bin/sh and grep in \
-                     the system's folders",
+                    "bubblewrap couldn't start a jail: {}; the jail needs /bin/sh, grep, sed, \
+                     readlink and unshare in the system's folders",
                     said(&o)
                 ));
             }
@@ -559,10 +565,11 @@ impl Jailed {
     }
 }
 
-/// A jail's start that failed, said: `EMFILE` from `close_others_on_exec` is a limit on open
-/// descriptors too high to go through one by one.
+/// A jail's start that failed, said: `ENOTRECOVERABLE`, which nothing else on the way to a
+/// start gives, is `close_others_on_exec`'s refusal of a limit on open descriptors too high to go
+/// through one by one.
 fn spawn_error(e: std::io::Error) -> std::io::Error {
-    if e.raw_os_error() == Some(libc::EMFILE) {
+    if e.raw_os_error() == Some(libc::ENOTRECOVERABLE) {
         std::io::Error::other(
             "taskman couldn't close its descriptors before starting a jail: too many are allowed \
              to go through one by one on this kernel; lower the limit (ulimit -n)",
@@ -645,7 +652,7 @@ fn only_open(cmd: &mut Command, fds: &[RawFd]) {
 
 /// Makes every descriptor from 3 up close-on-exec, in a child between fork and exec: by
 /// `close_range` (Linux 5.11), or else one by one up to the limit on descriptors, refusing the
-/// start (`EMFILE`, which `spawn_error` explains) when that's too high to go through. Nothing in
+/// start (`ENOTRECOVERABLE`, which `spawn_error` explains) when that's too high to go through. Nothing in
 /// it allocates. The one-by-one way stops at the limit, which taskman never lowers, so no
 /// descriptor of its own is above it.
 fn close_others_on_exec() -> std::io::Result<()> {
@@ -667,7 +674,7 @@ fn close_others_on_exec() -> std::io::Result<()> {
     let top = RawFd::try_from(limit.rlim_cur)
         .ok()
         .filter(|&n| n <= 1 << 20)
-        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EMFILE))?;
+        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOTRECOVERABLE))?;
     for fd in 3..top {
         // SAFETY: fcntl on a descriptor that may not be open fails with EBADF, which is fine.
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
@@ -909,6 +916,24 @@ fn wrap_with(
     Ok(Jailed { cmd: jailed, _fds: owned })
 }
 
+/// git's trace variables, each of which names a file or socket to open (git's `trace.c`,
+/// `trace2/tr2_sysenv.c`).
+const TRACES: [&str; 13] = [
+    "GIT_TRACE",
+    "GIT_TRACE2",
+    "GIT_TRACE2_EVENT",
+    "GIT_TRACE2_PERF",
+    "GIT_TRACE_PACKET",
+    "GIT_TRACE_PACKFILE",
+    "GIT_TRACE_PERFORMANCE",
+    "GIT_TRACE_SETUP",
+    "GIT_TRACE_PACK_ACCESS",
+    "GIT_TRACE_SHALLOW",
+    "GIT_TRACE_CURL",
+    "GIT_TRACE_REFS",
+    "GIT_TRACE_FSMONITOR",
+];
+
 /// What serves a fetch from a clone in a jail (`upload_pack`): the words for git's
 /// `--upload-pack`, and the descriptors they name by number, held until the fetch has run.
 pub struct UploadPack {
@@ -922,7 +947,9 @@ impl UploadPack {
     /// out here, while the descriptors are held, so no number they name can be another file's;
     /// `build` mustn't keep them. The fetch reads no configuration of the user's or the system's
     /// and traces nothing: a trace target there would be a file or socket git opens without
-    /// close-on-exec and hands, through its shell and bubblewrap, to the jail.
+    /// close-on-exec and hands, through its shell and bubblewrap, to the jail. `build` starts from
+    /// `Host::command`, whose environment is cleared; each of git's trace variables is turned off
+    /// here all the same, those known and any set.
     pub fn run(
         self,
         limit: Duration,
@@ -930,7 +957,12 @@ impl UploadPack {
     ) -> std::io::Result<std::process::Output> {
         let mut cmd = build(&self.words);
         cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null");
-        for trace in ["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF"] {
+        let set: Vec<OsString> = std::env::vars_os()
+            .map(|(k, _)| k)
+            .chain(cmd.get_envs().map(|(k, _)| k.to_os_string()))
+            .filter(|k| k.as_encoded_bytes().starts_with(b"GIT_TRACE"))
+            .collect();
+        for trace in TRACES.iter().map(OsString::from).chain(set) {
             cmd.env(trace, "0");
         }
         only_open(&mut cmd, &self.fds.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>());
@@ -1529,6 +1561,75 @@ mod tests {
         assert_eq!(out.trim(), "taskman-jail");
     }
 
+    /// What the readiness check's shell says outside any jail, with the drives given and `env`.
+    #[cfg(target_os = "linux")]
+    fn check_outside(drives: &[PathBuf], env: &[(&str, &OsStr)], wrap: &[&str]) -> String {
+        let cmd =
+            isolation_check_with(Path::new("/nonexistent/marker"), Path::new("/"), drives).unwrap();
+        let mut run = Command::new(wrap.first().copied().unwrap_or("/bin/sh"));
+        run.args(wrap.iter().skip(1));
+        if !wrap.is_empty() {
+            run.arg(cmd.get_program());
+        }
+        run.args(cmd.get_args());
+        for (k, v) in cmd.get_envs() {
+            run.env(k, v.unwrap_or_default());
+        }
+        for (k, v) in env {
+            run.env(k, v);
+        }
+        let o = crate::proc::run(&mut run, Duration::from_secs(10)).unwrap();
+        String::from_utf8_lossy(&o.stdout).to_string()
+    }
+
+    /// The readiness check looks for each drive it's given, refuses without `unshare` to check
+    /// user namespaces with, and sees capabilities, as in a user namespace of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_isolation_check_says_each_reason() {
+        let drive = crate::store::state_dir().join("jail-drive");
+        std::fs::create_dir_all(&drive).unwrap();
+        let out = check_outside(std::slice::from_ref(&drive), &[], &[]);
+        assert!(out.contains(&format!("can see {}", drive.display())), "{out}");
+        // A PATH with all the shell needs but unshare.
+        let bin = crate::store::state_dir().join("jail-no-unshare");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for tool in ["sed", "grep", "readlink"] {
+            let found = crate::sandbox::resolve(tool, &path).expect(tool);
+            std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
+        }
+        let out = check_outside(&[], &[("PATH", bin.as_os_str())], &[]);
+        assert!(out.contains("can't check user namespaces"), "{out}");
+        let root = Command::new("unshare").args(["-U", "-r", "true"]).output();
+        if root.is_ok_and(|o| o.status.success()) {
+            let out = check_outside(&[], &[], &["unshare", "-U", "-r"]);
+            assert!(out.contains("has capabilities"), "{out}");
+        } else {
+            eprintln!("not checked: no user namespace can be made here");
+        }
+    }
+
+    /// A home or state folder in the system's folders, which the jail shows whole, is refused
+    /// before anything runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_home_or_state_in_the_system_folders_is_refused() {
+        let Some(host) = stand_in("bwrap-system", "--ro-bind-fd --add-seccomp-fd --disable-userns")
+        else {
+            return;
+        };
+        let stamps = Stamps::of(&host.programs).unwrap();
+        let until = Instant::now() + PROBE_LIMIT;
+        for h in [
+            Host { state: "/usr/share/taskman-none".into(), ..host.clone() },
+            Host { home: "/usr/lib".into(), ..host.clone() },
+        ] {
+            let why = probe(&h, stamps.clone(), until).err().unwrap();
+            assert!(why.contains("in the system's folders"), "{why}");
+        }
+    }
+
     /// The same through a real fetch: the shell `git fetch` runs the words through, bubblewrap
     /// and the jail hold nothing but what they're given, whatever this process left open.
     #[cfg(target_os = "linux")]
@@ -1561,11 +1662,13 @@ mod tests {
         }
     }
 
-    /// A fetch reads no trace target of the user's: one in the home folder's `.gitconfig` would
-    /// be a file git opens without close-on-exec, which the jail would hold.
+    /// A fetch reads no configuration of the user's: a trace target in the home folder's
+    /// `.gitconfig` would be a file git opens without close-on-exec, which the jail would hold.
+    /// The planted file transport refusal shows the configuration isn't read at all, whatever the
+    /// trace variables do.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_fetch_reads_no_trace_target_of_the_users() {
+    fn a_fetch_reads_no_configuration_of_the_users() {
         let Some(host) = require() else { return };
         let root = crate::store::state_dir().join("jail-fetch-trace");
         let (clone, user, home) = (root.join("clone"), root.join("user"), root.join("home"));
@@ -1573,15 +1676,20 @@ mod tests {
         repository(&host, &user, "x");
         std::fs::create_dir_all(&home).unwrap();
         let trace = root.join("trace.json");
-        let config = format!("[trace2]\n\teventTarget = {}\n", trace.display());
+        let config = format!(
+            "[trace2]\n\teventTarget = {}\n[protocol \"file\"]\n\tallow = never\n",
+            trace.display()
+        );
         std::fs::write(home.join(".gitconfig"), config).unwrap();
         let host = Host { home, ..host };
         assert_eq!(missing(&host), None);
-        // The planted target works for a git that reads the user's configuration.
+        // The planted target and refusal work for a git that reads the user's configuration.
         let mut plain = host.command(Path::new("git"));
-        plain.arg("-C").arg(&user).arg("status");
-        crate::proc::run(&mut plain, Duration::from_secs(10)).unwrap();
+        plain.arg("-C").arg(&user).arg("fetch").arg(&clone);
+        let o = crate::proc::run(&mut plain, Duration::from_secs(10)).unwrap();
         assert!(trace.exists(), "the planted trace target wasn't used");
+        let refused = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && refused.contains("not allowed"), "{refused}");
         std::fs::remove_file(&trace).unwrap();
         let git_dir = GitDir::open(&clone).unwrap();
         let script = format!("exec >&2\n{ISOLATED}");
@@ -1653,14 +1761,11 @@ mod tests {
         assert!(why.starts_with("bubblewrap ran a command without isolating it"), "{why}");
         // Each of the checks fires: the stand-in keeps the descriptors it's given, shares this
         // process's namespaces and seccomp filters, and the user namespaces this machine allows.
-        for reason in [
-            "can see",
-            "holds descriptor",
-            "shares taskman's user namespace",
-            "shares taskman's net namespace",
-            "has no seccomp filter",
-        ] {
+        for reason in ["can see", "holds descriptor", "has no seccomp filter"] {
             assert!(why.contains(reason), "no {reason:?} in {why}");
+        }
+        for n in NAMESPACES {
+            assert!(why.contains(&format!("shares taskman's {n} namespace")), "{n}: {why}");
         }
         let unshare = Command::new("unshare").args(["-U", "true"]).output();
         if unshare.is_ok_and(|o| o.status.success()) {
@@ -1730,6 +1835,8 @@ mod tests {
             assert_eq!(missing(&host), None);
             expected += 1;
             assert_eq!(probes(), expected, "a note through a link was taken");
+        } else {
+            eprintln!("not checked: no folder in /usr/lib here is a link to another");
         }
         // A different git (an upgrade) is checked again.
         rewrite(&|r| r.stamps.git.2 -= 1);

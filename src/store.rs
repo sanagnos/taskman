@@ -106,13 +106,6 @@ pub struct Project {
 }
 
 impl Project {
-    /// Whether its sessions start sandboxed. There's no setting for it yet, so none does; the
-    /// setting is saved as `sandboxed`, never as `sandbox`, which an earlier development build
-    /// used (`old_sandbox_state`).
-    pub fn sandboxed(&self) -> bool {
-        false
-    }
-
     /// Why a ticket can't be added to a project without a tracker.
     pub fn agents_only(&self) -> String {
         format!(
@@ -513,11 +506,9 @@ impl Default for Format {
 }
 
 impl Format {
-    /// tickets.json's format for a state with `projects` and `clones`: 2 while any project's
-    /// sessions start sandboxed or any clone has a record, else 1.
-    pub fn of(projects: &[Project], clones: &[crate::clone::Record]) -> Format {
-        let sandboxed = projects.iter().any(Project::sandboxed);
-        Format(if sandboxed || !clones.is_empty() { 2 } else { 1 })
+    /// tickets.json's format for a state with `clones`: 2 while any clone has a record, else 1.
+    pub fn of(clones: &[crate::clone::Record]) -> Format {
+        Format(if clones.is_empty() { 1 } else { 2 })
     }
 }
 
@@ -1654,7 +1645,7 @@ pub(crate) mod tests {
             r#"{"projects":[],"tickets":[{"key":"ENG-52","repo":"/src/acme","cwd":"/src/acme"}]}"#;
         let (saved, _) = read::<Saved>("format-plain", plain);
         let mut saved = saved.unwrap();
-        saved.format = Format::of(&saved.projects, &saved.clones);
+        saved.format = Format::of(&saved.clones);
         let text = serde_json::to_string(&saved).unwrap();
         assert!(text.starts_with(r#"{"format":1,"#), "{text}");
         assert!(!text.contains("clone"), "{text}");
@@ -1666,7 +1657,7 @@ pub(crate) mod tests {
         let mut saved = saved.unwrap();
         assert_eq!(saved.clones[0].stage, crate::clone::Stage::Ready);
         assert_eq!(saved.tickets[0].clone_id.as_deref(), Some("0123456789abcdef"));
-        saved.format = Format::of(&saved.projects, &saved.clones);
+        saved.format = Format::of(&saved.clones);
         let again = serde_json::to_value(&saved).unwrap();
         assert_eq!(again["format"], 2);
         assert_eq!(again["clones"][0], serde_json::from_str::<serde_json::Value>(record).unwrap());
@@ -1731,12 +1722,12 @@ pub(crate) mod tests {
         assert!(text.starts_with(r#"{"format":1,"#), "{text}");
     }
 
-    /// A state is written in format 2 while a project's sessions start sandboxed, too.
+    /// A state is written in format 2 while a clone has a record.
     #[test]
-    fn a_sandboxed_project_raises_the_format() {
-        assert_eq!(Format::of(&[], &[]), Format(1));
+    fn a_clone_raises_the_format() {
+        assert_eq!(Format::of(&[]), Format(1));
         let r = crate::clone::tests::record(crate::clone::Stage::Ready);
-        assert_eq!(Format::of(&[], &[r]), Format(2));
+        assert_eq!(Format::of(&[r]), Format(2));
     }
 
     /// tickets.json and config.json with a field this build doesn't know in each struct, as a

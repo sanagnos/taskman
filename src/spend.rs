@@ -45,8 +45,8 @@ const MOST: u64 = 1_000_000_000_000_000;
 const LATEST: i64 = 32_503_680_000;
 
 /// The format of `spend.json` and of a session's record this build writes, and the newest it
-/// reads (`store::TICKETS_FORMAT`'s rule: a new key doesn't raise it, a change older builds would misread
-/// does).
+/// reads (`store::TICKETS_FORMAT`'s rule: a new key doesn't raise it, a change older builds would
+/// misread does).
 const FORMAT: u64 = 1;
 
 /// The format a saved file says it's in, when that's one this build can't read. A `format` that

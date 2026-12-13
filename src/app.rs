@@ -595,7 +595,7 @@ impl App {
                     .collect(),
                 ..self.prefs.clone()
             },
-            format: store::Format::of(&self.projects, &self.clones),
+            format: store::Format::of(&self.clones),
             clones: self.clones.clone(),
             extra: self.unknown.clone(),
         };

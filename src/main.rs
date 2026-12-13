@@ -608,6 +608,7 @@ fn taskman() -> anyhow::Result<()> {
             unsafe { libc::signal(sig, libc::SIG_IGN) };
         }
     }
+    clone::on_ui_thread();
     let mut app = app::App::new(&exe, saved, config, wake);
     app.in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
     app.in_service = pane && service::detach::available();

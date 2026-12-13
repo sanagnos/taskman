@@ -262,7 +262,16 @@ fn check_path_with(
     for repo in near.projects {
         let mut folders = with_real(repo);
         folders.extend(with_real(&repo.join(".git")));
-        for git in crate::git::project_git_folders(repo) {
+        // A project whose git folders can't be found could have them anywhere: no clone goes
+        // anywhere until they can.
+        let gits = crate::git::project_git_folders(repo).map_err(|e| {
+            format!(
+                "couldn't find the git folders of the project at {}, which a clone mustn't be \
+                 near: {e}",
+                crate::untrusted::path(repo)
+            )
+        })?;
+        for git in gits {
             folders.extend(with_real(&git));
         }
         if !apart(&folders) {
@@ -646,8 +655,35 @@ enum Source {
 }
 
 /// How long the guard waits for a path to be resolved before it refuses the call: a folder on a
-/// mount that hangs can't hold up whoever asked, the UI thread among them, for longer.
+/// mount that hangs can't hold up whoever asked for longer.
 const RESOLVE_LIMIT: Duration = Duration::from_secs(2);
+
+/// The same on the UI thread (`on_ui_thread`), which draws the screen: a slow drive refuses the
+/// call ("try again"), while its resolve goes on, rather than freezing the screen.
+const UI_RESOLVE_LIMIT: Duration = Duration::from_millis(150);
+
+thread_local! {
+    static UI_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as the TUI's: the guard waits on it for `UI_RESOLVE_LIMIT` at most.
+pub fn on_ui_thread() {
+    UI_THREAD.with(|u| u.set(true));
+}
+
+/// How long the guard waits for a resolve on this thread.
+fn resolve_limit() -> Duration {
+    if UI_THREAD.with(std::cell::Cell::get) { UI_RESOLVE_LIMIT } else { RESOLVE_LIMIT }
+}
+
+/// What the guard says when a path didn't resolve in time: a drive slow to answer, or one that
+/// hangs, never a clone found.
+fn not_in_time(p: &Path, then: &str) -> String {
+    format!(
+        "taskman couldn't check {} in time (is its drive slow to answer?), so {then}; try again",
+        crate::untrusted::path(p)
+    )
+}
 
 /// What resolving a path came to (`resolve`).
 #[derive(Debug, PartialEq)]
@@ -730,13 +766,7 @@ impl Guard {
                     }
                 }
                 Resolved::Not => {}
-                Resolved::Hung => {
-                    return Err(refused(format!(
-                        "taskman couldn't tell in time whether {} is a sandboxed session's own \
-                         clone, so it doesn't run git there; is its drive responding?",
-                        crate::untrusted::path(p)
-                    )));
-                }
+                Resolved::Hung => return Err(refused(not_in_time(p, "it ran no git there"))),
             }
         }
         Ok(())
@@ -745,7 +775,13 @@ impl Guard {
     /// Why nothing may remove `folder`, if so: it holds a record's folder or is inside one, as
     /// written or resolved.
     fn clear_of(&self, folder: &Path, resolve: impl Fn(&Path) -> Resolved) -> Result<(), String> {
-        let Some(paths) = self.paths()?.filter(|p| !p.is_empty()) else { return Ok(()) };
+        let paths = self.paths().map_err(|why| {
+            format!(
+                "taskman couldn't read its saved state to tell which folders are sandboxed \
+                 sessions' own ({why}), so it removes nothing until it can"
+            )
+        })?;
+        let Some(paths) = paths.filter(|p| !p.is_empty()) else { return Ok(()) };
         let near = |p: &Path| {
             paths.iter().find(|(path, real)| overlap(path, p) || overlap(real, p)).map(|(a, _)| a)
         };
@@ -762,10 +798,7 @@ impl Guard {
         match resolve(folder) {
             Resolved::To(real) => near(&real).map_or(Ok(()), |at| Err(held(at))),
             Resolved::Not => Ok(()),
-            Resolved::Hung => Err(format!(
-                "{shown} isn't removed: taskman couldn't tell in time whether a sandboxed \
-                 session's clone is in it"
-            )),
+            Resolved::Hung => Err(not_in_time(folder, "it removed nothing")),
         }
     }
 }
@@ -779,7 +812,7 @@ fn inside<'a>(paths: &'a [(PathBuf, PathBuf)], p: &Path) -> Option<&'a Path> {
 /// mount that hangs is left to finish, or not, on its own (`Resolver`).
 pub fn resolve(p: &Path) -> Resolved {
     static RESOLVER: Resolver = Resolver::new();
-    RESOLVER.resolve(p, RESOLVE_LIMIT, |p| std::fs::canonicalize(p))
+    RESOLVER.resolve(p, resolve_limit(), |p| std::fs::canonicalize(p))
 }
 
 /// How many resolves may be under way at once, hung ones included.
@@ -877,7 +910,10 @@ pub fn guard_from(state: &Path) {
 /// Whether git of taskman's may run with `repo` as the project and `dir` as its folder: never at
 /// or under a clone's folder (`Record::holds`), as written or resolved. The clone's `.git` is the
 /// session's, so git run there on the host would run its configuration and hooks. `git::command_in`
-/// asks it for every call. With no records it does nothing more. Only `repo` and `dir` are looked
+/// asks it for every call. With no records it does nothing more. With records, git of any
+/// project, sandboxed or not, is refused in one more case: a path written outside every clone
+/// that doesn't resolve in time (`RESOLVE_LIMIT`, on the UI thread `UI_RESOLVE_LIMIT`), or whose
+/// resolve from an earlier call is still under way (`Resolver`): a drive slow to answer. Only `repo` and `dir` are looked
 /// at, never the arguments: a fetch from a clone must go through the jail (`jail::upload_pack`),
 /// never `git fetch <clone>`, which would run `git-upload-pack` on the host in the clone's
 /// repository.
@@ -1287,6 +1323,10 @@ pub(crate) mod tests {
         let in_git = git_dir.join("clone");
         assert!(check(&in_git, &[], &separate, &[]).unwrap_err().contains("project"));
         assert_eq!(check(&path, &[], &separate, &[]), Ok(()));
+        // One whose git folders can't be found refuses every path, wherever they'd be.
+        let gone = [root.join("gone")];
+        let why = check(&path, &[], &gone, &[]).unwrap_err();
+        assert!(why.contains("couldn't find the git folders"), "{why}");
         // A ticket's worktree, and the folders every session reads its settings from.
         let wt = [root.join("worktrees/ENG-1")];
         let near = Near { projects: &[], worktrees: &wt, private: &[] };
@@ -1452,7 +1492,22 @@ pub(crate) mod tests {
         assert!(slow.join().unwrap().is_err());
         let p = Path::new("/w/far");
         let e = g.allowed_with(p, p, |_| Resolved::Hung).unwrap_err();
-        assert!(e.to_string().contains("in time"), "{e}");
+        assert!(e.to_string().contains("couldn't check /w/far in time"), "{e}");
+        assert!(e.to_string().ends_with("try again"), "{e}");
+        let e = g.clear_of(p, |_| Resolved::Hung).unwrap_err();
+        assert!(e.contains("removed nothing; try again"), "{e}");
+    }
+
+    /// The UI thread waits on a resolve for a moment only; other threads, a while.
+    #[test]
+    fn the_ui_thread_waits_on_a_resolve_for_a_moment() {
+        assert_eq!(resolve_limit(), RESOLVE_LIMIT);
+        let ui = std::thread::spawn(|| {
+            on_ui_thread();
+            resolve_limit()
+        });
+        assert_eq!(ui.join().unwrap(), UI_RESOLVE_LIMIT);
+        assert!(UI_RESOLVE_LIMIT <= Duration::from_millis(200));
     }
 
     /// A resolve gives the real path, nothing for a path that isn't there, and is given up on
