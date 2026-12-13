@@ -184,6 +184,13 @@ fn own_folders(repo: &Path) -> io::Result<Found> {
     Err(refusal(&repo, "it isn't a git repository"))
 }
 
+/// The git folders of the project at `repo`, as `own_folders` finds them: its git folder and its
+/// common folder, which a `.git` file can put anywhere. None when it isn't a repository. Looks at
+/// the disk, so not for the UI thread.
+pub fn project_git_folders(repo: &Path) -> Vec<PathBuf> {
+    own_folders(repo).map(|f| vec![f.git_dir, f.common]).unwrap_or_default()
+}
+
 /// The repository whose worktree records hold `git_dir`, when it's one: git keeps each linked
 /// worktree's record at `<common>/worktrees/<name>`, so that's where its common folder is. Not the
 /// record's own `commondir` file, which sits beside every other record, where any of the

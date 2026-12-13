@@ -392,7 +392,7 @@ fn taskman() -> anyhow::Result<()> {
         inherit_full_paths();
     }
     // Hints in every command name the prefix; a hook and a status line print none and run often.
-    if args.get(1).is_none_or(|a| a != "hook" && a != "statusline")
+    if args.get(1).is_none_or(|a| !["hook", "sandbox-hook", "statusline"].contains(&a.as_str()))
         && let Ok(config) = store::load_config()
     {
         keys::set_prefix(config.prefix);
@@ -420,12 +420,25 @@ fn taskman() -> anyhow::Result<()> {
     }
     match args.get(1).map(String::as_str) {
         Some("hook") => {
+            // A sandbox-off session's: it reads nothing of the sandbox's.
+            clone::guard_off();
             // A CLI that ends a hook with a signal it can catch (Claude Code sends SIGTERM, then
             // SIGKILL; Codex only SIGKILL) has it stop its git first, which is in a session of its
             // own and might otherwise run on, if the CLI's own cleanup misses it.
             proc::stop_on_signals();
             let state = args.get(2).map(String::as_str).unwrap_or("idle");
             hook::run(state, args.get(3..).unwrap_or(&[]));
+            return Ok(());
+        }
+        // A sandboxed session's hook, `sandbox-hook STATE_FOLDER STATE ...`: its git goes by the
+        // records in the state folder its command line names. A command an older taskman doesn't
+        // know, so after a downgrade a sandboxed session still running fails its hooks rather
+        // than have one without the guard run git in its clone.
+        Some("sandbox-hook") => {
+            clone::guard_from(std::path::Path::new(args.get(2).map_or("", String::as_str)));
+            proc::stop_on_signals();
+            let state = args.get(3).map(String::as_str).unwrap_or("idle");
+            hook::run(state, args.get(4..).unwrap_or(&[]));
             return Ok(());
         }
         // Run by Claude Code as a session's status line (`hook::settings_json`). No signal

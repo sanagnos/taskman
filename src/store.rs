@@ -106,6 +106,13 @@ pub struct Project {
 }
 
 impl Project {
+    /// Whether its sessions start sandboxed. There's no setting for it yet, so none does; the
+    /// setting is saved as `sandboxed`, never as `sandbox`, which an earlier development build
+    /// used (`old_sandbox_state`).
+    pub fn sandboxed(&self) -> bool {
+        false
+    }
+
     /// Why a ticket can't be added to a project without a tracker.
     pub fn agents_only(&self) -> String {
         format!(
@@ -234,8 +241,8 @@ pub struct Ticket {
     pub fork: Option<Fork>,
     /// The id of the record of this ticket's sandboxed clone (`clone::Record`), which the ticket
     /// points at, never at a path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clone: Option<String>,
+    #[serde(default, rename = "clone", skip_serializing_if = "Option::is_none")]
+    pub clone_id: Option<String>,
     /// A fork whose CLI records its system prompt (Claude's `--system-prompt-snapshot`): its
     /// history carries the source's record, which every resume would send again in place of its
     /// own brief, so each of its starts turns recording off (`Cli::no_prompt_snapshot`).
@@ -462,15 +469,39 @@ impl Default for UiPrefs {
     }
 }
 
-/// The newest format of tickets.json and config.json this build reads: a file of a newer format is
-/// refused (`read_json`) rather than misread, and one with none is format 1. A new field doesn't
-/// raise it, since builds that don't know a field keep it (`Extra`); a change older builds would
-/// misread does. Format 2 is written only for a state that uses sandboxed sessions' clones
-/// (`Format::of`), which older builds must refuse rather than run a clone unsandboxed: every other
-/// state is still written in format 1, so the raise breaks only a downgrade after opting in.
-pub const FORMAT: u64 = 2;
+/// The newest format of tickets.json this build reads: a file of a newer format is refused
+/// (`read_json`) rather than misread, and one with none is format 1. A new field doesn't raise it,
+/// since builds that don't know a field keep it (`Extra`); a change older builds would misread
+/// does. Format 2 is written only for a state that uses sandboxed sessions (`Format::of`), which
+/// older builds must refuse rather than run a clone unsandboxed: every other state is still
+/// written in format 1, so the raise breaks only a downgrade after opting in.
+pub const TICKETS_FORMAT: u64 = 2;
 
-/// A saved file's `format`: what the state needs (`Format::of`) rather than what the file said,
+/// The same for config.json, which has a ceiling of its own: one file's raise lets this build read
+/// no newer form of the other.
+pub const CONFIG_FORMAT: u64 = 1;
+
+/// A file `read_json` reads: the newest format of it this build reads, and what else in its text
+/// it refuses before anything is read.
+pub trait Stored: serde::de::DeserializeOwned + Default {
+    const FORMAT: u64;
+    fn refused(_text: &str) -> Option<String> {
+        None
+    }
+}
+
+impl Stored for Saved {
+    const FORMAT: u64 = TICKETS_FORMAT;
+    fn refused(text: &str) -> Option<String> {
+        old_sandbox_state(text.as_bytes())
+    }
+}
+
+impl Stored for Config {
+    const FORMAT: u64 = CONFIG_FORMAT;
+}
+
+/// tickets.json's `format`: what the state needs (`Format::of`) rather than what the file said,
 /// as `read_json` has refused a newer one and an older one was read into this build's shape.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Format(u64);
@@ -482,9 +513,28 @@ impl Default for Format {
 }
 
 impl Format {
-    /// tickets.json's format for a state with `clones`: 2 while it has any, else 1.
-    pub fn of(clones: &[crate::clone::Record]) -> Format {
-        Format(if clones.is_empty() { 1 } else { 2 })
+    /// tickets.json's format for a state with `projects` and `clones`: 2 while any project's
+    /// sessions start sandboxed or any clone has a record, else 1.
+    pub fn of(projects: &[Project], clones: &[crate::clone::Record]) -> Format {
+        let sandboxed = projects.iter().any(Project::sandboxed);
+        Format(if sandboxed || !clones.is_empty() { 2 } else { 1 })
+    }
+}
+
+/// config.json's `format`, written as this build's `CONFIG_FORMAT` whatever the file said:
+/// `read_json` has refused a newer one, and an older one was read into this build's shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ConfigFormat;
+
+impl Serialize for ConfigFormat {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(CONFIG_FORMAT)
+    }
+}
+
+impl<'de> Deserialize<'de> for ConfigFormat {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        u64::deserialize(d).map(|_| ConfigFormat)
     }
 }
 
@@ -712,30 +762,58 @@ fn repo_hash(repo: &Path) -> String {
 pub fn load() -> Result<Saved, String> {
     let path = state_dir().join("tickets.json");
     let saved: Saved = read_json(&path)?;
-    if let Some(why) = old_sandbox_state(&saved) {
-        return Err(format!("couldn't read {}: {why}", tilde(&path)));
-    }
+    crate::clone::check_records(&saved.clones)
+        .map_err(|why| format!("couldn't read {}: {why}", tilde(&path)))?;
     Ok(saved)
 }
 
-/// Why a state is one a development build of sandboxed sessions wrote, in a shape this build
-/// doesn't read, if so: its clones in the tickets (`sandbox_clone`) or a list of closed ones
-/// (`clones_left`), which this build would drop and so lose track of.
-fn old_sandbox_state(saved: &Saved) -> Option<String> {
-    let old = saved.extra.contains_key("clones_left")
-        || saved.tickets.iter().any(|t| t.extra.contains_key("sandbox_clone"));
+/// What marks a state an earlier development build of sandboxed sessions wrote
+/// (`old_sandbox_state`).
+#[derive(Deserialize)]
+struct DevMarks {
+    #[serde(default)]
+    clones_left: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    tickets: Vec<DevTicket>,
+    #[serde(default)]
+    projects: Vec<DevProject>,
+}
+
+#[derive(Deserialize)]
+struct DevTicket {
+    #[serde(default)]
+    sandbox_clone: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct DevProject {
+    #[serde(default)]
+    sandbox: Option<serde::de::IgnoredAny>,
+}
+
+/// Why the saved state `text` is one a development build of sandboxed sessions wrote, in a shape
+/// this build doesn't read, if so: its clones in the tickets (`sandbox_clone`), a list of closed
+/// ones (`clones_left`), or a project's setting as it saved it (`sandbox`, where this build's is
+/// `sandboxed`). This build would drop them, losing track of the clones or starting a sandboxed
+/// project's sessions unsandboxed. Both readers of the state go by it: `read_json` and the git
+/// guard's (`clone::read_listed`).
+pub fn old_sandbox_state(text: &[u8]) -> Option<String> {
+    let marks: DevMarks = serde_json::from_slice(text).ok()?;
+    let old = marks.clones_left.is_some()
+        || marks.tickets.iter().any(|t| t.sandbox_clone.is_some())
+        || marks.projects.iter().any(|p| p.sandbox.is_some());
     old.then(|| {
-        "it holds sandboxed clones as an earlier development build saved them; close those \
-         tickets with that build first"
+        "it holds sandboxed sessions as an earlier development build saved them; close those \
+         tickets and turn the setting off with that build first"
             .to_string()
     })
 }
 
 /// Reads a saved file, or the default when there is none yet. Any other failure is an error and
 /// the file is left as it is: the first save would replace whatever couldn't be read, which may
-/// be every project and account, or state a newer taskman wrote. A file of a newer `FORMAT` is
-/// refused before anything else in it is read.
-pub fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+/// be every project and account, or state a newer taskman wrote. A file of a newer format than
+/// `T::FORMAT`, or one `T::refused`, is refused before anything else in it is read.
+pub fn read_json<T: Stored>(path: &Path) -> Result<T, String> {
     let left = "It was left as it is. If a newer taskman wrote it, run that one (taskman update installs the latest)";
     let aside = "otherwise fix the file, or move it aside to start without it.";
     let text = match std::fs::read_to_string(path) {
@@ -754,12 +832,16 @@ pub fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Resul
         .ok()
         .and_then(|v| v.get("format")?.as_u64());
     if let Some(n) = format
-        && n > FORMAT
+        && n > T::FORMAT
     {
         return Err(format!(
-            "couldn't read {}: it's in format {n}, and this taskman reads format {FORMAT} and older\n{left}.",
-            tilde(path)
+            "couldn't read {}: it's in format {n}, and this taskman reads format {} and older\n{left}.",
+            tilde(path),
+            T::FORMAT
         ));
+    }
+    if let Some(why) = T::refused(&text) {
+        return Err(format!("couldn't read {}: {why}", tilde(path)));
     }
     serde_json::from_str(&text)
         .map_err(|e| format!("couldn't read {}: {e}\n{left}; {aside}", tilde(path)))
@@ -1210,7 +1292,7 @@ pub fn account_labels(accounts: &[&Account]) -> Vec<String> {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Config {
     #[serde(default)]
-    pub format: Format,
+    pub format: ConfigFormat,
     #[serde(default)]
     pub accounts: Vec<Account>,
     /// Install new releases in the background; off only says one is out.
@@ -1284,7 +1366,7 @@ fn scrollback() -> usize {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            format: Format::default(),
+            format: ConfigFormat,
             accounts: Vec::new(),
             auto_update: true,
             prefix: crate::keys::Prefix::default(),
@@ -1457,7 +1539,7 @@ pub fn project_name(repo: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::Value;
 
@@ -1469,10 +1551,7 @@ mod tests {
     }
 
     /// Reads `json` as a saved file; returns the result and whether the file is still as written.
-    fn read<T: serde::de::DeserializeOwned + Default>(
-        name: &str,
-        json: &str,
-    ) -> (Result<T, String>, bool) {
+    fn read<T: Stored>(name: &str, json: &str) -> (Result<T, String>, bool) {
         let path = scratch(name).join("tickets.json");
         std::fs::write(&path, json).unwrap();
         let res = read_json(&path);
@@ -1575,7 +1654,7 @@ mod tests {
             r#"{"projects":[],"tickets":[{"key":"ENG-52","repo":"/src/acme","cwd":"/src/acme"}]}"#;
         let (saved, _) = read::<Saved>("format-plain", plain);
         let mut saved = saved.unwrap();
-        saved.format = Format::of(&saved.clones);
+        saved.format = Format::of(&saved.projects, &saved.clones);
         let text = serde_json::to_string(&saved).unwrap();
         assert!(text.starts_with(r#"{"format":1,"#), "{text}");
         assert!(!text.contains("clone"), "{text}");
@@ -1586,26 +1665,78 @@ mod tests {
         let (saved, _) = read::<Saved>("format-clones", &with);
         let mut saved = saved.unwrap();
         assert_eq!(saved.clones[0].stage, crate::clone::Stage::Ready);
-        assert_eq!(saved.tickets[0].clone.as_deref(), Some("0123456789abcdef"));
-        saved.format = Format::of(&saved.clones);
+        assert_eq!(saved.tickets[0].clone_id.as_deref(), Some("0123456789abcdef"));
+        saved.format = Format::of(&saved.projects, &saved.clones);
         let again = serde_json::to_value(&saved).unwrap();
         assert_eq!(again["format"], 2);
         assert_eq!(again["clones"][0], serde_json::from_str::<serde_json::Value>(record).unwrap());
     }
 
-    /// A state an earlier development build of sandboxed sessions wrote is refused, not read with
-    /// its clones dropped.
+    /// A state an earlier development build of sandboxed sessions wrote, with its clones in the
+    /// tickets, a list of closed ones and a project's setting as it saved them.
+    pub(crate) const OLD_DEV_STATE: &str = r#"{"format":2,"projects":[{"name":"acme","repo":"/a","sandbox":{"on":true,"write":["~/notes"]}}],"tickets":[{"key":"ENG-52","repo":"/a","cwd":"/b","sandbox_clone":"/b"}],"clones_left":["/c"]}"#;
+
+    /// A state an earlier development build of sandboxed sessions wrote is refused by
+    /// `store::load`, not read with its clones or setting dropped, for each of its marks alone.
     #[test]
     fn refuses_an_old_development_sandbox_state() {
-        let mut saved: Saved = serde_json::from_str(
-            r#"{"format":2,"tickets":[{"key":"ENG-52","repo":"/a","cwd":"/b","sandbox_clone":"/b"}]}"#,
-        )
-        .unwrap();
-        assert!(old_sandbox_state(&saved).unwrap().contains("earlier development build"));
-        saved.tickets.clear();
-        assert_eq!(old_sandbox_state(&saved), None);
-        saved.extra.insert("clones_left".into(), serde_json::json!(["/b"]));
-        assert!(old_sandbox_state(&saved).is_some());
+        let path = state_dir().join("tickets.json");
+        std::fs::create_dir_all(state_dir()).unwrap();
+        let mut whole: Value = serde_json::from_str(OLD_DEV_STATE).unwrap();
+        std::fs::write(&path, OLD_DEV_STATE).unwrap();
+        assert!(load().unwrap_err().contains("earlier development build"));
+        let marks = [
+            |v: &mut Value| drop(v["projects"][0].as_object_mut().unwrap().remove("sandbox")),
+            |v: &mut Value| drop(v["tickets"][0].as_object_mut().unwrap().remove("sandbox_clone")),
+            |v: &mut Value| drop(v.as_object_mut().unwrap().remove("clones_left")),
+        ];
+        for (n, mark) in marks.iter().enumerate() {
+            // Only this mark left.
+            let mut one = whole.clone();
+            for (m, other) in marks.iter().enumerate() {
+                if m != n {
+                    other(&mut one);
+                }
+            }
+            std::fs::write(&path, one.to_string()).unwrap();
+            assert!(load().unwrap_err().contains("development build"), "{one}");
+            mark(&mut whole);
+        }
+        // Without any, it's read.
+        std::fs::write(&path, whole.to_string()).unwrap();
+        assert!(load().is_ok(), "{whole}");
+    }
+
+    /// Records that aren't as taskman writes them are refused as the state is read.
+    #[test]
+    fn refuses_records_it_didnt_write() {
+        let path = state_dir().join("tickets.json");
+        std::fs::create_dir_all(state_dir()).unwrap();
+        let record = r#"{"id":"../x","owner":{"repo":"/src/acme","key":"ENG-52"},"path":"/c/ENG-52","real":"/c/ENG-52","token":"fedcba9876543210","branch":"eng-52","default":"main","stage":"ready"}"#;
+        std::fs::write(&path, format!(r#"{{"format":2,"clones":[{record}]}}"#)).unwrap();
+        assert!(load().unwrap_err().contains("id or token"));
+    }
+
+    /// config.json has a ceiling of its own: a format 2 there is refused while tickets.json's
+    /// is read, and config.json is written in its own format whatever the file said.
+    #[test]
+    fn config_and_tickets_have_ceilings_of_their_own() {
+        let (config, kept) = read::<Config>("config-format", r#"{"format": 2}"#);
+        assert!(config.unwrap_err().contains("format 2"));
+        assert!(kept);
+        let (saved, _) = read::<Saved>("tickets-format", r#"{"format": 2}"#);
+        assert!(saved.is_ok());
+        let (config, _) = read::<Config>("config-format-0", r#"{"format": 0}"#);
+        let text = serde_json::to_string(&config.unwrap()).unwrap();
+        assert!(text.starts_with(r#"{"format":1,"#), "{text}");
+    }
+
+    /// A state is written in format 2 while a project's sessions start sandboxed, too.
+    #[test]
+    fn a_sandboxed_project_raises_the_format() {
+        assert_eq!(Format::of(&[], &[]), Format(1));
+        let r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        assert_eq!(Format::of(&[], &[r]), Format(2));
     }
 
     /// tickets.json and config.json with a field this build doesn't know in each struct, as a

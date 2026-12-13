@@ -241,7 +241,8 @@ fn request(id: &str, req: &serde_json::Value) {
 }
 
 fn reply(id: &str) -> Vec<add::Line> {
-    store::read_json(&store::state_dir().join("inbox").join(format!("{id}.reply.json"))).unwrap()
+    let path = store::state_dir().join("inbox").join(format!("{id}.reply.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
 // ---- forms ---------------------------------------------------------------------------------

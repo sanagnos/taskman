@@ -281,6 +281,7 @@ fn add(repo: &Path, args: &[&str]) -> std::io::Result<Output> {
 /// Removes a worktree whose `git worktree add` never finished, so it can be made again. Its
 /// checkout never finished, so it holds no work; git keeps it locked, so it takes two `--force`s.
 fn remove_unfinished(repo: &Path, folder: &Path) -> Result<(), String> {
+    crate::clone::clear_of(folder)?;
     let f = folder.to_string_lossy();
     let removed = git::command(repo)
         .and_then(|mut git| changing(git.args(["worktree", "remove", "--force", "--force", &f])));
@@ -702,6 +703,7 @@ pub fn remove(
     if now.head != check.head || now.branch != check.branch {
         return Err("its branch moved after the check".into());
     }
+    crate::clone::clear_of(&check.path)?;
     let f = check.path.to_string_lossy();
     // git's own refusal runs `git status` with the repository's settings, so it's told to look for
     // untracked files too (see `STATUS`); the check above already did, this is the last guard.
@@ -1310,6 +1312,27 @@ mod tests {
             )
         );
         assert!(!folder.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A worktree that holds a sandboxed session's clone isn't removed, nor one that's half
+    /// made: `--force` would delete the clone with it.
+    #[test]
+    fn removes_no_worktree_holding_a_clone() {
+        let (root, repo) = scratch_repo("holds-clone");
+        let lock = hold(&root);
+        let made = create(&repo, &root.join("acme-ENG-1"), "ENG-1", None, false).unwrap().path;
+        let check = removal_check(&repo, &made, None).unwrap().unwrap();
+        let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        (r.path, r.real) =
+            (made.join("clone"), std::fs::canonicalize(&made).unwrap().join("clone"));
+        crate::clone::hand_over(&[r]);
+        let e = remove(&repo, &check, None, &lock).unwrap_err();
+        assert!(e.contains("clone"), "{e}");
+        assert!(made.is_dir());
+        assert!(remove_unfinished(&repo, &made).unwrap_err().contains("clone"));
+        crate::clone::hand_over(&[]);
+        assert!(remove(&repo, &check, None, &lock).is_ok());
         let _ = std::fs::remove_dir_all(root);
     }
 

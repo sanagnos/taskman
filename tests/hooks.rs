@@ -385,6 +385,17 @@ fn a_turns_end_records_the_tasks_its_cli_still_runs() {
 /// The real command with its real limits, started and given a Stop in the session at `repo`, whose
 /// turn began at `head`, with `git` first on PATH. Returns it and its status file.
 fn start_stop(dir: &Path, repo: &Path, head: &str, git: &str) -> (std::process::Child, PathBuf) {
+    start_hook(dir, repo, head, git, &["hook", "done"])
+}
+
+/// [`start_stop`], with `words` for taskman's command line.
+fn start_hook(
+    dir: &Path,
+    repo: &Path,
+    head: &str,
+    git: &str,
+    words: &[&str],
+) -> (std::process::Child, PathBuf) {
     use std::io::Write as _;
     use std::process::Stdio;
     let bin = dir.join("git-stub");
@@ -398,7 +409,7 @@ fn start_stop(dir: &Path, repo: &Path, head: &str, git: &str) -> (std::process::
     std::fs::write(status.with_extension("turn.jsonl"), begun).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let mut child = taskman(dir)
-        .args(["hook", "done"])
+        .args(words)
         .env("TASKMAN_STATUS_FILE", &status)
         .env("TASKMAN_CWD", repo)
         .env("PATH", path)
@@ -418,6 +429,35 @@ fn stop_with_git(dir: &Path, repo: &Path, head: &str, git: &str) -> (String, Dur
     assert!(child.wait().unwrap().success());
     let took = started.elapsed();
     (std::fs::read_to_string(status.with_extension("events.jsonl")).unwrap(), took)
+}
+
+/// A sandbox-off session's hook reads nothing of the sandbox's: with a tickets.json it can't read,
+/// its git still runs, as it did before there were sandboxed sessions. A sandboxed session's hook
+/// goes by the state folder its command line names, never the environment's: its git runs only
+/// once that's read.
+#[test]
+fn only_a_sandboxed_hook_goes_by_the_saved_clones() {
+    let dir = scratch_dir("hook-guard");
+    let state = dir.join("state/taskman");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("tickets.json"), "not json").unwrap();
+    let ran = dir.join("git.ran");
+    let git = format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", ran.display());
+    let run = |words: &[&str]| {
+        let _ = std::fs::remove_file(&ran);
+        let (mut child, _) = start_hook(&dir, &dir, "abc", &git, words);
+        assert!(child.wait().unwrap().success());
+        ran.exists()
+    };
+    assert!(run(&["hook", "done"]), "a sandbox-off hook's git didn't run");
+    let folder = state.to_str().unwrap();
+    assert!(!run(&["sandbox-hook", folder, "done"]), "a sandboxed hook ran git unguarded");
+    // One that's elsewhere, as the environment might say, isn't read: there's none there.
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    assert!(!run(&["sandbox-hook", elsewhere.to_str().unwrap(), "done"]));
+    std::fs::write(state.join("tickets.json"), "{}").unwrap();
+    assert!(run(&["sandbox-hook", folder, "done"]), "a sandboxed hook's git didn't run");
 }
 
 /// A hook the CLI ends with SIGTERM, as Claude Code does one past its limit, stops the git it was

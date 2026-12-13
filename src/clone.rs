@@ -16,8 +16,8 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-#[cfg(not(test))]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// The file in a clone's `.git` that holds its record's token: made by taskman right after the
 /// folder, before anything is cloned into it.
@@ -72,10 +72,14 @@ pub struct Owner {
     pub extra: crate::store::Extra,
 }
 
-/// What tells a clone's folder from any other at the same path: its device and inode, and its
-/// birth time where the file system gives one (`statx`), which a new folder on a reused inode
-/// doesn't share.
+/// What tells a clone's folder from any other at the same path (`same`): its inode and its birth
+/// time where the file system gives one (`statx`), which a new folder on a reused inode doesn't
+/// share; its device only where there's no birth time. A device number isn't kept across a
+/// reboot on every file system (btrfs, device-mapper, NFS), and isn't needed: the folder is only
+/// ever looked for at its record's path, through a parent taskman resolved, and nothing is deleted
+/// there without the token too. Unknown fields are refused rather than dropped.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Identity {
     pub dev: u64,
     pub ino: u64,
@@ -83,7 +87,9 @@ pub struct Identity {
     pub birth: Option<(i64, u32)>,
 }
 
-/// Where a record is in its life (docs/design.md, "Sandboxed sessions' clones").
+/// Where a record is in its life (docs/design.md, "Sandboxed sessions' clones"). A stage an older
+/// build doesn't know makes it refuse the whole state, so a new one needs a new
+/// `store::TICKETS_FORMAT`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Stage {
@@ -177,46 +183,99 @@ fn overlap(a: &Path, b: &Path) -> bool {
 /// Why a clone can't go at `path` (resolved: `real`), if so:
 /// - another record has the path, one around it or one inside it, as written or resolved, or
 ///   something is at it already;
-/// - it's at or inside a project's folder or git folder, or one is inside it;
+/// - it's at, in or around a project's folder or its git folders (`git::project_git_folders`:
+///   a `.git` file's folder and common folder too), or a ticket's worktree (`worktrees`);
+/// - it's at, in or around a folder the CLIs or taskman keep their own settings in
+///   (`private_folders`), which every session, sandboxed or not, would read;
 /// - it's on a Windows drive (`drives`);
 /// - a folder on the way to it is one someone else could change (`safe_path`).
 ///
-/// Checked when the record is made and again before its folder is.
+/// Checked when the record is made and again before its folder is, on a worker: it resolves
+/// every project's folders, any of which may be on a mount that hangs.
 pub fn check_path(
     path: &Path,
     real: &Path,
     records: &[Record],
     projects: &[PathBuf],
+    worktrees: &[PathBuf],
     drives: &[PathBuf],
 ) -> Result<(), String> {
-    check_path_with(path, real, records, projects, drives, safe_path)
+    let near = Near { projects, worktrees, private: &private_folders() };
+    check_path_with(path, real, records, &near, drives, safe_path)
+}
+
+/// The folders a clone must stay apart from, besides other clones (`check_path`).
+struct Near<'a> {
+    projects: &'a [PathBuf],
+    worktrees: &'a [PathBuf],
+    private: &'a [PathBuf],
+}
+
+/// The folders where Claude Code, Codex and taskman keep their settings, skills and state.
+fn private_folders() -> Vec<PathBuf> {
+    use crate::store::Cli;
+    let home = crate::store::home();
+    let mut folders = vec![
+        home.join(".claude"),
+        home.join(".codex"),
+        Cli::Claude.home(),
+        Cli::Codex.home(),
+        crate::store::state_dir(),
+    ];
+    folders.extend(crate::store::config_path().parent().map(Path::to_path_buf));
+    folders
 }
 
 fn check_path_with(
     path: &Path,
     real: &Path,
     records: &[Record],
-    projects: &[PathBuf],
+    near: &Near,
     drives: &[PathBuf],
     safe: impl Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let shown = crate::untrusted::path(path);
+    let apart = |folders: &[PathBuf]| !folders.iter().any(|f| overlap(f, path) || overlap(f, real));
+    let with_real = |p: &Path| {
+        let mut forms = vec![p.to_path_buf()];
+        forms.extend(std::fs::canonicalize(p).ok());
+        forms
+    };
     for r in records {
-        if [&r.path, &r.real].iter().any(|p| overlap(p, path) || overlap(p, real)) {
+        if !apart(&[r.path.clone(), r.real.clone()]) {
             return Err(format!(
                 "{shown} is taken: another sandboxed ticket's clone is at {}",
                 crate::untrusted::path(&r.path)
             ));
         }
     }
-    for repo in projects {
-        let mut folders = vec![repo.clone(), repo.join(".git")];
-        folders.extend(std::fs::canonicalize(repo).ok());
-        folders.extend(std::fs::canonicalize(repo.join(".git")).ok());
-        if folders.iter().any(|f| overlap(f, path) || overlap(f, real)) {
+    for repo in near.projects {
+        let mut folders = with_real(repo);
+        folders.extend(with_real(&repo.join(".git")));
+        for git in crate::git::project_git_folders(repo) {
+            folders.extend(with_real(&git));
+        }
+        if !apart(&folders) {
             return Err(format!(
                 "{shown} can't hold a clone: it's at, in or around the project at {}",
                 crate::untrusted::path(repo)
+            ));
+        }
+    }
+    for wt in near.worktrees {
+        if !apart(&with_real(wt)) {
+            return Err(format!(
+                "{shown} can't hold a clone: it's at, in or around the worktree at {}",
+                crate::untrusted::path(wt)
+            ));
+        }
+    }
+    for own in near.private {
+        if !apart(&with_real(own)) {
+            return Err(format!(
+                "{shown} can't hold a clone: it's at, in or around {}, whose settings every \
+                 session reads",
+                crate::untrusted::path(own)
             ));
         }
     }
@@ -230,6 +289,25 @@ fn check_path_with(
     }
     let parent = real.parent().ok_or_else(|| format!("{shown} has no parent folder"))?;
     safe(parent)
+}
+
+/// Why the records read from a saved state can't be taken as they are, if so: an id or token
+/// that isn't 16 lowercase hex digits (an id names refs and a folder), a path that isn't a full
+/// one, or two records with one id.
+pub fn check_records(records: &[Record]) -> Result<(), String> {
+    let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    for (n, r) in records.iter().enumerate() {
+        if !hex(&r.id) || !hex(&r.token) {
+            return Err("a sandboxed clone's id or token in it isn't one taskman makes".into());
+        }
+        if ![&r.path, &r.real, &r.owner.repo].iter().all(|p| p.is_absolute()) {
+            return Err("a sandboxed clone's path in it isn't a full path".into());
+        }
+        if records[..n].iter().any(|o| o.id == r.id) {
+            return Err("two sandboxed clones in it have the same id".into());
+        }
+    }
+    Ok(())
 }
 
 /// Why folder `p` (resolved), or one on the way to it from `/`, could be changed by someone else,
@@ -274,8 +352,9 @@ fn unsafe_folder(dir: bool, uid: u32, mode: u32, me: u32) -> Option<&'static str
 pub enum Found {
     /// Nothing.
     Absent,
-    /// A folder whose identity is the record's; `token`: its `.git` holds the record's token.
-    Ours { token: bool },
+    /// A folder whose identity is the record's; `token`: its `.git` holds the record's token;
+    /// `sealed`: it's closed off already (mode 000), which keeps its `.git` from being looked in.
+    Ours { token: bool, sealed: bool },
     /// Something whose identity isn't the record's, or a record with none saved found something.
     Other,
     /// It couldn't be looked at (a drive gone, a time limit).
@@ -294,8 +373,13 @@ pub struct Seen {
 pub enum Action {
     /// Nothing: it's as it should be.
     Keep,
-    /// Drop the record.
+    /// Drop the record. Its branch and `set` ref go only under the branch's rule: both still
+    /// where they were made (the step that made them undoes them so); otherwise they're kept, and
+    /// the drop says so.
     Drop,
+    /// Keep the record as it is, for nothing but this: what's at its path can't be told for its
+    /// own, so nothing there is deleted, and the user is told why (`not_ours`).
+    Leave(String),
     /// Back to Reserved, with a fresh token, to be made again; `why` when something was left.
     Retry { why: Option<String> },
     /// Delete the folder (its identity checked again as it's done), then retry or drop.
@@ -316,7 +400,9 @@ pub enum Action {
 
 /// What recovery does with each record, from what's saved and what's at its path: `owned`, its
 /// ticket is listed and points at it; `seen`, what `observe` found. Pure, so every way through it
-/// is tested.
+/// is tested. A Ready record is kept whatever is at its path: the check before each start
+/// (preflight) looks at its folder's identity, so a session never starts in one that isn't the
+/// record's.
 pub fn recover(record: &Record, owned: bool, seen: &Seen) -> Action {
     let unknown = |f: &Found| match f {
         Found::Unknown(why) => Some(why.clone()),
@@ -333,16 +419,10 @@ pub fn recover(record: &Record, owned: bool, seen: &Seen) -> Action {
             match (&seen.at_path, record.identity.is_some()) {
                 (Found::Absent, _) if then_drop => Action::Drop,
                 (Found::Absent, _) => Action::Retry { why: None },
-                (Found::Ours { token: true }, true) => Action::Delete { then_drop },
+                (Found::Ours { token: true, .. }, true) => Action::Delete { then_drop },
                 (_, false) => Action::Tidy { then_drop },
-                _ if then_drop => Action::Drop,
-                _ => Action::Retry {
-                    why: Some(format!(
-                        "a folder is at {} that taskman can't tell is its own; move it, and \
-                         press Enter to try again",
-                        crate::untrusted::path(&record.path)
-                    )),
-                },
+                _ if then_drop => Action::Leave(not_ours(record, false)),
+                _ => Action::Retry { why: Some(not_ours(record, true)) },
             }
         }
         Stage::Ready if owned => Action::Keep,
@@ -353,8 +433,8 @@ pub fn recover(record: &Record, owned: bool, seen: &Seen) -> Action {
             }
             match (&seen.removing, &seen.at_path) {
                 (Found::Ours { .. }, _) => Action::FinishRemoving,
-                (_, Found::Ours { token }) => Action::Kept {
-                    seal: sealable(record, *token),
+                (_, Found::Ours { token, sealed }) => Action::Kept {
+                    seal: sealable(record, *token, *sealed),
                     why: "taskman stopped while closing it; check it again or delete it".into(),
                 },
                 (_, Found::Other) => Action::Kept {
@@ -373,18 +453,30 @@ pub fn recover(record: &Record, owned: bool, seen: &Seen) -> Action {
         }
         Stage::Kept if record.sealed => Action::Keep,
         Stage::Kept => match &seen.at_path {
-            Found::Ours { token } if sealable(record, *token) => Action::Seal,
+            Found::Ours { token, sealed } if sealable(record, *token, *sealed) => Action::Seal,
             Found::Unknown(why) => Action::Wait(why.clone()),
             _ => Action::Keep,
         },
     }
 }
 
-/// Whether a folder found with the record's (dev, ino) is surely its own, to close off: with a
+/// Whether a folder found with the record's identity is surely its own, to close off: with a
 /// birth time saved, that matched too; without one, only when its token is still there, so a
-/// folder the user made later on a reused inode is never closed off.
-fn sealable(record: &Record, token: bool) -> bool {
-    record.identity.is_some_and(|i| i.birth.is_some()) || token
+/// folder the user made later on a reused inode is never closed off. One closed off already is
+/// counted too, whose token can't be read: closing it off again changes nothing.
+fn sealable(record: &Record, token: bool, sealed: bool) -> bool {
+    record.identity.is_some_and(|i| i.birth.is_some()) || token || sealed
+}
+
+/// What's said of a folder at `record`'s path that isn't the one taskman made there, which is
+/// left as it is; `retry`: Enter makes the clone again once it's moved.
+pub fn not_ours(record: &Record, retry: bool) -> String {
+    let then =
+        if retry { "press Enter to try again" } else { "taskman forgets it at its next start" };
+    format!(
+        "a folder is at {} that taskman can't tell is its own; move it, and {then}",
+        crate::untrusted::path(&record.path)
+    )
 }
 
 /// What's at `record`'s path and its removal name, looked at without following a link: each a
@@ -397,8 +489,11 @@ pub fn observe(record: &Record) -> Seen {
     };
     let dir = match open_dir(None, parent.as_os_str()) {
         Ok(d) => d,
+        // Maybe a drive that isn't mounted: what's on it can't be told.
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Seen { at_path: Found::Absent, removing: Found::Absent };
+            let why =
+                Found::Unknown(format!("{} isn't there; is its drive mounted?", untrusted(parent)));
+            return Seen { at_path: why.clone(), removing: why };
         }
         Err(e) => {
             let why = Found::Unknown(format!("couldn't look in {}: {e}", untrusted(parent)));
@@ -416,9 +511,10 @@ pub fn observe(record: &Record) -> Seen {
         }
         Err(e) => Found::Unknown(format!("couldn't look at {}: {e}", untrusted(&record.path))),
         Ok(folder) => match (record.identity, identity(&folder)) {
-            (Some(saved), Ok(now)) if same(&saved, &now) => {
-                Found::Ours { token: holds_token(&folder, &record.token) }
-            }
+            (Some(saved), Ok(now)) if same(&saved, &now) => Found::Ours {
+                token: holds_token(&folder, &record.token),
+                sealed: closed_off(&folder),
+            },
             (_, Err(e)) => {
                 Found::Unknown(format!("couldn't look at {}: {e}", untrusted(&record.path)))
             }
@@ -432,12 +528,21 @@ fn untrusted(p: &Path) -> String {
     crate::untrusted::path(p)
 }
 
-/// Whether `now` is the identity `saved`: the same (dev, ino), and the same birth time when one
-/// was saved.
+/// Whether `now` is the identity `saved` (`Identity`): the same inode, and the same birth time
+/// when one was saved, or else the same device.
 fn same(saved: &Identity, now: &Identity) -> bool {
-    saved.dev == now.dev
-        && saved.ino == now.ino
-        && (saved.birth.is_none() || saved.birth == now.birth)
+    saved.ino == now.ino
+        && match saved.birth {
+            Some(birth) => now.birth == Some(birth),
+            None => saved.dev == now.dev,
+        }
+}
+
+/// Whether the open folder `fd` is closed off: no permission at all.
+fn closed_off(fd: &OwnedFd) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(file) = fd.try_clone().map(std::fs::File::from) else { return false };
+    file.metadata().is_ok_and(|m| m.permissions().mode() & 0o7777 == 0)
 }
 
 /// Whether the folder `folder`'s `.git` holds `token` in `TOKEN_FILE`, each opened without
@@ -503,91 +608,234 @@ fn birth(_fd: &OwnedFd) -> Option<(i64, u32)> {
     None
 }
 
-/// Where the guard gets the records from (`allowed`).
-enum Guard {
-    /// Not yet read: the first call reads `tickets.json`.
+/// The records' paths, as written and resolved, the guard compares with: shared, so a check runs
+/// on a copy of its own while the TUI hands over the next.
+type Paths = Arc<[(PathBuf, PathBuf)]>;
+
+/// Where the guard gets the records from (`Guard::allowed`).
+enum Source {
+    /// Not yet read: a command of taskman's other than the TUI and its hooks, whose first call
+    /// reads `tickets.json` from the state folder, none there being none.
     Unread,
-    /// What the TUI handed over after its last save.
-    Given(Vec<(PathBuf, PathBuf)>),
-    /// As `tickets.json` was read once, or why it couldn't be.
-    Read(Result<Vec<(PathBuf, PathBuf)>, String>),
-    /// None: a sandbox-off session's hook, which never runs in a record's folder.
+    /// What the TUI handed over after its last save, or a hook read from the file its command line
+    /// named; or why that couldn't be read, which refuses every call.
+    Given(Result<Paths, String>),
+    /// None: a sandbox-off session's hook, which never runs in a record's folder and reads
+    /// nothing it didn't before.
     Off,
 }
 
-#[cfg(not(test))]
-static GUARD: Mutex<Guard> = Mutex::new(Guard::Unread);
+/// How long the guard waits for a path to be resolved before it refuses the call: a folder on a
+/// mount that hangs can't hold up whoever asked, the UI thread among them, for longer.
+const RESOLVE_LIMIT: Duration = Duration::from_secs(2);
 
-/// The guard's records, read or given: the process's, or in a test, its thread's own, so one
-/// test's saved state never decides another's git.
-fn with_guard<T>(f: impl FnOnce(&mut Guard) -> T) -> T {
-    #[cfg(not(test))]
-    return f(&mut GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    #[cfg(test)]
-    return GUARD.with(|g| f(&mut g.borrow_mut()));
+/// What resolving a path came to (`resolve`).
+#[derive(Debug, PartialEq)]
+pub enum Resolved {
+    To(PathBuf),
+    /// Nothing there to resolve: only the path as written is compared.
+    Not,
+    /// It didn't answer in time.
+    Hung,
 }
+
+/// The guard on taskman's own git calls (`allowed`): one for the process, and one for each test's
+/// thread, so one test's records never decide another's git.
+pub struct Guard {
+    source: Mutex<Source>,
+}
+
+impl Guard {
+    pub const fn new() -> Guard {
+        Guard { source: Mutex::new(Source::Unread) }
+    }
+
+    fn set(&self, source: Source) {
+        *self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = source;
+    }
+
+    /// The records' paths as the guard has them now, read first if they haven't been: None when
+    /// it's off. The lock is held only to copy out the shared list, never while a file is read or
+    /// a path resolved.
+    fn paths(&self) -> Result<Option<Paths>, String> {
+        let lock = || self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*lock() {
+            Source::Off => return Ok(None),
+            Source::Given(given) => return given.clone().map(Some),
+            Source::Unread => {}
+        }
+        let read = read_listed(&crate::store::state_dir().join("tickets.json"), true);
+        let mut source = lock();
+        if matches!(*source, Source::Unread) {
+            *source = Source::Given(read);
+        }
+        match &*source {
+            Source::Off | Source::Unread => Ok(None),
+            Source::Given(given) => given.clone().map(Some),
+        }
+    }
+
+    /// `allowed` for this guard, resolving paths with `resolve`.
+    pub fn allowed_with(
+        &self,
+        repo: &Path,
+        dir: &Path,
+        resolve: impl Fn(&Path) -> Resolved,
+    ) -> io::Result<()> {
+        let paths = self.paths().map_err(|why| {
+            refused(format!(
+                "taskman couldn't read its saved state to tell which folders are sandboxed \
+                 sessions' own ({why}), so it runs no git until it can"
+            ))
+        })?;
+        let Some(paths) = paths.filter(|p| !p.is_empty()) else { return Ok(()) };
+        let shown = |at: &Path| {
+            refused(format!(
+                "git isn't run in {}: it's a sandboxed session's own clone",
+                crate::untrusted::path(at)
+            ))
+        };
+        let asked: &[&Path] = if repo == dir { &[repo] } else { &[repo, dir] };
+        // As written first, which needs no look at the disk.
+        for p in asked {
+            if let Some(at) = inside(&paths, p) {
+                return Err(shown(at));
+            }
+        }
+        for p in asked {
+            match resolve(p) {
+                Resolved::To(real) => {
+                    if let Some(at) = inside(&paths, &real) {
+                        return Err(shown(at));
+                    }
+                }
+                Resolved::Not => {}
+                Resolved::Hung => {
+                    return Err(refused(format!(
+                        "taskman couldn't tell in time whether {} is a sandboxed session's own \
+                         clone, so it doesn't run git there; is its drive responding?",
+                        crate::untrusted::path(p)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Why nothing may remove `folder`, if so: it holds a record's folder or is inside one, as
+    /// written or resolved.
+    fn clear_of(&self, folder: &Path, resolve: impl Fn(&Path) -> Resolved) -> Result<(), String> {
+        let Some(paths) = self.paths()?.filter(|p| !p.is_empty()) else { return Ok(()) };
+        let near = |p: &Path| {
+            paths.iter().find(|(path, real)| overlap(path, p) || overlap(real, p)).map(|(a, _)| a)
+        };
+        let shown = crate::untrusted::path(folder);
+        let held = |at: &Path| {
+            format!(
+                "{shown} isn't removed: a sandboxed session's own clone is at {}",
+                crate::untrusted::path(at)
+            )
+        };
+        if let Some(at) = near(folder) {
+            return Err(held(at));
+        }
+        match resolve(folder) {
+            Resolved::To(real) => near(&real).map_or(Ok(()), |at| Err(held(at))),
+            Resolved::Not => Ok(()),
+            Resolved::Hung => Err(format!(
+                "{shown} isn't removed: taskman couldn't tell in time whether a sandboxed \
+                 session's clone is in it"
+            )),
+        }
+    }
+}
+
+/// The record whose folder holds `p`, as written or resolved, if one does.
+fn inside<'a>(paths: &'a [(PathBuf, PathBuf)], p: &Path) -> Option<&'a Path> {
+    paths.iter().find(|(path, real)| p.starts_with(path) || p.starts_with(real)).map(|(a, _)| &**a)
+}
+
+/// `p` resolved, by a thread of its own that's given up on after `RESOLVE_LIMIT`: a resolve on a
+/// mount that hangs is left to finish, or not, on its own.
+pub fn resolve(p: &Path) -> Resolved {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned = p.to_path_buf();
+    let started = std::thread::Builder::new().name("taskman-resolve".into()).spawn(move || {
+        let _ = tx.send(std::fs::canonicalize(&owned));
+    });
+    if started.is_err() {
+        return Resolved::Hung;
+    }
+    match rx.recv_timeout(RESOLVE_LIMIT) {
+        Ok(Ok(real)) => Resolved::To(real),
+        Ok(Err(_)) => Resolved::Not,
+        Err(_) => Resolved::Hung,
+    }
+}
+
+#[cfg(not(test))]
+static GUARD: Guard = Guard::new();
 
 #[cfg(test)]
 thread_local! {
-    static GUARD: std::cell::RefCell<Guard> = const { std::cell::RefCell::new(Guard::Unread) };
+    static GUARD: Guard = const { Guard::new() };
+}
+
+/// The process's guard, or in a test its thread's own.
+fn with_guard<T>(f: impl FnOnce(&Guard) -> T) -> T {
+    #[cfg(not(test))]
+    return f(&GUARD);
+    #[cfg(test)]
+    return GUARD.with(f);
 }
 
 /// Hands the guard the records as just saved: the TUI's, after each save that worked.
 pub fn hand_over(records: &[Record]) {
-    let listed = records.iter().map(|r| (r.path.clone(), r.real.clone())).collect();
-    with_guard(|g| *g = Guard::Given(listed));
+    let paths: Paths = records.iter().map(|r| (r.path.clone(), r.real.clone())).collect();
+    with_guard(|g| g.set(Source::Given(Ok(paths))));
 }
 
 /// Turns the guard off, for a sandbox-off session's hook: its session never starts at or inside a
 /// record's folder, and it reads nothing it didn't before.
 pub fn guard_off() {
-    with_guard(|g| *g = Guard::Off);
+    with_guard(|g| g.set(Source::Off));
+}
+
+/// Has the guard go by the records in the state folder `state`, for a sandboxed session's hook,
+/// whose command line names the folder (the TUI's own, fixed at the session's start, never one
+/// the environment says): a file that isn't there, or can't be read, refuses every call.
+pub fn guard_from(state: &Path) {
+    let read = if state.is_absolute() {
+        read_listed(&state.join("tickets.json"), false)
+    } else {
+        Err("the state folder it was given isn't a full path".into())
+    };
+    with_guard(|g| g.set(Source::Given(read)));
 }
 
 /// Whether git of taskman's may run with `repo` as the project and `dir` as its folder: never at
 /// or under a clone's folder (`Record::holds`), as written or resolved. The clone's `.git` is the
 /// session's, so git run there on the host would run its configuration and hooks. `git::command_in`
-/// asks it for every call. Outside the TUI the records are read from `tickets.json` once per
-/// process; a file that can't be read refuses every call, as any folder could be one it lists.
+/// asks it for every call. With no records it does nothing more. Only `repo` and `dir` are looked
+/// at, never the arguments: a fetch from a clone must go through the jail (`jail::upload_pack`),
+/// never `git fetch <clone>`, which would run `git-upload-pack` on the host in the clone's
+/// repository.
 pub fn allowed(repo: &Path, dir: &Path) -> io::Result<()> {
-    with_guard(|g| {
-        if matches!(*g, Guard::Unread) {
-            *g = Guard::Read(read_listed(&crate::store::state_dir().join("tickets.json")));
-        }
-        check(g, repo, dir)
-    })
+    with_guard(|g| g.allowed_with(repo, dir, resolve))
 }
 
-fn check(g: &Guard, repo: &Path, dir: &Path) -> io::Result<()> {
-    let listed = match g {
-        Guard::Given(l) | Guard::Read(Ok(l)) => l,
-        Guard::Read(Err(why)) => {
-            return Err(refused(format!(
-                "taskman couldn't read its saved state to tell which folders are sandboxed sessions' \
-             own ({why}), so it runs no git until it can"
-            )));
-        }
-        Guard::Off | Guard::Unread => return Ok(()),
-    };
-    for p in [repo, dir] {
-        let real = std::fs::canonicalize(p).ok();
-        let inside =
-            |at: &Path| p.starts_with(at) || real.as_ref().is_some_and(|r| r.starts_with(at));
-        if let Some((at, _)) = listed.iter().find(|(path, real)| inside(path) || inside(real)) {
-            return Err(refused(format!(
-                "git isn't run in {}: it's a sandboxed session's own clone",
-                crate::untrusted::path(at)
-            )));
-        }
-    }
-    Ok(())
+/// Why nothing of taskman's may remove `folder` (a worktree's), if so: it holds a sandboxed
+/// session's clone or is inside one, and `git worktree remove --force` would delete it whatever
+/// it holds.
+pub fn clear_of(folder: &Path) -> Result<(), String> {
+    with_guard(|g| g.clear_of(folder, resolve))
 }
 
 fn refused(why: String) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, why)
 }
 
-/// What `allowed` needs of `tickets.json`, and nothing else.
+/// What the guard needs of `tickets.json`, and nothing else.
 #[derive(Deserialize)]
 struct Listed {
     #[serde(default)]
@@ -603,18 +851,27 @@ struct ListedRecord {
 }
 
 /// The records' paths, as written and resolved, in the file at `path`: none when there's no file
-/// yet. Err when it can't be read or parsed, or is in a newer format than this build reads.
-fn read_listed(path: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+/// and `missing_ok`. Err when it can't be read or parsed, is in a newer format than this build
+/// reads, is a state an earlier development build wrote (`store::old_sandbox_state`, as
+/// `store::load` refuses it), or names a path that isn't a full one.
+fn read_listed(path: &Path, missing_ok: bool) -> Result<Paths, String> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && missing_ok => return Ok(Arc::new([])),
         Err(e) => return Err(e.to_string()),
     };
     let listed: Listed = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let ceiling = crate::store::TICKETS_FORMAT;
     if let Some(n) = listed.format
-        && n > crate::store::FORMAT
+        && n > ceiling
     {
         return Err(format!("it's in format {n}, newer than this taskman reads"));
+    }
+    if let Some(why) = crate::store::old_sandbox_state(&bytes) {
+        return Err(why);
+    }
+    if listed.clones.iter().any(|r| !r.path.is_absolute() || !r.real.is_absolute()) {
+        return Err("a clone's path in it isn't a full path".into());
     }
     Ok(listed.clones.into_iter().map(|r| (r.path, r.real)).collect())
 }
@@ -622,14 +879,14 @@ fn read_listed(path: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 /// Clears what the guard read, for a test that sets up records of its own.
 #[cfg(test)]
 pub fn forget_guard() {
-    with_guard(|g| *g = Guard::Unread);
+    with_guard(|g| g.set(Source::Unread));
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn record(stage: Stage) -> Record {
+    pub(crate) fn record(stage: Stage) -> Record {
         Record {
             id: "0123456789abcdef".into(),
             owner: Owner {
@@ -655,69 +912,76 @@ mod tests {
         Seen { at_path, removing }
     }
 
+    fn ours(token: bool) -> Found {
+        Found::Ours { token, sealed: false }
+    }
+
     /// Each stage's way out after a crash, as the plan's table has it.
     #[test]
     fn recovers_each_stage() {
         use Found::*;
         let none = seen(Absent, Absent);
-        let ours = seen(Ours { token: true }, Absent);
+        let theirs = seen(ours(true), Absent);
         let other = seen(Other, Absent);
         // Reserved: run again, or dropped with no ticket.
         assert_eq!(recover(&record(Stage::Reserved), true, &none), Action::Keep);
         assert_eq!(recover(&record(Stage::Reserved), false, &none), Action::Drop);
         // Cloning: what it made is deleted and it's made again, or dropped with no ticket.
         let cloning = record(Stage::Cloning);
-        assert_eq!(recover(&cloning, true, &ours), Action::Delete { then_drop: false });
-        assert_eq!(recover(&cloning, false, &ours), Action::Delete { then_drop: true });
+        assert_eq!(recover(&cloning, true, &theirs), Action::Delete { then_drop: false });
+        assert_eq!(recover(&cloning, false, &theirs), Action::Delete { then_drop: true });
         assert_eq!(recover(&cloning, true, &none), Action::Retry { why: None });
         assert_eq!(recover(&cloning, false, &none), Action::Drop);
         assert!(matches!(recover(&cloning, true, &other), Action::Retry { why: Some(_) }));
         // A token that doesn't match isn't deleted.
-        let wrong = seen(Ours { token: false }, Absent);
+        let wrong = seen(ours(false), Absent);
         assert!(matches!(recover(&cloning, true, &wrong), Action::Retry { why: Some(_) }));
+        // With no ticket, a folder that can't be told for its own is left, and said, not
+        // forgotten.
+        let left = recover(&cloning, false, &other);
+        assert!(matches!(&left, Action::Leave(why) if why.contains("can't tell")), "{left:?}");
+        assert!(matches!(recover(&cloning, false, &wrong), Action::Leave(_)));
         // No identity saved: only an empty folder is tidied.
         let unsaved = Record { identity: None, ..cloning.clone() };
         assert_eq!(recover(&unsaved, true, &other), Action::Tidy { then_drop: false });
-        // Abandoned: deleted, then dropped.
+        // Abandoned: deleted, then dropped; left when it can't be told.
         let abandoned = record(Stage::Abandoned);
-        assert_eq!(recover(&abandoned, true, &ours), Action::Delete { then_drop: true });
+        assert_eq!(recover(&abandoned, true, &theirs), Action::Delete { then_drop: true });
         assert_eq!(recover(&abandoned, true, &none), Action::Drop);
+        assert!(matches!(recover(&abandoned, true, &other), Action::Leave(_)));
         // Ready: stays, or closes with no ticket.
-        assert_eq!(recover(&record(Stage::Ready), true, &ours), Action::Keep);
-        assert_eq!(recover(&record(Stage::Ready), false, &ours), Action::Close);
+        assert_eq!(recover(&record(Stage::Ready), true, &theirs), Action::Keep);
+        assert_eq!(recover(&record(Stage::Ready), false, &theirs), Action::Close);
         // Closing: a removal under way is finished; a folder there is kept, closed off; nothing
         // there is kept, open.
         let closing = record(Stage::Closing);
-        let removing = seen(Absent, Ours { token: false });
+        let removing = seen(Absent, ours(false));
         assert_eq!(recover(&closing, true, &removing), Action::FinishRemoving);
-        assert!(matches!(recover(&closing, true, &ours), Action::Kept { seal: true, .. }));
+        assert!(matches!(recover(&closing, true, &theirs), Action::Kept { seal: true, .. }));
         assert!(matches!(recover(&closing, true, &other), Action::Kept { seal: false, .. }));
         assert!(matches!(recover(&closing, true, &none), Action::Kept { seal: false, .. }));
         // Kept: closed off when it isn't, by identity.
-        assert_eq!(recover(&record(Stage::Kept), true, &ours), Action::Seal);
+        assert_eq!(recover(&record(Stage::Kept), true, &theirs), Action::Seal);
         let sealed = Record { sealed: true, ..record(Stage::Kept) };
-        assert_eq!(recover(&sealed, true, &ours), Action::Keep);
+        assert_eq!(recover(&sealed, true, &theirs), Action::Keep);
         assert_eq!(recover(&record(Stage::Kept), true, &other), Action::Keep);
     }
 
-    /// With no birth time saved, a kept folder is closed off only when its token is still there:
-    /// a folder made later on a reused inode isn't.
+    /// With no birth time saved, a kept folder is closed off only when its token is still there,
+    /// or it's closed off already: a folder made later on a reused inode isn't.
     #[test]
     fn seals_without_a_birth_time_only_by_token() {
         let mut kept = record(Stage::Kept);
         kept.identity = Some(Identity { dev: 1, ino: 2, birth: None });
-        assert_eq!(
-            recover(&kept, true, &seen(Found::Ours { token: true }, Found::Absent)),
-            Action::Seal
-        );
-        assert_eq!(
-            recover(&kept, true, &seen(Found::Ours { token: false }, Found::Absent)),
-            Action::Keep
-        );
+        assert_eq!(recover(&kept, true, &seen(ours(true), Found::Absent)), Action::Seal);
+        assert_eq!(recover(&kept, true, &seen(ours(false), Found::Absent)), Action::Keep);
+        let shut = seen(Found::Ours { token: false, sealed: true }, Found::Absent);
+        assert_eq!(recover(&kept, true, &shut), Action::Seal);
         let mut closing = kept.clone();
         closing.stage = Stage::Closing;
-        let found = seen(Found::Ours { token: false }, Found::Absent);
+        let found = seen(ours(false), Found::Absent);
         assert!(matches!(recover(&closing, true, &found), Action::Kept { seal: false, .. }));
+        assert!(matches!(recover(&closing, true, &shut), Action::Kept { seal: true, .. }));
     }
 
     /// What couldn't be looked at is waited on, never acted on.
@@ -731,8 +995,87 @@ mod tests {
         assert!(matches!(recover(&record(Stage::Closing), true, &removing), Action::Wait(_)));
     }
 
+    /// Every stage, with every observation and kind of saved identity, keeps the rules nothing
+    /// may break: a folder deleted only by identity and token, a removal finished only on its own
+    /// folder, a folder closed off only when it's surely the record's, nothing acted on that
+    /// couldn't be seen, and no record of a folder still there forgotten.
+    #[test]
+    fn recovery_keeps_its_rules_whatever_it_finds() {
+        use Found::*;
+        let unknown = Unknown("drive gone".into());
+        let mut finds = vec![Absent, Other, unknown.clone()];
+        for (token, sealed) in [(false, false), (false, true), (true, false), (true, true)] {
+            finds.push(Ours { token, sealed });
+        }
+        let identities =
+            [None, Some(Identity { dev: 1, ino: 2, birth: None }), record(Stage::Kept).identity];
+        let stages = [
+            Stage::Reserved,
+            Stage::Cloning,
+            Stage::Ready,
+            Stage::Closing,
+            Stage::Kept,
+            Stage::Abandoned,
+        ];
+        let mut cases = 0;
+        for stage in stages {
+            for owned in [false, true] {
+                for at_path in &finds {
+                    for removing in &finds {
+                        for identity in identities {
+                            for sealed in [false, true] {
+                                let r = Record { identity, sealed, ..record(stage) };
+                                let a =
+                                    recover(&r, owned, &seen(at_path.clone(), removing.clone()));
+                                let case = format!(
+                                    "{stage:?} {owned} {at_path:?} {removing:?} {identity:?} {sealed}: {a:?}"
+                                );
+                                let looked = matches!(
+                                    stage,
+                                    Stage::Cloning | Stage::Abandoned | Stage::Closing
+                                ) || stage == Stage::Kept && !sealed;
+                                let surely = |f: &Found| match f {
+                                    Ours { token, sealed } => sealable(&r, *token, *sealed),
+                                    _ => false,
+                                };
+                                match &a {
+                                    Action::Delete { .. } => assert!(
+                                        identity.is_some()
+                                            && matches!(at_path, Ours { token: true, .. })
+                                            && matches!(stage, Stage::Cloning | Stage::Abandoned),
+                                        "{case}"
+                                    ),
+                                    Action::Tidy { .. } => assert!(identity.is_none(), "{case}"),
+                                    Action::FinishRemoving => assert!(
+                                        stage == Stage::Closing && matches!(removing, Ours { .. }),
+                                        "{case}"
+                                    ),
+                                    Action::Seal | Action::Kept { seal: true, .. } => {
+                                        assert!(surely(at_path), "{case}");
+                                    }
+                                    Action::Retry { .. } => {
+                                        assert!(owned && stage == Stage::Cloning, "{case}");
+                                    }
+                                    Action::Drop if looked => assert!(*at_path == Absent, "{case}"),
+                                    _ => {}
+                                }
+                                let blind = *at_path == unknown
+                                    || stage == Stage::Closing && *removing == unknown;
+                                if looked && blind {
+                                    assert!(matches!(a, Action::Wait(_)), "{case}");
+                                }
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 6 * 2 * 7 * 7 * 3 * 2);
+    }
+
     /// A record's folder, looked at: absent, taskman's with its token, taskman's without, a link
-    /// or something else there, and a removal under way.
+    /// or something else there, a removal under way, closed off, and its parent gone.
     #[test]
     fn observes_the_folder_by_identity_and_token() {
         let root = crate::store::state_dir().join("clone-observe");
@@ -744,18 +1087,25 @@ mod tests {
         std::fs::create_dir_all(r.path.join(".git")).unwrap();
         let id = identity(&open_dir(None, r.path.as_os_str()).unwrap()).unwrap();
         r.identity = Some(id);
-        assert_eq!(observe(&r).at_path, Found::Ours { token: false });
+        assert_eq!(observe(&r).at_path, ours(false));
         std::fs::write(r.path.join(".git").join(TOKEN_FILE), &r.token).unwrap();
-        assert_eq!(observe(&r).at_path, Found::Ours { token: true });
+        assert_eq!(observe(&r).at_path, ours(true));
+        // Closed off: its token can't be read, but it's the record's.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |m| std::fs::set_permissions(&r.path, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        let shut = observe(&r).at_path;
+        mode(0o755).unwrap();
+        assert!(matches!(shut, Found::Ours { sealed: true, .. }), "{shut:?}");
         // A token file that's a link isn't followed.
         std::fs::remove_file(r.path.join(".git").join(TOKEN_FILE)).unwrap();
         std::fs::write(root.join("elsewhere"), &r.token).unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere"), r.path.join(".git").join(TOKEN_FILE))
             .unwrap();
-        assert_eq!(observe(&r).at_path, Found::Ours { token: false });
+        assert_eq!(observe(&r).at_path, ours(false));
         // Moved aside for removal.
         std::fs::rename(&r.path, root.join(r.removing_name())).unwrap();
-        assert_eq!(observe(&r), seen(Found::Absent, Found::Ours { token: false }));
+        assert_eq!(observe(&r), seen(Found::Absent, ours(false)));
         // A link at the path, to the very folder, isn't the record's.
         std::os::unix::fs::symlink(root.join(r.removing_name()), &r.path).unwrap();
         assert_eq!(observe(&r).at_path, Found::Other);
@@ -763,19 +1113,73 @@ mod tests {
         std::fs::remove_file(&r.path).unwrap();
         std::fs::create_dir(&r.path).unwrap();
         assert_eq!(observe(&r).at_path, Found::Other);
+        // Its parent gone, as a drive that isn't mounted: nothing can be told.
+        r.real = root.join("unmounted/c");
+        assert!(matches!(observe(&r).at_path, Found::Unknown(why) if why.contains("mounted")));
     }
 
-    /// A clone's path must be free, apart from every project, and off the drives.
+    /// A folder's identity is its inode and birth time, never its device when there's a birth
+    /// time, which can change across a reboot; without one, its device and inode.
+    #[test]
+    fn an_identity_with_a_birth_time_needs_no_device() {
+        let saved = Identity { dev: 1, ino: 2, birth: Some((3, 4)) };
+        assert!(same(&saved, &Identity { dev: 9, ..saved }));
+        assert!(!same(&saved, &Identity { ino: 5, ..saved }));
+        assert!(!same(&saved, &Identity { birth: Some((3, 5)), ..saved }));
+        assert!(!same(&saved, &Identity { birth: None, ..saved }));
+        let bare = Identity { birth: None, ..saved };
+        assert!(same(&bare, &Identity { birth: Some((7, 8)), ..bare }));
+        assert!(!same(&bare, &Identity { dev: 9, ..bare }));
+    }
+
+    /// A record reads back with every field it had and any it didn't know; an identity with a
+    /// field this build doesn't know is refused, not read short.
+    #[test]
+    fn a_record_reads_back_whole() {
+        let mut r = record(Stage::Kept);
+        r.temp = Some("tmp-1".into());
+        r.sealed = true;
+        let mut value = serde_json::to_value(&r).unwrap();
+        value["later"] = serde_json::json!({"a": 1});
+        value["owner"]["also"] = serde_json::json!(true);
+        let back: Record = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), value);
+        assert_eq!(Record { extra: Default::default(), ..back.clone() }.identity, r.identity);
+        value["identity"]["fsid"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<Record>(value).is_err());
+    }
+
+    /// Records read from a saved state are checked: ids and tokens as taskman makes them, full
+    /// paths and one record to an id.
+    #[test]
+    fn checks_records_as_read() {
+        let good = record(Stage::Ready);
+        assert_eq!(check_records(std::slice::from_ref(&good)), Ok(()));
+        for bad in [
+            Record { id: "../../etc".into(), ..good.clone() },
+            Record { id: "0123456789ABCDEF".into(), ..good.clone() },
+            Record { token: "short".into(), ..good.clone() },
+            Record { path: "relative/c".into(), ..good.clone() },
+            Record { real: "relative/c".into(), ..good.clone() },
+        ] {
+            assert!(check_records(std::slice::from_ref(&bad)).is_err(), "{bad:?}");
+        }
+        assert!(check_records(&[good.clone(), good]).unwrap_err().contains("same id"));
+    }
+
+    /// A clone's path must be free, apart from every project, its git folders wherever they
+    /// are, every ticket's worktree and the CLIs' and taskman's own folders, and off the drives.
     #[test]
     fn checks_where_a_clone_goes() {
         let root = crate::store::scratch::dir().join("clone-paths");
         std::fs::create_dir_all(root.join("project/.git")).unwrap();
         std::fs::create_dir_all(root.join("clones/taken")).unwrap();
+        let project = [root.join("project")];
         let check = |path: &Path, records: &[Record], projects: &[PathBuf], drives: &[PathBuf]| {
-            check_path_with(path, path, records, projects, drives, |_| Ok(()))
+            let near = Near { projects, worktrees: &[], private: &[] };
+            check_path_with(path, path, records, &near, drives, |_| Ok(()))
         };
         let path = root.join("clones/ENG-52");
-        let project = [root.join("project")];
         assert_eq!(check(&path, &[], &project, &[]), Ok(()));
         let mut other = record(Stage::Ready);
         (other.path, other.real) = (root.join("clones"), root.join("clones"));
@@ -790,17 +1194,45 @@ mod tests {
         assert!(check(&path, &[], &[], &drive).unwrap_err().contains("Windows"));
         let taken = root.join("clones/taken");
         assert!(check(&taken, &[], &[], &[]).unwrap_err().contains("already"));
+        // A project whose .git is a file: its git folder, elsewhere, is the project's too.
+        let git_dir = root.join("elsewhere/acme.git");
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        let made = std::process::Command::new("git")
+            .args(["init", "-q", "--separate-git-dir"])
+            .arg(&git_dir)
+            .arg(root.join("separate"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let separate = [root.join("separate")];
+        let in_git = git_dir.join("clone");
+        assert!(check(&in_git, &[], &separate, &[]).unwrap_err().contains("project"));
+        assert_eq!(check(&path, &[], &separate, &[]), Ok(()));
+        // A ticket's worktree, and the folders every session reads its settings from.
+        let wt = [root.join("worktrees/ENG-1")];
+        let near = Near { projects: &[], worktrees: &wt, private: &[] };
+        let in_wt = root.join("worktrees/ENG-1/clone");
+        let e = check_path_with(&in_wt, &in_wt, &[], &near, &[], |_| Ok(())).unwrap_err();
+        assert!(e.contains("worktree"), "{e}");
+        let own = [root.join("home/.claude")];
+        let near = Near { projects: &[], worktrees: &[], private: &own };
+        let skills = root.join("home/.claude/skills");
+        let e = check_path_with(&skills, &skills, &[], &near, &[], |_| Ok(())).unwrap_err();
+        assert!(e.contains("settings"), "{e}");
+        assert!(private_folders().contains(&crate::store::home().join(".claude")));
+        assert!(private_folders().contains(&crate::store::state_dir()));
         // The folder check is asked of the clone's parent.
         let asked = std::cell::RefCell::new(None);
-        let _ = check_path_with(&path, &path, &[], &[], &[], |p| {
+        let near = Near { projects: &[], worktrees: &[], private: &[] };
+        let _ = check_path_with(&path, &path, &[], &near, &[], |p| {
             *asked.borrow_mut() = Some(p.to_path_buf());
             Ok(())
         });
         assert_eq!(asked.into_inner(), Some(root.join("clones")));
         // With the real folder check, a free path under the system's folders passes it.
         let free = Path::new("/usr/taskman-no-such-clone");
-        assert!(check_path(free, free, &[], &[PathBuf::from("/usr")], &[]).is_err());
-        assert_eq!(check_path(free, free, &[], &[], &[]), Ok(()));
+        assert!(check_path(free, free, &[], &[PathBuf::from("/usr")], &[], &[]).is_err());
+        assert_eq!(check_path(free, free, &[], &[], &[], &[]), Ok(()));
     }
 
     /// A folder on the way to a clone must be root's or the user's, and not writable by its group
@@ -815,13 +1247,25 @@ mod tests {
         assert!(unsafe_folder(true, me, 0o40775, me).unwrap().contains("written by others"));
         assert!(unsafe_folder(true, me, 0o40757, me).unwrap().contains("written by others"));
         assert!(unsafe_folder(false, me, 0o100644, me).unwrap().contains("isn't a folder"));
-        // The system's own folders are safe, and a path through a group-writable one isn't.
+        // The system's own folders are safe, and a path through a group-writable one isn't: the
+        // one made here, not one on the way to it, which a temporary folder's can be.
         assert_eq!(safe_path(Path::new("/usr/bin")), Ok(()));
-        let open = crate::store::scratch::dir().join("clone-open");
-        std::fs::create_dir_all(&open).unwrap();
+        let scratch = crate::store::scratch::dir();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let scratch = std::fs::canonicalize(&scratch).unwrap();
         use std::os::unix::fs::PermissionsExt;
+        // The test's own folder, made as the umask says.
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Err(e) = safe_path(&scratch) {
+            assert!(std::env::var_os("CI").is_none(), "{e}");
+            eprintln!("skipped: the scratch folder's own path isn't one a clone could go in: {e}");
+            return;
+        }
+        let open = scratch.join("clone-open");
+        std::fs::create_dir_all(&open).unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(safe_path(&std::fs::canonicalize(&open).unwrap()).is_err());
+        let e = safe_path(&open).unwrap_err();
+        assert!(e.contains("clone-open") && e.contains("written by others"), "{e}");
     }
 
     /// A new record is Reserved, with a fresh id and token of its own, its path resolved, and
@@ -836,6 +1280,7 @@ mod tests {
         let b = Record::reserve(owner, &dir.join("c"), "eng-52", "main").unwrap();
         assert_eq!(a.stage, Stage::Reserved);
         assert!(a.id != b.id && a.token != b.token && a.id.len() == 16 && a.token.len() == 16);
+        assert_eq!(check_records(&[a.clone(), b]), Ok(()));
         assert_eq!(a.real, std::fs::canonicalize(&dir).unwrap().join("c"));
         assert_eq!(a.reference("set"), format!("{REFS}{}/set", a.id));
         assert!(a.holds(&dir.join("c/sub")) && a.holds(&a.real.join("x")) && !a.holds(&dir));
@@ -853,8 +1298,114 @@ mod tests {
         assert_eq!(resolved(&dir.join("c")).unwrap(), real.join("c"));
     }
 
-    /// The guard refuses git at or under a record's folder, as written or resolved, and every
-    /// call when the saved state can't be read or is newer.
+    fn given(paths: &[(&str, &str)]) -> Guard {
+        let g = Guard::new();
+        let paths: Paths =
+            paths.iter().map(|(a, b)| (PathBuf::from(a), PathBuf::from(b))).collect();
+        g.set(Source::Given(Ok(paths)));
+        g
+    }
+
+    /// With no records, or off, the guard looks at nothing: no path is resolved.
+    #[test]
+    fn the_guard_does_nothing_without_records() {
+        let calls = std::cell::Cell::new(0);
+        let count = |_: &Path| {
+            calls.set(calls.get() + 1);
+            Resolved::Not
+        };
+        let p = Path::new("/work/acme");
+        given(&[]).allowed_with(p, p, count).unwrap();
+        let off = Guard::new();
+        off.set(Source::Off);
+        off.allowed_with(p, p, count).unwrap();
+        assert_eq!(calls.get(), 0);
+        // With one, a path that is the clone as written needs no resolve either.
+        let one = given(&[("/c/clone", "/real/clone")]);
+        assert!(one.allowed_with(Path::new("/c/clone/x"), p, count).is_err());
+        assert_eq!(calls.get(), 0);
+        assert!(one.allowed_with(p, p, count).is_ok());
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// A check resolving a path that hangs holds up no other: not another thread's check, nor
+    /// the TUI handing over its records. One that hangs past its limit is refused.
+    #[test]
+    fn a_hung_resolve_holds_up_no_other_check() {
+        use std::sync::mpsc::channel;
+        let g = Arc::new(given(&[("/c/clone", "/real/clone")]));
+        let (entered, inside) = channel();
+        let (release, released) = channel::<()>();
+        let slow = {
+            let g = g.clone();
+            std::thread::spawn(move || {
+                let p = Path::new("/w/link");
+                g.allowed_with(p, p, |_| {
+                    entered.send(()).unwrap();
+                    released.recv().unwrap();
+                    Resolved::To("/real/clone/sub".into())
+                })
+            })
+        };
+        inside.recv().unwrap();
+        let (done, answered) = channel();
+        let quick = {
+            let g = g.clone();
+            std::thread::spawn(move || {
+                let p = Path::new("/w/other");
+                let free = g.allowed_with(p, p, |_| Resolved::Not).is_ok();
+                let clone = Path::new("/c/clone");
+                let held = g.allowed_with(clone, clone, |_| Resolved::Not).is_err();
+                g.set(Source::Given(Ok(Arc::new([(
+                    PathBuf::from("/c/clone"),
+                    PathBuf::from("/real/clone"),
+                )]))));
+                done.send((free, held)).unwrap();
+            })
+        };
+        let answer = answered.recv_timeout(Duration::from_secs(10));
+        release.send(()).unwrap();
+        assert_eq!(answer, Ok((true, true)), "a check waited on another's resolve");
+        quick.join().unwrap();
+        // The slow one, resolved into the clone, is refused.
+        assert!(slow.join().unwrap().is_err());
+        let p = Path::new("/w/far");
+        let e = g.allowed_with(p, p, |_| Resolved::Hung).unwrap_err();
+        assert!(e.to_string().contains("in time"), "{e}");
+    }
+
+    /// A resolve gives the real path, nothing for a path that isn't there, and is given up on
+    /// when it doesn't answer.
+    #[test]
+    fn resolves_by_a_thread_of_its_own() {
+        let root = crate::store::scratch::dir().join("clone-resolve");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let real = std::fs::canonicalize(root.join("real")).unwrap();
+        assert_eq!(resolve(&root.join("link")), Resolved::To(real));
+        assert_eq!(resolve(&root.join("nothing")), Resolved::Not);
+    }
+
+    /// Records handed to a guard refuse git there from any thread: the guard is one value,
+    /// shared, as the process's is in the TUI.
+    #[test]
+    fn a_guards_records_hold_on_every_thread() {
+        let root = crate::store::scratch::dir().join("clone-threads");
+        std::fs::create_dir_all(root.join("clone/sub")).unwrap();
+        let real = std::fs::canonicalize(root.join("clone")).unwrap();
+        let g = Arc::new(Guard::new());
+        g.set(Source::Given(Ok(Arc::new([(root.join("clone"), real)]))));
+        let worker = {
+            let (g, dir) = (g.clone(), root.join("clone/sub"));
+            std::thread::spawn(move || g.allowed_with(&dir, &dir, resolve))
+        };
+        let e = worker.join().unwrap().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// The guard refuses git at or under a record's folder, as written or resolved, through
+    /// `git::run` itself, and every call when the saved state can't be read, is newer, or is one
+    /// an earlier development build wrote.
     #[test]
     fn the_guard_refuses_git_in_a_clone() {
         let root = crate::store::scratch::dir().join("clone-guard");
@@ -871,19 +1422,58 @@ mod tests {
             let e = allowed(&project, &dir).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{}", dir.display());
         }
-        // Read from the saved state: no file is none; a newer format, or one that can't be read,
-        // refuses.
+        // Through git::run, on a repository git would otherwise run in.
+        let made = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(root.join("clone"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let e = crate::git::run(&link, &["status"], Duration::from_secs(10)).unwrap_err();
+        assert!(crate::git::refused(&e) && e.to_string().contains("own clone"), "{e}");
+        // Read from the saved state: no file is none for a command, but refuses a sandboxed
+        // hook's; a newer format, one that can't be read, or an old development state refuses.
         let file = root.join("tickets.json");
-        assert_eq!(read_listed(&file), Ok(Vec::new()));
+        assert_eq!(read_listed(&file, true).unwrap().len(), 0);
+        assert!(read_listed(&file, false).is_err());
         std::fs::write(&file, r#"{"format": 99, "clones": []}"#).unwrap();
-        assert!(read_listed(&file).unwrap_err().contains("newer"));
+        assert!(read_listed(&file, true).unwrap_err().contains("newer"));
         std::fs::write(&file, "not json").unwrap();
-        assert!(read_listed(&file).is_err());
+        assert!(read_listed(&file, true).is_err());
+        std::fs::write(&file, r#"{"format": 2, "clones": [{"path": "a", "real": "/b"}]}"#).unwrap();
+        assert!(read_listed(&file, true).unwrap_err().contains("full path"));
         std::fs::write(&file, r#"{"format": 2, "clones": [{"path": "/a", "real": "/b"}]}"#)
             .unwrap();
-        assert_eq!(read_listed(&file).unwrap(), [(PathBuf::from("/a"), PathBuf::from("/b"))]);
+        assert_eq!(
+            &*read_listed(&file, true).unwrap(),
+            [(PathBuf::from("/a"), PathBuf::from("/b"))]
+        );
+        std::fs::write(&file, crate::store::tests::OLD_DEV_STATE).unwrap();
+        assert!(read_listed(&file, true).unwrap_err().contains("development build"));
+        // A sandboxed hook's guard goes by the folder it's given, and refuses without a file.
+        guard_from(&root.join("nowhere"));
+        assert!(allowed(&project, &project).is_err());
+        guard_from(Path::new("relative"));
+        assert!(allowed(&project, &project).is_err());
         guard_off();
         assert!(allowed(&project, &root.join("clone")).is_ok());
         forget_guard();
+    }
+
+    /// Nothing removes a folder that holds a clone or is inside one, as written or resolved.
+    #[test]
+    fn no_removal_takes_a_clone_with_it() {
+        let g = given(&[("/w/clones/c", "/real/clones/c")]);
+        assert!(
+            g.clear_of(Path::new("/w/clones"), |_| Resolved::Not)
+                .unwrap_err()
+                .contains("/w/clones/c")
+        );
+        assert!(g.clear_of(Path::new("/w/clones/c/sub"), |_| Resolved::Not).is_err());
+        assert_eq!(g.clear_of(Path::new("/w/wt"), |_| Resolved::Not), Ok(()));
+        let into = |_: &Path| Resolved::To("/real".into());
+        assert!(g.clear_of(Path::new("/w/wt"), into).is_err());
+        assert!(g.clear_of(Path::new("/w/wt"), |_| Resolved::Hung).is_err());
+        assert_eq!(given(&[]).clear_of(Path::new("/w/clones"), |_| Resolved::Hung), Ok(()));
     }
 }

@@ -595,7 +595,7 @@ impl App {
                     .collect(),
                 ..self.prefs.clone()
             },
-            format: store::Format::of(&self.clones),
+            format: store::Format::of(&self.projects, &self.clones),
             clones: self.clones.clone(),
             extra: self.unknown.clone(),
         };
@@ -1159,6 +1159,29 @@ mod tests {
         for step in [Step::Arm, Step::Disarm] {
             assert!(detach_reply(step, false).is_none() && detach_reply(step, true).is_none());
         }
+    }
+
+    /// A save writes format 2 while a clone has a record, and a state without one exactly as
+    /// it did before there were records.
+    #[test]
+    fn a_save_writes_format_2_only_with_a_clone() {
+        let mut app = crate::app::test_support::acme_app();
+        let path = store::state_dir().join("tickets.json");
+        app.try_save().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let read = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).unwrap();
+        assert_eq!(read(&before)["format"], 1);
+        assert!(!String::from_utf8_lossy(&before).contains("clone"));
+        app.clones.push(crate::clone::tests::record(crate::clone::Stage::Ready));
+        app.try_save().unwrap();
+        let with = read(&std::fs::read(&path).unwrap());
+        assert_eq!(
+            (with["format"].as_u64(), with["clones"].as_array().map(Vec::len)),
+            (Some(2), Some(1))
+        );
+        app.clones.clear();
+        app.try_save().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

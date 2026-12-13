@@ -520,7 +520,7 @@ pub(crate) mod tests {
             base: None,
             pending_worktree: None,
             fork: None,
-            clone: None,
+            clone_id: None,
             prompt_snapshot_off: false,
             extra: Default::default(),
         }
