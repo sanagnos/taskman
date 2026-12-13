@@ -25,19 +25,30 @@ fn in_tmux(dir: &Path) -> Command {
     cmd
 }
 
+/// The footer's background, at the start of the bottom row `row`.
+fn footer(tui: &Tui, row: u16) -> Option<vt100::Color> {
+    tui.with(|t| t.screen().cell(row, 0).map(|c| c.bgcolor()))
+}
+
+/// Waits for the footer, at the start of the bottom row `row`, to be on a colour `done` takes,
+/// and returns it; fails with `what` and the colour it has.
+fn wait_footer(
+    tui: &Tui,
+    row: u16,
+    what: &str,
+    done: impl Fn(vt100::Color) -> bool,
+) -> vt100::Color {
+    let ok = common::wait_until(|| footer(tui, row).is_some_and(&done));
+    let has = footer(tui, row);
+    assert!(ok, "{what}: the footer's first cell has {has:?}; the screen:\n{}", tui.text());
+    has.unwrap()
+}
+
 /// The footer's background, at the start of the bottom row `row`, once it's drawn: a frame can
 /// reach the screen in more than one read, and the footer, its last row, comes after the session's
-/// lines above it. Fails naming the colour that cell has if none comes.
+/// lines above it.
 fn footer_drawn(tui: &Tui, row: u16) -> vt100::Color {
-    let colour = || tui.with(|t| t.screen().cell(row, 0).map(|c| c.bgcolor()));
-    let drawn = common::wait_until(|| colour().is_some_and(|c| c != vt100::Color::Default));
-    assert!(
-        drawn,
-        "the footer wasn't drawn with a background: its first cell has {:?}; the screen:\n{}",
-        colour(),
-        tui.text()
-    );
-    colour().unwrap()
+    wait_footer(tui, row, "the footer drawn with a background", |c| c != vt100::Color::Default)
 }
 
 fn quit(tui: &mut Tui) {
@@ -91,7 +102,6 @@ fn in_tmux_the_colours_come_again_with_the_focus() {
     let mut tui = Tui::start("theme-again", &dir, in_tmux(&dir), LIMIT);
     tui.wait_text("stub ready for ENG-1");
     assert_eq!(footer_drawn(&tui, 39), vt100::Color::Idx(236), "nothing answered at start");
-    let footer = |tui: &Tui| tui.with(|t| t.screen().cell(39, 0).map(|c| c.bgcolor()));
     let asked =
         |tui: &Tui| tui.with(|t| t.raw.windows(7).filter(|w| w == b"\x1b]11;?\x07").count());
     let before = asked(&tui);
@@ -100,7 +110,7 @@ fn in_tmux_the_colours_come_again_with_the_focus() {
     tui.wait_until("the colours asked for again", || asked(&tui) > before);
     tui.send(b"ec\x1b]10;rgb:0000/0000/0000\x07\x1b]11;rgb:ffff/ffff/ffff\x07ho\r");
     tui.wait_text("got: echo");
-    tui.wait_until("a light footer", || footer(&tui) == Some(vt100::Color::Idx(254)));
+    wait_footer(&tui, 39, "a light footer", |c| c == vt100::Color::Idx(254));
 
     tui.send(b"colour\r");
     tui.wait_text("colour ]11;rgb:ffff/ffff/ffff");
@@ -123,7 +133,6 @@ fn in_tmux_the_colours_come_again_with_a_new_size() {
     tui.resize(30, 120);
     tui.wait_until("the colours asked for again", || asked(&tui) > before);
     tui.send(b"\x1b]11;rgb:ffff/ffff/ffff\x07");
-    let footer = |tui: &Tui| tui.with(|t| t.screen().cell(29, 0).map(|c| c.bgcolor()));
-    tui.wait_until("a light footer", || footer(&tui) == Some(vt100::Color::Idx(254)));
+    wait_footer(&tui, 29, "a light footer", |c| c == vt100::Color::Idx(254));
     quit(&mut tui);
 }
