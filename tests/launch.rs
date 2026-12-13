@@ -250,7 +250,7 @@ fn a_session_starts_the_same_in_the_pane_and_outside_and_nothing_nested_reaches_
 
 /// A relative `TASKMAN_CONFIG` or `CLAUDE_CONFIG_DIR` names a file in the folder taskman was
 /// started in. Its session runs in another folder, so it gets the full path, the one taskman reads
-/// itself; an empty `CODEX_HOME` counts as unset and stays empty.
+/// itself; an empty `CODEX_HOME` stays empty.
 #[test]
 fn relative_config_paths_reach_a_session_in_full() {
     let dir = scratch_dir("launch-relative");
