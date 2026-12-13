@@ -1,0 +1,1 @@
+- `taskman service install` on macOS no longer crashes when the shell has an environment variable that isn't valid UTF-8.
