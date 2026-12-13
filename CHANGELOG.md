@@ -2,6 +2,11 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.56 - 2026-12-13
+
+- `taskman service install` on macOS no longer crashes when the shell has an environment variable that isn't valid UTF-8.
+- A relative `TASKMAN_CONFIG`, `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is now read from the folder taskman (or `taskman resume`) is started in, by its sessions too: they get the full path, so `taskman status` and `taskman add` in a worktree read the same accounts file as taskman, and taskman finds the sessions' transcripts. A token saved to a file under a relative `TASKMAN_CONFIG` before this needs pasting again in its account's form for its sessions to read it.
+
 ## 0.1.55 - 2026-12-11
 
 - A long ticket or PR open beside a busy session takes far less CPU: the tracker and PR panels keep their lines between frames instead of rebuilding them up to 60 times a second.
