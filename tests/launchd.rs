@@ -195,10 +195,18 @@ fn install_writes_the_agent_and_loads_it() {
 
 #[test]
 fn install_records_the_locale() {
+    use std::os::unix::ffi::OsStrExt;
     let dir = scratch_dir("launchd-locale");
     let file = fake_launchd(&dir);
-    let out = launchd(&dir).env("LANG", "en_GB.UTF-8").args(["service", "install"]).output();
-    assert!(out.unwrap().status.success());
+    // A variable that isn't UTF-8 among the shell's, which `env::vars` would panic on.
+    let junk = std::ffi::OsStr::from_bytes(b"a\xffb");
+    let out = launchd(&dir)
+        .env("LANG", "en_GB.UTF-8")
+        .env("TASKMAN_TEST_JUNK", junk)
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
     let agent = std::fs::read_to_string(&file).unwrap();
     let lang = "\t\t<key>LANG</key>\n\t\t<string>en_GB.UTF-8</string>\n";
     assert!(agent.contains("<key>EnvironmentVariables</key>") && agent.contains(lang), "{agent}");
