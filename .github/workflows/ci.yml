@@ -63,7 +63,8 @@ jobs:
         # own, and checks bubblewrap works. Never run it on a machine of yours.
         run: |
           set -eu
-          [ "${GITHUB_ACTIONS:-}" = true ] || { echo "for GitHub's runners only" >&2; exit 2; }
+          [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] ||
+            { echo "for GitHub's own runners only" >&2; exit 2; }
           key=kernel.apparmor_restrict_unprivileged_userns
           if [ "$(sysctl -n "$key" 2>/dev/null || echo 0)" != 0 ]; then sudo sysctl -w "$key=0"; fi
           bwrap --version
@@ -213,7 +214,8 @@ jobs:
         # own, and checks bubblewrap works. Never run it on a machine of yours.
         run: |
           set -eu
-          [ "${GITHUB_ACTIONS:-}" = true ] || { echo "for GitHub's runners only" >&2; exit 2; }
+          [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] ||
+            { echo "for GitHub's own runners only" >&2; exit 2; }
           key=kernel.apparmor_restrict_unprivileged_userns
           if [ "$(sysctl -n "$key" 2>/dev/null || echo 0)" != 0 ]; then sudo sysctl -w "$key=0"; fi
           bwrap --version
