@@ -26,6 +26,8 @@ mod git;
 mod github;
 mod github_issues;
 mod hook;
+// Linux only: bubblewrap is.
+#[cfg(target_os = "linux")]
 #[cfg_attr(not(test), expect(dead_code, reason = "the clone code in the next commit uses it"))]
 mod jail;
 mod jira;
@@ -44,6 +46,8 @@ mod proctree;
 #[cfg(test)]
 mod replay;
 mod resume;
+// Linux only, as the jail that uses it is.
+#[cfg(target_os = "linux")]
 mod sandbox;
 mod selection;
 mod service;
@@ -608,7 +612,6 @@ fn taskman() -> anyhow::Result<()> {
             unsafe { libc::signal(sig, libc::SIG_IGN) };
         }
     }
-    clone::on_ui_thread();
     let mut app = app::App::new(&exe, saved, config, wake);
     app.in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
     app.in_service = pane && service::detach::available();

@@ -5,6 +5,7 @@
 
 use super::Record;
 use crate::jail::Host;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -48,9 +49,11 @@ fn commit(host: &Host, repo: &Path, rev: &str) -> Result<Option<String>, String>
 
 /// Makes the record's branch at its `start`, with its `set` ref beside it, in one transaction:
 /// both or neither. With `track` (it starts from origin's, `worktree::Starting::track`), it tracks
-/// origin's, as a worktree's would. A branch that's there already is the user's, used as it is,
-/// unless its `set` ref says this record made it on an earlier try. The commit the clone starts
-/// at, which the caller saves as `start`.
+/// origin's, as a worktree's would, though `branch.autoSetupRebase` isn't read: it's the user's
+/// own configuration, which no git here reads (`user_git`). A branch that's there already is the
+/// user's, used as it is, unless its `set` ref says this record made it on an earlier try, which
+/// is set to track then if it doesn't (that try stopped before). The commit the clone starts at,
+/// which the caller saves as `start`.
 pub fn branch(host: &Host, repo: &Path, record: &Record, track: bool) -> Result<String, String> {
     let start = record.start.as_deref().ok_or("the clone's starting commit wasn't saved")?;
     let b = &record.branch;
@@ -60,29 +63,26 @@ pub fn branch(host: &Host, repo: &Path, record: &Record, track: bool) -> Result<
     cmd.args(["update-ref", "--stdin"]);
     let txn = format!("start\ncreate {heads} {start}\ncreate {set} {start}\nprepare\ncommit\n");
     let o = ran(&mut cmd, Some(txn), GIT_LIMIT)?;
-    if o.status.success() {
-        // Written only now, for a branch this made: never over the configuration of one that
-        // was there.
-        let merge = format!("refs/heads/{b}");
-        let upstream = [("remote", "origin"), ("merge", merge.as_str())];
-        for (key, value) in upstream.into_iter().filter(|_| track) {
-            let mut cmd = user_git(host, repo)?;
-            cmd.args(["config", &format!("branch.{b}.{key}"), value]);
-            let o = ran(&mut cmd, None, GIT_LIMIT)?;
-            if !o.status.success() {
-                let why = format!("couldn't set where {b} pulls from: {}", said(&o));
-                let undone = undo_branch(host, repo, record);
-                return Err(match undone {
-                    Ok(None) => why,
-                    Ok(Some(kept)) | Err(kept) => format!("{why}; {kept}"),
-                });
-            }
+    // Written only for a branch this record made: never over the configuration of one that was
+    // there.
+    let tracked = |tip: String| {
+        if !track {
+            return Ok(tip);
         }
-        return Ok(start.to_string());
+        let Err(why) = track_origin(host, repo, b) else { return Ok(tip) };
+        Err(match undo_branch(host, repo, record) {
+            Ok(None) => why,
+            Ok(Some(kept)) | Err(kept) => format!("{why}; {kept}"),
+        })
+    };
+    if o.status.success() {
+        return tracked(start.to_string());
     }
     match (commit(host, repo, &heads)?, commit(host, repo, &set)?) {
-        // The user's branch, or this record's from an earlier try: as it is now.
-        (Some(tip), _) => Ok(tip),
+        // This record's from an earlier try.
+        (Some(tip), Some(_)) => tracked(tip),
+        // The user's branch: as it is now.
+        (Some(tip), None) => Ok(tip),
         (None, Some(_)) => Err(format!(
             "{} was made for this ticket and then deleted; taskman doesn't make it again. Its \
              start is at {set}",
@@ -92,70 +92,182 @@ pub fn branch(host: &Host, repo: &Path, record: &Record, track: bool) -> Result<
     }
 }
 
+/// Has the branch `b` track origin's, unless it does already.
+fn track_origin(host: &Host, repo: &Path, b: &str) -> Result<(), String> {
+    let merge = format!("refs/heads/{b}");
+    for (key, value) in [("remote", "origin"), ("merge", merge.as_str())] {
+        let key = format!("branch.{b}.{key}");
+        let mut cmd = user_git(host, repo)?;
+        cmd.args(["config", "--get", &key]);
+        let o = ran(&mut cmd, None, GIT_LIMIT)?;
+        if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == value {
+            continue;
+        }
+        let mut cmd = user_git(host, repo)?;
+        cmd.args(["config", &key, value]);
+        let o = ran(&mut cmd, None, GIT_LIMIT)?;
+        if !o.status.success() {
+            return Err(format!("couldn't set where {b} pulls from: {}", said(&o)));
+        }
+    }
+    Ok(())
+}
+
+/// The branch origin's `HEAD` names now, as `refs/heads/<name>`'s name: Ok(None) when the
+/// repository has no origin, Err when it has one whose `HEAD` can't be read.
+fn origin_default(host: &Host, repo: &Path) -> Result<Option<String>, String> {
+    let mut cmd = user_git(host, repo)?;
+    cmd.args(["remote", "get-url", "origin"]);
+    if !ran(&mut cmd, None, GIT_LIMIT)?.status.success() {
+        return Ok(None);
+    }
+    let mut cmd = user_git(host, repo)?;
+    cmd.args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+    let o = ran(&mut cmd, None, GIT_LIMIT)?;
+    let named = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    match named.strip_prefix("refs/remotes/origin/") {
+        Some(b) if o.status.success() && !b.is_empty() => Ok(Some(b.to_string())),
+        _ => Err("taskman couldn't tell origin's default branch, which it may be".into()),
+    }
+}
+
 /// Deletes the record's branch and its `set` ref together, in one transaction, with the branch's
 /// configuration (as `git branch -D` does), only when the `set` ref is there (this record made
-/// the branch), both are still at `start`, it isn't the default branch and no checkout uses it
+/// the branch), both are still at `start`, it isn't the default branch, as saved or as origin's
+/// `HEAD` says now (one that can't be read counts as it), and no checkout uses it
 /// (`checked_out`). No commit is lost with it: `start` came from a ref that's still there. Some
-/// when it's kept, saying why: a branch that's moved holds someone's work. Checked as close to
-/// the deletion as can be; git has no such check inside a ref transaction.
+/// when it's kept, saying why: a branch that's moved holds someone's work. A branch deleted
+/// already takes only its `set` ref with it. Checked as close to the deletion as can be; git has
+/// no such check inside a ref transaction.
 pub fn undo_branch(host: &Host, repo: &Path, record: &Record) -> Result<Option<String>, String> {
     let Some(start) = record.start.as_deref() else { return Ok(None) };
     let b = &record.branch;
     let heads = format!("refs/heads/{b}");
     let set = record.reference("set");
-    let at = |r: &str| commit(host, repo, r).map(|c| c.as_deref() == Some(start));
-    if !at(&set)? {
+    if commit(host, repo, &set)?.as_deref() != Some(start) {
         return Ok(None);
     }
     let kept = |why: &str| Ok(Some(format!("the branch {b} is kept: {why}")));
     if *b == record.default {
         return kept("it's the default branch");
     }
-    if !at(&heads)? {
-        return kept("it has moved since taskman made it");
+    match origin_default(host, repo) {
+        Ok(Some(now)) if now == *b => return kept("it's origin's default branch"),
+        Ok(_) => {}
+        Err(why) => return kept(&why),
+    }
+    let delete = |txn: String| -> Result<(), String> {
+        let mut cmd = user_git(host, repo)?;
+        cmd.args(["update-ref", "--stdin"]);
+        let o = ran(&mut cmd, Some(txn), GIT_LIMIT)?;
+        if o.status.success() { Ok(()) } else { Err(said(&o)) }
+    };
+    match commit(host, repo, &heads)? {
+        None => {
+            // Gone already (the user deleted it): its `set` ref alone.
+            delete(format!("start\ndelete {set} {start}\nprepare\ncommit\n")).map_err(|e| {
+                format!("the branch {b} is gone, but taskman couldn't delete {set}: {e}")
+            })?;
+            return Ok(None);
+        }
+        Some(tip) if tip != start => return kept("it has moved since taskman made it"),
+        Some(_) => {}
     }
     if let Some(why) = checked_out(repo, b) {
         return kept(&why);
     }
-    let mut cmd = user_git(host, repo)?;
-    cmd.args(["update-ref", "--stdin"]);
-    let txn = format!("start\ndelete {heads} {start}\ndelete {set} {start}\nprepare\ncommit\n");
-    let o = ran(&mut cmd, Some(txn), GIT_LIMIT)?;
-    if !o.status.success() {
-        return Err(format!("couldn't delete the branch {b}: {}", said(&o)));
-    }
-    // None there is fine.
+    // Its configuration first: a deletion that fails then loses only where it pulls from, and one
+    // cut short after can't leave a section a later branch of that name would take on. None
+    // there is fine.
     let mut cmd = user_git(host, repo)?;
     cmd.args(["config", "--remove-section", &format!("branch.{b}")]);
     let _ = ran(&mut cmd, None, GIT_LIMIT);
+    delete(format!("start\ndelete {heads} {start}\ndelete {set} {start}\nprepare\ncommit\n"))
+        .map_err(|e| format!("couldn't delete the branch {b}: {e}"))?;
     Ok(None)
 }
+
+/// How much of a checkout's state file `checked_out` reads: a ref's name, with room to spare.
+const STATE_CAP: u64 = 4096;
 
 /// Why a checkout of the repository at `repo` uses `branch`, if one does: the main checkout's or
 /// a worktree's `HEAD` names it, or it's being rebased or bisected there. Read from the common
 /// folder alone, so a worktree whose folder is on a drive that isn't mounted counts too, and
-/// anything that can't be read counts as using it, as does a reftable's `HEAD`, which says
-/// nothing here.
+/// anything that can't be read in time counts as using it, as does a reftable's `HEAD`, which
+/// says nothing here. Each file is opened without following a link, and only its start is read.
 pub fn checked_out(repo: &Path, branch: &str) -> Option<String> {
+    let (repo, branch) = (repo.to_path_buf(), branch.to_string());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new().name("taskman-checkouts".into()).spawn(move || {
+        let _ = tx.send(checked_out_now(&repo, &branch));
+    });
+    if let Err(e) = started {
+        return Some(format!("couldn't tell whether a checkout uses it ({e})"));
+    }
+    rx.recv_timeout(GIT_LIMIT).unwrap_or_else(|_| {
+        Some(
+            "taskman couldn't tell in time whether a checkout uses it; is the repository's drive \
+             responding?"
+                .into(),
+        )
+    })
+}
+
+fn checked_out_now(repo: &Path, branch: &str) -> Option<String> {
+    use std::os::fd::OwnedFd;
     let unreadable = |what: &Path, e: &std::io::Error| {
-        Some(format!("couldn't tell whether a checkout uses it ({}: {e})", what.display()))
+        Some(format!(
+            "couldn't tell whether a checkout uses it ({}: {e})",
+            crate::untrusted::path(what)
+        ))
     };
     let common = match crate::git::common_folder(repo) {
         Ok(c) => c,
         Err(e) => return unreadable(repo, &e),
     };
-    let mut checkouts = vec![(common.clone(), "the main checkout".to_string())];
+    let top = match super::open_dir(None, common.as_os_str()) {
+        Ok(fd) => fd,
+        Err(e) => return unreadable(&common, &e),
+    };
+    let Ok(main) = top.try_clone() else {
+        return Some("couldn't tell whether a checkout uses it".into());
+    };
+    let mut checkouts: Vec<(OwnedFd, String)> = vec![(main, "the main checkout".to_string())];
     let worktrees = common.join("worktrees");
-    match std::fs::read_dir(&worktrees) {
-        Ok(entries) => {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    match crate::jail::open_at(Some(&top), std::ffi::OsStr::new("worktrees"), flags) {
+        Ok(list) => {
+            let read = std::fs::read_dir(format!("/proc/self/fd/{}", list.as_raw_fd()));
+            let entries = match read {
+                Ok(entries) => entries,
+                Err(e) => return unreadable(&worktrees, &e),
+            };
             for entry in entries {
-                match entry {
-                    Ok(e) => checkouts.push((
-                        e.path(),
-                        format!("the worktree {}", e.file_name().to_string_lossy()),
-                    )),
+                let name = match entry {
+                    Ok(e) => e.file_name(),
                     Err(e) => return unreadable(&worktrees, &e),
-                }
+                };
+                let dir = match super::open_dir(Some(&list), &name) {
+                    Ok(dir) => dir,
+                    // Not a worktree's folder, which git passes over too.
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+                        continue;
+                    }
+                    Err(e) => return unreadable(&worktrees.join(&name), &e),
+                };
+                // Its folder, as git keeps it: `<folder>/.git`.
+                let shown = match read_capped(&dir, "gitdir") {
+                    Ok(Some(gitdir)) => {
+                        let gitdir = gitdir.trim();
+                        let folder = gitdir.strip_suffix("/.git").unwrap_or(gitdir);
+                        format!(
+                            "the worktree at {} (if that's gone, `git worktree prune` forgets it)",
+                            crate::untrusted::path(Path::new(folder))
+                        )
+                    }
+                    _ => format!("the worktree {}", crate::untrusted::path(Path::new(&name))),
+                };
+                checkouts.push((dir, shown));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -168,15 +280,13 @@ pub fn checked_out(repo: &Path, branch: &str) -> Option<String> {
         ("rebase-apply/head-name", "being rebased"),
         ("BISECT_START", "being bisected"),
     ];
-    for (folder, checkout) in &checkouts {
+    for (dir, checkout) in &checkouts {
         for (file, doing) in states {
-            let path = folder.join(file);
-            let text = match std::fs::read(&path) {
-                Ok(t) => t,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return unreadable(&path, &e),
+            let text = match read_capped(dir, file) {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(e) => return Some(format!("couldn't tell whether {checkout} uses it ({e})")),
             };
-            let text = String::from_utf8_lossy(&text);
             let named = text.trim();
             let named = named.strip_prefix("ref:").map(str::trim).unwrap_or(named);
             if named == full || file == "BISECT_START" && named == branch {
@@ -184,14 +294,44 @@ pub fn checked_out(repo: &Path, branch: &str) -> Option<String> {
             }
             if file == "HEAD" && named == "refs/heads/.invalid" {
                 return Some(
-                    "the repository keeps its refs in a reftable, where taskman can't \
-                             tell which checkouts use it"
+                    "the repository keeps its refs in a reftable, where taskman can't tell which \
+                     checkouts use it"
                         .into(),
                 );
             }
         }
     }
     None
+}
+
+/// The start of the file `rel` (a name, or a folder's and a name) in the open folder `dir`, read
+/// without following a link and up to `STATE_CAP`: None when it isn't there, Err for anything
+/// but a file.
+fn read_capped(dir: &std::os::fd::OwnedFd, rel: &str) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let gone = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(e),
+    };
+    let (folder, name) = match rel.split_once('/') {
+        Some((folder, name)) => match super::open_dir(Some(dir), std::ffi::OsStr::new(folder)) {
+            Ok(fd) => (Some(fd), name),
+            Err(e) => return gone(e),
+        },
+        None => (None, rel),
+    };
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let at = folder.as_ref().unwrap_or(dir);
+    let file = match crate::jail::open_at(Some(at), std::ffi::OsStr::new(name), flags) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(e) => return gone(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other(format!("{rel} isn't a file")));
+    }
+    let mut text = Vec::new();
+    file.take(STATE_CAP).read_to_end(&mut text)?;
+    Ok(Some(String::from_utf8_lossy(&text).into_owned()))
 }
 
 /// The user's repository as a clone's origin: its git folder when that's a folder, else the
@@ -205,6 +345,12 @@ fn source(repo: &Path) -> PathBuf {
     }
 }
 
+/// Whether git's message says its check of each object refused one (`transfer.fsckObjects`), as
+/// it says it with `LC_ALL=C`: never by a word a path could hold.
+fn fsck_refused(said: &str) -> bool {
+    said.contains("fsck error") || said.contains("error in object")
+}
+
 /// Builds the clone in the folder `folder::make` made, as `git clone` would but in place: `init`
 /// into the prepared `.git`, origin set to the user's repository (its branches as `origin/*`, and
 /// its copy of its remote's as `upstream/*`, which the session updates with `git fetch origin`),
@@ -215,9 +361,12 @@ fn source(repo: &Path) -> PathBuf {
 /// starts at `start` all the same, where its work is followed from.
 pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<String>, String> {
     let start = record.start.as_deref().ok_or("the clone's starting commit wasn't saved")?;
+    let _working = super::folder::working(record)?;
     let clone = &record.real;
     let git = || {
         let mut cmd = host.own_git();
+        // Its messages in English, which `fsck_refused` reads.
+        cmd.env("LC_ALL", "C");
         cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true"]);
         cmd.args(["-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false"]);
         cmd.arg("-C").arg(clone);
@@ -227,7 +376,7 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
         match crate::proc::run(cmd, limit) {
             Ok(o) if o.status.success() => Ok(()),
             // Every object is checked as it comes, the user's own too.
-            Ok(o) if said(&o).contains("fsck") => Err(format!(
+            Ok(o) if fsck_refused(&said(&o)) => Err(format!(
                 "{what} failed: git's check of each object (transfer.fsckObjects) refused one in \
                  your repository: {}",
                 said(&o)
@@ -280,9 +429,7 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
     }))
 }
 
-/// Linux only, as the clone's folder is (`folder`).
 #[cfg(test)]
-#[cfg(target_os = "linux")]
 mod tests {
     use super::*;
     use crate::clone::{At, Stage, folder};
@@ -394,7 +541,9 @@ mod tests {
         git(&host, &repo, &["checkout", "-q", "main"]);
         let wt = repo.parent().unwrap().join("wt");
         git(&host, &repo, &["worktree", "add", "-q", &wt.to_string_lossy(), "eng-52"]);
-        assert!(undo().unwrap().contains("the worktree wt"));
+        let why = undo().unwrap();
+        let at = format!("the worktree at {}", wt.display());
+        assert!(why.contains(&at) && why.contains("git worktree prune"), "{why}");
         both(&host);
         git(&host, &repo, &["worktree", "remove", &wt.to_string_lossy()]);
         let state = repo.join(".git/rebase-merge");
@@ -405,15 +554,63 @@ mod tests {
         std::fs::write(repo.join(".git/BISECT_START"), "eng-52\n").unwrap();
         assert!(undo().unwrap().contains("being bisected"));
         std::fs::remove_file(repo.join(".git/BISECT_START")).unwrap();
-        // A HEAD that can't be read counts as using it.
+        // A HEAD that can't be read counts as using it: not a file, or a link, which isn't
+        // followed.
         let head = repo.join(".git/worktrees/gone");
         std::fs::create_dir_all(head.join("HEAD")).unwrap();
         assert!(undo().unwrap().contains("couldn't tell"));
+        std::fs::remove_dir_all(head.join("HEAD")).unwrap();
+        let elsewhere = repo.parent().unwrap().join("elsewhere");
+        std::fs::write(&elsewhere, "ref: refs/heads/main\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, head.join("HEAD")).unwrap();
+        assert!(undo().unwrap().contains("couldn't tell"));
         std::fs::remove_dir_all(&head).unwrap();
+        // Only its start is read.
+        let long =
+            format!("ref: refs/heads/eng-52{}", " ".repeat(usize::try_from(STATE_CAP).unwrap()));
+        std::fs::write(repo.join(".git/BISECT_START"), format!("{}x", &long[5..])).unwrap();
+        assert!(undo().unwrap().contains("being bisected"));
+        std::fs::remove_file(repo.join(".git/BISECT_START")).unwrap();
         let default = Record { default: "eng-52".into(), ..r.clone() };
         assert!(undo_branch(&host, &repo, &default).unwrap().unwrap().contains("default branch"));
         both(&host);
         assert_eq!(undo(), None);
+        assert_eq!(refs(&host, &repo), "refs/heads/main");
+    }
+
+    /// The default branch as origin's `HEAD` says now is kept too, and so is any while origin has
+    /// one that can't be read; with no origin, the saved one alone counts.
+    #[test]
+    fn the_default_branch_now_is_never_undone() {
+        let (host, repo, r) = setup("default-now");
+        branch(&host, &repo, &r, false).unwrap();
+        let undo = || undo_branch(&host, &repo, &r).unwrap();
+        git(&host, &repo, &["remote", "add", "origin", &repo.to_string_lossy()]);
+        assert!(undo().unwrap().contains("couldn't tell origin's default branch"));
+        git(&host, &repo, &["update-ref", "refs/remotes/origin/eng-52", "main"]);
+        git(
+            &host,
+            &repo,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/eng-52"],
+        );
+        assert!(undo().unwrap().contains("origin's default branch"));
+        git(&host, &repo, &["update-ref", "refs/remotes/origin/main", "main"]);
+        git(
+            &host,
+            &repo,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+        );
+        assert_eq!(undo(), None);
+        assert!(!refs(&host, &repo).contains("refs/heads/eng-52"));
+    }
+
+    /// A branch the user deleted takes its `set` ref with it, and nothing else.
+    #[test]
+    fn a_deleted_branch_takes_only_its_set_ref() {
+        let (host, repo, r) = setup("deleted");
+        branch(&host, &repo, &r, false).unwrap();
+        git(&host, &repo, &["branch", "-q", "-D", "eng-52"]);
+        assert_eq!(undo_branch(&host, &repo, &r), Ok(None));
         assert_eq!(refs(&host, &repo), "refs/heads/main");
     }
 
@@ -428,6 +625,16 @@ mod tests {
         assert_eq!(undo_branch(&host, &repo, &r), Ok(None));
         let left = git(&host, &repo, &["config", "--list", "--local"]);
         assert!(!left.contains("branch.eng-52"), "{left}");
+        // A try that stopped before its tracking was written: the next writes it.
+        branch(&host, &repo, &r, false).unwrap();
+        assert_eq!(branch(&host, &repo, &r, true), Ok(r.start.clone().unwrap()));
+        assert_eq!(git(&host, &repo, &["config", "branch.eng-52.merge"]), "refs/heads/eng-52");
+        // The user's branch, made without taskman, keeps its configuration as it is.
+        let theirs = Record { branch: "theirs".into(), id: "fedcba9876543210".into(), ..r };
+        git(&host, &repo, &["branch", "-q", "theirs", "main"]);
+        branch(&host, &repo, &theirs, true).unwrap();
+        let left = git(&host, &repo, &["config", "--list", "--local"]);
+        assert!(!left.contains("branch.theirs"), "{left}");
     }
 
     /// The clone is built in the folder taskman made, on its branch at `start` tracking the
@@ -526,7 +733,8 @@ mod tests {
         assert!(folder::delete(&r, At::Path, true).is_ok());
     }
 
-    /// A clone that fails to build says why; what it made is the caller's to delete.
+    /// A clone that fails to build says why, at the step that failed; what it made is the
+    /// caller's to delete.
     #[test]
     fn a_failed_build_says_why() {
         let (host, repo, mut r) = setup("fail");
@@ -536,5 +744,39 @@ mod tests {
         let why = repository(&host, &repo, &r).unwrap_err();
         assert!(why.contains("fetching the repository into the clone failed"), "{why}");
         assert!(folder::delete(&r, At::Path, true).is_ok());
+        // Fetched, but a file in the way of the checkout.
+        let (host, repo, mut r) = setup("fail-checkout");
+        branch(&host, &repo, &r, false).unwrap();
+        r.identity = Some(folder::make(&r).unwrap());
+        std::fs::write(r.path.join("README"), "in the way").unwrap();
+        let why = repository(&host, &repo, &r).unwrap_err();
+        assert!(why.starts_with("checking out the clone failed"), "{why}");
+        assert!(folder::delete(&r, At::Path, true).is_ok());
+    }
+
+    /// An object git's check refuses is said to be that, and nothing else is: not a path that
+    /// holds the word.
+    #[test]
+    fn an_object_git_refuses_says_so() {
+        let (host, repo, mut r) = setup("fsck");
+        let tree = git(&host, &repo, &["rev-parse", "main^{tree}"]);
+        let bad =
+            format!("tree {tree}\nauthor t <t@e> 1 +99999999\ncommitter t <t@e> 1 +0000\n\nx\n");
+        let path = repo.parent().unwrap().join("bad-commit");
+        std::fs::write(&path, bad).unwrap();
+        let args = ["hash-object", "-t", "commit", "--literally", "-w", &path.to_string_lossy()];
+        let commit = git(&host, &repo, &args);
+        git(&host, &repo, &["update-ref", "refs/heads/main", &commit]);
+        r.start = Some(commit);
+        branch(&host, &repo, &r, false).unwrap();
+        r.identity = Some(folder::make(&r).unwrap());
+        let why = repository(&host, &repo, &r).unwrap_err();
+        assert!(why.contains("git's check of each object"), "{why}");
+        assert!(folder::delete(&r, At::Path, true).is_ok());
+        assert!(fsck_refused("fatal: fsck error in packed object"));
+        assert!(fsck_refused("error in object: unshallow"));
+        assert!(!fsck_refused(
+            "fatal: '/home/u/fsck-tools/acme' does not appear to be a git repository"
+        ));
     }
 }

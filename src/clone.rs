@@ -12,18 +12,23 @@
 //! - No git of taskman's runs at or under a record's path on the host (`allowed`).
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::ffi::OsStr;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
+// Linux only, as sandboxed sessions are: elsewhere a folder can't be opened for its path alone.
+#[cfg(target_os = "linux")]
 pub mod folder;
+#[cfg(target_os = "linux")]
 pub mod make;
 
 /// The file in a clone's `.git` that holds its record's token: made by taskman right after the
 /// folder, before anything is cloned into it.
+#[cfg(target_os = "linux")]
 pub const TOKEN_FILE: &str = "taskman-token";
 
 /// Where a clone's refs live in the user's repository: `refs/taskman/<id>/import` and
@@ -155,6 +160,7 @@ impl Record {
     }
 
     /// The name the folder is renamed to while it's being removed.
+    #[cfg(target_os = "linux")]
     pub fn removing_name(&self) -> String {
         format!(".taskman-removing-{}", self.id)
     }
@@ -412,7 +418,9 @@ pub enum Action {
     Delete { then_drop: bool },
     /// Only tidy an empty folder (no identity was saved), then retry or drop.
     Tidy { then_drop: bool },
-    /// Finish removing `.taskman-removing-<id>`, then drop the record.
+    /// Finish removing `.taskman-removing-<id>`, then drop the record: by deleting it, or where
+    /// that can't tell it's the record's (no token, no birth time saved: a deletion cut short),
+    /// by tidying what's empty there (`folder::tidy`).
     FinishRemoving,
     /// To Closing: its ticket is gone.
     Close,
@@ -515,6 +523,7 @@ pub fn not_ours(record: &Record, retry: bool) -> String {
 /// What's at `record`'s path and its removal name, looked at without following a link: each a
 /// folder whose identity is the record's or not, and for one that is, whether its `.git` holds the
 /// record's token.
+#[cfg(target_os = "linux")]
 pub fn observe(record: &Record) -> Seen {
     let Some(parent) = record.real.parent() else {
         let none = Found::Unknown("its path has no parent".into());
@@ -568,6 +577,7 @@ fn same(saved: &Identity, now: &Identity) -> bool {
 }
 
 /// Whether the open folder `fd` is closed off: no permission at all.
+#[cfg(target_os = "linux")]
 fn closed_off(fd: &OwnedFd) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let Ok(file) = fd.try_clone().map(std::fs::File::from) else { return false };
@@ -576,6 +586,7 @@ fn closed_off(fd: &OwnedFd) -> bool {
 
 /// Whether the folder `folder`'s `.git` holds `token` in `TOKEN_FILE`, each opened without
 /// following a link.
+#[cfg(target_os = "linux")]
 fn holds_token(folder: &OwnedFd, token: &str) -> bool {
     use std::io::Read;
     let Ok(git) = open_dir(Some(folder), OsStr::new(".git")) else { return false };
@@ -593,20 +604,15 @@ fn holds_token(folder: &OwnedFd, token: &str) -> bool {
 
 /// The folder `name`, in `dir` or from here, opened for its path only and without following a
 /// link: Err (`ENOTDIR`, `ELOOP`) for anything else at it.
+#[cfg(target_os = "linux")]
 pub fn open_dir(dir: Option<&OwnedFd>, name: &OsStr) -> io::Result<OwnedFd> {
-    #[cfg(target_os = "linux")]
-    let only_path = libc::O_PATH;
-    #[cfg(not(target_os = "linux"))]
-    let only_path = libc::O_RDONLY;
-    crate::jail::open_at(
-        dir,
-        name,
-        only_path | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    )
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    crate::jail::open_at(dir, name, flags)
 }
 
 /// The identity of the open folder `fd`: its inode, and its birth time where the system gives
 /// one.
+#[cfg(target_os = "linux")]
 pub fn identity(fd: &OwnedFd) -> io::Result<Identity> {
     use std::os::unix::fs::MetadataExt;
     let file = std::fs::File::from(fd.try_clone()?);
@@ -632,11 +638,6 @@ fn birth(fd: &OwnedFd) -> Option<(i64, u32)> {
         .then_some((sx.stx_btime.tv_sec, sx.stx_btime.tv_nsec))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn birth(_fd: &OwnedFd) -> Option<(i64, u32)> {
-    None
-}
-
 /// The records' paths, as written and resolved, the guard compares with: shared, so a check runs
 /// on a copy of its own while the TUI hands over the next.
 type Paths = Arc<[(PathBuf, PathBuf)]>;
@@ -652,47 +653,6 @@ enum Source {
     /// None: a sandbox-off session's hook, which never runs in a record's folder and reads
     /// nothing it didn't before.
     Off,
-}
-
-/// How long the guard waits for a path to be resolved before it refuses the call: a folder on a
-/// mount that hangs can't hold up whoever asked for longer.
-const RESOLVE_LIMIT: Duration = Duration::from_secs(2);
-
-/// The same on the UI thread (`on_ui_thread`), which draws the screen: a slow drive refuses the
-/// call ("try again"), while its resolve goes on, rather than freezing the screen.
-const UI_RESOLVE_LIMIT: Duration = Duration::from_millis(150);
-
-thread_local! {
-    static UI_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Marks this thread as the TUI's: the guard waits on it for `UI_RESOLVE_LIMIT` at most.
-pub fn on_ui_thread() {
-    UI_THREAD.with(|u| u.set(true));
-}
-
-/// How long the guard waits for a resolve on this thread.
-fn resolve_limit() -> Duration {
-    if UI_THREAD.with(std::cell::Cell::get) { UI_RESOLVE_LIMIT } else { RESOLVE_LIMIT }
-}
-
-/// What the guard says when a path didn't resolve in time: a drive slow to answer, or one that
-/// hangs, never a clone found.
-fn not_in_time(p: &Path, then: &str) -> String {
-    format!(
-        "taskman couldn't check {} in time (is its drive slow to answer?), so {then}; try again",
-        crate::untrusted::path(p)
-    )
-}
-
-/// What resolving a path came to (`resolve`).
-#[derive(Debug, PartialEq)]
-pub enum Resolved {
-    To(PathBuf),
-    /// Nothing there to resolve: only the path as written is compared.
-    Not,
-    /// It didn't answer in time.
-    Hung,
 }
 
 /// The guard on taskman's own git calls (`allowed`): one for the process, and one for each test's
@@ -711,8 +671,7 @@ impl Guard {
     }
 
     /// The records' paths as the guard has them now, read first if they haven't been: None when
-    /// it's off. The lock is held only to copy out the shared list, never while a file is read or
-    /// a path resolved.
+    /// it's off. The lock is held only to copy out the shared list, never while a file is read.
     fn paths(&self) -> Result<Option<Paths>, String> {
         let lock = || self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*lock() {
@@ -731,13 +690,8 @@ impl Guard {
         }
     }
 
-    /// `allowed` for this guard, resolving paths with `resolve`.
-    pub fn allowed_with(
-        &self,
-        repo: &Path,
-        dir: &Path,
-        resolve: impl Fn(&Path) -> Resolved,
-    ) -> io::Result<()> {
+    /// `allowed` for this guard.
+    pub fn allowed_with(&self, repo: &Path, dir: &Path) -> io::Result<()> {
         let paths = self.paths().map_err(|why| {
             refused(format!(
                 "taskman couldn't read its saved state to tell which folders are sandboxed \
@@ -751,120 +705,37 @@ impl Guard {
                 crate::untrusted::path(at)
             ))
         };
-        let asked: &[&Path] = if repo == dir { &[repo] } else { &[repo, dir] };
-        // As written first, which needs no look at the disk.
-        for p in asked {
+        for p in [repo, dir] {
             if let Some(at) = inside(&paths, p) {
                 return Err(shown(at));
-            }
-        }
-        for p in asked {
-            match resolve(p) {
-                Resolved::To(real) => {
-                    if let Some(at) = inside(&paths, &real) {
-                        return Err(shown(at));
-                    }
-                }
-                Resolved::Not => {}
-                Resolved::Hung => return Err(refused(not_in_time(p, "it ran no git there"))),
             }
         }
         Ok(())
     }
 
-    /// Why nothing may remove `folder`, if so: it holds a record's folder or is inside one, as
-    /// written or resolved.
-    fn clear_of(&self, folder: &Path, resolve: impl Fn(&Path) -> Resolved) -> Result<(), String> {
+    /// The record's folder `folder` is at, in or around, as written or resolved, if any: what
+    /// `then` says of it; Err too when the records can't be read, as `doing` can't be told safe.
+    fn near(
+        &self,
+        folder: &Path,
+        doing: &str,
+        then: impl Fn(&Path) -> String,
+    ) -> Result<(), String> {
         let paths = self.paths().map_err(|why| {
             format!(
                 "taskman couldn't read its saved state to tell which folders are sandboxed \
-                 sessions' own ({why}), so it removes nothing until it can"
+                 sessions' own ({why}), so it {doing} until it can"
             )
         })?;
         let Some(paths) = paths.filter(|p| !p.is_empty()) else { return Ok(()) };
-        let near = |p: &Path| {
-            paths.iter().find(|(path, real)| overlap(path, p) || overlap(real, p)).map(|(a, _)| a)
-        };
-        let shown = crate::untrusted::path(folder);
-        let held = |at: &Path| {
-            format!(
-                "{shown} isn't removed: a sandboxed session's own clone is at {}",
-                crate::untrusted::path(at)
-            )
-        };
-        if let Some(at) = near(folder) {
-            return Err(held(at));
-        }
-        match resolve(folder) {
-            Resolved::To(real) => near(&real).map_or(Ok(()), |at| Err(held(at))),
-            Resolved::Not => Ok(()),
-            Resolved::Hung => Err(not_in_time(folder, "it removed nothing")),
-        }
+        let at = paths.iter().find(|(path, real)| overlap(path, folder) || overlap(real, folder));
+        at.map_or(Ok(()), |(at, _)| Err(then(at)))
     }
 }
 
 /// The record whose folder holds `p`, as written or resolved, if one does.
 fn inside<'a>(paths: &'a [(PathBuf, PathBuf)], p: &Path) -> Option<&'a Path> {
     paths.iter().find(|(path, real)| p.starts_with(path) || p.starts_with(real)).map(|(a, _)| &**a)
-}
-
-/// `p` resolved, by a thread of its own that's given up on after `RESOLVE_LIMIT`: a resolve on a
-/// mount that hangs is left to finish, or not, on its own (`Resolver`).
-pub fn resolve(p: &Path) -> Resolved {
-    static RESOLVER: Resolver = Resolver::new();
-    RESOLVER.resolve(p, resolve_limit(), |p| std::fs::canonicalize(p))
-}
-
-/// How many resolves may be under way at once, hung ones included.
-const RESOLVING_AT_MOST: usize = 4;
-
-/// The resolves under way: no path has two at once, and no more than `RESOLVING_AT_MOST` run, so
-/// calls on a mount that hangs leave a few threads waiting on it, never one more for each call.
-/// Past either, a call is refused at once (`Hung`), without a thread.
-pub struct Resolver {
-    pending: Mutex<Vec<PathBuf>>,
-}
-
-impl Resolver {
-    pub const fn new() -> Resolver {
-        Resolver { pending: Mutex::new(Vec::new()) }
-    }
-
-    fn pending(&self) -> std::sync::MutexGuard<'_, Vec<PathBuf>> {
-        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// `p` resolved by `canonical` on a thread of its own, waited on for `limit`.
-    fn resolve(
-        &'static self,
-        p: &Path,
-        limit: Duration,
-        canonical: impl FnOnce(&Path) -> io::Result<PathBuf> + Send + 'static,
-    ) -> Resolved {
-        {
-            let mut pending = self.pending();
-            if pending.len() >= RESOLVING_AT_MOST || pending.iter().any(|q| q == p) {
-                return Resolved::Hung;
-            }
-            pending.push(p.to_path_buf());
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let owned = p.to_path_buf();
-        let started = std::thread::Builder::new().name("taskman-resolve".into()).spawn(move || {
-            let real = canonical(&owned);
-            self.pending().retain(|q| *q != owned);
-            let _ = tx.send(real);
-        });
-        if started.is_err() {
-            self.pending().retain(|q| q != p);
-            return Resolved::Hung;
-        }
-        match rx.recv_timeout(limit) {
-            Ok(Ok(real)) => Resolved::To(real),
-            Ok(Err(_)) => Resolved::Not,
-            Err(_) => Resolved::Hung,
-        }
-    }
 }
 
 #[cfg(not(test))]
@@ -910,22 +781,48 @@ pub fn guard_from(state: &Path) {
 /// Whether git of taskman's may run with `repo` as the project and `dir` as its folder: never at
 /// or under a clone's folder (`Record::holds`), as written or resolved. The clone's `.git` is the
 /// session's, so git run there on the host would run its configuration and hooks. `git::command_in`
-/// asks it for every call. With no records it does nothing more. With records, git of any
-/// project, sandboxed or not, is refused in one more case: a path written outside every clone
-/// that doesn't resolve in time (`RESOLVE_LIMIT`, on the UI thread `UI_RESOLVE_LIMIT`), or whose
-/// resolve from an earlier call is still under way (`Resolver`): a drive slow to answer. Only `repo` and `dir` are looked
-/// at, never the arguments: a fetch from a clone must go through the jail (`jail::upload_pack`),
-/// never `git fetch <clone>`, which would run `git-upload-pack` on the host in the clone's
-/// repository.
+/// asks it for every call. It compares the paths as they're given, and looks at nothing on the
+/// disk: it never waits, and never refuses git outside every clone. So the paths taskman runs git
+/// in are stored resolved, or resolved where they come in (a project's folder as it's added, a
+/// worktree as git lists it, the working folder), and a clone is never made at, in or around one
+/// (`check_path`); a session can't make a path outside its clone lead into it. Only `repo` and
+/// `dir` are looked at, never the arguments: a fetch from a clone must go through the jail
+/// (`jail::upload_pack`), never `git fetch <clone>`, which would run `git-upload-pack` on the
+/// host in the clone's repository.
 pub fn allowed(repo: &Path, dir: &Path) -> io::Result<()> {
-    with_guard(|g| g.allowed_with(repo, dir, resolve))
+    with_guard(|g| g.allowed_with(repo, dir))
 }
 
 /// Why nothing of taskman's may remove `folder` (a worktree's), if so: it holds a sandboxed
 /// session's clone or is inside one, and `git worktree remove --force` would delete it whatever
 /// it holds.
 pub fn clear_of(folder: &Path) -> Result<(), String> {
-    with_guard(|g| g.clear_of(folder, resolve))
+    let shown = crate::untrusted::path(folder);
+    with_guard(|g| {
+        g.near(folder, "removes nothing", |at| {
+            format!(
+                "{shown} isn't removed: a sandboxed session's own clone is at {}",
+                untrusted(at)
+            )
+        })
+    })
+}
+
+/// Why `folder` can't be a project's or a worktree's, if so: it's at, in or around a sandboxed
+/// session's clone, where git of taskman's mustn't run. Given resolved, as it comes in (the
+/// project form's folder, a worktree's): the other way round, `check_path` keeps a clone from
+/// them.
+pub fn apart(folder: &Path) -> Result<(), String> {
+    let shown = crate::untrusted::path(folder);
+    with_guard(|g| {
+        g.near(folder, "adds no folder", |at| {
+            format!(
+                "{shown} is at, in or around a sandboxed session's own clone, at {}; pick \
+                 another folder",
+                untrusted(at)
+            )
+        })
+    })
 }
 
 fn refused(why: String) -> io::Error {
@@ -982,6 +879,7 @@ pub fn forget_guard() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
 
     pub(crate) fn record(stage: Stage) -> Record {
         Record {
@@ -1427,153 +1325,21 @@ pub(crate) mod tests {
         g
     }
 
-    /// With no records, or off, the guard looks at nothing: no path is resolved.
+    /// With no records, or off, the guard refuses nothing; with one, git at or under its folder,
+    /// as written or resolved, and nothing else.
     #[test]
-    fn the_guard_does_nothing_without_records() {
-        let calls = std::cell::Cell::new(0);
-        let count = |_: &Path| {
-            calls.set(calls.get() + 1);
-            Resolved::Not
-        };
+    fn the_guard_compares_paths_as_given() {
         let p = Path::new("/work/acme");
-        given(&[]).allowed_with(p, p, count).unwrap();
+        given(&[]).allowed_with(p, p).unwrap();
         let off = Guard::new();
         off.set(Source::Off);
-        off.allowed_with(p, p, count).unwrap();
-        assert_eq!(calls.get(), 0);
-        // With one, a path that is the clone as written needs no resolve either.
+        off.allowed_with(p, Path::new("/c/clone")).unwrap();
         let one = given(&[("/c/clone", "/real/clone")]);
-        assert!(one.allowed_with(Path::new("/c/clone/x"), p, count).is_err());
-        assert_eq!(calls.get(), 0);
-        assert!(one.allowed_with(p, p, count).is_ok());
-        assert_eq!(calls.get(), 1);
-    }
-
-    /// A check resolving a path that hangs holds up no other: not another thread's check, nor
-    /// the TUI handing over its records. One that hangs past its limit is refused.
-    #[test]
-    fn a_hung_resolve_holds_up_no_other_check() {
-        use std::sync::mpsc::channel;
-        let g = Arc::new(given(&[("/c/clone", "/real/clone")]));
-        let (entered, inside) = channel();
-        let (release, released) = channel::<()>();
-        let slow = {
-            let g = g.clone();
-            std::thread::spawn(move || {
-                let p = Path::new("/w/link");
-                g.allowed_with(p, p, |_| {
-                    entered.send(()).unwrap();
-                    released.recv().unwrap();
-                    Resolved::To("/real/clone/sub".into())
-                })
-            })
-        };
-        inside.recv().unwrap();
-        let (done, answered) = channel();
-        let quick = {
-            let g = g.clone();
-            std::thread::spawn(move || {
-                let p = Path::new("/w/other");
-                let free = g.allowed_with(p, p, |_| Resolved::Not).is_ok();
-                let clone = Path::new("/c/clone");
-                let held = g.allowed_with(clone, clone, |_| Resolved::Not).is_err();
-                g.set(Source::Given(Ok(Arc::new([(
-                    PathBuf::from("/c/clone"),
-                    PathBuf::from("/real/clone"),
-                )]))));
-                done.send((free, held)).unwrap();
-            })
-        };
-        let answer = answered.recv_timeout(Duration::from_secs(10));
-        release.send(()).unwrap();
-        assert_eq!(answer, Ok((true, true)), "a check waited on another's resolve");
-        quick.join().unwrap();
-        // The slow one, resolved into the clone, is refused.
-        assert!(slow.join().unwrap().is_err());
-        let p = Path::new("/w/far");
-        let e = g.allowed_with(p, p, |_| Resolved::Hung).unwrap_err();
-        assert!(e.to_string().contains("couldn't check /w/far in time"), "{e}");
-        assert!(e.to_string().ends_with("try again"), "{e}");
-        let e = g.clear_of(p, |_| Resolved::Hung).unwrap_err();
-        assert!(e.contains("removed nothing; try again"), "{e}");
-    }
-
-    /// The UI thread waits on a resolve for a moment only; other threads, a while.
-    #[test]
-    fn the_ui_thread_waits_on_a_resolve_for_a_moment() {
-        assert_eq!(resolve_limit(), RESOLVE_LIMIT);
-        let ui = std::thread::spawn(|| {
-            on_ui_thread();
-            resolve_limit()
-        });
-        assert_eq!(ui.join().unwrap(), UI_RESOLVE_LIMIT);
-        assert!(UI_RESOLVE_LIMIT <= Duration::from_millis(200));
-    }
-
-    /// A resolve gives the real path, nothing for a path that isn't there, and is given up on
-    /// when it doesn't answer.
-    #[test]
-    fn resolves_by_a_thread_of_its_own() {
-        let root = crate::store::scratch::dir().join("clone-resolve");
-        std::fs::create_dir_all(root.join("real")).unwrap();
-        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
-        let real = std::fs::canonicalize(root.join("real")).unwrap();
-        assert_eq!(resolve(&root.join("link")), Resolved::To(real));
-        assert_eq!(resolve(&root.join("nothing")), Resolved::Not);
-    }
-
-    /// Resolves that hang leave at most one thread for each path and a few in all: a call past
-    /// either is refused at once without starting another. Once they end, resolving goes on.
-    #[test]
-    fn hung_resolves_dont_pile_up() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static RESOLVER: Resolver = Resolver::new();
-        static STARTED: AtomicUsize = AtomicUsize::new(0);
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let held = Arc::new(Mutex::new(held));
-        let hang = || {
-            let held = held.clone();
-            move |p: &Path| {
-                STARTED.fetch_add(1, Ordering::SeqCst);
-                let _ = held.lock().unwrap().recv();
-                Ok(p.to_path_buf())
-            }
-        };
-        let short = Duration::from_millis(20);
-        let at = |n: usize| PathBuf::from(format!("/hung/{n}"));
-        assert_eq!(RESOLVER.resolve(&at(0), short, hang()), Resolved::Hung);
-        // The same path again starts nothing.
-        assert_eq!(RESOLVER.resolve(&at(0), short, hang()), Resolved::Hung);
-        assert_eq!(STARTED.load(Ordering::SeqCst), 1);
-        for n in 1..RESOLVING_AT_MOST {
-            assert_eq!(RESOLVER.resolve(&at(n), short, hang()), Resolved::Hung);
-        }
-        let started = || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while STARTED.load(Ordering::SeqCst) < RESOLVING_AT_MOST
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::yield_now();
-            }
-            STARTED.load(Ordering::SeqCst)
-        };
-        assert_eq!(started(), RESOLVING_AT_MOST);
-        // Past the limit, nothing starts, whatever the path.
-        let free = Path::new("/free");
-        assert_eq!(RESOLVER.resolve(free, short, |p| Ok(p.to_path_buf())), Resolved::Hung);
-        assert_eq!(STARTED.load(Ordering::SeqCst), RESOLVING_AT_MOST);
-        for _ in 0..RESOLVING_AT_MOST {
-            release.send(()).unwrap();
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !RESOLVER.pending().is_empty() && std::time::Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        let long = Duration::from_secs(10);
-        assert_eq!(
-            RESOLVER.resolve(free, long, |p| Ok(p.to_path_buf())),
-            Resolved::To(free.into())
-        );
+        assert!(one.allowed_with(Path::new("/c/clone/x"), p).is_err());
+        assert!(one.allowed_with(p, Path::new("/real/clone")).is_err());
+        assert!(one.allowed_with(p, Path::new("/c/clone-2")).is_ok(), "a sibling's name");
+        assert!(one.allowed_with(p, Path::new("/c")).is_ok(), "the folder around it");
+        assert!(one.allowed_with(p, p).is_ok());
     }
 
     /// Records handed to a guard refuse git there from any thread: the guard is one value,
@@ -1587,7 +1353,7 @@ pub(crate) mod tests {
         g.set(Source::Given(Ok(Arc::new([(root.join("clone"), real)]))));
         let worker = {
             let (g, dir) = (g.clone(), root.join("clone/sub"));
-            std::thread::spawn(move || g.allowed_with(&dir, &dir, resolve))
+            std::thread::spawn(move || g.allowed_with(&dir, &dir))
         };
         let e = worker.join().unwrap().unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
@@ -1595,7 +1361,7 @@ pub(crate) mod tests {
 
     /// The guard refuses git at or under a record's folder, as written or resolved, through
     /// `git::run` itself, and every call when the saved state can't be read, is newer, or is one
-    /// an earlier development build wrote.
+    /// an earlier development build wrote. A link into a clone is the caller's to resolve.
     #[test]
     fn the_guard_refuses_git_in_a_clone() {
         let root = crate::store::scratch::dir().join("clone-guard");
@@ -1608,7 +1374,8 @@ pub(crate) mod tests {
         hand_over(&[r]);
         let project = root.join("project");
         assert!(allowed(&project, &project).is_ok());
-        for dir in [root.join("clone"), root.join("clone/sub"), link.join("sub")] {
+        let real = std::fs::canonicalize(&link).unwrap();
+        for dir in [root.join("clone"), root.join("clone/sub"), real.join("sub")] {
             let e = allowed(&project, &dir).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{}", dir.display());
         }
@@ -1619,7 +1386,7 @@ pub(crate) mod tests {
             .status()
             .unwrap();
         assert!(made.success());
-        let e = crate::git::run(&link, &["status"], Duration::from_secs(10)).unwrap_err();
+        let e = crate::git::run(&real, &["status"], Duration::from_secs(10)).unwrap_err();
         assert!(crate::git::refused(&e) && e.to_string().contains("own clone"), "{e}");
         // Read from the saved state: no file is none for a command, but refuses a sandboxed
         // hook's; a newer format, one that can't be read, or an old development state refuses.
@@ -1653,17 +1420,33 @@ pub(crate) mod tests {
     /// Nothing removes a folder that holds a clone or is inside one, as written or resolved.
     #[test]
     fn no_removal_takes_a_clone_with_it() {
-        let g = given(&[("/w/clones/c", "/real/clones/c")]);
-        assert!(
-            g.clear_of(Path::new("/w/clones"), |_| Resolved::Not)
-                .unwrap_err()
-                .contains("/w/clones/c")
-        );
-        assert!(g.clear_of(Path::new("/w/clones/c/sub"), |_| Resolved::Not).is_err());
-        assert_eq!(g.clear_of(Path::new("/w/wt"), |_| Resolved::Not), Ok(()));
-        let into = |_: &Path| Resolved::To("/real".into());
-        assert!(g.clear_of(Path::new("/w/wt"), into).is_err());
-        assert!(g.clear_of(Path::new("/w/wt"), |_| Resolved::Hung).is_err());
-        assert_eq!(given(&[]).clear_of(Path::new("/w/clones"), |_| Resolved::Hung), Ok(()));
+        hand_over(&[Record {
+            path: "/w/clones/c".into(),
+            real: "/real/clones/c".into(),
+            ..record(Stage::Ready)
+        }]);
+        assert!(clear_of(Path::new("/w/clones")).unwrap_err().contains("/w/clones/c"));
+        assert!(clear_of(Path::new("/w/clones/c/sub")).is_err());
+        assert!(clear_of(Path::new("/real")).is_err());
+        assert_eq!(clear_of(Path::new("/w/wt")), Ok(()));
+        hand_over(&[]);
+        assert_eq!(clear_of(Path::new("/w/clones")), Ok(()));
+        forget_guard();
+    }
+
+    /// A project's or worktree's folder can't be at, in or around a clone, as written or
+    /// resolved.
+    #[test]
+    fn no_folder_taskman_works_in_is_near_a_clone() {
+        hand_over(&[Record {
+            path: "/w/clones/c".into(),
+            real: "/real/clones/c".into(),
+            ..record(Stage::Ready)
+        }]);
+        for p in ["/w/clones", "/w/clones/c/sub", "/real/clones/c", "/real"] {
+            assert!(apart(Path::new(p)).unwrap_err().contains("pick another"), "{p}");
+        }
+        assert_eq!(apart(Path::new("/w/clones/c2")), Ok(()));
+        forget_guard();
     }
 }

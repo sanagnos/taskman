@@ -527,3 +527,24 @@ fn deleting_a_project_removes_its_sessions_files_but_not_a_held_ones() {
     assert!(other.iter().all(|f| f.exists()));
     drop(outside);
 }
+
+/// A project typed as a link into a sandboxed session's clone is refused: the folder is resolved
+/// before git runs in it, and a folder at, in or around a clone is no project's.
+#[test]
+fn a_project_through_a_link_into_a_clone_is_refused() {
+    let mut app = offline(Saved::default());
+    let clone = store::state_dir().join("clones/ENG-52");
+    std::fs::create_dir_all(&clone).unwrap();
+    let link = store::state_dir().join("link");
+    std::os::unix::fs::symlink(&clone, &link).unwrap();
+    let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+    (r.path, r.real) = (clone.clone(), std::fs::canonicalize(&clone).unwrap());
+    crate::clone::hand_over(&[r]);
+    prefix(&mut app, KeyCode::Char('P'));
+    fill(&mut app, "Path", &link.display().to_string());
+    app.on_key(key(KeyCode::Enter));
+    let why = form_error(&app).unwrap_or_default();
+    assert!(why.contains("pick another folder"), "{why:?}");
+    assert!(saved().projects.is_empty());
+    crate::clone::forget_guard();
+}

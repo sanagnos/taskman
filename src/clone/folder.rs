@@ -8,11 +8,13 @@
 //! session took its own access to couldn't be opened at all.
 
 use super::{At, Identity, Record, TOKEN_FILE, identity, open_dir};
+use std::collections::BTreeSet;
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// How long closing off or tidying a folder may take: a look at a few entries.
@@ -20,6 +22,10 @@ const QUICK_LIMIT: Duration = Duration::from_secs(30);
 
 /// How long deleting a clone may take: every file of a checkout.
 const DELETE_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// How many names of a folder a deletion holds at a time: it reads more as it removes them, so a
+/// folder with millions of entries doesn't fill the memory.
+const BATCH: usize = 256;
 
 /// How deep a deletion goes. Past it, the deletion stops and the folder is left (closed off),
 /// rather than holding a descriptor for each of many thousand levels a session can make.
@@ -34,17 +40,51 @@ pub enum Gone {
     NotThere,
 }
 
+/// The records a step is under way for, by id and folder: one step at a time for each, a step
+/// given up on included (`limited`), which runs until it ends all the same.
+static WORKING: Mutex<BTreeSet<(String, PathBuf)>> = Mutex::new(BTreeSet::new());
+
+/// A step under way for a record: `working`'s mark, taken off when it's dropped.
+pub struct Working((String, PathBuf));
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        WORKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+    }
+}
+
+/// Marks a step under way for `record`, for as long as the mark is held; Err, starting nothing,
+/// while another is (one given up on that's still running too). Keyed by the folder as well as
+/// the id, which tests share.
+pub fn working(record: &Record) -> Result<Working, String> {
+    let key = (record.id.clone(), record.real.clone());
+    let mut w = WORKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !w.insert(key.clone()) {
+        return Err(format!(
+            "taskman is still working on {}; try again once that's done",
+            crate::untrusted::path(&record.path)
+        ));
+    }
+    Ok(Working(key))
+}
+
+/// The record's folder at `at`, to show.
+fn shown_at(record: &Record, at: At) -> String {
+    crate::untrusted::path(&record.path.with_file_name(name_at(record, at))).to_string()
+}
+
+/// Why the folder `shown` couldn't be opened: something else is there (a link, a file), or the
+/// error as it came (a drive that fails, a folder that can't be read).
+fn unopened(record: &Record, shown: &str, e: &io::Error) -> String {
+    match e.raw_os_error() {
+        Some(libc::ENOTDIR | libc::ELOOP) => not_ours(record),
+        _ => format!("couldn't open {shown}: {e}"),
+    }
+}
+
 /// Why a folder at a record's path isn't touched: it can't be told to be taskman's.
 pub fn not_ours(record: &Record) -> String {
     super::not_ours(record, true)
-}
-
-fn linux_only() -> Result<(), String> {
-    if cfg!(target_os = "linux") {
-        Ok(())
-    } else {
-        Err("sandboxed sessions run on Linux only".into())
-    }
 }
 
 /// The record's parent folder, opened.
@@ -67,9 +107,13 @@ fn name_at(record: &Record, at: At) -> OsString {
 /// Makes the record's folder, its `.git` and the token in it, each new (never one that was
 /// there) and through the one before, and on the disk before it says so: the folder's identity,
 /// which the caller saves before anything else goes in. What it made is taken away again when a
-/// step fails.
+/// step fails. Given up on after `QUICK_LIMIT`, as the other steps are: one given up on may make
+/// the folder still, which recovery tidies, as its identity wasn't saved.
 pub fn make(record: &Record) -> Result<Identity, String> {
-    linux_only()?;
+    limited(QUICK_LIMIT, record, make_now)
+}
+
+fn make_now(record: &Record) -> Result<Identity, String> {
     let shown = crate::untrusted::path(&record.path);
     let parent = parent(record).map_err(|e| {
         format!("couldn't open the folder {shown} goes in: {e}; is its drive mounted?")
@@ -84,7 +128,7 @@ pub fn make(record: &Record) -> Result<Identity, String> {
         if let Some(git) = git {
             let _ = unlink_at(git, OsStr::new(TOKEN_FILE), 0);
         }
-        let _ = tidy_now(&Record { identity: None, ..record.clone() });
+        let _ = tidy_now(record, At::Path);
         format!("couldn't make {shown}: {e}")
     };
     let dir = open_dir(Some(&parent), name(record)).map_err(|e| fail(e, None))?;
@@ -109,32 +153,41 @@ pub fn make(record: &Record) -> Result<Identity, String> {
     written.map_err(|e| fail(e, Some(&git)))
 }
 
-/// Tidies away a folder made for `record` that no session has had: its token, if it holds the
-/// record's, then its `.git` and the folder, each only while empty, so nothing else is lost. For
-/// one whose identity wasn't saved (taskman stopped, or the save failed), or a deletion cut short
-/// after its token went. Err (`not_ours`) when anything is left.
-pub fn tidy(record: &Record) -> Result<Gone, String> {
-    limited(QUICK_LIMIT, record, tidy_now)
+/// Tidies away the record's folder at `at`, each part only while empty, so nothing else is lost:
+/// its token, if it holds the record's, then its `.git` and the folder. At its path, for one no
+/// session has had whose identity wasn't saved (taskman stopped, or the save failed), or a
+/// deletion cut short after its token went. At its removal name, which is taskman's alone, for a
+/// deletion cut short there that can't be finished (`delete` refuses one with no token and no
+/// birth time saved): opened up first, as a deletion leaves it closed off. Err (`not_ours`) when
+/// anything is left.
+pub fn tidy(record: &Record, at: At) -> Result<Gone, String> {
+    limited(QUICK_LIMIT, record, move |r| tidy_now(r, at))
 }
 
-fn tidy_now(record: &Record) -> Result<Gone, String> {
-    linux_only()?;
-    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
-    let parent = match parent(record) {
-        Err(e) if gone(&e) => return Ok(Gone::NotThere),
-        p => p.map_err(|_| not_ours(record))?,
+fn tidy_now(record: &Record, at: At) -> Result<Gone, String> {
+    let shown = shown_at(record, at);
+    let name = name_at(record, at);
+    // A parent that isn't there may be a drive that isn't mounted: not proof of anything.
+    let parent = parent(record)
+        .map_err(|e| format!("couldn't open the folder of {shown}: {e}; is its drive mounted?"))?;
+    let dir = match open_dir(Some(&parent), &name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Gone::NotThere),
+        d => d.map_err(|e| unopened(record, &shown, &e))?,
     };
-    let dir = match open_dir(Some(&parent), name(record)) {
-        Err(e) if gone(&e) => return Ok(Gone::NotThere),
-        d => d.map_err(|_| not_ours(record))?,
-    };
+    let removing = matches!(at, At::Removing);
+    if removing {
+        let _ = open_up(&dir);
+    }
     if let Ok(git) = open_dir(Some(&dir), OsStr::new(".git")) {
+        if removing {
+            let _ = open_up(&git);
+        }
         if super::holds_token(&dir, &record.token) {
             let _ = unlink_at(&git, OsStr::new(TOKEN_FILE), 0);
         }
         let _ = unlink_at(&dir, OsStr::new(".git"), libc::AT_REMOVEDIR);
     }
-    match unlink_at(&parent, name(record), libc::AT_REMOVEDIR) {
+    match unlink_at(&parent, &name, libc::AT_REMOVEDIR) {
         Ok(()) => Ok(Gone::Removed),
         Err(_) => Err(not_ours(record)),
     }
@@ -151,13 +204,13 @@ pub fn delete(record: &Record, at: At, token: bool) -> Result<Gone, String> {
 }
 
 fn delete_now(record: &Record, at: At, token: bool) -> Result<Gone, String> {
-    linux_only()?;
-    let shown = crate::untrusted::path(&record.path);
+    let shown = shown_at(record, at);
     let name = name_at(record, at);
-    let parent = parent(record).map_err(|e| format!("couldn't open the folder of {shown}: {e}"))?;
+    let parent = parent(record)
+        .map_err(|e| format!("couldn't open the folder of {shown}: {e}; is its drive mounted?"))?;
     let dir = match open_dir(Some(&parent), &name) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Gone::NotThere),
-        d => d.map_err(|_| not_ours(record))?,
+        d => d.map_err(|e| unopened(record, &shown, &e))?,
     };
     if !surely_ours(record, &dir, token) {
         return Err(not_ours(record));
@@ -198,13 +251,13 @@ fn surely_ours(record: &Record, dir: &OwnedFd, token: bool) -> bool {
 /// Everything in the open folder `top`: the work tree, then `.git`'s contents, then its token
 /// (when it's a file; anything else there is a session's, and goes with the rest), then `.git`.
 fn remove_all(top: &OwnedFd) -> io::Result<()> {
-    let mount = mount_id(top);
+    let mount = mount_id(top)?;
     open_up(top)?;
     remove_tree(top, Some(OsStr::new(".git")), mount)?;
     fail_point("work")?;
     match open_dir(Some(top), OsStr::new(".git")) {
         Ok(git) => {
-            if mount.is_some() && mount_id(&git) != mount {
+            if mount_id(&git)? != mount {
                 return Err(io::Error::other("another file system is mounted inside it"));
             }
             open_up(&git)?;
@@ -233,9 +286,9 @@ pub fn seal(record: &Record, at: At) -> Result<(), String> {
 }
 
 fn seal_now(record: &Record, at: At) -> Result<(), String> {
-    linux_only()?;
-    let shown = crate::untrusted::path(&record.path);
-    let parent = parent(record).map_err(|e| format!("couldn't open the folder of {shown}: {e}"))?;
+    let shown = shown_at(record, at);
+    let parent = parent(record)
+        .map_err(|e| format!("couldn't open the folder of {shown}: {e}; is its drive mounted?"))?;
     let dir = open_dir(Some(&parent), &name_at(record, at))
         .map_err(|e| format!("couldn't close off {shown}: {e}"))?;
     let ours = record.identity.zip(identity(&dir).ok()).is_some_and(|(s, n)| super::same(&s, &n));
@@ -247,19 +300,25 @@ fn seal_now(record: &Record, at: At) -> Result<(), String> {
 }
 
 /// `f` on the record, on a thread of its own, given up on after `limit`: a drive that stops
-/// answering (a hung network mount) holds up nothing else, and the record is left as it is.
+/// answering (a hung network mount) holds up nothing else. A step given up on may still finish
+/// later, so what it did is read again before going by it (`observe`), and until it ends no other
+/// step starts on the record (`working`).
 fn limited<T: Send + 'static>(
     limit: Duration,
     record: &Record,
     f: impl FnOnce(&Record) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let shown = crate::untrusted::path(&record.path);
+    let working = working(record)?;
     let r = record.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("taskman-clone-folder".into())
         .spawn(move || {
-            let _ = tx.send(f(&r));
+            let done = f(&r);
+            // Off before the answer, so the caller's next step on the record can start.
+            drop(working);
+            let _ = tx.send(done);
         })
         .map_err(|e| format!("couldn't start on {shown}: {e}"))?;
     rx.recv_timeout(limit).unwrap_or_else(|e| match e {
@@ -276,19 +335,23 @@ fn limited<T: Send + 'static>(
 
 /// The entries of `top` and everything under them, but `skip`: each folder opened to its owner,
 /// emptied and removed, anything else unlinked. Walked with a stack of its own, one descriptor
-/// held for each level, and no deeper than `DEPTH_LIMIT`; a folder on another file system than
-/// `mount` (a mount point inside) stops it rather than being entered.
-fn remove_tree(top: &OwnedFd, skip: Option<&OsStr>, mount: Option<u64>) -> io::Result<()> {
+/// and a `BATCH` of names held for each level, and no deeper than `DEPTH_LIMIT`; a folder on
+/// another file system than `mount` (a mount point inside) stops it rather than being entered.
+fn remove_tree(top: &OwnedFd, skip: Option<&OsStr>, mount: u64) -> io::Result<()> {
     struct Level {
         fd: OwnedFd,
         name: OsString,
         left: Vec<OsString>,
     }
-    let mut left = names(top)?;
-    left.retain(|n| Some(n.as_os_str()) != skip);
+    let left = names(top, skip)?;
     let mut stack = vec![Level { fd: top.try_clone()?, name: OsString::new(), left }];
     loop {
+        let skip = if stack.len() == 1 { skip } else { None };
         let Some(level) = stack.last_mut() else { return Ok(()) };
+        if level.left.is_empty() {
+            // Those read are gone, so what's read now is what's left.
+            level.left = names(&level.fd, skip)?;
+        }
         let Some(name) = level.left.pop() else {
             let Some(done) = stack.pop() else { return Ok(()) };
             if let Some(up) = stack.last() {
@@ -305,12 +368,11 @@ fn remove_tree(top: &OwnedFd, skip: Option<&OsStr>, mount: Option<u64>) -> io::R
                         "it's more than {DEPTH_LIMIT} folders deep"
                     )));
                 }
-                if mount.is_some() && mount_id(&sub) != mount {
+                if mount_id(&sub)? != mount {
                     return Err(io::Error::other("another file system is mounted inside it"));
                 }
                 open_up(&sub)?;
-                let left = names(&sub)?;
-                stack.push(Level { fd: sub, name, left });
+                stack.push(Level { fd: sub, name, left: Vec::new() });
             }
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
                 unlink_at(at, &name, 0)?;
@@ -322,13 +384,14 @@ fn remove_tree(top: &OwnedFd, skip: Option<&OsStr>, mount: Option<u64>) -> io::R
     }
 }
 
-/// The names in the open folder `dir`, read through a descriptor of their own that's closed again.
-fn names(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
-    std::fs::read_dir(fd_path(dir))?.map(|e| e.map(|e| e.file_name())).collect()
+/// Up to `BATCH` names in the open folder `dir`, but `skip`, read through a descriptor of their
+/// own that's closed again.
+fn names(dir: &OwnedFd, skip: Option<&OsStr>) -> io::Result<Vec<OsString>> {
+    let read = std::fs::read_dir(fd_path(dir))?.map(|e| e.map(|e| e.file_name()));
+    read.filter(|n| n.as_ref().map_or(true, |n| Some(n.as_os_str()) != skip)).take(BATCH).collect()
 }
 
 /// Whether `name` in `dir` is a file, not followed if it's a link.
-#[cfg(target_os = "linux")]
 fn is_file_at(dir: &OwnedFd, name: &OsStr) -> bool {
     let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     crate::jail::open_at(Some(dir), name, flags)
@@ -336,15 +399,9 @@ fn is_file_at(dir: &OwnedFd, name: &OsStr) -> bool {
         .is_ok_and(|m| m.is_file())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn is_file_at(_dir: &OwnedFd, _name: &OsStr) -> bool {
-    false
-}
-
-/// The mount the open `fd` is on, where the system says (`statx`, Linux 5.8 and later): a
-/// device number can't tell, as a btrfs subvolume has one of its own.
-#[cfg(target_os = "linux")]
-fn mount_id(fd: &OwnedFd) -> Option<u64> {
+/// The mount the open `fd` is on, where the system says (`statx`, Linux 5.8 and later), else its
+/// device (`mount_of`).
+fn mount_id(fd: &OwnedFd) -> io::Result<u64> {
     // SAFETY: a statx of zeros, which statx fills in.
     let mut sx: libc::statx = unsafe { std::mem::zeroed() };
     // SAFETY: the path is an empty NUL-terminated string, `fd` is open, `sx` is this frame's.
@@ -357,12 +414,21 @@ fn mount_id(fd: &OwnedFd) -> Option<u64> {
             &raw mut sx,
         )
     };
-    (rc == 0 && sx.stx_mask & libc::STATX_MNT_ID != 0).then_some(sx.stx_mnt_id)
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(mount_of(&sx))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn mount_id(_fd: &OwnedFd) -> Option<u64> {
-    None
+/// The mount `sx` is on, or before Linux 5.8, which doesn't say, its device. Where a device
+/// can't tell a mount (a bind mount of the same file system) that lets a deletion in; where it
+/// tells more than one (a btrfs subvolume has a device of its own), it stops one that needn't.
+fn mount_of(sx: &libc::statx) -> u64 {
+    if sx.stx_mask & libc::STATX_MNT_ID != 0 {
+        sx.stx_mnt_id
+    } else {
+        (u64::from(sx.stx_dev_major) << 32) | u64::from(sx.stx_dev_minor)
+    }
 }
 
 /// Opens the folder `dir` to its owner (mode 700), to read and empty.
@@ -385,7 +451,9 @@ fn fd_path(fd: &OwnedFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }
 
-/// Where a test stops a step part-way, as a crash would (`FAIL_AT`).
+/// Where a test stops a step part-way, as a crash would (`FAIL_AT`). The mark is the test
+/// thread's own, so it reaches only a step run on that thread (`delete_now`), never one through
+/// `limited`, which runs it on a thread of its own.
 fn fail_point(at: &'static str) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_AT.with(|f| f.get()) == Some(at) {
@@ -436,7 +504,6 @@ fn create_at(dir: &OwnedFd, name: &OsStr, flags: i32, mode: libc::c_uint) -> io:
 }
 
 #[cfg(test)]
-#[cfg(target_os = "linux")]
 mod tests {
     use super::*;
     use crate::clone::{Action, Found, Identity, Stage, observe, recover};
@@ -494,7 +561,7 @@ mod tests {
     #[test]
     fn a_failed_making_takes_away_what_it_made() {
         let r = record("make-fails");
-        let why = stopped_at("token", || make(&r)).unwrap_err();
+        let why = stopped_at("token", || make_now(&r)).unwrap_err();
         assert!(why.contains("stopped at token"), "{why}");
         assert!(!r.path.exists(), "the folder taskman made was left");
         sentinel_kept(&r);
@@ -506,17 +573,52 @@ mod tests {
     fn tidies_only_an_empty_folder() {
         let r = record("tidy");
         make(&r).unwrap();
-        assert_eq!(tidy(&r), Ok(Gone::Removed));
+        assert_eq!(tidy(&r, At::Path), Ok(Gone::Removed));
         assert!(!r.path.exists());
-        assert_eq!(tidy(&r), Ok(Gone::NotThere), "nothing there is tidy");
+        assert_eq!(tidy(&r, At::Path), Ok(Gone::NotThere), "nothing there is tidy");
         make(&r).unwrap();
         std::fs::write(r.path.join("work.txt"), "the user's").unwrap();
-        assert_eq!(tidy(&r), Err(not_ours(&r)));
+        assert_eq!(tidy(&r, At::Path), Err(not_ours(&r)));
         assert!(r.path.join("work.txt").exists());
         let other = record("tidy-token");
         make(&Record { token: "0000000000000000".into(), ..other.clone() }).unwrap();
-        assert!(tidy(&other).is_err(), "another token was taken away");
+        assert!(tidy(&other, At::Path).is_err(), "another token was taken away");
         assert!(other.path.join(".git").join(TOKEN_FILE).exists());
+        sentinel_kept(&r);
+        // A parent that isn't there may be a drive that isn't mounted: not "nothing there".
+        let gone = Record { real: r.real.join("nowhere/clone"), ..r.clone() };
+        assert!(tidy(&gone, At::Path).unwrap_err().contains("is its drive mounted"));
+    }
+
+    /// A folder that can't be opened says why, rather than that it isn't taskman's.
+    #[test]
+    fn an_unreadable_parent_says_so() {
+        let mut r = record("unreadable");
+        r.identity = Some(make(&r).unwrap());
+        let parent = r.real.parent().unwrap().to_path_buf();
+        set(&parent, 0o000);
+        let deleted = delete(&r, At::Path, false);
+        let tidied = tidy(&r, At::Path);
+        set(&parent, 0o700);
+        for why in [deleted.unwrap_err(), tidied.unwrap_err()] {
+            assert!(why.contains("couldn't open") && why.contains("ermission denied"), "{why}");
+        }
+        assert_eq!(delete(&r, At::Path, false), Ok(Gone::Removed));
+    }
+
+    /// A folder with more entries than are read at a time is deleted whole, its folders too.
+    #[test]
+    fn deletes_more_than_a_batch() {
+        let mut r = record("many");
+        r.identity = Some(make(&r).unwrap());
+        for dir in [r.path.clone(), r.path.join("sub"), r.path.join(".git/objects")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            for n in 0..BATCH * 2 + 3 {
+                std::fs::write(dir.join(format!("f{n}")), "").unwrap();
+            }
+        }
+        assert_eq!(delete(&r, At::Path, true), Ok(Gone::Removed));
+        assert!(!r.path.exists());
         sentinel_kept(&r);
     }
 
@@ -636,7 +738,7 @@ mod tests {
                             assert_eq!(delete(&r, At::Path, true), Ok(Gone::Removed), "{at}");
                         }
                         Action::Tidy { then_drop: false } if late => {
-                            assert_eq!(tidy(&r), Ok(Gone::Removed), "{at}");
+                            assert_eq!(tidy(&r, At::Path), Ok(Gone::Removed), "{at}");
                         }
                         other => panic!("{at}: {other:?} for {seen:?}"),
                     }
@@ -654,6 +756,92 @@ mod tests {
                 sentinel_kept(&r);
             }
         }
+    }
+
+    /// A deletion cut short at the removal name, with its token gone and no birth time saved,
+    /// can't be finished by deleting, but is by tidying: what's left is empty, and the name is
+    /// taskman's alone. At its path, tidying leaves anything that isn't empty.
+    #[test]
+    fn a_removal_cut_short_without_a_birth_time_is_tidied() {
+        for at in ["token", "folder"] {
+            let mut r = record(&format!("tidy-{at}"));
+            r.identity = Some(make(&r).unwrap());
+            std::fs::write(r.path.join("a"), "a").unwrap();
+            std::fs::rename(&r.path, r.path.with_file_name(r.removing_name())).unwrap();
+            r.identity = r.identity.map(|i| Identity { birth: None, ..i });
+            assert!(stopped_at(at, || delete_now(&r, At::Removing, false)).is_err(), "{at}");
+            assert_eq!(delete(&r, At::Removing, false), Err(not_ours(&r)), "{at}");
+            assert_eq!(tidy(&r, At::Removing), Ok(Gone::Removed), "{at}");
+            assert!(!r.path.with_file_name(r.removing_name()).exists(), "{at}");
+            sentinel_kept(&r);
+        }
+        let mut r = record("tidy-full");
+        r.identity = Some(make(&r).unwrap());
+        std::fs::write(r.path.join("a"), "a").unwrap();
+        assert_eq!(tidy(&r, At::Path), Err(not_ours(&r)));
+        assert!(r.path.join("a").exists() && !r.path.join(".git").join(TOKEN_FILE).exists());
+        std::fs::remove_dir_all(&r.path).unwrap();
+    }
+
+    /// A deletion doesn't go into another file system mounted inside the folder: it stops there,
+    /// and what's on it is kept. Run again in a user and mount namespace of its own
+    /// (`unshare -Urm`), where a test can mount a tmpfs without root; skipped, saying so, where
+    /// one can't be made.
+    #[test]
+    fn a_mount_inside_stops_a_deletion() {
+        const INSIDE: &str = "TASKMAN_TEST_IN_MOUNT_NAMESPACE";
+        if std::env::var_os(INSIDE).is_some() {
+            let mut r = record("mount");
+            r.identity = Some(make(&r).unwrap());
+            let sub = r.path.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let at = CString::new(sub.as_os_str().as_bytes()).unwrap();
+            // SAFETY: NUL-terminated strings that outlive the call, and no data.
+            let rc = unsafe {
+                libc::mount(c"none".as_ptr(), at.as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null())
+            };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            std::fs::write(sub.join("kept"), "kept").unwrap();
+            let why = delete(&r, At::Path, false).unwrap_err();
+            assert!(why.contains("another file system is mounted inside it"), "{why}");
+            assert!(sub.join("kept").exists());
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::umount2(at.as_ptr(), 0) }, 0);
+            set(&r.path, 0o700);
+            std::fs::remove_dir_all(&r.path).unwrap();
+            return;
+        }
+        let can = std::process::Command::new("unshare").args(["-Urm", "true"]).output();
+        if !can.is_ok_and(|o| o.status.success()) {
+            eprintln!("note: no user namespace can be made here, so no mount was tried");
+            return;
+        }
+        let out = std::process::Command::new("unshare")
+            .arg("-Urm")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "clone::folder::tests::a_mount_inside_stops_a_deletion"])
+            .args(["--test-threads=1", "--nocapture"])
+            .env(INSIDE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Where the system doesn't say which mount a folder is on (Linux before 5.8), its device
+    /// stands in.
+    #[test]
+    fn a_device_stands_in_for_a_mount() {
+        // SAFETY: a statx of zeros is a valid one.
+        let mut sx: libc::statx = unsafe { std::mem::zeroed() };
+        (sx.stx_dev_major, sx.stx_dev_minor, sx.stx_mnt_id) = (8, 1, 42);
+        assert_eq!(mount_of(&sx), (8 << 32) | 1);
+        sx.stx_mask = libc::STATX_MNT_ID;
+        assert_eq!(mount_of(&sx), 42);
     }
 
     /// A tree deeper than a deletion goes is refused, and left closed off, with nothing outside
@@ -678,17 +866,45 @@ mod tests {
         std::fs::remove_dir_all(&r.path).unwrap();
     }
 
-    /// A step that doesn't answer in time is given up on, and says so.
+    /// A step that doesn't answer in time is given up on, and says so. Until it ends, every step
+    /// on the record is refused, starting nothing (each goes through `limited` or `working`);
+    /// then they go on.
     #[test]
     fn a_step_that_hangs_is_given_up_on() {
-        let r = record("hang");
+        let mut r = record("hang");
         let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = std::sync::mpsc::channel::<()>();
         let why = limited(Duration::from_millis(50), &r, move |_| {
             let _ = rx.recv();
+            let _ = ended.send(());
             Ok(())
         })
         .unwrap_err();
-        drop(tx);
         assert!(why.contains("didn't answer"), "{why}");
+        let busy = |why: String| assert!(why.contains("still working on"), "{why}");
+        busy(make(&r).unwrap_err());
+        assert!(!r.path.exists(), "make started");
+        busy(tidy(&r, At::Path).unwrap_err());
+        busy(delete(&r, At::Path, true).unwrap_err());
+        busy(seal(&r, At::Path).unwrap_err());
+        // Another record's steps aren't held up.
+        let mut other = record("hang-other");
+        other.identity = Some(make(&other).unwrap());
+        assert_eq!(delete(&other, At::Path, true), Ok(Gone::Removed));
+        drop(tx);
+        end.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The mark goes once the thread is done with it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let made = loop {
+            match make(&r) {
+                Err(why) if why.contains("still working") => {
+                    assert!(std::time::Instant::now() < deadline, "the mark stayed");
+                    std::thread::yield_now();
+                }
+                made => break made,
+            }
+        };
+        r.identity = Some(made.unwrap());
+        assert_eq!(delete(&r, At::Path, true), Ok(Gone::Removed));
     }
 }

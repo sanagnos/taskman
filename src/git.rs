@@ -194,6 +194,7 @@ pub fn project_git_folders(repo: &Path) -> io::Result<Vec<PathBuf>> {
 
 /// The common folder of the repository at `repo` (`own_folders`): where its branches are, and
 /// the state of each of its checkouts. Looks at the disk, so not for the UI thread.
+#[cfg(target_os = "linux")]
 pub fn common_folder(repo: &Path) -> io::Result<PathBuf> {
     own_folders(repo).map(|f| f.common)
 }

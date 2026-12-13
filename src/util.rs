@@ -295,6 +295,7 @@ fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
 
 /// The current user's home folder from the system's user list (`getpwuid_r`), never `HOME`, which
 /// a session's settings can set for the processes it starts.
+#[cfg(target_os = "linux")]
 #[cfg_attr(not(test), expect(dead_code, reason = "the clone code in the next commit uses it"))]
 pub fn passwd_home() -> Result<std::path::PathBuf, String> {
     use std::ffi::CStr;

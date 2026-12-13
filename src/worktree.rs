@@ -136,6 +136,11 @@ pub fn create(
     };
     // Where the worktree's folder is, before the fetch, which takes a while (`not_plain`).
     let led = folder.parent().map(leads_to);
+    // Never at, in or around a sandboxed session's clone, as written or where it leads.
+    crate::clone::apart(folder)?;
+    if let (Some(led), Some(name)) = (&led, folder.file_name()) {
+        crate::clone::apart(&led.join(name))?;
+    }
     let list = github::worktrees(repo).unwrap_or_default();
     let listed = list.iter().find(|w| same_path(&w.path, folder));
     if !folder.exists()
@@ -188,10 +193,10 @@ pub fn create(
         return Err(why);
     }
     let out = match &from {
-        From::Local => add(repo, &[&f, branch]),
+        StartFrom::Local => add(repo, &[&f, branch]),
         // The full ref: a local branch named `origin/<branch>` makes `origin/<branch>` ambiguous.
-        From::Origin => add(repo, &["--track", "-b", branch, &f, &origin_ref(branch)]),
-        From::New(start) => add(repo, &["--no-track", "-b", branch, &f, start]),
+        StartFrom::Origin => add(repo, &["--track", "-b", branch, &f, &origin_ref(branch)]),
+        StartFrom::New(start) => add(repo, &["--no-track", "-b", branch, &f, start]),
     };
     let err = match out {
         Ok(o) if o.status.success() => return done(note, stacked, true),
@@ -208,7 +213,7 @@ pub fn create(
 }
 
 /// Where a ticket's branch comes from (`start_of`).
-enum From {
+enum StartFrom {
     /// It's there locally.
     Local,
     /// Only on origin: the local one is made from it, tracking it.
@@ -219,7 +224,7 @@ enum From {
 
 /// Where a ticket's branch starts, what to say about it, and whether it's stacked on its base.
 struct Start {
-    from: From,
+    from: StartFrom,
     note: Option<String>,
     stacked: bool,
 }
@@ -242,10 +247,10 @@ fn start_of(
     let exists = |r: &str| ok(&git(repo, &["rev-parse", "--verify", "--quiet", r]));
     let found = |from| Start { from, note: None, stacked: false };
     if exists(&format!("refs/heads/{branch}")) {
-        return found(From::Local);
+        return found(StartFrom::Local);
     }
     if has_origin && exists(&origin_ref(branch)) {
-        return found(From::Origin);
+        return found(StartFrom::Origin);
     }
     let mut note = None;
     let start = base.and_then(|b| {
@@ -268,7 +273,7 @@ fn start_of(
             "HEAD".into()
         }
     };
-    Start { from: From::New(start), note, stacked }
+    Start { from: StartFrom::New(start), note, stacked }
 }
 
 /// Where a sandboxed ticket's clone's branch starts, as `create` would start a worktree's
@@ -298,13 +303,13 @@ pub fn starting_commit(repo: &Path, branch: &str, base: Option<&str>) -> Result<
     let fetched = has_origin.then(|| fetch(repo));
     let Start { from, note, stacked } = start_of(repo, branch, base, fetched.as_ref());
     let at = match &from {
-        From::Local => format!("refs/heads/{branch}"),
-        From::Origin => origin_ref(branch),
-        From::New(start) => start.clone(),
+        StartFrom::Local => format!("refs/heads/{branch}"),
+        StartFrom::Origin => origin_ref(branch),
+        StartFrom::New(start) => start.clone(),
     };
     let commit = rev(repo, &format!("{at}^{{commit}}"))
         .ok_or_else(|| format!("{at} isn't a commit to start from"))?;
-    Ok(Starting { commit, note, stacked, track: matches!(from, From::Origin) })
+    Ok(Starting { commit, note, stacked, track: matches!(from, StartFrom::Origin) })
 }
 
 /// Why a worktree can't be created at `folder` now: something is there, or its folder is no
@@ -1777,6 +1782,26 @@ mod tests {
         assert!(made.made && away.join(inside.file_name().unwrap()).join(".git").exists());
         let beside = folder_path(BESIDE, &repo, "ENG-12");
         assert_eq!(not_plain(&beside, beside.parent().map(leads_to).as_deref()), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// No worktree is made at, in or around a sandboxed session's clone, as written or where a
+    /// link to its folder leads.
+    #[test]
+    fn never_makes_a_worktree_near_a_clone() {
+        let (root, repo) = scratch_repo("near-clone");
+        let clones = root.join("clones");
+        std::fs::create_dir_all(clones.join("c")).unwrap();
+        let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        (r.path, r.real) = (clones.join("c"), std::fs::canonicalize(clones.join("c")).unwrap());
+        crate::clone::hand_over(&[r]);
+        let why = create(&repo, &clones.join("c/ENG-1"), "ENG-1", None, false).unwrap_err();
+        assert!(why.contains("pick another folder"), "{why}");
+        std::os::unix::fs::symlink(clones.join("c"), root.join("link")).unwrap();
+        let why = create(&repo, &root.join("link/ENG-2"), "ENG-2", None, false).unwrap_err();
+        assert!(why.contains("pick another folder"), "{why}");
+        assert!(std::fs::read_dir(clones.join("c")).unwrap().next().is_none());
+        crate::clone::forget_guard();
         let _ = std::fs::remove_dir_all(root);
     }
 

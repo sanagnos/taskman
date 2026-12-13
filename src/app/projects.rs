@@ -386,9 +386,11 @@ fn github_site(repo: &Path) -> Result<String, String> {
 }
 
 /// The folder a project is for: the main checkout of the repository `path` is in, else `path`
-/// itself when it's a folder.
+/// itself when it's a folder. `path` is resolved first: git of taskman's runs only in folders
+/// whose paths are as resolved, which the guard on it compares as given (`clone::allowed`).
 fn project_folder(path: &Path) -> Option<PathBuf> {
-    github::main_checkout(path).or_else(|| path.is_dir().then(|| crate::status::real(path)))
+    let path = crate::status::real(path);
+    github::main_checkout(&path).or_else(|| path.is_dir().then_some(path))
 }
 
 pub(super) fn expand_tilde(s: &str) -> PathBuf {
@@ -909,6 +911,7 @@ impl App {
                 let Some(repo) = project_folder(&path) else {
                     return Err(format!("{} isn't a folder", path.display()));
                 };
+                crate::clone::apart(&repo)?;
                 if let Some(p) = self.projects.iter().find(|p| p.repo == repo) {
                     return Err(format!(
                         "{} is already a project ({})",
