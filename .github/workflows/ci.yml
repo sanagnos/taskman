@@ -100,8 +100,9 @@ jobs:
         env:
           LEFT: ${{ steps.tmp.outputs.dir }}
         run: |
-          if [ -n "$(ls -A "$LEFT")" ]; then
-            echo "::error title=Left by the tests::$(ls -A "$LEFT" | head -20 | tr '\n' ' ')"
+          left=$(find "$LEFT" -mindepth 1 -maxdepth 1 | sed 's|.*/||')
+          if [ -n "$left" ]; then
+            echo "::error title=Left by the tests::$(printf '%s\n' "$left" | head -20 | tr '\n' ' ')"
             ls -lA "$LEFT"
             exit 1
           fi
