@@ -51,9 +51,13 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       # The background service's supervisor is tested on a real tmux (tests/service.rs), which
-      # fails rather than skipping its tests when CI is set and tmux is missing.
+      # fails rather than skipping its tests when CI is set and tmux is missing. Sandboxed
+      # sessions' jail is tested on a real bubblewrap, whose tests fail without one that can make
+      # user namespaces, which Ubuntu 24.04's AppArmor restricts by default.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux bubblewrap
+      - if: runner.os == 'Linux'
+        run: scripts/allow-userns.sh
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest@0.9.148
@@ -190,7 +194,8 @@ jobs:
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-llvm-cov
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux bubblewrap
+      - run: scripts/allow-userns.sh
       # The tests and scripts/test-install.sh, whose `taskman update` runs outside cargo test.
       - run: scripts/coverage.sh
       - name: Report

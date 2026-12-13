@@ -1,0 +1,259 @@
+//! Sandboxed sessions: what a sandboxed session needs of the machine it runs on. Its jail is in
+//! `jail.rs`.
+
+use std::path::{Path, PathBuf};
+
+/// The folders Windows drives are mounted on, under WSL: the folder they go under (`[automount]
+/// root` in `/etc/wsl.conf`, `/mnt` by default), and each drive mounted anywhere else, as with
+/// `root = /` (`/c`, `/d`) or a drive in `/etc/fstab`, as `/proc/self/mountinfo` lists them
+/// (`drive_mounts`). Read on every Linux, whether or not the kernel says it's WSL's, as drvfs
+/// mounts exist only under WSL anyway; read whether or not Windows programs can be started
+/// (interop), as the drives are mounted either way. None on other systems. Err when the mounts
+/// can't be read or aren't in mountinfo's format: a drive taskman doesn't know of would be left
+/// reachable.
+pub fn drives() -> Result<Vec<PathBuf>, String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(Vec::new());
+    }
+    let info = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| format!("couldn't read the mounts, to find any Windows drives: {e}"))?;
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let wsl = release.to_ascii_lowercase().contains("microsoft");
+    let conf = std::fs::read_to_string("/etc/wsl.conf").unwrap_or_default();
+    drives_in(&info, wsl, &conf)
+}
+
+/// `drives` from the text of mountinfo and `wsl.conf`, `wsl` when the kernel says it's WSL's: the
+/// drives' folder counts when it's WSL or any drive is mounted.
+fn drives_in(mountinfo: &str, wsl: bool, wsl_conf: &str) -> Result<Vec<PathBuf>, String> {
+    if !recognised(mountinfo) {
+        return Err("the mounts aren't in the format taskman knows, to find any Windows drives \
+                    (/proc/self/mountinfo)"
+            .into());
+    }
+    let mounts = drive_mounts(mountinfo);
+    let mut out = Vec::new();
+    if wsl || !mounts.is_empty() {
+        out.push(automount_root(wsl_conf));
+    }
+    for m in mounts {
+        if !out.iter().any(|o| m.starts_with(o)) {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a mountinfo's text is in the format `drive_mounts` reads: some lines, each with its
+/// mount point fifth and the ` - ` before the file system's kind.
+fn recognised(mountinfo: &str) -> bool {
+    let mut lines = mountinfo.lines().filter(|l| !l.trim().is_empty()).peekable();
+    lines.peek().is_some()
+        && lines.all(|l| {
+            l.split_once(" - ").is_some_and(|(head, tail)| {
+                head.split(' ').nth(4).is_some_and(|p| p.starts_with('/'))
+                    && tail.split(' ').count() >= 3
+            })
+        })
+}
+
+/// The mount points of Windows drives in a `/proc/self/mountinfo`'s text: `drvfs` mounts, which
+/// WSL 2 lists as `9p` with `aname=drvfs` (or as `virtiofs` from a `drvfs…` source), each with
+/// the octal escapes of its path undone. Never `/`, nor a path that isn't absolute.
+fn drive_mounts(mountinfo: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((head, tail)) = line.split_once(" - ") else { continue };
+        let Some(point) = head.split(' ').nth(4) else { continue };
+        let mut tail = tail.split(' ');
+        let (kind, source, options) =
+            (tail.next().unwrap_or(""), tail.next().unwrap_or(""), tail.next().unwrap_or(""));
+        let drive = kind == "drvfs"
+            || (kind == "9p" && options.split([',', ';']).any(|o| o == "aname=drvfs"))
+            || (kind == "virtiofs" && source.starts_with("drvfs"));
+        let point = unescape_mount(point);
+        if drive && point.is_absolute() && point != Path::new("/") && !out.contains(&point) {
+            out.push(point);
+        }
+    }
+    out
+}
+
+/// A mountinfo path with its `\NNN` octal escapes (a space is `\040`) undone, byte for byte, so
+/// a name that isn't UTF-8 stays the folder it names.
+fn unescape_mount(text: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let octal = bytes.get(i + 1..i + 4).filter(|d| d.iter().all(|b| (b'0'..=b'7').contains(b)));
+        match (bytes[i], octal) {
+            (b'\\', Some(d)) => {
+                out.push(d.iter().fold(0u8, |n, b| n.wrapping_mul(8).wrapping_add(b - b'0')));
+                i += 4;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(out))
+}
+
+/// The drives folder a `wsl.conf`'s text names (`[automount]`'s `root`), `/mnt` when it names
+/// none, or none that's an absolute path.
+fn automount_root(conf: &str) -> PathBuf {
+    let mut section = String::new();
+    let mut root = None;
+    for line in conf.lines().map(str::trim) {
+        if let Some(head) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = head.trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if section == "automount" && key.trim().eq_ignore_ascii_case("root") {
+            let value = value.split('#').next().unwrap_or("").trim().trim_matches('"').trim();
+            root = Some(value.to_string());
+        }
+    }
+    let root =
+        root.filter(|r| r.starts_with('/') && !r.contains(['\0', '\n'])).unwrap_or("/mnt".into());
+    let trimmed = root.trim_end_matches('/');
+    PathBuf::from(if trimmed.is_empty() { "/mnt" } else { trimmed })
+}
+
+/// The first runnable file named `program` in `path`'s folders, resolved. Only absolute folders
+/// count: a relative one names a different folder in each folder a command runs in, the session's
+/// own included.
+pub fn resolve(program: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(program))
+        .find(|p| runnable(p))
+        .and_then(|p| std::fs::canonicalize(p).ok())
+}
+
+/// Whether `p` is a file with an execute bit set, for its owner, its group or others.
+fn runnable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn finds_programs_on_path_by_absolute_folders_only() {
+        let dir = crate::store::scratch::dir().join("sandbox-on-path");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(dir.join("bwrap"), "").unwrap();
+        std::fs::set_permissions(dir.join("bwrap"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::write(dir.join("socat"), "").unwrap();
+        let path = std::env::join_paths(["/nonexistent".into(), dir.clone()]).unwrap();
+        assert_eq!(resolve("bwrap", &path), Some(dir.join("bwrap")));
+        // Not runnable, or not there.
+        assert_eq!((resolve("socat", &path), resolve("nope", &path)), (None, None));
+        // A relative folder would mean the session's own folder, which it can write: one that
+        // leads to the same folder from here is still passed over.
+        let up = std::env::current_dir().unwrap().components().count() - 1;
+        let relative = PathBuf::from("../".repeat(up)).join(dir.strip_prefix("/").unwrap());
+        assert!(relative.join("bwrap").is_file(), "the relative folder doesn't lead there");
+        let relative = std::env::join_paths([relative]).unwrap();
+        assert_eq!(resolve("bwrap", &relative), None);
+    }
+
+    #[test]
+    fn reads_the_drives_from_mountinfo() {
+        let info = "\
+82 85 0:36 / /usr/lib/wsl/drivers ro,nosuid - 9p drivers ro,aname=drivers;fmask=222
+135 85 0:70 / /mnt/c rw,noatime - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=1000
+136 85 0:71 / /d rw,noatime - 9p D:\\134 rw,aname=drvfs;path=D:\\;uid=1000
+137 85 0:72 / /media/my\\040drive rw - drvfs E: rw
+138 85 0:73 / /f rw - virtiofs drvfsaF rw
+139 85 0:74 / / rw - ext4 /dev/sdc rw
+140 85 0:75 / /home rw - 9p home rw,aname=home";
+        assert!(recognised(info));
+        assert_eq!(
+            drive_mounts(info),
+            ["/mnt/c", "/d", "/media/my drive", "/f"].map(PathBuf::from).to_vec()
+        );
+        assert!(drive_mounts("").is_empty());
+        assert!(drive_mounts("garbage\n1 2 3 - 9p x aname=drvfs").is_empty());
+        // Nothing, or a line out of format, isn't recognised: the drives can't be told.
+        assert!(!recognised(""));
+        assert!(!recognised("garbage\n1 2 3 - 9p x aname=drvfs"));
+        assert!(!recognised(&format!("{info}\nno separator here")));
+        // Any Linux: the drives found count, and their folder, whatever the kernel says.
+        let found = drives_in(info, false, "").unwrap();
+        assert_eq!(found, ["/mnt", "/d", "/media/my drive", "/f"].map(PathBuf::from).to_vec());
+        // No drives on a kernel that isn't WSL's: none.
+        let plain = "139 85 0:74 / / rw - ext4 /dev/sdc rw";
+        assert_eq!(drives_in(plain, false, "").unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(drives_in(plain, true, "").unwrap(), [PathBuf::from("/mnt")]);
+        // Mounts that can't be told refuse, on any kernel.
+        assert!(drives_in("", false, "").is_err());
+        assert!(drives_in("garbage", true, "").is_err());
+        // A mount point that isn't UTF-8 is kept byte for byte.
+        use std::os::unix::ffi::OsStrExt;
+        let odd = "141 85 0:76 / /x\\377y rw - drvfs G: rw";
+        let got = drive_mounts(odd);
+        assert_eq!(got[0].as_os_str().as_bytes(), b"/x\xffy");
+    }
+
+    /// This machine's mounts can be read and told, and on WSL its drives' folder is among them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_this_machines_drives() {
+        let found = drives().unwrap();
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        if release.to_ascii_lowercase().contains("microsoft") {
+            assert!(!found.is_empty());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(200))]
+        /// Any text gives absolute mount points, never `/`, and never panics.
+        #[test]
+        fn any_mountinfo_gives_absolute_drives(info in "(.{0,40}( - )?.{0,40}\n){0,4}") {
+            let _ = recognised(&info);
+            for m in drive_mounts(&info) {
+                prop_assert!(m.is_absolute() && m != Path::new("/"));
+            }
+        }
+    }
+
+    /// The drives folder WSL mounts under: `[automount] root`, quoted or not, with a comment
+    /// after it, and `/mnt` for anything else.
+    #[test]
+    fn reads_the_drives_folder_from_wsl_conf() {
+        assert_eq!(automount_root(""), PathBuf::from("/mnt"));
+        assert_eq!(automount_root("[automount]\nroot = /win/\n"), PathBuf::from("/win"));
+        assert_eq!(
+            automount_root("[Automount]\nRoot=\"/drives/\" # here\n"),
+            PathBuf::from("/drives")
+        );
+        assert_eq!(automount_root("[network]\nroot = /x\n"), PathBuf::from("/mnt"));
+        assert_eq!(automount_root("[automount]\nroot = relative\n"), PathBuf::from("/mnt"));
+        assert_eq!(automount_root("[automount]\nroot = /\n"), PathBuf::from("/mnt"));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        /// Whatever the file holds, the folder is absolute, never the root, and ends in no slash.
+        #[test]
+        fn any_wsl_conf_gives_an_absolute_drives_folder(conf in ".{0,200}") {
+            let root = automount_root(&conf);
+            prop_assert!(root.is_absolute() && root != Path::new("/"));
+            prop_assert!(!root.to_string_lossy().ends_with('/'));
+        }
+    }
+}
