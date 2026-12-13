@@ -32,8 +32,13 @@ use std::time::{Duration, Instant};
 const SYSTEM_PATH: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
 
 /// The system folders the jail shows, read-only, when they're there: each a folder bound as it
-/// is, or a link (a merged `/usr`'s `/bin`) made again as the same link.
+/// is, with whatever is mounted under it, or a link (a merged `/usr`'s `/bin`) made again as the
+/// same link.
 const SYSTEM: [&str; 7] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32"];
+
+/// Where else a git the jail runs may be installed, with its libraries (`git_files`): nowhere but
+/// the system's folders and these. Not the home folder, so not Linuxbrew's git either.
+const OTHER_ROOTS: [&str; 2] = ["/opt", "/nix/store"];
 
 /// The files of `/etc` the loader reads to find libraries.
 const LOADER: [&str; 3] = ["/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"];
@@ -53,6 +58,35 @@ const PINS: [(&str, &str); 8] = [
     ("gpg.ssh.program", "false"),
     ("gpg.x509.program", "false"),
 ];
+
+/// The bubblewrap the jail needs, as messages say it.
+const NEEDED: &str =
+    "a bubblewrap with --ro-bind-fd (0.10 or later, or a distribution's patched 0.9)";
+
+/// What a shell in a jail that isolates finds, as the readiness check (`probe`) runs it with the
+/// marker file and the home folder as `$1` and `$2`, and a repository bound by descriptor: none
+/// of the marker, the home folder, the usual places of sockets or the drives; no descriptor but
+/// its standard three (bubblewrap closed those it was given); a seccomp filter on, no
+/// capabilities, no further user namespace, and no network interface but loopback. It prints
+/// only `taskman-jail`, or a line for each that fails first. A descriptor is listed by the
+/// shell's glob, whose own descriptor to the folder is closed by the time each is looked at.
+const ISOLATED: &str = r#"
+    for p in "$1" "$2" /run /var/run /tmp/.X11-unix /mnt; do
+        [ -e "$p" ] && echo "can see $p"
+    done
+    for f in /proc/$$/fd/*; do
+        n=${f##*/}
+        case $n in 0|1|2) continue ;; esac
+        [ -L "$f" ] && echo "holds descriptor $n"
+    done
+    grep -q '^Seccomp:[[:space:]]*2$' /proc/$$/status || echo "has no seccomp filter"
+    grep -q '^CapEff:[[:space:]]*0*$' /proc/$$/status || echo "has capabilities"
+    if command -v unshare >/dev/null; then
+        unshare -U true 2>/dev/null && echo "can make a user namespace"
+    fi
+    [ "$(grep -c : /proc/net/dev)" -gt 1 ] && echo "has a network"
+    echo taskman-jail
+"#;
 
 /// How long the jail's check may take when the caller has no time of its own.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
@@ -141,14 +175,18 @@ impl Host {
         cmd
     }
 
-    /// Whether the jail may show folder `p` too, as one git needs (`git_files`): not the root,
-    /// nothing that is, holds or is inside the home folder or the state folder, and nothing in
-    /// the places a session's temporary files and sockets are.
+    /// Whether the jail may show folder `p` too, as one git needs (`git_files`): a folder under
+    /// the system's or `OTHER_ROOTS`, and nothing that is, holds or is inside the home folder or
+    /// the state folder, each as given and resolved, or in the places a session's temporary files
+    /// and sockets are.
     fn bindable(&self, p: &Path) -> bool {
-        let private = [self.home.as_path(), self.state.as_path()];
+        let mut private = vec![self.home.clone(), self.state.clone()];
+        private
+            .extend([&self.home, &self.state].iter().filter_map(|p| std::fs::canonicalize(p).ok()));
         let shared = ["/tmp", "/var/tmp", "/dev", "/run", "/var/run", "/proc", "/sys"];
+        let mut roots = SYSTEM.iter().chain(&OTHER_ROOTS);
         p.is_absolute()
-            && p != Path::new("/")
+            && roots.any(|r| p.starts_with(r))
             && !private.iter().any(|h| h.starts_with(p) || p.starts_with(h))
             && !shared.iter().any(|s| p.starts_with(s))
     }
@@ -218,9 +256,9 @@ pub fn missing(host: &Host) -> Option<String> {
 }
 
 /// Why nothing runs in a jail here for `host`, within `limit`: not Linux, an architecture taskman
-/// has no seccomp filter for, a bubblewrap too old for the jail or kept from making its namespaces
-/// (Ubuntu's AppArmor restriction, a container), one that runs commands without isolating them
-/// (a stand-in that drops its options), or a git that doesn't run in it. Found by running the
+/// has no seccomp filter for, a bubblewrap without the options the jail takes or kept from making
+/// its namespaces (Ubuntu's AppArmor restriction, a container), one that runs commands without
+/// isolating them (a stand-in that drops its options), or a git that doesn't run in it. Found by running the
 /// jailed git itself on a scratch repository (`probe`). A jail that worked, with the same git and
 /// bubblewrap, is taken as working, from this process or the state folder; nothing that failed is
 /// kept, so one slow start doesn't keep the jail off.
@@ -265,16 +303,15 @@ pub fn missing_within(host: &Host, limit: Duration) -> Option<String> {
 }
 
 /// Whether what a jail that worked found is still so: its helper folder and every folder it shows
-/// still there (a library upgrade moves them: Linuxbrew's `Cellar/<lib>/<version>`), and each one
-/// the jail may show, whoever wrote the note.
+/// still there (a library upgrade can move them), and each one the jail may show
+/// (`Host::bindable`), so a note can't add the home folder, `/etc` or a drive.
 fn still_there(host: &Host, r: &Ready) -> bool {
     let fine = |p: &Path| p.is_dir() && host.bindable(p);
     fine(&r.exec_path) && r.binds.iter().all(|b| fine(b))
 }
 
 /// Checks that the jail runs and isolates: bubblewrap has the options it takes, a shell in the
-/// jail sees nothing outside it (a file in the state folder, the home folder, `/run`) and has no
-/// network, and the git programs taskman runs there work (`git-upload-pack` advertising a scratch
+/// jail passes `ISOLATED`, and the git programs taskman runs there work (`git-upload-pack` advertising a scratch
 /// repository's refs, and `git` reading it). What it found, or why it didn't work, naming the
 /// git, all by `until`. A reason that starts "bubblewrap" is bubblewrap's own.
 fn probe(host: &Host, stamps: Stamps, until: Instant) -> Result<Ready, String> {
@@ -297,8 +334,10 @@ fn probe(host: &Host, stamps: Stamps, until: Instant) -> Result<Ready, String> {
     result.map(|()| Ready { stamps, exec_path, binds })
 }
 
-/// Whether the bubblewrap here takes the options the jail needs: binding a descriptor, a seccomp
-/// filter from one, and keeping further user namespaces out. Each is in bubblewrap 0.8 and later.
+/// Whether the bubblewrap here takes the options the jail needs, as its help lists them: binding
+/// a descriptor, a seccomp filter from one, and keeping further user namespaces out. Never judged
+/// by its version: distributions add `--ro-bind-fd` (0.10) to older ones. What they do is checked
+/// by running them (`ISOLATED`).
 fn options(host: &Host, limit: Duration) -> Result<(), String> {
     let mut cmd = host.command(&host.programs.bwrap);
     cmd.arg("--help");
@@ -313,7 +352,7 @@ fn options(host: &Host, limit: Duration) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "bubblewrap here is too old for taskman's jail: it lacks {}; taskman needs 0.8 or later",
+            "bubblewrap here lacks {}, which taskman's jail needs: install {NEEDED}",
             lacking.join(", ")
         ))
     }
@@ -330,21 +369,12 @@ fn try_jail(
 ) -> Result<(), String> {
     let named = crate::untrusted::path(&host.programs.git);
     let upload = exec_path.join("git-upload-pack");
-    // What a jail that isolates shows: none of the marker, the home folder or the usual places
-    // of sockets, and no network interface but loopback.
-    let isolated = r#"
-        for p in "$1" "$2" /run /var/run /tmp/.X11-unix; do
-            [ -e "$p" ] && echo "can see $p"
-        done
-        [ "$(grep -c : /proc/net/dev)" -gt 1 ] && echo "has a network"
-        echo taskman-jail
-    "#;
     let tries: [(&Path, Vec<&OsStr>, &str); 3] = [
         (
             Path::new("/bin/sh"),
             vec![
                 "-c".as_ref(),
-                isolated.as_ref(),
+                ISOLATED.as_ref(),
                 "sh".as_ref(),
                 marker.as_os_str(),
                 host.home.as_os_str(),
@@ -363,13 +393,12 @@ fn try_jail(
     for (n, (program, args, expect)) in tries.into_iter().enumerate() {
         let mut cmd = Command::new(program);
         cmd.args(&args);
-        let shown_repo: &[(&GitDir, &str)] = if n == 0 { &[] } else { &[(&repo, GIT_DIR)] };
-        let mut jailed = wrap_with(host, binds, &cmd, shown_repo)?;
+        let jailed = wrap_with(host, binds, &cmd, &[(&repo, GIT_DIR)])?;
         let shown = crate::untrusted::path(program);
         let said = |o: &std::process::Output| {
             crate::untrusted::line(String::from_utf8_lossy(&o.stderr).trim()).to_string()
         };
-        match crate::proc::run(&mut jailed.cmd, left()) {
+        match jailed.run(left()) {
             Ok(o) if n == 0 && o.status.success() => {
                 let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
                 if out != expect {
@@ -465,11 +494,18 @@ fn scratch_repository(host: &Host, limit: Duration) -> std::io::Result<PathBuf> 
     }
 }
 
-/// A command ready to run in a jail, with the descriptors it hands bubblewrap, kept open until
-/// it's run.
+/// A command ready to run in a jail, with the descriptors it hands bubblewrap: its arguments
+/// name them by number, so they're held here until it's run, and the command isn't handed out.
 pub struct Jailed {
-    pub cmd: Command,
+    cmd: Command,
     _fds: Vec<OwnedFd>,
+}
+
+impl Jailed {
+    /// Runs it within `limit` (`proc::run`).
+    pub fn run(mut self, limit: Duration) -> std::io::Result<std::process::Output> {
+        crate::proc::run(&mut self.cmd, limit)
+    }
 }
 
 /// bubblewrap's arguments for a jail, up to the `--` before the command: an empty root with the
@@ -522,15 +558,17 @@ fn arguments(binds: &[PathBuf], fds: &[(RawFd, &str)], seccomp: RawFd) -> Vec<Os
     args
 }
 
-/// Lets `cmd`'s process keep `fds` open across its start, at the same numbers: they're opened
-/// close-on-exec, as all of taskman's are, so only this command's process gets them.
-pub fn keep_open(cmd: &mut Command, fds: &[RawFd]) {
+/// Lets `cmd`'s process keep `fds` open across its start, at the same numbers, and no other
+/// descriptor but its standard three: any taskman holds that isn't close-on-exec (one a library
+/// opened) is closed at the start, so nothing but what it's given reaches a jail.
+fn only_open(cmd: &mut Command, fds: &[RawFd]) {
     use std::os::unix::process::CommandExt;
     let fds = fds.to_vec();
-    // SAFETY: the closure runs in the child between fork and exec, and calls only fcntl, which is
-    // async-signal-safe, on descriptors of its own.
+    // SAFETY: the closure runs in the child between fork and exec, and makes only system calls
+    // (close_range, getrlimit, fcntl), which are async-signal-safe, on descriptors of its own.
     unsafe {
         cmd.pre_exec(move || {
+            close_others_on_exec()?;
             for &fd in &fds {
                 if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
@@ -541,21 +579,65 @@ pub fn keep_open(cmd: &mut Command, fds: &[RawFd]) {
     }
 }
 
+/// Makes every descriptor from 3 up close-on-exec, in a child between fork and exec: by
+/// `close_range` (Linux 5.11), or else one by one up to the limit on descriptors, refusing the
+/// start when that's too high to go through.
+fn close_others_on_exec() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let (first, last): (libc::c_uint, libc::c_uint) = (3, libc::c_uint::MAX);
+        // SAFETY: close_range takes three integers and only changes this process's descriptors.
+        let rc =
+            unsafe { libc::syscall(libc::SYS_close_range, first, last, libc::CLOSE_RANGE_CLOEXEC) };
+        if rc == 0 {
+            return Ok(());
+        }
+    }
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes into `limit`, which is this frame's.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let top = RawFd::try_from(limit.rlim_cur)
+        .ok()
+        .filter(|&n| n <= 1 << 20)
+        .ok_or_else(|| std::io::Error::other("too many descriptors to close one by one"))?;
+    for fd in 3..top {
+        // SAFETY: fcntl on a descriptor that may not be open fails with EBADF, which is fine.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok(())
+}
+
+/// The calls the seccomp filter refuses on this architecture, and its numbers: the
+/// architecture's `AUDIT_ARCH`, and the bit from which call numbers are another ABI's (x32). None
+/// on an architecture taskman has no numbers for.
+struct Refused {
+    arch: u32,
+    /// socket, io_uring_setup, add_key, request_key, keyctl
+    calls: [u32; 5],
+    x32: Option<u32>,
+}
+
+fn refused() -> Option<Refused> {
+    if !cfg!(target_os = "linux") {
+        None
+    } else if cfg!(target_arch = "x86_64") {
+        Some(Refused { arch: 0xc000_003e, calls: [41, 425, 248, 249, 250], x32: Some(0x4000_0000) })
+    } else if cfg!(target_arch = "aarch64") {
+        Some(Refused { arch: 0xc000_00b7, calls: [198, 425, 217, 218, 219], x32: None })
+    } else {
+        None
+    }
+}
+
 /// The seccomp filter every jail gets, as bubblewrap takes it (a classic BPF program): `socket`
 /// and `io_uring_setup` refused, so nothing in the jail opens a socket of any kind (a unix socket
-/// it could reach, a `vsock` to the host); a call from another architecture's numbering ends the
-/// process. None on an architecture taskman has no numbers for.
+/// it could reach, a `vsock` to the host), and the kernel's keyrings (`add_key`, `request_key`,
+/// `keyctl`), where a login's tickets can be; a call from another architecture's numbering ends
+/// the process. None on an architecture taskman has no numbers for.
 fn seccomp_filter() -> Option<Vec<u8>> {
-    // (AUDIT_ARCH, socket, io_uring_setup, whether numbers from this bit up are another ABI's)
-    let (arch, socket, uring, x32): (u32, u32, u32, Option<u32>) = if !cfg!(target_os = "linux") {
-        return None;
-    } else if cfg!(target_arch = "x86_64") {
-        (0xc000_003e, 41, 425, Some(0x4000_0000))
-    } else if cfg!(target_arch = "aarch64") {
-        (0xc000_00b7, 198, 425, None)
-    } else {
-        return None;
-    };
+    let Refused { arch, calls, x32 } = refused()?;
     const LD_ABS_W: u16 = 0x20;
     const JEQ_K: u16 = 0x15;
     const JGE_K: u16 = 0x35;
@@ -572,7 +654,7 @@ fn seccomp_filter() -> Option<Vec<u8>> {
     if let Some(bit) = x32 {
         prog.extend([(JGE_K, 0, 1, bit), (RET_K, 0, 0, KILL_PROCESS)]);
     }
-    for nr in [socket, uring] {
+    for nr in calls {
         prog.extend([(JEQ_K, 0, 1, nr), (RET_K, 0, 0, ERRNO_EPERM)]);
     }
     prog.push((RET_K, 0, 0, ALLOW));
@@ -611,10 +693,10 @@ fn seccomp_fd() -> Result<OwnedFd, String> {
 }
 
 /// The folders git needs to run that aren't the system's, resolved, for the jail to show (a git
-/// installed under `/home/linuxbrew`, or Nix's): those of git and of its helpers in `exec_path`,
-/// and those of the libraries and loader its programs load with the jail's cleared environment,
-/// as `ldd` names them. Err when one is a folder the jail may not show (`Host::bindable`): a git
-/// in the home folder, say.
+/// in `/opt`, or Nix's): those of git and of its helpers in `exec_path`, and those of the
+/// libraries and loader its programs load with the jail's cleared environment, as `ldd` names
+/// them. Err when one is a folder the jail may not show (`Host::bindable`): a git in the home
+/// folder, or Linuxbrew's, say.
 fn git_files(host: &Host, exec_path: &Path, limit: Duration) -> Result<Vec<PathBuf>, String> {
     let until = Instant::now() + limit;
     let upload = exec_path.join("git-upload-pack");
@@ -630,8 +712,9 @@ fn git_files(host: &Host, exec_path: &Path, limit: Duration) -> Result<Vec<PathB
     out.dedup();
     if let Some(p) = out.iter().find(|p| !host.bindable(p)) {
         return Err(format!(
-            "git needs {}, which taskman's jail doesn't show (the home folder, the state folder \
-             or a place of temporary files); use a git installed outside them",
+            "git needs {}, which taskman's jail doesn't show: it shows only the system's folders, \
+             /opt and /nix/store, so a git in the home folder or Linuxbrew's doesn't run in it; \
+             use the system's git",
             crate::untrusted::path(p)
         ));
     }
@@ -702,8 +785,9 @@ fn environment<'a>(
     env
 }
 
-/// `cmd` to run in a jail (`arguments`) for `host`, with each of `git_dirs` at its place: bubblewrap running it with its arguments and the
-/// environment it was given, and nothing else of taskman's. `git` means the git in `programs`.
+/// `cmd` to run in a jail (`arguments`) for `host`, with each of `git_dirs` at its place:
+/// bubblewrap running it with its arguments and the environment it was given, and nothing else
+/// of taskman's. `git` means the git in `programs`.
 /// Whether the jail works is the caller's to have checked (`missing`).
 pub fn wrap(host: &Host, cmd: &Command, git_dirs: &[(&GitDir, &str)]) -> Result<Jailed, String> {
     let binds = ready(host).map(|r| r.binds).ok_or("taskman's jail hasn't been checked")?;
@@ -739,19 +823,46 @@ fn wrap_with(
     jailed.env_clear().envs(environment(host, given));
     let mut open: Vec<RawFd> = fds.iter().map(|(fd, _)| *fd).collect();
     open.push(seccomp.as_raw_fd());
-    keep_open(&mut jailed, &open);
+    only_open(&mut jailed, &open);
     owned.push(seccomp);
     Ok(Jailed { cmd: jailed, _fds: owned })
 }
 
-/// The words for git's `--upload-pack` that serve the clone `git_dir` from a jail, and the
-/// descriptors they name, which the `git fetch` that runs them keeps open (`keep_open`) for the
-/// shell it runs them through. git adds the repository's path after them; the jail serves its
-/// own `GIT_DIR` whatever that says, so the words end with a comment that takes it. Programs by
-/// absolute paths, `env` included, and each word quoted byte for byte.
-pub fn upload_pack(host: &Host, git_dir: &GitDir) -> Result<(OsString, Vec<OwnedFd>), String> {
+/// What serves a fetch from a clone in a jail (`upload_pack`): the words for git's
+/// `--upload-pack`, and the descriptors they name by number, held until the fetch has run.
+pub struct UploadPack {
+    words: OsString,
+    fds: Vec<OwnedFd>,
+}
+
+impl UploadPack {
+    /// Runs the `git fetch` that `build` makes with the words, within `limit`, with the
+    /// descriptors they name open for it and no other (`only_open`). The words are only handed
+    /// out here, while the descriptors are held, so no number they name can be another file's.
+    pub fn run(
+        self,
+        limit: Duration,
+        build: impl FnOnce(&OsStr) -> Command,
+    ) -> std::io::Result<std::process::Output> {
+        let mut cmd = build(&self.words);
+        only_open(&mut cmd, &self.fds.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>());
+        crate::proc::run(&mut cmd, limit)
+    }
+}
+
+/// What serves a fetch from the clone `git_dir` from a jail: `git-upload-pack` there on it. git
+/// adds the repository's path after the words; the jail serves its own `GIT_DIR` whatever that
+/// says, so the words end with a comment that takes it. Programs by absolute paths, `env`
+/// included, and each word quoted byte for byte.
+pub fn upload_pack(host: &Host, git_dir: &GitDir) -> Result<UploadPack, String> {
     let exec = exec_path(host).ok_or("taskman's jail hasn't been checked")?;
-    let binds = ready(host).map(|r| r.binds).unwrap_or_default();
+    let program = exec.join("git-upload-pack");
+    serve(host, git_dir, &[program.as_os_str(), GIT_DIR.as_ref()])
+}
+
+/// The words that run `command` in a jail with `git_dir` at `GIT_DIR`, through git's shell.
+fn serve(host: &Host, git_dir: &GitDir, command: &[&OsStr]) -> Result<UploadPack, String> {
+    let binds = ready(host).map(|r| r.binds).ok_or("taskman's jail hasn't been checked")?;
     let seccomp = seccomp_fd()?;
     let held =
         git_dir.fd.try_clone().map_err(|e| format!("couldn't hold the clone's .git: {e}"))?;
@@ -772,10 +883,9 @@ pub fn upload_pack(host: &Host, git_dir: &GitDir) -> Result<(OsString, Vec<Owned
     words.push(quote(host.programs.bwrap.as_os_str().as_bytes()));
     words.extend(arguments(&binds, &fds, seccomp.as_raw_fd()).iter().map(|a| quote(a.as_bytes())));
     words.push(b"--".to_vec());
-    words.push(quote(exec.join("git-upload-pack").as_os_str().as_bytes()));
-    words.push(quote(GIT_DIR.as_bytes()));
+    words.extend(command.iter().map(|w| quote(w.as_bytes())));
     words.push(b"#".to_vec());
-    Ok((OsString::from_vec(words.join(&b' ')), vec![held, seccomp]))
+    Ok(UploadPack { words: OsString::from_vec(words.join(&b' ')), fds: vec![held, seccomp] })
 }
 
 /// `bytes` as one shell word: in single quotes, each of its own as `'\''`.
@@ -871,15 +981,15 @@ pub fn git_in_clone(
     }
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir").arg(GIT_DIR).args(args);
-    let mut jailed = wrap(host, &cmd, &[(git_dir, GIT_DIR)]).map_err(std::io::Error::other)?;
-    crate::proc::run(&mut jailed.cmd, until.saturating_duration_since(Instant::now()))
+    let jailed = wrap(host, &cmd, &[(git_dir, GIT_DIR)]).map_err(std::io::Error::other)?;
+    jailed.run(until.saturating_duration_since(Instant::now()))
 }
 
 /// For a test that needs the jail, on Linux, where a sandboxed session needs one: this machine's
-/// git and bubblewrap with the test's state folder, failing, saying what to install, when there's
-/// no jail.
+/// git and bubblewrap with the test's state folder. Without a jail, the test is skipped with a
+/// note of why, and fails on CI, which has one (as the service tests do without tmux).
 #[cfg(test)]
-pub fn require() -> Host {
+pub fn require() -> Option<Host> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let host = Programs::find(&path).and_then(|programs| {
         let home = crate::util::passwd_home()?;
@@ -889,13 +999,19 @@ pub fn require() -> Host {
         Ok(h) => missing(h),
         Err(e) => Some(e.clone()),
     };
-    if let Some(why) = why {
-        panic!(
-            "this test needs taskman's jail, which doesn't run here ({why}): install bubblewrap \
-             0.8 or later (sudo apt install bubblewrap), and on Ubuntu let it make user namespaces"
-        );
+    match why {
+        None => host.ok(),
+        Some(why) if std::env::var_os("CI").is_some() => {
+            panic!("taskman's jail doesn't run on this CI runner: {why}")
+        }
+        Some(why) => {
+            eprintln!(
+                "skipped: this test needs taskman's jail, which doesn't run here ({why}); it needs \
+                 {NEEDED}, able to make its namespaces"
+            );
+            None
+        }
     }
-    host.unwrap()
 }
 
 #[cfg(test)]
@@ -916,8 +1032,7 @@ mod tests {
 
     /// `cmd` run in a jail for `host`, with its output as text.
     fn run_in(host: &Host, cmd: &Command, git_dirs: &[(&GitDir, &str)]) -> (bool, String) {
-        let mut jailed = wrap(host, cmd, git_dirs).unwrap();
-        let o = crate::proc::run(&mut jailed.cmd, Duration::from_secs(10)).unwrap();
+        let o = wrap(host, cmd, git_dirs).unwrap().run(Duration::from_secs(10)).unwrap();
         let text =
             format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         (o.status.success(), text)
@@ -951,7 +1066,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn nothing_outside_the_jail_can_be_seen_or_reached() {
-        let host = require();
+        let Some(host) = require() else { return };
         let marker = crate::store::state_dir().join("outside.txt");
         std::fs::write(&marker, "x").unwrap();
         let socket = crate::store::state_dir().join("agent.sock");
@@ -973,7 +1088,12 @@ mod tests {
         assert!(python.is_some() || std::env::var_os("CI").is_none(), "CI should have python3");
         if let Some(python) = python {
             let mut cmd = Command::new(python);
-            cmd.args(["-I", "-c", "import socket\ntry:\n socket.socket(socket.AF_UNIX)\n print('made')\nexcept OSError as e:\n print('refused', e.errno)"]);
+            let script = concat!(
+                "import socket\n",
+                "try:\n socket.socket(socket.AF_UNIX)\n print('made')\n",
+                "except OSError as e:\n print('refused', e.errno)",
+            );
+            cmd.args(["-I", "-c", script]);
             let (_, out) = run_in(&host, &cmd, &[]);
             assert_eq!(out.trim(), "refused 1", "{out}");
         }
@@ -1022,8 +1142,9 @@ mod tests {
         assert!(Programs::given(Path::new("/bin/sh"), Path::new("/bin/sh")).is_ok());
     }
 
-    /// The jail never shows the home or state folder, one that holds them, or a place of
-    /// temporary files or sockets.
+    /// The jail shows git's folders only under the system's, `/opt` and `/nix/store`: never the
+    /// home or state folder, one that holds them, a place of temporary files or sockets, `/etc`
+    /// or a drive.
     #[test]
     fn shows_no_private_or_shared_place() {
         let host = stub_host();
@@ -1031,12 +1152,80 @@ mod tests {
         {
             assert!(!host.bindable(Path::new(p)), "{p}");
         }
-        for p in ["/run/user/1000", "/dev/shm/x", "/var/tmp", "/proc/self"] {
+        for p in ["/run/user/1000", "/dev/shm/x", "/var/tmp", "/proc/self", "/etc", "/mnt/c"] {
             assert!(!host.bindable(Path::new(p)), "{p}");
         }
-        for p in ["/home/linuxbrew/.linuxbrew/lib", "/nix/store/abc-git/bin", "/opt/git/bin"] {
+        assert!(!host.bindable(Path::new("/home/linuxbrew/.linuxbrew/lib")));
+        for p in ["/nix/store/abc-git/bin", "/opt/git/bin", "/usr/local/libexec/git-core"] {
             assert!(host.bindable(Path::new(p)), "{p}");
         }
+    }
+
+    /// The home and state folders are compared resolved too: a home reached through a link
+    /// isn't shown by its real path. (Here the link leads to a system folder, which the jail would
+    /// otherwise show.)
+    #[test]
+    fn compares_the_home_folder_resolved() {
+        let root = crate::store::state_dir().join("jail-home");
+        std::fs::create_dir_all(&root).unwrap();
+        let home = root.join("home");
+        std::os::unix::fs::symlink("/usr/share", &home).unwrap();
+        let inside = Path::new("/usr/share/doc");
+        assert!(stub_host().bindable(inside));
+        let host = Host { home: home.clone(), ..stub_host() };
+        assert!(!host.bindable(inside));
+        let host = Host { state: home, ..stub_host() };
+        assert!(!host.bindable(inside));
+    }
+
+    /// `quote` makes one shell word of any bytes: a quote of its own and bytes that aren't UTF-8
+    /// come out as they went in, as `sh` reads them.
+    #[test]
+    fn quotes_any_bytes_as_one_shell_word() {
+        assert_eq!(quote(b"it's"), b"'it'\\''s'".to_vec());
+        let bytes = b"a b'c\xff$HOME\n".to_vec();
+        let o = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(OsStr::from_bytes(&[b"printf %s ".as_slice(), &quote(&bytes)].concat()))
+            .output()
+            .unwrap();
+        assert_eq!(o.stdout, bytes);
+    }
+
+    /// The seccomp filter refuses exactly socket, io_uring_setup and the keyring calls, by this
+    /// architecture's numbers as libc has them, checks the architecture first, and allows the
+    /// rest.
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn the_seccomp_filter_refuses_the_calls_by_libcs_numbers() {
+        let want = [
+            libc::SYS_socket,
+            libc::SYS_io_uring_setup,
+            libc::SYS_add_key,
+            libc::SYS_request_key,
+            libc::SYS_keyctl,
+        ]
+        .map(|n| u32::try_from(n).unwrap());
+        let r = refused().unwrap();
+        assert_eq!(r.calls, want);
+        let bytes = seccomp_filter().unwrap();
+        let ins: Vec<(u16, u8, u8, u32)> = bytes
+            .chunks(8)
+            .map(|c| {
+                let code = u16::from_ne_bytes([c[0], c[1]]);
+                (code, c[2], c[3], u32::from_ne_bytes([c[4], c[5], c[6], c[7]]))
+            })
+            .collect();
+        // The architecture's number is loaded and compared first.
+        assert_eq!((ins[0].0, ins[0].3), (0x20, 4));
+        assert_eq!((ins[1].0, ins[1].3), (0x15, r.arch));
+        let refusals: Vec<u32> = ins
+            .windows(2)
+            .filter(|w| w[0].0 == 0x15 && w[1] == (0x06, 0, 0, 0x0005_0001))
+            .map(|w| w[0].3)
+            .collect();
+        assert_eq!(refusals, want);
+        assert_eq!(ins.last(), Some(&(0x06, 0, 0, 0x7fff_0000)));
     }
 
     /// The paths in `ldd`'s output: each library after `=>`, the loader alone, and nothing for a
@@ -1044,18 +1233,28 @@ mod tests {
     #[test]
     fn reads_the_libraries_from_ldd() {
         let ldd = "\tlinux-vdso.so.1 (0x00007ffd)\n\
-                   \tlibz.so.1 => /home/linuxbrew/.linuxbrew/lib/libz.so.1 (0x00007f)\n\
+                   \tlibz.so.1 => /opt/git/lib/libz.so.1 (0x00007f)\n\
                    \tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f)\n\
-                   \t/home/linuxbrew/.linuxbrew/lib/ld.so (0x00007f)\n";
+                   \tlibgone.so => not found\n\
+                   \t/opt/git/lib/ld.so (0x00007f)\n";
         assert_eq!(
             loaded_from(ldd),
-            [
-                "/home/linuxbrew/.linuxbrew/lib/libz.so.1",
-                "/lib/x86_64-linux-gnu/libc.so.6",
-                "/home/linuxbrew/.linuxbrew/lib/ld.so"
-            ]
-            .map(PathBuf::from)
+            ["/opt/git/lib/libz.so.1", "/lib/x86_64-linux-gnu/libc.so.6", "/opt/git/lib/ld.so"]
+                .map(PathBuf::from)
         );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// Any text gives only absolute paths that are words of it, and never panics.
+        #[test]
+        fn reads_only_absolute_words_from_any_ldd_output(text in "(\\PC|\t|\n| => |/){0,200}") {
+            for p in loaded_from(&text) {
+                proptest::prop_assert!(p.is_absolute());
+                proptest::prop_assert!(text.contains(p.to_str().unwrap()));
+            }
+        }
     }
 
     /// A clone's `.git` is opened only as a folder of its own: a link, or a `gitdir:` file, would
@@ -1102,7 +1301,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn git_in_a_clone_reads_only_its_own_git_folder() {
-        let host = require();
+        let Some(host) = require() else { return };
         let root = crate::store::state_dir().join("jail-clone");
         let (clone, secret) = (root.join("clone"), root.join("secret"));
         std::fs::create_dir_all(&secret).unwrap();
@@ -1138,7 +1337,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_git_folder_swapped_after_its_opened_isnt_followed() {
-        let host = require();
+        let Some(host) = require() else { return };
         let root = crate::store::state_dir().join("jail-swap");
         let (clone, secret) = (root.join("clone"), root.join("secret"));
         repository(&host, &clone, "the clone's");
@@ -1158,7 +1357,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_clones_configuration_runs_no_program() {
-        let host = require();
+        let Some(host) = require() else { return };
         let clone = crate::store::state_dir().join("jail-config");
         repository(&host, &clone, "x");
         let mut cmd = host.own_git();
@@ -1180,28 +1379,148 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_fetch_through_the_jail_gets_the_clones_commits() {
-        let host = require();
+        let Some(host) = require() else { return };
         let root = crate::store::state_dir().join("jail-fetch");
         let (clone, user) = (root.join("clone"), root.join("user"));
         repository(&host, &clone, "from the clone");
         repository(&host, &user, "the user's");
         let git_dir = GitDir::open(&clone).unwrap();
-        let (words, fds) = upload_pack(&host, &git_dir).unwrap();
-        assert!(
-            words.as_bytes().starts_with(b"'/usr/bin/env' -i ")
-                || words.as_bytes().starts_with(b"'/bin/env' -i ")
-        );
-        let mut cmd = host.own_git();
-        cmd.arg("-C").arg(&user).arg("fetch").arg("-q").arg("--upload-pack").arg(&words);
-        cmd.arg("/nonexistent/its/path").arg("refs/heads/main:refs/taskman/import");
-        keep_open(&mut cmd, &fds.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>());
-        let o = crate::proc::run(&mut cmd, Duration::from_secs(20)).unwrap();
-        drop(fds);
+        let serving = upload_pack(&host, &git_dir).unwrap();
+        let o = serving
+            .run(Duration::from_secs(20), |words| {
+                assert!(
+                    words.as_bytes().starts_with(b"'/usr/bin/env' -i ")
+                        || words.as_bytes().starts_with(b"'/bin/env' -i ")
+                );
+                fetch(&host, &user, words)
+            })
+            .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let mut log = host.own_git();
         log.arg("-C").arg(&user).args(["log", "-1", "--format=%s", "refs/taskman/import"]);
         let o = crate::proc::run(&mut log, Duration::from_secs(10)).unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "from the clone");
+    }
+
+    /// A `git fetch` into `user` with `words` for `--upload-pack`, as taskman runs it: no tags
+    /// and no `FETCH_HEAD`, so it opens no file of its own that its upload-pack could inherit.
+    fn fetch(host: &Host, user: &Path, words: &OsStr) -> Command {
+        let mut cmd = host.own_git();
+        cmd.arg("-C").arg(user).args(["fetch", "-q", "--no-tags", "--no-write-fetch-head"]);
+        cmd.arg("--upload-pack").arg(words);
+        cmd.arg("/nonexistent/its/path").arg("refs/heads/main:refs/taskman/import");
+        cmd
+    }
+
+    /// A descriptor of this process's that isn't close-on-exec, as a library might leave one:
+    /// closed when it's dropped.
+    fn leaked() -> OwnedFd {
+        use std::os::fd::FromRawFd;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: dup of an open descriptor; the copy is this process's, without close-on-exec.
+        let fd = unsafe { libc::dup(file.as_raw_fd()) };
+        assert!(fd >= 0);
+        // SAFETY: dup succeeded, so `fd` is open and owned here alone.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    /// A jail run as taskman runs it, with a clone's `.git` bound by descriptor and a descriptor
+    /// of this process's left open, passes the readiness check's own test: no descriptor but the
+    /// standard three, the seccomp filter on, no capabilities, no further user namespace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_jail_holds_only_its_standard_descriptors() {
+        let Some(host) = require() else { return };
+        let clone = crate::store::state_dir().join("jail-fds");
+        repository(&host, &clone, "x");
+        let git_dir = GitDir::open(&clone).unwrap();
+        let leak = leaked();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", ISOLATED, "sh", "/nonexistent/marker"]).arg(&host.home);
+        let (ok, out) = run_in(&host, &cmd, &[(&git_dir, GIT_DIR)]);
+        drop(leak);
+        assert!(ok, "{out}");
+        assert_eq!(out.trim(), "taskman-jail");
+    }
+
+    /// The same through a real fetch: the shell `git fetch` runs the words through, bubblewrap
+    /// and the jail hold nothing but what they're given, whatever this process left open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fetchs_jail_holds_only_its_standard_descriptors() {
+        let Some(host) = require() else { return };
+        let root = crate::store::state_dir().join("jail-fetch-fds");
+        let (clone, user) = (root.join("clone"), root.join("user"));
+        repository(&host, &clone, "x");
+        repository(&host, &user, "x");
+        let git_dir = GitDir::open(&clone).unwrap();
+        let script = format!("exec >&2\n{ISOLATED}");
+        let command: [&OsStr; 6] = [
+            "/bin/sh".as_ref(),
+            "-c".as_ref(),
+            script.as_ref(),
+            "sh".as_ref(),
+            "/nonexistent/marker".as_ref(),
+            host.home.as_os_str(),
+        ];
+        let leak = leaked();
+        let serving = serve(&host, &git_dir, &command).unwrap();
+        let o = serving.run(Duration::from_secs(20), |words| fetch(&host, &user, words)).unwrap();
+        drop(leak);
+        // The fetch fails, as the shell speaks no protocol; what it found is on git's stderr.
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(err.contains("taskman-jail"), "{err}");
+        for found in ["holds descriptor", "can see", "has ", "can make"] {
+            assert!(!err.contains(found), "{err}");
+        }
+    }
+
+    /// A stand-in for bubblewrap at `name` in the state folder: its help lists `help`, and it
+    /// runs what follows `--` as it is, isolating nothing.
+    fn stand_in(name: &str, help: &str) -> Option<Host> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let git = crate::sandbox::resolve("git", &path)?;
+        let state = crate::store::state_dir();
+        std::fs::create_dir_all(&state).unwrap();
+        let bwrap = state.join(name);
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = --help ] && {{ echo '{help}'; exit 0; }}\n\
+             while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+        );
+        std::fs::write(&bwrap, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Some(Host { programs: Programs { git, bwrap }, state, home: "/home/tester".into() })
+    }
+
+    /// Why `host` has no jail, tried again while its stand-in is busy being written by another
+    /// thread's fork (`ETXTBSY`).
+    fn missing_again(host: &Host) -> Option<String> {
+        for _ in 0..20 {
+            match missing(host) {
+                Some(why) if why.contains("busy") => std::thread::sleep(Duration::from_millis(50)),
+                other => return other,
+            }
+        }
+        missing(host)
+    }
+
+    /// A bubblewrap that takes the options but runs commands without isolating them fails the
+    /// readiness check, as does one whose help lacks an option the jail needs: no version is
+    /// asked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bubblewrap_that_doesnt_isolate_fails_the_check() {
+        let all = "--ro-bind-fd --add-seccomp-fd --disable-userns";
+        let Some(host) = stand_in("bwrap-open", all) else { return };
+        let why = missing_again(&host).expect("a stand-in passed the check");
+        assert!(why.starts_with("bubblewrap ran a command without isolating it"), "{why}");
+        let Some(host) = stand_in("bwrap-old", "--add-seccomp-fd --disable-userns") else {
+            return;
+        };
+        let why = missing_again(&host).expect("a stand-in passed the check");
+        assert!(why.contains("lacks --ro-bind-fd") && why.contains("0.10 or later"), "{why}");
+        assert!(!host.state.join(READY_FILE).exists(), "a failed check was noted");
     }
 
     /// On Linux the jail runs this machine's git, as taskman checks it before any sandboxed start,
@@ -1212,7 +1531,7 @@ mod tests {
     #[test]
     fn the_jail_runs_this_machines_git_and_is_noted() {
         let probes = || PROBES.with(std::cell::Cell::get);
-        let host = require();
+        let Some(host) = require() else { return };
         let noted = host.state.join(READY_FILE);
         assert!(noted.is_file(), "not noted");
         let left: Vec<_> = std::fs::read_dir(&host.state)
@@ -1255,7 +1574,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn two_probes_at_once_both_work() {
-        let host = require();
+        let Some(host) = require() else { return };
         let stamps = Stamps::of(&host.programs).unwrap();
         let results: Vec<Result<Ready, String>> = std::thread::scope(|s| {
             let runs: Vec<_> = (0..2)
@@ -1277,7 +1596,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_check_leaves_an_inherited_repository_alone() {
-        let host = require();
+        let Some(host) = require() else { return };
         let fixture = crate::store::state_dir().join("jail-inherited");
         repository(&host, &fixture, "x");
         std::fs::write(fixture.join("staged.txt"), "staged").unwrap();
@@ -1320,7 +1639,7 @@ mod tests {
     #[ignore = "run by the_check_leaves_an_inherited_repository_alone"]
     fn check_in_a_child() {
         assert!(std::env::var_os("TASKMAN_TEST_JAIL_CHILD").is_some(), "run on its own");
-        let host = require();
+        let Some(host) = require() else { return };
         let stamps = Stamps::of(&host.programs).unwrap();
         assert!(probe(&host, stamps, Instant::now() + PROBE_LIMIT).is_ok());
     }
