@@ -532,10 +532,13 @@ pub fn panics_log() -> String {
 
 /// The state folder and config file of unit tests: a folder for each test, removed when it ends, so
 /// no test reads or writes the user's, and tests running at once don't share owner locks or saved
-/// state. A test runs on a thread of its own; a thread it spawns gets a folder of its own too.
+/// state. A test runs on a thread of its own; a thread it spawns gets a folder of its own too,
+/// removed as the thread ends, or as the process exits for one still running then (a background
+/// job a test didn't wait for), which never drops its thread's.
 #[cfg(test)]
 pub mod scratch {
     use std::path::PathBuf;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Dir(PathBuf);
@@ -543,14 +546,33 @@ pub mod scratch {
     impl Drop for Dir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+            live().retain(|d| *d != self.0);
+        }
+    }
+
+    /// The folders not yet removed, for `at_exit`.
+    static LIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    fn live() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    extern "C" fn at_exit() {
+        for dir in live().iter() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
     thread_local! {
         static DIR: Dir = {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
+            static AT_EXIT: std::sync::Once = std::sync::Once::new();
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            Dir(std::env::temp_dir().join(format!("taskman-unit-{}-{n}", std::process::id())))
+            let dir = std::env::temp_dir().join(format!("taskman-unit-{}-{n}", std::process::id()));
+            // SAFETY: registers a function, which takes nothing and can't unwind, to run at exit.
+            AT_EXIT.call_once(|| _ = unsafe { libc::atexit(at_exit) });
+            live().push(dir.clone());
+            Dir(dir)
         };
     }
 

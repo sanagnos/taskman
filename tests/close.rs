@@ -486,7 +486,6 @@ fn a_removal_keeps_the_ticket_out_after_taskman_ends() {
                 // SAFETY: sends a signal; no memory is involved.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
                 kill_sessions();
-                let _ = std::fs::remove_dir_all(dir);
             },
         )
     };

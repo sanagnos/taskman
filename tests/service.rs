@@ -470,8 +470,8 @@ fn ends_within(pid: i32, limit: Duration) -> bool {
 
 /// The supervisor in a scratch folder and its server, ended however the test ends, in the order
 /// tmux's own tests end theirs: the server stopped (`kill-server`), then a wait for it and the
-/// supervisor to end, then the folder removed by the test's `Scratch`; left, with what it holds,
-/// when the test failed or either runs on. The supervisor is asked to stop too, as systemd would, which stops it at any
+/// supervisor to end, then the folder removed by the test's `Scratch`; kept, with what it holds,
+/// when either runs on (`common::keep`), and when the test failed off CI. The supervisor is asked to stop too, as systemd would, which stops it at any
 /// stage, a start included. Two supervisors in one folder each have a guard: every test that has
 /// two waits for the first to end before it starts the second.
 struct Server {

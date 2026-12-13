@@ -4,7 +4,9 @@
 # run's arguments are appended to `calls`, so a test can check a token never was one.
 dir=$(dirname "$0")
 items="$dir/items"
-mkdir -p "$items"
+# Not with -p: a run that outlives its test (a thread a unit test didn't wait for) mustn't make
+# the test's scratch folder again once it's removed.
+[ -d "$items" ] || mkdir "$items" || exit 1
 echo "$(basename "$0") $*" >>"$dir/calls"
 # A file `fail` makes every run fail with its text, as a keychain that's missing or locked does.
 [ ! -f "$dir/fail" ] || { cat "$dir/fail" >&2; exit 1; }
