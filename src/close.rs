@@ -458,7 +458,7 @@ mod tests {
     /// place when git failed.
     #[test]
     fn says_why_a_worktree_could_not_be_checked() {
-        let dir = std::env::temp_dir().join(format!("taskman-unchecked-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("unchecked");
         let _ = std::fs::remove_dir_all(&dir);
         let (repo, stray) = (dir.join("acme"), dir.join("acme-ENG-52"));
         std::fs::create_dir_all(&stray).unwrap();

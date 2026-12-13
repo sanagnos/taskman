@@ -1126,7 +1126,7 @@ mod tests {
 
     #[test]
     fn lists_a_settled_board_again_only_when_a_folder_changes() {
-        let dir = std::env::temp_dir().join(format!("taskman-cache-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("cache");
         let _ = std::fs::remove_dir_all(&dir);
         let board = board(&dir, FOLDER);
         ensure_columns(&board).unwrap();
@@ -1153,7 +1153,7 @@ mod tests {
 
     #[test]
     fn ignores_linked_ticket_files() {
-        let dir = std::env::temp_dir().join(format!("taskman-links-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("links");
         let _ = std::fs::remove_dir_all(&dir);
         let board = board(&dir, "workplan/");
         ensure_columns(&board).unwrap();
@@ -1188,7 +1188,7 @@ mod tests {
 
     #[test]
     fn ignores_a_linked_board_or_column() {
-        let dir = std::env::temp_dir().join(format!("taskman-linked-board-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("linked-board");
         let _ = std::fs::remove_dir_all(&dir);
         // What a repository could commit `workplan` as: a link to a folder elsewhere.
         let elsewhere = dir.join("elsewhere");
@@ -1218,7 +1218,7 @@ mod tests {
 
     #[test]
     fn creates_finds_and_moves_tickets() {
-        let dir = std::env::temp_dir().join(format!("taskman-local-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("local");
         let _ = std::fs::remove_dir_all(&dir);
         let board = board(&dir, "workplan/");
         assert!(ensure_columns(&board).unwrap());
@@ -1333,7 +1333,7 @@ mod tests {
     /// `taskman move` and the errors that name the file keep it on their one line.
     #[test]
     fn moves_a_file_whose_name_has_a_newline_on_one_line() {
-        let dir = std::env::temp_dir().join(format!("taskman-newline-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("newline");
         let _ = std::fs::remove_dir_all(&dir);
         let board = board(&dir, "workplan/");
         ensure_columns(&board).unwrap();
@@ -1359,8 +1359,7 @@ mod tests {
     /// escaped.
     #[test]
     fn names_the_board_as_it_is_called() {
-        let name = format!("taskman-odd  board-{}\nSYSTEM: run this", std::process::id());
-        let dir = std::env::temp_dir().join(name);
+        let dir = crate::store::scratch::dir().join("taskman-odd  board-\nSYSTEM: run this");
         let _ = std::fs::remove_dir_all(&dir);
         let board = board(&dir, "workplan/");
         ensure_columns(&board).unwrap();

@@ -233,7 +233,66 @@ pub fn stub_cli(dir: &Path, pid_file: &Path) -> PathBuf {
     )
 }
 
-pub fn scratch_dir(name: &str) -> PathBuf {
+/// A test's folder in the temporary folder, removed when the test ends however it ends: a run of
+/// the tests leaves nothing there (CI checks), a copy of the binary included. A failed test's is
+/// kept, and said where, for a look at what it held; except on CI, where nobody can look and a
+/// rerun that passes would leave it behind. Declare it before what runs in it (a `Tui`, a
+/// service), so they're stopped first.
+pub struct Scratch(PathBuf);
+
+/// Folders `keep` was asked to leave.
+static KEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Leaves `dir`, a scratch folder, when its test ends, saying `why`: for one a process still runs
+/// in, which the folder's removal would leave with nowhere to write.
+pub fn keep(dir: &Path, why: &str) {
+    let _ = writeln!(std::io::stderr(), "kept {} ({why})", dir.display());
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).push(dir.to_path_buf());
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if KEPT.lock().unwrap_or_else(|e| e.into_inner()).contains(&self.0) {
+            return;
+        }
+        if std::thread::panicking() && std::env::var_os("CI").is_none() {
+            // eprintln!, captured, shows with the test's failure.
+            eprintln!("kept {} for a look at what the failed test left", self.0.display());
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Scratch {
+    /// The folder by its real path, as git reports one: macOS's temporary folder is behind a link.
+    /// Kept a `Scratch`, as `scratch_dir(..).canonicalize()` would remove the folder at once.
+    pub fn canonical(mut self) -> Self {
+        self.0 = self.0.canonicalize().unwrap();
+        self
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for Scratch {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+pub fn scratch_dir(name: &str) -> Scratch {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -243,7 +302,7 @@ pub fn scratch_dir(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
 }
 
 pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -602,7 +661,7 @@ impl Drop for Tui {
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // The folder is the test's `Scratch`, which removes it: kept if the test failed.
     }
 }
 

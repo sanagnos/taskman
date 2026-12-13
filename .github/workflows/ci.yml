@@ -57,10 +57,32 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.148
+      # The tests' temporary folder, empty, for the check after them. From mktemp, as $RUNNER_TEMP
+      # would lengthen the tmux sockets tests/service.rs makes in theirs towards the 108 bytes a
+      # socket's path can have.
+      - id: tmp
+        run: echo "dir=$(mktemp -d)" >> "$GITHUB_OUTPUT"
       # The ci profile in .config/nextest.toml: a timeout per test, one rerun for the tests in
       # tests/, flaky ones reported. The crate is a binary only, so there are no doctests, which
       # nextest wouldn't run.
       - run: cargo nextest run --locked --profile ci
+        env:
+          TMPDIR: ${{ steps.tmp.outputs.dir }}
+      # Every test removes its scratch folders, however it ends: copies of the binary among them,
+      # a run of the tests would otherwise fill a developer's temporary folder. A step after the
+      # run rather than a test, as nextest runs each test in a process of its own, in parallel and
+      # in no set order, so no test runs last; and it sees what the unit tests and anything a test
+      # started that outlived it left too. Skipped after a failure, as a test ended by its timeout
+      # gets no chance to clean up.
+      - name: The tests left nothing in their temporary folder
+        env:
+          LEFT: ${{ steps.tmp.outputs.dir }}
+        run: |
+          if [ -n "$(ls -A "$LEFT")" ]; then
+            echo "::error title=Left by the tests::$(ls -A "$LEFT" | head -20 | tr '\n' ' ')"
+            ls -lA "$LEFT"
+            exit 1
+          fi
       # The failed and flaky tests in the run's summary, and a warning on the pull request for
       # each test that passed only on its rerun.
       - name: Report

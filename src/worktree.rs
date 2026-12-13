@@ -1009,7 +1009,7 @@ mod tests {
     /// A clone of a bare `origin` whose main moves on after the clone, so a worktree from the
     /// latest main has a commit the local checkout doesn't.
     fn scratch_repo(name: &str) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!("taskman-wt-{name}-{}", std::process::id()));
+        let root = crate::store::scratch::dir().join("wt").join(name);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         // git reports worktrees by their real path, and macOS's temp folder is behind a symlink

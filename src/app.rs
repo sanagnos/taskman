@@ -1184,7 +1184,7 @@ mod tests {
 
     #[test]
     fn upgrades_saved_state_and_status_files_from_0_4_16() {
-        let dir = std::env::temp_dir().join(format!("taskman-upgrade-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("upgrade");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("status")).unwrap();
         std::fs::write(dir.join("tickets.json"), SAVED_BY_KEY).unwrap();

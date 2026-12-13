@@ -100,7 +100,7 @@ fn a_restart_starts_the_next_cli_only_once_the_old_one_is_gone() {
 #[test]
 fn closing_removes_the_worktree_only_once_its_cli_is_gone() {
     // Real paths: git lists worktrees by them, and macOS's temp folder is behind a symlink.
-    let dir = scratch_dir("stopping-close").canonicalize().unwrap();
+    let dir = scratch_dir("stopping-close").canonical();
     let repo = acme(&dir);
     let (wt1, wt2) = (dir.join("wt-ENG-1"), dir.join("wt-ENG-2"));
     // Fresh from main: nothing to lose, so the removal is offered and runs.

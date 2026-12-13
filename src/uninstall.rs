@@ -591,8 +591,7 @@ mod tests {
     /// $HOME, which may itself be reached through a link (/home → /var/home).
     #[test]
     fn a_path_under_a_linked_home_is_spelled_through_it() {
-        let dir =
-            std::env::temp_dir().join(format!("taskman-uninstall-home-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("uninstall-home");
         let _ = std::fs::remove_dir_all(&dir);
         let real_home = dir.join("var/home/ana");
         std::fs::create_dir_all(real_home.join(".local/bin")).unwrap();

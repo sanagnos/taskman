@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{Tui, scratch_dir, script, taskman};
+use common::{Scratch, Tui, scratch_dir, script, taskman};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -126,6 +126,8 @@ fn cat(path: &Path) -> String {
 /// taskman installed by the install script in a scratch home, with its data in the default
 /// places, an account's token in the keychain and another in its token folder.
 struct Installed {
+    /// What `dir` is in, removed with it.
+    _scratch: Scratch,
     dir: PathBuf,
     program: PathBuf,
     config_dir: PathBuf,
@@ -140,21 +142,24 @@ struct Installed {
 }
 
 fn installed(name: &str) -> Installed {
-    installed_in(scratch_dir(name))
+    let scratch = scratch_dir(name);
+    let dir = scratch.to_path_buf();
+    installed_in((scratch, dir))
 }
 
 /// A scratch folder reached through a link, as macOS's temporary folders are (/var is
 /// /private/var), so Linux sees what macOS does: the program's path comes back with its links
-/// resolved, and the home folder's doesn't.
-fn behind_a_link(name: &str) -> PathBuf {
-    let real = scratch_dir(name);
-    let link = real.with_file_name(format!("{}-link", real.file_name().unwrap().to_str().unwrap()));
-    let _ = std::fs::remove_file(&link);
+/// resolved, and the home folder's doesn't. Both are in the scratch folder, which goes with them.
+fn behind_a_link(name: &str) -> (Scratch, PathBuf) {
+    let scratch = scratch_dir(name);
+    let (real, link) = (scratch.join("real"), scratch.join("link"));
+    std::fs::create_dir(&real).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    link
+    (scratch, link)
 }
 
-fn installed_in(dir: PathBuf) -> Installed {
+/// Installed in `dir`, in `scratch`.
+fn installed_in((scratch, dir): (Scratch, PathBuf)) -> Installed {
     let home = dir.join("home");
     let bin = keychain(&dir, &["jira-1", "jira-9"]);
     let config_dir = home.join(".config/taskman");
@@ -173,7 +178,17 @@ fn installed_in(dir: PathBuf) -> Installed {
     std::os::unix::fs::symlink(outside.join("notes"), state.join("linked-file")).unwrap();
     let program = home.join(".local/bin/taskman");
     copy_to(&program);
-    Installed { dir, program, config_dir, state, own_token, theirs, outside, bin }
+    Installed {
+        _scratch: scratch,
+        dir,
+        program,
+        config_dir,
+        state,
+        own_token,
+        theirs,
+        outside,
+        bin,
+    }
 }
 
 impl Installed {
@@ -474,7 +489,7 @@ fn works_with_home_behind_a_link() {
 /// when the token was saved; one elsewhere stays, even with a name like one.
 #[test]
 fn purge_finds_its_token_files_however_their_folder_was_spelled() {
-    let dir = behind_a_link("uninstall-token-spelling");
+    let (_scratch, dir) = behind_a_link("uninstall-token-spelling");
     let real = dir.canonicalize().unwrap();
     let token = token_file(&dir.join("tokens"), "jira-1");
     let elsewhere = token_file(&dir.join("elsewhere"), "jira-2");
