@@ -382,7 +382,7 @@ fn taskman() -> anyhow::Result<()> {
         eprintln!("taskman: arguments must be valid UTF-8");
         std::process::exit(2);
     };
-    if starts_the_tui(&args) {
+    if children_run_elsewhere(&args) {
         inherit_full_paths();
     }
     // Hints in every command name the prefix; a hook and a status line print none and run often.
@@ -740,25 +740,27 @@ fn no_terminal(e: &std::io::Error) -> String {
     }
 }
 
-/// Paths the TUI's sessions, their hooks and the tmux windows it opens inherit and read files at.
-/// Each of those runs in a folder of its own, a worktree usually, where a relative path names
-/// another file than the one the TUI reads.
+/// Paths a session, its hooks and the tmux windows the TUI opens inherit and read files at. Each
+/// of those runs in a folder of its own, a worktree usually, where a relative path names another
+/// file than the one taskman reads.
 const INHERITED_PATHS: [&str; 3] = ["TASKMAN_CONFIG", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
-/// Whether `args` start the TUI, by hand or as the service's pane, the one process whose
-/// children run in other folders. Not the other commands: `taskman uninstall` refuses a relative
-/// `TASKMAN_CONFIG` rather than remove whatever it names in the folder it's run in.
-fn starts_the_tui(args: &[String]) -> bool {
-    match args.get(1) {
-        None => true,
+/// Whether `args` start a process that starts sessions in other folders: the TUI, by hand or as
+/// the service's pane, and `taskman resume`, which starts one in its worktree. Not the other
+/// commands, whose children (a token command, git) don't read these paths: `taskman uninstall`
+/// refuses a relative `TASKMAN_CONFIG` rather than remove whatever it names in the folder it's run
+/// in.
+fn children_run_elsewhere(args: &[String]) -> bool {
+    match args.get(1).map(String::as_str) {
+        None | Some("resume") => true,
         Some(first) => first == service::PANE_FLAG && args.len() == 2,
     }
 }
 
-/// `value` as a full path against the current folder, which is where the TUI resolves it itself,
+/// `value` as a full path against the current folder, which is where taskman resolves it itself,
 /// so it reads the same files as before. None for a full path, which stays as it is, and for an
-/// empty value, which the CLIs and `store::taskman_config` take as unset and which would otherwise
-/// become the current folder. `..` is kept, as the folder it leads from may be a link.
+/// empty value, which is left as it is too: made full, it would become the current folder. `..`
+/// is kept, as the folder it leads from may be a link.
 fn full_path(value: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
     let path = std::path::Path::new(value);
     if value.is_empty() || path.is_absolute() {
@@ -774,9 +776,9 @@ fn inherit_full_paths() {
         if let Some(value) = std::env::var_os(var)
             && let Some(path) = full_path(&value)
         {
-            // SAFETY: called first thing in `taskman`, before any thread starts (the signal
-            // handlers, the watchdog, the background work), so nothing else reads the
-            // environment meanwhile.
+            // SAFETY: called first thing in `taskman`, before any thread starts (the watchdog, the
+            // background work, `proc::stop_on_signals`' thread for `taskman resume`), so nothing
+            // else reads the environment meanwhile.
             unsafe { std::env::set_var(var, path) };
         }
     }
@@ -1091,22 +1093,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_tui_and_the_service_pane_make_paths_full() {
+    fn the_tui_the_service_pane_and_resume_make_paths_full() {
         let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-        assert!(starts_the_tui(&args(&["taskman"])));
-        assert!(starts_the_tui(&args(&["taskman", service::PANE_FLAG])));
+        for starts in [
+            &["taskman"][..],
+            &["taskman", service::PANE_FLAG],
+            &["taskman", "resume", "ENG-1"],
+            &["taskman", "resume", "ENG-1", "--project", "acme"],
+        ] {
+            assert!(children_run_elsewhere(&args(starts)), "{starts:?}");
+        }
         for other in [
             &["taskman", service::PANE_FLAG, "extra"][..],
             &["taskman", "uninstall", "--purge"],
             &["taskman", "status"],
-            &["taskman", "resume", "ENG-1"],
             &["taskman", "hook", "done"],
             &["taskman", "statusline"],
             &["taskman", "service", "run"],
             &["taskman", "--version"],
             &["taskman", "typo"],
         ] {
-            assert!(!starts_the_tui(&args(other)), "{other:?}");
+            assert!(!children_run_elsewhere(&args(other)), "{other:?}");
         }
     }
 
@@ -1125,7 +1132,7 @@ mod tests {
 
     #[test]
     fn a_full_path_or_an_empty_value_is_left_as_it_is() {
-        // Empty is unset to the CLIs and `store::taskman_config`; made full it would be this folder.
+        // Made full, an empty value would become this folder.
         assert_eq!(full_path(std::ffi::OsStr::new("")), None);
         for full in ["/home/tester/config.json", "/", "//double/slash/", "/a/../b"] {
             assert_eq!(full_path(std::ffi::OsStr::new(full)), None, "{full}");
