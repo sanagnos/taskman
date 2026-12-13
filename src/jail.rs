@@ -215,7 +215,7 @@ impl Host {
 
     /// git as a host command with no configuration of the user's: for repositories taskman makes
     /// for itself.
-    fn own_git(&self) -> Command {
+    pub(crate) fn own_git(&self) -> Command {
         let mut cmd = self.command(Path::new("git"));
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
         cmd

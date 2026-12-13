@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub mod folder;
+pub mod make;
+
 /// The file in a clone's `.git` that holds its record's token: made by taskman right after the
 /// folder, before anything is cloned into it.
 pub const TOKEN_FILE: &str = "taskman-token";

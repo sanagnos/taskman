@@ -238,6 +238,67 @@ pub fn create(
     Err(err)
 }
 
+/// Where a sandboxed ticket's clone's branch starts, as `create` would start a worktree's: the
+/// branch itself if it's there locally or on origin, else a new one from `base` or the default
+/// branch, after a fetch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Starting {
+    /// The commit, resolved.
+    pub commit: String,
+    /// What the ticket says about where it started, as `Created::note`.
+    pub note: Option<String>,
+    /// Whether it starts from `base`.
+    pub stacked: bool,
+}
+
+/// Where a clone's `branch` starts (`Starting`): what `create` would check out, as a commit, made
+/// nowhere. Slow: it fetches.
+#[cfg_attr(not(test), expect(dead_code, reason = "the clone worker in the next commit uses it"))]
+pub fn starting_commit(repo: &Path, branch: &str, base: Option<&str>) -> Result<Starting, String> {
+    if !ok(&git(repo, &["check-ref-format", "--branch", branch])) {
+        return Err(format!(
+            "{branch} isn't a valid branch name; change Branch in Project settings"
+        ));
+    }
+    let has_origin = ok(&git(repo, &["remote", "get-url", "origin"]));
+    let fetched = has_origin.then(|| fetch(repo));
+    let commit = |r: &str| rev(repo, &format!("{r}^{{commit}}"));
+    let found = |commit: Option<String>| commit.map(|c| (c, None, false));
+    let local = format!("refs/heads/{branch}");
+    let remote = format!("refs/remotes/origin/{branch}");
+    let (commit, note, stacked) = if let Some(c) = found(commit(&local)) {
+        c
+    } else if let Some(c) = found(has_origin.then(|| commit(&remote)).flatten()) {
+        c
+    } else {
+        let mut note = None;
+        let start = base.and_then(|b| {
+            let start = start_point(repo, b, has_origin);
+            if start.is_none() {
+                note = Some(format!("{b} is gone (merged?), so it starts from the default branch"));
+            }
+            start
+        });
+        let stacked = start.is_some();
+        let fetched_ok = matches!(fetched, Some(Ok(())));
+        let start = match start.or_else(|| fetched_ok.then(|| default_branch(repo)).flatten()) {
+            Some(b) => b,
+            None => {
+                if let Some(fetched) = &fetched {
+                    let why = fetched.as_ref().err().map(|w| format!(": {w}")).unwrap_or_default();
+                    note = Some(format!(
+                        "couldn't fetch origin, so it starts from your local HEAD{why}"
+                    ));
+                }
+                "HEAD".into()
+            }
+        };
+        let c = commit(&start).ok_or_else(|| format!("{start} isn't a commit to start from"))?;
+        (c, note, stacked)
+    };
+    Ok(Starting { commit, note, stacked })
+}
+
 /// Why a worktree can't be created at `folder` now: something is there, or its folder is no
 /// longer where it was when the making began (`led`, from `leads_to`), as when a folder on the way
 /// became a link meanwhile. None when it can. A link that was there all along is the user's own
@@ -1040,6 +1101,28 @@ mod tests {
             ),
         );
         (root, repo)
+    }
+
+    /// A clone's branch starts where a worktree's would: a local branch at its tip, origin's
+    /// branch at its tip, and a new one at origin's default after the fetch (here ahead of the
+    /// local main), or at a base it stacks on; a base that's gone says so.
+    #[test]
+    fn a_clones_branch_starts_where_a_worktrees_would() {
+        let (root, repo) = scratch_repo("starting");
+        let at = |r: &str| rev(&repo, &format!("{r}^{{commit}}")).unwrap();
+        let start = |b: &str, base: Option<&str>| starting_commit(&repo, b, base).unwrap();
+        let s = start("eng-7-old", None);
+        assert_eq!((s.commit, s.stacked), (at("eng-7-old"), false));
+        assert_eq!(start("eng-8-remote", None).commit, at("refs/remotes/origin/eng-8-remote"));
+        let s = start("eng-52", None);
+        assert_eq!(s.commit, at("refs/remotes/origin/main"));
+        assert_ne!(s.commit, at("main"), "not fetched first");
+        let s = start("eng-53", Some("eng-7-old"));
+        assert_eq!((s.commit, s.stacked), (at("eng-7-old"), true));
+        let s = start("eng-54", Some("eng-1-gone"));
+        assert!(!s.stacked && s.note.unwrap().contains("eng-1-gone is gone"));
+        assert!(starting_commit(&repo, "bad..name", None).unwrap_err().contains("valid branch"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Commits a file to a new branch `eng-52-slow` whose checkout, while `<root>/slow` exists,
