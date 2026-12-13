@@ -759,20 +759,61 @@ fn inside<'a>(paths: &'a [(PathBuf, PathBuf)], p: &Path) -> Option<&'a Path> {
 }
 
 /// `p` resolved, by a thread of its own that's given up on after `RESOLVE_LIMIT`: a resolve on a
-/// mount that hangs is left to finish, or not, on its own.
+/// mount that hangs is left to finish, or not, on its own (`Resolver`).
 pub fn resolve(p: &Path) -> Resolved {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let owned = p.to_path_buf();
-    let started = std::thread::Builder::new().name("taskman-resolve".into()).spawn(move || {
-        let _ = tx.send(std::fs::canonicalize(&owned));
-    });
-    if started.is_err() {
-        return Resolved::Hung;
+    static RESOLVER: Resolver = Resolver::new();
+    RESOLVER.resolve(p, RESOLVE_LIMIT, |p| std::fs::canonicalize(p))
+}
+
+/// How many resolves may be under way at once, hung ones included.
+const RESOLVING_AT_MOST: usize = 4;
+
+/// The resolves under way: no path has two at once, and no more than `RESOLVING_AT_MOST` run, so
+/// calls on a mount that hangs leave a few threads waiting on it, never one more for each call.
+/// Past either, a call is refused at once (`Hung`), without a thread.
+pub struct Resolver {
+    pending: Mutex<Vec<PathBuf>>,
+}
+
+impl Resolver {
+    pub const fn new() -> Resolver {
+        Resolver { pending: Mutex::new(Vec::new()) }
     }
-    match rx.recv_timeout(RESOLVE_LIMIT) {
-        Ok(Ok(real)) => Resolved::To(real),
-        Ok(Err(_)) => Resolved::Not,
-        Err(_) => Resolved::Hung,
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, Vec<PathBuf>> {
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `p` resolved by `canonical` on a thread of its own, waited on for `limit`.
+    fn resolve(
+        &'static self,
+        p: &Path,
+        limit: Duration,
+        canonical: impl FnOnce(&Path) -> io::Result<PathBuf> + Send + 'static,
+    ) -> Resolved {
+        {
+            let mut pending = self.pending();
+            if pending.len() >= RESOLVING_AT_MOST || pending.iter().any(|q| q == p) {
+                return Resolved::Hung;
+            }
+            pending.push(p.to_path_buf());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owned = p.to_path_buf();
+        let started = std::thread::Builder::new().name("taskman-resolve".into()).spawn(move || {
+            let real = canonical(&owned);
+            self.pending().retain(|q| *q != owned);
+            let _ = tx.send(real);
+        });
+        if started.is_err() {
+            self.pending().retain(|q| q != p);
+            return Resolved::Hung;
+        }
+        match rx.recv_timeout(limit) {
+            Ok(Ok(real)) => Resolved::To(real),
+            Ok(Err(_)) => Resolved::Not,
+            Err(_) => Resolved::Hung,
+        }
     }
 }
 
@@ -1387,6 +1428,60 @@ pub(crate) mod tests {
         let real = std::fs::canonicalize(root.join("real")).unwrap();
         assert_eq!(resolve(&root.join("link")), Resolved::To(real));
         assert_eq!(resolve(&root.join("nothing")), Resolved::Not);
+    }
+
+    /// Resolves that hang leave at most one thread for each path and a few in all: a call past
+    /// either is refused at once without starting another. Once they end, resolving goes on.
+    #[test]
+    fn hung_resolves_dont_pile_up() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RESOLVER: Resolver = Resolver::new();
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let hang = || {
+            let held = held.clone();
+            move |p: &Path| {
+                STARTED.fetch_add(1, Ordering::SeqCst);
+                let _ = held.lock().unwrap().recv();
+                Ok(p.to_path_buf())
+            }
+        };
+        let short = Duration::from_millis(20);
+        let at = |n: usize| PathBuf::from(format!("/hung/{n}"));
+        assert_eq!(RESOLVER.resolve(&at(0), short, hang()), Resolved::Hung);
+        // The same path again starts nothing.
+        assert_eq!(RESOLVER.resolve(&at(0), short, hang()), Resolved::Hung);
+        assert_eq!(STARTED.load(Ordering::SeqCst), 1);
+        for n in 1..RESOLVING_AT_MOST {
+            assert_eq!(RESOLVER.resolve(&at(n), short, hang()), Resolved::Hung);
+        }
+        let started = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while STARTED.load(Ordering::SeqCst) < RESOLVING_AT_MOST
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            STARTED.load(Ordering::SeqCst)
+        };
+        assert_eq!(started(), RESOLVING_AT_MOST);
+        // Past the limit, nothing starts, whatever the path.
+        let free = Path::new("/free");
+        assert_eq!(RESOLVER.resolve(free, short, |p| Ok(p.to_path_buf())), Resolved::Hung);
+        assert_eq!(STARTED.load(Ordering::SeqCst), RESOLVING_AT_MOST);
+        for _ in 0..RESOLVING_AT_MOST {
+            release.send(()).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !RESOLVER.pending().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let long = Duration::from_secs(10);
+        assert_eq!(
+            RESOLVER.resolve(free, long, |p| Ok(p.to_path_buf())),
+            Resolved::To(free.into())
+        );
     }
 
     /// Records handed to a guard refuse git there from any thread: the guard is one value,
