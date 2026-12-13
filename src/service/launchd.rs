@@ -314,7 +314,17 @@ fn unxml(s: &str) -> String {
 
 /// The installing shell's locale, for the agent: `LANG` and `LC_*` as it has them.
 fn locale() -> Vec<(String, String)> {
-    let mut vars: Vec<(String, String)> = std::env::vars()
+    locale_of(std::env::vars_os())
+}
+
+/// `locale` from `vars`. A name or value that isn't UTF-8 is left out: `env::vars` would panic on
+/// one, and the property list can't hold it.
+fn locale_of(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = vars
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .filter(|(k, v)| {
             (k == "LANG"
                 || k.strip_prefix("LC_")
@@ -790,6 +800,25 @@ mod tests {
         ));
         let none = plist_text(&agent("/usr/local/bin/taskman", None)).unwrap();
         assert!(!none.contains("EnvironmentVariables"));
+    }
+
+    #[test]
+    fn takes_the_locale_past_variables_that_arent_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let os = |s: &str| std::ffi::OsString::from(s);
+        let bad = || std::ffi::OsString::from_vec(vec![b'a', 0xff, b'b']);
+        let vars = [
+            (os("PATH"), bad()),
+            (os("LC_CTYPE"), os("C")),
+            (os("LC_ALL"), bad()),
+            (bad(), os("en_US.UTF-8")),
+            (os("LANG"), os("en_GB.UTF-8")),
+            (os("LC_lower"), os("C")),
+            (os("LC_TIME"), os("")),
+        ];
+        let want = [("LANG", "en_GB.UTF-8"), ("LC_CTYPE", "C")];
+        let want: Vec<_> = want.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(locale_of(vars), want);
     }
 
     #[test]
