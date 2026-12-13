@@ -532,19 +532,38 @@ fn deleting_a_project_removes_its_sessions_files_but_not_a_held_ones() {
 /// before git runs in it, and a folder at, in or around a clone is no project's.
 #[test]
 fn a_project_through_a_link_into_a_clone_is_refused() {
-    let mut app = offline(Saved::default());
     let clone = store::state_dir().join("clones/ENG-52");
     std::fs::create_dir_all(&clone).unwrap();
+    let made = std::process::Command::new("git").args(["init", "-q"]).arg(&clone).status();
+    assert!(made.unwrap().success());
     let link = store::state_dir().join("link");
     std::os::unix::fs::symlink(&clone, &link).unwrap();
     let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
     (r.path, r.real) = (clone.clone(), std::fs::canonicalize(&clone).unwrap());
     crate::clone::hand_over(&[r]);
-    prefix(&mut app, KeyCode::Char('P'));
-    fill(&mut app, "Path", &link.display().to_string());
-    app.on_key(key(KeyCode::Enter));
-    let why = form_error(&app).unwrap_or_default();
-    assert!(why.contains("pick another folder"), "{why:?}");
+    // Projects whose `.git` leads into the clone, by a link or a `gitdir:` file.
+    let by_link = store::state_dir().join("by-link");
+    std::fs::create_dir_all(&by_link).unwrap();
+    std::os::unix::fs::symlink(clone.join(".git"), by_link.join(".git")).unwrap();
+    let by_file = store::state_dir().join("by-file");
+    std::fs::create_dir_all(&by_file).unwrap();
+    std::fs::write(by_file.join(".git"), format!("gitdir: {}\n", clone.join(".git").display()))
+        .unwrap();
+    let tried = [
+        (link.clone(), "pick another folder"),
+        // Its last part not there: never used as typed, which git would run in through the link.
+        (link.join("new"), "couldn't resolve"),
+        (by_link, "pick another folder"),
+        (by_file, "pick another folder"),
+    ];
+    for (path, said) in tried {
+        let mut app = offline(Saved::default());
+        prefix(&mut app, KeyCode::Char('P'));
+        fill(&mut app, "Path", &path.display().to_string());
+        app.on_key(key(KeyCode::Enter));
+        let why = form_error(&app).unwrap_or_default();
+        assert!(why.contains(said), "{}: {why:?}", path.display());
+    }
     assert!(saved().projects.is_empty());
     crate::clone::forget_guard();
 }

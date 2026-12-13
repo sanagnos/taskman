@@ -114,12 +114,22 @@ fn track_origin(host: &Host, repo: &Path, b: &str) -> Result<(), String> {
 }
 
 /// The branch origin's `HEAD` names now, as `refs/heads/<name>`'s name: Ok(None) when the
-/// repository has no origin, Err when it has one whose `HEAD` can't be read.
+/// repository has no origin, Err when it has one whose `HEAD` can't be read, or when git can't
+/// tell whether it has one (a configuration it can't read).
 fn origin_default(host: &Host, repo: &Path) -> Result<Option<String>, String> {
     let mut cmd = user_git(host, repo)?;
     cmd.args(["remote", "get-url", "origin"]);
-    if !ran(&mut cmd, None, GIT_LIMIT)?.status.success() {
-        return Ok(None);
+    let o = ran(&mut cmd, None, GIT_LIMIT)?;
+    match o.status.code() {
+        Some(0) => {}
+        // git's "No such remote".
+        Some(2) => return Ok(None),
+        _ => {
+            return Err(format!(
+                "taskman couldn't tell whether the repository has an origin ({})",
+                said(&o)
+            ));
+        }
     }
     let mut cmd = user_git(host, repo)?;
     cmd.args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
@@ -127,7 +137,9 @@ fn origin_default(host: &Host, repo: &Path) -> Result<Option<String>, String> {
     let named = String::from_utf8_lossy(&o.stdout).trim().to_string();
     match named.strip_prefix("refs/remotes/origin/") {
         Some(b) if o.status.success() && !b.is_empty() => Ok(Some(b.to_string())),
-        _ => Err("taskman couldn't tell origin's default branch, which it may be".into()),
+        _ => Err("taskman couldn't tell origin's default branch, which it may be; git remote \
+                  set-head origin --auto lets it tell"
+            .into()),
     }
 }
 
@@ -148,6 +160,20 @@ pub fn undo_branch(host: &Host, repo: &Path, record: &Record) -> Result<Option<S
         return Ok(None);
     }
     let kept = |why: &str| Ok(Some(format!("the branch {b} is kept: {why}")));
+    let delete = |txn: String| -> Result<(), String> {
+        let mut cmd = user_git(host, repo)?;
+        cmd.args(["update-ref", "--stdin"]);
+        let o = ran(&mut cmd, Some(txn), GIT_LIMIT)?;
+        if o.status.success() { Ok(()) } else { Err(said(&o)) }
+    };
+    // Gone already (the user deleted it): its `set` ref alone, which is no branch, so whichever
+    // the default is doesn't matter.
+    let Some(tip) = commit(host, repo, &heads)? else {
+        delete(format!("start\ndelete {set} {start}\nprepare\ncommit\n")).map_err(|e| {
+            format!("the branch {b} is gone, but taskman couldn't delete {set}: {e}")
+        })?;
+        return Ok(None);
+    };
     if *b == record.default {
         return kept("it's the default branch");
     }
@@ -156,22 +182,8 @@ pub fn undo_branch(host: &Host, repo: &Path, record: &Record) -> Result<Option<S
         Ok(_) => {}
         Err(why) => return kept(&why),
     }
-    let delete = |txn: String| -> Result<(), String> {
-        let mut cmd = user_git(host, repo)?;
-        cmd.args(["update-ref", "--stdin"]);
-        let o = ran(&mut cmd, Some(txn), GIT_LIMIT)?;
-        if o.status.success() { Ok(()) } else { Err(said(&o)) }
-    };
-    match commit(host, repo, &heads)? {
-        None => {
-            // Gone already (the user deleted it): its `set` ref alone.
-            delete(format!("start\ndelete {set} {start}\nprepare\ncommit\n")).map_err(|e| {
-                format!("the branch {b} is gone, but taskman couldn't delete {set}: {e}")
-            })?;
-            return Ok(None);
-        }
-        Some(tip) if tip != start => return kept("it has moved since taskman made it"),
-        Some(_) => {}
+    if tip != start {
+        return kept("it has moved since taskman made it");
     }
     if let Some(why) = checked_out(repo, b) {
         return kept(&why);
@@ -221,7 +233,9 @@ fn checked_out_now(repo: &Path, branch: &str) -> Option<String> {
             crate::untrusted::path(what)
         ))
     };
-    let common = match crate::git::common_folder(repo) {
+    // Resolved: the project's `.git` may be a link of the user's (`.git -> ../acme.git`). Only
+    // what's inside it is opened without following one.
+    let common = match crate::git::common_folder(repo).and_then(std::fs::canonicalize) {
         Ok(c) => c,
         Err(e) => return unreadable(repo, &e),
     };
@@ -361,7 +375,7 @@ fn fsck_refused(said: &str) -> bool {
 /// starts at `start` all the same, where its work is followed from.
 pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<String>, String> {
     let start = record.start.as_deref().ok_or("the clone's starting commit wasn't saved")?;
-    let _working = super::folder::working(record)?;
+    let _working = super::folder::working(record, "making the repository in")?;
     let clone = &record.real;
     let git = || {
         let mut cmd = host.own_git();
@@ -585,8 +599,16 @@ mod tests {
         let (host, repo, r) = setup("default-now");
         branch(&host, &repo, &r, false).unwrap();
         let undo = || undo_branch(&host, &repo, &r).unwrap();
+        // A configuration git can't read for the remote: whether there's an origin is unknown.
+        let config = repo.join(".git/config");
+        let before = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{before}[remote \"origin\"]\n\turl\n")).unwrap();
+        assert!(undo().unwrap().contains("whether the repository has an origin"));
+        std::fs::write(&config, before).unwrap();
         git(&host, &repo, &["remote", "add", "origin", &repo.to_string_lossy()]);
-        assert!(undo().unwrap().contains("couldn't tell origin's default branch"));
+        let why = undo().unwrap();
+        assert!(why.contains("couldn't tell origin's default branch"), "{why}");
+        assert!(why.contains("git remote set-head origin --auto"), "{why}");
         git(&host, &repo, &["update-ref", "refs/remotes/origin/eng-52", "main"]);
         git(
             &host,
@@ -604,13 +626,33 @@ mod tests {
         assert!(!refs(&host, &repo).contains("refs/heads/eng-52"));
     }
 
-    /// A branch the user deleted takes its `set` ref with it, and nothing else.
+    /// A repository whose `.git` is a link of the user's (`.git -> ../acme.git`) is read through
+    /// it: what's checked out there is told, and a branch nothing uses is undone.
+    #[test]
+    fn a_git_folder_through_a_link_is_read() {
+        let (host, repo, r) = setup("linked");
+        let real = repo.parent().unwrap().join("acme.git");
+        std::fs::rename(repo.join(".git"), &real).unwrap();
+        std::os::unix::fs::symlink(&real, repo.join(".git")).unwrap();
+        branch(&host, &repo, &r, false).unwrap();
+        git(&host, &repo, &["checkout", "-q", "eng-52"]);
+        let why = undo_branch(&host, &repo, &r).unwrap().unwrap_or_default();
+        assert!(why.contains("checked out in the main checkout"), "{why}");
+        git(&host, &repo, &["checkout", "-q", "main"]);
+        assert_eq!(undo_branch(&host, &repo, &r), Ok(None));
+        assert_eq!(refs(&host, &repo), "refs/heads/main");
+    }
+
+    /// A branch the user deleted takes its `set` ref with it, and nothing else, whatever the
+    /// default branch is or whether it can be told.
     #[test]
     fn a_deleted_branch_takes_only_its_set_ref() {
         let (host, repo, r) = setup("deleted");
         branch(&host, &repo, &r, false).unwrap();
         git(&host, &repo, &["branch", "-q", "-D", "eng-52"]);
-        assert_eq!(undo_branch(&host, &repo, &r), Ok(None));
+        git(&host, &repo, &["remote", "add", "origin", &repo.to_string_lossy()]);
+        let default = Record { default: "eng-52".into(), ..r.clone() };
+        assert_eq!(undo_branch(&host, &repo, &default), Ok(None));
         assert_eq!(refs(&host, &repo), "refs/heads/main");
     }
 

@@ -692,6 +692,11 @@ impl Guard {
 
     /// `allowed` for this guard.
     pub fn allowed_with(&self, repo: &Path, dir: &Path) -> io::Result<()> {
+        self.allowed_all(&[repo, dir])
+    }
+
+    /// Whether git may run with every one of `folders` as its project, folder or git folder.
+    fn allowed_all(&self, folders: &[&Path]) -> io::Result<()> {
         let paths = self.paths().map_err(|why| {
             refused(format!(
                 "taskman couldn't read its saved state to tell which folders are sandboxed \
@@ -705,7 +710,7 @@ impl Guard {
                 crate::untrusted::path(at)
             ))
         };
-        for p in [repo, dir] {
+        for p in folders {
             if let Some(at) = inside(&paths, p) {
                 return Err(shown(at));
             }
@@ -781,16 +786,20 @@ pub fn guard_from(state: &Path) {
 /// Whether git of taskman's may run with `repo` as the project and `dir` as its folder: never at
 /// or under a clone's folder (`Record::holds`), as written or resolved. The clone's `.git` is the
 /// session's, so git run there on the host would run its configuration and hooks. `git::command_in`
-/// asks it for every call. It compares the paths as they're given, and looks at nothing on the
-/// disk: it never waits, and never refuses git outside every clone. So the paths taskman runs git
-/// in are stored resolved, or resolved where they come in (a project's folder as it's added, a
-/// worktree as git lists it, the working folder), and a clone is never made at, in or around one
-/// (`check_path`); a session can't make a path outside its clone lead into it. Only `repo` and
-/// `dir` are looked at, never the arguments: a fetch from a clone must go through the jail
+/// asks it for every call, with the paths as given, and again (`allowed_resolved`) with the
+/// folders it has resolved to pin git's (`git::pinned`): the folder, the project's, and its git
+/// and common folders, which a link or a `.git` file can put anywhere. It compares paths only,
+/// and looks at nothing on the disk: it never waits, and never refuses git outside every clone.
+/// Only folders are looked at, never the arguments: a fetch from a clone must go through the jail
 /// (`jail::upload_pack`), never `git fetch <clone>`, which would run `git-upload-pack` on the
 /// host in the clone's repository.
 pub fn allowed(repo: &Path, dir: &Path) -> io::Result<()> {
     with_guard(|g| g.allowed_with(repo, dir))
+}
+
+/// `allowed` for the folders git is to be pinned to, each resolved (`git::pinned`).
+pub fn allowed_resolved(folders: &[&Path]) -> io::Result<()> {
+    with_guard(|g| g.allowed_all(folders))
 }
 
 /// Why nothing of taskman's may remove `folder` (a worktree's), if so: it holds a sandboxed
@@ -1388,6 +1397,20 @@ pub(crate) mod tests {
         assert!(made.success());
         let e = crate::git::run(&real, &["status"], Duration::from_secs(10)).unwrap_err();
         assert!(crate::git::refused(&e) && e.to_string().contains("own clone"), "{e}");
+        // Paths outside the clone that lead into it, as resolved: the link itself, and projects
+        // whose `.git` is a link or a `gitdir:` file into the clone's.
+        let by_link = root.join("by-link");
+        std::fs::create_dir_all(&by_link).unwrap();
+        std::os::unix::fs::symlink(root.join("clone/.git"), by_link.join(".git")).unwrap();
+        let by_file = root.join("by-file");
+        std::fs::create_dir_all(&by_file).unwrap();
+        let gitdir = format!("gitdir: {}\n", root.join("clone/.git").display());
+        std::fs::write(by_file.join(".git"), gitdir).unwrap();
+        for at in [&link, &by_link, &by_file] {
+            let e = crate::git::run(at, &["status"], Duration::from_secs(10)).unwrap_err();
+            let shown = at.display();
+            assert!(crate::git::refused(&e) && e.to_string().contains("own clone"), "{shown}: {e}");
+        }
         // Read from the saved state: no file is none for a command, but refuses a sandboxed
         // hook's; a newer format, one that can't be read, or an old development state refuses.
         let file = root.join("tickets.json");

@@ -8,7 +8,7 @@
 //! session took its own access to couldn't be opened at all.
 
 use super::{At, Identity, Record, TOKEN_FILE, identity, open_dir};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -42,7 +42,7 @@ pub enum Gone {
 
 /// The records a step is under way for, by id and folder: one step at a time for each, a step
 /// given up on included (`limited`), which runs until it ends all the same.
-static WORKING: Mutex<BTreeSet<(String, PathBuf)>> = Mutex::new(BTreeSet::new());
+static WORKING: Mutex<BTreeMap<(String, PathBuf), &'static str>> = Mutex::new(BTreeMap::new());
 
 /// A step under way for a record: `working`'s mark, taken off when it's dropped.
 pub struct Working((String, PathBuf));
@@ -53,18 +53,21 @@ impl Drop for Working {
     }
 }
 
-/// Marks a step under way for `record`, for as long as the mark is held; Err, starting nothing,
-/// while another is (one given up on that's still running too). Keyed by the folder as well as
-/// the id, which tests share.
-pub fn working(record: &Record) -> Result<Working, String> {
+/// Marks a step under way for `record`, `doing` what's said of it ("deleting"), for as long as
+/// the mark is held; Err, starting nothing, while another is (one given up on that's still running
+/// too), saying which. Keyed by the folder as well as the id, which tests share. The holder takes
+/// no other step on the record meanwhile (`make`, `tidy`, `delete`, `seal`): it would be refused.
+pub fn working(record: &Record, doing: &'static str) -> Result<Working, String> {
     let key = (record.id.clone(), record.real.clone());
     let mut w = WORKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !w.insert(key.clone()) {
+    if let Some(under_way) = w.get(&key) {
         return Err(format!(
-            "taskman is still working on {}; try again once that's done",
+            "taskman is still {under_way} {}; try again once that's done, or restart taskman if \
+             it never is (a drive that stopped answering holds it up)",
             crate::untrusted::path(&record.path)
         ));
     }
+    w.insert(key.clone(), doing);
     Ok(Working(key))
 }
 
@@ -110,7 +113,7 @@ fn name_at(record: &Record, at: At) -> OsString {
 /// step fails. Given up on after `QUICK_LIMIT`, as the other steps are: one given up on may make
 /// the folder still, which recovery tidies, as its identity wasn't saved.
 pub fn make(record: &Record) -> Result<Identity, String> {
-    limited(QUICK_LIMIT, record, make_now)
+    limited(QUICK_LIMIT, record, "making", make_now)
 }
 
 fn make_now(record: &Record) -> Result<Identity, String> {
@@ -161,7 +164,7 @@ fn make_now(record: &Record) -> Result<Identity, String> {
 /// birth time saved): opened up first, as a deletion leaves it closed off. Err (`not_ours`) when
 /// anything is left.
 pub fn tidy(record: &Record, at: At) -> Result<Gone, String> {
-    limited(QUICK_LIMIT, record, move |r| tidy_now(r, at))
+    limited(QUICK_LIMIT, record, "tidying", move |r| tidy_now(r, at))
 }
 
 fn tidy_now(record: &Record, at: At) -> Result<Gone, String> {
@@ -178,18 +181,29 @@ fn tidy_now(record: &Record, at: At) -> Result<Gone, String> {
     if removing {
         let _ = open_up(&dir);
     }
-    if let Ok(git) = open_dir(Some(&dir), OsStr::new(".git")) {
+    let git = open_dir(Some(&dir), OsStr::new(".git")).ok();
+    if let Some(git) = &git {
         if removing {
-            let _ = open_up(&git);
+            let _ = open_up(git);
         }
         if super::holds_token(&dir, &record.token) {
-            let _ = unlink_at(&git, OsStr::new(TOKEN_FILE), 0);
+            let _ = unlink_at(git, OsStr::new(TOKEN_FILE), 0);
         }
         let _ = unlink_at(&dir, OsStr::new(".git"), libc::AT_REMOVEDIR);
     }
     match unlink_at(&parent, &name, libc::AT_REMOVEDIR) {
         Ok(()) => Ok(Gone::Removed),
-        Err(_) => Err(not_ours(record)),
+        Err(_) => {
+            // Something was left (a file a program still running wrote): closed off again, as it
+            // was, through the folders as opened. At taskman's own name, so no identity to check.
+            if removing {
+                if let Some(git) = &git {
+                    let _ = set_mode(git, 0);
+                }
+                let _ = set_mode(&dir, 0);
+            }
+            Err(not_ours(record))
+        }
     }
 }
 
@@ -200,7 +214,7 @@ fn tidy_now(record: &Record, at: At) -> Result<Gone, String> {
 /// cut short is still taskman's to finish. One that fails is left closed off (mode 000), unless
 /// it's a clone being made (`token`): no session has had that one, and recovery reads its token.
 pub fn delete(record: &Record, at: At, token: bool) -> Result<Gone, String> {
-    limited(DELETE_LIMIT, record, move |r| delete_now(r, at, token))
+    limited(DELETE_LIMIT, record, "deleting", move |r| delete_now(r, at, token))
 }
 
 fn delete_now(record: &Record, at: At, token: bool) -> Result<Gone, String> {
@@ -282,7 +296,7 @@ fn remove_all(top: &OwnedFd) -> io::Result<()> {
 /// already is left so): through a descriptor for its path only, which needs no permission on the
 /// folder, so a session that took its own away can't stop it.
 pub fn seal(record: &Record, at: At) -> Result<(), String> {
-    limited(QUICK_LIMIT, record, move |r| seal_now(r, at))
+    limited(QUICK_LIMIT, record, "closing off", move |r| seal_now(r, at))
 }
 
 fn seal_now(record: &Record, at: At) -> Result<(), String> {
@@ -306,10 +320,11 @@ fn seal_now(record: &Record, at: At) -> Result<(), String> {
 fn limited<T: Send + 'static>(
     limit: Duration,
     record: &Record,
+    doing: &'static str,
     f: impl FnOnce(&Record) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let shown = crate::untrusted::path(&record.path);
-    let working = working(record)?;
+    let working = working(record, doing)?;
     let r = record.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -775,6 +790,22 @@ mod tests {
             assert!(!r.path.with_file_name(r.removing_name()).exists(), "{at}");
             sentinel_kept(&r);
         }
+        // Something left at the removal name: it's closed off again, the folder and its `.git`.
+        let mut r = record("tidy-left");
+        r.identity = Some(make(&r).unwrap());
+        std::fs::write(r.path.join("a"), "a").unwrap();
+        std::fs::write(r.path.join(".git/b"), "b").unwrap();
+        let removing = r.path.with_file_name(r.removing_name());
+        std::fs::rename(&r.path, &removing).unwrap();
+        set(&removing.join(".git"), 0);
+        set(&removing, 0);
+        assert_eq!(tidy(&r, At::Removing), Err(not_ours(&r)));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&removing), 0);
+        set(&removing, 0o700);
+        assert_eq!(mode(&removing.join(".git")), 0);
+        set(&removing.join(".git"), 0o700);
+        std::fs::remove_dir_all(&removing).unwrap();
         let mut r = record("tidy-full");
         r.identity = Some(make(&r).unwrap());
         std::fs::write(r.path.join("a"), "a").unwrap();
@@ -790,7 +821,11 @@ mod tests {
     #[test]
     fn a_mount_inside_stops_a_deletion() {
         const INSIDE: &str = "TASKMAN_TEST_IN_MOUNT_NAMESPACE";
-        if std::env::var_os(INSIDE).is_some() {
+        let ns = || std::fs::read_link("/proc/self/ns/mnt").unwrap().into_os_string();
+        if let Some(outside) = std::env::var_os(INSIDE) {
+            // Never in the mount table it was started from (the variable set by hand, say): only
+            // in a namespace of its own.
+            assert_ne!(ns(), outside, "not in a mount namespace of its own");
             let mut r = record("mount");
             r.identity = Some(make(&r).unwrap());
             let sub = r.path.join("sub");
@@ -813,6 +848,8 @@ mod tests {
         }
         let can = std::process::Command::new("unshare").args(["-Urm", "true"]).output();
         if !can.is_ok_and(|o| o.status.success()) {
+            // On CI it must run, or it would pass having tested nothing.
+            assert!(std::env::var_os("CI").is_none(), "no user namespace can be made on CI");
             eprintln!("note: no user namespace can be made here, so no mount was tried");
             return;
         }
@@ -821,7 +858,7 @@ mod tests {
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", "clone::folder::tests::a_mount_inside_stops_a_deletion"])
             .args(["--test-threads=1", "--nocapture"])
-            .env(INSIDE, "1")
+            .env(INSIDE, ns())
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
@@ -874,14 +911,16 @@ mod tests {
         let mut r = record("hang");
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let (ended, end) = std::sync::mpsc::channel::<()>();
-        let why = limited(Duration::from_millis(50), &r, move |_| {
+        let why = limited(Duration::from_millis(50), &r, "deleting", move |_| {
             let _ = rx.recv();
             let _ = ended.send(());
             Ok(())
         })
         .unwrap_err();
         assert!(why.contains("didn't answer"), "{why}");
-        let busy = |why: String| assert!(why.contains("still working on"), "{why}");
+        let busy = |why: String| {
+            assert!(why.contains("still deleting") && why.contains("restart taskman"), "{why}");
+        };
         busy(make(&r).unwrap_err());
         assert!(!r.path.exists(), "make started");
         busy(tidy(&r, At::Path).unwrap_err());
@@ -897,7 +936,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let made = loop {
             match make(&r) {
-                Err(why) if why.contains("still working") => {
+                Err(why) if why.contains("still deleting") => {
                     assert!(std::time::Instant::now() < deadline, "the mark stayed");
                     std::thread::yield_now();
                 }

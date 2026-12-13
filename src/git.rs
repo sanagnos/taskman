@@ -306,6 +306,12 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
     let own = own_folders(repo)?;
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let Some(here) = real(dir) else { return Err(refusal(dir, "the folder is gone")) };
+    // The guard's second look, at where the paths lead: a link, or a `.git` link or file, can
+    // lead into a clone from a path that isn't in one. Before anything in the git folder is read
+    // further, or git asked.
+    let resolved = [Some(here.clone()), real(repo), real(&own.git_dir), real(&own.common)];
+    let resolved: Vec<&Path> = resolved.iter().flatten().map(PathBuf::as_path).collect();
+    crate::clone::allowed_resolved(&resolved)?;
     let found = if real(repo).as_ref() == Some(&here) {
         own
     } else {

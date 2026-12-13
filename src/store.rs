@@ -613,7 +613,7 @@ pub mod scratch {
     impl Drop for Dir {
         fn drop(&mut self) {
             // Still listed for `at_exit` when a write under way kept it from going.
-            let gone = std::fs::remove_dir_all(&self.0)
+            let gone = remove(&self.0)
                 .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |()| true);
             if gone {
                 live().retain(|d| *d != self.0);
@@ -630,8 +630,28 @@ pub mod scratch {
 
     extern "C" fn at_exit() {
         for dir in live().iter() {
-            let _ = std::fs::remove_dir_all(dir);
+            let _ = remove(dir);
         }
+    }
+
+    /// Removes the folder `path` and all in it, each folder opened to its owner first: a test
+    /// that fails before it opens up a folder it closed off (mode 000, as a kept clone is) leaves
+    /// nothing behind. Links are removed, never followed.
+    pub fn remove(path: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if !std::fs::symlink_metadata(path)?.is_dir() {
+            return std::fs::remove_file(path);
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        for entry in std::fs::read_dir(path)? {
+            // One gone meanwhile is as good as removed: only the folder's own NotFound says it's
+            // gone (`Dir`'s drop).
+            match remove(&entry?.path()) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                r => r?,
+            }
+        }
+        std::fs::remove_dir(path)
     }
 
     thread_local! {

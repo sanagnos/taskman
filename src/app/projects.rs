@@ -386,11 +386,27 @@ fn github_site(repo: &Path) -> Result<String, String> {
 }
 
 /// The folder a project is for: the main checkout of the repository `path` is in, else `path`
-/// itself when it's a folder. `path` is resolved first: git of taskman's runs only in folders
-/// whose paths are as resolved, which the guard on it compares as given (`clone::allowed`).
-fn project_folder(path: &Path) -> Option<PathBuf> {
-    let path = crate::status::real(path);
-    github::main_checkout(&path).or_else(|| path.is_dir().then_some(path))
+/// itself when it's a folder. `path` is resolved first, and never used as typed: git of
+/// taskman's runs only in folders whose paths are as resolved, which the guard on it compares as
+/// given (`clone::allowed`). Err, saying why, when it can't be resolved or isn't a folder.
+fn project_folder(path: &Path) -> Result<PathBuf, String> {
+    let shown = crate::untrusted::path(path);
+    let path = std::fs::canonicalize(path).map_err(|e| format!("couldn't resolve {shown}: {e}"))?;
+    match github::main_checkout(&path) {
+        Some(repo) => Ok(repo),
+        None if path.is_dir() => Ok(path),
+        None => Err(format!("{shown} isn't a folder")),
+    }
+}
+
+/// Why the folder `repo` can't be a project's, if so: it, or its git folders (which a `.git` link
+/// or file can put anywhere), are at, in or around a sandboxed session's clone.
+fn apart_from_clones(repo: &Path) -> Result<(), String> {
+    crate::clone::apart(repo)?;
+    for git in crate::git::project_git_folders(repo).unwrap_or_default() {
+        crate::clone::apart(&crate::status::real(&git))?;
+    }
+    Ok(())
 }
 
 pub(super) fn expand_tilde(s: &str) -> PathBuf {
@@ -497,16 +513,17 @@ impl App {
     }
 
     /// The folder a project form is for, and the project's name: the one being edited, or the
-    /// folder typed.
-    fn form_folder(&self, form: &Form) -> (PathBuf, String) {
+    /// folder typed, None when it can't be resolved.
+    fn form_folder(&self, form: &Form) -> (Option<PathBuf>, String) {
         match form.kind {
             FormKind::ProjectSettings(p) => {
-                (self.projects[p].repo.clone(), self.projects[p].name.clone())
+                (Some(self.projects[p].repo.clone()), self.projects[p].name.clone())
             }
             _ => {
                 let path = expand_tilde(&form.value("Path"));
-                let repo = project_folder(&path).unwrap_or(path);
-                let name = store::project_name(&repo);
+                // Git looks at no folder as typed: one that can't be resolved has no remote.
+                let repo = project_folder(&path).ok();
+                let name = store::project_name(repo.as_deref().unwrap_or(&path));
                 (repo, name)
             }
         }
@@ -592,7 +609,8 @@ impl App {
             return;
         }
         let (repo, name) = self.form_folder(form);
-        let prefix = t.suggested_prefix(&repo).unwrap_or_else(|| local::default_prefix(&name));
+        let prefix = (repo.as_deref().and_then(|r| t.suggested_prefix(r)))
+            .unwrap_or_else(|| local::default_prefix(&name));
         form.set("Ticket prefix", prefix.clone());
         form.suggested = Some(prefix);
     }
@@ -908,10 +926,8 @@ impl App {
                     return Err("Enter the folder's path".into());
                 }
                 let path = expand_tilde(&input);
-                let Some(repo) = project_folder(&path) else {
-                    return Err(format!("{} isn't a folder", path.display()));
-                };
-                crate::clone::apart(&repo)?;
+                let repo = project_folder(&path)?;
+                apart_from_clones(&repo)?;
                 if let Some(p) = self.projects.iter().find(|p| p.repo == repo) {
                     return Err(format!(
                         "{} is already a project ({})",
