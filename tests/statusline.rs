@@ -430,9 +430,18 @@ fn start_with(name: &'static str, dir: &Path, more: &str) -> Tui {
     Tui::start(name, dir, cmd, Duration::from_secs(90))
 }
 
-/// The footer, the screen's last row.
+/// The footer, the screen's last row, once all of it is drawn (its last cell on the footer's
+/// background): a frame comes in more than one read, the footer last, so a check that something
+/// isn't there, made as soon as the session's line shows, could otherwise read a row to come.
 fn footer(tui: &Tui) -> String {
-    tui.text().lines().last().unwrap_or_default().to_string()
+    tui.wait_for("the footer drawn to its end", |s| {
+        let (rows, cols) = common::size(s);
+        let row = rows - 1;
+        let last = s.cell(row, cols - 1)?;
+        let text = |col| s.cell(row, col).map(vt100::Cell::contents).filter(|c| !c.is_empty());
+        let text = |col| text(col).unwrap_or(" ").to_string();
+        (last.bgcolor() != vt100::Color::Default).then(|| (0..cols).map(text).collect())
+    })
 }
 
 #[test]
@@ -536,7 +545,7 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     // `a_limits_unit_follows_what_the_login_reports` has it.
     tui.send(b"cost 0\r");
     tui.wait_text("cost: 0 noted");
-    assert!(!tui.text().contains("Claude: ~"), "{}", tui.text());
+    assert!(!footer(&tui).contains("Claude: ~"), "{}", footer(&tui));
     tui.send(b"cost 215\r");
     tui.wait_text("cost: 215 noted");
     tui.wait_text("Claude: ~43%");
@@ -582,7 +591,7 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     tui.wait_until("the closed ticket's record wasn't merged", || !stray.exists());
     tui.send(b"cost 215\r");
     tui.wait_text("cost: 215 noted");
-    assert!(!tui.text().contains("Claude: ~"), "{}", tui.text());
+    assert!(!footer(&tui).contains("Claude: ~"), "{}", footer(&tui));
     tui.send(b"cost 240\r");
     tui.wait_text("Claude: ~60%");
     assert_eq!(spend_record(&dir).matches("\"base\"").count(), 1);

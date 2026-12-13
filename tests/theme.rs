@@ -27,9 +27,17 @@ fn in_tmux(dir: &Path) -> Command {
 
 /// The footer's background, at the start of the bottom row `row`, once it's drawn: a frame can
 /// reach the screen in more than one read, and the footer, its last row, comes after the session's
-/// lines above it.
-fn footer_drawn(screen: &vt100::Screen, row: u16) -> Option<vt100::Color> {
-    screen.cell(row, 0).map(|c| c.bgcolor()).filter(|&c| c != vt100::Color::Default)
+/// lines above it. Fails naming the colour that cell has if none comes.
+fn footer_drawn(tui: &Tui, row: u16) -> vt100::Color {
+    let colour = || tui.with(|t| t.screen().cell(row, 0).map(|c| c.bgcolor()));
+    let drawn = common::wait_until(|| colour().is_some_and(|c| c != vt100::Color::Default));
+    assert!(
+        drawn,
+        "the footer wasn't drawn with a background: its first cell has {:?}; the screen:\n{}",
+        colour(),
+        tui.text()
+    );
+    colour().unwrap()
 }
 
 fn quit(tui: &mut Tui) {
@@ -46,8 +54,7 @@ fn a_light_terminal_draws_light_and_tells_the_sessions() {
     let mut tui = Tui::start_light("theme-light", &dir, stubbed(&dir), LIMIT);
     tui.wait_text("stub ready for ENG-1");
     // The footer, the bottom row, on the light grey; the selected card too.
-    let footer = tui.wait_for("the footer", |s| footer_drawn(s, 39));
-    assert_eq!(footer, vt100::Color::Idx(254));
+    assert_eq!(footer_drawn(&tui, 39), vt100::Color::Idx(254));
     let (col, row) = tui.wait_text("┃ ENG-1");
     let card = tui.with(|t| t.screen().cell(row, col + 2).map(|c| (c.fgcolor(), c.bgcolor())));
     assert_eq!(card, Some((vt100::Color::Idx(24), vt100::Color::Idx(254))));
@@ -63,8 +70,7 @@ fn a_terminal_that_does_not_say_is_dark() {
     project(&dir, &["ENG-1"]);
     let mut tui = Tui::start("theme-dark", &dir, stubbed(&dir), LIMIT);
     tui.wait_text("stub ready for ENG-1");
-    let footer = tui.wait_for("the footer", |s| footer_drawn(s, 39));
-    assert_eq!(footer, vt100::Color::Idx(236));
+    assert_eq!(footer_drawn(&tui, 39), vt100::Color::Idx(236));
     // The selected card's name in the terminal's own cyan.
     let (col, row) = tui.wait_text("┃ ENG-1");
     let card = tui.with(|t| t.screen().cell(row, col + 2).map(|c| c.fgcolor()));
@@ -84,8 +90,7 @@ fn in_tmux_the_colours_come_again_with_the_focus() {
     project(&dir, &["ENG-1"]);
     let mut tui = Tui::start("theme-again", &dir, in_tmux(&dir), LIMIT);
     tui.wait_text("stub ready for ENG-1");
-    let footer = tui.wait_for("the footer", |s| footer_drawn(s, 39));
-    assert_eq!(footer, vt100::Color::Idx(236), "nothing answered at start");
+    assert_eq!(footer_drawn(&tui, 39), vt100::Color::Idx(236), "nothing answered at start");
     let footer = |tui: &Tui| tui.with(|t| t.screen().cell(39, 0).map(|c| c.bgcolor()));
     let asked =
         |tui: &Tui| tui.with(|t| t.raw.windows(7).filter(|w| w == b"\x1b]11;?\x07").count());
