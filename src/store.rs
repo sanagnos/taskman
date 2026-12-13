@@ -1302,7 +1302,8 @@ pub fn config_path() -> PathBuf {
 }
 
 /// The file `TASKMAN_CONFIG` names; empty is unset. A relative path is kept, as the user's own
-/// choice, but `taskman uninstall` refuses it.
+/// choice, but `taskman uninstall` refuses it. The TUI makes it full before it starts any session
+/// (`main::inherit_full_paths`), so a session in a worktree reads the same file.
 fn taskman_config() -> Option<PathBuf> {
     std::env::var_os("TASKMAN_CONFIG").filter(|p| !p.is_empty()).map(PathBuf::from)
 }

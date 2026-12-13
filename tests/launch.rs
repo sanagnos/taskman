@@ -248,6 +248,38 @@ fn a_session_starts_the_same_in_the_pane_and_outside_and_nothing_nested_reaches_
     assert!(tui.wait_exit().success());
 }
 
+/// A relative `TASKMAN_CONFIG` or `CLAUDE_CONFIG_DIR` names a file in the folder taskman was
+/// started in. Its session runs in another folder, so it gets the full path, the one taskman reads
+/// itself; an empty `CODEX_HOME` counts as unset and stays empty.
+#[test]
+fn relative_config_paths_reach_a_session_in_full() {
+    let dir = scratch_dir("launch-relative");
+    let repo = fixture(&dir);
+    let mut cmd = stubbed(&dir);
+    cmd.current_dir(&dir)
+        .env("TASKMAN_CLAUDE", recording_cli(&dir))
+        .env("TASKMAN_CONFIG", "config.json")
+        .env("CLAUDE_CONFIG_DIR", "claude-config")
+        .env("CODEX_HOME", "");
+    let mut tui = Tui::start("launch-relative", &dir, cmd, Duration::from_secs(60));
+
+    // Resumed: taskman found the transcript in `claude-config` beside it, as before.
+    let pane = args(&tui, 0);
+    assert_eq!(pane[..2], ["--resume", SID]);
+    let vars = env(&dir, 0);
+    let here = std::fs::canonicalize(&dir).unwrap();
+    assert_ne!(std::fs::canonicalize(&repo).unwrap(), here, "the session runs elsewhere");
+    let get = |k: &str| vars.get(k).map(String::as_str);
+    assert_eq!(get("TASKMAN_CONFIG"), here.join("config.json").to_str());
+    assert_eq!(get("CLAUDE_CONFIG_DIR"), here.join("claude-config").to_str());
+    assert_eq!(get("CODEX_HOME"), Some(""));
+
+    tui.send(b"\x01q");
+    tui.wait_text("Quit taskman?");
+    tui.send(b"\r");
+    assert!(tui.wait_exit().success());
+}
+
 /// A CLI that isn't there doesn't pass for a session that ended: the pane says it didn't start
 /// and what to do, and once it's installed Enter starts it.
 #[test]

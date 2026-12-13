@@ -1,0 +1,1 @@
+- A relative `TASKMAN_CONFIG`, `CLAUDE_CONFIG_DIR` or `CODEX_HOME` now reaches sessions as a full path, so `taskman status` and `taskman add` in a worktree read the same accounts file as taskman, and taskman finds the sessions' transcripts.

@@ -382,6 +382,9 @@ fn taskman() -> anyhow::Result<()> {
         eprintln!("taskman: arguments must be valid UTF-8");
         std::process::exit(2);
     };
+    if starts_the_tui(&args) {
+        inherit_full_paths();
+    }
     // Hints in every command name the prefix; a hook and a status line print none and run often.
     if args.get(1).is_none_or(|a| a != "hook" && a != "statusline")
         && let Ok(config) = store::load_config()
@@ -737,6 +740,48 @@ fn no_terminal(e: &std::io::Error) -> String {
     }
 }
 
+/// Paths the TUI's sessions, their hooks and the tmux windows it opens inherit and read files at.
+/// Each of those runs in a folder of its own, a worktree usually, where a relative path names
+/// another file than the one the TUI reads.
+const INHERITED_PATHS: [&str; 3] = ["TASKMAN_CONFIG", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+
+/// Whether `args` start the TUI, by hand or as the service's pane, the one process whose
+/// children run in other folders. Not the other commands: `taskman uninstall` refuses a relative
+/// `TASKMAN_CONFIG` rather than remove whatever it names in the folder it's run in.
+fn starts_the_tui(args: &[String]) -> bool {
+    match args.get(1) {
+        None => true,
+        Some(first) => first == service::PANE_FLAG && args.len() == 2,
+    }
+}
+
+/// `value` as a full path against the current folder, which is where the TUI resolves it itself,
+/// so it reads the same files as before. None for a full path, which stays as it is, and for an
+/// empty value, which the CLIs and `store::taskman_config` take as unset and which would otherwise
+/// become the current folder. `..` is kept, as the folder it leads from may be a link.
+fn full_path(value: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(value);
+    if value.is_empty() || path.is_absolute() {
+        return None;
+    }
+    std::path::absolute(path).ok()
+}
+
+/// Sets each of `INHERITED_PATHS` that's relative to its full path, in taskman's own environment,
+/// for every session and hook to inherit.
+fn inherit_full_paths() {
+    for var in INHERITED_PATHS {
+        if let Some(value) = std::env::var_os(var)
+            && let Some(path) = full_path(&value)
+        {
+            // SAFETY: called first thing in `taskman`, before any thread starts (the signal
+            // handlers, the watchdog, the background work), so nothing else reads the
+            // environment meanwhile.
+            unsafe { std::env::set_var(var, path) };
+        }
+    }
+}
+
 /// What a first argument that isn't a command gets, on stderr.
 fn unknown_command(arg: &str) -> String {
     // Quoted and escaped, so what was typed shows as typed, a control character too.
@@ -1044,6 +1089,56 @@ fn edit(terminal: &mut Term, path: &std::path::Path, enhanced: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_tui_and_the_service_pane_make_paths_full() {
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert!(starts_the_tui(&args(&["taskman"])));
+        assert!(starts_the_tui(&args(&["taskman", service::PANE_FLAG])));
+        for other in [
+            &["taskman", service::PANE_FLAG, "extra"][..],
+            &["taskman", "uninstall", "--purge"],
+            &["taskman", "status"],
+            &["taskman", "resume", "ENG-1"],
+            &["taskman", "hook", "done"],
+            &["taskman", "statusline"],
+            &["taskman", "service", "run"],
+            &["taskman", "--version"],
+            &["taskman", "typo"],
+        ] {
+            assert!(!starts_the_tui(&args(other)), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_relative_path_is_made_full_from_the_current_folder() {
+        let here = std::env::current_dir().unwrap();
+        let full = |v: &str| full_path(std::ffi::OsStr::new(v));
+        assert_eq!(full("config.json"), Some(here.join("config.json")));
+        assert_eq!(full("rel/.claude"), Some(here.join("rel/.claude")));
+        // No lexical clean-up: `..` from a linked folder leads elsewhere than its parent.
+        let up = full("../codex").unwrap();
+        assert!(up.is_absolute(), "{}", up.display());
+        assert!(up.ends_with("../codex"), "{}", up.display());
+        assert_eq!(full("~/x"), Some(here.join("~/x")), "a shell expands ~, taskman doesn't");
+    }
+
+    #[test]
+    fn a_full_path_or_an_empty_value_is_left_as_it_is() {
+        // Empty is unset to the CLIs and `store::taskman_config`; made full it would be this folder.
+        assert_eq!(full_path(std::ffi::OsStr::new("")), None);
+        for full in ["/home/tester/config.json", "/", "//double/slash/", "/a/../b"] {
+            assert_eq!(full_path(std::ffi::OsStr::new(full)), None, "{full}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_isnt_utf8_is_made_full_as_it_is() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let name = std::ffi::OsStr::from_bytes(b"conf\xffig.json");
+        let full = full_path(name).unwrap();
+        assert!(full.into_os_string().into_vec().ends_with(b"/conf\xffig.json"));
+    }
 
     #[test]
     fn no_terminal_says_to_run_it_in_one() {
