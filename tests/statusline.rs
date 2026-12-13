@@ -77,7 +77,6 @@ impl Session {
         let mut cmd = taskman(&self.dir);
         cmd.args(args)
             .current_dir(&self.repo)
-            .env_remove("CLAUDE_CONFIG_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -427,8 +426,7 @@ fn start_with(name: &'static str, dir: &Path, more: &str) -> Tui {
     let mut cmd = taskman(dir);
     cmd.env("TASKMAN_CLAUDE", claude(dir))
         .env("TASKMAN_CODEX", codex(dir))
-        .env("CODEX_HOME", dir.join("codex-home"))
-        .env_remove("CLAUDE_CONFIG_DIR");
+        .env("CODEX_HOME", dir.join("codex-home"));
     Tui::start(name, dir, cmd, Duration::from_secs(90))
 }
 

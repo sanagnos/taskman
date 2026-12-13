@@ -18,8 +18,8 @@ static SPAWN: Mutex<()> = Mutex::new(());
 /// The taskman binary with its state and config in `dir`, and none of the environment that would
 /// make it think it runs inside a session or change how it draws or notifies, so tests pass in any
 /// shell: a test that wants NO_COLOR sets it. `spawn_in_pty` sets TERM. Its home is `dir/home`, and
-/// `stub_tools` go first on PATH, so no test reaches the developer's own gh login, keychain or
-/// desktop notifications.
+/// `stub_tools` go first on PATH, so no test reaches the developer's own gh login, keychain,
+/// desktop notifications or Claude and Codex settings folders.
 pub fn taskman(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_taskman"));
     for (k, _) in std::env::vars_os() {
@@ -30,6 +30,10 @@ pub fn taskman(dir: &Path) -> Command {
                     // Where tmux looks for its socket folder: a test that runs tmux names its own.
                     "TMUX_TMPDIR",
                     "CLAUDECODE",
+                    // The CLIs' settings folders, so theirs are in the test's home
+                    // (`Cli::home`): a test that wants another sets it.
+                    "CLAUDE_CONFIG_DIR",
+                    "CODEX_HOME",
                     "NO_COLOR",
                     "COLORFGBG",
                     "COLORTERM",
