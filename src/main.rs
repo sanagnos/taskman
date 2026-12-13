@@ -44,7 +44,6 @@ mod proctree;
 #[cfg(test)]
 mod replay;
 mod resume;
-#[cfg_attr(not(test), expect(dead_code, reason = "the clone code in the next commit uses it"))]
 mod sandbox;
 mod selection;
 mod service;

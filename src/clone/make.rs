@@ -47,18 +47,37 @@ fn commit(host: &Host, repo: &Path, rev: &str) -> Result<Option<String>, String>
 }
 
 /// Makes the record's branch at its `start`, with its `set` ref beside it, in one transaction:
-/// both or neither. A branch that's there already is the user's, used as it is, unless its `set`
-/// ref says this record made it on an earlier try. The commit the clone starts at, which the
-/// caller saves as `start`.
-pub fn branch(host: &Host, repo: &Path, record: &Record) -> Result<String, String> {
+/// both or neither. With `track` (it starts from origin's, `worktree::Starting::track`), it tracks
+/// origin's, as a worktree's would. A branch that's there already is the user's, used as it is,
+/// unless its `set` ref says this record made it on an earlier try. The commit the clone starts
+/// at, which the caller saves as `start`.
+pub fn branch(host: &Host, repo: &Path, record: &Record, track: bool) -> Result<String, String> {
     let start = record.start.as_deref().ok_or("the clone's starting commit wasn't saved")?;
-    let heads = format!("refs/heads/{}", record.branch);
+    let b = &record.branch;
+    let heads = format!("refs/heads/{b}");
     let set = record.reference("set");
     let mut cmd = user_git(host, repo)?;
     cmd.args(["update-ref", "--stdin"]);
     let txn = format!("start\ncreate {heads} {start}\ncreate {set} {start}\nprepare\ncommit\n");
     let o = ran(&mut cmd, Some(txn), GIT_LIMIT)?;
     if o.status.success() {
+        // Written only now, for a branch this made: never over the configuration of one that
+        // was there.
+        let merge = format!("refs/heads/{b}");
+        let upstream = [("remote", "origin"), ("merge", merge.as_str())];
+        for (key, value) in upstream.into_iter().filter(|_| track) {
+            let mut cmd = user_git(host, repo)?;
+            cmd.args(["config", &format!("branch.{b}.{key}"), value]);
+            let o = ran(&mut cmd, None, GIT_LIMIT)?;
+            if !o.status.success() {
+                let why = format!("couldn't set where {b} pulls from: {}", said(&o));
+                let undone = undo_branch(host, repo, record);
+                return Err(match undone {
+                    Ok(None) => why,
+                    Ok(Some(kept)) | Err(kept) => format!("{why}; {kept}"),
+                });
+            }
+        }
         return Ok(start.to_string());
     }
     match (commit(host, repo, &heads)?, commit(host, repo, &set)?) {
@@ -73,26 +92,106 @@ pub fn branch(host: &Host, repo: &Path, record: &Record) -> Result<String, Strin
     }
 }
 
-/// Deletes the record's branch and its `set` ref together, in one transaction, only when the
-/// `set` ref is there (this record made the branch) and both are still at `start`: a branch
-/// that's moved holds someone's work, and stays.
-pub fn undo_branch(host: &Host, repo: &Path, record: &Record) -> Result<(), String> {
-    let Some(start) = record.start.as_deref() else { return Ok(()) };
-    let heads = format!("refs/heads/{}", record.branch);
+/// Deletes the record's branch and its `set` ref together, in one transaction, with the branch's
+/// configuration (as `git branch -D` does), only when the `set` ref is there (this record made
+/// the branch), both are still at `start`, it isn't the default branch and no checkout uses it
+/// (`checked_out`). No commit is lost with it: `start` came from a ref that's still there. Some
+/// when it's kept, saying why: a branch that's moved holds someone's work. Checked as close to
+/// the deletion as can be; git has no such check inside a ref transaction.
+pub fn undo_branch(host: &Host, repo: &Path, record: &Record) -> Result<Option<String>, String> {
+    let Some(start) = record.start.as_deref() else { return Ok(None) };
+    let b = &record.branch;
+    let heads = format!("refs/heads/{b}");
     let set = record.reference("set");
     let at = |r: &str| commit(host, repo, r).map(|c| c.as_deref() == Some(start));
-    if !at(&set)? || !at(&heads)? {
-        return Ok(());
+    if !at(&set)? {
+        return Ok(None);
+    }
+    let kept = |why: &str| Ok(Some(format!("the branch {b} is kept: {why}")));
+    if *b == record.default {
+        return kept("it's the default branch");
+    }
+    if !at(&heads)? {
+        return kept("it has moved since taskman made it");
+    }
+    if let Some(why) = checked_out(repo, b) {
+        return kept(&why);
     }
     let mut cmd = user_git(host, repo)?;
     cmd.args(["update-ref", "--stdin"]);
     let txn = format!("start\ndelete {heads} {start}\ndelete {set} {start}\nprepare\ncommit\n");
     let o = ran(&mut cmd, Some(txn), GIT_LIMIT)?;
-    if o.status.success() {
-        Ok(())
-    } else {
-        Err(format!("couldn't delete the branch {}: {}", record.branch, said(&o)))
+    if !o.status.success() {
+        return Err(format!("couldn't delete the branch {b}: {}", said(&o)));
     }
+    // None there is fine.
+    let mut cmd = user_git(host, repo)?;
+    cmd.args(["config", "--remove-section", &format!("branch.{b}")]);
+    let _ = ran(&mut cmd, None, GIT_LIMIT);
+    Ok(None)
+}
+
+/// Why a checkout of the repository at `repo` uses `branch`, if one does: the main checkout's or
+/// a worktree's `HEAD` names it, or it's being rebased or bisected there. Read from the common
+/// folder alone, so a worktree whose folder is on a drive that isn't mounted counts too, and
+/// anything that can't be read counts as using it, as does a reftable's `HEAD`, which says
+/// nothing here.
+pub fn checked_out(repo: &Path, branch: &str) -> Option<String> {
+    let unreadable = |what: &Path, e: &std::io::Error| {
+        Some(format!("couldn't tell whether a checkout uses it ({}: {e})", what.display()))
+    };
+    let common = match crate::git::common_folder(repo) {
+        Ok(c) => c,
+        Err(e) => return unreadable(repo, &e),
+    };
+    let mut checkouts = vec![(common.clone(), "the main checkout".to_string())];
+    let worktrees = common.join("worktrees");
+    match std::fs::read_dir(&worktrees) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(e) => checkouts.push((
+                        e.path(),
+                        format!("the worktree {}", e.file_name().to_string_lossy()),
+                    )),
+                    Err(e) => return unreadable(&worktrees, &e),
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return unreadable(&worktrees, &e),
+    }
+    let full = format!("refs/heads/{branch}");
+    let states = [
+        ("HEAD", "checked out"),
+        ("rebase-merge/head-name", "being rebased"),
+        ("rebase-apply/head-name", "being rebased"),
+        ("BISECT_START", "being bisected"),
+    ];
+    for (folder, checkout) in &checkouts {
+        for (file, doing) in states {
+            let path = folder.join(file);
+            let text = match std::fs::read(&path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return unreadable(&path, &e),
+            };
+            let text = String::from_utf8_lossy(&text);
+            let named = text.trim();
+            let named = named.strip_prefix("ref:").map(str::trim).unwrap_or(named);
+            if named == full || file == "BISECT_START" && named == branch {
+                return Some(format!("it's {doing} in {checkout}"));
+            }
+            if file == "HEAD" && named == "refs/heads/.invalid" {
+                return Some(
+                    "the repository keeps its refs in a reftable, where taskman can't \
+                             tell which checkouts use it"
+                        .into(),
+                );
+            }
+        }
+    }
+    None
 }
 
 /// The user's repository as a clone's origin: its git folder when that's a folder, else the
@@ -109,10 +208,13 @@ fn source(repo: &Path) -> PathBuf {
 /// Builds the clone in the folder `folder::make` made, as `git clone` would but in place: `init`
 /// into the prepared `.git`, origin set to the user's repository (its branches as `origin/*`, and
 /// its copy of its remote's as `upstream/*`, which the session updates with `git fetch origin`),
-/// the fetch, and the record's branch checked out to track origin's. With no configuration of the
-/// user's or the system's, none of the repository's hooks or filters, and every object checked as
-/// it comes. It's the only git that ever runs there on the host, before any session has.
-pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<(), String> {
+/// the fetch, and the record's branch checked out at its `start`, tracking origin's. With no
+/// configuration of the user's or the system's, none of the repository's hooks or filters, and
+/// every object checked as it comes. It's the only git that ever runs there on the host, before
+/// any session has. Some when the branch moved in the user's repository meanwhile: the clone
+/// starts at `start` all the same, where its work is followed from.
+pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<String>, String> {
+    let start = record.start.as_deref().ok_or("the clone's starting commit wasn't saved")?;
     let clone = &record.real;
     let git = || {
         let mut cmd = host.own_git();
@@ -124,6 +226,12 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<(), Strin
     let run = |cmd: &mut Command, limit: Duration, what: &str| -> Result<(), String> {
         match crate::proc::run(cmd, limit) {
             Ok(o) if o.status.success() => Ok(()),
+            // Every object is checked as it comes, the user's own too.
+            Ok(o) if said(&o).contains("fsck") => Err(format!(
+                "{what} failed: git's check of each object (transfer.fsckObjects) refused one in \
+                 your repository: {}",
+                said(&o)
+            )),
             Ok(o) => Err(format!("{what} failed: {}", said(&o))),
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 Err(format!("{what} took over {} minutes", limit.as_secs().div_ceil(60)))
@@ -135,22 +243,49 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<(), Strin
     run(git().args(["remote", "add", "origin"]).arg(source(repo)), GIT_LIMIT, "git remote")?;
     let upstream = "+refs/remotes/origin/*:refs/remotes/upstream/*";
     run(git().args(["config", "--add", "remote.origin.fetch", upstream]), GIT_LIMIT, "git config")?;
+    let fetching = "fetching the repository into the clone";
     let mut fetch = git();
     fetch.args(["fetch", "-q", "--no-recurse-submodules", "origin"]);
-    run(&mut fetch, CLONE_LIMIT, "fetching the repository into the clone")?;
+    run(&mut fetch, CLONE_LIMIT, fetching)?;
+    let found = |rev: &str| -> Result<Option<String>, String> {
+        let mut cmd = git();
+        cmd.args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]);
+        let o = ran(&mut cmd, None, GIT_LIMIT)?;
+        Ok(o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()))
+    };
+    // A branch reset away from `start` meanwhile brings it no more: its `set` ref still holds it.
+    if found(start)?.is_none() {
+        let mut fetch = git();
+        fetch.args(["fetch", "-q", "--no-recurse-submodules", "origin", &record.reference("set")]);
+        run(&mut fetch, CLONE_LIMIT, fetching)?;
+    }
     let b = &record.branch;
-    let tracked = format!("refs/remotes/origin/{b}");
     run(
-        git().args(["checkout", "-q", "--no-recurse-submodules", "--track", "-b", b, &tracked]),
+        git().args(["checkout", "-q", "--no-recurse-submodules", "-b", b, start]),
         CLONE_LIMIT,
         "checking out the clone",
-    )
+    )?;
+    let tracked = format!("refs/remotes/origin/{b}");
+    let origin = found(&tracked)?;
+    if origin.is_some() {
+        let upstream = format!("--set-upstream-to=origin/{b}");
+        run(git().args(["branch", "-q", &upstream, b]), GIT_LIMIT, "git branch")?;
+    }
+    Ok((origin.as_deref() != Some(start)).then(|| {
+        let short = &start[..start.len().min(12)];
+        format!(
+            "{b} moved in your repository while its clone was made; the clone starts at {short}, \
+             where taskman made it"
+        )
+    }))
 }
 
+/// Linux only, as the clone's folder is (`folder`).
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
     use super::*;
-    use crate::clone::{Stage, folder};
+    use crate::clone::{At, Stage, folder};
 
     /// A host for git alone: this machine's git, the test's state folder.
     fn host() -> Host {
@@ -190,61 +325,120 @@ mod tests {
         (host, repo, r)
     }
 
+    fn refs(host: &Host, repo: &Path) -> String {
+        git(host, repo, &["for-each-ref", "--format=%(refname)"])
+    }
+
+    /// A hook at `hook` that leaves `marker` when it runs.
+    fn plant(hook: &Path, marker: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     /// A new branch is made with its `set` ref, and undone with it while both are where they
     /// were made; a branch that's moved, or the user's own, stays.
     #[test]
     fn makes_and_undoes_the_branch_with_its_set_ref() {
         let (host, repo, r) = setup("branch");
         let start = r.start.clone().unwrap();
-        assert_eq!(branch(&host, &repo, &r), Ok(start.clone()));
+        assert_eq!(branch(&host, &repo, &r, false), Ok(start.clone()));
         assert_eq!(git(&host, &repo, &["rev-parse", "eng-52"]), start);
         assert_eq!(git(&host, &repo, &["rev-parse", &r.reference("set")]), start);
         // Again, as after a crash: the set ref says it's this record's, at its tip.
-        assert_eq!(branch(&host, &repo, &r), Ok(start.clone()));
-        assert_eq!(undo_branch(&host, &repo, &r), Ok(()));
-        let refs = git(&host, &repo, &["for-each-ref", "--format=%(refname)"]);
-        assert_eq!(refs, "refs/heads/main");
+        assert_eq!(branch(&host, &repo, &r, false), Ok(start.clone()));
+        assert_eq!(undo_branch(&host, &repo, &r), Ok(None));
+        assert_eq!(refs(&host, &repo), "refs/heads/main");
         // The user's own branch is used at its tip, and never undone.
         git(&host, &repo, &["commit", "-q", "--allow-empty", "-m", "second"]);
         git(&host, &repo, &["branch", "eng-52", "main"]);
         let tip = git(&host, &repo, &["rev-parse", "main"]);
-        assert_eq!(branch(&host, &repo, &r), Ok(tip.clone()));
-        assert_eq!(
-            undo_branch(&host, &repo, &Record { start: Some(tip.clone()), ..r.clone() }),
-            Ok(())
-        );
+        assert_eq!(branch(&host, &repo, &r, false), Ok(tip.clone()));
+        let theirs = Record { start: Some(tip.clone()), ..r.clone() };
+        assert_eq!(undo_branch(&host, &repo, &theirs), Ok(None));
         assert_eq!(git(&host, &repo, &["rev-parse", "eng-52"]), tip);
     }
 
-    /// A branch this record made that has moved since keeps its work: it isn't undone. One
-    /// deleted after it was made isn't made again.
+    /// A branch this record made that has moved since keeps its work: it isn't undone, and that's
+    /// said. One deleted after it was made isn't made again.
     #[test]
     fn leaves_a_moved_branch_and_doesnt_remake_a_deleted_one() {
         let (host, repo, r) = setup("moved");
-        branch(&host, &repo, &r).unwrap();
+        branch(&host, &repo, &r, false).unwrap();
         git(&host, &repo, &["checkout", "-q", "eng-52"]);
         git(&host, &repo, &["commit", "-q", "--allow-empty", "-m", "work"]);
         git(&host, &repo, &["checkout", "-q", "main"]);
-        assert_eq!(undo_branch(&host, &repo, &r), Ok(()));
+        let kept = undo_branch(&host, &repo, &r).unwrap().unwrap();
+        assert!(kept.contains("moved"), "{kept}");
         assert!(git(&host, &repo, &["branch", "--list", "eng-52"]).contains("eng-52"));
         git(&host, &repo, &["branch", "-D", "-q", "eng-52"]);
-        assert!(branch(&host, &repo, &r).unwrap_err().contains("deleted"));
+        assert!(branch(&host, &repo, &r, false).unwrap_err().contains("deleted"));
     }
 
-    /// The clone is built in the folder taskman made, on its branch tracking the user's, with
-    /// origin's branches as upstream's, and runs none of the user's repository's hooks.
+    /// A branch a checkout uses (checked out in the main checkout or a worktree, being rebased
+    /// or bisected) or the default branch is never undone, though it's where it was made; once
+    /// nothing uses it, it is.
+    #[test]
+    fn leaves_a_branch_a_checkout_uses() {
+        let (host, repo, r) = setup("used");
+        branch(&host, &repo, &r, false).unwrap();
+        let undo = || undo_branch(&host, &repo, &r).unwrap();
+        let both = |host: &Host| {
+            let refs = refs(host, &repo);
+            assert!(refs.contains("refs/heads/eng-52") && refs.contains(&r.reference("set")));
+        };
+        git(&host, &repo, &["checkout", "-q", "eng-52"]);
+        assert!(undo().unwrap().contains("checked out in the main checkout"));
+        both(&host);
+        git(&host, &repo, &["checkout", "-q", "main"]);
+        let wt = repo.parent().unwrap().join("wt");
+        git(&host, &repo, &["worktree", "add", "-q", &wt.to_string_lossy(), "eng-52"]);
+        assert!(undo().unwrap().contains("the worktree wt"));
+        both(&host);
+        git(&host, &repo, &["worktree", "remove", &wt.to_string_lossy()]);
+        let state = repo.join(".git/rebase-merge");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("head-name"), "refs/heads/eng-52\n").unwrap();
+        assert!(undo().unwrap().contains("being rebased"));
+        std::fs::remove_dir_all(&state).unwrap();
+        std::fs::write(repo.join(".git/BISECT_START"), "eng-52\n").unwrap();
+        assert!(undo().unwrap().contains("being bisected"));
+        std::fs::remove_file(repo.join(".git/BISECT_START")).unwrap();
+        // A HEAD that can't be read counts as using it.
+        let head = repo.join(".git/worktrees/gone");
+        std::fs::create_dir_all(head.join("HEAD")).unwrap();
+        assert!(undo().unwrap().contains("couldn't tell"));
+        std::fs::remove_dir_all(&head).unwrap();
+        let default = Record { default: "eng-52".into(), ..r.clone() };
+        assert!(undo_branch(&host, &repo, &default).unwrap().unwrap().contains("default branch"));
+        both(&host);
+        assert_eq!(undo(), None);
+        assert_eq!(refs(&host, &repo), "refs/heads/main");
+    }
+
+    /// A branch made from origin's tracks it, as a worktree's does; its configuration goes when
+    /// it's undone.
+    #[test]
+    fn a_branch_from_origin_tracks_it() {
+        let (host, repo, r) = setup("track");
+        branch(&host, &repo, &r, true).unwrap();
+        assert_eq!(git(&host, &repo, &["config", "branch.eng-52.remote"]), "origin");
+        assert_eq!(git(&host, &repo, &["config", "branch.eng-52.merge"]), "refs/heads/eng-52");
+        assert_eq!(undo_branch(&host, &repo, &r), Ok(None));
+        let left = git(&host, &repo, &["config", "--list", "--local"]);
+        assert!(!left.contains("branch.eng-52"), "{left}");
+    }
+
+    /// The clone is built in the folder taskman made, on its branch at `start` tracking the
+    /// user's, with origin's branches as upstream's.
     #[test]
     fn builds_the_clone_in_place() {
         let (host, repo, mut r) = setup("build");
         git(&host, &repo, &["update-ref", "refs/remotes/origin/main", "main"]);
-        branch(&host, &repo, &r).unwrap();
-        let marker = repo.parent().unwrap().join("hook-ran");
-        let hook = repo.join(".git/hooks/post-checkout");
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        branch(&host, &repo, &r, false).unwrap();
         r.identity = Some(folder::make(&r).unwrap());
-        repository(&host, &repo, &r).unwrap();
+        assert_eq!(repository(&host, &repo, &r), Ok(None));
         assert_eq!(std::fs::read_to_string(r.path.join("README")).unwrap(), "acme");
         assert_eq!(git(&host, &r.path, &["symbolic-ref", "HEAD"]), "refs/heads/eng-52");
         assert_eq!(
@@ -255,9 +449,55 @@ mod tests {
             git(&host, &r.path, &["rev-parse", "refs/remotes/upstream/main"]),
             r.start.clone().unwrap()
         );
-        assert!(!marker.exists(), "a hook of the user's repository ran");
         assert!(r.path.join(".git").join(crate::clone::TOKEN_FILE).exists());
-        assert_eq!(folder::delete(&r, folder::At::Path, true), Ok(()));
+        assert!(folder::delete(&r, At::Path, true).is_ok());
+    }
+
+    /// A branch that moves in the user's repository while the clone is made, even reset away
+    /// from where it started, doesn't move the clone's start, and that's said.
+    #[test]
+    fn the_clone_starts_where_its_branch_was_made() {
+        let (host, repo, mut r) = setup("start");
+        branch(&host, &repo, &r, false).unwrap();
+        git(&host, &repo, &["checkout", "-q", "--orphan", "other"]);
+        git(&host, &repo, &["commit", "-q", "--allow-empty", "-m", "unrelated"]);
+        git(&host, &repo, &["branch", "-f", "eng-52", "other"]);
+        git(&host, &repo, &["branch", "-f", "main", "other"]);
+        r.identity = Some(folder::make(&r).unwrap());
+        let note = repository(&host, &repo, &r).unwrap().unwrap();
+        assert!(note.contains("moved"), "{note}");
+        assert_eq!(git(&host, &r.path, &["rev-parse", "HEAD"]), r.start.clone().unwrap());
+        assert!(folder::delete(&r, At::Path, true).is_ok());
+    }
+
+    /// No hook of the user's repository runs for the branch, and none in the clone runs for its
+    /// making; each planted hook runs for a git without the pin.
+    #[test]
+    fn runs_no_hooks() {
+        let (host, repo, mut r) = setup("hooks");
+        let root = repo.parent().unwrap().to_path_buf();
+        let user_marker = root.join("user-hook-ran");
+        plant(&repo.join(".git/hooks/reference-transaction"), &user_marker);
+        git(&host, &repo, &["update-ref", "refs/heads/probe", "main"]);
+        assert!(user_marker.exists(), "the planted reference-transaction hook didn't run");
+        std::fs::remove_file(&user_marker).unwrap();
+        git(
+            &host,
+            &repo,
+            &["-c", "core.hooksPath=/dev/null", "update-ref", "-d", "refs/heads/probe"],
+        );
+        branch(&host, &repo, &r, true).unwrap();
+        assert_eq!(undo_branch(&host, &repo, &r), Ok(None));
+        branch(&host, &repo, &r, false).unwrap();
+        assert!(!user_marker.exists(), "a hook of the user's repository ran");
+        let clone_marker = root.join("clone-hook-ran");
+        r.identity = Some(folder::make(&r).unwrap());
+        plant(&r.path.join(".git/hooks/post-checkout"), &clone_marker);
+        repository(&host, &repo, &r).unwrap();
+        assert!(!clone_marker.exists(), "a hook in the clone ran");
+        git(&host, &r.path, &["checkout", "-q", "-b", "probe"]);
+        assert!(clone_marker.exists(), "the planted post-checkout hook didn't run");
+        assert!(folder::delete(&r, At::Path, true).is_ok());
     }
 
     /// No git a clone's making runs reads the user's or the system's configuration: a trace
@@ -278,12 +518,12 @@ mod tests {
         assert!(trace.exists(), "the planted trace target wasn't used");
         std::fs::remove_file(&trace).unwrap();
         git(&host, &repo, &["update-ref", "refs/remotes/origin/main", "main"]);
-        branch(&host, &repo, &r).unwrap();
+        branch(&host, &repo, &r, true).unwrap();
         r.identity = Some(folder::make(&r).unwrap());
         repository(&host, &repo, &r).unwrap();
         undo_branch(&host, &repo, &r).unwrap();
         assert!(!trace.exists(), "a git read the user's configuration");
-        assert_eq!(folder::delete(&r, folder::At::Path, true), Ok(()));
+        assert!(folder::delete(&r, At::Path, true).is_ok());
     }
 
     /// A clone that fails to build says why; what it made is the caller's to delete.
@@ -291,9 +531,10 @@ mod tests {
     fn a_failed_build_says_why() {
         let (host, repo, mut r) = setup("fail");
         r.identity = Some(folder::make(&r).unwrap());
-        // No branch made: there's nothing to check out.
+        // No branch made, and a start that isn't in the repository: nothing to check out.
+        r.start = Some("0".repeat(40));
         let why = repository(&host, &repo, &r).unwrap_err();
-        assert!(why.contains("checking out the clone failed"), "{why}");
-        assert_eq!(folder::delete(&r, folder::At::Path, true), Ok(()));
+        assert!(why.contains("fetching the repository into the clone failed"), "{why}");
+        assert!(folder::delete(&r, At::Path, true).is_ok());
     }
 }

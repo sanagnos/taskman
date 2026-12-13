@@ -75,16 +75,17 @@ pub struct Owner {
     pub extra: crate::store::Extra,
 }
 
-/// What tells a clone's folder from any other at the same path (`same`): its inode and its birth
+/// What tells a clone's folder from any other at the same path (`same`): its inode, and its birth
 /// time where the file system gives one (`statx`), which a new folder on a reused inode doesn't
-/// share; its device only where there's no birth time. A device number isn't kept across a
-/// reboot on every file system (btrfs, device-mapper, NFS), and isn't needed: the folder is only
-/// ever looked for at its record's path, through a parent taskman resolved, and nothing is deleted
-/// there without the token too. Unknown fields are refused rather than dropped.
+/// share. Never its device, which isn't kept across a reboot on every file system (btrfs,
+/// device-mapper, NFS) and isn't needed: the folder is only ever looked for at its record's path,
+/// through a parent taskman resolved. Without a birth time the inode alone could be a new
+/// folder's, so nothing is deleted or closed off there unless its token is in it too
+/// (`sealable`, `folder::delete`). Unknown fields are refused rather than dropped, so a new field
+/// needs a new `store::TICKETS_FORMAT`, or an older build reads it as broken.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
-    pub dev: u64,
     pub ino: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub birth: Option<(i64, u32)>,
@@ -121,6 +122,12 @@ impl Record {
         branch: &str,
         default: &str,
     ) -> Result<Record, String> {
+        if branch == default {
+            return Err(format!(
+                "{branch} is the default branch; a sandboxed ticket needs a branch of its own, so \
+                 change Branch in Project settings"
+            ));
+        }
         let real = resolved(path)?;
         let fresh = |what: &str| {
             crate::util::random_hex().map_err(|e| format!("couldn't make the clone's {what}: {e}"))
@@ -350,6 +357,13 @@ fn unsafe_folder(dir: bool, uid: u32, mode: u32, me: u32) -> Option<&'static str
     }
 }
 
+/// Where a record's folder is: at its path, or renamed for removal (`Record::removing_name`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum At {
+    Path,
+    Removing,
+}
+
 /// What's at a record's path, and at its removal name, as `observe` found it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Found {
@@ -395,8 +409,8 @@ pub enum Action {
     Close,
     /// To Kept; `seal` when its folder is there and is the record's.
     Kept { seal: bool, why: String },
-    /// Close off a kept folder that isn't yet.
-    Seal,
+    /// Close off a kept folder, at its path or its removal name, that isn't yet.
+    Seal(At),
     /// Leave it, and use it for nothing this run: what's at its path couldn't be told.
     Wait(String),
 }
@@ -423,7 +437,9 @@ pub fn recover(record: &Record, owned: bool, seen: &Seen) -> Action {
                 (Found::Absent, _) if then_drop => Action::Drop,
                 (Found::Absent, _) => Action::Retry { why: None },
                 (Found::Ours { token: true, .. }, true) => Action::Delete { then_drop },
-                (_, false) => Action::Tidy { then_drop },
+                // No identity saved, or its folder with no token: a deletion cut short after the
+                // token went, or a session's doing. Either way only what's empty goes.
+                (Found::Ours { token: false, .. }, true) | (_, false) => Action::Tidy { then_drop },
                 _ if then_drop => Action::Leave(not_ours(record, false)),
                 _ => Action::Retry { why: Some(not_ours(record, true)) },
             }
@@ -448,16 +464,21 @@ pub fn recover(record: &Record, owned: bool, seen: &Seen) -> Action {
                 },
                 _ => Action::Kept {
                     seal: false,
-                    why: "its folder isn't there; if it's on a drive that isn't mounted, it's \
-                          the session's folder, not closed off"
-                        .into(),
+                    why: "its folder isn't there any more; nothing was closed off".into(),
                 },
             }
         }
         Stage::Kept if record.sealed => Action::Keep,
-        Stage::Kept => match &seen.at_path {
-            Found::Ours { token, sealed } if sealable(record, *token, *sealed) => Action::Seal,
-            Found::Unknown(why) => Action::Wait(why.clone()),
+        // Looked for at its removal name too: a removal that failed leaves it there.
+        Stage::Kept => match (&seen.at_path, &seen.removing) {
+            (Found::Unknown(why), _) => Action::Wait(why.clone()),
+            (Found::Ours { token, sealed }, _) if sealable(record, *token, *sealed) => {
+                Action::Seal(At::Path)
+            }
+            (_, Found::Unknown(why)) => Action::Wait(why.clone()),
+            (_, Found::Ours { token, sealed }) if sealable(record, *token, *sealed) => {
+                Action::Seal(At::Removing)
+            }
             _ => Action::Keep,
         },
     }
@@ -532,13 +553,9 @@ fn untrusted(p: &Path) -> String {
 }
 
 /// Whether `now` is the identity `saved` (`Identity`): the same inode, and the same birth time
-/// when one was saved, or else the same device.
+/// when one was saved.
 fn same(saved: &Identity, now: &Identity) -> bool {
-    saved.ino == now.ino
-        && match saved.birth {
-            Some(birth) => now.birth == Some(birth),
-            None => saved.dev == now.dev,
-        }
+    saved.ino == now.ino && saved.birth.is_none_or(|birth| now.birth == Some(birth))
 }
 
 /// Whether the open folder `fd` is closed off: no permission at all.
@@ -579,13 +596,13 @@ pub fn open_dir(dir: Option<&OwnedFd>, name: &OsStr) -> io::Result<OwnedFd> {
     )
 }
 
-/// The identity of the open folder `fd`: its (dev, ino), and its birth time where the system
-/// gives one.
+/// The identity of the open folder `fd`: its inode, and its birth time where the system gives
+/// one.
 pub fn identity(fd: &OwnedFd) -> io::Result<Identity> {
     use std::os::unix::fs::MetadataExt;
     let file = std::fs::File::from(fd.try_clone()?);
     let m = file.metadata()?;
-    Ok(Identity { dev: m.dev(), ino: m.ino(), birth: birth(fd) })
+    Ok(Identity { ino: m.ino(), birth: birth(fd) })
 }
 
 #[cfg(target_os = "linux")]
@@ -941,7 +958,7 @@ pub(crate) mod tests {
             path: "/work/clones/ENG-52".into(),
             real: "/work/clones/ENG-52".into(),
             token: "fedcba9876543210".into(),
-            identity: Some(Identity { dev: 1, ino: 2, birth: Some((3, 4)) }),
+            identity: Some(Identity { ino: 2, birth: Some((3, 4)) }),
             branch: "eng-52".into(),
             default: "main".into(),
             start: Some("abc".into()),
@@ -977,14 +994,14 @@ pub(crate) mod tests {
         assert_eq!(recover(&cloning, true, &none), Action::Retry { why: None });
         assert_eq!(recover(&cloning, false, &none), Action::Drop);
         assert!(matches!(recover(&cloning, true, &other), Action::Retry { why: Some(_) }));
-        // A token that doesn't match isn't deleted.
-        let wrong = seen(ours(false), Absent);
-        assert!(matches!(recover(&cloning, true, &wrong), Action::Retry { why: Some(_) }));
+        // Its folder without the token (a deletion cut short after the token went) is only tidied.
+        let tokenless = seen(ours(false), Absent);
+        assert_eq!(recover(&cloning, true, &tokenless), Action::Tidy { then_drop: false });
+        assert_eq!(recover(&cloning, false, &tokenless), Action::Tidy { then_drop: true });
         // With no ticket, a folder that can't be told for its own is left, and said, not
         // forgotten.
         let left = recover(&cloning, false, &other);
         assert!(matches!(&left, Action::Leave(why) if why.contains("can't tell")), "{left:?}");
-        assert!(matches!(recover(&cloning, false, &wrong), Action::Leave(_)));
         // No identity saved: only an empty folder is tidied.
         let unsaved = Record { identity: None, ..cloning.clone() };
         assert_eq!(recover(&unsaved, true, &other), Action::Tidy { then_drop: false });
@@ -1004,11 +1021,13 @@ pub(crate) mod tests {
         assert!(matches!(recover(&closing, true, &theirs), Action::Kept { seal: true, .. }));
         assert!(matches!(recover(&closing, true, &other), Action::Kept { seal: false, .. }));
         assert!(matches!(recover(&closing, true, &none), Action::Kept { seal: false, .. }));
-        // Kept: closed off when it isn't, by identity.
-        assert_eq!(recover(&record(Stage::Kept), true, &theirs), Action::Seal);
+        // Kept: closed off when it isn't, by identity, at its path or where a removal left it.
+        assert_eq!(recover(&record(Stage::Kept), true, &theirs), Action::Seal(At::Path));
         let sealed = Record { sealed: true, ..record(Stage::Kept) };
         assert_eq!(recover(&sealed, true, &theirs), Action::Keep);
         assert_eq!(recover(&record(Stage::Kept), true, &other), Action::Keep);
+        let left_removing = seen(Absent, ours(false));
+        assert_eq!(recover(&record(Stage::Kept), true, &left_removing), Action::Seal(At::Removing));
     }
 
     /// With no birth time saved, a kept folder is closed off only when its token is still there,
@@ -1016,11 +1035,11 @@ pub(crate) mod tests {
     #[test]
     fn seals_without_a_birth_time_only_by_token() {
         let mut kept = record(Stage::Kept);
-        kept.identity = Some(Identity { dev: 1, ino: 2, birth: None });
-        assert_eq!(recover(&kept, true, &seen(ours(true), Found::Absent)), Action::Seal);
+        kept.identity = Some(Identity { ino: 2, birth: None });
+        assert_eq!(recover(&kept, true, &seen(ours(true), Found::Absent)), Action::Seal(At::Path));
         assert_eq!(recover(&kept, true, &seen(ours(false), Found::Absent)), Action::Keep);
         let shut = seen(Found::Ours { token: false, sealed: true }, Found::Absent);
-        assert_eq!(recover(&kept, true, &shut), Action::Seal);
+        assert_eq!(recover(&kept, true, &shut), Action::Seal(At::Path));
         let mut closing = kept.clone();
         closing.stage = Stage::Closing;
         let found = seen(ours(false), Found::Absent);
@@ -1052,7 +1071,7 @@ pub(crate) mod tests {
             finds.push(Ours { token, sealed });
         }
         let identities =
-            [None, Some(Identity { dev: 1, ino: 2, birth: None }), record(Stage::Kept).identity];
+            [None, Some(Identity { ino: 2, birth: None }), record(Stage::Kept).identity];
         let stages = [
             Stage::Reserved,
             Stage::Cloning,
@@ -1089,13 +1108,20 @@ pub(crate) mod tests {
                                             && matches!(stage, Stage::Cloning | Stage::Abandoned),
                                         "{case}"
                                     ),
-                                    Action::Tidy { .. } => assert!(identity.is_none(), "{case}"),
+                                    Action::Tidy { .. } => assert!(
+                                        identity.is_none()
+                                            || matches!(at_path, Ours { token: false, .. }),
+                                        "{case}"
+                                    ),
                                     Action::FinishRemoving => assert!(
                                         stage == Stage::Closing && matches!(removing, Ours { .. }),
                                         "{case}"
                                     ),
-                                    Action::Seal | Action::Kept { seal: true, .. } => {
+                                    Action::Seal(At::Path) | Action::Kept { seal: true, .. } => {
                                         assert!(surely(at_path), "{case}");
+                                    }
+                                    Action::Seal(At::Removing) => {
+                                        assert!(surely(removing), "{case}");
                                     }
                                     Action::Retry { .. } => {
                                         assert!(owned && stage == Stage::Cloning, "{case}");
@@ -1119,7 +1145,9 @@ pub(crate) mod tests {
     }
 
     /// A record's folder, looked at: absent, taskman's with its token, taskman's without, a link
-    /// or something else there, a removal under way, closed off, and its parent gone.
+    /// or something else there, a removal under way, closed off, and its parent gone. Linux only,
+    /// as sandboxed sessions are: elsewhere a folder can't be opened for its path alone.
+    #[cfg(target_os = "linux")]
     #[test]
     fn observes_the_folder_by_identity_and_token() {
         let root = crate::store::state_dir().join("clone-observe");
@@ -1162,18 +1190,25 @@ pub(crate) mod tests {
         assert!(matches!(observe(&r).at_path, Found::Unknown(why) if why.contains("mounted")));
     }
 
-    /// A folder's identity is its inode and birth time, never its device when there's a birth
-    /// time, which can change across a reboot; without one, its device and inode.
+    /// A folder's identity is its inode and birth time, never its device, which can change
+    /// across a reboot (NFS); without a birth time, its inode, and what acts on it also needs the
+    /// token (`sealable`).
     #[test]
-    fn an_identity_with_a_birth_time_needs_no_device() {
-        let saved = Identity { dev: 1, ino: 2, birth: Some((3, 4)) };
-        assert!(same(&saved, &Identity { dev: 9, ..saved }));
+    fn an_identity_needs_no_device() {
+        let saved = Identity { ino: 2, birth: Some((3, 4)) };
+        assert!(same(&saved, &saved));
         assert!(!same(&saved, &Identity { ino: 5, ..saved }));
         assert!(!same(&saved, &Identity { birth: Some((3, 5)), ..saved }));
         assert!(!same(&saved, &Identity { birth: None, ..saved }));
         let bare = Identity { birth: None, ..saved };
         assert!(same(&bare, &Identity { birth: Some((7, 8)), ..bare }));
-        assert!(!same(&bare, &Identity { dev: 9, ..bare }));
+        assert!(!same(&bare, &Identity { ino: 5, ..bare }));
+        // On NFS after a reboot: the device changed, the inode didn't; the identity is the
+        // record's, and the token decides.
+        let mut kept = record(Stage::Kept);
+        kept.identity = Some(bare);
+        assert!(!sealable(&kept, false, false));
+        assert!(sealable(&kept, true, false));
     }
 
     /// A record reads back with every field it had and any it didn't know; an identity with a
@@ -1321,7 +1356,9 @@ pub(crate) mod tests {
         let owner =
             Owner { repo: "/work/acme".into(), key: "ENG-52".into(), extra: Default::default() };
         let a = Record::reserve(owner.clone(), &dir.join("c"), "eng-52", "main").unwrap();
-        let b = Record::reserve(owner, &dir.join("c"), "eng-52", "main").unwrap();
+        let b = Record::reserve(owner.clone(), &dir.join("c"), "eng-52", "main").unwrap();
+        let default = Record::reserve(owner, &dir.join("c"), "main", "main").unwrap_err();
+        assert!(default.contains("the default branch"), "{default}");
         assert_eq!(a.stage, Stage::Reserved);
         assert!(a.id != b.id && a.token != b.token && a.id.len() == 16 && a.token.len() == 16);
         assert_eq!(check_records(&[a.clone(), b]), Ok(()));

@@ -191,6 +191,12 @@ pub fn project_git_folders(repo: &Path) -> Vec<PathBuf> {
     own_folders(repo).map(|f| vec![f.git_dir, f.common]).unwrap_or_default()
 }
 
+/// The common folder of the repository at `repo` (`own_folders`): where its branches are, and
+/// the state of each of its checkouts. Looks at the disk, so not for the UI thread.
+pub fn common_folder(repo: &Path) -> io::Result<PathBuf> {
+    own_folders(repo).map(|f| f.common)
+}
+
 /// The repository whose worktree records hold `git_dir`, when it's one: git keeps each linked
 /// worktree's record at `<common>/worktrees/<name>`, so that's where its common folder is. Not the
 /// record's own `commondir` file, which sits beside every other record, where any of the

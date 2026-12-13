@@ -179,15 +179,7 @@ pub fn create(
     let has_origin = ok(&git(repo, &["remote", "get-url", "origin"]));
     let fetched = has_origin.then(|| fetch(repo));
     let f = folder.to_string_lossy();
-    let local =
-        ok(&git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]));
-    let remote = has_origin
-        && ok(&git(
-            repo,
-            &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")],
-        ));
-    let mut note = None;
-    let mut stacked = false;
+    let Start { from, note, stacked } = start_of(repo, branch, base, fetched.as_ref());
     // Checked again here, after the fetch, as git creates the folder: one that appeared meanwhile,
     // or a link put on the way to it, would have git check the branch out wherever the link leads.
     // A session can write the main checkout, `.claude/worktrees/` included, where inside worktrees
@@ -195,34 +187,11 @@ pub fn create(
     if let Some(why) = not_plain(folder, led.as_deref()) {
         return Err(why);
     }
-    let out = if local {
-        add(repo, &[&f, branch])
-    } else if remote {
+    let out = match &from {
+        From::Local => add(repo, &[&f, branch]),
         // The full ref: a local branch named `origin/<branch>` makes `origin/<branch>` ambiguous.
-        add(repo, &["--track", "-b", branch, &f, &format!("refs/remotes/origin/{branch}")])
-    } else {
-        let start = base.and_then(|b| {
-            let start = start_point(repo, b, has_origin);
-            if start.is_none() {
-                note = Some(format!("{b} is gone (merged?), so it starts from the default branch"));
-            }
-            start
-        });
-        stacked = start.is_some();
-        let fetched_ok = matches!(fetched, Some(Ok(())));
-        let start = match start.or_else(|| fetched_ok.then(|| default_branch(repo)).flatten()) {
-            Some(b) => b,
-            None => {
-                if let Some(fetched) = &fetched {
-                    let why = fetched.as_ref().err().map(|w| format!(": {w}")).unwrap_or_default();
-                    note = Some(format!(
-                        "couldn't fetch origin, so it starts from your local HEAD{why}"
-                    ));
-                }
-                "HEAD".into()
-            }
-        };
-        add(repo, &["--no-track", "-b", branch, &f, &start])
+        From::Origin => add(repo, &["--track", "-b", branch, &f, &origin_ref(branch)]),
+        From::New(start) => add(repo, &["--no-track", "-b", branch, &f, start]),
     };
     let err = match out {
         Ok(o) if o.status.success() => return done(note, stacked, true),
@@ -238,9 +207,72 @@ pub fn create(
     Err(err)
 }
 
-/// Where a sandboxed ticket's clone's branch starts, as `create` would start a worktree's: the
-/// branch itself if it's there locally or on origin, else a new one from `base` or the default
-/// branch, after a fetch.
+/// Where a ticket's branch comes from (`start_of`).
+enum From {
+    /// It's there locally.
+    Local,
+    /// Only on origin: the local one is made from it, tracking it.
+    Origin,
+    /// A new branch, at this ref (another ticket's branch, the default branch or `HEAD`).
+    New(String),
+}
+
+/// Where a ticket's branch starts, what to say about it, and whether it's stacked on its base.
+struct Start {
+    from: From,
+    note: Option<String>,
+    stacked: bool,
+}
+
+fn origin_ref(branch: &str) -> String {
+    format!("refs/remotes/origin/{branch}")
+}
+
+/// The rules a ticket's branch starts by, for a worktree (`create`) and a sandboxed clone
+/// (`starting_commit`) alike: the branch where it is, locally then on origin; else a new one from
+/// `base` (`start_point`), or origin's default branch after a fetch that worked, or else the local
+/// HEAD. `fetched` is the fetch's result where there's an origin.
+fn start_of(
+    repo: &Path,
+    branch: &str,
+    base: Option<&str>,
+    fetched: Option<&Result<(), String>>,
+) -> Start {
+    let has_origin = fetched.is_some();
+    let exists = |r: &str| ok(&git(repo, &["rev-parse", "--verify", "--quiet", r]));
+    let found = |from| Start { from, note: None, stacked: false };
+    if exists(&format!("refs/heads/{branch}")) {
+        return found(From::Local);
+    }
+    if has_origin && exists(&origin_ref(branch)) {
+        return found(From::Origin);
+    }
+    let mut note = None;
+    let start = base.and_then(|b| {
+        let start = start_point(repo, b, has_origin);
+        if start.is_none() {
+            note = Some(format!("{b} is gone (merged?), so it starts from the default branch"));
+        }
+        start
+    });
+    let stacked = start.is_some();
+    let fetched_ok = matches!(fetched, Some(Ok(())));
+    let start = match start.or_else(|| fetched_ok.then(|| default_branch(repo)).flatten()) {
+        Some(b) => b,
+        None => {
+            if let Some(fetched) = fetched {
+                let why = fetched.as_ref().err().map(|w| format!(": {w}")).unwrap_or_default();
+                note =
+                    Some(format!("couldn't fetch origin, so it starts from your local HEAD{why}"));
+            }
+            "HEAD".into()
+        }
+    };
+    Start { from: From::New(start), note, stacked }
+}
+
+/// Where a sandboxed ticket's clone's branch starts, as `create` would start a worktree's
+/// (`start_of`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Starting {
     /// The commit, resolved.
@@ -249,6 +281,8 @@ pub struct Starting {
     pub note: Option<String>,
     /// Whether it starts from `base`.
     pub stacked: bool,
+    /// The branch is only on origin: the one made from it tracks it, as a worktree's does.
+    pub track: bool,
 }
 
 /// Where a clone's `branch` starts (`Starting`): what `create` would check out, as a commit, made
@@ -262,41 +296,15 @@ pub fn starting_commit(repo: &Path, branch: &str, base: Option<&str>) -> Result<
     }
     let has_origin = ok(&git(repo, &["remote", "get-url", "origin"]));
     let fetched = has_origin.then(|| fetch(repo));
-    let commit = |r: &str| rev(repo, &format!("{r}^{{commit}}"));
-    let found = |commit: Option<String>| commit.map(|c| (c, None, false));
-    let local = format!("refs/heads/{branch}");
-    let remote = format!("refs/remotes/origin/{branch}");
-    let (commit, note, stacked) = if let Some(c) = found(commit(&local)) {
-        c
-    } else if let Some(c) = found(has_origin.then(|| commit(&remote)).flatten()) {
-        c
-    } else {
-        let mut note = None;
-        let start = base.and_then(|b| {
-            let start = start_point(repo, b, has_origin);
-            if start.is_none() {
-                note = Some(format!("{b} is gone (merged?), so it starts from the default branch"));
-            }
-            start
-        });
-        let stacked = start.is_some();
-        let fetched_ok = matches!(fetched, Some(Ok(())));
-        let start = match start.or_else(|| fetched_ok.then(|| default_branch(repo)).flatten()) {
-            Some(b) => b,
-            None => {
-                if let Some(fetched) = &fetched {
-                    let why = fetched.as_ref().err().map(|w| format!(": {w}")).unwrap_or_default();
-                    note = Some(format!(
-                        "couldn't fetch origin, so it starts from your local HEAD{why}"
-                    ));
-                }
-                "HEAD".into()
-            }
-        };
-        let c = commit(&start).ok_or_else(|| format!("{start} isn't a commit to start from"))?;
-        (c, note, stacked)
+    let Start { from, note, stacked } = start_of(repo, branch, base, fetched.as_ref());
+    let at = match &from {
+        From::Local => format!("refs/heads/{branch}"),
+        From::Origin => origin_ref(branch),
+        From::New(start) => start.clone(),
     };
-    Ok(Starting { commit, note, stacked })
+    let commit = rev(repo, &format!("{at}^{{commit}}"))
+        .ok_or_else(|| format!("{at} isn't a commit to start from"))?;
+    Ok(Starting { commit, note, stacked, track: matches!(from, From::Origin) })
 }
 
 /// Why a worktree can't be created at `folder` now: something is there, or its folder is no
@@ -1113,7 +1121,9 @@ mod tests {
         let start = |b: &str, base: Option<&str>| starting_commit(&repo, b, base).unwrap();
         let s = start("eng-7-old", None);
         assert_eq!((s.commit, s.stacked), (at("eng-7-old"), false));
-        assert_eq!(start("eng-8-remote", None).commit, at("refs/remotes/origin/eng-8-remote"));
+        let s = start("eng-8-remote", None);
+        assert_eq!((s.commit, s.track), (at("refs/remotes/origin/eng-8-remote"), true));
+        assert!(!start("eng-7-old", None).track);
         let s = start("eng-52", None);
         assert_eq!(s.commit, at("refs/remotes/origin/main"));
         assert_ne!(s.commit, at("main"), "not fetched first");
