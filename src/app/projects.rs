@@ -1038,6 +1038,8 @@ impl App {
             closed_agents,
             worktrees,
             github_account,
+            // Kept as saved: the form has no row for it yet.
+            sandboxed: existing.is_some_and(|p| self.projects[p].sandboxed),
             extra: existing.map(|p| self.projects[p].extra.clone()).unwrap_or_default(),
         };
         if let Some(board) = tracker.as_ref().and_then(|t| t.board(&project.repo)) {

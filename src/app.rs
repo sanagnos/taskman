@@ -39,6 +39,9 @@ pub use toasts::{Level, Toast};
 
 mod accounts;
 mod add_form;
+// Linux only, as sandboxed sessions are (`clone::folder`).
+#[cfg(target_os = "linux")]
+mod clones;
 #[cfg(test)]
 mod events;
 mod feed;
@@ -400,6 +403,13 @@ pub struct App {
     /// Tickets closed while git was still creating their worktree, by creation id, until git is
     /// done (`created_after_close`); quitting waits for them (`may_quit`).
     closed_creating: std::collections::HashMap<u64, ClosedCreating>,
+    /// The creation each clone being made is for, by record id: a worker's reply for another
+    /// isn't its (`clones::Reply`).
+    clone_creations: std::collections::HashMap<String, u64>,
+    /// Records not yet recovered since the start (`recover_clones`), by id: None while their
+    /// folder is being looked at, else why they're left alone this run. Their tickets' clones
+    /// aren't made, and the tickets don't close.
+    recovering: std::collections::HashMap<String, Option<String>>,
     /// The last worktree creation's id (`create_worktree`).
     creations: u64,
     /// The last tracker or PR fetch's id (`Remote::start`), or open issues list's
@@ -454,6 +464,8 @@ impl App {
         let mut app = Self::from_saved(exe, saved, config, update::Updater::new(exe), wake);
         // From here the guard goes by the records in memory, not the file.
         crate::clone::hand_over(&app.clones);
+        #[cfg(target_os = "linux")]
+        app.recover_clones();
         app.load_spend();
         app.bin_dir = link_bin(exe);
         app.rebuild_clients();
@@ -553,6 +565,8 @@ impl App {
             removing: Vec::new(),
             reapers: Vec::new(),
             closed_creating: Default::default(),
+            clone_creations: Default::default(),
+            recovering: Default::default(),
             creations: 0,
             fetches: 0,
             updater,
@@ -595,7 +609,7 @@ impl App {
                     .collect(),
                 ..self.prefs.clone()
             },
-            format: store::Format::of(&self.clones),
+            format: store::Format::of(&self.projects, &self.clones),
             clones: self.clones.clone(),
             extra: self.unknown.clone(),
         };
@@ -787,6 +801,11 @@ impl App {
 
     pub fn project_of(&self, t: &Ticket) -> Option<usize> {
         self.projects.iter().position(|p| p.repo == t.repo)
+    }
+
+    /// Whether `t`'s session is a sandboxed one: it has a clone, or its project is sandboxed.
+    pub fn sandboxed(&self, t: &Ticket) -> bool {
+        t.clone_id.is_some() || self.project_of(t).is_some_and(|p| self.projects[p].sandboxed)
     }
 
     /// The issue the ticket's PR closes, when its tracker is the repository's own issues.

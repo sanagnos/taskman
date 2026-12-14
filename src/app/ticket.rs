@@ -66,6 +66,8 @@ pub struct TicketView {
     /// The creation's id, which its result carries (`Msg::Worktree`): a result for an earlier
     /// creation, from before the ticket closed and was added again, isn't this one's.
     pub(super) creation_id: u64,
+    /// Its session was refused a start as a sandboxed one, and that was said.
+    pub(super) sandbox_said: bool,
     /// Added by `taskman add` and not selected since; the sidebar marks it.
     pub new: bool,
     /// Its session starts without being selected, once its last CLI is gone: an agent `taskman
@@ -168,6 +170,7 @@ impl TicketView {
             creating: false,
             creation: None,
             creation_id: 0,
+            sandbox_said: false,
             new: false,
             start: false,
             woken: false,

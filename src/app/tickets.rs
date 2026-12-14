@@ -229,6 +229,13 @@ impl App {
     /// Runs the selected ticket's session in the main checkout after its worktree failed, as the
     /// user chose.
     pub(super) fn use_main_checkout(&mut self) {
+        if self.tickets.get(self.sel).is_some_and(|tv| self.sandboxed(&tv.t)) {
+            self.warn(format!(
+                "{} M isn't for a sandboxed ticket: its session runs in its own clone only",
+                keys::prefix()
+            ));
+            return;
+        }
         let Some(tv) = self.tickets.get_mut(self.sel) else { return };
         if tv.creating || tv.t.pending_worktree.as_ref().is_none_or(|w| w.error.is_none()) {
             self.warn(format!(
@@ -417,6 +424,10 @@ impl App {
         if self.close_refusal(i).is_some() {
             return Err(close::Outcome::Elsewhere);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(why) = self.clone_busy(i) {
+            return Err(close::Outcome::Unsaved(why));
+        }
         let tv = &mut self.tickets[i];
         // Taken before anything changes; kept from the pane's session, else claimed now. A state
         // folder that can't be written doesn't stop tickets closing, only removing.
@@ -433,6 +444,9 @@ impl App {
         // resume` finds it, so its session stays claimed while its CLI runs, and its worktree
         // stays.
         let tv = self.tickets.remove(i);
+        let clones = self.clones.clone();
+        #[cfg(target_os = "linux")]
+        self.close_clone(&tv.t);
         let (sel, p) = (self.sel, self.projects.iter().position(|p| p.repo == tv.t.repo));
         let closed = p.map(|p| (p, self.projects[p].closed_agents.clone()));
         if let Some(name) = &tv.t.agent
@@ -459,6 +473,7 @@ impl App {
             if let Some((p, closed)) = closed {
                 self.projects[p].closed_agents = closed;
             }
+            self.clones = clones;
             self.tickets.insert(i, tv);
             self.sel = sel;
             if from_pane {

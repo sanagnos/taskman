@@ -164,6 +164,30 @@ impl Programs {
         Ok(Programs { git, bwrap })
     }
 
+    /// `find`, from no folder a sandboxed session can write (`writable`, each as given and
+    /// resolved): a folder of `path`'s in or under one, as written or resolved, isn't looked in,
+    /// and a program found that resolves into one is refused. Else a session could put its own
+    /// git or bubblewrap where taskman's host commands find them.
+    pub fn find_apart(path: &OsStr, writable: &[PathBuf]) -> Result<Programs, String> {
+        let mut forms = writable.to_vec();
+        forms.extend(writable.iter().filter_map(|w| std::fs::canonicalize(w).ok()));
+        let inside = |p: &Path| forms.iter().any(|w| p.starts_with(w));
+        let kept: Vec<PathBuf> = std::env::split_paths(path)
+            .filter(|d| !inside(d) && !std::fs::canonicalize(d).is_ok_and(|r| inside(&r)))
+            .collect();
+        let kept = std::env::join_paths(kept).map_err(|e| format!("couldn't read PATH: {e}"))?;
+        let found = Programs::find(&kept)?;
+        for p in [&found.git, &found.bwrap] {
+            if inside(p) {
+                return Err(format!(
+                    "{} is in a folder a sandboxed session can write, so taskman won't run it",
+                    crate::untrusted::path(p)
+                ));
+            }
+        }
+        Ok(found)
+    }
+
     /// These, given on a command line: each absolute, and a file there now.
     pub fn given(git: &Path, bwrap: &Path) -> Result<Programs, String> {
         for p in [git, bwrap] {
@@ -186,6 +210,16 @@ pub struct Host {
 }
 
 impl Host {
+    /// The host of the TUI's own steps for clones: git and bubblewrap on its `PATH`, from no
+    /// folder a sandboxed session can write (`Programs::find_apart`), the home folder from the
+    /// system's user list and the state folder. Looks at the disk, so on a worker.
+    pub fn here(writable: &[PathBuf]) -> Result<Host, String> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let programs = Programs::find_apart(&path, writable)?;
+        let home = crate::util::passwd_home()?;
+        Ok(Host { programs, state: crate::store::state_dir(), home })
+    }
+
     /// The environment of every host command: where programs are (git's and bubblewrap's folders,
     /// then the system's), the home folder and the plain locale, and nothing else of taskman's,
     /// whose own environment a project's settings may have shaped. No locale is passed on, as a
@@ -1929,5 +1963,46 @@ mod tests {
             let (jt, jf) = (ins[2] as usize, ins[3] as usize);
             assert!(i + 1 + jt.max(jf) < n || (jt == 0 && jf == 0), "instruction {i}");
         }
+    }
+
+    /// git and bubblewrap planted in a clone, first on PATH, through a link to its folder too,
+    /// are passed over for the machine's own; one that resolves into the clone is refused.
+    #[test]
+    fn no_program_is_found_in_a_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let own = match Programs::find(&path) {
+            Ok(own) => own,
+            Err(why) if std::env::var_os("CI").is_some() => panic!("CI should have them: {why}"),
+            Err(why) => return eprintln!("skipped: needs git and bubblewrap on PATH ({why})"),
+        };
+        let root = crate::store::scratch::dir().join("jail-planted");
+        let (clone, bin) = (root.join("clone"), root.join("clone/bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["git", "bwrap"] {
+            std::fs::write(bin.join(name), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(bin.join(name), PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        std::os::unix::fs::symlink(&bin, root.join("link")).unwrap();
+        let first = |dirs: &[PathBuf]| {
+            let mut all = dirs.to_vec();
+            all.extend(std::env::split_paths(&path));
+            std::env::join_paths(all).unwrap()
+        };
+        // Found there with nothing passed over, as the control.
+        let planted = std::fs::canonicalize(bin.join("git")).unwrap();
+        assert_eq!(Programs::find(&first(std::slice::from_ref(&bin))).unwrap().git, planted);
+        let writable = [clone.clone()];
+        for dirs in [vec![bin.clone()], vec![root.join("link")]] {
+            assert_eq!(Programs::find_apart(&first(&dirs), &writable).unwrap(), own);
+        }
+        // Found outside, through a link into the clone.
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        for name in ["git", "bwrap"] {
+            std::os::unix::fs::symlink(bin.join(name), outside.join(name)).unwrap();
+        }
+        let why = Programs::find_apart(&first(&[outside]), &writable).unwrap_err();
+        assert!(why.contains("a sandboxed session can write"), "{why}");
     }
 }

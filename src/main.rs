@@ -28,7 +28,10 @@ mod github_issues;
 mod hook;
 // Linux only: bubblewrap is.
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(test), expect(dead_code, reason = "the clone code in the next commit uses it"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "sandboxed sessions' launch, in a later commit, uses the rest")
+)]
 mod jail;
 mod jira;
 mod keychain;

@@ -168,6 +168,9 @@ pub(super) enum Msg {
     /// The account's usage limits a resumed session's transcript last held, read as it started
     /// (`App::read_limits`): its ticket, and the reading.
     Limits(Id, crate::limits::Reading),
+    /// A sandboxed session's clone's worker reported (`clones::Reply`).
+    #[cfg(target_os = "linux")]
+    Clone(super::clones::Reply),
 }
 
 /// Where the threads send their `Msg`s: the App's channel, and the event loop's wake-up pipe
@@ -407,6 +410,9 @@ impl App {
                         }
                     });
                 }
+                #[cfg(target_os = "linux")]
+                // Saved as each is applied.
+                Msg::Clone(reply) => self.on_clone(reply),
                 Msg::Removed(res) => {
                     toasts.push(match res {
                         Ok(done) => (Level::Info, done),
@@ -656,6 +662,16 @@ impl App {
     /// Creates the ticket's pending worktree in the background; its session waits for it. The
     /// tracker fetch for the branch name fills the tracker panel too.
     pub(super) fn create_worktree(&mut self, p: usize, i: usize) {
+        if self.projects[p].sandboxed || self.tickets[i].t.clone_id.is_some() {
+            #[cfg(target_os = "linux")]
+            return self.create_clone(p, i);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let pending = self.tickets[i].t.pending_worktree.get_or_insert_default();
+                pending.error = Some("sandboxed sessions run on Linux only".into());
+                return;
+            }
+        }
         let access = self.access(&self.tickets[i].t);
         let later = match access {
             Access::Reading => self.trackers.access_later(&self.config, &self.projects[p]),

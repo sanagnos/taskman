@@ -499,6 +499,7 @@ pub(crate) mod tests {
             closed_agents: vec![],
             worktrees: Default::default(),
             github_account: None,
+            sandboxed: false,
             extra: Default::default(),
         }
     }

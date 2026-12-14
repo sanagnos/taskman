@@ -181,6 +181,20 @@ impl App {
             self.tickets[i].drop_gh_answer();
             return;
         }
+        // Nor a sandboxed ticket's, until it can start sandboxed: never in its clone, nor its
+        // project's checkout, without the sandbox. Said once.
+        if self.sandboxed(&self.tickets[i].t) {
+            let tv = &mut self.tickets[i];
+            tv.woken = false;
+            tv.drop_gh_answer();
+            if !std::mem::replace(&mut tv.sandbox_said, true) {
+                let key = self.qualified(&self.tickets[i].t);
+                self.warn(format!(
+                    "{key}'s session can't start: sandboxed sessions can't start yet"
+                ));
+            }
+            return;
+        }
         // Nor at its CLI's usage limit, unless the user asked for this one (`ask_for`): every
         // start comes through here, so this is the one gate. Its pane says why, and Enter there
         // asks.

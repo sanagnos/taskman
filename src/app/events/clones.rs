@@ -1,0 +1,434 @@
+//! Sandboxed tickets' clones (`app/clones.rs`): made for a ticket, what closing it does to its
+//! record in each stage, what's done with each record at start, and what's refused meanwhile.
+
+use super::*;
+use crate::app::clones::{Change, Reply};
+use crate::clone::{Found, Record, Seen, Stage};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Adds project web, a sandboxed git repository of this test's at `name` with no tracker (so a
+/// ticket's branch is its key), outside the state folder, where no clone may go. Returns the
+/// project and the repository.
+fn web(app: &mut App, name: &str) -> (usize, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    // No one else may change a folder on the way to a clone (`clone::safe_path`), whatever the
+    // umask the scratch folder was made with.
+    let scratch = store::scratch::dir();
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let repo = scratch.join("src").join(name);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::set_permissions(scratch.join("src"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    sh(&repo, "git init -q -b main && git commit -q --allow-empty -m init && git tag good");
+    let web = serde_json::json!({ "name": "web", "repo": repo, "sandboxed": true });
+    app.projects.push(serde_json::from_value(web).unwrap());
+    (app.projects.len() - 1, repo)
+}
+
+/// Adds ticket ENG-5 to project `p`, its clone being made. Returns the ticket.
+fn add(app: &mut App, p: usize) -> usize {
+    let added = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, true);
+    assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
+    assert!(app.tickets[app.sel].creating, "no clone is being made");
+    app.sel
+}
+
+/// Puts a commit git's check of each object refuses on main: a clone's fetch fails. `git tag good`
+/// in `web` names the commit before it.
+fn refused_commit(repo: &Path) {
+    sh(
+        repo,
+        "c=$(printf 'tree %s\\nauthor t <t@e> 1 +99999999\\ncommitter t <t@e> 1 +0000\\n\\nx\\n' \
+         $(git rev-parse 'main^{tree}') | git hash-object -t commit --literally -w --stdin) && \
+         git update-ref refs/heads/main $c",
+    );
+}
+
+/// The next message the App's threads send, not yet applied.
+fn next(app: &mut App) -> Msg {
+    app.rx.recv_timeout(Duration::from_secs(30)).expect("no message from the App's threads")
+}
+
+/// Applies `msg`, as the event loop does.
+fn apply(app: &mut App, msg: Msg) {
+    app.tx.send(msg).unwrap();
+    app.drain_messages();
+}
+
+/// Applies the App's messages until a clone's worker asks for a change to be saved, and returns
+/// that request unanswered: the worker waits for it.
+fn held_save(app: &mut App) -> Msg {
+    loop {
+        match next(app) {
+            m @ Msg::Clone(Reply::Save { .. }) => return m,
+            m => apply(app, m),
+        }
+    }
+}
+
+/// Waits for ticket `i`'s clone to be made, or to fail. Returns its record.
+fn made(app: &mut App, i: usize) -> Record {
+    settle_until(app, |app| !app.tickets[i].creating);
+    let pending = app.tickets[i].t.pending_worktree.as_ref().and_then(|w| w.error.clone());
+    let id = app.tickets[i].t.clone_id.clone().unwrap_or_else(|| panic!("no clone: {pending:?}"));
+    record(app, &id).expect("no record").clone()
+}
+
+fn record<'a>(app: &'a App, id: &str) -> Option<&'a Record> {
+    app.clones.iter().find(|r| r.id == id)
+}
+
+/// The refs in `repo`, one a line.
+fn refs(repo: &Path) -> String {
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["for-each-ref", "--format=%(refname)"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).into()
+}
+
+/// Whether anything of record `r`'s is left in `repo`: its branch or its own refs.
+fn leaves_refs(repo: &Path, r: &Record) -> bool {
+    let refs = refs(repo);
+    refs.contains(&format!("refs/heads/{}\n", r.branch)) || refs.contains(&r.id)
+}
+
+/// A ticket of a sandboxed project's, its clone made, the repository at `name`: the App, the
+/// ticket, the repository and the record, Ready.
+fn ready(name: &str) -> (App, usize, PathBuf, Record) {
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, name);
+    let i = add(&mut app, p);
+    let r = made(&mut app, i);
+    assert_eq!(r.stage, Stage::Ready);
+    (app, i, repo, r)
+}
+
+/// Looks at each record as a start does (`recover_clones`), and waits until what's done with each
+/// is done, or it's left alone this run.
+fn recover(app: &mut App) {
+    app.recover_clones();
+    settle_until(app, |app| app.recovering.values().all(Option::is_some));
+}
+
+/// Sets record `id`'s stage, as an earlier run left it.
+fn stage(app: &mut App, id: &str, stage: Stage) {
+    app.clones.iter_mut().find(|r| r.id == id).unwrap().stage = stage;
+}
+
+/// A ticket of a sandboxed project's is made a clone of its own: its record is saved as Cloning,
+/// with where it starts and the ticket pointing at it, before anything is made; the folder's
+/// identity is saved before the repository is made in it; then it's Ready, and the ticket works
+/// there, on its branch. The state is written in format 2.
+#[test]
+fn a_sandboxed_ticket_works_in_a_clone_of_its_own() {
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web");
+    let i = add(&mut app, p);
+    let save = held_save(&mut app);
+    let s = saved();
+    let r = s.clones.first().expect("no record saved");
+    assert_eq!((r.stage, r.identity.is_some()), (Stage::Cloning, false));
+    assert!(r.start.is_some());
+    assert_eq!(s.tickets[i].clone_id.as_ref(), Some(&r.id));
+    assert!(r.path.is_dir() && leaves_refs(&repo, r), "the branch and folder come first");
+    apply(&mut app, save);
+    assert!(saved().clones[0].identity.is_some(), "the identity isn't saved");
+    let r = made(&mut app, i);
+    assert_eq!(r.stage, Stage::Ready);
+    let t = &app.tickets[i].t;
+    assert_eq!((&t.cwd, t.branch.as_ref()), (&r.path, Some(&r.branch)));
+    assert!(t.pending_worktree.is_none());
+    assert!(r.path.join(".git/config").is_file());
+    assert_eq!(saved().clones[0].stage, Stage::Ready);
+    let file = std::fs::read_to_string(store::state_dir().join("tickets.json")).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&file).unwrap();
+    assert_eq!(file["format"], 2);
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("ENG-5 works in its sandboxed clone"), "{said}");
+}
+
+/// A step that fails takes away what that attempt made, the folder and the branch with its refs:
+/// the record goes back to Reserved, with no identity or start, and the ticket says why. Enter
+/// tries again, with the same record and a fresh token.
+#[test]
+fn a_clone_that_fails_takes_away_what_it_made_and_enter_tries_again() {
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web");
+    refused_commit(&repo);
+    let i = add(&mut app, p);
+    let r = made(&mut app, i);
+    assert_eq!(r.stage, Stage::Reserved);
+    assert!(r.identity.is_none() && r.start.is_none());
+    assert!(!r.path.exists(), "the folder it made is still there");
+    assert!(!leaves_refs(&repo, &r), "{}", refs(&repo));
+    let pending = app.tickets[i].t.pending_worktree.as_ref().expect("no longer asked for");
+    let why = pending.error.as_deref().unwrap_or_default();
+    assert!(why.contains("git's check of each object"), "{why}");
+    assert_eq!(saved().clones[0].stage, Stage::Reserved);
+
+    sh(&repo, "git update-ref refs/heads/main good");
+    app.select(i);
+    app.on_key(key(KeyCode::Enter));
+    app.resume_worktrees();
+    assert!(app.tickets[i].creating, "Enter didn't try again");
+    let again = made(&mut app, i);
+    assert_eq!((again.stage, &again.id), (Stage::Ready, &r.id));
+    assert_ne!(again.token, r.token, "the same token");
+}
+
+/// A reply for another creation of the record is dropped: a change it asks for isn't saved and
+/// its worker is told to stop, and its result isn't applied. So is one for a creation whose
+/// ticket isn't making it any more.
+#[test]
+fn a_reply_for_another_creation_is_dropped() {
+    let mut app = offline(Saved::default());
+    let (p, _) = web(&mut app, "web");
+    let i = add(&mut app, p);
+    let save = held_save(&mut app);
+    let Msg::Clone(Reply::Save { n, record: id, .. }) = &save else { unreachable!() };
+    let (n, id) = (*n, id.clone());
+    let (ack, acked) = std::sync::mpsc::channel();
+    let start = Change::Start("0".repeat(40));
+    apply(&mut app, Msg::Clone(Reply::Save { n: n + 1, record: id.clone(), change: start, ack }));
+    assert!(!acked.recv().unwrap(), "another creation's worker was told to go on");
+    assert_ne!(saved().clones[0].start, Some("0".repeat(40)));
+    let built = Reply::Built { n: n + 1, record: id.clone(), res: Ok(None) };
+    apply(&mut app, Msg::Clone(built));
+    assert_eq!(record(&app, &id).unwrap().stage, Stage::Cloning);
+    assert!(app.tickets[i].creating);
+    let reserved =
+        Reply::Reserved { n: n + 1, id: (PathBuf::new(), "ENG-5".into()), made: Err("x".into()) };
+    apply(&mut app, Msg::Clone(reserved));
+    assert!(app.tickets[i].t.pending_worktree.as_ref().unwrap().error.is_none());
+    apply(&mut app, save);
+    assert_eq!(made(&mut app, i).stage, Stage::Ready);
+}
+
+/// Closing a ticket whose clone failed drops its record, in the same save.
+#[test]
+fn closing_drops_a_reserved_record() {
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web");
+    refused_commit(&repo);
+    let i = add(&mut app, p);
+    assert_eq!(made(&mut app, i).stage, Stage::Reserved);
+    app.close_at(i).unwrap();
+    let s = saved();
+    assert!(s.clones.is_empty() && s.tickets.is_empty());
+    assert!(app.clones.is_empty());
+}
+
+/// Closing a ticket while its clone is being made: the record is Abandoned, its worker stops at
+/// the next change it asks to have saved and takes away what it made, and the record is dropped.
+#[test]
+fn closing_while_its_clone_is_made_takes_it_away() {
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web");
+    let i = add(&mut app, p);
+    let save = held_save(&mut app);
+    let r = saved().clones[0].clone();
+    app.close_at(i).unwrap();
+    assert_eq!(saved().clones[0].stage, Stage::Abandoned);
+    apply(&mut app, save);
+    settle_until(&mut app, |app| app.clones.is_empty());
+    assert!(saved().clones.is_empty());
+    assert!(!r.path.exists(), "the folder it made is still there");
+    assert!(!leaves_refs(&repo, &r), "{}", refs(&repo));
+}
+
+/// Closing a ticket whose clone is made marks its record Closing, and leaves the folder.
+#[test]
+fn closing_a_made_clone_marks_it_closing() {
+    let (mut app, i, repo, r) = ready("web");
+    app.close_at(i).unwrap();
+    assert_eq!(saved().clones[0].stage, Stage::Closing);
+    assert!(r.path.join(".git").is_dir() && leaves_refs(&repo, &r));
+}
+
+/// At start, a made clone whose ticket is open is kept as it is; one whose ticket closed is
+/// marked Closing.
+#[test]
+fn at_start_a_made_clone_is_kept_or_marked_closing() {
+    let (mut app, i, _, r) = ready("web");
+    recover(&mut app);
+    assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Ready);
+    assert!(app.recovering.is_empty());
+    app.tickets.remove(i);
+    recover(&mut app);
+    assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Closing);
+    assert_eq!(saved().clones[0].stage, Stage::Closing);
+}
+
+/// At start, a clone that was being made, its folder ours: deleted with its branch, then made
+/// again for its ticket; or, its ticket closed meanwhile, deleted and the record dropped.
+#[test]
+fn at_start_a_clone_cut_short_is_deleted() {
+    let (mut app, _, repo, r) = ready("web");
+    stage(&mut app, &r.id, Stage::Cloning);
+    recover(&mut app);
+    let again = record(&app, &r.id).unwrap();
+    assert_eq!(again.stage, Stage::Reserved);
+    assert!(again.identity.is_none() && again.start.is_none());
+    assert!(!r.path.exists() && !leaves_refs(&repo, &r), "{}", refs(&repo));
+    assert_eq!(saved().clones[0].stage, Stage::Reserved);
+
+    let (mut app, _, repo, r) = ready("web2");
+    stage(&mut app, &r.id, Stage::Abandoned);
+    recover(&mut app);
+    assert!(app.clones.is_empty() && saved().clones.is_empty());
+    assert!(!r.path.exists() && !leaves_refs(&repo, &r), "{}", refs(&repo));
+}
+
+/// At start, a clone that was being made with no identity saved: only what's empty is taken
+/// away, so a folder with work in it is left, and its ticket says why.
+#[test]
+fn at_start_a_clone_with_no_identity_is_only_tidied() {
+    let (mut app, i, _, r) = ready("web");
+    stage(&mut app, &r.id, Stage::Cloning);
+    app.clones[0].identity = None;
+    recover(&mut app);
+    assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Reserved);
+    assert!(r.path.join(".git").is_dir(), "a folder that wasn't empty went");
+    let pending = app.tickets[i].t.pending_worktree.as_ref().expect("not asked for again");
+    assert!(pending.error.is_some(), "it doesn't say why");
+}
+
+/// At start, a clone that was being made whose folder isn't there: made again; or, its ticket
+/// closed, its branch undone and the record dropped.
+#[test]
+fn at_start_a_clone_with_no_folder_is_made_again_or_dropped() {
+    let (mut app, i, _, r) = ready("web");
+    stage(&mut app, &r.id, Stage::Cloning);
+    std::fs::remove_dir_all(&r.path).unwrap();
+    recover(&mut app);
+    assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Reserved);
+    let pending = app.tickets[i].t.pending_worktree.as_ref().expect("not asked for again");
+    assert!(pending.error.is_none(), "{:?}", pending.error);
+
+    let (mut app, i, repo, r) = ready("web2");
+    stage(&mut app, &r.id, Stage::Reserved);
+    std::fs::remove_dir_all(&r.path).unwrap();
+    app.tickets.remove(i);
+    recover(&mut app);
+    assert!(app.clones.is_empty() && saved().clones.is_empty());
+    assert!(!leaves_refs(&repo, &r), "{}", refs(&repo));
+}
+
+/// At start, a clone cut short at its removal name is deleted there and its record dropped; one
+/// still at its path is kept and closed off.
+#[test]
+fn at_start_a_closing_clone_is_removed_or_kept() {
+    let (mut app, i, _, r) = ready("web");
+    app.tickets.remove(i);
+    stage(&mut app, &r.id, Stage::Closing);
+    let removing = r.path.parent().unwrap().join(r.removing_name());
+    std::fs::rename(&r.path, &removing).unwrap();
+    recover(&mut app);
+    assert!(app.clones.is_empty() && saved().clones.is_empty());
+    assert!(!removing.exists() && !r.path.exists());
+
+    let (mut app, i, _, r) = ready("web2");
+    app.tickets.remove(i);
+    stage(&mut app, &r.id, Stage::Closing);
+    recover(&mut app);
+    let kept = record(&app, &r.id).unwrap();
+    assert!(kept.stage == Stage::Kept && kept.sealed, "{kept:?}");
+    assert_eq!(saved().clones[0].stage, Stage::Kept);
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::symlink_metadata(&r.path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0, "not closed off");
+}
+
+/// At start, a folder at an abandoned clone's path that isn't the one taskman made is left as it
+/// is, and so is the record, with a word.
+#[test]
+fn at_start_a_folder_that_isnt_ours_is_left() {
+    let (mut app, i, _, r) = ready("web");
+    app.tickets.remove(i);
+    stage(&mut app, &r.id, Stage::Abandoned);
+    std::fs::remove_dir_all(&r.path).unwrap();
+    std::fs::create_dir(&r.path).unwrap();
+    std::fs::write(r.path.join("mine"), "mine").unwrap();
+    recover(&mut app);
+    assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Abandoned);
+    assert!(app.recovering.is_empty());
+    assert!(r.path.join("mine").exists());
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("can't tell is its own"), "{said}");
+}
+
+/// Until its record is looked at, and while it's left alone this run (its folder couldn't be
+/// looked at), a ticket's clone isn't made and the ticket doesn't close.
+#[test]
+fn a_record_not_yet_recovered_holds_its_ticket() {
+    let (mut app, i, _, r) = ready("web");
+    stage(&mut app, &r.id, Stage::Reserved);
+    app.tickets[i].t.pending_worktree = Some(Default::default());
+    app.recovering.insert(r.id.clone(), None);
+    let Err(crate::close::Outcome::Unsaved(why)) = app.close_at(i) else { panic!("closed") };
+    assert!(why.contains("still being looked at"), "{why}");
+    app.create_worktree(app.project_of(&app.tickets[i].t).unwrap(), i);
+    assert!(!app.tickets[i].creating, "its clone is being made");
+
+    stage(&mut app, &r.id, Stage::Cloning);
+    let unknown = Found::Unknown("its drive isn't mounted".into());
+    let seen = Seen { at_path: unknown.clone(), removing: unknown };
+    apply(&mut app, Msg::Clone(Reply::Seen { record: r.id.clone(), seen }));
+    let Err(crate::close::Outcome::Unsaved(why)) = app.close_at(i) else { panic!("closed") };
+    assert!(why.contains("left alone this run: its drive isn't mounted"), "{why}");
+    assert_eq!(app.clones.len(), 1);
+}
+
+/// A ticket of a sandboxed project's, or one with a clone, doesn't start a session, sandboxed or
+/// not, until sandboxed sessions can start: said once. Nor is `ctrl+a M` for one.
+#[test]
+fn a_sandboxed_ticket_starts_no_session() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    app.projects[0].sandboxed = true;
+    reaped(&mut app);
+    // Held by `taskman resume` here, so a start that's tried shows as running elsewhere, and no
+    // CLI starts in the test.
+    let outside = held_outside("ENG-52");
+    app.select(index(&app, "ENG-52"));
+    app.tickets[app.sel].status.state = AgentState::NotStarted;
+    for _ in 0..3 {
+        app.ensure_selected_session();
+    }
+    let tv = &app.tickets[app.sel];
+    assert!(tv.away.is_none() && tv.session.is_none(), "a start was tried");
+    let said = "ENG-52's session can't start: sandboxed sessions can't start yet";
+    let times = app.toast_log.iter().filter(|l| l.msg.contains(said)).count();
+    let log: Vec<&str> = app.toast_log.iter().map(|l| l.msg.as_str()).collect();
+    assert_eq!(times, 1, "{log:?}");
+    drop(outside);
+
+    let i = index(&app, "ENG-70");
+    app.select(i);
+    app.tickets[i].t.pending_worktree =
+        Some(store::PendingWorktree { error: Some("git failed".into()), ..Default::default() });
+    prefix(&mut app, KeyCode::Char('M'));
+    assert!(app.tickets[i].t.pending_worktree.is_some(), "it runs in the main checkout");
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("M isn't for a sandboxed ticket"), "{said}");
+}
+
+/// A sandboxed ticket's clone never goes inside the main checkout: with the project's Folder set
+/// to Inside, it isn't made, and the ticket says why.
+#[test]
+fn a_clone_never_goes_inside_the_main_checkout() {
+    let mut app = acme_app();
+    app.projects[0].sandboxed = true;
+    app.projects[0].worktrees.inside = true;
+    let i = index(&app, "ENG-70");
+    app.tickets[i].t.pending_worktree = Some(Default::default());
+    app.create_worktree(0, i);
+    assert!(!app.tickets[i].creating && app.clones.is_empty());
+    let pending = app.tickets[i].t.pending_worktree.as_ref().unwrap();
+    let why = pending.error.as_deref().unwrap_or_default();
+    assert!(why.contains("can't go inside the main checkout"), "{why}");
+}

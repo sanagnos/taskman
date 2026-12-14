@@ -3,6 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+/// Every folder a sandboxed session can write, as written and resolved (the write list): each
+/// clone's folder, which no program of taskman's is found in (`jail::Programs::find_apart`).
+pub fn writable(records: &[crate::clone::Record]) -> Vec<PathBuf> {
+    records.iter().flat_map(|r| [r.path.clone(), r.real.clone()]).collect()
+}
+
 /// The folders Windows drives are mounted on, under WSL: the folder they go under (`[automount]
 /// root` in `/etc/wsl.conf`, `/mnt` by default), and each drive mounted anywhere else, as with
 /// `root = /` (`/c`, `/d`) or a drive in `/etc/fstab`, as `/proc/self/mountinfo` lists them

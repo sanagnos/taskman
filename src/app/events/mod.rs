@@ -16,6 +16,8 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 
 mod accounts;
 mod add_form;
+#[cfg(target_os = "linux")]
+mod clones;
 mod feed;
 mod find;
 mod fork;

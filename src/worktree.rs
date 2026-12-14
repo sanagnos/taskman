@@ -292,7 +292,6 @@ pub struct Starting {
 
 /// Where a clone's `branch` starts (`Starting`): what `create` would check out, as a commit, made
 /// nowhere. Slow: it fetches.
-#[cfg_attr(not(test), expect(dead_code, reason = "the clone worker in the next commit uses it"))]
 pub fn starting_commit(repo: &Path, branch: &str, base: Option<&str>) -> Result<Starting, String> {
     if !ok(&git(repo, &["check-ref-format", "--branch", branch])) {
         return Err(format!(
