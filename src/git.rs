@@ -276,12 +276,16 @@ fn trimmed_in(file: &Path, prefix: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())))
 }
 
-/// The path `bytes`, a pointer file's whole content, names after `prefix`, read as git reads it:
-/// the whole file, with one `\n` or `\r\n` taken off its end, and nothing else, so a space or tab
-/// at the end of the path is part of it, as it is to git. What git would read otherwise is refused
-/// (None): another line, a carriage return or a NUL in the path, or no path at all.
+/// The path `bytes`, a pointer file's whole content, names after `prefix`, read as git reads a
+/// `.git` file or a `commondir` (`read_gitfile_gently`, `get_common_dir_noenv`): the whole file,
+/// with every `\n` and `\r` taken off its end, and nothing else, so a space or tab at the end of
+/// the path is part of it, as it is to git. What git would read otherwise is refused (None): a
+/// line end, or a NUL, inside the path, or no path at all.
 fn pointer<'a>(bytes: &'a [u8], prefix: &str) -> Option<&'a [u8]> {
-    let body = (bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n"))).unwrap_or(bytes);
+    let mut body = bytes;
+    while let [rest @ .., b'\n' | b'\r'] = body {
+        body = rest;
+    }
     let path = body.strip_prefix(prefix.as_bytes())?;
     let odd = path.iter().any(|b| matches!(b, b'\n' | b'\r' | 0));
     (!odd && !path.is_empty()).then_some(path)
@@ -585,10 +589,10 @@ mod tests {
     use proptest::prelude::*;
     use std::cell::Cell;
 
-    /// A pointer is read only as git writes one: the path, then at most one line end. Anything git
+    /// A pointer is read as git reads one: the path, then any line ends, which go. Anything git
     /// would read as another path than a trimming reader would names nothing.
     #[test]
-    fn reads_pointers_as_git_writes_them() {
+    fn reads_pointers_as_git_reads_them() {
         let read = |b: &[u8]| pointer(b, "gitdir: ").map(<[u8]>::to_vec);
         for ok in [&b"gitdir: /a b\n"[..], b"gitdir: /a b\r\n", b"gitdir: /a b"] {
             assert_eq!(read(ok).as_deref(), Some(&b"/a b"[..]), "{ok:?}");
@@ -596,11 +600,16 @@ mod tests {
         // Kept, as git keeps them.
         assert_eq!(read(b"gitdir: /a \n").as_deref(), Some(&b"/a "[..]));
         assert_eq!(read(b"gitdir: /a\t").as_deref(), Some(&b"/a\t"[..]));
+        // Every line end at the end goes, as git takes them all off.
+        for ended in [&b"gitdir: /a\n\n"[..], b"gitdir: /a\r", b"gitdir: /a\r\n\r\n", b"gitdir: /a"]
+        {
+            assert_eq!(read(ended).as_deref(), Some(&b"/a"[..]), "{ended:?}");
+        }
         for odd in [
             &b"gitdir: /a\nX"[..],
-            b"gitdir: /a\n\n",
-            b"gitdir: /a\r",
+            b"gitdir: /a\rb\n",
             b"gitdir: /a\0b\n",
+            b"gitdir: \n\n",
             b"gitdir: \n",
             b"gitdir:/a\n",
             b"",
@@ -649,20 +658,27 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
-        /// Whatever a pointer holds, what's read is exactly what git would read: written back
-        /// with a line end, it reads the same, and it holds nothing git would treat otherwise.
+        /// Whatever a pointer holds, it's read exactly when git reads it as one path, and as git
+        /// reads it: git strips every line end at the end, and nothing else. Refused, it's one git
+        /// would read otherwise, or not at all. Line ends and NULs weighted in, as they're what
+        /// it turns on.
         #[test]
-        fn a_pointer_reads_as_git_reads_it(bytes in proptest::collection::vec(any::<u8>(), 0..24)) {
-            if let Some(path) = pointer(&bytes, "") {
-                prop_assert!(!path.is_empty());
-                prop_assert!(!path.iter().any(|b| matches!(b, b'\n' | b'\r' | 0)));
-                // git strips every line end at the end; nothing else is stripped.
-                let mut git = bytes.as_slice();
-                while let [rest @ .., b'\n' | b'\r'] = git {
-                    git = rest;
-                }
-                prop_assert_eq!(path, git);
+        fn a_pointer_reads_as_git_reads_it(
+            bytes in proptest::collection::vec(
+                prop_oneof![Just(b'\n'), Just(b'\r'), Just(0u8), Just(b' '), any::<u8>()],
+                0..24,
+            ),
+            prefixed in any::<bool>(),
+        ) {
+            let bytes = if prefixed { [b"gitdir: ".as_slice(), &bytes].concat() } else { bytes };
+            let mut git = bytes.as_slice();
+            while let [rest @ .., b'\n' | b'\r'] = git {
+                git = rest;
             }
+            let one_path = git.strip_prefix(b"gitdir: ").filter(|p| {
+                !p.is_empty() && !p.iter().any(|b| matches!(b, b'\n' | b'\r' | 0))
+            });
+            prop_assert_eq!(pointer(&bytes, "gitdir: "), one_path);
         }
     }
 
@@ -729,11 +745,16 @@ mod tests {
             "git init -q -b main plain && git -C plain {ID} commit -q --allow-empty -m one && \
              git init -q -b main --separate-git-dir=\"$PWD/apart.git\" apart && \
              git -C apart {ID} commit -q --allow-empty -m one && \
+             git init -q -b main --separate-git-dir=\"$PWD/ended.git\" ended && \
+             git -C ended {ID} commit -q --allow-empty -m one && \
+             printf 'gitdir: %s\\r\\n\\n' \"$PWD/ended.git\" > ended/.git && \
              git -C plain worktree add -q -b side \"$PWD/linked\" && \
              git clone -q --bare plain bare.git"
         );
         sh(&root, &script);
-        for (name, branch) in [("plain", "main"), ("apart", "main"), ("linked", "side")] {
+        // `ended`'s `.git` file ends in more than one line end, which git reads as it does one.
+        let ended = ("ended", "main");
+        for (name, branch) in [("plain", "main"), ("apart", "main"), ended, ("linked", "side")] {
             let repo = root.join(name);
             assert_eq!(out(run(&repo, &BRANCH, LIMIT)), branch, "{name}");
             assert_eq!(out(run(&repo, &["status", "--porcelain"], LIMIT)), "", "{name}");
