@@ -1093,6 +1093,19 @@ impl GitDir {
         Ok(GitDir { fd: git, root: root_id })
     }
 
+    /// Whether `name` is there in the folder, whatever it is, a link not followed; one that
+    /// can't be looked at (a folder of mode 000 on the way) counts as there.
+    pub fn holds(&self, name: &str) -> bool {
+        let Ok(c) = std::ffi::CString::new(name) else { return true };
+        // SAFETY: an all-zero `stat` is a valid value for fstatat to fill in.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `c` is NUL-terminated and `st` a `stat` of our own; both outlive the call.
+        let r = unsafe {
+            libc::fstatat(self.fd.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+        };
+        r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
+    }
+
     /// A bare repository of taskman's own at `path`, opened as `open` opens a `.git`.
     fn open_bare(path: &Path) -> std::io::Result<GitDir> {
         let (fd, root) = open_folder(None, path.as_os_str())?;

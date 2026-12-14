@@ -39,7 +39,8 @@ const SANDBOX_MOUNTS: [&str; 12] = [
 
 /// git in the user's repository at `repo`, as a host command, for every ref taskman reads or
 /// changes there for a clone: none of the repository's hooks, no configuration of the user's or
-/// the system's (where a trace target would open a file or socket git hands its children), and
+/// the system's (where a trace target would open a file or socket git hands its children), no
+/// lazy fetch, and
 /// its git folders named outright, resolved and apart from every clone (`git::project_folders`),
 /// so git finds no repository of its own.
 pub(super) fn user_git(host: &Host, repo: &Path) -> Result<Command, String> {
@@ -47,6 +48,8 @@ pub(super) fn user_git(host: &Host, repo: &Path) -> Result<Command, String> {
     let mut cmd = host.own_git();
     cmd.arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null"]);
     cmd.env("GIT_DIR", &folders.git_dir).env("GIT_COMMON_DIR", &folders.common);
+    // An object it doesn't have is never fetched from a promisor remote (`fetch::lazy_fetch_off`).
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
     Ok(cmd)
 }
 

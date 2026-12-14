@@ -534,18 +534,23 @@ impl App {
         for record in self.clones.clone() {
             self.look_at(record, true);
         }
-        // What fetches stopped part-way left in each repository (`fetch::sweep`).
-        let mut repos: Vec<PathBuf> = self.clones.iter().map(|r| r.owner.repo.clone()).collect();
-        repos.sort();
-        repos.dedup();
+        // What fetches of this state's records stopped part-way left in each repository
+        // (`fetch::sweep`).
+        let mut repos: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        for r in &self.clones {
+            match repos.iter_mut().find(|(repo, _)| *repo == r.owner.repo) {
+                Some((_, ids)) => ids.push(r.id.clone()),
+                None => repos.push((r.owner.repo.clone(), vec![r.id.clone()])),
+            }
+        }
         let writable = crate::sandbox::WriteList::new(&self.clones);
         let report = self.reporter();
         if !repos.is_empty() {
             std::thread::spawn(move || {
                 let _ = report.caught(|| {
                     let Ok(host) = Host::here(&writable.look()) else { return };
-                    for repo in &repos {
-                        clone::fetch::sweep(&host, repo);
+                    for (repo, ids) in &repos {
+                        clone::fetch::sweep(&host, repo, ids);
                     }
                 });
             });
@@ -554,14 +559,16 @@ impl App {
 
     /// Fetches ticket `i`'s branch from its clone on a worker, as a refresh asks (`clone::fetch`):
     /// only a clone that's ready and not being recovered, and one fetch of it at a time.
-    pub(in crate::app) fn fetch_clone(&mut self, i: usize) {
-        let Some(id) = self.tickets.get(i).and_then(|tv| tv.t.clone_id.clone()) else { return };
-        let Some(r) = self.record(&id) else { return };
+    pub(in crate::app) fn fetch_clone(&mut self, i: usize) -> bool {
+        let Some(id) = self.tickets.get(i).and_then(|tv| tv.t.clone_id.clone()) else {
+            return false;
+        };
+        let Some(r) = self.record(&id) else { return false };
         if self.clones[r].stage != Stage::Ready || self.recovering.contains_key(&id) {
-            return;
+            return false;
         }
         if !self.fetching.insert(id.clone()) {
-            return;
+            return false;
         }
         let record = self.clones[r].clone();
         let writable = crate::sandbox::WriteList::new(&self.clones);
@@ -576,6 +583,7 @@ impl App {
                 .and_then(|r| r);
             let _ = tx.send(Msg::Clone(Reply::Fetched { record: record.id, res }));
         });
+        true
     }
 
     /// A refresh's fetch of record `id` answered: its note goes where a turn's end puts it

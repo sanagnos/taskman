@@ -510,8 +510,10 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
 }
 
 /// How long after a sandboxed session's turn-end hook starts its fetch must be over by: within
-/// the 5 s Claude Code gives the hook, with time to start it and to end.
-const TURN_FETCH_BY: Duration = Duration::from_millis(4300);
+/// the 5 s Claude Code gives the hook, with time to start it, to set the record's `import` ref
+/// (`fetch::IMPORT_GRACE` past this), for a git that won't stop to be ended (`proc::STOP_GRACE`)
+/// and to end.
+const TURN_FETCH_BY: Duration = Duration::from_millis(3800);
 
 /// The note beside a sandboxed session's status file `status` that says its branch wasn't brought
 /// in at its last turn's end, or didn't follow: its first line `not fetched` or `kept`, the rest
@@ -524,10 +526,15 @@ pub fn fetched_path(status: &Path) -> PathBuf {
 /// across, and why; or clears it when the branch was brought in and followed.
 pub fn write_fetched(status: &Path, note: Option<(bool, &str)>) {
     let path = fetched_path(status);
+    // Whole or not at all: the TUI may read it as it's written.
     let _ = match note {
-        None => std::fs::remove_file(&path),
-        Some((true, why)) => std::fs::write(&path, format!("not fetched\n{why}\n")),
-        Some((false, why)) => std::fs::write(&path, format!("kept\n{why}\n")),
+        None => std::fs::remove_file(&path).map_err(anyhow::Error::from),
+        Some((true, why)) => {
+            crate::store::write_unsynced(&path, format!("not fetched\n{why}\n").as_bytes())
+        }
+        Some((false, why)) => {
+            crate::store::write_unsynced(&path, format!("kept\n{why}\n").as_bytes())
+        }
     };
 }
 
@@ -1221,6 +1228,48 @@ mod tests {
         fetch_turn(&state, &other, &status, until());
         let note = std::fs::read_to_string(fetched_path(&status)).unwrap();
         assert!(note.contains("record is gone"), "{note}");
+    }
+
+    /// A turn's end whose fetch takes all its time still ends within Claude Code's 5 s: the
+    /// `import` ref is set in a little more, the branch left for the next fetch, which the note
+    /// says. Timed with a short deadline; that the hook's own adds up is checked from the
+    /// constants.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_late_fetch_still_ends_in_the_hooks_time() {
+        use crate::clone::fetch::IMPORT_GRACE;
+        use crate::clone::fetch::tests::{LATE, ready, rev};
+        let Some((host, repo, r, work)) = ready("hook-late") else { return };
+        let state = crate::store::scratch::dir().join("hook-late-state");
+        std::fs::create_dir_all(&state).unwrap();
+        let saved = json!({ "format": crate::store::TICKETS_FORMAT, "clones": [r] });
+        std::fs::write(state.join("tickets.json"), saved.to_string()).unwrap();
+        let status = state.join("ENG-52.json");
+        let told = Told {
+            status: status.clone(),
+            record: Some(r.id.clone()),
+            git: Some(host.programs.git.clone()),
+            bwrap: Some(host.programs.bwrap.clone()),
+            ..Told::default()
+        };
+        // The jail checked first, as a real hook's start has long since.
+        assert!(crate::jail::missing(&host).is_none());
+        let by = Duration::from_millis(1500);
+        LATE.set(true);
+        let began = Instant::now();
+        fetch_turn(&state, &told, &status, began + by);
+        let took = began.elapsed();
+        LATE.set(false);
+        let grace = crate::proc::STOP_GRACE;
+        assert!(took < by + IMPORT_GRACE + grace + Duration::from_millis(200), "{took:?}");
+        let note = std::fs::read_to_string(fetched_path(&status)).unwrap();
+        assert!(note.ends_with("eng-52 follows at the next fetch\n"), "{note}");
+        assert_eq!(rev(&host, &repo, &r.reference("import")), Some(work));
+        assert_eq!(rev(&host, &repo, "refs/heads/eng-52"), r.start);
+        // A fetch that ends at its deadline, its `import` then set and a git that won't stop
+        // ended, all before the 5 s with time to start and end.
+        let whole = TURN_FETCH_BY + IMPORT_GRACE + grace * 2 + Duration::from_millis(300);
+        assert!(whole <= Duration::from_secs(5), "{whole:?}");
     }
 
     /// A note of a fetch that didn't bring the branch in, or that it didn't follow, reads back as

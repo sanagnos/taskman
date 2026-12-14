@@ -527,8 +527,9 @@ const CLAUDE_LIMIT: Duration = Duration::from_secs(5);
 /// 0.3 s for reaping the last call, writing the turn's line and ending (the stubs start inside the
 /// calls' limits, or before the first's mark): from its first git's start to its own end the hook
 /// must fit in this. Timed from there because what comes before, starting a debug binary on a
-/// busy machine, is no part of what's tested, and a release binary starts in a fraction of it. That the whole hook fits in Codex's 3 s rests on the unit test of the hook's
-/// limits (`hook::tests`); here the whole run is held to Claude Code's.
+/// busy machine, is no part of what's tested, and a release binary starts in a fraction of it.
+/// That the whole hook fits in Codex's 3 s rests on the unit test of the hook's limits
+/// (`hook::tests`); here the whole run is held to Claude Code's.
 const GIT_BUDGET: Duration = Duration::from_millis(2300 + 300);
 
 /// The Stop hook with a git that hangs as `body` says: its turn's log, how long the whole hook

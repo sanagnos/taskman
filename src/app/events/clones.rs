@@ -978,9 +978,20 @@ fn sandboxed_eng_52() -> (App, usize) {
     let i = index(&app, "ENG-52");
     let mut r = crate::clone::tests::record(Stage::Ready);
     r.owner.repo = app.tickets[i].t.repo.clone();
+    // Never made: a path in the test's own folder.
+    r.path = store::state_dir().join("clones-of-tests/ENG-52");
+    r.real = r.path.clone();
     app.tickets[i].t.clone_id = Some(r.id.clone());
     app.clones.push(r);
     (app, i)
+}
+
+/// Gives the fetch note beside `status` a time of its own, `n` seconds from now, as a later write
+/// gets on any file system, however coarse its times.
+fn written_at(status: &Path, n: u64) {
+    let note = std::fs::File::options().write(true).open(crate::hook::fetched_path(status));
+    let at = std::time::SystemTime::now() + Duration::from_secs(n);
+    note.unwrap().set_modified(at).unwrap();
 }
 
 /// A sandboxed session's turn's end leaves a note when its branch wasn't fetched, or didn't
@@ -1000,16 +1011,16 @@ fn a_note_that_a_branch_was_not_fetched_shows_once_and_clears() {
     app.toast = None;
     app.poll_status();
     assert_eq!(toast(&app), None);
-    std::thread::sleep(Duration::from_millis(20));
     crate::hook::write_fetched(&status, Some((true, "taskman's jail doesn't run (bwrap)")));
+    written_at(&status, 1);
     app.poll_status();
     assert_eq!(toast(&app), None);
     // Kept, which says so differently.
-    std::thread::sleep(Duration::from_millis(20));
     crate::hook::write_fetched(
         &status,
         Some((false, "its commits are at refs/x, as eng-52 moved")),
     );
+    written_at(&status, 2);
     app.poll_status();
     assert_eq!(toast(&app), Some("ENG-52: its commits are at refs/x, as eng-52 moved"));
     crate::hook::write_fetched(&status, None);
@@ -1032,22 +1043,18 @@ fn a_refreshs_fetch_says_what_came_across() {
     app.select(i);
     // A refresh fetches on a worker (`refresh_selected`), whose answer is said: here, that its
     // clone isn't there.
-    app.fetch_clone(i);
+    assert!(app.fetch_clone(i));
     assert!(app.fetching.contains(&id));
     settle_until(&mut app, |app| app.fetching.is_empty());
     let said = toast(&app).unwrap_or_default();
     assert!(said.starts_with("ENG-52's branch wasn't fetched: "), "{said}");
     // While one runs, another refresh starts none.
     app.fetching.insert(id.clone());
-    app.fetch_clone(i);
-    assert!(app.rx.recv_timeout(Duration::from_secs(2)).is_err(), "a second fetch started");
-    let res = Err("its clone at /work/clones/ENG-52 is gone".to_string());
+    assert!(!app.fetch_clone(i), "a second fetch started");
+    let res = Err("its clone is gone".to_string());
     app.on_clone(Reply::Fetched { record: id.clone(), res });
     assert!(app.fetching.is_empty());
-    assert_eq!(
-        toast(&app),
-        Some("ENG-52's branch wasn't fetched: its clone at /work/clones/ENG-52 is gone")
-    );
+    assert_eq!(toast(&app), Some("ENG-52's branch wasn't fetched: its clone is gone"));
     app.toast = None;
     app.poll_status();
     assert_eq!(toast(&app), None, "said twice");

@@ -21,6 +21,16 @@ pub const FETCH_LIMIT: Duration = Duration::from_secs(120);
 const MAX_OBJECTS: u64 = if cfg!(test) { 1 << 20 } else { 2 << 30 };
 const MAX_TIMES_OWN: u64 = 10;
 
+/// The most memory the fetch's git, and what it runs, may take (`RLIMIT_AS`): index-pack sizes
+/// each delta by what its header says, which the clone wrote.
+const MAX_MEMORY: u64 = 4 << 30;
+
+/// How long past its fetch's time the record's `import` ref may take to be set, and the least
+/// time left the branch's following (`follow`) starts with: a turn's end's hook must end within
+/// Claude Code's 5 s.
+pub(crate) const IMPORT_GRACE: Duration = Duration::from_millis(300);
+const FOLLOW_FLOOR: Duration = Duration::from_millis(300);
+
 /// What git is told the clone's path is: its jail serves the clone whatever path it's given
 /// (`jail::upload_pack`), so this is only for git to have one.
 const CLONE_URL: &str = "/taskman/clone";
@@ -33,8 +43,9 @@ const INCOMING: &str = "taskman-incoming-";
 /// the clone's configuration names: only the local protocol the clone is read by, no bundle or
 /// packfile URIs; protocol v2, which serves a commit asked for by its id. And no automatic gc,
 /// maintenance or commit-graph: each fetch adds a pack, and a repack of the whole repository
-/// would run inside the fetch, past a turn's end's time, while the objects aren't in yet.
-const QUIET: [&str; 18] = [
+/// would run inside the fetch, past a turn's end's time, while the objects aren't in yet. One
+/// thread for index-pack, and a bound on the user's packs mapped at once, within `MAX_MEMORY`.
+const QUIET: [&str; 22] = [
     "-c",
     "protocol.allow=never",
     "-c",
@@ -53,6 +64,10 @@ const QUIET: [&str; 18] = [
     "fetch.writeCommitGraph=false",
     "-c",
     "core.hooksPath=/dev/null",
+    "-c",
+    "pack.threads=1",
+    "-c",
+    "core.packedGitLimit=1g",
 ];
 
 /// Why a fetch is made, which decides what it may take the time to do.
@@ -90,11 +105,35 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
     let until = Instant::now() + limit;
     let left = || until.saturating_duration_since(Instant::now());
     let repo = &record.owner.repo;
-    let _lock = Lock::take(host, &record.id, until)?;
+    // A turn's end doesn't wait: a refresh's fetch can take minutes.
+    let _lock = match why {
+        Why::Turn => Lock::try_take(host, &record.id)
+            .ok_or("another fetch of its branch is running; it fetches again later")?,
+        _ => Lock::take(host, &record.id, until)?,
+    };
+    let folders = crate::git::project_folders(repo).map_err(|e| e.to_string())?;
+    let objects = folders.common.join("objects");
+    // What a fetch of this record's that was stopped part-way left (a hook Claude Code ended):
+    // the lock says none is running.
+    clear_quarantines(&objects, &record.id);
     let git_dir = clone_git_dir(record)?;
+    // A shallow clone's server says which of its commits have no parents here, which git takes
+    // without checking what they lead to; and objects in another folder of its own `.git` aren't
+    // counted below. The connectivity check after the fetch is what holds, whatever's put here
+    // meanwhile.
+    for (name, what) in [
+        ("shallow", "is shallow"),
+        ("objects/info/alternates", "takes objects from another folder"),
+        ("objects/info/http-alternates", "takes objects from another folder"),
+    ] {
+        if git_dir.holds(name) {
+            return Err(format!("its clone {what} (.git/{name}), so its branch isn't fetched"));
+        }
+    }
     if let Some(missing) = jail::missing_within(host, left()) {
         return Err(format!("taskman's jail doesn't run ({missing}), so its branch isn't fetched"));
     }
+    lazy_fetch_off(host, repo, left())?;
     let counted = host.state.join("clones").join(format!("{}.bytes", record.id));
     let so_far = std::fs::read_to_string(&counted)
         .ok()
@@ -108,20 +147,24 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
             MAX_OBJECTS >> 20
         ));
     }
-    let folders = crate::git::project_folders(repo).map_err(|e| e.to_string())?;
-    let objects = folders.common.join("objects");
+    // What this fetch may bring: what's left of the ticket's, or for the last one as much as the
+    // clone may take.
+    let mut most = MAX_OBJECTS - so_far.min(MAX_OBJECTS);
     if why != Why::Turn {
         let theirs = objects_in_clone(host, &git_dir, left())?;
         let mut own = user_git(host, repo)?;
         own.args(["count-objects", "-v"]);
         let own = ran(&mut own, None, left()).ok().and_then(|o| count(&o.stdout)).unwrap_or(0);
-        let most = MAX_OBJECTS.max(own.saturating_mul(MAX_TIMES_OWN));
-        if theirs > most {
+        let clone_most = MAX_OBJECTS.max(own.saturating_mul(MAX_TIMES_OWN));
+        if theirs > clone_most {
             return Err(format!(
                 "its clone's objects take {} MiB, over the {} MiB taskman fetches",
                 theirs >> 20,
-                most >> 20
+                clone_most >> 20
             ));
+        }
+        if why == Why::Closing {
+            most = clone_most;
         }
     }
     let wanted = format!("refs/heads/{}", record.branch);
@@ -152,6 +195,17 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
         let serving = jail::upload_pack(host, &git_dir)?;
         let mut cmd = user_git(host, repo)?;
         let (into, home, wanted) = (&incoming, &objects, &commit);
+        let over = || match why {
+            Why::Closing => {
+                format!("the fetch would bring more than the {} MiB its clone may", most >> 20)
+            }
+            _ => format!(
+                "the fetch would bring more than the {} MiB left of the {} MiB taskman fetches \
+                 for a ticket; closing it fetches it once more",
+                most >> 20,
+                MAX_OBJECTS >> 20
+            ),
+        };
         let got = serving
             .run(left(), move |words| {
                 // Checked as each object comes. Both unpack limits, as `fetch.unpackLimit`
@@ -162,44 +216,188 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
                 cmd.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
                 cmd.arg("--no-write-fetch-head").arg(upload_pack_arg(words)).arg(CLONE_URL);
                 cmd.arg(wanted);
-                cmd.env("GIT_OBJECT_DIRECTORY", into);
-                cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", home);
-                cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+                quarantined(&mut cmd, into, home);
+                limited(&mut cmd, most);
                 cmd
             })
             .map_err(|e| failed("fetch", &e))?;
+        let brought = size(&incoming);
         if !got.status.success() {
+            // Stopped at the file size it may write (`limited`): its pack is as big as that.
+            if brought >= most {
+                return Err(over());
+            }
             return Err(format!("git fetch failed: {}", said(&got)));
         }
-        let brought = size(&incoming);
-        if why != Why::Closing && so_far.saturating_add(brought) > MAX_OBJECTS {
-            return Err(format!(
-                "the fetch would bring {} MiB, past the {} MiB taskman fetches for a ticket; \
-                 closing it fetches it once more",
-                brought >> 20,
-                MAX_OBJECTS >> 20
-            ));
+        if brought > most {
+            return Err(over());
         }
+        whole(host, repo, &commit, &incoming, &objects, left())?;
         move_in(&incoming, &objects)?;
+        #[cfg(test)]
+        if tests::LATE.get() {
+            std::thread::sleep(left());
+        }
         Ok(brought)
     })();
     let _ = std::fs::remove_dir_all(&incoming);
     let brought = brought?;
-    // Its own time, not what's left: once the objects are in, the ref is what keeps them from
-    // git's clean-up.
+    // Its own few seconds, not just what's left: once the objects are in, the ref is what keeps
+    // them from git's clean-up. A turn's end's hook mustn't pass Claude Code's 5 s, though: the
+    // next fetch sets it then.
     let import = record.reference("import");
     let mut set = user_git(host, repo)?;
     set.args(["update-ref", &import, &commit]);
-    let o = ran(&mut set, None, Duration::from_secs(5))?;
+    let by = (until + IMPORT_GRACE).saturating_duration_since(Instant::now());
+    let o = ran(&mut set, None, Duration::from_secs(5).min(by))?;
     if !o.status.success() {
         return Err(format!("couldn't set {import}: {}", said(&o)));
     }
     if brought > 0 {
-        let _ = std::fs::create_dir_all(counted.parent().unwrap_or(Path::new(".")));
-        let _ = std::fs::write(&counted, so_far.saturating_add(brought).to_string());
+        let total = so_far.saturating_add(brought).to_string();
+        let _ = crate::store::write_atomic(&counted, total.as_bytes());
     }
     let kept = follow(host, record, &commit, until);
     Ok(Fetched { commit, kept })
+}
+
+/// Has `cmd`, git on the user's repository, write the objects it gets into `into`, a quarantine
+/// folder, reading the repository's own from `objects` too, and look for no object anywhere else
+/// (no lazy fetch from a promisor remote, for ids the clone chose; `lazy_fetch_off`).
+fn quarantined(cmd: &mut std::process::Command, into: &Path, objects: &Path) {
+    cmd.env("GIT_OBJECT_DIRECTORY", into);
+    cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", quote_c(objects));
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
+}
+
+/// A path as git reads an entry of `GIT_ALTERNATE_OBJECT_DIRECTORIES`: in double quotes,
+/// C-style, so a `:` in it doesn't split it.
+fn quote_c(path: &Path) -> std::ffi::OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut out = vec![b'"'];
+    for &b in path.as_os_str().as_bytes() {
+        match b {
+            b'"' | b'\\' => out.extend([b'\\', b]),
+            0..0x20 | 0x7f => out.extend(format!("\\{b:03o}").bytes()),
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+    std::ffi::OsString::from_vec(out)
+}
+
+/// Holds the fetch's git, and what it runs, to writing no file bigger than `most` bytes (its
+/// pack) and to `MAX_MEMORY`: past either, it's ended.
+fn limited(cmd: &mut std::process::Command, most: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs in the child between fork and exec, and makes only setrlimit
+    // calls, which are async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            for (what, to) in [(libc::RLIMIT_FSIZE, most.max(1)), (libc::RLIMIT_AS, MAX_MEMORY)] {
+                let lim = libc::rlimit { rlim_cur: to, rlim_max: to };
+                if libc::setrlimit(what, &lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Checks that what a fetch brought into `incoming` makes `commit` whole in the user's
+/// repository: a commit, every object it leads to there. git's own check after a fetch is
+/// skipped when the clone says it's shallow, taking its word for which commits have no parents.
+fn whole(
+    host: &Host,
+    repo: &Path,
+    commit: &str,
+    incoming: &Path,
+    objects: &Path,
+    limit: Duration,
+) -> Result<(), String> {
+    let until = Instant::now() + limit;
+    let left = || until.saturating_duration_since(Instant::now());
+    let mut kind = user_git(host, repo)?;
+    kind.args(["cat-file", "-t", commit]);
+    quarantined(&mut kind, incoming, objects);
+    let o = ran(&mut kind, None, left())?;
+    if !o.status.success() || o.stdout != b"commit\n" {
+        return Err("its branch doesn't name a commit".into());
+    }
+    let mut walk = user_git(host, repo)?;
+    walk.args(["rev-list", "--objects", "--quiet", commit, "--not", "--all"]);
+    quarantined(&mut walk, incoming, objects);
+    let o = ran(&mut walk, None, left())?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(format!("its clone's history is incomplete (a shallow clone?): {}", said(&o)))
+    }
+}
+
+/// Ok when nothing a fetch or a check asks of the user's repository at `repo` can be fetched
+/// from anywhere: it isn't a partial clone, or its git honours `GIT_NO_LAZY_FETCH`
+/// (`honours_no_lazy_fetch`). An older git ignores the variable, and would ask the promisor
+/// remote for ids the clone chose.
+pub(super) fn lazy_fetch_off(host: &Host, repo: &Path, limit: Duration) -> Result<(), String> {
+    let mut cmd = user_git(host, repo)?;
+    cmd.args(["config", "--get-regexp", r"^extensions\.partialclone$|^remote\..*\.promisor$"]);
+    let o = ran(&mut cmd, None, limit)?;
+    match o.status.code() {
+        Some(1) => Ok(()),
+        Some(0) if honours_no_lazy_fetch(host, limit) => Ok(()),
+        Some(0) => Err(format!(
+            "your repository is a partial clone, and its git ({}) can't be kept from fetching \
+             what the clone names (that needs git 2.44 or later)",
+            crate::untrusted::path(&host.programs.git)
+        )),
+        _ => Err(format!("git couldn't read your repository's settings: {}", said(&o))),
+    }
+}
+
+/// Whether the host's git fetches nothing for a missing object under `GIT_NO_LAZY_FETCH`: asked
+/// of a partial clone of taskman's own whose promisor remote isn't there, which says only that the
+/// object is missing when the variable is honoured, and that the fetch failed when it isn't.
+fn honours_no_lazy_fetch(host: &Host, limit: Duration) -> bool {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+    let git = host.programs.git.clone();
+    let seen = SEEN.lock().ok().and_then(|s| s.iter().find(|(g, _)| *g == git).map(|(_, y)| *y));
+    if let Some(yes) = seen {
+        return yes;
+    }
+    let Ok(name) = crate::util::random_hex() else { return false };
+    let dir = host.state.join("clones").join(format!("probe-{name}"));
+    let run = |args: &[&str], input: Option<String>| {
+        let mut cmd = host.own_git();
+        cmd.arg("-C").arg(&dir).args(["-c", "protocol.allow=never"]).args(args);
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+        ran(&mut cmd, input, limit).ok().filter(|o| o.status.success())
+    };
+    let yes = (|| {
+        std::fs::create_dir_all(&dir).ok()?;
+        run(&["init", "-q", "--bare", "--template="], None)?;
+        let none = dir.join("none").to_string_lossy().into_owned();
+        for (k, v) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.url", &none),
+            ("remote.origin.promisor", "true"),
+        ] {
+            run(&["config", k, v], None)?;
+        }
+        let id = "1".repeat(40);
+        let o = run(&["cat-file", "--batch-check"], Some(format!("{id}\n")))?;
+        Some(o.stderr.is_empty() && o.stdout == format!("{id} missing\n").as_bytes())
+    })()
+    .unwrap_or(false);
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Ok(mut s) = SEEN.lock() {
+        s.push((git, yes));
+    }
+    yes
 }
 
 /// The record's clone's `.git`, opened for the jail (`GitDir`), once its folder is seen to be the
@@ -291,13 +489,17 @@ fn size(dir: &Path) -> u64 {
 
 /// Moves what a fetch brought into `incoming` among the repository's objects at `objects`: each
 /// pack's index last, so git never sees a pack before it's whole, and loose objects as they are.
-/// One already there is left, as its name is its content.
+/// One already there is left, as its name is its content: each is linked in, which never
+/// replaces one, then its quarantine's name dropped, as git moves objects in itself.
 fn move_in(incoming: &Path, objects: &Path) -> Result<(), String> {
     let into = |from: &Path, to: &Path| -> Result<(), String> {
-        if std::fs::symlink_metadata(to).is_ok() {
-            return Ok(());
+        match std::fs::hard_link(from, to) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("couldn't move the fetched objects in: {e}")),
         }
-        std::fs::rename(from, to).map_err(|e| format!("couldn't move the fetched objects in: {e}"))
+        let _ = std::fs::remove_file(from);
+        Ok(())
     };
     let mut packs: Vec<PathBuf> = std::fs::read_dir(incoming.join("pack"))
         .into_iter()
@@ -328,8 +530,7 @@ fn move_in(incoming: &Path, objects: &Path) -> Result<(), String> {
 /// it, it isn't the default branch, as saved or as origin's `HEAD` says now (one that can't be
 /// read counts as it), and no checkout uses it (`make::checked_out`). Why it didn't, when it
 /// didn't: the commits are at the record's `import` ref all the same. One already at `commit` is
-/// left, its `set` ref moved there too when taskman made it, so a branch the user moved onto the
-/// session's commit is followed on.
+/// left as it is, its `set` ref too: only the transaction that moves the branch moves `set`.
 pub fn follow(host: &Host, record: &Record, commit: &str, until: Instant) -> Option<String> {
     let left = || until.saturating_duration_since(Instant::now());
     let repo = &record.owner.repo;
@@ -337,6 +538,10 @@ pub fn follow(host: &Host, record: &Record, commit: &str, until: Instant) -> Opt
     let heads = format!("refs/heads/{b}");
     let set = record.reference("set");
     let import = record.reference("import");
+    // Too late to read the branch, check and move it: a turn's end's hook would pass its time.
+    if left() < FOLLOW_FLOOR {
+        return Some(format!("its commits are at {import}; {b} follows at the next fetch"));
+    }
     let kept = |why: &str| Some(format!("its commits are at {import}, as {b} {why}"));
     let rev = |name: &str| -> Result<Option<String>, String> {
         let mut cmd = user_git(host, repo)?;
@@ -354,10 +559,9 @@ pub fn follow(host: &Host, record: &Record, commit: &str, until: Instant) -> Opt
         let o = ran(&mut cmd, Some(format!("start\n{lines}prepare\ncommit\n")), left())?;
         if o.status.success() { Ok(()) } else { Err(said(&o)) }
     };
+    // Already there, whoever moved it: `set` stays where taskman last set it, so a branch the user
+    // moved is still theirs at the next commit.
     if now.as_deref() == Some(commit) {
-        if let Some(last) = last.filter(|l| l != commit) {
-            let _ = transaction(&format!("update {set} {commit} {last}\n"));
-        }
         return None;
     }
     let Some(last) = last else { return kept("isn't a branch taskman made for this ticket") };
@@ -382,24 +586,40 @@ pub fn follow(host: &Host, record: &Record, commit: &str, until: Instant) -> Opt
     }
 }
 
-/// Clears what fetches stopped part-way left in the repository at `repo`: their quarantine
-/// folders, each only while no fetch holds its record's lock, so none is cleared under a fetch.
-/// What's in one no ref names. At taskman's start, on a worker.
-pub fn sweep(host: &Host, repo: &Path) {
+/// Clears what fetches of records `ids`, this state's, stopped part-way left in the repository at
+/// `repo`: their quarantine folders, each only while no fetch holds its record's lock, so none is
+/// cleared under a fetch. Another state folder's records (another taskman's, a test's) have ids
+/// of their own, and their locks elsewhere: theirs are left. What's in one no ref names. At
+/// taskman's start, on a worker.
+pub fn sweep(host: &Host, repo: &Path, ids: &[String]) {
     let Ok(folders) = crate::git::project_folders(repo) else { return };
     let objects = folders.common.join("objects");
-    for e in std::fs::read_dir(&objects).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        let Some(rest) = name.strip_prefix(INCOMING) else { continue };
-        let Some((id, _)) = rest.split_once('-') else { continue };
-        if !e.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        // Held while it's deleted, so no fetch starts into it meanwhile.
+    for id in ids {
+        // Held while they're deleted, so no fetch starts into one meanwhile.
         if let Some(_held) = Lock::try_take(host, id) {
+            clear_quarantines(&objects, id);
+        }
+    }
+}
+
+/// Deletes record `id`'s quarantine folders in `objects`, named as `fetch` names them, never
+/// anything else. The caller holds the record's lock.
+fn clear_quarantines(objects: &Path, id: &str) {
+    for e in std::fs::read_dir(objects).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let ours = name.to_str().and_then(|n| n.strip_prefix(INCOMING)).is_some_and(|rest| {
+            rest.split_once('-').is_some_and(|(of, random)| of == id && hex16(random))
+        });
+        // A folder, never what a link leads to.
+        if ours && hex16(id) && e.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+}
+
+/// Whether `s` is 16 lowercase hex digits, as a record's id and a quarantine's random part are.
+fn hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// One fetch of a clone at a time, across taskman and its hooks: a file lock in taskman's state,
@@ -451,6 +671,11 @@ impl Lock {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Has a fetch on this thread take all its time, its objects in only as it runs out.
+        pub(crate) static LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     use crate::clone::make::tests::{git, setup};
     use crate::clone::{At, Stage, folder, make};
 
@@ -533,18 +758,44 @@ pub(crate) mod tests {
         r.default = "main".into();
         // And followed once it may be.
         assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().kept, None);
-        assert_eq!(rev(&host, &repo, "refs/heads/eng-52"), Some(work));
-        // A branch taskman didn't make is never moved.
+        assert_eq!(rev(&host, &repo, "refs/heads/eng-52"), Some(work.clone()));
+        // A branch taskman didn't make (no `set` ref of this record's) is never moved, though its
+        // commits come across to the record's own `import`.
+        let next = commit_in(&host, &r.path, "the session's next");
         let mut user_s = r.clone();
         user_s.id = "fedcba9876543210".into();
-        let kept = fetch(&host, &user_s, Why::Asked, FETCH_LIMIT).unwrap().kept;
-        assert!(kept.is_none_or(|k| k.contains("isn't a branch taskman made")));
+        let kept = fetch(&host, &user_s, Why::Asked, FETCH_LIMIT).unwrap().kept.unwrap();
+        assert!(kept.contains("isn't a branch taskman made"), "{kept}");
+        assert_eq!(rev(&host, &repo, "refs/heads/eng-52").as_ref(), Some(&work));
+        assert_eq!(rev(&host, &repo, &user_s.reference("import")).as_ref(), Some(&next));
+        assert_eq!(rev(&host, &repo, &r.reference("import")).as_ref(), Some(&work));
+    }
+
+    /// A branch the user moved onto the session's commit themselves, while taskman couldn't, stays
+    /// theirs: `set` isn't moved with it, so the session's next commit doesn't move it either.
+    #[test]
+    fn a_branch_the_user_moved_to_the_sessions_commit_stays_theirs() {
+        let Some((host, repo, r, work)) = ready("theirs") else { return };
+        let start = r.start.clone().unwrap();
+        git(&host, &repo, &["checkout", "-q", "eng-52"]);
+        let kept = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().kept.unwrap();
+        assert!(kept.contains("checked out in the main checkout"), "{kept}");
+        git(&host, &repo, &["reset", "-q", "--hard", &work]);
+        git(&host, &repo, &["checkout", "-q", "main"]);
+        assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().kept, None);
+        assert_eq!(rev(&host, &repo, &r.reference("set")).as_ref(), Some(&start));
+        let next = commit_in(&host, &r.path, "the session's next");
+        let kept = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().kept.unwrap();
+        assert!(kept.contains("moved since"), "{kept}");
+        assert_eq!(rev(&host, &repo, "refs/heads/eng-52").as_ref(), Some(&work));
+        assert_eq!(rev(&host, &repo, &r.reference("set")).as_ref(), Some(&start));
+        assert_eq!(rev(&host, &repo, &r.reference("import")), Some(next));
     }
 
     /// The clone's git folder can't lead the fetch into another repository: an `alternates` naming
-    /// another repository's objects, with the clone's branch on a commit only those hold, brings
-    /// nothing, as the jail shows the clone's `.git` alone. Without the jail the same fetch gets
-    /// it.
+    /// another repository's objects, with the clone's branch on a commit only those hold, is
+    /// refused, and brings nothing even when it's put there after the look (as the jail shows the
+    /// clone's `.git` alone). Without the jail the same fetch gets it.
     #[test]
     fn a_clone_pointing_at_another_repositorys_objects_gets_nothing_of_theirs() {
         let Some((host, repo, r, _)) = ready("alternates") else { return };
@@ -558,10 +809,15 @@ pub(crate) mod tests {
         std::fs::write(info.join("alternates"), format!("{}\n", theirs.display())).unwrap();
         git(&host, &r.path, &["update-ref", "refs/heads/eng-52", &secret]);
         let why = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap_err();
-        assert!(why.contains("failed"), "{why}");
+        assert!(why.contains("takes objects from another folder (.git/objects/info/alternates)"));
+        // As if put there once the look was over: the jail shows none of theirs.
+        std::fs::rename(info.join("alternates"), info.join("later")).unwrap();
+        let git_dir = GitDir::open(&r.path).unwrap();
+        std::fs::rename(info.join("later"), info.join("alternates")).unwrap();
+        let got = upload_pack_fetch(&host, &repo, &git_dir, &secret);
+        assert!(!got.status.success(), "the jail served another repository's objects");
         assert_eq!(rev(&host, &repo, &r.reference("import")), None);
         assert_eq!(rev(&host, &repo, &format!("{secret}^{{commit}}")), None, "it came across");
-        assert!(quarantines(&repo).is_empty(), "what it brought is cleared");
         // The control: git's own upload-pack, outside the jail, follows the alternates.
         let mut cmd = host.own_git();
         cmd.arg("-C").arg(&repo).args(["fetch", "-q", "--no-tags"]).arg(&r.path);
@@ -626,21 +882,191 @@ pub(crate) mod tests {
         let held = Lock::take(&host, &r.id, Instant::now()).unwrap();
         let why = fetch(&host, &r, Why::Turn, Duration::from_millis(200)).unwrap_err();
         assert!(why.contains("another fetch"), "{why}");
-        let left = repo.join(".git/objects").join(format!("{INCOMING}{}-0123", r.id));
-        std::fs::create_dir_all(left.join("pack")).unwrap();
-        sweep(&host, &repo);
+        let objects = repo.join(".git/objects");
+        let left = objects.join(format!("{INCOMING}{}-0123456789abcdef", r.id));
+        // Not the sweep's: names it doesn't make, and another state folder's record's.
+        let others = [
+            format!("{INCOMING}a-backup"),
+            format!("{INCOMING}{}-backup", r.id),
+            format!("{INCOMING}fedcba9876543210-0123456789abcdef"),
+        ]
+        .map(|n| objects.join(n));
+        for dir in others.iter().chain([&left]) {
+            std::fs::create_dir_all(dir.join("pack")).unwrap();
+        }
+        let ids = [r.id.clone()];
+        sweep(&host, &repo, &ids);
         assert!(left.is_dir(), "swept under a running fetch");
         drop(held);
         // Let go, the lock can still be held a moment: a process another thread forks holds a
         // copy of each descriptor until its exec closes them, and other tests run git meanwhile.
         let until = Instant::now() + Duration::from_secs(10);
         while left.exists() && Instant::now() < until {
-            sweep(&host, &repo);
+            sweep(&host, &repo, &ids);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!left.exists());
+        assert!(others.iter().all(|d| d.is_dir()), "swept what isn't its own");
         assert!(Lock::take(&host, "../x", Instant::now()).is_err(), "not a record's id");
         assert!(folder::delete(&r, At::Path, true).is_ok());
+    }
+
+    /// A fetch of `commit` into `repo` served from `git_dir` through the jail, with nothing else of
+    /// `fetch` around it.
+    fn upload_pack_fetch(
+        host: &Host,
+        repo: &Path,
+        git_dir: &GitDir,
+        commit: &str,
+    ) -> std::process::Output {
+        let serving = jail::upload_pack(host, git_dir).unwrap();
+        let mut cmd = user_git(host, repo).unwrap();
+        serving
+            .run(Duration::from_secs(20), move |words| {
+                cmd.args(QUIET).args(["fetch", "-q", "--no-tags"]).arg(upload_pack_arg(words));
+                cmd.arg(CLONE_URL).arg(commit);
+                cmd
+            })
+            .unwrap()
+    }
+
+    /// A clone that says its commit has no parents (`.git/shallow`) is refused, and when it says
+    /// so only once the look is over, git takes its word and fetches with success, but the check
+    /// of what came finds the history incomplete: nothing is moved in, no ref set.
+    #[test]
+    fn a_clone_cutting_its_history_short_brings_nothing() {
+        let Some((host, repo, r, first)) = ready("shallow") else { return };
+        let second = commit_in(&host, &r.path, "on the first");
+        // The first commit gone from the clone, its id named as having no parents.
+        let shallow = r.path.join(".git/shallow");
+        std::fs::write(&shallow, format!("{second}\n")).unwrap();
+        git(&host, &r.path, &["reflog", "expire", "--expire=now", "--all"]);
+        git(&host, &r.path, &["repack", "-adq"]);
+        assert!(!git(&host, &r.path, &["cat-file", "--batch-check"]).contains(&first));
+        let why = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap_err();
+        assert!(why.contains("is shallow (.git/shallow)"), "{why}");
+        // Past the look: git itself fetches with success, and it's the check that holds.
+        std::fs::rename(&shallow, r.path.join(".git/later")).unwrap();
+        let git_dir = GitDir::open(&r.path).unwrap();
+        std::fs::rename(r.path.join(".git/later"), &shallow).unwrap();
+        let objects = repo.join(".git/objects");
+        let incoming = objects.join(format!("{INCOMING}{}-test", r.id));
+        std::fs::create_dir_all(incoming.join("pack")).unwrap();
+        let serving = jail::upload_pack(&host, &git_dir).unwrap();
+        let mut cmd = user_git(&host, &repo).unwrap();
+        let (into, home, wanted) = (incoming.clone(), objects.clone(), second.clone());
+        let got = serving
+            .run(Duration::from_secs(20), move |words| {
+                cmd.args(QUIET).args(["-c", "transfer.unpackLimit=1", "-c", "fetch.unpackLimit=1"]);
+                cmd.args(["fetch", "-q", "--no-tags", "--no-write-fetch-head"]);
+                cmd.arg(upload_pack_arg(words)).arg(CLONE_URL).arg(&wanted);
+                quarantined(&mut cmd, &into, &home);
+                cmd
+            })
+            .unwrap();
+        assert!(got.status.success(), "{}", String::from_utf8_lossy(&got.stderr));
+        let why = whole(&host, &repo, &second, &incoming, &objects, FETCH_LIMIT).unwrap_err();
+        assert!(why.contains("history is incomplete"), "{why}");
+        std::fs::remove_dir_all(&incoming).unwrap();
+        assert_eq!(rev(&host, &repo, &r.reference("import")), None);
+        assert_eq!(rev(&host, &repo, &format!("{second}^{{commit}}")), None, "it came across");
+        assert!(quarantines(&repo).is_empty());
+    }
+
+    /// A branch in the clone that names something other than a commit (a tree) brings nothing,
+    /// and the `import` an earlier fetch set, the only name the user's repository may have for
+    /// that work, stays as it was.
+    #[test]
+    fn a_branch_naming_no_commit_leaves_the_last_import() {
+        let Some((host, repo, r, work)) = ready("not-a-commit") else { return };
+        fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
+        let tree = git(&host, &r.path, &["rev-parse", "HEAD^{tree}"]);
+        std::fs::write(r.path.join(".git/refs/heads/eng-52"), format!("{tree}\n")).unwrap();
+        let why = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap_err();
+        assert!(why.contains("doesn't name a commit"), "{why}");
+        assert_eq!(rev(&host, &repo, &r.reference("import")), Some(work));
+        assert!(quarantines(&repo).is_empty());
+    }
+
+    /// A fetch is held to what it may bring as it writes, not only once it's done: with little of
+    /// the ticket's allowance left, a pack bigger than that is stopped part-way.
+    #[test]
+    fn a_fetch_is_stopped_as_it_passes_what_it_may_bring() {
+        let Some((host, repo, r, _)) = ready("in-flight") else { return };
+        let mut noise = vec![0u8; 300 << 10];
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut noise).unwrap();
+        std::fs::write(r.path.join("big"), noise).unwrap();
+        git(&host, &r.path, &["add", "big"]);
+        commit_in(&host, &r.path, "big");
+        let counted = host.state.join("clones").join(format!("{}.bytes", r.id));
+        std::fs::create_dir_all(counted.parent().unwrap()).unwrap();
+        std::fs::write(&counted, (MAX_OBJECTS - (100 << 10)).to_string()).unwrap();
+        let why = fetch(&host, &r, Why::Turn, FETCH_LIMIT).unwrap_err();
+        assert!(why.contains("would bring more than the 0 MiB left"), "{why}");
+        assert!(quarantines(&repo).is_empty());
+        assert_eq!(rev(&host, &repo, &r.reference("import")), None);
+    }
+
+    /// What a fetch of the record's that was stopped part-way left is cleared as the next starts,
+    /// another record's left for its own.
+    #[test]
+    fn a_fetch_clears_what_its_records_last_left() {
+        let Some((host, repo, r, _)) = ready("leftovers") else { return };
+        let objects = repo.join(".git/objects");
+        let own = objects.join(format!("{INCOMING}{}-0123456789abcdef", r.id));
+        let other = objects.join(format!("{INCOMING}fedcba9876543210-0123456789abcdef"));
+        for q in [&own, &other] {
+            std::fs::create_dir_all(q.join("pack")).unwrap();
+        }
+        fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
+        assert!(!own.exists() && other.is_dir());
+    }
+
+    /// With too little time left, the branch isn't read or moved: it follows at the next fetch.
+    #[test]
+    fn a_late_fetch_leaves_the_branch_for_the_next() {
+        let Some((host, repo, r, work)) = ready("late") else { return };
+        let said = follow(&host, &r, &work, Instant::now()).unwrap();
+        assert!(said.ends_with("eng-52 follows at the next fetch"), "{said}");
+        assert_eq!(rev(&host, &repo, "refs/heads/eng-52"), r.start);
+    }
+
+    /// What the fetch's git runs may write no file past its limit: the write is stopped there.
+    #[test]
+    fn a_fetch_writes_no_file_past_its_limit() {
+        let dir = crate::store::scratch::dir().join("fetch-limited");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg("head -c 4096 /dev/zero > big").current_dir(&dir);
+        limited(&mut cmd, 1000);
+        let o = crate::proc::run(&mut cmd, Duration::from_secs(10)).unwrap();
+        assert!(!o.status.success());
+        assert_eq!(std::fs::metadata(dir.join("big")).unwrap().len(), 1000);
+    }
+
+    /// A partial clone's repository is fetched into only by a git that fetches nothing for a
+    /// missing object (`GIT_NO_LAZY_FETCH`, from git 2.44); with an older one, nothing is.
+    #[test]
+    fn a_partial_clone_is_fetched_into_only_by_a_git_that_wont_fetch() {
+        let Some((host, repo, r, work)) = ready("partial") else { return };
+        git(&host, &repo, &["config", "core.repositoryformatversion", "1"]);
+        git(&host, &repo, &["config", "extensions.partialClone", "origin"]);
+        git(&host, &repo, &["remote", "add", "origin", "/nonexistent/acme"]);
+        git(&host, &repo, &["config", "remote.origin.promisor", "true"]);
+        let got = fetch(&host, &r, Why::Asked, FETCH_LIMIT);
+        if honours_no_lazy_fetch(&host, FETCH_LIMIT) {
+            assert_eq!(got.unwrap().commit, work);
+        } else {
+            assert!(got.unwrap_err().contains("partial clone"));
+            assert_eq!(rev(&host, &repo, &r.reference("import")), None);
+        }
+    }
+
+    #[test]
+    fn a_path_is_quoted_as_git_reads_an_alternate() {
+        assert_eq!(quote_c(Path::new("/a:b/c")), "\"/a:b/c\"");
+        assert_eq!(quote_c(Path::new("/a\"b\\c\nd")), "\"/a\\\"b\\\\c\\012d\"");
     }
 
     #[test]
