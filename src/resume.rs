@@ -589,6 +589,12 @@ fn resume(args: &[String]) -> Result<i32, String> {
     for k in app::NESTED_ENV {
         cmd.env_remove(k);
     }
+    for (k, v) in &launch.changes {
+        match v {
+            Some(v) => _ = cmd.env(k, v),
+            None => _ = cmd.env_remove(k),
+        }
+    }
     hold.share(&mut cmd);
     // The CLI gets the terminal's ctrl+c and the hangup when the window closes, and this process
     // waits for it to end before letting go of the session: ignored here, reset by exec there.

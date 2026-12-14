@@ -497,11 +497,14 @@ fn a_sandboxed_ticket_starts_no_session() {
     assert!(!log.iter().any(|m| m.contains("taskman resume")), "offered: {log:?}");
 }
 
-/// A preflight's reply from before its project's settings were saved is dropped, and the start
-/// runs it again; one that's its ticket's saves the session's temporary folder on the record and
-/// deletes the one it replaces, whatever the verdict.
-#[test]
-fn a_preflights_reply_is_applied_only_to_its_own_run() {
+/// A ticket of a sandboxed project's with its clone, `ENG-52`, whose preflight answers with
+/// `answer`, its session's temporary folder made in a root noted in the test's state folder (the
+/// root is returned, and each folder's name is pushed to the list returned); its record names an
+/// older folder there, `0000000000000000`.
+fn preflown_app(
+    answer: impl Fn() -> Result<crate::sandbox::Policy, String> + Send + Sync + 'static,
+) -> (App, usize, std::path::PathBuf, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use crate::sandbox::temp;
     let mut app = acme_app();
     lay_out(&mut app, 80, 24);
     app.projects[0].sandboxed = true;
@@ -512,16 +515,40 @@ fn a_preflights_reply_is_applied_only_to_its_own_run() {
     r.temp = Some("0000000000000000".into());
     app.tickets[i].t.clone_id = Some(r.id.clone());
     app.clones.push(r);
-    let root = crate::store::scratch::dir().join("preflight-root");
-    std::fs::create_dir_all(root.join("1111111111111111")).unwrap();
-    let made = root.clone();
-    app.preflight = std::sync::Arc::new(move |_| crate::sandbox::preflight::Checked {
-        temp: Some((made.clone(), "1111111111111111".into())),
-        verdict: Err("its clone isn't ready".into()),
+    let root = temp::ready_root(&store::state_dir(), &temp::parent()).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(root.join("0000000000000000"))
+        .unwrap();
+    let made = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (at, names) = (root.clone(), made.clone());
+    app.preflight = std::sync::Arc::new(move |_| {
+        let name = temp::session(&at, None, true).unwrap();
+        names.lock().unwrap().push(name.clone());
+        crate::sandbox::preflight::Checked { temp: Some((at.clone(), name)), verdict: answer() }
     });
     app.select(i);
     app.tickets[i].status.state = AgentState::NotStarted;
     app.tickets[i].t.cwd = crate::store::scratch::dir();
+    (app, i, root, made)
+}
+
+/// Waits for `path` to be gone, as a discard deletes on a thread of its own.
+fn gone(path: &std::path::Path) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while path.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    !path.exists()
+}
+
+/// A preflight's reply is applied only to its ticket's run: a run's after the project's settings
+/// were saved, or the run's before, is dropped, and the folder it made deleted. The run's own
+/// saves the session's new temporary folder on the record and deletes the one it replaces; when
+/// that can't be saved, the new one is deleted and the record is as it was.
+#[test]
+fn a_preflights_reply_is_applied_only_to_its_own_run() {
+    let (mut app, i, root, made) = preflown_app(|| Err("its clone isn't ready".into()));
+    let made = move |n: usize| made.lock().unwrap()[n].clone();
     app.ensure_selected_session();
     assert!(app.tickets[i].preflight.is_some());
     // Saved meanwhile: its reply is dropped, and the start is asked again.
@@ -531,6 +558,8 @@ fn a_preflights_reply_is_applied_only_to_its_own_run() {
     let tv = &app.tickets[i];
     assert!(tv.end.is_none() && tv.start, "the stale reply was applied");
     assert_eq!(app.clones[0].temp.as_deref(), Some("0000000000000000"));
+    assert!(gone(&root.join(made(0))), "the stale run's folder is left");
+    assert!(root.join("0000000000000000").is_dir());
     app.ensure_selected_session();
     // A reply for the run before, coming while this one runs, is dropped too.
     let n = app.tickets[i].preflight.as_ref().map(|p| p.n).unwrap();
@@ -544,9 +573,75 @@ fn a_preflights_reply_is_applied_only_to_its_own_run() {
     let tv = &app.tickets[i];
     let said = "Sandbox: its clone isn't ready";
     assert_eq!(tv.end, Some(End::StartFailed(said.into())));
-    assert_eq!(app.clones[0].temp.as_deref(), Some("1111111111111111"));
-    let saved = store::load().unwrap();
-    assert_eq!(saved.clones[0].temp.as_deref(), Some("1111111111111111"));
+    let new = made(1);
+    assert_eq!(app.clones[0].temp.as_deref(), Some(new.as_str()));
+    assert_eq!(store::load().unwrap().clones[0].temp.as_deref(), Some(new.as_str()));
+    assert!(gone(&root.join("0000000000000000")), "the folder it replaces is left");
+    assert!(root.join(&new).is_dir(), "the saved one is deleted");
+    if skipped_as_root() {
+        return;
+    }
+    // Its save fails: the new folder goes, the record keeps the one it had.
+    app.restart_session(i);
+    app.ensure_selected_session();
+    let closed = shut(&store::state_dir());
+    settle(&mut app);
+    drop(closed);
+    let tv = &app.tickets[i];
+    let end = format!("{:?}", tv.end);
+    assert!(end.contains("its temporary folder can't be saved"), "{end}");
+    assert_eq!(app.clones[0].temp.as_deref(), Some(new.as_str()));
+    assert!(gone(&root.join(made(2))), "the unsaved folder is left");
+    assert!(root.join(&new).is_dir());
+}
+
+/// A preflight that passes starts the session from its policy, once its clone checks out again,
+/// with the claim it held carried into the session; one whose clone changed since says why. What
+/// the run judged that changed meanwhile (an account's variable, here) runs it again first.
+#[test]
+fn a_preflight_that_passes_starts_the_session_with_its_claim() {
+    let pass = || {
+        let mut p = crate::sandbox::launch::tests::policy();
+        p.claude = "/bin/true".into();
+        Ok(p)
+    };
+    let (mut app, i, _, made) = preflown_app(pass);
+    app.at_launch = std::sync::Arc::new(|_, _| Err("its clone at x is gone".into()));
+    app.ensure_selected_session();
+    settle(&mut app);
+    let tv = &app.tickets[i];
+    assert_eq!(tv.end, Some(End::StartFailed("Sandbox: its clone at x is gone".into())));
+    assert!(tv.session.is_none() && tv.hold.is_none());
+
+    app.at_launch = std::sync::Arc::new(|_, _| Ok(()));
+    app.restart_session(i);
+    app.ensure_selected_session();
+    assert!(app.tickets[i].preflight.is_some());
+    let mut account = app.config.accounts[0].clone();
+    (account.id, account.token) = ("other-1".into(), "env:ACME_OTHER_TOKEN".into());
+    app.config.accounts.push(account);
+    settle(&mut app);
+    assert!(app.tickets[i].preflight.is_some(), "it started on what changed");
+    settle(&mut app);
+    assert_eq!(made.lock().unwrap().len(), 3, "it didn't run again");
+    let tv = &app.tickets[i];
+    assert!(tv.preflight.is_none() && tv.session.is_some(), "{:?}", tv.end);
+    assert!(tv.hold.is_some(), "the claim was let go");
+    let owner = resume::owner_file(&app.tickets[i].t.repo, "ENG-52");
+    assert!(matches!(resume::take(&owner), Ok(Err(_))), "the claim isn't held");
+}
+
+/// A ticket closes while its preflight runs, with the claim the run held: it isn't taken for a
+/// session running elsewhere, and the run's late reply is dropped.
+#[test]
+fn a_ticket_closes_while_its_preflight_runs() {
+    let (mut app, i, root, made) = preflown_app(|| Err("its clone isn't ready".into()));
+    app.ensure_selected_session();
+    assert!(app.tickets[i].preflight.is_some());
+    app.close_at(i).unwrap();
+    assert!(!app.tickets.iter().any(|tv| tv.t.key == "ENG-52"));
+    settle(&mut app);
+    assert!(gone(&root.join(made.lock().unwrap()[0].clone())), "the late reply's folder is left");
 }
 
 /// A sandboxed ticket's clone never goes inside the main checkout: with the project's Folder set

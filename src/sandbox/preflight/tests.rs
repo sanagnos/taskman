@@ -6,6 +6,7 @@ fn snapshot() -> Snapshot {
     Snapshot {
         name: "ENG-52".into(),
         cli: Cli::Claude,
+        program: "claude".into(),
         repo: "/work/acme".into(),
         inside: false,
         cwd: r.path.clone(),
@@ -18,9 +19,10 @@ fn snapshot() -> Snapshot {
         accounts: vec!["ACME_TOKEN_SOURCE".into()],
         write: WriteList::new(&[]),
         env: vec![("PATH".into(), "/usr/bin".into()), ("HOME".into(), "/home/tester".into())],
+        tmux: None,
         home: "/home/tester".into(),
         claude_home: "/home/tester/.claude".into(),
-        claude_json: "/home/tester/.claude.json".into(),
+        claude_json: vec!["/home/tester/.claude.json".into()],
         own: vec!["/home/tester/.local/state/taskman".into(), "/home/tester/.claude".into()],
         exe: "/usr/bin/taskman".into(),
     }
@@ -31,6 +33,7 @@ fn folder_look() -> FolderLook {
         git_dir: Ok(()),
         resolved: Some("/work/clones/ENG-52".into()),
         found: Some(Found::Ours { token: true, sealed: false }),
+        dot_git: true,
     }
 }
 
@@ -39,6 +42,7 @@ fn machine_look() -> MachineLook {
     MachineLook {
         temp: Ok(("/tmp/taskman-1000-0123456789abcdef".into(), "fedcba9876543210".into())),
         shared: Ok(()),
+        claude: Ok("/usr/bin/claude".into()),
         version: Some("2.1.346".into()),
         writable: vec!["/work/clones/ENG-52".into(), "/tmp/taskman-1000-0123456789abcdef".into()],
         programs: Ok(Programs { git: "/usr/bin/git".into(), bwrap: "/usr/bin/bwrap".into() }),
@@ -48,7 +52,7 @@ fn machine_look() -> MachineLook {
         drives: Ok(Vec::new()),
         settings: Vec::new(),
         drop_ins: Ok(()),
-        claude_json: Ok(None),
+        claude_json: vec![Ok(None)],
         temps: vec!["/tmp/taskman-1000-0123456789abcdef".into(), "/tmp/claude-1000".into()],
         seen: Seen::from([
             there("/usr/bin"),
@@ -97,6 +101,9 @@ fn each_folder_step_refuses_what_it_cant_tell_or_isnt_so() {
     refused(&snapshot(), &l, "leads somewhere other");
     l.resolved = None;
     refused(&snapshot(), &l, "leads somewhere other");
+    let mut l = folder_look();
+    l.dot_git = false;
+    refused(&snapshot(), &l, "isn't a folder");
     for (found, said) in [
         (Found::Other, "can't tell is its own"),
         (Found::Absent, "is gone"),
@@ -136,6 +143,118 @@ fn a_machine_that_holds_the_session_in_gives_its_policy() {
     assert_eq!(set("GIT_CONFIG_KEY_0"), Some(Some("core.fsmonitor".into())));
     assert_eq!(set("GIT_CONFIG_PARAMETERS"), Some(None));
     assert_eq!(set("PATH"), None, "a PATH that's all safe is left as it is");
+    assert_eq!(p.claude, PathBuf::from("/usr/bin/claude"), "not the CLI the version came from");
+    assert_eq!(p.real, PathBuf::from("/work/clones/ENG-52"));
+    assert_eq!(p.hidden, [PathBuf::from("/home/tester")]);
+}
+
+/// What's hidden from a session: the home as written and as it resolves, the Windows drives, and
+/// each place a host socket lives (tmux's, the desktop's, ssh-agent's) that's there, but never
+/// one that holds the clone, a folder it may read or a temporary folder, nor `/tmp` itself.
+#[test]
+fn the_home_drives_and_host_sockets_are_hidden() {
+    let mut s = snapshot();
+    s.env.push(("XDG_RUNTIME_DIR".into(), "/run/user/1000".into()));
+    s.env.push(("SSH_AUTH_SOCK".into(), "/tmp/ssh-abc/agent.1".into()));
+    s.env.push(("TMUX_TMPDIR".into(), "/work/sockets".into()));
+    s.tmux = Some("/dev/shm/tmux-1000/default,42,0".into());
+    let uid = super::uid();
+    let mut l = machine_look();
+    l.drives = Ok(vec!["/mnt/c".into()]);
+    let there = |p: &str| (PathBuf::from(p), Some(PathBuf::from(p)));
+    let tmux = format!("/tmp/tmux-{uid}");
+    for (p, real) in [
+        there("/run/user/1000"),
+        there("/tmp/ssh-abc"),
+        there(&tmux),
+        there(&format!("/dev/shm/tmux-{uid}")),
+        (PathBuf::from("/home/tester"), Some(PathBuf::from("/data/home/tester"))),
+    ] {
+        l.seen.insert(p, real);
+    }
+    let p = judge_machine(&s, &l).unwrap();
+    let want: Vec<PathBuf> = [
+        "/home/tester",
+        "/data/home/tester",
+        "/mnt/c",
+        &tmux,
+        &format!("/dev/shm/tmux-{uid}"),
+        "/run/user/1000",
+        "/tmp/ssh-abc",
+    ]
+    .map(PathBuf::from)
+    .to_vec();
+    assert_eq!(p.hidden, want);
+    let places = socket_places(&s.env, s.tmux.as_deref(), 1000);
+    assert!(places.contains(&PathBuf::from("/work/sockets/tmux-1000")), "{places:?}");
+    // A socket straight in /tmp names the socket, never /tmp; a relative one is dropped.
+    let env = [("SSH_AUTH_SOCK".into(), "/tmp/agent.1".into())];
+    let places = socket_places(&env, Some(OsStr::new("relative,1,0")), 1000);
+    assert!(places.contains(&PathBuf::from("/tmp/agent.1")), "{places:?}");
+    assert!(!places.iter().any(|p| p == Path::new("/tmp") || p.is_relative()), "{places:?}");
+    let mut l = machine_look();
+    l.seen.insert("/run/user/1000", Some("/run/user/1000".into()));
+    let mut held = snapshot();
+    held.env.push(("XDG_RUNTIME_DIR".into(), "/run/user/1000".into()));
+    held.readable = vec!["/run/user/1000/docs".into()];
+    l.seen.insert("/run/user/1000/docs", Some("/run/user/1000/docs".into()));
+    let p = judge_machine(&held, &l).unwrap();
+    assert_eq!(p.hidden, [PathBuf::from("/home/tester")], "a folder it may read was hidden");
+}
+
+/// The CLI is found apart from the folders a session can write, and that's the one launched: a
+/// bare name on `PATH` skips a folder in the clone, a full path is taken as it is unless a session
+/// can write it, and a relative one refuses.
+#[test]
+fn the_cli_is_found_apart_from_what_a_session_can_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::store::scratch::dir().join("find-cli");
+    let _ = std::fs::remove_dir_all(&dir);
+    let (clone, safe) = (dir.join("clone/bin"), dir.join("bin"));
+    for d in [&clone, &safe] {
+        std::fs::create_dir_all(d).unwrap();
+        let exe = d.join("claude");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let writable = [dir.join("clone")];
+    let path = std::env::join_paths([&clone, &safe]).unwrap();
+    let found = std::fs::canonicalize(safe.join("claude")).unwrap();
+    assert_eq!(find_cli("claude", &path, &writable).as_ref(), Ok(&found));
+    let full = found.to_str().unwrap();
+    assert_eq!(find_cli(full, OsStr::new(""), &writable).as_ref(), Ok(&found));
+    let inside = clone.join("claude");
+    let why = find_cli(inside.to_str().unwrap(), &path, &writable).unwrap_err();
+    assert!(why.contains("a sandboxed session can write"), "{why}");
+    let why = find_cli("bin/claude", &path, &writable).unwrap_err();
+    assert!(why.contains("isn't a full path or a bare name"), "{why}");
+    let why = find_cli("claude", clone.as_os_str(), &writable).unwrap_err();
+    assert!(why.contains("isn't installed where taskman can find it"), "{why}");
+}
+
+/// At its launch, a session's clone is judged again as it is then, and its temporary folder must
+/// still be private: either changed since the preflight stops the start.
+#[test]
+fn a_launch_checks_the_clone_and_temporary_folder_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::store::scratch::dir().join("at-launch");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = temp::ready_root(&dir.join("state"), &dir).unwrap();
+    let name = temp::session(&root, None, true).unwrap();
+    let mut r = record(Stage::Ready);
+    (r.path, r.real) = (dir.join("clone"), dir.join("clone"));
+    let mut p = judge_machine(&snapshot(), &machine_look()).unwrap();
+    (p.temp_root, p.temp) = (root.clone(), name.clone());
+    let why = at_launch(&r, &p).unwrap_err();
+    assert!(!why.contains("temporary folder"), "the clone wasn't judged: {why}");
+    assert!(temp::still_private(&root, &name));
+    std::fs::set_permissions(root.join(&name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!temp::still_private(&root, &name), "a folder others can read");
+    std::fs::set_permissions(root.join(&name), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!temp::still_private(&root, "../x"), "a name that isn't one of taskman's");
+    std::fs::remove_dir(root.join(&name)).unwrap();
+    assert!(!temp::still_private(&root, &name), "a folder that's gone");
 }
 
 #[test]
@@ -145,6 +264,10 @@ fn each_machine_step_refuses_in_order() {
         assert!(why.contains(said), "{why}");
     };
     let s = snapshot();
+    let mut l = machine_look();
+    l.claude =
+        Err("/work/clones/ENG-52/claude is in a folder a sandboxed session can write".into());
+    refused(&s, &l, "a sandboxed session can write");
     let mut l = machine_look();
     l.temp = Err("couldn't make a folder in /tmp".into());
     refused(&s, &l, "couldn't make a folder");
@@ -190,8 +313,24 @@ fn each_machine_step_refuses_in_order() {
     refused(&s, &l, "sandbox.filesystem.allowWrite");
     let mut l = machine_look();
     let entry = r#"{"projects":{"/work/clones/ENG-52":{"mcpServers":{"db":{}}}}}"#;
-    l.claude_json = Ok(Some(entry.into()));
+    l.claude_json = vec![Ok(Some(entry.into()))];
     refused(&s, &l, "claude mcp remove");
+    // Each of its files: one with a custom login URL, say.
+    let mut two = snapshot();
+    two.claude_json.push("/home/tester/.claude-custom-oauth.json".into());
+    l.claude_json = vec![Ok(None), Ok(Some(entry.into()))];
+    refused(&two, &l, "~/.claude-custom-oauth.json gives");
+    for (name, value, said) in [
+        ("HOME", "", "HOME isn't a full path"),
+        ("HOME", "home", "HOME isn't a full path"),
+        ("CLAUDE_CONFIG_DIR", "", "CLAUDE_CONFIG_DIR isn't a full path"),
+        ("CLAUDE_CONFIG_DIR", "/work/clones/ENG-52/c", "CLAUDE_CONFIG_DIR is in a folder"),
+    ] {
+        let mut e = snapshot();
+        e.env.retain(|(k, _)| k != name);
+        e.env.push((name.into(), value.into()));
+        refused(&e, &machine_look(), said);
+    }
     let mut r = snapshot();
     r.readable = vec!["/work/acme/docs".into()];
     refused(&r, &machine_look(), "Also readable");
@@ -205,6 +344,27 @@ fn each_machine_step_refuses_in_order() {
     d.repo = "/work/a[b]".into();
     d.record.as_mut().unwrap().owner.repo = d.repo.clone();
     refused(&d, &machine_look(), "can't be hidden from the session");
+}
+
+#[test]
+fn names_that_read_as_secrets() {
+    for name in [
+        "BORG_PASSPHRASE",
+        "DOCKER_AUTH_CONFIG",
+        "AUTH_HEADER",
+        "REGISTRY_AUTH",
+        "SLACK_WEBHOOK_URL",
+        "AZURE_CONNECTION_STRING",
+        "MONGODB_URI",
+        "SESSION_COOKIE",
+        "X_PRIVATE_KEY",
+        "AWS_CREDS",
+    ] {
+        assert!(secret(name), "{name}");
+    }
+    for name in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "AUTHOR", "PATH", "EDITOR"] {
+        assert!(!secret(name), "{name}");
+    }
 }
 
 #[test]
@@ -283,4 +443,17 @@ fn a_bare_shell_is_found_on_the_filtered_path() {
     let set = |k: &str| p.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     assert_eq!(set("PATH"), Some(Some("/usr/bin".into())), "the session would get the clone's bin");
     assert_eq!(set("SHELL"), None, "a bare shell is kept as it is");
+}
+
+/// The folder is judged before the machine is looked at: a ticket whose clone isn't its own gets
+/// no temporary folder, and its root isn't made.
+#[test]
+fn check_looks_at_the_machine_only_once_the_folder_passes() {
+    let mut s = snapshot();
+    s.clone_id = None;
+    let checked = check(&s);
+    assert!(checked.verdict.is_err() && checked.temp.is_none());
+    let places = s.write.places();
+    assert!(temp::noted_roots(&places.state).is_empty(), "a root was made");
+    assert!(!places.parent.exists(), "its parent was made");
 }

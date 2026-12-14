@@ -200,6 +200,19 @@ impl Line {
         Line::of(&[cwd, repo], &Cli::Claude.home().join("settings.json"), status, launch)
     }
 
+    /// A sandboxed session's, for start `launch` with its status file at `status`: it saves the
+    /// limits and the cost, and runs no line of the user's, which would run on the host, in the
+    /// clone (`command` names no settings file, and `run` then runs nothing).
+    pub fn sandboxed(status: &Path, launch: &str) -> Line {
+        Line {
+            own: Own::Quiet,
+            status: status.into(),
+            launch: launch.into(),
+            user: PathBuf::new(),
+            projects: Vec::new(),
+        }
+    }
+
     fn of(projects: &[&Path], user: &Path, status: &Path, launch: &str) -> Line {
         // A path that isn't text can't go on a command line whole, and the command would then
         // check other files than these.
@@ -226,12 +239,14 @@ impl Line {
             return None;
         }
         let mut command = format!(
-            "{} statusline --status {} --launch {} --user {}",
+            "{} statusline --status {} --launch {}",
             shell_quote(exe),
             shell_quote(&self.status),
             quote(&self.launch),
-            shell_quote(&self.user)
         );
+        if !self.user.as_os_str().is_empty() {
+            command += &format!(" --user {}", shell_quote(&self.user));
+        }
         for folder in &self.projects {
             command += &format!(" --project {}", shell_quote(folder));
         }

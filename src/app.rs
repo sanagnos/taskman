@@ -426,6 +426,10 @@ pub struct App {
     /// answers without the machine.
     #[cfg(target_os = "linux")]
     preflight: Arc<preflight::Preflighter>,
+    /// Checks again, as a sandboxed session starts, what its preflight checked by path
+    /// (`sandbox::preflight::at_launch`); a test's answers in place of the disk.
+    #[cfg(target_os = "linux")]
+    at_launch: Arc<preflight::AtLaunch>,
     /// The last tracker or PR fetch's id (`Remote::start`), or open issues list's
     /// (`add_form::Listing`), which its reply carries so a late one is told from the latest.
     fetches: u64,
@@ -587,6 +591,8 @@ impl App {
             preflights: 0,
             #[cfg(target_os = "linux")]
             preflight: Arc::new(crate::sandbox::preflight::check),
+            #[cfg(target_os = "linux")]
+            at_launch: Arc::new(crate::sandbox::preflight::at_launch),
             fetches: 0,
             updater,
             save_errors: Default::default(),

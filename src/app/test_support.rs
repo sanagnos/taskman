@@ -54,6 +54,7 @@ pub(crate) fn offline(saved: Saved) -> App {
             temp: None,
             verdict: Err("no sandbox in tests".into()),
         });
+        app.at_launch = Arc::new(|_, _| Err("no sandbox in tests".into()));
     }
     app.probe_fork =
         Arc::new(|_| Ok(crate::coding_cli::ForkProbe { version: None, snapshot_off: true }));

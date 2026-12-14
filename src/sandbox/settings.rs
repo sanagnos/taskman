@@ -205,6 +205,8 @@ impl File {
 const SETTINGS_MOST: u64 = 4 << 20;
 
 /// The most of the CLI's own `.claude.json` read: it keeps each folder's history too, so it grows.
+/// Parsed whole, a file this size can take several times as much memory for the moment the check
+/// runs, on the preflight's thread.
 pub const CLAUDE_JSON_MOST: u64 = 64 << 20;
 
 /// The text of the file at `path`, read without waiting (`O_NONBLOCK`), so a named pipe or a device
@@ -214,7 +216,10 @@ pub const CLAUDE_JSON_MOST: u64 = 64 << 20;
 pub fn read_capped(path: &Path, most: u64) -> Result<Option<String>, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let opened = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path);
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path);
     let file = match opened {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -250,16 +255,29 @@ pub fn claude_json_refusal(
     let text = match text {
         Ok(Some(t)) => t,
         Ok(None) => return None,
+        Err(why) if why.starts_with("it's over") => {
+            return Some(format!(
+                "{shown} {why}, too big for taskman to check which MCP servers it gives the \
+                 clone's folder: Claude Code keeps every folder's history there, so remove the \
+                 entries under \"projects\" for folders you no longer use, or turn Sandbox off for \
+                 this project"
+            ));
+        }
         Err(why) => {
             return Some(format!(
-                "{shown} can't be read ({why}), so taskman can't tell which MCP servers the clone's \
-                 folder has: fix it to start sandboxed"
+                "{shown} can't be read ({why}), so taskman can't tell which MCP servers it gives \
+                 the clone's folder: make it a readable file, or turn Sandbox off for this project"
             ));
         }
     };
     let v = match serde_json::from_str::<Value>(text) {
         Ok(v) if v.is_object() => v,
-        _ => return Some(format!("{shown} isn't valid JSON: fix it to start sandboxed")),
+        _ => {
+            return Some(format!(
+                "{shown} isn't valid JSON, so taskman can't tell which MCP servers it gives the \
+                 clone's folder: fix or move it, or turn Sandbox off for this project"
+            ));
+        }
     };
     let projects = v["projects"].as_object()?;
     let entry = clone.iter().find_map(|c| projects.get(c.to_str()?))?;
@@ -789,7 +807,9 @@ mod tests {
         }
         assert_eq!(claude_json_refusal(path, &Ok(None), &clone), None);
         let why = claude_json_refusal(path, &Err("denied".into()), &clone).unwrap();
-        assert!(why.contains("can't be read (denied)"), "{why}");
+        assert!(why.contains("can't be read (denied)") && why.ends_with("for this project"));
+        let big = claude_json_refusal(path, &Err("it's over 64 MiB".into()), &clone).unwrap();
+        assert!(big.contains("over 64 MiB, too big") && big.contains("\"projects\""), "{big}");
     }
 
     #[test]

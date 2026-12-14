@@ -433,18 +433,26 @@ fn taskman() -> anyhow::Result<()> {
             // own and might otherwise run on, if the CLI's own cleanup misses it.
             proc::stop_on_signals();
             let state = args.get(2).map(String::as_str).unwrap_or("idle");
-            hook::run(state, args.get(3..).unwrap_or(&[]));
+            hook::run(state, args.get(3..).unwrap_or(&[]), false);
             return Ok(());
         }
         // A sandboxed session's hook, `sandbox-hook STATE_FOLDER STATE ...`: its git goes by the
         // records in the state folder its command line names. A command an older taskman doesn't
-        // know, so after a downgrade a sandboxed session still running fails its hooks rather
-        // than have one without the guard run git in its clone.
+        // know, so after a downgrade a sandboxed session still running fails its hooks (exit 2,
+        // which the command turns into 1: `hook::sandboxed_settings_json`) rather than have one
+        // without the guard run git in its clone.
         Some("sandbox-hook") => {
-            clone::guard_from(std::path::Path::new(args.get(2).map_or("", String::as_str)));
+            // First, out of the clone the CLI starts it in, whose files the session writes: into
+            // the state folder its command line names, never one the environment says.
+            let state = std::path::Path::new(args.get(2).map_or("", String::as_str));
+            if !state.is_absolute() || std::env::set_current_dir(state).is_err() {
+                eprintln!("taskman: a sandboxed session's hook can't go to its state folder");
+                std::process::exit(1);
+            }
+            clone::guard_from(state);
             proc::stop_on_signals();
-            let state = args.get(3).map(String::as_str).unwrap_or("idle");
-            hook::run(state, args.get(4..).unwrap_or(&[]));
+            let word = args.get(3).map(String::as_str).unwrap_or("idle");
+            hook::run(word, args.get(4..).unwrap_or(&[]), true);
             return Ok(());
         }
         // Run by Claude Code as a session's status line (`hook::settings_json`). No signal

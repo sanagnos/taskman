@@ -711,6 +711,16 @@ impl Guard {
             ))
         };
         for p in folders {
+            // Compared as written, so only a full path with no `..`: `.` would resolve against
+            // the process's folder, which for a hook is where the CLI started it.
+            let parent = p.components().any(|c| c == std::path::Component::ParentDir);
+            if !p.is_absolute() || parent {
+                return Err(refused(format!(
+                    "git isn't run in {}: taskman can't tell it apart from sandboxed sessions' \
+                     clones, as it isn't a full path",
+                    crate::untrusted::path(p)
+                )));
+            }
             if let Some(at) = inside(&paths, p) {
                 return Err(shown(at));
             }
@@ -1359,6 +1369,12 @@ pub(crate) mod tests {
         assert!(one.allowed_with(p, Path::new("/c/clone-2")).is_ok(), "a sibling's name");
         assert!(one.allowed_with(p, Path::new("/c")).is_ok(), "the folder around it");
         assert!(one.allowed_with(p, p).is_ok());
+        // A path it can't compare as written, only while there are records.
+        for odd in [".", "clone", "/c/x/../clone", "/work/acme/.."] {
+            assert!(one.allowed_with(p, Path::new(odd)).is_err(), "{odd}");
+            assert!(one.allowed_with(Path::new(odd), p).is_err(), "{odd}");
+            given(&[]).allowed_with(p, Path::new(odd)).unwrap();
+        }
     }
 
     /// Records handed to a guard refuse git there from any thread: the guard is one value,

@@ -10,7 +10,7 @@ use super::{WriteList, readable, settings, temp};
 use crate::clone::{Found, Record, Stage};
 use crate::jail::Programs;
 use crate::store::Cli;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,13 +24,16 @@ pub const CLAUDE_FLOOR: &str = "2.1.346";
 /// it can't be told.
 const GIT_LIMIT: Duration = Duration::from_secs(10);
 
-/// What a start is judged by, from the TUI's saved state and memory alone: taken on the UI
-/// thread, so it reads nothing from the disk.
+/// What a start is judged by, from the TUI's saved state and memory: taken on the UI thread, so it
+/// reads no more of the disk than an unsandboxed start does (whether there's a conversation to
+/// resume, where taskman's own files are).
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     /// The session's name, for messages.
     pub name: String,
     pub cli: Cli,
+    /// The command its CLI runs as (`Cli::program`), found on `PATH` when it's a bare name.
+    pub program: String,
     /// The project's main checkout.
     pub repo: PathBuf,
     /// The project's Folder setting is "Inside" (`WorktreePrefs::inside`).
@@ -47,16 +50,19 @@ pub struct Snapshot {
     pub hosts: Vec<String>,
     /// It starts a new conversation, so it gets a new temporary folder.
     pub fresh: bool,
-    /// The variables the project's tracker reads its token from (`env:NAME`), held from the
-    /// session's commands.
+    /// The variables taskman's accounts read their tokens from (`env:NAME`), every project's,
+    /// held from the session's commands.
     pub accounts: Vec<String>,
     pub write: WriteList,
     /// The environment the session inherits: the TUI's.
     pub env: Vec<(OsString, OsString)>,
-    /// The home folder, Claude Code's own folder (`Cli::home`) and its `.claude.json`.
+    /// The TUI's `TMUX`, which the session doesn't inherit: its server's socket is hidden.
+    pub tmux: Option<OsString>,
+    /// The home folder, Claude Code's own folder (`Cli::home`) and the files it keeps its folders'
+    /// settings in (`.claude.json`, and where it keeps them under other names).
     pub home: PathBuf,
     pub claude_home: PathBuf,
-    pub claude_json: PathBuf,
+    pub claude_json: Vec<PathBuf>,
     /// taskman's own folders and files and the CLIs' own (`readable::Kept::own`).
     pub own: Vec<PathBuf>,
     /// The running taskman, which the session's hooks and status line run.
@@ -70,6 +76,8 @@ pub struct FolderLook {
     pub git_dir: Result<(), String>,
     pub resolved: Option<PathBuf>,
     pub found: Option<Found>,
+    /// The clone's `.git` is a folder, not a link or a file (`dot_git`).
+    pub dot_git: bool,
 }
 
 /// What `look_machine` saw, made and found.
@@ -79,6 +87,8 @@ pub struct MachineLook {
     /// folders made ready.
     pub temp: Result<(PathBuf, String), String>,
     pub shared: Result<(), String>,
+    /// The CLI found apart from the write list, and what it says its version is.
+    pub claude: Result<PathBuf, String>,
     pub version: Option<String>,
     pub writable: Vec<PathBuf>,
     pub programs: Result<Programs, String>,
@@ -90,7 +100,7 @@ pub struct MachineLook {
     pub drives: Result<Vec<PathBuf>, String>,
     pub settings: Vec<settings::File>,
     pub drop_ins: Result<(), String>,
-    pub claude_json: Result<Option<String>, String>,
+    pub claude_json: Vec<Result<Option<String>, String>>,
     /// The temporary folders, which hold other sessions' files (`temp::Places::folders`).
     pub temps: Vec<PathBuf>,
     pub seen: Seen,
@@ -100,8 +110,9 @@ pub struct MachineLook {
 /// its environment and its hooks' command line) is built from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Policy {
-    /// The clone it works in, and its record's id and branch.
+    /// The clone it works in, as written and where it leads, and its record's id and branch.
     pub folder: PathBuf,
+    pub real: PathBuf,
     pub record: String,
     pub branch: String,
     /// The project's checkout, which it doesn't read, as written and resolved.
@@ -111,6 +122,11 @@ pub struct Policy {
     pub temp_root: PathBuf,
     pub temp: String,
     pub shared: Vec<PathBuf>,
+    /// What its commands don't read besides: the home folder (each as written and resolved), the
+    /// folders Windows drives are on, and where the user's unix sockets are (`socket_places`).
+    pub hidden: Vec<PathBuf>,
+    /// Its CLI, as the preflight found it and read its version: what's started.
+    pub claude: PathBuf,
     /// The programs taskman's own commands for it run, and the sandbox's socat.
     pub programs: Programs,
     pub socat: PathBuf,
@@ -147,7 +163,8 @@ pub fn look_folder(s: &Snapshot) -> FolderLook {
     let git_dir = git_dir(&s.repo);
     let resolved = s.record.as_ref().and_then(|r| std::fs::canonicalize(&r.path).ok());
     let found = s.record.as_ref().map(|r| crate::clone::observe(r).at_path);
-    FolderLook { git_dir, resolved, found }
+    let dot_git = s.record.as_ref().is_some_and(dot_git);
+    FolderLook { git_dir, resolved, found, dot_git }
 }
 
 /// Whether `repo` is definitely a repository: `git rev-parse --git-dir` answered, in time.
@@ -186,16 +203,59 @@ pub fn judge_folder(s: &Snapshot, look: &FolderLook) -> Result<(), String> {
     if s.cwd != record.path {
         return Err(format!("it would start outside its clone at {shown}"));
     }
-    if look.resolved.as_deref() != Some(record.real.as_path()) {
+    judge_clone(record, look.resolved.as_deref(), look.found.as_ref(), look.dot_git)
+}
+
+/// Whether clone `record`'s folder is still its own: it leads where it was made (`resolved`), its
+/// identity is the record's (`found`), unsealed, and its `.git` is a folder (`dot_git`), so the
+/// CLI keys its settings for the folder by the clone's own path, not a repository its `.git`
+/// would point to.
+fn judge_clone(
+    record: &Record,
+    resolved: Option<&Path>,
+    found: Option<&Found>,
+    dot_git: bool,
+) -> Result<(), String> {
+    let shown = crate::untrusted::path(&record.path);
+    if resolved != Some(record.real.as_path()) {
         return Err(format!("{shown} leads somewhere other than its clone; move what's there"));
     }
-    match &look.found {
-        Some(Found::Ours { sealed: false, token }) if *token || has_birth(record) => Ok(()),
-        Some(Found::Ours { sealed: true, .. }) => Err(format!("its clone at {shown} is sealed")),
-        Some(Found::Unknown(why)) => Err(why.clone()),
-        Some(Found::Absent) => Err(format!("its clone at {shown} is gone")),
-        _ => Err(crate::clone::not_ours(record, true)),
+    match found {
+        Some(Found::Ours { sealed: false, token }) if *token || has_birth(record) => {}
+        Some(Found::Ours { sealed: true, .. }) => {
+            return Err(format!("its clone at {shown} is sealed"));
+        }
+        Some(Found::Unknown(why)) => return Err(why.clone()),
+        Some(Found::Absent) => return Err(format!("its clone at {shown} is gone")),
+        _ => return Err(crate::clone::not_ours(record, true)),
     }
+    if !dot_git {
+        return Err(format!(
+            "the .git in its clone at {shown} isn't a folder, as taskman made it: close the ticket \
+             and add it again"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether clone `record`'s `.git` is a folder, not a link or a `gitdir:` file.
+fn dot_git(record: &Record) -> bool {
+    std::fs::symlink_metadata(record.real.join(".git")).is_ok_and(|m| m.is_dir())
+}
+
+/// What the preflight checked by path, checked again as the session starts (`App::preflown`), as
+/// they can change meanwhile: the clone is still its own (`judge_clone`), and the session's
+/// temporary folder is still a private folder of the user's.
+pub fn at_launch(record: &Record, p: &Policy) -> Result<(), String> {
+    let resolved = std::fs::canonicalize(&record.path).ok();
+    let found = crate::clone::observe(record).at_path;
+    judge_clone(record, resolved.as_deref(), Some(&found), dot_git(record))?;
+    if !temp::still_private(&p.temp_root, &p.temp) {
+        return Err(
+            "its temporary folder changed since it was checked; press Enter to try again".into()
+        );
+    }
+    Ok(())
 }
 
 fn has_birth(r: &Record) -> bool {
@@ -213,9 +273,10 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
         temp::session(&root, kept, s.fresh).map(|name| (root, name))
     });
     let shared = temp::ready_shared(&temp::shared(&places.env, uid(), &places.parent));
-    let version = s.cli.version();
     let writable = s.write.look();
     let path = var(&s.env, "PATH").unwrap_or_default();
+    let claude = find_cli(&s.program, &path, &writable);
+    let version = claude.as_ref().ok().and_then(|c| version(c, &s.env, &places.state));
     let programs = Programs::find_apart(&path, &writable);
     let socat = super::resolve_apart("socat", &path, &writable)
         .and_then(|p| p.ok_or_else(|| "socat isn't installed".to_string()));
@@ -233,7 +294,9 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
             .into_iter()
             .map(|(path, managed)| settings::File::read(path, managed))
             .collect();
-    let claude_json = settings::read_capped(&s.claude_json, settings::CLAUDE_JSON_MOST);
+    let claude_json = (s.claude_json.iter())
+        .map(|f| settings::read_capped(f, settings::CLAUDE_JSON_MOST))
+        .collect();
     let readable: Vec<PathBuf> =
         s.readable.iter().filter_map(|t| super::readable(t, &s.home, &s.repo).ok()).collect();
     let mut paths: Vec<PathBuf> = env::named(&s.env);
@@ -245,9 +308,11 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
     paths.extend(writable.iter().cloned());
     let temps = places.folders();
     paths.extend(temps.iter().cloned());
+    paths.extend(socket_places(&s.env, s.tmux.as_deref(), uid()));
     MachineLook {
         temp,
         shared,
+        claude,
         version,
         writable,
         programs,
@@ -261,6 +326,36 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
         temps,
         seen: Seen::look(paths.iter().map(PathBuf::as_path)),
     }
+}
+
+/// The CLI `program` names (`Cli::program`): a full path as it is, a bare name found on `path`,
+/// each apart from the write list (`resolve_apart`), which a session could put a `claude` of its
+/// own in.
+fn find_cli(program: &str, path: &OsStr, writable: &[PathBuf]) -> Result<PathBuf, String> {
+    let given = Path::new(program);
+    let (name, path) = match given.is_absolute() {
+        true => (program, OsStr::new("/")),
+        false if program.contains('/') => {
+            return Err(format!(
+                "the CLI's command, {}, isn't a full path or a bare name, so it could be one a \
+                 session made: set it to a full path",
+                crate::untrusted::line(program)
+            ));
+        }
+        false => (program, path),
+    };
+    super::resolve_apart(name, path, writable)?.ok_or_else(|| {
+        format!("{} isn't installed where taskman can find it", crate::untrusted::line(program))
+    })
+}
+
+/// What `claude --version` says, run from `dir` (the state folder, never the clone) with the
+/// environment `env`.
+fn version(claude: &Path, env: &[(OsString, OsString)], dir: &Path) -> Option<String> {
+    let mut cmd = std::process::Command::new(claude);
+    cmd.env_clear().envs(env.iter().map(|(k, v)| (k, v))).current_dir(dir).arg("--version");
+    let out = crate::proc::run(&mut cmd, Duration::from_secs(5)).ok()?;
+    crate::util::parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Asks `git` whether it honours `GIT_CONFIG_COUNT` (`env::PROBE`), in folder `dir`, with nothing
@@ -281,6 +376,7 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
     let (temp_root, temp) = look.temp.clone()?;
     look.shared.clone()?;
     // 4. The machine: the CLI, the programs, the environment, git's pins and the drives.
+    let claude = look.claude.clone()?;
     cli(s.cli, look.version.as_deref())?;
     let writable = Writable(&look.writable);
     let programs = look.programs.clone()?;
@@ -294,7 +390,28 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
                 crate::untrusted::path(&s.exe)
             ));
         }
-        None => return Err("taskman couldn't find its own program".into()),
+        None => {
+            return Err("taskman couldn't find its own program; if it was updated since it \
+                        started, restart taskman"
+                .into());
+        }
+    }
+    // Where the CLI finds the user's settings and its own file: a value taskman can't compare, or
+    // one the session can write, would have it read other files than the ones checked here.
+    for name in ["HOME", "CLAUDE_CONFIG_DIR"] {
+        let Some(value) = var(&s.env, name) else { continue };
+        let at = Path::new(&value);
+        let why = if !at.is_absolute() {
+            "isn't a full path, so taskman can't tell which settings Claude Code would read"
+        } else if inside(at) {
+            "is in a folder a sandboxed session can write, so the session could change the \
+             settings Claude Code reads"
+        } else {
+            continue;
+        };
+        return Err(format!(
+            "{name} {why}; change it where taskman starts, or turn Sandbox off for this project"
+        ));
     }
     let mut changes = Vec::new();
     for (name, value) in &s.env {
@@ -320,8 +437,10 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         return Err(why);
     }
     let clone = [record.path.as_path(), record.real.as_path()];
-    if let Some(why) = settings::claude_json_refusal(&s.claude_json, &look.claude_json, &clone) {
-        return Err(why);
+    for (file, text) in s.claude_json.iter().zip(&look.claude_json) {
+        if let Some(why) = settings::claude_json_refusal(file, text, &clone) {
+            return Err(why);
+        }
     }
     // 6. "Also readable", judged in full.
     let own = [&s.own[..], &look.temps[..]].concat();
@@ -345,14 +464,18 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
     let held = held(&s.accounts, &s.env, &look.settings);
     // 8. What its hooks are told, on their command line, comes from these.
     let shared = temp::shared(&s.write.places().env, uid(), &s.write.places().parent);
+    let hidden = hidden(s, look, record, &drives, &reads)?;
     Ok(Policy {
         folder: record.path.clone(),
+        real: record.real.clone(),
         record: record.id.clone(),
         branch: record.branch.clone(),
         checkout,
+        hidden,
         temp_root,
         temp,
         shared,
+        claude,
         programs,
         socat,
         env: changes,
@@ -360,6 +483,80 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         hosts,
         held,
     })
+}
+
+/// What the session's commands don't read besides its checkout and the shared temporary folders:
+/// the home folder, as written and resolved; the drives; and each of the user's socket places
+/// that's there (`socket_places`), unless it holds the clone, a readable folder or the session's
+/// temporary folders, which hiding it would hide too, as would one of `SOCKET_TOPS`. Each must be
+/// a path the sandbox's settings can hold.
+fn hidden(
+    s: &Snapshot,
+    look: &MachineLook,
+    record: &crate::clone::Record,
+    drives: &[PathBuf],
+    reads: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let mut out = vec![s.home.clone()];
+    out.extend(look.seen.real(&s.home).filter(|r| *r != s.home).map(Path::to_path_buf));
+    out.extend(drives.iter().cloned());
+    let given: Vec<&Path> = [record.path.as_path(), record.real.as_path()]
+        .into_iter()
+        .chain(reads.iter().map(PathBuf::as_path))
+        .chain(look.temps.iter().map(PathBuf::as_path))
+        .collect();
+    for place in socket_places(&s.env, s.tmux.as_deref(), uid()) {
+        let there = look.seen.real(&place).is_some();
+        let holds = given.iter().any(|g| g.starts_with(&place));
+        if there && !holds && !SOCKET_TOPS.iter().any(|t| Path::new(t) == place) {
+            out.push(place);
+        }
+    }
+    for p in &out {
+        if super::plain(p).is_none() {
+            return Err(format!(
+                "{} has a character the sandbox's settings can't hold (* ? [ ] {{ }} \\ or a \
+                 line break), so it can't be hidden from the session",
+                crate::untrusted::path(p)
+            ));
+        }
+    }
+    out.dedup();
+    Ok(out)
+}
+
+/// The top folders a socket place never is: hiding one would hide the rest with it.
+const SOCKET_TOPS: [&str; 5] = ["/", "/tmp", "/run", "/var/run", "/var/tmp"];
+
+/// Where the user's unix sockets are, from the environment `env` taskman starts in and user id
+/// `uid`: tmux's folder in /tmp and in `TMUX_TMPDIR`; the folder of the socket `TMUX` names (the
+/// background service's tmux server's, when taskman runs in it), `tmux`, which the session's own
+/// environment doesn't have; the runtime folder
+/// (`XDG_RUNTIME_DIR`: the user bus, gpg's agent, a rootless docker); an ssh agent's; X's and
+/// ICE's; and docker's socket. A socket right in one of `SOCKET_TOPS` is named itself. Hidden
+/// from the session's commands besides the sandbox's own refusal to make a unix socket
+/// (`allowAllUnixSockets`), as one of these runs commands outside the sandbox (`tmux
+/// new-window`, `systemd-run --user`).
+pub fn socket_places(env: &[(OsString, OsString)], tmux: Option<&OsStr>, uid: u32) -> Vec<PathBuf> {
+    let var = |name: &str| var(env, name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let place = |socket: &Path| match socket.parent() {
+        Some(p) if !SOCKET_TOPS.iter().any(|t| Path::new(t) == p) => p.to_path_buf(),
+        _ => socket.to_path_buf(),
+    };
+    let mut out = vec![PathBuf::from(format!("/tmp/tmux-{uid}"))];
+    out.extend(var("TMUX_TMPDIR").map(|d| d.join(format!("tmux-{uid}"))));
+    let tmux = tmux.and_then(OsStr::to_str).and_then(|t| t.rsplitn(3, ',').nth(2));
+    let tmux = tmux.filter(|t| !t.is_empty()).map(PathBuf::from);
+    out.extend(tmux.as_deref().map(place));
+    out.extend(var("XDG_RUNTIME_DIR"));
+    out.extend(var("SSH_AUTH_SOCK").as_deref().map(place));
+    out.extend(
+        ["/tmp/.X11-unix", "/tmp/.ICE-unix", "/run/docker.sock", "/var/run/docker.sock"]
+            .map(PathBuf::from),
+    );
+    out.retain(|p| p.is_absolute());
+    out.dedup();
+    out
 }
 
 /// Step 4's check of the CLI: Claude Code, at least `CLAUDE_FLOOR`, answering its version.
@@ -401,18 +598,35 @@ fn denial(repo: &Path, seen: &Seen) -> Result<Vec<PathBuf>, String> {
 }
 
 /// The words that mark an environment variable as a secret, in its name.
-const SECRET_WORDS: [&str; 6] = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "KEY"];
+const SECRET_WORDS: [&str; 12] = [
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
+    "CREDENTIAL",
+    "CREDS",
+    "KEY",
+    "PRIVATE",
+    "COOKIE",
+    "WEBHOOK",
+    "CONNECTION_STRING",
+];
 
 /// The endings and whole names that mark one too: a personal access token, a connection string
-/// with its password in it. Not `AUTH`, which would take `GIT_AUTHOR_NAME`, and commits need it.
-const SECRET_ENDS: [&str; 5] = ["_PAT", "_DSN", "_PASS", "_PWD", "_JWT"];
-const SECRET_NAMES: [&str; 2] = ["DATABASE_URL", "REDIS_URL"];
+/// with its password in it. `AUTH` only as a word of its own (`DOCKER_AUTH_CONFIG`), not inside
+/// one: `GIT_AUTHOR_NAME`, which commits need.
+const SECRET_ENDS: [&str; 6] = ["_PAT", "_DSN", "_PASS", "_PWD", "_JWT", "_AUTH"];
+const SECRET_NAMES: [&str; 5] =
+    ["DATABASE_URL", "REDIS_URL", "MONGODB_URI", "MONGO_URL", "POSTGRES_URL"];
 
 /// Whether variable `name` reads as a secret's.
 fn secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     SECRET_WORDS.iter().any(|w| upper.contains(w))
         || SECRET_ENDS.iter().any(|e| upper.ends_with(e))
+        || upper.starts_with("AUTH_")
+        || upper.contains("_AUTH_")
         || SECRET_NAMES.contains(&upper.as_str())
 }
 

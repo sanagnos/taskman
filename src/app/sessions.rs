@@ -1,6 +1,7 @@
 //! The sessions in the pane: starting them (one copy each, under the owner lock), their names,
 //! and handing them to another terminal (`ctrl+a t`, `taskman resume`) and back.
 
+use super::launch::Given;
 use super::poll::remove_status_at;
 use super::sync::Msg;
 use super::{AgentState, App, Away, Gone, Id, Level, Mode};
@@ -201,8 +202,10 @@ impl App {
             return;
         }
         // Nor before its project's own GitHub account's token is read for it, which goes in its
-        // environment: gh's answer wakes the loop, and the start queue tries again (`start`).
-        if self.gh_token_wait(i) {
+        // environment: gh's answer wakes the loop, and the start queue tries again (`start`). A
+        // sandboxed session's gets none.
+        let sandboxed = self.sandboxed(&self.tickets[i].t);
+        if !sandboxed && self.gh_token_wait(i) {
             self.tickets[i].start = true;
             return;
         }
@@ -272,10 +275,11 @@ impl App {
         }
         let hold = hold.taskman();
         // A sandboxed ticket's starts once its preflight passes, never in its clone, nor its
-        // project's checkout, without the sandbox: it runs on a worker, with the claim held.
-        if self.sandboxed(&self.tickets[i].t) {
+        // project's checkout, without the sandbox: it runs on a worker, with the claim held, and
+        // its reply starts it (`preflown`).
+        if sandboxed {
             #[cfg(target_os = "linux")]
-            self.start_preflight(i, hold);
+            self.start_preflight(i, hold, woken);
             #[cfg(not(target_os = "linux"))]
             {
                 drop(hold);
@@ -285,12 +289,25 @@ impl App {
             }
             return;
         }
+        self.spawn_session(i, hold, woken, Given::Token(token.as_ref()), without);
+    }
+
+    /// Starts ticket `i`'s session in its pane, its claim `hold` taken: what `start_session` does
+    /// once nothing stops it, `woken` and with what it gives the session (`Given`) as it found
+    /// them, `without` saying why it has no token where it should.
+    pub(super) fn spawn_session(
+        &mut self,
+        i: usize,
+        hold: resume::Hold,
+        woken: bool,
+        given: super::launch::Given,
+        without: Option<String>,
+    ) {
         self.fork_source_gone(i);
         let area = self.areas.claude;
         let name = self.qualified(&self.tickets[i].t);
         let launch = super::launch::launch_id();
-        let (cmd, watch, resumed) =
-            self.starting(i, &name, &launch, Instant::now(), woken, token.as_ref());
+        let (cmd, watch, resumed) = self.starting(i, &name, &launch, Instant::now(), woken, given);
         // What the status file says is an earlier start's: at taskman's next start it would pass
         // for the session's latest conversation (`take_leftover_status`).
         let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
@@ -561,6 +578,7 @@ impl App {
         let tv = &mut self.tickets[i];
         tv.stop_session();
         let path = resume::owner_file(&tv.t.repo, &tv.t.key);
+        tv.hold = tv.take_hold();
         if tv.hold.is_none() {
             tv.hold = resume::take(&path).ok().and_then(Result::ok);
         }

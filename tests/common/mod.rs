@@ -94,7 +94,15 @@ pub fn sandbox_tmp(dir: &Path) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     dir.hash(&mut hasher);
-    PathBuf::from(format!("/tmp/tm{:06x}", hasher.finish() >> 40))
+    // `t` and five base-36 digits: 6 characters leave a session's folder 63 long with a 10-digit
+    // uid (SSSD's and AD's id mapping give those), and 60 million names.
+    let mut n = hasher.finish();
+    let mut name = String::from("t");
+    for _ in 0..5 {
+        name.push(char::from_digit((n % 36) as u32, 36).unwrap());
+        n /= 36;
+    }
+    PathBuf::from("/tmp").join(name)
 }
 
 /// `sandbox_tmp`'s folder for the test at `dir`, made; taken away, with all in it, when dropped.

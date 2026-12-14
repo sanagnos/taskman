@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::launch::Given;
 use crate::coding_cli::ForkProbe;
 use crate::store::Cli;
 use std::sync::Arc;
@@ -252,7 +253,7 @@ fn a_fork_added_again_still_keeps_its_own_system_prompt() {
     assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
     let t = app.tickets[index(&app, "acme-deep-dive")].t.clone();
     let argv: Vec<String> = app
-        .build_command(&t, "acme-deep-dive", "start", app.resume_id(&t), None)
+        .build_command(&t, "acme-deep-dive", "start", app.resume_id(&t), Given::Token(None))
         .get_argv()
         .iter()
         .map(|a| a.to_string_lossy().into_owned())

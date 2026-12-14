@@ -66,7 +66,7 @@ pub struct TicketView {
     /// The creation's id, which its result carries (`Msg::Worktree`): a result for an earlier
     /// creation, from before the ticket closed and was added again, isn't this one's.
     pub(super) creation_id: u64,
-    /// Its session was refused a start as a sandboxed one, and that was said.
+    /// Its sandboxed session's preflight under way, which holds its claim until it answers.
     #[cfg(target_os = "linux")]
     pub(super) preflight: Option<super::preflight::Pending>,
     /// Added by `taskman add` and not selected since; the sidebar marks it.
@@ -150,6 +150,18 @@ pub(super) enum Added {
 }
 
 impl TicketView {
+    /// Its claim, taken: the pane's, or that of a preflight under way, whose reply is then
+    /// dropped as no run's.
+    pub(super) fn take_hold(&mut self) -> Option<resume::Hold> {
+        #[cfg(target_os = "linux")]
+        if self.hold.is_none()
+            && let Some(pending) = self.preflight.take()
+        {
+            return Some(pending.into_hold());
+        }
+        self.hold.take()
+    }
+
     pub(super) fn new(t: Ticket) -> Self {
         Self {
             t,

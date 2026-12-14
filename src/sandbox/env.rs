@@ -47,6 +47,14 @@ pub const SHELLS: [&str; 2] = ["SHELL", "CLAUDE_CODE_SHELL"];
 /// more than a word to the shell, so both refuse.
 pub const PREFIXES: [&str; 2] = ["CLAUDE_CODE_SHELL_PREFIX", "CLAUDE_CODE_PROCESS_WRAPPER"];
 
+/// Options of a `PREFIXES` program whose value names code to load, judged as a path even without
+/// a `/` (`--require=x` is found through the clone's `node_modules`, `-I.` is the folder the
+/// command runs in): node's and bun's, perl's and ruby's. Their value given as the next word is
+/// judged as any word is. Other options' values are judged only with a `/` in them: taskman can't
+/// know every program's options.
+const FILE_OPTIONS: [&str; 7] =
+    ["--require", "-r", "--import", "--loader", "--preload", "-I", "-M"];
+
 /// The characters a word of `PREFIXES` may hold, besides letters and digits: none a shell reads
 /// as anything but part of a word.
 const PREFIX_BYTES: &[u8] = b"._=:,+@%/-";
@@ -108,6 +116,12 @@ impl Seen {
     #[cfg(test)]
     pub fn from(real: impl IntoIterator<Item = (PathBuf, Option<PathBuf>)>) -> Seen {
         Seen { real: real.into_iter().collect() }
+    }
+
+    /// Notes that `p` leads to `real`.
+    #[cfg(test)]
+    pub fn insert(&mut self, p: impl Into<PathBuf>, real: Option<PathBuf>) {
+        self.real.insert(p.into(), real);
     }
 
     /// Where `p` leads; None when it isn't there, or wasn't looked at.
@@ -265,15 +279,33 @@ fn loaded<'a>(name: &str, value: &'a OsStr) -> Option<Result<Vec<(&'a OsStr, boo
              holds only letters, digits and . _ = : , + @ % / -)"
         )));
     }
+    // A shell takes `NAME=VALUE` before the program as a variable for it (`BASH_ENV=.x bash`).
+    if words.first().is_some_and(|w| w.contains(&b'=')) {
+        let word = crate::untrusted::line(&String::from_utf8_lossy(words[0])).to_string();
+        return Some(Err(format!(
+            "\"{word}\", which a shell takes as a variable for the program after it, not as the \
+             program"
+        )));
+    }
     let mut out: Vec<(&OsStr, bool)> = Vec::new();
     for (i, word) in words.into_iter().enumerate() {
         if i == 0 {
             out.push((OsStr::from_bytes(word), true));
         } else if word.starts_with(b"-") {
-            // An option's value, where it's a path.
-            let value = word.iter().position(|b| *b == b'=').map(|at| &word[at + 1..]);
+            // An option's value, where it's a path or names a file to load (`FILE_OPTIONS`).
+            let (option, value) = match word.iter().position(|b| *b == b'=') {
+                Some(at) => (&word[..at], Some(&word[at + 1..])),
+                None => match FILE_OPTIONS
+                    .iter()
+                    .find(|o| o.len() == 2 && word.starts_with(o.as_bytes()))
+                {
+                    Some(o) if word.len() > 2 => (o.as_bytes(), Some(&word[2..])),
+                    _ => (word, None),
+                },
+            };
+            let loads = FILE_OPTIONS.iter().any(|o| o.as_bytes() == option);
             match value {
-                Some(v) if v.contains(&b'/') => out.push((OsStr::from_bytes(v), false)),
+                Some(v) if loads || v.contains(&b'/') => out.push((OsStr::from_bytes(v), false)),
                 Some(_) => {}
                 None if word.contains(&b'/') => out.push((OsStr::from_bytes(word), false)),
                 None => {}
@@ -524,6 +556,12 @@ mod tests {
                 ("sh<.x;", "has \"sh<.x;\""),
                 ("a|b", "has \"a|b\""),
                 ("a&", "has \"a&\""),
+                ("BASH_ENV=.x /bin/bash", "has \"BASH_ENV=.x\", which a shell takes"),
+                ("LD_LIBRARY_PATH=. /usr/bin/nice", "has \"LD_LIBRARY_PATH=.\""),
+                ("/usr/bin --require=x", "names x"),
+                ("/usr/bin -rx", "names x"),
+                ("/usr/bin -I.", "names ."),
+                ("/usr/bin -Mx", "names x"),
                 ("a\\b", "has \"a\\b\""),
             ] {
                 let why = judged(name, bad).unwrap_err();

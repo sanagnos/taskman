@@ -295,6 +295,12 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     std::fs::set_permissions(proc, std::fs::Permissions::from_mode(mode))
 }
 
+/// Whether session folder `name` in `root` is still as `ready_root` and `session` made them:
+/// folders of the user's, not links, the root closed to listing.
+pub fn still_private(root: &Path, name: &str) -> bool {
+    hex(name) && private(root, ROOT_MODE) && private(&root.join(name), SESSION_MODE)
+}
+
 /// Whether `path` is a folder (not a link) of the user's, with mode `mode` exactly.
 fn private(path: &Path, mode: u32) -> bool {
     let me = uid();

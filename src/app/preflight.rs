@@ -4,9 +4,11 @@
 //! before its project's settings were saved, or from before the ticket closed and was added
 //! again (a new ticket has no run).
 
+use super::launch::Given;
 use super::sync::Msg;
 use super::{AgentState, App, Id};
-use crate::sandbox::preflight::{Checked, Snapshot};
+use crate::clone::Record;
+use crate::sandbox::preflight::{Checked, Policy, Snapshot};
 use crate::session::End;
 use crate::{resume, store, untrusted};
 use std::path::PathBuf;
@@ -15,7 +17,17 @@ use std::path::PathBuf;
 /// answers.
 pub(in crate::app) struct Pending {
     pub(in crate::app) n: u64,
-    _hold: resume::Hold,
+    hold: resume::Hold,
+    /// The start is a wake's (`TicketView::woken`), which its session is started as.
+    woken: bool,
+    basis: Basis,
+}
+
+impl Pending {
+    /// Its claim, the run left to answer to no one.
+    pub(in crate::app) fn into_hold(self) -> resume::Hold {
+        self.hold
+    }
 }
 
 /// What a preflight answers (`Msg::Preflight`): its ticket and number, and what it found.
@@ -28,10 +40,29 @@ pub(in crate::app) struct Reply {
 /// What a test's preflight answers in place of the machine's (`App::preflight`).
 pub(in crate::app) type Preflighter = dyn Fn(&Snapshot) -> Checked + Send + Sync;
 
+/// What a test's check at launch answers in place of the disk's (`App::at_launch`).
+pub(in crate::app) type AtLaunch = dyn Fn(&Record, &Policy) -> Result<(), String> + Send + Sync;
+
+/// What a run judged that the TUI can change while it runs, which must still be so when it
+/// answers, or it runs again: every clone's folder (the write list), whether the session starts a
+/// new conversation (which decides its temporary folder) and the accounts' variables it holds.
+#[derive(Debug, PartialEq)]
+pub(in crate::app) struct Basis {
+    clones: Vec<PathBuf>,
+    fresh: bool,
+    accounts: Vec<String>,
+}
+
+impl Basis {
+    fn of(s: &Snapshot) -> Basis {
+        Basis { clones: s.clones.clone(), fresh: s.fresh, accounts: s.accounts.clone() }
+    }
+}
+
 impl App {
     /// Runs ticket `i`'s preflight on a worker, holding its session's claim `hold` meanwhile; the
     /// reply comes back as `Msg::Preflight`. What can't be told from memory alone refuses at once.
-    pub(in crate::app) fn start_preflight(&mut self, i: usize, hold: resume::Hold) {
+    pub(in crate::app) fn start_preflight(&mut self, i: usize, hold: resume::Hold, woken: bool) {
         let snapshot = match self.snapshot(i) {
             Ok(s) => s,
             Err(why) => return self.refuse_start(i, &why),
@@ -39,15 +70,16 @@ impl App {
         self.preflights += 1;
         let n = self.preflights;
         let id: Id = (self.tickets[i].t.repo.clone(), self.tickets[i].t.key.clone());
-        self.tickets[i].preflight = Some(Pending { n, _hold: hold });
+        let basis = Basis::of(&snapshot);
+        self.tickets[i].preflight = Some(Pending { n, hold, woken, basis });
         let run = self.preflight.clone();
         let again = id.clone();
         self.reporter().spawn(
             format!("checking {}'s sandbox", untrusted::line(&snapshot.name)),
-            move || Msg::Preflight(Reply { id, n, checked: run(&snapshot) }),
+            move || Msg::Preflight(Box::new(Reply { id, n, checked: run(&snapshot) })),
             move |e| {
                 let checked = Checked { temp: None, verdict: Err(e) };
-                Msg::Preflight(Reply { id: again, n, checked })
+                Msg::Preflight(Box::new(Reply { id: again, n, checked }))
             },
         );
     }
@@ -63,29 +95,40 @@ impl App {
             clones.extend([r.path.clone(), r.real.clone()]);
         }
         clones.dedup();
-        let accounts = (project.tracker.as_ref())
-            .and_then(|tr| self.config.account_for(tr))
-            .and_then(|a| self.config.accounts[a].token.trim().strip_prefix("env:"))
+        // Every account's, whatever its project: the TUI's environment holds them all, and the
+        // session inherits it.
+        let accounts: Vec<String> = (self.config.accounts.iter())
+            .filter_map(|a| a.token.trim().strip_prefix("env:"))
             .map(str::trim)
             .filter(|name| store::is_env_name(name))
-            .map(String::from);
+            .map(String::from)
+            .collect();
         let guarded = crate::hook::Guarded::current();
         let mut own = guarded.folders;
         own.extend(guarded.files);
         own.extend(guarded.secret);
         own.extend([store::Cli::Claude.home(), store::Cli::Codex.home()]);
         let claude_home = store::Cli::Claude.home();
-        let claude_json = match std::env::var_os("CLAUDE_CONFIG_DIR") {
-            Some(dir) if !cfg!(test) => PathBuf::from(dir).join(".claude.json"),
-            _ if cfg!(test) => claude_home.join(".claude.json"),
-            _ => store::home().join(".claude.json"),
+        // The CLI's own file is in `CLAUDE_CONFIG_DIR`, else the home folder; under another
+        // name with a custom login URL; and an older CLI's is moved from `.config.json` in its own
+        // folder. Each that's there is checked.
+        let folder = match std::env::var_os("CLAUDE_CONFIG_DIR") {
+            Some(dir) if !cfg!(test) => PathBuf::from(dir),
+            _ if cfg!(test) => claude_home.clone(),
+            _ => store::home(),
         };
+        let mut claude_json = vec![folder.join(".claude.json")];
+        if std::env::var_os("CLAUDE_CODE_CUSTOM_OAUTH_URL").is_some_and(|v| !v.is_empty()) {
+            claude_json.push(folder.join(".claude-custom-oauth.json"));
+        }
+        claude_json.push(claude_home.join(".config.json"));
         let env = std::env::vars_os()
             .filter(|(k, _)| !super::launch::NESTED_ENV.iter().any(|n| k == n) && k != "TMUX")
             .collect();
         Ok(Snapshot {
             name: self.qualified(t),
             cli: t.cli,
+            program: t.cli.program(),
             repo: project.repo.clone(),
             inside: project.worktrees.inside,
             cwd: t.cwd.clone(),
@@ -95,9 +138,10 @@ impl App {
             readable: project.sandbox_readable.clone(),
             hosts: project.sandbox_hosts.clone(),
             fresh: self.resumes(t).is_none(),
-            accounts: accounts.into_iter().collect(),
+            accounts,
             write: crate::sandbox::WriteList::new(&self.clones),
             env,
+            tmux: std::env::var_os("TMUX").filter(|_| !cfg!(test)),
             home: store::home(),
             claude_home,
             claude_json,
@@ -106,9 +150,10 @@ impl App {
         })
     }
 
-    /// Applies a preflight's reply: the claim goes, the session's temporary folder is saved on its
-    /// record, and its pane says why it didn't start. One that isn't its ticket's run is dropped,
-    /// and a folder it made that no record names is deleted.
+    /// Applies a preflight's reply: the session's temporary folder is saved on its record, then
+    /// the session starts from its policy, the claim kept, or its pane says why it didn't, the
+    /// claim let go. One that isn't its ticket's run is dropped, and a folder it made that no
+    /// record names is deleted.
     pub(in crate::app) fn preflown(&mut self, reply: Reply) {
         let Reply { id, n, checked } = reply;
         let i = self.tickets.iter().position(|tv| tv.t.is(&id.0, &id.1));
@@ -126,21 +171,59 @@ impl App {
             }
             return;
         };
-        self.tickets[i].preflight = None;
-        if let (Some((_, name)), Some(r)) = (checked.temp, record)
-            && let Err(why) = self.save_temp(r, name)
-        {
-            return self.refuse_start(i, &why);
-        }
-        match checked.verdict {
-            Err(why) => self.refuse_start(i, &why),
-            // The launch it's built from is still to come.
-            Ok(_) => {
-                self.refuse_start(i, "its checks passed, but sandboxed sessions can't start yet");
+        // The claim is kept to the end, and into the session: let go of first, `taskman resume`
+        // could take the session before its folder is saved, or in place of this start.
+        let Some(Pending { hold, woken, basis, .. }) = self.tickets[i].preflight.take() else {
+            return;
+        };
+        let now = self.snapshot(i).map(|s| Basis::of(&s));
+        if now.as_ref() != Ok(&basis) {
+            if let Some((_, name)) = checked.temp {
+                let named = |r: &crate::clone::Record| r.temp.as_deref() == Some(name.as_str());
+                if !self.clones.iter().any(named) {
+                    self.discard_temp(name);
+                }
             }
+            return self.start_preflight(i, hold, woken);
+        }
+        match (checked.temp, record) {
+            (Some((_, name)), Some(r)) => {
+                if let Err(why) = self.save_temp(r, name) {
+                    return self.refuse_start(i, &why);
+                }
+            }
+            (Some((_, name)), None) => self.discard_temp(name),
+            (None, _) => {}
+        }
+        let policy = match checked.verdict {
+            Ok(policy) => policy,
+            Err(why) => return self.refuse_start(i, &why),
+        };
+        let checked = match record {
+            Some(r) => told(&self.tickets[i].t, &policy)
+                .map_or_else(|| (self.at_launch)(&self.clones[r], &policy), Err),
+            None => Err("its clone's record is gone".into()),
+        };
+        match checked {
+            Ok(()) => self.spawn_session(i, hold, woken, Given::Sandbox(&policy), None),
+            Err(why) => self.refuse_start(i, &why),
         }
     }
+}
 
+/// Why a sandboxed session's hooks couldn't be told what they go by on their command line, if so:
+/// a path there that isn't text (`hook::sandboxed_settings_json`). Nothing else tells them.
+fn told(t: &store::Ticket, policy: &crate::sandbox::Policy) -> Option<String> {
+    let status = store::status_file(&t.repo, &t.key);
+    let paths = [&status, &t.cwd, &t.repo, &store::state_dir(), &policy.folder, &policy.claude];
+    let odd = paths.into_iter().find(|p| p.to_str().is_none())?;
+    Some(format!(
+        "{} isn't text, which its hooks' command line can't hold: rename or move it",
+        untrusted::path(odd)
+    ))
+}
+
+impl App {
     /// Saves `name`, the session's temporary folder, on record `r`, and deletes the one
     /// it replaces; Err, with the new one deleted, when that can't be saved.
     fn save_temp(&mut self, r: usize, name: String) -> Result<(), String> {

@@ -3,12 +3,22 @@
 
 pub mod env;
 #[cfg(target_os = "linux")]
+pub mod launch;
+#[cfg(target_os = "linux")]
 pub mod preflight;
 pub mod readable;
 pub mod settings;
 pub mod temp;
 
 use std::path::{Path, PathBuf};
+
+/// What a sandboxed session's launch is built from (`preflight::Policy`). None outside Linux,
+/// where sandboxed sessions don't start.
+#[cfg(target_os = "linux")]
+pub use preflight::Policy;
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Policy {}
 
 /// Every folder a sandboxed session can write (the write list), which no program taskman runs for
 /// one is found in (`jail::Programs::find_apart`, which resolves each) and no path its environment
@@ -395,6 +405,12 @@ pub fn resolve_apart(
 }
 
 /// Characters a path the sandbox's settings are given can't hold: its rules read them as patterns.
+/// `p` as the sandbox's settings take a path, None when they can't: not absolute, not text, or
+/// with a character they'd read as a pattern or a second line (`PATTERN`).
+pub fn plain(p: &Path) -> Option<&str> {
+    p.to_str().filter(|s| s.starts_with('/') && !s.contains(PATTERN))
+}
+
 pub(crate) const PATTERN: [char; 9] = ['*', '?', '[', ']', '{', '}', '\\', '\n', '\r'];
 
 /// Whether `p` is a file with an execute bit set, for its owner, its group or others.

@@ -445,8 +445,9 @@ impl App {
         let tv = &mut self.tickets[i];
         // Taken before anything changes; kept from the pane's session, else claimed now. A state
         // folder that can't be written doesn't stop tickets closing, only removing.
-        let from_pane = tv.hold.is_some();
-        let hold = match tv.hold.take() {
+        let taken = tv.take_hold();
+        let from_pane = taken.is_some();
+        let hold = match taken {
             Some(hold) => Ok(hold),
             None => match resume::take(&resume::owner_file(&tv.t.repo, &tv.t.key)) {
                 Ok(Ok(hold)) => Ok(hold),

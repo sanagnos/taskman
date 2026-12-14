@@ -51,6 +51,17 @@ pub struct Launch {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(&'static str, OsString)>,
+    /// A sandboxed session's changes to its environment, applied last: each variable set, or with
+    /// None taken out (`sandbox::launch::env`).
+    pub changes: Vec<(OsString, Option<OsString>)>,
+}
+
+/// What a start gives its session besides the ticket's own: the project's GitHub account's token,
+/// where it was read, or for a sandboxed session its preflight's policy, which gets no token.
+#[derive(Clone, Copy)]
+pub enum Given<'a> {
+    Token(Option<&'a crate::gh_auth::Token>),
+    Sandbox(&'a crate::sandbox::Policy),
 }
 
 /// Set inside a Claude Code session, and the last two in Codex's sandbox; a CLI started with them
@@ -378,13 +389,13 @@ impl App {
         start: &str,
         now: Instant,
         woken: bool,
-        gh: Option<&crate::gh_auth::Token>,
+        given: Given,
     ) -> (CommandBuilder, Watch, Option<PathBuf>) {
         let t = &self.tickets[i].t;
         let (resume, transcript) = self.resumes(t).unzip();
         // A woken session waits for the agent that woke it, whatever conversation it resumes.
         let fresh = resume.is_none() || woken;
-        let cmd = self.build_command(t, session, start, resume, gh);
+        let cmd = self.build_command(t, session, start, resume, given);
         (cmd, Watch::new(now, fresh), transcript)
     }
 
@@ -397,9 +408,9 @@ impl App {
         session: &str,
         start: &str,
         resume: Option<&str>,
-        gh: Option<&crate::gh_auth::Token>,
+        given: Given,
     ) -> CommandBuilder {
-        let launch = self.launch(t, session, start, resume, gh);
+        let launch = self.launch(t, session, start, resume, given);
         let mut cmd = CommandBuilder::new(&launch.program);
         cmd.args(&launch.args);
         cmd.cwd(&launch.cwd);
@@ -418,21 +429,34 @@ impl App {
         for var in NESTED_ENV.iter().chain(&["TMUX", "TMUX_PANE"]) {
             cmd.env_remove(var);
         }
+        // Last, over the rest: a sandboxed session's (`Launch::changes`).
+        for (k, v) in &launch.changes {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            }
+        }
         cmd
     }
 
     /// How `t`'s session starts, named `session`, as start `start` (`launch_id`) and resuming
-    /// `resume`, with `gh` (`build_command`): its CLI, folder, brief, hooks and environment.
-    /// Shared by the pane and `taskman resume`, so a session handed off to another terminal keeps
-    /// all of them.
+    /// `resume`, with `gh` (`build_command`): its CLI, folder, brief, hooks and environment; with
+    /// `sandbox`, sandboxed, from its preflight's policy alone (`sandboxed_launch`). Shared by the
+    /// pane and `taskman resume`, so a session handed off to another terminal keeps all of them.
     fn launch(
         &self,
         t: &Ticket,
         session: &str,
         start: &str,
         resume: Option<&str>,
-        gh: Option<&crate::gh_auth::Token>,
+        given: Given,
     ) -> Launch {
+        let gh = match given {
+            Given::Token(gh) => gh,
+            Given::Sandbox(policy) => {
+                return self.sandboxed_launch(t, session, start, resume, policy);
+            }
+        };
         let brief = match &t.agent {
             Some(name) => self.agent_brief(t, name, session),
             None => {
@@ -566,7 +590,59 @@ impl App {
                 args
             }
         };
-        Launch { program: t.cli.program(), args, cwd: t.cwd.clone(), env }
+        Launch { program: t.cli.program(), args, cwd: t.cwd.clone(), env, changes: Vec::new() }
+    }
+
+    /// `launch` for a sandboxed session, from its preflight's `policy`: its brief says what it
+    /// can't do, and nothing of taskman's is in its environment or allowed it, as taskman's
+    /// commands aren't available to it; its hooks are told everything on their command line.
+    fn sandboxed_launch(
+        &self,
+        t: &Ticket,
+        session: &str,
+        start: &str,
+        resume: Option<&str>,
+        policy: &crate::sandbox::Policy,
+    ) -> Launch {
+        #[cfg(not(target_os = "linux"))]
+        match *policy {}
+        #[cfg(target_os = "linux")]
+        {
+            let url = self.issue_url(t).map(|u| format!(" ({u})")).unwrap_or_default();
+            let mut brief = format!(
+                "This session is dedicated to ticket {}{url}. Unless told otherwise, the work here \
+                 is for that ticket.",
+                t.key
+            );
+            brief += &crate::sandbox::launch::brief(policy);
+            let status = store::status_file(&t.repo, &t.key);
+            let told = hook::Session {
+                ticket: &t.key,
+                status: &status,
+                cwd: &t.cwd,
+                repo: &t.repo,
+                name: session,
+                launch: start,
+                cli: t.cli,
+            };
+            let guarded = hook::Guarded::current();
+            let state = store::state_dir();
+            // The preflight refuses a start whose paths can't be told this way; should one
+            // still get here, it runs held in, with no hooks.
+            let settings =
+                hook::sandboxed_settings_json(&self.exe, &state, &guarded, &told, policy)
+                    .unwrap_or_else(|| {
+                        let mut settings = serde_json::json!({});
+                        crate::sandbox::launch::apply(&mut settings, policy);
+                        settings.to_string()
+                    });
+            let mut args = crate::sandbox::launch::flags();
+            args.extend(t.cli.args(session, &brief, resume, &[settings]));
+            let changes = crate::sandbox::launch::env(policy);
+            // The CLI the preflight found and read the version of.
+            let program = policy.claude.to_string_lossy().into_owned();
+            Launch { program, args, cwd: t.cwd.clone(), env: Vec::new(), changes }
+        }
     }
 
     /// What `taskman resume` runs for ticket or agent `t` as start `start` (`launch_id`): what
@@ -617,7 +693,7 @@ impl App {
         // A running TUI's link is to its own binary, which the sessions it started use too.
         let bin = store::state_dir().join("bin");
         app.bin_dir = if bin.join("taskman").exists() { Some(bin) } else { link_bin(exe) };
-        Some(app.launch(t, &name, start, Some(&sid), token.as_ref()))
+        Some(app.launch(t, &name, start, Some(&sid), Given::Token(token.as_ref())))
     }
 
     /// Whether ticket `i`'s session waits to start for its project's own GitHub account's token:
@@ -805,17 +881,65 @@ mod tests {
             let found = l.env.iter().find(|(n, _)| *n == k);
             found.map(|(_, v)| v.to_string_lossy().into_owned())
         };
-        let without = app.launch(&t, "ENG-52", "1-1", None, None);
+        let without = app.launch(&t, "ENG-52", "1-1", None, Given::Token(None));
         assert_eq!(var(&without, "GH_TOKEN"), None);
         let token = crate::gh_auth::Token::fake("github.com", "gho_mock_work_token");
-        let with = app.launch(&t, "ENG-52", "1-1", None, Some(&token));
+        let with = app.launch(&t, "ENG-52", "1-1", None, Given::Token(Some(&token)));
         assert_eq!(var(&with, "GH_TOKEN").as_deref(), Some("gho_mock_work_token"));
         let enterprise = crate::gh_auth::Token::fake("git.acme.test", "gho_mock");
-        let with = app.launch(&t, "ENG-52", "1-1", None, Some(&enterprise));
+        let with = app.launch(&t, "ENG-52", "1-1", None, Given::Token(Some(&enterprise)));
         assert_eq!(var(&with, "GH_ENTERPRISE_TOKEN").as_deref(), Some("gho_mock"));
         assert_eq!(var(&with, "GH_TOKEN"), None);
-        let cmd = app.build_command(&t, "ENG-52", "1-1", None, Some(&token));
+        let cmd = app.build_command(&t, "ENG-52", "1-1", None, Given::Token(Some(&token)));
         assert_eq!(cmd.get_env("GH_TOKEN").and_then(|v| v.to_str()), Some("gho_mock_work_token"));
+    }
+
+    /// A sandboxed session starts from its policy alone: the CLI the preflight found, only the
+    /// user's settings, the sandbox's settings with every pin, hooks told everything on their
+    /// command line and failing as plain errors, no taskman command allowed, nothing of taskman's
+    /// or gh's in its environment, and the environment the preflight filtered.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_launch_is_built_from_its_policy_alone() {
+        let app = acme_app();
+        let mut t = ticket_in(&app, "ENG-52");
+        t.cwd = "/work/clones/ENG-52".into();
+        let policy = crate::sandbox::launch::tests::policy();
+        let cmd = app.build_command(&t, "ENG-52", "1-1", None, Given::Sandbox(&policy));
+        let argv: Vec<String> =
+            cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(argv[0], "/usr/bin/claude");
+        let after = |flag: &str| argv[argv.iter().position(|a| a == flag).unwrap() + 1].clone();
+        assert_eq!(after("--setting-sources"), "user");
+        assert!(after("--tools").split(',').any(|t| t == "Bash"));
+        let settings: Value = serde_json::from_str(&after("--settings")).unwrap();
+        for (path, value) in crate::sandbox::settings::PINNED {
+            assert_eq!(path.iter().fold(&settings, |v, k| &v[*k]), &json!(value), "{path:?}");
+        }
+        let hook = settings["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
+        let state = crate::store::state_dir();
+        let (exe, state) = (hook::shell_quote(&app.exe), hook::shell_quote(&state));
+        let start = format!("{exe} sandbox-hook {state} done ");
+        assert!(hook.starts_with(&start) && hook.ends_with(" || exit 1"), "{hook}");
+        assert!(hook.contains(" --cwd '/work/clones/ENG-52' --repo "), "{hook}");
+        assert!(settings["permissions"]["allow"].is_null(), "{settings}");
+        assert!(settings["env"].is_null(), "{settings}");
+        let line = settings["statusLine"]["command"].as_str().unwrap();
+        assert!(line.contains(" statusline --status ") && !line.contains("--user"), "{line}");
+        let env = |k: &str| cmd.get_env(k).map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(env("PATH").as_deref(), Some("/usr/bin"));
+        assert_eq!(env("GIT_CONFIG_PARAMETERS"), None);
+        // Nothing of taskman's own: its commands aren't available to the session.
+        let l = app.launch(&t, "ENG-52", "1-1", None, Given::Sandbox(&policy));
+        assert!(l.env.is_empty(), "{:?}", l.env);
+        let tmp = "/tmp/taskman-1000-0123456789abcdef/fedcba9876543210";
+        assert_eq!(env("TMPDIR").as_deref(), Some(tmp));
+        assert_eq!(
+            cmd.get_cwd().map(|c| c.to_string_lossy().into_owned()).as_deref(),
+            Some("/work/clones/ENG-52")
+        );
+        let brief = after("--append-system-prompt");
+        assert!(brief.contains("runs sandboxed") && !brief.contains("run `taskman status`"));
     }
 
     fn ticket_in(app: &App, key: &str) -> Ticket {
@@ -825,7 +949,7 @@ mod tests {
     /// `key`'s launch in `app`, named as the pane would name it.
     fn launch_of(app: &App, key: &str) -> Launch {
         let t = ticket_in(app, key);
-        app.launch(&t, &app.qualified(&t), "1-1", None, None)
+        app.launch(&t, &app.qualified(&t), "1-1", None, Given::Token(None))
     }
 
     #[test]
@@ -909,7 +1033,7 @@ mod tests {
             l.env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string_lossy().into_owned())
         };
 
-        let l = offline(saved(&t)).launch(&t, "ENG-52", "1-1", Some("abc"), None);
+        let l = offline(saved(&t)).launch(&t, "ENG-52", "1-1", Some("abc"), Given::Token(None));
         assert_eq!(l.cwd, Path::new("/src/acme-ENG-52"));
         assert_eq!(l.args[..2], ["--resume", "abc"]);
         assert!(l.args[3].contains("'/opt/taskman' hook working"), "the hooks run this binary");
@@ -925,11 +1049,11 @@ mod tests {
 
         // The pane runs exactly that, in a terminal of its own.
         let app = offline(saved(&t));
-        let cmd = app.build_command(&t, "ENG-52", "1-1", app.resume_id(&t), None);
+        let cmd = app.build_command(&t, "ENG-52", "1-1", app.resume_id(&t), Given::Token(None));
         assert_eq!(cmd.get_cwd().map(Path::new), Some(Path::new("/src/acme-ENG-52")));
         let argv: Vec<String> =
             cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        let pane = app.launch(&t, "ENG-52", "1-1", None, None);
+        let pane = app.launch(&t, "ENG-52", "1-1", None, Given::Token(None));
         assert_eq!(argv[1..], pane.args[..], "no transcript, so the pane starts it fresh");
         assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm-256color"));
         assert_eq!(
@@ -939,7 +1063,7 @@ mod tests {
         );
 
         t.cli = Cli::Codex;
-        let l = offline(saved(&t)).launch(&t, "ENG-52", "1-1", Some("abc"), None);
+        let l = offline(saved(&t)).launch(&t, "ENG-52", "1-1", Some("abc"), Given::Token(None));
         assert_eq!(l.program, std::env::var("TASKMAN_CODEX").unwrap_or_else(|_| "codex".into()));
         assert_eq!(l.args[l.args.len() - 2..], ["resume", "abc"]);
         assert!(
@@ -1087,7 +1211,13 @@ mod tests {
         assert!(values.iter().zip(&hooks).all(|(v, h)| *v == h));
         assert!(brief(&l).ends_with(SANDBOX_STATUS_NOTE), "{}", brief(&l));
         // Resuming adds Codex's subcommand, after the overrides.
-        let resumed = app.launch(&ticket_in(&app, "ENG-61"), "ENG-61", "1-1", Some("sid-61"), None);
+        let resumed = app.launch(
+            &ticket_in(&app, "ENG-61"),
+            "ENG-61",
+            "1-1",
+            Some("sid-61"),
+            Given::Token(None),
+        );
         assert_eq!(resumed.args[..l.args.len()], l.args[..]);
         assert_eq!(resumed.args[l.args.len()..], ["resume", "sid-61"]);
     }
@@ -1096,7 +1226,7 @@ mod tests {
     fn the_pane_resumes_only_a_conversation_that_is_there_and_its_own() {
         let argv = |app: &App, key: &str| -> Vec<String> {
             let t = ticket_in(app, key);
-            let cmd = app.build_command(&t, &t.key, "1-1", app.resume_id(&t), None);
+            let cmd = app.build_command(&t, &t.key, "1-1", app.resume_id(&t), Given::Token(None));
             cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         let resumes = |app: &App, key: &str| argv(app, key).iter().any(|a| a.contains("resume"));
@@ -1124,7 +1254,7 @@ mod tests {
     fn a_fork_starts_as_one_until_it_has_a_conversation_of_its_own() {
         let argv = |app: &App, key: &str| -> Vec<String> {
             let t = ticket_in(app, key);
-            let cmd = app.build_command(&t, &t.key, "1-1", app.resume_id(&t), None);
+            let cmd = app.build_command(&t, &t.key, "1-1", app.resume_id(&t), Given::Token(None));
             cmd.get_argv().iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect()
         };
         let mut app = acme_app();
@@ -1214,8 +1344,9 @@ mod tests {
             fork
         };
         Cli::Claude.leave_transcript("sid-52");
-        let message =
-            |app: &App, t: &Ticket| app.launch(t, "acme-deep-dive", "1-1", None, None).args.pop();
+        let message = |app: &App, t: &Ticket| {
+            app.launch(t, "acme-deep-dive", "1-1", None, Given::Token(None)).args.pop()
+        };
         let said = message(&app, &fork_of("eng-52-login")).unwrap();
         assert!(
             said.contains(
@@ -1274,7 +1405,7 @@ mod tests {
         let mut app = acme_app();
         app.bin_dir = link_bin(Path::new("/opt/taskman"));
         let t = ticket_in(&app, "ENG-52");
-        let cmd = app.build_command(&t, "ENG-52", "1-1", app.resume_id(&t), None);
+        let cmd = app.build_command(&t, "ENG-52", "1-1", app.resume_id(&t), Given::Token(None));
         let env = |k: &str| cmd.get_env(k).map(|v| v.to_string_lossy().into_owned());
         assert_eq!(env("TASKMAN_TICKET").as_deref(), Some("ENG-52"));
         assert_eq!(env("TASKMAN_REPO").as_deref(), Some("/src/acme"));
@@ -1378,7 +1509,7 @@ mod tests {
             ),
             "{b}"
         );
-        let l = app.launch(&notes, &app.qualified(&notes), "1-1", None, None);
+        let l = app.launch(&notes, &app.qualified(&notes), "1-1", None, Given::Token(None));
         assert_eq!(after(&l.args, "--name"), "notes/ENG-52");
         let b = brief(&l);
         assert!(b.starts_with("This session is dedicated to ticket ENG-52. "), "{b}");
@@ -1653,7 +1784,7 @@ mod tests {
 
         Cli::Claude.leave_transcript("sid-52");
         let l = resume().unwrap();
-        let pane = offline(saved()).launch(&t, "ENG-52", "1-1", Some("sid-52"), None);
+        let pane = offline(saved()).launch(&t, "ENG-52", "1-1", Some("sid-52"), Given::Token(None));
         assert_eq!((&l.program, &l.args, &l.cwd), (&pane.program, &pane.args, &pane.cwd));
         // The same variables, and `taskman` on PATH is the binary that resumed it.
         let without_path =
