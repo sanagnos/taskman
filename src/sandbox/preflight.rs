@@ -531,10 +531,13 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
 }
 
 /// What the session's commands don't read besides its checkout and the shared temporary folders:
-/// the home folder, as written and resolved; the drives; and each of the user's socket places
-/// that's there (`socket_places`), unless it holds the clone, a readable folder or the session's
-/// temporary folders, which hiding it would hide too, as would one of `SOCKET_TOPS`. Each must be
-/// a path the sandbox's settings can hold.
+/// the home folder, as written and resolved; the drives; the CLIs' own folders and taskman's, the
+/// project's other worktrees and every other clone, wherever they are; and each of the user's
+/// socket places that's there (`socket_places`) but for one of `SOCKET_TOPS`, or one that holds
+/// the clone or a readable folder, which the sandbox can't open again inside a socket place. One
+/// of these that holds the session's own temporary folders refuses the start, as hiding it would
+/// hide them and leaving it out would open the rest of it. Each must be a path the sandbox's
+/// settings can hold.
 fn hidden(
     s: &Snapshot,
     look: &MachineLook,
@@ -546,41 +549,54 @@ fn hidden(
     let mut out = vec![s.home.clone()];
     out.extend(look.seen.real(&s.home).filter(|r| *r != s.home).map(Path::to_path_buf));
     out.extend(drives.iter().cloned());
+    // What the session is given, which a socket place that holds it is left open for. Not the
+    // shared temporary folders: the session doesn't write them, and they're hidden anyway.
     let given: Vec<&Path> = [record.path.as_path(), record.real.as_path()]
         .into_iter()
         .chain(reads.iter().map(PathBuf::as_path))
-        .chain(look.temps.iter().map(PathBuf::as_path))
         .collect();
+    let holds_root = |at: &Path| {
+        format!(
+            "{} holds the temporary folders taskman gives sandboxed sessions ({}), so it can't be \
+             hidden from them: move it, or turn Sandbox off for this project",
+            crate::untrusted::path(at),
+            crate::untrusted::path(root)
+        )
+    };
     // The CLIs' own folders and taskman's (its state, config and tokens), wherever they are, and
-    // the project's other work: its worktrees and every other clone. Each that's there, as
-    // written and resolved, unless the home folder hides it already; the clone and readable
-    // folders are opened inside them as they are inside the home folder. One that holds the
-    // session's temporary folders refuses: hiding it would hide those, and leaving it out would
-    // open what it holds.
+    // the project's other work: its worktrees and every other clone. Each as written and resolved,
+    // unless the home folder hides it already; the clone and readable folders are opened inside
+    // them as they are inside the home folder. A CLI's or taskman's own that isn't there yet is
+    // hidden by its path, as the CLI makes its folder when it starts.
     let home: Vec<PathBuf> = out.clone();
     let mine = [record.path.as_path(), record.real.as_path()];
-    let others = s.own.iter().chain([&s.claude_home]).chain(&s.others).chain(&s.clones);
+    let own: Vec<&PathBuf> = s.own.iter().chain([&s.claude_home]).collect();
+    let others = own.iter().copied().chain(&s.others).chain(&s.clones);
     for p in others.filter(|p| !mine.contains(&p.as_path())) {
-        let Some(real) = look.seen.real(p) else { continue };
-        for at in [p.as_path(), real] {
+        let forms = match look.seen.real(p) {
+            Some(real) => vec![p.as_path(), real],
+            None if own.contains(&p) => vec![p.as_path()],
+            None => continue,
+        };
+        for at in forms {
             if home.iter().any(|h| at.starts_with(h)) || out.iter().any(|o| o == at) {
                 continue;
             }
             if root.starts_with(at) {
-                return Err(format!(
-                    "{} holds the temporary folders taskman gives sandboxed sessions ({}), so it \
-                     can't be hidden from them: move it, or turn Sandbox off for this project",
-                    crate::untrusted::path(at),
-                    crate::untrusted::path(root)
-                ));
+                return Err(holds_root(at));
             }
             out.push(at.to_path_buf());
         }
     }
     for place in socket_places(&s.env, s.tmux.as_deref(), uid()) {
         let there = look.seen.real(&place).is_some();
-        let holds = given.iter().any(|g| g.starts_with(&place));
-        if there && !holds && !SOCKET_TOPS.iter().any(|t| Path::new(t) == place) {
+        if !there || SOCKET_TOPS.iter().any(|t| Path::new(t) == place) {
+            continue;
+        }
+        if root.starts_with(&place) {
+            return Err(holds_root(&place));
+        }
+        if !given.iter().any(|g| g.starts_with(&place)) {
             out.push(place);
         }
     }

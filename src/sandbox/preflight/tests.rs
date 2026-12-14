@@ -155,9 +155,10 @@ fn a_machine_that_holds_the_session_in_gives_its_policy() {
 
 /// What's hidden from a session: the home as written and as it resolves, the Windows drives, and
 /// each place a host socket lives (tmux's, the desktop's, ssh-agent's) that's there, but never
-/// one that holds the clone, a folder it may read or a temporary folder, nor `/tmp` itself.
-/// Claude's own folder, taskman's and the project's other work are hidden wherever they are: the
-/// login's tokens and transcripts, taskman's state and tokens, and other tickets' files.
+/// one that holds the clone or a folder it may read, nor `/tmp` itself. Claude's own folder,
+/// taskman's and the project's other work are hidden wherever they are: the login's tokens and
+/// transcripts, taskman's state and tokens, and other tickets' files. One that holds the
+/// session's own temporary folders refuses the start.
 #[test]
 fn the_clis_and_taskmans_folders_and_other_work_are_hidden_outside_the_home_folder() {
     let mut s = snapshot();
@@ -166,6 +167,7 @@ fn the_clis_and_taskmans_folders_and_other_work_are_hidden_outside_the_home_fold
     s.own.push("/srv/me/codex".into());
     s.others = vec!["/work/acme-ENG-9".into()];
     s.clones.push("/work/clones/ENG-9".into());
+    s.clones.push("/work/clones/ENG-10".into());
     let mut l = machine_look();
     let there = |p: &str| (PathBuf::from(p), Some(PathBuf::from(p)));
     for (p, real) in [
@@ -174,7 +176,8 @@ fn the_clis_and_taskmans_folders_and_other_work_are_hidden_outside_the_home_fold
         there("/work/acme-ENG-9"),
         there("/work/clones/ENG-9"),
         there("/home/tester/.local/state/taskman"),
-        // Its own clone is never hidden; nor is a folder that isn't there.
+        // Its own clone is never hidden; nor is another's that isn't there (ENG-10). A CLI's own
+        // folder that isn't there is hidden by its path (`/srv/me/codex`).
         there("/work/clones/ENG-52"),
     ] {
         l.seen.insert(p, real);
@@ -184,6 +187,7 @@ fn the_clis_and_taskmans_folders_and_other_work_are_hidden_outside_the_home_fold
         "/home/tester",
         "/srv/me/taskman",
         "/data/taskman",
+        "/srv/me/codex",
         "/srv/me/claude",
         "/work/acme-ENG-9",
         "/work/clones/ENG-9",
@@ -191,6 +195,11 @@ fn the_clis_and_taskmans_folders_and_other_work_are_hidden_outside_the_home_fold
     .map(PathBuf::from)
     .to_vec();
     assert_eq!(p.hidden, want);
+    // So is Claude's, which the CLI makes as it starts.
+    let mut missing = s.clone();
+    missing.claude_home = "/srv/new/claude".into();
+    let p = judge_machine(&missing, &l).unwrap();
+    assert!(p.hidden.contains(&PathBuf::from("/srv/new/claude")), "{:?}", p.hidden);
     // Nor can "Also readable" open one of them again: what it names is read past what's hidden.
     s.readable = vec!["/work/acme-ENG-9".into()];
     let why = judge_machine(&s, &l).unwrap_err();
@@ -251,6 +260,16 @@ fn the_home_drives_and_host_sockets_are_hidden() {
     .map(PathBuf::from)
     .to_vec();
     assert_eq!(p.hidden, want);
+    // One that holds a shared temporary folder (TMPDIR in the runtime folder) is hidden all the
+    // same; one that holds the session's own refuses.
+    l.temps.push("/run/user/1000/claude-1000".into());
+    assert_eq!(judge_machine(&s, &l).unwrap().hidden, want);
+    l.temp = Ok(("/run/user/1000/taskman-1000-0123".into(), "fedcba9876543210".into()));
+    let why = judge_machine(&s, &l).unwrap_err();
+    assert!(
+        why.contains("holds the temporary folders") && why.contains("/run/user/1000 "),
+        "{why}"
+    );
     let places = socket_places(&s.env, s.tmux.as_deref(), 1000);
     assert!(places.contains(&PathBuf::from("/work/sockets/tmux-1000")), "{places:?}");
     // The user bus, where its address says and where the runtime folder is by default.

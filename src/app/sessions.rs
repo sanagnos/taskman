@@ -320,12 +320,6 @@ impl App {
                     return;
                 }
             };
-        // What the status file says is an earlier start's: at taskman's next start it would pass
-        // for the session's latest conversation (`take_leftover_status`).
-        let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
-        remove_status_at(&status);
-        // So is a turn it left unfinished: this start's first turn begins afresh. Its log stays.
-        let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
         // portable-pty starts a command in the home folder when its own isn't a folder, which a
         // sandboxed session's policy never judged: its clone, checked a moment ago, must still be.
         if sandboxed && !cmd.get_cwd().is_some_and(|c| Path::new(c).is_dir()) {
@@ -333,6 +327,12 @@ impl App {
             self.refuse_start(i, "its clone's folder is gone; press Enter to try again");
             return;
         }
+        // What the status file says is an earlier start's: at taskman's next start it would pass
+        // for the session's latest conversation (`take_leftover_status`).
+        let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
+        remove_status_at(&status);
+        // So is a turn it left unfinished: this start's first turn begins afresh. Its log stays.
+        let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
         let wake = self.wake.clone();
         let (scrollback, colours) = (self.config.scrollback, self.theme.colours);
         match Session::spawn(cmd.clone(), &name, area.height, area.width, scrollback, wake, colours)

@@ -637,6 +637,31 @@ fn a_preflight_that_passes_starts_the_session_with_its_claim() {
     assert!(matches!(resume::take(&owner), Ok(Err(_))), "the claim isn't held");
 }
 
+/// A clone's folder gone between the last check and the spawn refuses the start, where the
+/// terminal would start the CLI in the home folder, and leaves the session's files as they were.
+#[test]
+fn a_clone_gone_just_before_the_spawn_refuses_the_start() {
+    let gone = crate::store::scratch::dir().join("gone-before-spawn");
+    let pass = move || {
+        let mut p = crate::sandbox::launch::tests::policy();
+        p.claude = "/bin/true".into();
+        p.folder = gone.clone();
+        Ok(p)
+    };
+    let (mut app, i, _, _) = preflown_app(pass);
+    app.at_launch = std::sync::Arc::new(|_, _| Ok(()));
+    let status = crate::store::status_file(&app.tickets[i].t.repo, &app.tickets[i].t.key);
+    std::fs::create_dir_all(status.parent().unwrap()).unwrap();
+    std::fs::write(&status, "{}").unwrap();
+    app.ensure_selected_session();
+    settle(&mut app);
+    let tv = &app.tickets[i];
+    let said = "Sandbox: its clone's folder is gone; press Enter to try again";
+    assert_eq!(tv.end, Some(End::StartFailed(said.into())));
+    assert!(tv.session.is_none() && tv.hold.is_none());
+    assert!(status.exists(), "a refused start changed the session's files");
+}
+
 /// A ticket closes while its preflight runs, with the claim the run held: it isn't taken for a
 /// session running elsewhere, and the run's late reply is dropped.
 #[test]

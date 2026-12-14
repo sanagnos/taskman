@@ -524,10 +524,10 @@ const CLAUDE_LIMIT: Duration = Duration::from_secs(5);
 
 /// What the hook gives its git calls (`hook::RELEASE_STOP_WAIT`), which holds the moment one that
 /// won't stop is given before it's killed (`proc::STOP_GRACE`, taken off each call's limit), and
-/// 0.3 s for starting the stubs, the kills and writing the turn's line: from its first git's start
-/// to its own end the hook must fit in this. Timed from there because what comes before, starting
-/// a debug binary on a busy machine, is no part of what's tested, and a release binary starts in a
-/// fraction of it. That the whole hook fits in Codex's 3 s rests on the unit test of the hook's
+/// 0.3 s for reaping the last call, writing the turn's line and ending (the stubs start inside the
+/// calls' limits, or before the first's mark): from its first git's start to its own end the hook
+/// must fit in this. Timed from there because what comes before, starting a debug binary on a
+/// busy machine, is no part of what's tested, and a release binary starts in a fraction of it. That the whole hook fits in Codex's 3 s rests on the unit test of the hook's
 /// limits (`hook::tests`); here the whole run is held to Claude Code's.
 const GIT_BUDGET: Duration = Duration::from_millis(2300 + 300);
 
@@ -561,6 +561,7 @@ fn stop_with_hung_git(name: &str, body: &str) -> (String, Duration, Duration) {
 #[test]
 fn a_hung_git_still_leaves_the_turns_line() {
     let (log, took, from_git) = stop_with_hung_git("hook-hung-git", "exec sleep 60\n");
+    eprintln!("hung git: {from_git:?} of {GIT_BUDGET:?} from its first git, {took:?} in all");
     assert!(log.contains(r#""message":"Done.""#), "{log}");
     assert!(!log.contains("commits") && !log.contains("on_origin"), "{log}");
     assert!(from_git < GIT_BUDGET, "{from_git:?}");
@@ -573,6 +574,7 @@ fn a_hung_git_still_leaves_the_turns_line() {
 #[test]
 fn a_hung_git_that_ignores_being_stopped_still_leaves_the_turns_line() {
     let (log, took, from_git) = stop_with_hung_git("hook-stubborn-git", "trap '' TERM\nsleep 60\n");
+    eprintln!("stubborn git: {from_git:?} of {GIT_BUDGET:?} from its first git, {took:?} in all");
     assert!(log.contains(r#""message":"Done.""#), "{log}");
     assert!(from_git < GIT_BUDGET, "{from_git:?}");
     assert!(took < CLAUDE_LIMIT, "{took:?}");
