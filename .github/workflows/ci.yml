@@ -102,7 +102,8 @@ jobs:
         run: |
           left=$(find "$LEFT" -mindepth 1 -maxdepth 1 | sed 's|.*/||')
           if [ -n "$left" ]; then
-            echo "::error title=Left by the tests::$(printf '%s\n' "$left" | head -20 | tr '\n' ' ')"
+            names=$(printf '%s\n' "$left" | head -20 | tr '\n' ' ')
+            echo "::error title=Left by the tests::$names"
             ls -lA "$LEFT"
             exit 1
           fi

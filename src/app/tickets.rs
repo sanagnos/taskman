@@ -359,11 +359,11 @@ impl App {
             }
         };
         let (tx, name, path) = (self.tx.clone(), key.clone(), c.path);
-        let removal = std::thread::spawn(move || {
+        let removal = std::thread::spawn(store::job(move || {
             let w = close::remove_worktree(&repo, &path, None, &hold);
             drop(hold);
             let _ = tx.send(Msg::Toast(Level::Warn, closed_while_created(&key, &w)));
-        });
+        }));
         self.removing.push((vec![name], removal));
         None
     }

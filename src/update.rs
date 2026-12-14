@@ -1051,11 +1051,11 @@ impl Updater {
             }
             self.busy = true;
             let (state, failed, tx) = (self.state.clone(), self.failed.clone(), self.tx.clone());
-            std::thread::spawn(move || {
+            std::thread::spawn(crate::store::job(move || {
                 // A panic would leave `busy` set, and no check or install would run again.
                 let done = util::caught(|| work(state.clone(), check, exe, &failed));
                 let _ = tx.send(done.unwrap_or(Done { state, failed: None }));
-            });
+            }));
         }
         changed
     }

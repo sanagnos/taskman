@@ -282,7 +282,8 @@ pub fn macos_stub() -> Keychain {
 #[cfg(test)]
 fn write_stub(program: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    // Its items' folder made here: the stub makes nothing (see tests/fixtures/keychain-stub.sh).
+    std::fs::create_dir_all(program.parent().unwrap().join("items")).unwrap();
     // Copied by cp, not written here: a process another test starts at that moment inherits a
     // file this one has open to write, and running the stub then fails ("Text file busy"). Copied
     // aside and renamed, so no test runs it half written.

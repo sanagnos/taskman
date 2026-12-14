@@ -535,7 +535,9 @@ pub fn panics_log() -> String {
 /// state. A test runs on a thread of its own. The app's jobs run with their test's folder (`job`),
 /// as they share the app's state folder; another thread a test spawns gets a folder of its own,
 /// removed as the thread ends, or as the process exits for one still running then, which never
-/// drops its thread's.
+/// drops its thread's. A job that outlives its test and writes there makes the folder again,
+/// unlisted: CI's check that the tests leave nothing in the temporary folder finds it, named
+/// after the test.
 #[cfg(test)]
 pub mod scratch {
     use std::cell::RefCell;
@@ -577,12 +579,24 @@ pub mod scratch {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             static AT_EXIT: std::sync::Once = std::sync::Once::new();
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("taskman-unit-{}-{n}", std::process::id()));
+            let name = named(std::thread::current().name().unwrap_or("thread"));
+            let dir = std::env::temp_dir()
+                .join(format!("taskman-unit-{name}-{}-{n}", std::process::id()));
             // SAFETY: registers a function, which takes nothing and can't unwind, to run at exit.
             AT_EXIT.call_once(|| _ = unsafe { libc::atexit(at_exit) });
             live().push(dir.clone());
             Dir(dir)
         };
+    }
+
+    /// A thread's name as part of a folder's: libtest names a test's thread after the test, so a
+    /// folder left behind says whose it was. Its end, which names the test, when it's long.
+    fn named(thread: &str) -> String {
+        let safe: Vec<char> = thread
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        safe[safe.len().saturating_sub(48)..].iter().collect()
     }
 
     pub fn dir() -> PathBuf {
@@ -597,7 +611,7 @@ pub mod scratch {
 
 /// `f`, for a thread the app starts for a job. In unit tests it runs with the starting thread's
 /// scratch folder, so the job sees the test's state, as it would the app's, and nothing it writes
-/// outlives the test unless the job does.
+/// outlives the test unless the job does. A thread a job starts in turn goes through `job` too.
 pub fn job<T>(f: impl FnOnce() -> T + Send + 'static) -> impl FnOnce() -> T + Send + 'static {
     #[cfg(test)]
     let f = {
