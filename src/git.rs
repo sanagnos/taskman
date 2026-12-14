@@ -178,6 +178,12 @@ fn own_folders(repo: &Path) -> io::Result<Found> {
         let common = recorded_in(&git_dir).unwrap_or_else(|| git_dir.clone());
         return Ok(Found { git_dir, common, checkout: Some(repo) });
     }
+    if dot.symlink_metadata().is_ok() {
+        return Err(refusal(
+            &repo,
+            "its .git file names no folder git and taskman read alike; check it",
+        ));
+    }
     if is_git_dir(&repo) {
         return Ok(Found { git_dir: repo.clone(), common: repo, checkout: None });
     }
@@ -259,17 +265,15 @@ fn named_in(file: &Path, prefix: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())))
 }
 
-/// The path `bytes`, a pointer file's whole content, names after `prefix`, read as git writes
-/// one: the path, then at most one `\n` or `\r\n`. git reads the whole file and strips only
-/// line ends from its end, so anything else is refused (None) rather than read otherwise: another
-/// line, a NUL, a carriage return, or a space or tab at the end of the path, which git keeps and a
-/// reader that trimmed would drop, checking one folder while git used another.
+/// The path `bytes`, a pointer file's whole content, names after `prefix`, read as git reads it:
+/// the whole file, with one `\n` or `\r\n` taken off its end, and nothing else, so a space or tab
+/// at the end of the path is part of it, as it is to git. What git would read otherwise is refused
+/// (None): another line, a carriage return or a NUL in the path, or no path at all.
 fn pointer<'a>(bytes: &'a [u8], prefix: &str) -> Option<&'a [u8]> {
     let body = (bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n"))).unwrap_or(bytes);
     let path = body.strip_prefix(prefix.as_bytes())?;
     let odd = path.iter().any(|b| matches!(b, b'\n' | b'\r' | 0));
-    let blank_end = path.last().is_none_or(|b| b.is_ascii_whitespace());
-    (!odd && !blank_end).then_some(path)
+    (!odd && !path.is_empty()).then_some(path)
 }
 
 /// The linked worktrees the git folder `common` records: for each, the folder its record names,
@@ -358,20 +362,35 @@ fn apart_resolved(folders: &[&Path]) -> io::Result<()> {
 /// The git folders host git is given for the project at `repo` where nothing else names them,
 /// as for the git a clone is made with (`clone::make`): its git folder and common folder, found as
 /// `own_folders` finds them, each resolved and kept apart from every clone, as given and resolved
-/// (the guard, as `pinned` applies it). The caller names both to git outright (`GIT_DIR`,
-/// `GIT_COMMON_DIR`), so git follows no pointer file of its own, only those taskman read as git
-/// writes them (`pointer`). Refused when the git folder names another common folder
-/// (`commondir`), which git's ref store follows whatever it's told. Folders only: a file inside
-/// the user's git folder that is a link into a clone (its `config`, `objects/info/alternates`)
-/// isn't followed up.
+/// (the guard, as `pinned` applies it), and the user's own, by git's rule for ownership
+/// (`owners_looked_at`, as `pinned` asks it). The caller names both to git outright (`GIT_DIR`,
+/// `GIT_COMMON_DIR`), so git discovers nothing: it follows no pointer file of its own, only those
+/// taskman read as git reads them (`pointer`). Refused when the git folder names another common
+/// folder (`commondir`), which git's ref store follows whatever it's told.
+///
+/// Only these folders are checked. What's inside them is the user's, and git follows it as it
+/// is: an entry that is a link into a clone (`config`, `refs`, `packed-refs`, `objects`, which git
+/// may write through), an `objects/info/alternates` line, or an `include.path` naming a clone's
+/// file.
 pub fn project_folders(repo: &Path) -> io::Result<Folders> {
     allowed(repo, repo)?;
     let own = own_folders(repo)?;
     apart_resolved(&[repo, &own.git_dir, &own.common])?;
+    let looked = owners_looked_at(&own);
+    if looked.is_empty() || !looked.iter().all(|p| ours(p)) {
+        return Err(refusal(
+            repo,
+            "it isn't yours; taskman makes clones of your own repositories only",
+        ));
+    }
     if !finds_common(&own.git_dir, &own.common) {
-        let why = "taskman runs no git there: remove .git/commondir, which only a linked \
-                   worktree's record has";
-        return Err(refusal(repo, why));
+        let file = own.git_dir.join("commondir");
+        let why = format!(
+            "{} names another repository's git folder: a repository's own git folder has no \
+             commondir (remove it), and a linked worktree's record holds ../..",
+            untrusted::path(&file)
+        );
+        return Err(refusal(repo, &why));
     }
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     match (real(&own.git_dir), real(&own.common)) {
@@ -555,10 +574,11 @@ mod tests {
         for ok in [&b"gitdir: /a b\n"[..], b"gitdir: /a b\r\n", b"gitdir: /a b"] {
             assert_eq!(read(ok).as_deref(), Some(&b"/a b"[..]), "{ok:?}");
         }
+        // Kept, as git keeps them.
+        assert_eq!(read(b"gitdir: /a \n").as_deref(), Some(&b"/a "[..]));
+        assert_eq!(read(b"gitdir: /a\t").as_deref(), Some(&b"/a\t"[..]));
         for odd in [
-            &b"gitdir: /a \n"[..],
-            b"gitdir: /a\t",
-            b"gitdir: /a\nX",
+            &b"gitdir: /a\nX"[..],
             b"gitdir: /a\n\n",
             b"gitdir: /a\r",
             b"gitdir: /a\0b\n",
@@ -569,7 +589,7 @@ mod tests {
             assert_eq!(read(odd), None, "{odd:?}");
         }
         assert_eq!(pointer(b"../..\n", ""), Some(&b"../.."[..]));
-        assert_eq!(pointer(b". \n", ""), None);
+        assert_eq!(pointer(b". \n", ""), Some(&b". "[..]));
         // Past what's read, none either.
         let file = crate::store::scratch::dir().join("long-pointer");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -585,13 +605,16 @@ mod tests {
         let root = crate::store::scratch::dir().join("project-folders");
         let repo = root.join("acme");
         std::fs::create_dir_all(&repo).unwrap();
-        let mut init = std::process::Command::new("git");
-        init.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default());
-        init.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+        let mut init = crate::clone::tests::isolated_git();
         assert!(init.args(["init", "-q"]).arg(&repo).status().unwrap().success());
         let real = std::fs::canonicalize(repo.join(".git")).unwrap();
         let found = project_folders(&repo).unwrap();
         assert_eq!(found, Folders { git_dir: real.clone(), common: real });
+        // Another user's, as git would refuse it without asking.
+        OTHER_OWNER.set(Some(false));
+        let e = project_folders(&repo).unwrap_err();
+        OTHER_OWNER.set(None);
+        assert!(e.to_string().contains("it isn't yours"), "{e}");
         std::fs::remove_file(repo.join(".git/HEAD")).unwrap();
         let e = project_folders(&repo).unwrap_err();
         assert!(e.to_string().contains("doesn't lead to a git folder"), "{e}");
@@ -607,7 +630,6 @@ mod tests {
             if let Some(path) = pointer(&bytes, "") {
                 prop_assert!(!path.is_empty());
                 prop_assert!(!path.iter().any(|b| matches!(b, b'\n' | b'\r' | 0)));
-                prop_assert!(!path.last().unwrap().is_ascii_whitespace());
                 // git strips every line end at the end; nothing else is stripped.
                 let mut git = bytes.as_slice();
                 while let [rest @ .., b'\n' | b'\r'] = git {
