@@ -182,7 +182,7 @@ impl App {
             _ => false,
         };
         let report = self.reporter();
-        let thread = std::thread::spawn(move || {
+        let thread = std::thread::spawn(store::job(move || {
             let mut fetched = false;
             let res = report.caught(|| {
                 let issue = match (fixed_branch.is_none(), later.map_or(access, |f| f())) {
@@ -258,7 +258,7 @@ impl App {
             }
             let made = res.and_then(|r| r);
             let _ = tx.send(Msg::Clone(Reply::Reserved { n, id: (repo, key), made }));
-        });
+        }));
         self.tickets[i].creation = Some(thread);
         self.save();
     }
@@ -362,7 +362,7 @@ impl App {
             self.clones.iter().filter(|r| r.id != record.id).cloned().collect();
         let projects: Vec<PathBuf> = self.projects.iter().map(|p| p.repo.clone()).collect();
         let (tx, report) = (self.tx.clone(), self.reporter());
-        let thread = std::thread::spawn(move || {
+        let thread = std::thread::spawn(store::job(move || {
             let id = record.id.clone();
             let res = report
                 .caught(|| build(&tx, n, record, track, &writable.look(), &others, &projects))
@@ -370,7 +370,7 @@ impl App {
                     Err(Failed { why, folder_gone: false, branch_undone: false })
                 });
             let _ = tx.send(Msg::Clone(Reply::Built { n, record: id, res }));
-        });
+        }));
         self.tickets[i].creation = Some(thread);
     }
 
@@ -546,14 +546,14 @@ impl App {
         let writable = crate::sandbox::WriteList::new(&self.clones);
         let report = self.reporter();
         if !repos.is_empty() {
-            std::thread::spawn(move || {
+            std::thread::spawn(store::job(move || {
                 let _ = report.caught(|| {
                     let Ok(host) = Host::here(&writable.look()) else { return };
                     for (repo, ids) in &repos {
                         clone::fetch::sweep(&host, repo, ids);
                     }
                 });
-            });
+            }));
         }
     }
 
@@ -574,7 +574,7 @@ impl App {
         let writable = crate::sandbox::WriteList::new(&self.clones);
         let tx = self.tx.clone();
         let report = self.reporter();
-        std::thread::spawn(move || {
+        std::thread::spawn(store::job(move || {
             let res = report
                 .caught(|| {
                     let host = Host::here(&writable.look())?;
@@ -582,7 +582,7 @@ impl App {
                 })
                 .and_then(|r| r);
             let _ = tx.send(Msg::Clone(Reply::Fetched { record: record.id, res }));
-        });
+        }));
         true
     }
 
@@ -617,19 +617,19 @@ impl App {
     fn look_at(&mut self, record: Record, start: bool) {
         self.recovering.insert(record.id.clone(), None);
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(store::job(move || {
             let id = record.id.clone();
             let (seen_tx, seen_rx) = mpsc::channel();
             let r = record.clone();
-            std::thread::spawn(move || {
+            std::thread::spawn(store::job(move || {
                 let _ = seen_tx.send(clone::observe(&r));
-            });
+            }));
             let seen = seen_rx.recv_timeout(OBSERVE_LIMIT).unwrap_or_else(|_| {
                 let why = no_answer(&record);
                 Seen { at_path: Found::Unknown(why.clone()), removing: Found::Unknown(why) }
             });
             let _ = tx.send(Msg::Clone(Reply::Seen { record: id, seen, start }));
-        });
+        }));
     }
 
     /// What's done with record `id`, from what was seen at its path (`clone::recover`), at
@@ -760,14 +760,14 @@ impl App {
         let writable = crate::sandbox::WriteList::new(&self.clones);
         let tx = self.tx.clone();
         let report = self.reporter();
-        std::thread::spawn(move || {
+        std::thread::spawn(store::job(move || {
             let id = record.id.clone();
             let (done_tx, done_rx) = mpsc::channel();
             let r = record.clone();
-            std::thread::spawn(move || {
+            std::thread::spawn(store::job(move || {
                 let res = report.caught(|| run_step(&r, step, &writable.look())).and_then(|r| r);
                 let _ = done_tx.send(res);
-            });
+            }));
             let res = done_rx.recv_timeout(STEP_LIMIT).or_else(|_| {
                 let why = format!(
                     "{} hasn't finished after {} seconds; is its drive mounted?",
@@ -779,7 +779,7 @@ impl App {
             });
             let res = res.unwrap_or_else(|_| Err("its step stopped without an answer".into()));
             let _ = tx.send(Msg::Clone(Reply::Recovered { record: id, step, res }));
-        });
+        }));
     }
 
     /// A recovery step finished for record `id`.

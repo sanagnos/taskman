@@ -1260,8 +1260,18 @@ mod tests {
         let Some(host) = require() else { return };
         let marker = crate::store::state_dir().join("outside.txt");
         std::fs::write(&marker, "x").unwrap();
-        let socket = crate::store::state_dir().join("agent.sock");
-        let _ = std::fs::remove_file(&socket);
+        // In a short folder of its own, as a socket's path must be (108 bytes), which one in the
+        // test's scratch folder, named after the test, may not be; removed as the test ends.
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let short =
+            Gone(format!("/tmp/taskman-jail-{}", crate::util::random_hex().unwrap()).into());
+        std::fs::create_dir(&short.0).unwrap();
+        let socket = short.0.join("agent.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let script = r#"
             for p in "$1" "$2" "$3" /run /home; do [ -e "$p" ] && echo "sees $p"; done
