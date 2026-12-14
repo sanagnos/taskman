@@ -37,15 +37,26 @@ const SANDBOX_MOUNTS: [&str; 12] = [
     "/.zshrc",
 ];
 
+/// Why a clone isn't made of a shallow repository, nor its branch fetched into one: a clone of
+/// it would lack the commits it lacks, and what's fetched can't be checked whole there.
+pub(super) const SHALLOW_PROJECT: &str = "your repository is shallow (.git/shallow), so a clone \
+    can't be made of it or brought back whole: fetch its whole history with git fetch \
+    --unshallow";
+
 /// git in the user's repository at `repo`, as a host command, for every ref taskman reads or
 /// changes there for a clone: none of the repository's hooks, no configuration of the user's or
 /// the system's (where a trace target would open a file or socket git hands its children), no
-/// lazy fetch, and
-/// its git folders named outright, resolved and apart from every clone (`git::project_folders`),
-/// so git finds no repository of its own.
+/// lazy fetch, and its git folders named outright, resolved and apart from every clone
+/// (`git::project_folders`), so git finds no repository of its own.
 pub(super) fn user_git(host: &Host, repo: &Path) -> Result<Command, String> {
     let folders = crate::git::project_folders(repo).map_err(|e| e.to_string())?;
     let mut cmd = host.own_git();
+    // A test's stand-in for git on the user's repository alone, the jail's left as it is.
+    #[cfg(test)]
+    if let Some(stub) = tests::USER_GIT.with(|g| g.borrow().clone()) {
+        cmd = host.command(&stub);
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    }
     cmd.arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null"]);
     cmd.env("GIT_DIR", &folders.git_dir).env("GIT_COMMON_DIR", &folders.common);
     // An object it doesn't have is never fetched from a promisor remote (`fetch::lazy_fetch_off`).
@@ -452,6 +463,9 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
     // it is rather than trying `<folder>/.git` and the like first. The common folder, not a linked
     // worktree's record: it holds every branch, and outlives the worktree.
     let folders = crate::git::project_folders(repo).map_err(|e| e.to_string())?;
+    if folders.common.join("shallow").exists() {
+        return Err(SHALLOW_PROJECT.into());
+    }
     let fetch = || {
         let mut cmd = git();
         cmd.args(["-c", "remote.origin.uploadpack=git-upload-pack --strict"]);
@@ -517,6 +531,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::clone::{At, Stage, folder};
     use std::path::PathBuf;
+
+    thread_local! {
+        /// A program `user_git` runs on this thread instead of the host's git.
+        pub(crate) static USER_GIT: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     /// A host for git alone: this machine's git, the test's state folder.
     pub(crate) fn host() -> Host {
@@ -758,6 +778,17 @@ pub(crate) mod tests {
 
     /// The clone is built in the folder taskman made, on its branch at `start` tracking the
     /// user's, with origin's branches as upstream's.
+    /// A shallow repository gets no clone: it lacks commits a clone of it would need.
+    #[test]
+    fn a_shallow_project_gets_no_clone() {
+        let (host, repo, mut r) = setup("shallow-project");
+        r.start = Some(git(&host, &repo, &["rev-parse", "HEAD"]));
+        branch(&host, &repo, &r, false).unwrap();
+        r.identity = Some(folder::make(&r).unwrap());
+        std::fs::write(repo.join(".git/shallow"), r.start.clone().unwrap() + "\n").unwrap();
+        assert_eq!(repository(&host, &repo, &r), Err(SHALLOW_PROJECT.to_string()));
+    }
+
     #[test]
     fn builds_the_clone_in_place() {
         let (host, repo, mut r) = setup("build");

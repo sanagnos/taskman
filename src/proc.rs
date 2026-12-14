@@ -21,20 +21,28 @@ use std::time::{Duration, Instant};
 ///
 /// Failing to start keeps `Command::spawn`'s error, so `NotFound` still says it isn't installed.
 pub fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
-    unless_interrupted(run_inner(cmd, None, timeout, true))
+    unless_interrupted(run_inner(cmd, None, timeout, true, None))
+}
+
+/// [`run`], stopped (with its group) once it has written more than `cap` bytes to stdout: an Err
+/// of kind `FileTooLarge` then. For a program whose output another chooses: a sandboxed session's
+/// clone, so Linux only.
+#[cfg(target_os = "linux")]
+pub fn run_capped(cmd: &mut Command, timeout: Duration, cap: usize) -> io::Result<Output> {
+    unless_interrupted(run_inner(cmd, None, timeout, true, Some(cap)))
 }
 
 /// [`run`], with `input` on stdin instead of /dev/null. The time limit covers writing it too: a
 /// program that never reads it is stopped at the limit like any other.
 pub fn run_with_input(cmd: &mut Command, input: Vec<u8>, timeout: Duration) -> io::Result<Output> {
-    unless_interrupted(run_inner(cmd, Some(input), timeout, true))
+    unless_interrupted(run_inner(cmd, Some(input), timeout, true, None))
 }
 
 /// [`run`] for a git that changes worktrees (`worktree add`, `worktree remove`), which the quit
 /// waits for and [`stop_all`] leaves to finish if it hasn't: stopped part-way, git leaves a
 /// worktree half-made or half-removed.
 pub fn run_past_quit(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
-    unless_interrupted(run_inner(cmd, None, timeout, false))
+    unless_interrupted(run_inner(cmd, None, timeout, false, None))
 }
 
 /// The process groups [`run`] started that haven't been reaped, by id, for [`stop_all`].
@@ -306,6 +314,7 @@ fn run_inner(
     input: Option<Vec<u8>>,
     timeout: Duration,
     stopped_at_quit: bool,
+    cap: Option<usize>,
 ) -> io::Result<Output> {
     let mut deadline = Instant::now() + timeout;
     // How long `stop` gives the group at the limit, after asking it to end.
@@ -365,22 +374,32 @@ fn run_inner(
     }
     // Read both pipes at once, so a program filling one while we wait on the other can't stall.
     let (tx, rx) = mpsc::channel();
-    let read = |pipe: Option<Box<dyn Read + Send>>, err: bool| {
+    let read = |pipe: Option<Box<dyn Read + Send>>, err: bool, most: Option<usize>| {
         let tx = tx.clone();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+            if let Some(p) = pipe {
+                // One byte past the cap is enough to know it's passed.
+                let most = most.map_or(u64::MAX, |m| m as u64 + 1);
+                let _ = p.take(most).read_to_end(&mut buf);
             }
             let _ = tx.send((err, buf));
         });
     };
-    read(child.stdout.take().map(|p| Box::new(p) as _), false);
-    read(child.stderr.take().map(|p| Box::new(p) as _), true);
+    read(child.stdout.take().map(|p| Box::new(p) as _), false, cap);
+    read(child.stderr.take().map(|p| Box::new(p) as _), true, None);
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     // The pipes close when the program (and anything it started) exits.
     for _ in 0..2 {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((false, buf)) if cap.is_some_and(|c| buf.len() > c) => {
+                let _ = stop(&mut child, timeout, grace);
+                let c = cap.unwrap_or_default();
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("it wrote more than {c} bytes"),
+                ));
+            }
             Ok((false, buf)) => stdout = buf,
             Ok((true, buf)) => stderr = buf,
             Err(_) => return Err(stop(&mut child, timeout, grace)),

@@ -1262,9 +1262,15 @@ mod tests {
         let grace = crate::proc::STOP_GRACE;
         assert!(took < by + IMPORT_GRACE + grace + Duration::from_millis(200), "{took:?}");
         let note = std::fs::read_to_string(fetched_path(&status)).unwrap();
-        assert!(note.ends_with("eng-52 follows at the next fetch\n"), "{note}");
-        assert_eq!(rev(&host, &repo, &r.reference("import")), Some(work));
+        // The branch never moves this late. `import` is set in its grace, or on a slow machine
+        // not (that grace's bound is pinned by `a_hung_import_is_ended_in_its_grace`).
         assert_eq!(rev(&host, &repo, "refs/heads/eng-52"), r.start);
+        if note.ends_with("eng-52 follows at the next fetch\n") {
+            assert_eq!(rev(&host, &repo, &r.reference("import")), Some(work));
+        } else {
+            assert!(note.contains("couldn't set") || note.contains("too long"), "{note}");
+            assert_eq!(rev(&host, &repo, &r.reference("import")), None);
+        }
         // A fetch that ends at its deadline, its `import` then set and a git that won't stop
         // ended, all before the 5 s with time to start and end.
         let whole = TURN_FETCH_BY + IMPORT_GRACE + grace * 2 + Duration::from_millis(300);

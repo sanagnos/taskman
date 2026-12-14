@@ -998,9 +998,13 @@ impl UploadPack {
     /// close-on-exec and hands, through its shell and bubblewrap, to the jail. `build` starts from
     /// `Host::command`, whose environment is cleared; each of git's trace variables is turned off
     /// here all the same, those known and any set.
+    ///
+    /// With `cap`, stdout past that many bytes stops it (`proc::run_capped`): a clone chooses what
+    /// a listing of its refs says.
     pub fn run(
         self,
         limit: Duration,
+        cap: Option<usize>,
         build: impl FnOnce(&OsStr) -> Command,
     ) -> std::io::Result<std::process::Output> {
         let mut cmd = build(&self.words);
@@ -1014,7 +1018,11 @@ impl UploadPack {
             cmd.env(trace, "0");
         }
         only_open(&mut cmd, &self.fds.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>());
-        crate::proc::run(&mut cmd, limit).map_err(spawn_error)
+        match cap {
+            Some(cap) => crate::proc::run_capped(&mut cmd, limit, cap),
+            None => crate::proc::run(&mut cmd, limit),
+        }
+        .map_err(spawn_error)
     }
 }
 
@@ -1093,8 +1101,10 @@ impl GitDir {
         Ok(GitDir { fd: git, root: root_id })
     }
 
-    /// Whether `name` is there in the folder, whatever it is, a link not followed; one that
-    /// can't be looked at (a folder of mode 000 on the way) counts as there.
+    /// Whether `name` is there in the folder, whatever it is, its last part not followed if it's
+    /// a link (the folders on the way are: an `objects` linked elsewhere is looked in there); one
+    /// that can't be looked at (a folder of mode 000 on the way, a file where a folder would be)
+    /// counts as there. A look, not a guard: what's there can change after it.
     pub fn holds(&self, name: &str) -> bool {
         let Ok(c) = std::ffi::CString::new(name) else { return true };
         // SAFETY: an all-zero `stat` is a valid value for fstatat to fill in.
@@ -1567,7 +1577,7 @@ mod tests {
         let git_dir = GitDir::open(&clone).unwrap();
         let serving = upload_pack(&host, &git_dir).unwrap();
         let o = serving
-            .run(Duration::from_secs(20), |words| {
+            .run(Duration::from_secs(20), None, |words| {
                 assert!(
                     words.as_bytes().starts_with(b"'/usr/bin/env' -i ")
                         || words.as_bytes().starts_with(b"'/bin/env' -i ")
@@ -1713,7 +1723,8 @@ mod tests {
         ];
         let leak = leaked();
         let serving = serve(&host, &git_dir, &command).unwrap();
-        let o = serving.run(Duration::from_secs(20), |words| fetch(&host, &user, words)).unwrap();
+        let o =
+            serving.run(Duration::from_secs(20), None, |words| fetch(&host, &user, words)).unwrap();
         drop(leak);
         // The fetch fails, as the shell speaks no protocol; what it found is on git's stderr.
         let err = String::from_utf8_lossy(&o.stderr).to_string();
@@ -1764,7 +1775,7 @@ mod tests {
         ];
         let serving = serve(&host, &git_dir, &command).unwrap();
         let o = serving
-            .run(Duration::from_secs(20), |words| {
+            .run(Duration::from_secs(20), None, |words| {
                 // A git that would read the user's configuration, but for `run`.
                 let mut cmd = host.command(Path::new("git"));
                 cmd.arg("-C").arg(&user).args(["fetch", "-q", "--upload-pack"]).arg(words);
