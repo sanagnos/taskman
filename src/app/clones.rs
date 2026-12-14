@@ -213,6 +213,10 @@ impl App {
                     key: key.clone(),
                     extra: Default::default(),
                 };
+                // Before anything's made for it.
+                if let Ok(common) = crate::git::common_folder(&repo) {
+                    make::not_shallow(&common)?;
+                }
                 let default = worktree::default_branch_name(&repo);
                 let mut record = match retry {
                     Some(r) => {

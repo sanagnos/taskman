@@ -611,6 +611,12 @@ impl Jailed {
     pub fn run(mut self, limit: Duration) -> std::io::Result<std::process::Output> {
         crate::proc::run(&mut self.cmd, limit).map_err(spawn_error)
     }
+
+    /// Runs it within `limit`, with what it writes bounded (`proc::run_bounded`): for a program
+    /// whose output the session chooses.
+    pub fn run_bounded(mut self, limit: Duration) -> std::io::Result<std::process::Output> {
+        crate::proc::run_bounded(&mut self.cmd, limit, None).map_err(spawn_error)
+    }
 }
 
 /// A jail's start that failed, said: `ENOTRECOVERABLE`, which nothing else on the way to a
@@ -999,8 +1005,9 @@ impl UploadPack {
     /// `Host::command`, whose environment is cleared; each of git's trace variables is turned off
     /// here all the same, those known and any set.
     ///
-    /// With `cap`, stdout past that many bytes stops it (`proc::run_capped`): a clone chooses what
-    /// a listing of its refs says.
+    /// Its output is bounded (`proc::run_bounded`): the clone chooses what git says of it. With
+    /// `cap`, stdout past that many bytes stops it: a clone chooses what a listing of its refs
+    /// says.
     pub fn run(
         self,
         limit: Duration,
@@ -1018,11 +1025,7 @@ impl UploadPack {
             cmd.env(trace, "0");
         }
         only_open(&mut cmd, &self.fds.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>());
-        match cap {
-            Some(cap) => crate::proc::run_capped(&mut cmd, limit, cap),
-            None => crate::proc::run(&mut cmd, limit),
-        }
-        .map_err(spawn_error)
+        crate::proc::run_bounded(&mut cmd, limit, cap).map_err(spawn_error)
     }
 }
 
@@ -1173,7 +1176,7 @@ pub fn git_in_clone(
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir").arg(GIT_DIR).args(args);
     let jailed = wrap(host, &cmd, &[(git_dir, GIT_DIR)]).map_err(std::io::Error::other)?;
-    jailed.run(until.saturating_duration_since(Instant::now()))
+    jailed.run_bounded(until.saturating_duration_since(Instant::now()))
 }
 
 /// For a test that needs the jail, on Linux, where a sandboxed session needs one: this machine's
@@ -1260,18 +1263,21 @@ mod tests {
         let Some(host) = require() else { return };
         let marker = crate::store::state_dir().join("outside.txt");
         std::fs::write(&marker, "x").unwrap();
-        // In a short folder of its own, as a socket's path must be (108 bytes), which one in the
-        // test's scratch folder, named after the test, may not be; removed as the test ends.
+        // In a short folder of its own in the temporary folder, as a socket's path must be (108
+        // bytes), which one in the test's scratch folder, named after the test, may not be; so
+        // CI's check that tests leave nothing there sees it if it's left.
         struct Gone(std::path::PathBuf);
         impl Drop for Gone {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let short =
-            Gone(format!("/tmp/taskman-jail-{}", crate::util::random_hex().unwrap()).into());
+        let name = format!("taskman-jail-{}", crate::util::random_hex().unwrap());
+        let short = Gone(std::env::temp_dir().join(name));
         std::fs::create_dir(&short.0).unwrap();
         let socket = short.0.join("agent.sock");
+        let length = socket.as_os_str().len();
+        assert!(length < 108, "{} is too long for a socket: set TMPDIR shorter", socket.display());
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let script = r#"
             for p in "$1" "$2" "$3" /run /home; do [ -e "$p" ] && echo "sees $p"; done
@@ -1530,6 +1536,25 @@ mod tests {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         assert!(refs.lines().any(|l| l == "refs/heads/main"), "{refs}");
         assert!(!refs.contains("peek/into/"), "read through the link: {refs}");
+    }
+
+    /// What git in the jail says of the clone is kept to a few KiB however much it says: a broken
+    /// ref is a warning each, and a clone can hold millions. It runs to its end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_git_says_of_a_clone_is_kept_short() {
+        let Some(host) = require() else { return };
+        let clone = crate::store::state_dir().join("jail-noisy");
+        repository(&host, &clone, "x");
+        // 2000 warnings of about 50 bytes.
+        for n in 0..2000 {
+            std::fs::write(clone.join(format!(".git/refs/heads/eng-{n:05}")), "broken\n").unwrap();
+        }
+        let git_dir = GitDir::open(&clone).unwrap();
+        let o = git_in_clone(&host, &git_dir, &["for-each-ref"], Duration::from_secs(60)).unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(o.stderr.len(), crate::proc::STDERR_KEPT);
+        assert!(String::from_utf8_lossy(&o.stderr).starts_with("warning: ignoring broken ref"));
     }
 
     /// A `.git` swapped for a link to another repository after it was opened changes nothing: the

@@ -21,28 +21,43 @@ use std::time::{Duration, Instant};
 ///
 /// Failing to start keeps `Command::spawn`'s error, so `NotFound` still says it isn't installed.
 pub fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
-    unless_interrupted(run_inner(cmd, None, timeout, true, None))
+    unless_interrupted(run_inner(cmd, None, timeout, true, Bounds::default()))
 }
 
-/// [`run`], stopped (with its group) once it has written more than `cap` bytes to stdout: an Err
-/// of kind `FileTooLarge` then. For a program whose output another chooses: a sandboxed session's
-/// clone, so Linux only.
+/// How much of its stderr [`run_bounded`] keeps: git's own errors are a few lines.
 #[cfg(target_os = "linux")]
-pub fn run_capped(cmd: &mut Command, timeout: Duration, cap: usize) -> io::Result<Output> {
-    unless_interrupted(run_inner(cmd, None, timeout, true, Some(cap)))
+pub const STDERR_KEPT: usize = 16 << 10;
+
+/// [`run`] for a program whose output another chooses (a sandboxed session's clone, so Linux
+/// only), which could write gigabytes of it: stderr's first [`STDERR_KEPT`] bytes are kept and the
+/// rest read and dropped, never stopping it; and with `cap`, it's stopped (with its group) once it
+/// has written more than `cap` bytes to stdout, an Err of kind `FileTooLarge` then.
+#[cfg(target_os = "linux")]
+pub fn run_bounded(cmd: &mut Command, timeout: Duration, cap: Option<usize>) -> io::Result<Output> {
+    let bounds = Bounds { stdout: cap, stderr: Some(STDERR_KEPT) };
+    unless_interrupted(run_inner(cmd, None, timeout, true, bounds))
+}
+
+/// What [`run_inner`] reads of a program's output: all of it, unless bounded.
+#[derive(Clone, Copy, Default)]
+struct Bounds {
+    /// Past this many bytes on stdout, the program is stopped.
+    stdout: Option<usize>,
+    /// Past this many bytes on stderr, the rest is read and dropped.
+    stderr: Option<usize>,
 }
 
 /// [`run`], with `input` on stdin instead of /dev/null. The time limit covers writing it too: a
 /// program that never reads it is stopped at the limit like any other.
 pub fn run_with_input(cmd: &mut Command, input: Vec<u8>, timeout: Duration) -> io::Result<Output> {
-    unless_interrupted(run_inner(cmd, Some(input), timeout, true, None))
+    unless_interrupted(run_inner(cmd, Some(input), timeout, true, Bounds::default()))
 }
 
 /// [`run`] for a git that changes worktrees (`worktree add`, `worktree remove`), which the quit
 /// waits for and [`stop_all`] leaves to finish if it hasn't: stopped part-way, git leaves a
 /// worktree half-made or half-removed.
 pub fn run_past_quit(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
-    unless_interrupted(run_inner(cmd, None, timeout, false, None))
+    unless_interrupted(run_inner(cmd, None, timeout, false, Bounds::default()))
 }
 
 /// The process groups [`run`] started that haven't been reaped, by id, for [`stop_all`].
@@ -314,7 +329,7 @@ fn run_inner(
     input: Option<Vec<u8>>,
     timeout: Duration,
     stopped_at_quit: bool,
-    cap: Option<usize>,
+    bounds: Bounds,
 ) -> io::Result<Output> {
     let mut deadline = Instant::now() + timeout;
     // How long `stop` gives the group at the limit, after asking it to end.
@@ -378,16 +393,24 @@ fn run_inner(
         let tx = tx.clone();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(p) = pipe {
-                // One byte past the cap is enough to know it's passed.
-                let most = most.map_or(u64::MAX, |m| m as u64 + 1);
-                let _ = p.take(most).read_to_end(&mut buf);
+            if let Some(mut p) = pipe {
+                if err {
+                    // Kept to `most`, and the rest drained, so the program never waits on a full
+                    // pipe.
+                    let _ =
+                        p.by_ref().take(most.map_or(u64::MAX, |m| m as u64)).read_to_end(&mut buf);
+                    let _ = io::copy(&mut p, &mut io::sink());
+                } else {
+                    // One byte past the cap is enough to know it's passed.
+                    let _ = p.take(most.map_or(u64::MAX, |m| m as u64 + 1)).read_to_end(&mut buf);
+                }
             }
             let _ = tx.send((err, buf));
         });
     };
+    let cap = bounds.stdout;
     read(child.stdout.take().map(|p| Box::new(p) as _), false, cap);
-    read(child.stderr.take().map(|p| Box::new(p) as _), true, None);
+    read(child.stderr.take().map(|p| Box::new(p) as _), true, bounds.stderr);
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     // The pipes close when the program (and anything it started) exits.
     for _ in 0..2 {
@@ -639,6 +662,20 @@ mod tests {
         assert!(child.wait().unwrap().success());
         let out = String::from_utf8_lossy(&out);
         assert!(out.contains("ours=true theirs=."), "{out}");
+    }
+
+    /// A bounded run keeps the start of stderr and reads the rest, so the program writing it
+    /// runs to its end; stdout is read whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bounded_run_keeps_the_start_of_stderr_and_drains_it() {
+        // One program writing both, which a closed stderr would end before its stdout.
+        let mut cmd = Command::new("perl");
+        cmd.args(["-e", "print STDERR 'x' x 4000000; print \"done\\n\""]);
+        let o = run_bounded(&mut cmd, Duration::from_secs(30), None).unwrap();
+        assert!(o.status.success());
+        assert_eq!(o.stdout, b"done\n");
+        assert_eq!(o.stderr, vec![b'x'; STDERR_KEPT]);
     }
 
     #[test]

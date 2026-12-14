@@ -43,6 +43,14 @@ pub(super) const SHALLOW_PROJECT: &str = "your repository is shallow (.git/shall
     can't be made of it or brought back whole: fetch its whole history with git fetch \
     --unshallow";
 
+/// Err when the repository whose common folder is `common` is shallow: it has commits whose
+/// parents it lacks, which a clone of it would need and the check of what's fetched can't see
+/// past. Checked before a clone's branch or folder is made, as its repository is made, and at
+/// each fetch.
+pub fn not_shallow(common: &Path) -> Result<(), String> {
+    if common.join("shallow").exists() { Err(SHALLOW_PROJECT.into()) } else { Ok(()) }
+}
+
 /// git in the user's repository at `repo`, as a host command, for every ref taskman reads or
 /// changes there for a clone: none of the repository's hooks, no configuration of the user's or
 /// the system's (where a trace target would open a file or socket git hands its children), no
@@ -463,9 +471,7 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
     // it is rather than trying `<folder>/.git` and the like first. The common folder, not a linked
     // worktree's record: it holds every branch, and outlives the worktree.
     let folders = crate::git::project_folders(repo).map_err(|e| e.to_string())?;
-    if folders.common.join("shallow").exists() {
-        return Err(SHALLOW_PROJECT.into());
-    }
+    not_shallow(&folders.common)?;
     let fetch = || {
         let mut cmd = git();
         cmd.args(["-c", "remote.origin.uploadpack=git-upload-pack --strict"]);
@@ -776,8 +782,6 @@ pub(crate) mod tests {
         assert!(!left.contains("branch.theirs"), "{left}");
     }
 
-    /// The clone is built in the folder taskman made, on its branch at `start` tracking the
-    /// user's, with origin's branches as upstream's.
     /// A shallow repository gets no clone: it lacks commits a clone of it would need.
     #[test]
     fn a_shallow_project_gets_no_clone() {
@@ -789,6 +793,8 @@ pub(crate) mod tests {
         assert_eq!(repository(&host, &repo, &r), Err(SHALLOW_PROJECT.to_string()));
     }
 
+    /// The clone is built in the folder taskman made, on its branch at `start` tracking the
+    /// user's, with origin's branches as upstream's.
     #[test]
     fn builds_the_clone_in_place() {
         let (host, repo, mut r) = setup("build");

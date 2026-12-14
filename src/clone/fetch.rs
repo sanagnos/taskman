@@ -135,11 +135,7 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
             return Err(format!("its clone {what} (.git/{name}), so its branch isn't fetched"));
         }
     }
-    // A shallow repository of the user's has commits whose parents it lacks, which the check of
-    // what's fetched can't see past.
-    if folders.common.join("shallow").exists() {
-        return Err(super::make::SHALLOW_PROJECT.into());
-    }
+    super::make::not_shallow(&folders.common)?;
     if let Some(missing) = jail::missing_within(host, left()) {
         return Err(format!("taskman's jail doesn't run ({missing}), so its branch isn't fetched"));
     }
@@ -180,13 +176,15 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
     let wanted = format!("refs/heads/{}", record.branch);
     let serving = jail::upload_pack(host, &git_dir)?;
     let (ask, branch) = (user_git(host, repo)?, &wanted);
-    // Capped, and under the memory limit: ls-remote prints every ref that starts with the name and
-    // ends with it after a slash (`refs/heads/eng-52-1/refs/heads/eng-52`), of which a clone can
-    // hold millions.
+    // Capped, and under the memory limit: since git 2.20 ls-remote sends no prefix for a name it's
+    // given, and keeps of what's sent each ref that is the name or ends with it after a slash
+    // (`refs/heads/x/refs/heads/eng-52`), of which a clone can hold millions. `--heads` has the
+    // clone send only its branches, all the same.
     let listed = serving
         .run(left(), Some(LISTED_MOST), move |words| {
             let mut cmd = ask;
-            cmd.args(QUIET).arg("ls-remote").arg(upload_pack_arg(words)).arg(CLONE_URL);
+            cmd.args(QUIET).args(["ls-remote", "--heads"]).arg(upload_pack_arg(words));
+            cmd.arg(CLONE_URL);
             cmd.arg(branch);
             limited(&mut cmd, None);
             cmd
@@ -245,11 +243,13 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
                 cmd
             })
             .map_err(|e| failed("fetch", &e))?;
-        let brought = size(&incoming);
+        let (brought, largest) = size(&incoming);
         if !got.status.success() {
-            // Ended by the file size it may write (`limited`), which git says.
+            // Ended by the file size it may write (`limited`): git says so, and the file is left
+            // at that size. The clone can have git print the words (a config value that's wrong
+            // says what it is), so not those alone.
             let text = String::from_utf8_lossy(&got.stderr);
-            if text.contains("signal 25") || text.contains("File too large") {
+            if text.contains("File too large") && largest >= most.max(1) {
                 return Err(over(true));
             }
             return Err(format!("git fetch failed: {}", said(&got)));
@@ -274,7 +274,8 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
     let mut set = user_git(host, repo)?;
     set.args(["update-ref", &import, &commit]);
     let by = (until + IMPORT_GRACE).saturating_duration_since(Instant::now());
-    let o = ran(&mut set, None, Duration::from_secs(5).min(by))?;
+    let o = ran(&mut set, None, Duration::from_secs(5).min(by))
+        .map_err(|e| format!("couldn't set {import}: {e}"))?;
     if !o.status.success() {
         return Err(format!("couldn't set {import}: {}", said(&o)));
     }
@@ -359,7 +360,7 @@ fn whole(
     kind.args(["cat-file", "-t", commit]);
     quarantined(&mut kind, incoming, objects);
     limited(&mut kind, None);
-    let o = ran(&mut kind, None, left())?;
+    let o = bounded(&mut kind, left())?;
     if !o.status.success() || o.stdout != b"commit\n" {
         return Err("its branch doesn't name a commit".into());
     }
@@ -367,12 +368,21 @@ fn whole(
     walk.args(["rev-list", "--objects", "--quiet", commit, "--not", "--all"]);
     quarantined(&mut walk, incoming, objects);
     limited(&mut walk, None);
-    let o = ran(&mut walk, None, left())?;
+    let o = bounded(&mut walk, left())?;
     if o.status.success() {
         Ok(())
     } else {
         Err(format!("its clone's history is incomplete (a shallow clone?): {}", said(&o)))
     }
+}
+
+/// `cmd`, a git reading what the clone chose (its objects), with what it writes bounded
+/// (`proc::run_bounded`).
+fn bounded(
+    cmd: &mut std::process::Command,
+    limit: Duration,
+) -> Result<std::process::Output, String> {
+    crate::proc::run_bounded(cmd, limit, None).map_err(|e| format!("could not run git: {e}"))
 }
 
 /// Ok when nothing a fetch or a check asks of the user's repository at `repo` can be fetched
@@ -391,7 +401,7 @@ pub(super) fn lazy_fetch_off(host: &Host, repo: &Path, limit: Duration) -> Resul
             Lazy::Off => Ok(()),
             Lazy::Fetches(seen) => Err(format!(
                 "your repository is a partial clone, and its git ({git}) still tries to fetch a \
-                 missing object when told not to (it said: {seen}), so the clone could have it \
+                 missing object when told not to ({seen}), so the clone could have it \
                  fetch what it names: use a git that honours GIT_NO_LAZY_FETCH (2.44 or later)"
             )),
             Lazy::Unknown(why) => Err(format!(
@@ -410,7 +420,7 @@ enum Lazy {
     /// It says the object is missing and fetches nothing (perhaps with a warning that lazy
     /// fetching is off).
     Off,
-    /// It tried to fetch: what it said.
+    /// It tried to fetch: what it said of it.
     Fetches(String),
     /// The probe couldn't run to the end: why.
     Unknown(String),
@@ -447,7 +457,9 @@ fn probe_lazy_fetch(host: &Host, until: Instant) -> Lazy {
         });
         match known {
             Some(true) => return Lazy::Off,
-            Some(false) => return Lazy::Fetches("as taskman found before".into()),
+            Some(false) => {
+                return Lazy::Fetches("as it did when taskman last asked it".into());
+            }
             None => {}
         }
     }
@@ -482,10 +494,14 @@ fn lazy_fetch_seen(host: &Host, until: Instant) -> Lazy {
         Ok(name) => name,
         Err(e) => return Lazy::Unknown(format!("couldn't name a folder to ask it in: {e}")),
     };
-    let dir = host.state.join("clones").join(format!("probe-{name}"));
+    let clones = host.state.join("clones");
+    clear_probes(&clones);
+    let dir = clones.join(format!("{PROBE}{name}"));
     let run = |args: &[&str], input: Option<String>| -> Result<std::process::Output, String> {
+        // Named, not found from a working folder: a git that finds bare repositories only when
+        // named (`safe.bareRepository=explicit`) finds this one.
         let mut cmd = host.own_git();
-        cmd.arg("-C").arg(&dir).args(["-c", "protocol.allow=never"]).args(args);
+        cmd.arg("--git-dir").arg(&dir).args(["-c", "protocol.allow=never"]).args(args);
         cmd.env("GIT_NO_LAZY_FETCH", "1");
         let o = ran(&mut cmd, input, left())?;
         if o.status.success() {
@@ -496,7 +512,7 @@ fn lazy_fetch_seen(host: &Host, until: Instant) -> Lazy {
     };
     let found = (|| -> Result<Lazy, String> {
         std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make a folder: {e}"))?;
-        run(&["init", "-q", "--bare", "--template="], None)?;
+        run(&["init", "-q", "--bare", "--template=", &dir.to_string_lossy()], None)?;
         let none = dir.join("none").to_string_lossy().into_owned();
         for (k, v) in [
             ("core.repositoryformatversion", "1"),
@@ -517,15 +533,46 @@ fn lazy_fetch_seen(host: &Host, until: Instant) -> Lazy {
     found.unwrap_or_else(Lazy::Unknown)
 }
 
+/// The start of the name of a folder `lazy_fetch_seen` asks git in, in the state's `clones`.
+const PROBE: &str = "probe-";
+
+/// How old a probe's folder is when it's surely left by one that was ended (a hook killed): a
+/// probe takes no longer than a fetch.
+const PROBE_LEFT: Duration = Duration::from_secs(60 * 60);
+
+/// Deletes the probes' folders in `clones` left by probes that were ended part-way, never one
+/// that may be running, nor anything else.
+fn clear_probes(clones: &Path) {
+    for e in std::fs::read_dir(clones).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let probe = name.to_str().and_then(|n| n.strip_prefix(PROBE)).is_some_and(hex16);
+        // A folder, never what a link leads to.
+        let Ok(m) = e.metadata() else { continue };
+        let old = m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > PROBE_LEFT);
+        if probe && m.is_dir() && old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// What git's warnings for a missing object under `GIT_NO_LAZY_FETCH` say it did: nothing but the
-/// warning that lazy fetching is off says it fetched nothing.
+/// warning that lazy fetching is off says it fetched nothing, and words of a fetch tried (refused
+/// here, as no protocol is allowed) say it did. Anything else is Unknown, which isn't saved: a
+/// later git's new notice, or a passing error, is asked about again rather than held against it.
 fn lazy_judged(stderr: &str) -> Lazy {
     let other: Vec<&str> =
         stderr.lines().filter(|l| !l.trim().is_empty() && !l.contains(LAZY_OFF_WARNING)).collect();
+    let said = || crate::untrusted::line(other.join("; ").trim()).to_string();
+    let tried = |l: &&str| {
+        let l = l.to_ascii_lowercase();
+        ["could not fetch", "not allowed", "fatal:"].iter().any(|sign| l.contains(sign))
+    };
     if other.is_empty() {
         Lazy::Off
+    } else if other.iter().any(tried) {
+        Lazy::Fetches(format!("it said: {}", said()))
     } else {
-        Lazy::Fetches(crate::untrusted::line(other.join("; ").trim()).to_string())
+        Lazy::Unknown(format!("it said: {}", said()))
     }
 }
 
@@ -599,9 +646,10 @@ fn count(out: &[u8]) -> Option<u64> {
     seen.then_some(total)
 }
 
-/// Bytes in the files under `dir`, a folder taskman made, links not followed.
-fn size(dir: &Path) -> u64 {
-    let mut total = 0u64;
+/// Bytes in the files under `dir`, a folder taskman made, links not followed: in all, and in the
+/// largest.
+fn size(dir: &Path) -> (u64, u64) {
+    let (mut total, mut largest) = (0u64, 0u64);
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -610,10 +658,11 @@ fn size(dir: &Path) -> u64 {
                 todo.push(e.path());
             } else {
                 total = total.saturating_add(m.len());
+                largest = largest.max(m.len());
             }
         }
     }
-    total
+    (total, largest)
 }
 
 /// Moves what a fetch brought into `incoming` among the repository's objects at `objects`: each
@@ -761,7 +810,10 @@ pub fn follow(host: &Host, record: &Record, commit: &str, until: Instant) -> Opt
         return kept(&format!("isn't moved: {why}"));
     }
     #[cfg(test)]
-    std::thread::sleep(tests::SLOW_CHECKS.get());
+    if tests::SLOW_CHECKS.get() {
+        let gate = until.checked_sub(FOLLOW_FLOOR / 2).unwrap_or(until);
+        std::thread::sleep(gate.saturating_duration_since(Instant::now()));
+    }
     // Again, as the checks took some: a transaction stopped part-way can move the branch and not
     // `set`, which then reads as the user's move.
     if left() < FOLLOW_FLOOR {
@@ -865,9 +917,10 @@ pub(crate) mod tests {
         /// Has this thread's moves find no links on the drive (1), and no rename that refuses to
         /// replace either (2).
         pub(crate) static NO_LINKS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-        /// How much longer `follow`'s checks take on this thread.
-        pub(crate) static SLOW_CHECKS: std::cell::Cell<Duration> =
-            const { std::cell::Cell::new(Duration::ZERO) };
+        /// Has `follow`'s checks on this thread end only with half its floor left: what a load
+        /// that slows them does, without the timing.
+        pub(crate) static SLOW_CHECKS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
     }
     use crate::clone::make::tests::{git, setup};
     use crate::clone::{At, Stage, folder, make};
@@ -1204,6 +1257,17 @@ pub(crate) mod tests {
         assert_eq!(rev(&host, &repo, &r.reference("import")), None);
     }
 
+    /// Only a fetch its limit stopped says so: git's words for it aren't enough, as the clone can
+    /// have git print them (a config value that's wrong is said as it is).
+    #[test]
+    fn a_clone_saying_its_fetch_was_too_large_isnt_taken_at_its_word() {
+        let Some((host, _, r, _)) = ready("says-too-large") else { return };
+        git(&host, &r.path, &["config", "uploadpack.keepAlive", "File too large"]);
+        commit_in(&host, &r.path, "more");
+        let why = fetch(&host, &r, Why::Turn, FETCH_LIMIT).unwrap_err();
+        assert!(why.contains("git fetch failed") && why.contains("File too large"), "{why}");
+    }
+
     /// What a fetch of the record's that was stopped part-way left is cleared as the next starts,
     /// another record's left for its own.
     #[test]
@@ -1279,6 +1343,28 @@ pub(crate) mod tests {
         assert!(matches!(lazy_judged("fatal: transport 'file' not allowed\n"), Lazy::Fetches(_)));
         let both = format!("{warned}error: could not fetch 1111 from promisor remote\n");
         assert!(matches!(lazy_judged(&both), Lazy::Fetches(s) if s.contains("could not fetch")));
+        // Neither: asked again, not held against it.
+        let stray = format!("{warned}hint: something new\n");
+        assert!(matches!(lazy_judged(&stray), Lazy::Unknown(s) if s.contains("something new")));
+    }
+
+    /// A probe's folder left by one that was ended is cleared by the next probe; one that may be
+    /// running, and anything else, is left.
+    #[test]
+    fn probes_left_by_ended_ones_are_cleared() {
+        let clones = crate::store::scratch::dir().join("probes");
+        let old = clones.join(format!("{PROBE}0123456789abcdef"));
+        let running = clones.join(format!("{PROBE}fedcba9876543210"));
+        let other = clones.join(format!("{PROBE}kept"));
+        let past = std::time::SystemTime::now() - PROBE_LEFT - Duration::from_secs(60);
+        for d in [&old, &running, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for d in [&old, &other] {
+            std::fs::File::open(d).unwrap().set_modified(past).unwrap();
+        }
+        clear_probes(&clones);
+        assert!(!old.exists() && running.is_dir() && other.is_dir());
     }
 
     /// Whether the host's git is at least `major.minor`.
@@ -1294,8 +1380,8 @@ pub(crate) mod tests {
     }
 
     /// A clone listing more branches named like the ticket's than taskman reads is stopped as it
-    /// passes that, and nothing comes: ls-remote prints each ref that starts with the name it's
-    /// given and ends with it after a slash (`eng-52-1/refs/heads/eng-52`).
+    /// passes that, and nothing comes: ls-remote prints each ref that ends with the name it's
+    /// given after a slash (`refs/heads/eng-52-1/refs/heads/eng-52`).
     #[test]
     fn a_clone_listing_too_much_is_stopped() {
         let Some((host, repo, r, work)) = ready("listing") else { return };
@@ -1335,17 +1421,24 @@ pub(crate) mod tests {
         std::fs::write(&stub, script).unwrap();
         std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
-        let limit = Duration::from_millis(1500);
+        // Time enough for all before the import on a slow machine; `LATE` has the fetch end
+        // only as it runs out, so the import has its grace alone.
+        let limit = Duration::from_secs(6);
         LATE.set(true);
         make::tests::USER_GIT.set(Some(stub));
-        let began = Instant::now();
+        let until = Instant::now() + limit;
         let got = fetch(&host, &r, Why::Turn, limit);
-        let took = began.elapsed();
+        let ended = Instant::now();
         make::tests::USER_GIT.set(None);
         LATE.set(false);
-        let bound = limit + IMPORT_GRACE + crate::proc::STOP_GRACE + Duration::from_millis(400);
-        assert!(took < bound, "{took:?}");
-        assert!(got.is_err(), "{got:?}");
+        let why = got.unwrap_err();
+        assert!(why.starts_with(&format!("couldn't set {}", r.reference("import"))), "{why}");
+        let bound = until + IMPORT_GRACE + crate::proc::STOP_GRACE + Duration::from_millis(400);
+        assert!(
+            ended < bound,
+            "ended {:?} after the fetch's limit",
+            ended.saturating_duration_since(until)
+        );
         assert_eq!(rev(&host, &repo, &r.reference("import")), None);
     }
 
@@ -1357,10 +1450,10 @@ pub(crate) mod tests {
         let start = r.start.clone().unwrap();
         let tree = format!("{start}^{{tree}}");
         let work = git(&host, &repo, &["commit-tree", &tree, "-p", &start, "-m", "work"]);
-        SLOW_CHECKS.set(Duration::from_millis(400));
-        let kept =
-            follow(&host, &r, &work, Instant::now() + FOLLOW_FLOOR + Duration::from_secs(1) / 4);
-        SLOW_CHECKS.set(Duration::ZERO);
+        // Seconds for the checks, which end only with half the floor left.
+        SLOW_CHECKS.set(true);
+        let kept = follow(&host, &r, &work, Instant::now() + Duration::from_secs(3));
+        SLOW_CHECKS.set(false);
         assert!(kept.as_deref().unwrap_or("").ends_with("follows at the next fetch"), "{kept:?}");
         assert_eq!(rev(&host, &repo, "refs/heads/eng-52"), r.start);
         assert_eq!(follow(&host, &r, &work, Instant::now() + FETCH_LIMIT), None);

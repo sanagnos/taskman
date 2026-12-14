@@ -662,7 +662,23 @@ pub mod scratch {
         remove_at(parent.as_raw_fd(), name)
     }
 
+    /// Removes `name` in `dir` (`remove`). One gone meanwhile, a child or itself, is as good as
+    /// removed: only the folder's own NotFound says it's gone (`Dir`'s drop), and a child another
+    /// thread of the test removed mustn't keep the folder.
     fn remove_at(dir: RawFd, name: &OsStr) -> io::Result<()> {
+        match remove_walking(dir, name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    }
+
+    thread_local! {
+        /// A folder of this name is removed just as `remove` comes to open it up: as one another
+        /// thread removes meanwhile.
+        static GONE_MEANWHILE: RefCell<Option<OsString>> = const { RefCell::new(None) };
+    }
+
+    fn remove_walking(dir: RawFd, name: &OsStr) -> io::Result<()> {
         let c = CString::new(name.as_bytes())?;
         let failed = || Err(io::Error::last_os_error());
         // A file or a link goes as it is.
@@ -675,6 +691,11 @@ pub mod scratch {
             Some(libc::EISDIR | libc::EPERM) => {}
             Some(libc::ENOENT) => return Ok(()),
             _ => return failed(),
+        }
+        // `try_with`: this runs as the thread's own folder goes too, after this may have.
+        if GONE_MEANWHILE.try_with(|g| g.borrow().as_deref() == Some(name)).unwrap_or(false) {
+            // SAFETY: as above.
+            unsafe { libc::unlinkat(dir, c.as_ptr(), libc::AT_REMOVEDIR) };
         }
         open_up(dir, &c)?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -812,6 +833,19 @@ pub mod scratch {
         assert!(open_up_by_descriptor(parent.as_raw_fd(), &name("link")).is_err());
         assert_eq!(mode(&outside), 0o500, "the link was followed");
         std::fs::set_permissions(&outside, PermissionsExt::from_mode(0o700)).unwrap();
+    }
+
+    /// A folder in it that's gone as it's removed doesn't keep the rest: it's as good as removed.
+    #[test]
+    fn removes_a_folder_whose_child_goes_meanwhile() {
+        let root = dir().join("going");
+        std::fs::create_dir_all(root.join("a/gone")).unwrap();
+        std::fs::write(root.join("a/f"), "f").unwrap();
+        GONE_MEANWHILE.with(|g| *g.borrow_mut() = Some("gone".into()));
+        let removed = remove(&root);
+        GONE_MEANWHILE.with(|g| *g.borrow_mut() = None);
+        removed.unwrap();
+        assert!(!root.exists());
     }
 
     /// Closed-off folders go, and so do links, without what they lead to.

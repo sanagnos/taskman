@@ -193,6 +193,21 @@ fn a_clone_that_fails_takes_away_what_it_made_and_enter_tries_again() {
     assert_ne!(again.token, r.token, "the same token");
 }
 
+/// A shallow repository gets no clone, and nothing is made for one: no record, branch or folder.
+#[test]
+fn a_shallow_repository_gets_nothing_made_for_a_clone() {
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web");
+    sh(&repo, "git rev-parse HEAD > .git/shallow");
+    let i = add(&mut app, p);
+    settle_until(&mut app, |app| !app.tickets[i].creating);
+    let pending = app.tickets[i].t.pending_worktree.as_ref().expect("no longer asked for");
+    let why = pending.error.as_deref().unwrap_or_default();
+    assert!(why.contains("--unshallow"), "{why}");
+    assert!(app.clones.is_empty() && app.tickets[i].t.clone_id.is_none());
+    assert_eq!(refs(&repo).trim(), "refs/heads/main\nrefs/tags/good");
+}
+
 /// A reply for another creation of the record is dropped: a change it asks for isn't saved and
 /// its worker is told to stop, and its result isn't applied. So is one for a creation whose
 /// ticket isn't making it any more.
