@@ -162,6 +162,15 @@ impl TicketView {
         self.hold.take()
     }
 
+    /// Whether its sandboxed session's preflight is under way, holding its claim.
+    pub(super) fn preflighting(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.preflight.is_some() {
+            return true;
+        }
+        false
+    }
+
     pub(super) fn new(t: Ticket) -> Self {
         Self {
             t,

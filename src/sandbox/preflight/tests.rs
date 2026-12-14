@@ -12,6 +12,7 @@ fn snapshot() -> Snapshot {
         cwd: r.path.clone(),
         clone_id: Some(r.id.clone()),
         clones: vec![r.path.clone()],
+        others: Vec::new(),
         record: Some(r),
         readable: Vec::new(),
         hosts: Vec::new(),
@@ -131,7 +132,11 @@ fn a_machine_that_holds_the_session_in_gives_its_policy() {
     s.hosts = vec!["Example.com:8443".into()];
     s.env.push(("ACME_API_KEY".into(), "x".into()));
     s.env.push(("GIT_AUTHOR_NAME".into(), "x".into()));
+    s.env.push(("TASKMAN_TICKET".into(), "ENG-9".into()));
     let p = judge_machine(&s, &machine_look()).unwrap();
+    // It starts from what was judged, with nothing of taskman's.
+    let names: Vec<_> = p.base.iter().map(|(k, _)| k.to_str().unwrap()).collect();
+    assert_eq!(names, ["PATH", "HOME", "ACME_API_KEY", "GIT_AUTHOR_NAME"]);
     assert_eq!(p.folder, PathBuf::from("/work/clones/ENG-52"));
     assert_eq!((p.record.as_str(), p.branch.as_str()), ("0123456789abcdef", "eng-52"));
     assert_eq!(p.checkout, [PathBuf::from("/work/acme")]);
@@ -151,6 +156,57 @@ fn a_machine_that_holds_the_session_in_gives_its_policy() {
 /// What's hidden from a session: the home as written and as it resolves, the Windows drives, and
 /// each place a host socket lives (tmux's, the desktop's, ssh-agent's) that's there, but never
 /// one that holds the clone, a folder it may read or a temporary folder, nor `/tmp` itself.
+/// Claude's own folder, taskman's and the project's other work are hidden wherever they are: the
+/// login's tokens and transcripts, taskman's state and tokens, and other tickets' files.
+#[test]
+fn the_clis_and_taskmans_folders_and_other_work_are_hidden_outside_the_home_folder() {
+    let mut s = snapshot();
+    s.claude_home = "/srv/me/claude".into();
+    s.own.push("/srv/me/taskman".into());
+    s.own.push("/srv/me/codex".into());
+    s.others = vec!["/work/acme-ENG-9".into()];
+    s.clones.push("/work/clones/ENG-9".into());
+    let mut l = machine_look();
+    let there = |p: &str| (PathBuf::from(p), Some(PathBuf::from(p)));
+    for (p, real) in [
+        there("/srv/me/claude"),
+        (PathBuf::from("/srv/me/taskman"), Some(PathBuf::from("/data/taskman"))),
+        there("/work/acme-ENG-9"),
+        there("/work/clones/ENG-9"),
+        there("/home/tester/.local/state/taskman"),
+        // Its own clone is never hidden; nor is a folder that isn't there.
+        there("/work/clones/ENG-52"),
+    ] {
+        l.seen.insert(p, real);
+    }
+    let p = judge_machine(&s, &l).unwrap();
+    let want: Vec<PathBuf> = [
+        "/home/tester",
+        "/srv/me/taskman",
+        "/data/taskman",
+        "/srv/me/claude",
+        "/work/acme-ENG-9",
+        "/work/clones/ENG-9",
+    ]
+    .map(PathBuf::from)
+    .to_vec();
+    assert_eq!(p.hidden, want);
+    // A folder the session's temporary folder is in stays: it writes there.
+    let mut l2 = machine_look();
+    l2.seen.insert("/srv/me/claude", Some("/srv/me/claude".into()));
+    l2.temps = vec!["/srv/me/claude/tmp".into()];
+    s.own.clear();
+    s.others.clear();
+    let p = judge_machine(&s, &l2).unwrap();
+    assert!(!p.hidden.contains(&PathBuf::from("/srv/me/claude")), "{:?}", p.hidden);
+    // One the sandbox's settings can't hold refuses the start, never left out.
+    let mut l3 = machine_look();
+    l3.seen.insert("/srv/me/cl[a]ude", Some("/srv/me/cl[a]ude".into()));
+    s.claude_home = "/srv/me/cl[a]ude".into();
+    let why = judge_machine(&s, &l3).unwrap_err();
+    assert!(why.contains("can't hold"), "{why}");
+}
+
 #[test]
 fn the_home_drives_and_host_sockets_are_hidden() {
     let mut s = snapshot();
@@ -187,6 +243,12 @@ fn the_home_drives_and_host_sockets_are_hidden() {
     assert_eq!(p.hidden, want);
     let places = socket_places(&s.env, s.tmux.as_deref(), 1000);
     assert!(places.contains(&PathBuf::from("/work/sockets/tmux-1000")), "{places:?}");
+    // The user bus, where its address says and where the runtime folder is by default.
+    let env =
+        [("DBUS_SESSION_BUS_ADDRESS".into(), "unix:guid=1,path=/srv/bus/socket;tcp:x".into())];
+    let places = socket_places(&env, None, 1000);
+    assert!(places.contains(&PathBuf::from("/srv/bus")), "{places:?}");
+    assert!(places.contains(&PathBuf::from("/run/user/1000")), "{places:?}");
     // A socket straight in /tmp names the socket, never /tmp; a relative one is dropped.
     let env = [("SSH_AUTH_SOCK".into(), "/tmp/agent.1".into())];
     let places = socket_places(&env, Some(OsStr::new("relative,1,0")), 1000);
@@ -240,6 +302,7 @@ fn a_launch_checks_the_clone_and_temporary_folder_again() {
     let dir = crate::store::scratch::dir().join("at-launch");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
     let root = temp::ready_root(&dir.join("state"), &dir).unwrap();
     let name = temp::session(&root, None, true).unwrap();
     let mut r = record(Stage::Ready);
@@ -247,14 +310,30 @@ fn a_launch_checks_the_clone_and_temporary_folder_again() {
     let mut p = judge_machine(&snapshot(), &machine_look()).unwrap();
     (p.temp_root, p.temp) = (root.clone(), name.clone());
     let why = at_launch(&r, &p).unwrap_err();
-    assert!(!why.contains("temporary folder"), "the clone wasn't judged: {why}");
-    assert!(temp::still_private(&root, &name));
-    std::fs::set_permissions(root.join(&name), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(!temp::still_private(&root, &name), "a folder others can read");
-    std::fs::set_permissions(root.join(&name), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!why.contains("temporary folder"), "the clone is judged first: {why}");
+    // The record's clone, its token in its `.git`.
+    std::fs::create_dir_all(r.path.join(".git")).unwrap();
+    std::fs::write(r.path.join(".git").join(crate::clone::TOKEN_FILE), &r.token).unwrap();
+    let folder =
+        crate::jail::open_at(None, r.path.as_os_str(), libc::O_RDONLY | libc::O_DIRECTORY).unwrap();
+    r.identity = Some(crate::clone::identity(&folder).unwrap());
+    assert_eq!(at_launch(&r, &p), Ok(()));
+    // Its temporary folder opened to others since it was checked.
+    let session = root.join(&name);
+    std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let why = at_launch(&r, &p).unwrap_err();
+    assert!(why.contains("temporary folder changed"), "{why}");
+    std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(at_launch(&r, &p), Ok(()));
+    std::fs::remove_dir(&session).unwrap();
+    assert!(at_launch(&r, &p).unwrap_err().contains("temporary folder"), "a folder that's gone");
     assert!(!temp::still_private(&root, "../x"), "a name that isn't one of taskman's");
-    std::fs::remove_dir(root.join(&name)).unwrap();
-    assert!(!temp::still_private(&root, &name), "a folder that's gone");
+    // Its `.git` replaced by a file: with its token gone, the clone is told by its birth time, where
+    // the file system keeps one.
+    std::fs::remove_dir_all(r.path.join(".git")).unwrap();
+    std::fs::write(r.path.join(".git"), "gitdir: /elsewhere").unwrap();
+    let why = at_launch(&r, &p).unwrap_err();
+    assert!(why.contains("isn't a folder") || why.contains("can't tell"), "{why}");
 }
 
 #[test]
@@ -344,6 +423,11 @@ fn each_machine_step_refuses_in_order() {
     d.repo = "/work/a[b]".into();
     d.record.as_mut().unwrap().owner.repo = d.repo.clone();
     refused(&d, &machine_look(), "can't be hidden from the session");
+    // A clone the settings can't name would not be opened, as a shared folder would not be
+    // hidden: both refuse.
+    let mut c = snapshot();
+    c.record.as_mut().unwrap().path = "/work/clones/ENG-[52]".into();
+    refused(&c, &machine_look(), "can't hold");
 }
 
 #[test]

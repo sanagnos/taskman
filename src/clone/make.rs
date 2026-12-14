@@ -16,6 +16,25 @@ const GIT_LIMIT: Duration = Duration::from_secs(30);
 /// How long building a clone may take: a fetch of the whole repository.
 const CLONE_LIMIT: Duration = Duration::from_secs(30 * 60);
 
+/// What Claude Code's sandbox puts in the folder a session works in, over each of these names
+/// that isn't there, to keep its commands from writing them: inside the sandbox they show as files
+/// git hasn't been told of (on the host they aren't there), which a session's `git add -A` would
+/// commit. The clone's own exclude file leaves them out; one the repository tracks stays tracked.
+const SANDBOX_MOUNTS: [&str; 12] = [
+    "/.bash_profile",
+    "/.bashrc",
+    "/.claude/",
+    "/.gitconfig",
+    "/.gitmodules",
+    "/.idea",
+    "/.mcp.json",
+    "/.profile",
+    "/.ripgreprc",
+    "/.vscode",
+    "/.zprofile",
+    "/.zshrc",
+];
+
 /// git in the user's repository at `repo`, as a host command, for every ref taskman reads or
 /// changes there for a clone: none of the repository's hooks, no configuration of the user's or
 /// the system's (where a trace target would open a file or socket git hands its children), and
@@ -447,6 +466,12 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
         CLONE_LIMIT,
         "checking out the clone",
     )?;
+    // Before any session has run there, so the folder is still only taskman's.
+    let info = clone_git.join("info");
+    let exclude = SANDBOX_MOUNTS.map(|m| format!("{m}\n")).concat();
+    std::fs::create_dir_all(&info)
+        .and_then(|()| std::fs::write(info.join("exclude"), exclude))
+        .map_err(|e| format!("couldn't write the clone's .git/info/exclude: {e}"))?;
     let tracked = format!("refs/remotes/origin/{b}");
     let origin = found(&tracked)?;
     if origin.is_some() {
@@ -726,6 +751,14 @@ mod tests {
             r.start.clone().unwrap()
         );
         assert!(r.path.join(".git").join(crate::clone::TOKEN_FILE).exists());
+        // What the sandbox puts in the folder isn't work to commit; the same names deeper are.
+        std::fs::write(r.path.join(".bashrc"), "").unwrap();
+        std::fs::create_dir_all(r.path.join(".claude")).unwrap();
+        std::fs::write(r.path.join(".claude/settings.json"), "{}").unwrap();
+        std::fs::create_dir_all(r.path.join("sub")).unwrap();
+        std::fs::write(r.path.join("sub/.bashrc"), "").unwrap();
+        let untracked = git(&host, &r.path, &["status", "--porcelain", "-uall"]);
+        assert_eq!(untracked, "?? sub/.bashrc");
         assert!(folder::delete(&r, At::Path, true).is_ok());
     }
 

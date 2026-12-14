@@ -482,6 +482,9 @@ impl App {
             } else if tv.hold.is_some() {
                 // Handed off with its CLI still stopping: the claim goes once the CLI is gone.
                 tv.release_handed_off();
+            } else if tv.preflighting() {
+                // Its sandboxed start's preflight holds the claim: its own, not another
+                // terminal's, which the owner file can't tell apart.
             } else {
                 // Whether another terminal runs it, or ran it and ended (see `resume`).
                 let away = match resume::peek(&resume::owner_file(&tv.t.repo, &tv.t.key)) {

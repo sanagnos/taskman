@@ -247,35 +247,42 @@ fn hooks(command: impl Fn(&str) -> String) -> Value {
 /// fails, as with a taskman too old to know `sandbox-hook`, which exits 2, fails as a plain
 /// error: Claude Code reads exit 2 as blocking the tool call, the prompt or the stop. The status
 /// line saves the account's limits and the session's cost, and runs no command of the user's,
-/// which would run on the host, in the clone. None when a path can't be written into a command
-/// line whole (`Session::words`).
+/// which would run on the host, in the clone. Err, saying why, when a path can't be written into a
+/// command line whole (`Session::words`) or into the sandbox's settings (`sandbox::launch::apply`):
+/// the session doesn't start with less.
 pub fn sandboxed_settings_json(
     exe: &Path,
     state: &Path,
     guarded: &Guarded,
     session: &Session,
     policy: &crate::sandbox::Policy,
-) -> Option<String> {
-    let told = session.words();
-    let (Some(_), Some(state)) = (Some(&told).filter(|t| !t.is_empty()), state.to_str()) else {
-        return None;
+) -> Result<String, String> {
+    let odd = |p: &Path| {
+        format!(
+            "{} isn't text, which its hooks' command line can't hold: rename or move it",
+            crate::untrusted::path(p)
+        )
     };
-    let state = quote(state);
-    let program = exe.to_str().map(quote)?;
+    let told = session.words();
+    if told.is_empty() {
+        return Err("a folder its hooks are told of isn't text, which their command line can't \
+                    hold: rename or move it"
+            .into());
+    }
+    let state = quote(state.to_str().ok_or_else(|| odd(state))?);
+    let program = quote(exe.to_str().ok_or_else(|| odd(exe))?);
+    let line =
+        Line::sandboxed(session.status, session.launch).command(exe).ok_or_else(|| odd(exe))?;
     let mut settings = json!({
         "hooks": hooks(|word| format!("{program} sandbox-hook {state} {word}{told} || exit 1")),
         "permissions": { "deny": guarded.deny_rules() },
-        "statusLine": {
-            "type": "command",
-            "command": Line::sandboxed(session.status, session.launch).command(exe)?,
-            "refreshInterval": statusline::EVERY_SECS,
-        },
+        "statusLine": { "type": "command", "command": line, "refreshInterval": statusline::EVERY_SECS },
     });
     #[cfg(target_os = "linux")]
-    crate::sandbox::launch::apply(&mut settings, policy);
+    crate::sandbox::launch::apply(&mut settings, policy)?;
     #[cfg(not(target_os = "linux"))]
     match *policy {}
-    Some(settings.to_string())
+    Ok(settings.to_string())
 }
 
 /// `p` as one shell word: hooks run their command through a shell, and a path can hold a quote.
@@ -1053,7 +1060,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_sandboxed_hook_that_fails_exits_1() {
-        let dir = crate::store::scratch::dir().join("old taskman");
+        let dir = crate::store::scratch::dir().join("old taskman's $HOME");
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("taskman");
         std::fs::write(&exe, "#!/bin/sh\necho \"unknown command: $1\" >&2\nexit 2\n").unwrap();
@@ -1072,7 +1079,14 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let odd = Path::new(std::ffi::OsStr::from_bytes(b"/state/\xff"));
         let unsaid = sandboxed_settings_json(&exe, odd, &Guarded::current(), &session, &policy);
-        assert_eq!(unsaid, None, "a state folder that isn't text");
+        assert!(unsaid.unwrap_err().contains("isn't text"), "a state folder that isn't text");
+        let unsaid = sandboxed_settings_json(odd, &dir, &Guarded::current(), &session, &policy);
+        assert!(unsaid.unwrap_err().contains("isn't text"), "a taskman that isn't text");
+        // Nor with a path its sandbox's settings can't name.
+        let mut odd = policy.clone();
+        odd.hidden.push("/srv/a*".into());
+        let unsaid = sandboxed_settings_json(&exe, &dir, &Guarded::current(), &session, &odd);
+        assert!(unsaid.unwrap_err().contains("can't hold"));
     }
 
     /// What `eng_52`'s hooks are told after `hook <state>`, but for the CLI.

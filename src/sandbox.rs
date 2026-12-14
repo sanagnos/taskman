@@ -404,13 +404,13 @@ pub fn resolve_apart(
     }
 }
 
-/// Characters a path the sandbox's settings are given can't hold: its rules read them as patterns.
 /// `p` as the sandbox's settings take a path, None when they can't: not absolute, not text, or
 /// with a character they'd read as a pattern or a second line (`PATTERN`).
 pub fn plain(p: &Path) -> Option<&str> {
     p.to_str().filter(|s| s.starts_with('/') && !s.contains(PATTERN))
 }
 
+/// Characters a path the sandbox's settings are given can't hold: its rules read them as patterns.
 pub(crate) const PATTERN: [char; 9] = ['*', '?', '[', ']', '{', '}', '\\', '\n', '\r'];
 
 /// Whether `p` is a file with an execute bit set, for its owner, its group or others.

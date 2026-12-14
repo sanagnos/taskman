@@ -11,7 +11,7 @@ use crate::clone::Record;
 use crate::sandbox::preflight::{Checked, Policy, Snapshot};
 use crate::session::End;
 use crate::{resume, store, untrusted};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The preflight a ticket's start waits for: its number, and the session's claim, held until it
 /// answers.
@@ -95,6 +95,12 @@ impl App {
             clones.extend([r.path.clone(), r.real.clone()]);
         }
         clones.dedup();
+        // Its project's other tickets' worktrees; clones are among `clones`, the checkout apart.
+        let others = (self.tickets.iter())
+            .filter(|o| o.t.repo == t.repo && o.t.cwd != t.repo && !o.t.is(&t.repo, &t.key))
+            .filter(|o| o.t.clone_id.is_none())
+            .map(|o| o.t.cwd.clone())
+            .collect();
         // Every account's, whatever its project: the TUI's environment holds them all, and the
         // session inherits it.
         let accounts: Vec<String> = (self.config.accounts.iter())
@@ -110,7 +116,8 @@ impl App {
         own.extend([store::Cli::Claude.home(), store::Cli::Codex.home()]);
         let claude_home = store::Cli::Claude.home();
         // The CLI's own file is in `CLAUDE_CONFIG_DIR`, else the home folder; under another
-        // name with a custom login URL; and an older CLI's is moved from `.config.json` in its own
+        // name for another login (custom, staging, local), which a settings `env` block can pick
+        // as well as the environment; and an older CLI's is moved from `.config.json` in its own
         // folder. Each that's there is checked.
         let folder = match std::env::var_os("CLAUDE_CONFIG_DIR") {
             Some(dir) if !cfg!(test) => PathBuf::from(dir),
@@ -118,8 +125,8 @@ impl App {
             _ => store::home(),
         };
         let mut claude_json = vec![folder.join(".claude.json")];
-        if std::env::var_os("CLAUDE_CODE_CUSTOM_OAUTH_URL").is_some_and(|v| !v.is_empty()) {
-            claude_json.push(folder.join(".claude-custom-oauth.json"));
+        for login in ["custom", "staging", "local"] {
+            claude_json.push(folder.join(format!(".claude-{login}-oauth.json")));
         }
         claude_json.push(claude_home.join(".config.json"));
         let env = std::env::vars_os()
@@ -135,6 +142,7 @@ impl App {
             clone_id: t.clone_id.clone(),
             record: record.cloned(),
             clones,
+            others,
             readable: project.sandbox_readable.clone(),
             hosts: project.sandbox_hosts.clone(),
             fresh: self.resumes(t).is_none(),
@@ -200,7 +208,7 @@ impl App {
             Err(why) => return self.refuse_start(i, &why),
         };
         let checked = match record {
-            Some(r) => told(&self.tickets[i].t, &policy)
+            Some(r) => told(&self.tickets[i].t, &policy, &self.exe)
                 .map_or_else(|| (self.at_launch)(&self.clones[r], &policy), Err),
             None => Err("its clone's record is gone".into()),
         };
@@ -212,10 +220,12 @@ impl App {
 }
 
 /// Why a sandboxed session's hooks couldn't be told what they go by on their command line, if so:
-/// a path there that isn't text (`hook::sandboxed_settings_json`). Nothing else tells them.
-fn told(t: &store::Ticket, policy: &crate::sandbox::Policy) -> Option<String> {
+/// a path there that isn't text (`hook::sandboxed_settings_json`, which refuses one as well, should
+/// it still get there). Nothing else tells them.
+fn told(t: &store::Ticket, policy: &crate::sandbox::Policy, exe: &Path) -> Option<String> {
     let status = store::status_file(&t.repo, &t.key);
-    let paths = [&status, &t.cwd, &t.repo, &store::state_dir(), &policy.folder, &policy.claude];
+    let state = store::state_dir();
+    let paths: [&Path; 6] = [&status, &t.repo, &state, &policy.folder, &policy.claude, exe];
     let odd = paths.into_iter().find(|p| p.to_str().is_none())?;
     Some(format!(
         "{} isn't text, which its hooks' command line can't hold: rename or move it",

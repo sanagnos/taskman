@@ -519,32 +519,60 @@ fn a_hook_ended_by_sigterm_stops_its_git() {
     assert!(common::wait_until(|| !started.iter().any(|&p| alive(p))), "git runs on: {started:?}");
 }
 
-/// What Codex gives a hook before it ends it (`CODEX_HOOK_TIMEOUT`); Claude gives 5 s.
-const HOOK_LIMIT: Duration = Duration::from_secs(3);
+/// What Claude Code gives a hook before it ends it; Codex gives 3 s (`CODEX_HOOK_TIMEOUT`).
+const CLAUDE_LIMIT: Duration = Duration::from_secs(5);
+
+/// What the hook gives its git calls, the moment one that won't stop is given before it's killed
+/// included (`hook::RELEASE_STOP_WAIT`, `proc::STOP_GRACE`), and a margin for writing the turn's
+/// line and ending: from its first git's start to its own end it must fit in this, well within
+/// Codex's 3 s. Timed from there because what comes before, starting a debug binary on a busy
+/// machine, is no part of what's tested, and a release binary starts in a fraction of it.
+const GIT_BUDGET: Duration = Duration::from_millis(2300 + 250 + 300);
+
+/// The Stop hook with a git that hangs as `body` says: its turn's log, how long the whole hook
+/// took, and how long it took from its first git's start, which the stub marks by making a file.
+/// Both on the monotonic clock: the wall clock, and so a file's time, can step while the hook runs
+/// (WSL's was seen jumping 0.8 s forward as it synced with the host's).
+fn stop_with_hung_git(name: &str, body: &str) -> (String, Duration, Duration) {
+    use std::time::Instant;
+    let dir = scratch_dir(name);
+    let first = dir.join("git.first");
+    let git = format!("#!/bin/sh\n[ -e '{0}' ] || : > '{0}'\n{body}", first.display());
+    let marked = first.clone();
+    let seen = std::thread::spawn(move || {
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while !marked.exists() && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        marked.exists().then(Instant::now)
+    });
+    let (log, took) = stop_with_git(&dir, &dir, "abc", &git);
+    let ended = Instant::now();
+    let began = seen.join().unwrap().expect("git never ran");
+    (log, took, ended.duration_since(began))
+}
 
 /// A git that hangs must not cost the turn's line: the CLI ends a hook that takes too long, Codex's
 /// at 3 s, so the hook has to be over by then, and it gives its git calls 2.3 s between them.
 /// Sleeping, not working, so a busy machine doesn't change how long this takes by much.
 #[test]
 fn a_hung_git_still_leaves_the_turns_line() {
-    let dir = scratch_dir("hook-hung-git");
-    let (log, took) = stop_with_git(&dir, &dir, "abc", "#!/bin/sh\nexec sleep 60\n");
+    let (log, took, from_git) = stop_with_hung_git("hook-hung-git", "exec sleep 60\n");
     assert!(log.contains(r#""message":"Done.""#), "{log}");
     assert!(!log.contains("commits") && !log.contains("on_origin"), "{log}");
-    assert!(took < HOOK_LIMIT, "{took:?}");
+    assert!(from_git < GIT_BUDGET, "{from_git:?}");
+    assert!(took < CLAUDE_LIMIT, "{took:?}");
 }
 
 /// Nor one that doesn't end when it's asked to at its limit, which is given a moment more before
-/// it's killed: that moment is within the hook's time too. The tightest margin in this file: the
-/// hook's two calls take 2.1 s of their 2.3 here (`STOP_WAIT`; the third has no time left to run
-/// in), which leaves about 0.9 s of the 3 for starting taskman and the stub git, writing the files
-/// and a busy machine. A flake here on a slow machine is that margin.
+/// it's killed: that moment is within the hook's time too. The hook's two calls take 2.1 s of
+/// their 2.3 here (`STOP_WAIT`; the third has no time left to run in).
 #[test]
 fn a_hung_git_that_ignores_being_stopped_still_leaves_the_turns_line() {
-    let dir = scratch_dir("hook-stubborn-git");
-    let (log, took) = stop_with_git(&dir, &dir, "abc", "#!/bin/sh\ntrap '' TERM\nsleep 60\n");
+    let (log, took, from_git) = stop_with_hung_git("hook-stubborn-git", "trap '' TERM\nsleep 60\n");
     assert!(log.contains(r#""message":"Done.""#), "{log}");
-    assert!(took < HOOK_LIMIT, "{took:?}");
+    assert!(from_git < GIT_BUDGET, "{from_git:?}");
+    assert!(took < CLAUDE_LIMIT, "{took:?}");
 }
 
 /// A log too slow to answer isn't a default branch that's gone: asking again without leaving it out

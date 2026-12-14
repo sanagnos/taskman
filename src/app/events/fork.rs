@@ -254,6 +254,7 @@ fn a_fork_added_again_still_keeps_its_own_system_prompt() {
     let t = app.tickets[index(&app, "acme-deep-dive")].t.clone();
     let argv: Vec<String> = app
         .build_command(&t, "acme-deep-dive", "start", app.resume_id(&t), Given::Token(None))
+        .unwrap()
         .get_argv()
         .iter()
         .map(|a| a.to_string_lossy().into_owned())

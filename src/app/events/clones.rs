@@ -600,9 +600,12 @@ fn a_preflights_reply_is_applied_only_to_its_own_run() {
 /// the run judged that changed meanwhile (an account's variable, here) runs it again first.
 #[test]
 fn a_preflight_that_passes_starts_the_session_with_its_claim() {
-    let pass = || {
+    // The session starts in the policy's folder, which is there.
+    let here = crate::store::scratch::dir();
+    let pass = move || {
         let mut p = crate::sandbox::launch::tests::policy();
         p.claude = "/bin/true".into();
+        p.folder = here.clone();
         Ok(p)
     };
     let (mut app, i, _, made) = preflown_app(pass);
@@ -617,6 +620,9 @@ fn a_preflight_that_passes_starts_the_session_with_its_claim() {
     app.restart_session(i);
     app.ensure_selected_session();
     assert!(app.tickets[i].preflight.is_some());
+    // Its own claim, which the preflight holds, isn't taken for another terminal's.
+    app.poll_status();
+    assert_eq!(app.tickets[i].away, None, "its own claim was taken for another terminal's");
     let mut account = app.config.accounts[0].clone();
     (account.id, account.token) = ("other-1".into(), "env:ACME_OTHER_TOKEN".into());
     app.config.accounts.push(account);

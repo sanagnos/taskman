@@ -545,6 +545,12 @@ fn env_refusal(v: &Value, seen: &Seen, writable: &Writable) -> Option<String> {
                 "sets env.{shown}, which would move where the CLI reads managed settings from"
             ));
         }
+        if text == super::launch::NO_GIT_STATUS.0 {
+            return Some(format!(
+                "sets env.{shown}, which would have the CLI's own git read the clone's files on the \
+                 host, where its programs run (taskman turns that off)"
+            ));
+        }
         match env::judge(&name, &value, seen, writable) {
             Ok(None) => {}
             Ok(Some(f)) => {
@@ -638,6 +644,8 @@ mod tests {
             (r#"{"env":{"TMPDIR":"/tmp"}}"#, "env.TMPDIR"),
             (r#"{"env":{"CLAUDE_CODE_TMPDIR":"/tmp/x"}}"#, "env.CLAUDE_CODE_TMPDIR"),
             (r#"{"env":{"HOME":"/home/x"}}"#, "env.HOME"),
+            (r#"{"env":{"CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS":"0"}}"#, "own git read"),
+            (r#"{"env":{"CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS":""}}"#, "own git read"),
             (r#"{"env":{"CLAUDE_CONFIG_DIR":"cfg"}}"#, "env.CLAUDE_CONFIG_DIR"),
             (r#"{"env":{"XDG_CONFIG_HOME":"/x"}}"#, "env.XDG_CONFIG_HOME"),
             (r#"{"env":{"BUN_OPTIONS":"--preload ./x.ts"}}"#, "env.BUN_OPTIONS"),

@@ -583,17 +583,15 @@ fn resume(args: &[String]) -> Result<i32, String> {
     let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
     let mut cmd = std::process::Command::new(&launch.program);
     cmd.args(&launch.args).current_dir(&launch.cwd);
+    // A sandboxed session's own environment, in place of this one's, as the pane would start it.
+    if let Some(whole) = &launch.whole {
+        cmd.env_clear().envs(whole.iter().map(|(k, v)| (k, v)));
+    }
     for (k, v) in &launch.env {
         cmd.env(k, v);
     }
     for k in app::NESTED_ENV {
         cmd.env_remove(k);
-    }
-    for (k, v) in &launch.changes {
-        match v {
-            Some(v) => _ = cmd.env(k, v),
-            None => _ = cmd.env_remove(k),
-        }
     }
     hold.share(&mut cmd);
     // The CLI gets the terminal's ctrl+c and the hangup when the window closes, and this process

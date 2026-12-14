@@ -307,7 +307,18 @@ impl App {
         let area = self.areas.claude;
         let name = self.qualified(&self.tickets[i].t);
         let launch = super::launch::launch_id();
-        let (cmd, watch, resumed) = self.starting(i, &name, &launch, Instant::now(), woken, given);
+        let (cmd, watch, resumed) =
+            match self.starting(i, &name, &launch, Instant::now(), woken, given) {
+                Ok(started) => started,
+                // Only a sandboxed start fails here: its settings couldn't be built whole.
+                Err(why) => {
+                    #[cfg(target_os = "linux")]
+                    self.refuse_start(i, &why);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = why;
+                    return;
+                }
+            };
         // What the status file says is an earlier start's: at taskman's next start it would pass
         // for the session's latest conversation (`take_leftover_status`).
         let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
