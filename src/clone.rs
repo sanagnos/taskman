@@ -520,6 +520,12 @@ pub fn not_ours(record: &Record, retry: bool) -> String {
     )
 }
 
+/// Whether `r`'s saved identity has a birth time, which tells its folder from a new one on the
+/// same inode without its token.
+pub fn has_birth(r: &Record) -> bool {
+    r.identity.is_some_and(|i| i.birth.is_some())
+}
+
 /// What's at `record`'s path and its removal name, looked at without following a link: each a
 /// folder whose identity is the record's or not, and for one that is, whether its `.git` holds the
 /// record's token.

@@ -391,10 +391,7 @@ pub fn resolve_apart(
     let mut forms = writable.to_vec();
     forms.extend(writable.iter().filter_map(|w| std::fs::canonicalize(w).ok()));
     let inside = |p: &Path| forms.iter().any(|w| p.starts_with(w));
-    let kept: Vec<PathBuf> = std::env::split_paths(path)
-        .filter(|d| !inside(d) && !std::fs::canonicalize(d).is_ok_and(|r| inside(&r)))
-        .collect();
-    let kept = std::env::join_paths(kept).map_err(|e| format!("couldn't read PATH: {e}"))?;
+    let kept = path_apart(path, writable)?;
     match resolve(program, &kept) {
         Some(p) if inside(&p) => Err(format!(
             "{} is in a folder a sandboxed session can write, so taskman won't run it",
@@ -402,6 +399,22 @@ pub fn resolve_apart(
         )),
         found => Ok(found),
     }
+}
+
+/// `path` without its folders in or under one a sandboxed session can write (`writable`, each as
+/// given and resolved), as written or resolved: what `resolve_apart` looks in, and the `PATH` a
+/// program taskman runs before the session's judged is given, as one it runs could look there.
+pub fn path_apart(
+    path: &std::ffi::OsStr,
+    writable: &[PathBuf],
+) -> Result<std::ffi::OsString, String> {
+    let mut forms = writable.to_vec();
+    forms.extend(writable.iter().filter_map(|w| std::fs::canonicalize(w).ok()));
+    let inside = |p: &Path| forms.iter().any(|w| p.starts_with(w));
+    let kept: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|d| !inside(d) && !std::fs::canonicalize(d).is_ok_and(|r| inside(&r)))
+        .collect();
+    std::env::join_paths(kept).map_err(|e| format!("couldn't read PATH: {e}"))
 }
 
 /// `p` as the sandbox's settings take a path, None when they can't: not absolute, not text, or

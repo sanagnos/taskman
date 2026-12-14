@@ -122,7 +122,9 @@ pub fn env(p: &Policy) -> Vec<(OsString, OsString)> {
     changes.push(("TMPDIR".into(), Some(tmp.clone())));
     changes.push(("CLAUDE_CODE_TMPDIR".into(), Some(tmp)));
     changes.push((NO_GIT_STATUS.0.into(), Some(NO_GIT_STATUS.1.into())));
+    // The folder the TUI was in, which may be the project's hidden checkout, is no one's business.
     let mut out = p.base.clone();
+    out.retain(|(k, _)| k != "PWD" && k != "OLDPWD");
     for (name, value) in changes {
         out.retain(|(k, _)| *k != name);
         if let Some(value) = value {
@@ -175,6 +177,8 @@ pub(crate) mod tests {
                 ("PATH".into(), "/usr/bin:/work/clones/ENG-52/bin".into()),
                 ("HOME".into(), "/home/tester".into()),
                 ("GIT_CONFIG_PARAMETERS".into(), "'core.pager'='less'".into()),
+                ("PWD".into(), "/work/acme".into()),
+                ("OLDPWD".into(), "/work".into()),
             ],
             env: vec![
                 ("PATH".into(), Some("/usr/bin".into())),

@@ -227,7 +227,8 @@ fn judge_clone(
         return Err(format!("{shown} leads somewhere other than its clone; move what's there"));
     }
     match found {
-        Some(Found::Ours { sealed: false, token }) if *token || has_birth(record) => {}
+        Some(Found::Ours { sealed: false, token }) if *token || crate::clone::has_birth(record) => {
+        }
         Some(Found::Ours { sealed: true, .. }) => {
             return Err(format!("its clone at {shown} is sealed"));
         }
@@ -250,10 +251,14 @@ fn dot_git(record: &Record) -> bool {
 }
 
 /// What the preflight checked by path, checked again as the session starts (`App::preflown`), as
-/// they can change meanwhile: the clone is still its own (`judge_clone`), and the session's
-/// temporary folder is still a private folder of the user's. On the UI thread: a few calls on a
-/// local disk, as a clone on a Windows drive is refused.
+/// they can change meanwhile: the policy is the record's, the clone is still its own
+/// (`judge_clone`), and the session's temporary folder is still a private folder of the user's.
+/// On the UI thread: a few calls on a local disk, as a clone on a Windows drive is refused. The
+/// folder is looked at once more just before the session's spawned (`App::spawn_session`).
 pub fn at_launch(record: &Record, p: &Policy) -> Result<(), String> {
+    if record.id != p.record || record.path != p.folder {
+        return Err("its clone changed since it was checked; press Enter to try again".into());
+    }
     let resolved = std::fs::canonicalize(&record.path).ok();
     let found = crate::clone::observe(record).at_path;
     judge_clone(record, resolved.as_deref(), Some(&found), dot_git(record))?;
@@ -263,10 +268,6 @@ pub fn at_launch(record: &Record, p: &Policy) -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-fn has_birth(r: &Record) -> bool {
-    r.identity.is_some_and(|i| i.birth.is_some())
 }
 
 /// Looks at and makes ready what the session needs of the machine, for `judge_machine`: its
@@ -283,7 +284,9 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
     let writable = s.write.look();
     let path = var(&s.env, "PATH").unwrap_or_default();
     let claude = find_cli(&s.program, &path, &writable);
-    let version = claude.as_ref().ok().and_then(|c| version(c, &s.env, &places.state));
+    let version = (claude.as_ref().ok()).and_then(|c| {
+        version(c, &s.env, &super::path_apart(&path, &writable).ok()?, &places.state)
+    });
     let programs = Programs::find_apart(&path, &writable);
     let socat = super::resolve_apart("socat", &path, &writable)
         .and_then(|p| p.ok_or_else(|| "socat isn't installed".to_string()));
@@ -361,13 +364,30 @@ fn find_cli(program: &str, path: &OsStr, writable: &[PathBuf]) -> Result<PathBuf
 /// What `claude --version` is run with of the TUI's environment.
 const VERSION_ENV: [&str; 4] = ["PATH", "HOME", "CLAUDE_CONFIG_DIR", "LANG"];
 
+/// The environment `claude --version` runs with: `env`'s `VERSION_ENV`, with `PATH` as `path`
+/// (`path_apart`), so an interpreter its script names (`#!/usr/bin/env node`) isn't one a session
+/// put in a folder it writes.
+fn version_env(env: &[(OsString, OsString)], path: &OsStr) -> Vec<(OsString, OsString)> {
+    let mut kept: Vec<(OsString, OsString)> = (env.iter())
+        .filter(|(k, _)| k != "PATH" && VERSION_ENV.iter().any(|n| k == n))
+        .cloned()
+        .collect();
+    kept.push(("PATH".into(), path.to_os_string()));
+    kept
+}
+
 /// What `claude --version` says, run from `dir` (the state folder, never the clone) with only the
 /// variables of `env` that say where things are (`VERSION_ENV`): the rest isn't judged yet, and
 /// one such as `LD_PRELOAD` could run a clone's file before it is.
-fn version(claude: &Path, env: &[(OsString, OsString)], dir: &Path) -> Option<String> {
+fn version(
+    claude: &Path,
+    env: &[(OsString, OsString)],
+    path: &OsStr,
+    dir: &Path,
+) -> Option<String> {
     let mut cmd = std::process::Command::new(claude);
-    let kept = env.iter().filter(|(k, _)| VERSION_ENV.iter().any(|n| k == n));
-    cmd.env_clear().envs(kept.map(|(k, v)| (k, v))).current_dir(dir).arg("--version");
+    let kept = version_env(env, path);
+    cmd.env_clear().envs(kept).current_dir(dir).arg("--version");
     let out = crate::proc::run(&mut cmd, Duration::from_secs(5)).ok()?;
     crate::util::parse_version(&String::from_utf8_lossy(&out.stdout))
 }
@@ -461,7 +481,7 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
     let kept = readable::Kept {
         home: &s.home,
         own: &own,
-        repos: &[&[s.repo.clone()][..], &s.clones[..]].concat(),
+        repos: &[&[s.repo.clone()][..], &s.others[..], &s.clones[..]].concat(),
         drives: &drives,
     };
     let mut reads = Vec::new();
@@ -485,7 +505,7 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
             return Err(unheld(p));
         }
     }
-    let hidden = hidden(s, look, record, &drives, &reads)?;
+    let hidden = hidden(s, look, record, &temp_root, &drives, &reads)?;
     Ok(Policy {
         folder: record.path.clone(),
         real: record.real.clone(),
@@ -519,6 +539,7 @@ fn hidden(
     s: &Snapshot,
     look: &MachineLook,
     record: &crate::clone::Record,
+    root: &Path,
     drives: &[PathBuf],
     reads: &[PathBuf],
 ) -> Result<Vec<PathBuf>, String> {
@@ -533,19 +554,27 @@ fn hidden(
     // The CLIs' own folders and taskman's (its state, config and tokens), wherever they are, and
     // the project's other work: its worktrees and every other clone. Each that's there, as
     // written and resolved, unless the home folder hides it already; the clone and readable
-    // folders are opened inside them as they are inside the home folder, but the temporary folders
-    // the session writes aren't hidden.
+    // folders are opened inside them as they are inside the home folder. One that holds the
+    // session's temporary folders refuses: hiding it would hide those, and leaving it out would
+    // open what it holds.
     let home: Vec<PathBuf> = out.clone();
     let mine = [record.path.as_path(), record.real.as_path()];
     let others = s.own.iter().chain([&s.claude_home]).chain(&s.others).chain(&s.clones);
     for p in others.filter(|p| !mine.contains(&p.as_path())) {
         let Some(real) = look.seen.real(p) else { continue };
         for at in [p.as_path(), real] {
-            let hidden = home.iter().any(|h| at.starts_with(h));
-            let writes = look.temps.iter().any(|t| t.starts_with(at));
-            if !hidden && !writes && !out.iter().any(|o| o == at) {
-                out.push(at.to_path_buf());
+            if home.iter().any(|h| at.starts_with(h)) || out.iter().any(|o| o == at) {
+                continue;
             }
+            if root.starts_with(at) {
+                return Err(format!(
+                    "{} holds the temporary folders taskman gives sandboxed sessions ({}), so it \
+                     can't be hidden from them: move it, or turn Sandbox off for this project",
+                    crate::untrusted::path(at),
+                    crate::untrusted::path(root)
+                ));
+            }
+            out.push(at.to_path_buf());
         }
     }
     for place in socket_places(&s.env, s.tmux.as_deref(), uid()) {

@@ -14,8 +14,8 @@ pub struct Kept<'a> {
     /// their logins, and the temporary folders (`temp::Places::folders`), which hold other
     /// sessions' files.
     pub own: &'a [PathBuf],
-    /// The project's checkout and every clone's folder: a session works in a clone of its own and
-    /// reads no other copy.
+    /// The project's checkout, its other tickets' worktrees and every clone's folder: a session
+    /// works in a clone of its own and reads no other copy.
     pub repos: &'a [PathBuf],
     /// The folders Windows drives are mounted on (`sandbox::drives`).
     pub drives: &'a [PathBuf],
@@ -55,8 +55,8 @@ pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, S
     }
     if meets(kept.repos) {
         return said(
-            "is, holds or is inside the project's checkout or a session's clone: a sandboxed \
-             session reads only its own clone",
+            "is, holds or is inside the project's checkout, another ticket's worktree or a \
+             session's clone: a sandboxed session reads only its own clone",
         );
     }
     if kept.drives.iter().any(|d| path.starts_with(d)) && real != path {
@@ -82,6 +82,9 @@ mod tests {
             there("/home/u/repo"),
             there("/home/u/repo/docs"),
             there("/home/u/clones/eng-52"),
+            there("/wt"),
+            there("/wt/acme-ENG-9"),
+            there("/wt/acme-ENG-9/src"),
             there("/srv/cache"),
             there("/"),
             there("/mnt/c"),
@@ -95,7 +98,7 @@ mod tests {
             (p("/home/u/gone"), None),
         ]);
         let own = [p("/home/u/.local/state/taskman"), p("/home/u/.claude")];
-        let repos = [p("/home/u/repo"), p("/home/u/clones/eng-52")];
+        let repos = [p("/home/u/repo"), p("/home/u/clones/eng-52"), p("/wt/acme-ENG-9")];
         let drives = [p("/mnt/c")];
         let kept = Kept { home: Path::new("/home/u"), own: &own, repos: &repos, drives: &drives };
         let got = judge(Path::new(path), &seen, &kept)?;
@@ -118,10 +121,12 @@ mod tests {
             ("/home/u/to-home", "holds your home folder"),
             ("/home/u/.claude", "own files"),
             ("/home/u/to-state", "own files"),
-            ("/home/u/repo", "checkout or a session's clone"),
-            ("/home/u/repo/docs", "checkout or a session's clone"),
-            ("/home/u/to-repo", "checkout or a session's clone"),
-            ("/home/u/clones/eng-52", "checkout or a session's clone"),
+            ("/home/u/repo", "a session's clone"),
+            ("/home/u/repo/docs", "a session's clone"),
+            ("/home/u/to-repo", "a session's clone"),
+            ("/home/u/clones/eng-52", "a session's clone"),
+            ("/wt", "another ticket's worktree"),
+            ("/wt/acme-ENG-9/src", "another ticket's worktree"),
             ("/mnt/c/link", "leads elsewhere through a link"),
             ("/srv/to-pattern", "a character the sandbox can't be given"),
         ] {

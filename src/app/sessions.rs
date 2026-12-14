@@ -10,7 +10,7 @@ use crate::session::{self, End, Session};
 use crate::store::{self, Ticket};
 use crate::{keys, limits, resume, untrusted};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How long `ctrl+a t` waits for the CLI to quit before stopping it.
@@ -307,6 +307,7 @@ impl App {
         let area = self.areas.claude;
         let name = self.qualified(&self.tickets[i].t);
         let launch = super::launch::launch_id();
+        let sandboxed = matches!(given, super::launch::Given::Sandbox(_));
         let (cmd, watch, resumed) =
             match self.starting(i, &name, &launch, Instant::now(), woken, given) {
                 Ok(started) => started,
@@ -325,6 +326,13 @@ impl App {
         remove_status_at(&status);
         // So is a turn it left unfinished: this start's first turn begins afresh. Its log stays.
         let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
+        // portable-pty starts a command in the home folder when its own isn't a folder, which a
+        // sandboxed session's policy never judged: its clone, checked a moment ago, must still be.
+        if sandboxed && !cmd.get_cwd().is_some_and(|c| Path::new(c).is_dir()) {
+            #[cfg(target_os = "linux")]
+            self.refuse_start(i, "its clone's folder is gone; press Enter to try again");
+            return;
+        }
         let wake = self.wake.clone();
         let (scrollback, colours) = (self.config.scrollback, self.theme.colours);
         match Session::spawn(cmd.clone(), &name, area.height, area.width, scrollback, wake, colours)

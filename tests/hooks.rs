@@ -522,12 +522,14 @@ fn a_hook_ended_by_sigterm_stops_its_git() {
 /// What Claude Code gives a hook before it ends it; Codex gives 3 s (`CODEX_HOOK_TIMEOUT`).
 const CLAUDE_LIMIT: Duration = Duration::from_secs(5);
 
-/// What the hook gives its git calls, the moment one that won't stop is given before it's killed
-/// included (`hook::RELEASE_STOP_WAIT`, `proc::STOP_GRACE`), and a margin for writing the turn's
-/// line and ending: from its first git's start to its own end it must fit in this, well within
-/// Codex's 3 s. Timed from there because what comes before, starting a debug binary on a busy
-/// machine, is no part of what's tested, and a release binary starts in a fraction of it.
-const GIT_BUDGET: Duration = Duration::from_millis(2300 + 250 + 300);
+/// What the hook gives its git calls (`hook::RELEASE_STOP_WAIT`), which holds the moment one that
+/// won't stop is given before it's killed (`proc::STOP_GRACE`, taken off each call's limit), and
+/// 0.3 s for starting the stubs, the kills and writing the turn's line: from its first git's start
+/// to its own end the hook must fit in this. Timed from there because what comes before, starting
+/// a debug binary on a busy machine, is no part of what's tested, and a release binary starts in a
+/// fraction of it. That the whole hook fits in Codex's 3 s rests on the unit test of the hook's
+/// limits (`hook::tests`); here the whole run is held to Claude Code's.
+const GIT_BUDGET: Duration = Duration::from_millis(2300 + 300);
 
 /// The Stop hook with a git that hangs as `body` says: its turn's log, how long the whole hook
 /// took, and how long it took from its first git's start, which the stub marks by making a file.
@@ -552,9 +554,10 @@ fn stop_with_hung_git(name: &str, body: &str) -> (String, Duration, Duration) {
     (log, took, ended.duration_since(began))
 }
 
-/// A git that hangs must not cost the turn's line: the CLI ends a hook that takes too long, Codex's
-/// at 3 s, so the hook has to be over by then, and it gives its git calls 2.3 s between them.
-/// Sleeping, not working, so a busy machine doesn't change how long this takes by much.
+/// A git that hangs must not cost the turn's line: the CLI ends a hook that takes too long, so the
+/// hook's part from its first git is held to its budget (`GIT_BUDGET`), and the whole run to Claude
+/// Code's limit. Sleeping, not working, so a busy machine doesn't change how long this takes by
+/// much.
 #[test]
 fn a_hung_git_still_leaves_the_turns_line() {
     let (log, took, from_git) = stop_with_hung_git("hook-hung-git", "exec sleep 60\n");
@@ -565,8 +568,8 @@ fn a_hung_git_still_leaves_the_turns_line() {
 }
 
 /// Nor one that doesn't end when it's asked to at its limit, which is given a moment more before
-/// it's killed: that moment is within the hook's time too. The hook's two calls take 2.1 s of
-/// their 2.3 here (`STOP_WAIT`; the third has no time left to run in).
+/// it's killed: that moment is within the hook's budget too. The hook's two calls take about 2.1 s
+/// of their 2.3 here (`STOP_WAIT`; the third has no time left to run in).
 #[test]
 fn a_hung_git_that_ignores_being_stopped_still_leaves_the_turns_line() {
     let (log, took, from_git) = stop_with_hung_git("hook-stubborn-git", "trap '' TERM\nsleep 60\n");

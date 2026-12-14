@@ -19,7 +19,8 @@ const CLONE_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// What Claude Code's sandbox puts in the folder a session works in, over each of these names
 /// that isn't there, to keep its commands from writing them: inside the sandbox they show as files
 /// git hasn't been told of (on the host they aren't there), which a session's `git add -A` would
-/// commit. The clone's own exclude file leaves them out; one the repository tracks stays tracked.
+/// commit. The clone's own exclude file leaves out those the checkout didn't make, so new files in
+/// a `.claude` or `.vscode` the repository has show as they should.
 const SANDBOX_MOUNTS: [&str; 12] = [
     "/.bash_profile",
     "/.bashrc",
@@ -468,7 +469,12 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
     )?;
     // Before any session has run there, so the folder is still only taskman's.
     let info = clone_git.join("info");
-    let exclude = SANDBOX_MOUNTS.map(|m| format!("{m}\n")).concat();
+    let absent = |m: &&str| {
+        let name = m.trim_matches('/');
+        std::fs::symlink_metadata(record.path.join(name)).is_err()
+    };
+    let exclude: String =
+        SANDBOX_MOUNTS.into_iter().filter(absent).map(|m| format!("{m}\n")).collect();
     std::fs::create_dir_all(&info)
         .and_then(|()| std::fs::write(info.join("exclude"), exclude))
         .map_err(|e| format!("couldn't write the clone's .git/info/exclude: {e}"))?;
@@ -736,6 +742,11 @@ mod tests {
     #[test]
     fn builds_the_clone_in_place() {
         let (host, repo, mut r) = setup("build");
+        std::fs::create_dir_all(repo.join(".vscode")).unwrap();
+        std::fs::write(repo.join(".vscode/settings.json"), "{}").unwrap();
+        git(&host, &repo, &["add", ".vscode"]);
+        git(&host, &repo, &["commit", "-q", "-m", "editor"]);
+        r.start = Some(git(&host, &repo, &["rev-parse", "HEAD"]));
         git(&host, &repo, &["update-ref", "refs/remotes/origin/main", "main"]);
         branch(&host, &repo, &r, false).unwrap();
         r.identity = Some(folder::make(&r).unwrap());
@@ -751,14 +762,16 @@ mod tests {
             r.start.clone().unwrap()
         );
         assert!(r.path.join(".git").join(crate::clone::TOKEN_FILE).exists());
-        // What the sandbox puts in the folder isn't work to commit; the same names deeper are.
+        // What the sandbox puts in the folder isn't work to commit; the same names deeper are, and
+        // so is a new file in a folder the repository has, which the sandbox doesn't cover.
         std::fs::write(r.path.join(".bashrc"), "").unwrap();
         std::fs::create_dir_all(r.path.join(".claude")).unwrap();
         std::fs::write(r.path.join(".claude/settings.json"), "{}").unwrap();
         std::fs::create_dir_all(r.path.join("sub")).unwrap();
         std::fs::write(r.path.join("sub/.bashrc"), "").unwrap();
+        std::fs::write(r.path.join(".vscode/launch.json"), "{}").unwrap();
         let untracked = git(&host, &r.path, &["status", "--porcelain", "-uall"]);
-        assert_eq!(untracked, "?? sub/.bashrc");
+        assert_eq!(untracked, "?? .vscode/launch.json\n?? sub/.bashrc");
         assert!(folder::delete(&r, At::Path, true).is_ok());
     }
 

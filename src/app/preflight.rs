@@ -282,3 +282,46 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::acme_app;
+    use std::os::unix::ffi::OsStrExt;
+
+    /// What a sandboxed ticket's preflight is told to hide: its project's other tickets'
+    /// worktrees, but not its own, a clone's ticket's (its clone is among the clones), the
+    /// checkout or another project's; and every login's file of the CLI's.
+    #[test]
+    fn a_snapshot_names_the_other_worktrees_and_every_login_file() {
+        let mut app = acme_app();
+        let at = |app: &App, key: &str| app.tickets.iter().position(|tv| tv.t.key == key).unwrap();
+        let (i, j) = (at(&app, "ENG-52"), at(&app, "ENG-53"));
+        app.tickets[j].t.clone_id = Some("0123456789abcdef".into());
+        let s = app.snapshot(i).unwrap();
+        assert!(!s.others.is_empty());
+        assert!(!s.others.contains(&app.tickets[i].t.cwd), "its own");
+        assert!(!s.others.contains(&app.tickets[j].t.cwd), "a clone's ticket's");
+        for o in &s.others {
+            assert!(o.starts_with("/src") && o.to_string_lossy().starts_with("/src/acme-ENG-"));
+        }
+        for login in ["custom", "staging", "local"] {
+            let name = format!(".claude-{login}-oauth.json");
+            assert!(s.claude_json.iter().any(|f| f.ends_with(&name)), "{name}");
+        }
+    }
+
+    /// A path the hooks' command line can't hold refuses the start, taskman's own binary included.
+    #[test]
+    fn a_path_the_hooks_cant_be_told_refuses() {
+        let app = acme_app();
+        let t = &app.tickets.iter().find(|tv| tv.t.key == "ENG-52").unwrap().t;
+        let policy = crate::sandbox::launch::tests::policy();
+        assert_eq!(told(t, &policy, Path::new("/usr/bin/taskman")), None);
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"/opt/task\xffman"));
+        assert!(told(t, &policy, odd).unwrap().contains("isn't text"));
+        let mut policy = policy;
+        policy.folder = odd.to_path_buf();
+        assert!(told(t, &policy, Path::new("/usr/bin/taskman")).is_some());
+    }
+}

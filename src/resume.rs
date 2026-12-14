@@ -583,10 +583,6 @@ fn resume(args: &[String]) -> Result<i32, String> {
     let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
     let mut cmd = std::process::Command::new(&launch.program);
     cmd.args(&launch.args).current_dir(&launch.cwd);
-    // A sandboxed session's own environment, in place of this one's, as the pane would start it.
-    if let Some(whole) = &launch.whole {
-        cmd.env_clear().envs(whole.iter().map(|(k, v)| (k, v)));
-    }
     for (k, v) in &launch.env {
         cmd.env(k, v);
     }
