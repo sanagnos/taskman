@@ -309,9 +309,7 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
     // The guard's second look, at where the paths lead: a link, or a `.git` link or file, can
     // lead into a clone from a path that isn't in one. Before anything in the git folder is read
     // further, or git asked.
-    let resolved = [Some(here.clone()), real(repo), real(&own.git_dir), real(&own.common)];
-    let resolved: Vec<&Path> = resolved.iter().flatten().map(PathBuf::as_path).collect();
-    crate::clone::allowed_resolved(&resolved)?;
+    apart_resolved(&[dir, repo, &own.git_dir, &own.common])?;
     let found = if real(repo).as_ref() == Some(&here) {
         own
     } else {
@@ -323,11 +321,32 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
             );
             return Err(refusal(dir, &why));
         };
+        // The record git is given as its folder, which a link could put in a clone too.
+        apart_resolved(&[&record])?;
         Found { git_dir: record, common: own.common, checkout: Some(absolute(dir)) }
     };
     trusted(&found, limit)?;
     let common = (!finds_common(&found.git_dir, &found.common)).then_some(found.common);
     Ok(Pin { git_dir: found.git_dir, common })
+}
+
+/// The guard (`clone::allowed_resolved`) on `folders`, each as given and as resolved: one that
+/// can't be resolved is one git can't open either, but is compared as given all the same.
+fn apart_resolved(folders: &[&Path]) -> io::Result<()> {
+    let real: Vec<PathBuf> = folders.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
+    let all: Vec<&Path> =
+        folders.iter().copied().chain(real.iter().map(PathBuf::as_path)).collect();
+    crate::clone::allowed_resolved(&all)
+}
+
+/// Whether git on the host may run in the project at `repo` with nothing pinned for it, as the
+/// git a clone is made with does (`clone::make`): the guard, as `pinned` applies it, on `repo`
+/// and its git and common folders, as given and as resolved. So no setting of a clone's is read
+/// or written, whatever `repo`'s `.git` became after the project was added.
+pub fn project_apart(repo: &Path) -> io::Result<()> {
+    allowed(repo, repo)?;
+    let own = own_folders(repo)?;
+    apart_resolved(&[repo, &own.git_dir, &own.common])
 }
 
 /// The paths whose owner is looked at before git is trusted with the repository `found`: at least

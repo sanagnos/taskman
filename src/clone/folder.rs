@@ -63,7 +63,7 @@ pub fn working(record: &Record, doing: &'static str) -> Result<Working, String> 
     if let Some(under_way) = w.get(&key) {
         return Err(format!(
             "taskman is still {under_way} {}; try again once that's done, or restart taskman if \
-             it never is (a drive that stopped answering holds it up)",
+             it never ends (a drive that stopped answering holds it up)",
             crate::untrusted::path(&record.path)
         ));
     }
@@ -821,11 +821,13 @@ mod tests {
     #[test]
     fn a_mount_inside_stops_a_deletion() {
         const INSIDE: &str = "TASKMAN_TEST_IN_MOUNT_NAMESPACE";
-        let ns = || std::fs::read_link("/proc/self/ns/mnt").unwrap().into_os_string();
-        if let Some(outside) = std::env::var_os(INSIDE) {
-            // Never in the mount table it was started from (the variable set by hand, say): only
-            // in a namespace of its own.
-            assert_ne!(ns(), outside, "not in a mount namespace of its own");
+        if std::env::var_os(INSIDE).is_some() {
+            // Never in the system's own mount table (the variable set by hand as root, say): only
+            // in a user namespace of its own, where a mount can succeed only in a mount namespace
+            // that namespace owns. The first one's map is the identity over every id.
+            let map = std::fs::read_to_string("/proc/self/uid_map").unwrap();
+            let first = map.split_whitespace().eq(["0", "0", "4294967295"]);
+            assert!(!first, "not in a user namespace of its own: {map}");
             let mut r = record("mount");
             r.identity = Some(make(&r).unwrap());
             let sub = r.path.join("sub");
@@ -858,7 +860,7 @@ mod tests {
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", "clone::folder::tests::a_mount_inside_stops_a_deletion"])
             .args(["--test-threads=1", "--nocapture"])
-            .env(INSIDE, ns())
+            .env(INSIDE, "1")
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);

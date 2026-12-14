@@ -19,9 +19,10 @@ const CLONE_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// git in the user's repository at `repo`, as a host command, for every ref taskman reads or
 /// changes there for a clone: none of the repository's hooks, no configuration of the user's or
 /// the system's (where a trace target would open a file or socket git hands its children), and
-/// never with a clone as the repository (`super::allowed`).
+/// never with a clone as the repository, nor its git folders, as given or resolved
+/// (`git::project_apart`).
 fn user_git(host: &Host, repo: &Path) -> Result<Command, String> {
-    super::allowed(repo, repo).map_err(|e| e.to_string())?;
+    crate::git::project_apart(repo).map_err(|e| e.to_string())?;
     let mut cmd = host.own_git();
     cmd.arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null"]);
     Ok(cmd)
@@ -122,8 +123,7 @@ fn origin_default(host: &Host, repo: &Path) -> Result<Option<String>, String> {
     let o = ran(&mut cmd, None, GIT_LIMIT)?;
     match o.status.code() {
         Some(0) => {}
-        // git's "No such remote".
-        Some(2) => return Ok(None),
+        _ if no_such_remote(o.status.code(), &said(&o)) => return Ok(None),
         _ => {
             return Err(format!(
                 "taskman couldn't tell whether the repository has an origin ({})",
@@ -141,6 +141,12 @@ fn origin_default(host: &Host, repo: &Path) -> Result<Option<String>, String> {
                   set-head origin --auto lets it tell"
             .into()),
     }
+}
+
+/// Whether `git remote get-url`'s answer says the remote isn't there: code 2 from git 2.30, and
+/// before that its message (in English: `LC_ALL=C`, `Host::env`) with code 128.
+fn no_such_remote(code: Option<i32>, said: &str) -> bool {
+    code == Some(2) || said.contains("No such remote")
 }
 
 /// Deletes the record's branch and its `set` ref together, in one transaction, with the branch's
@@ -402,6 +408,9 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
             Err(e) => Err(format!("could not run git: {e}")),
         }
     };
+    // The fetch runs git-upload-pack on the host in the user's repository: never in a clone's,
+    // whatever its `.git` leads to now.
+    crate::git::project_apart(repo).map_err(|e| e.to_string())?;
     run(git().args(["init", "-q", "--template="]), GIT_LIMIT, "git init")?;
     run(git().args(["remote", "add", "origin"]).arg(source(repo)), GIT_LIMIT, "git remote")?;
     let upstream = "+refs/remotes/origin/*:refs/remotes/upstream/*";
@@ -794,6 +803,44 @@ mod tests {
         let why = repository(&host, &repo, &r).unwrap_err();
         assert!(why.starts_with("checking out the clone failed"), "{why}");
         assert!(folder::delete(&r, At::Path, true).is_ok());
+    }
+
+    /// No git on the host runs in a clone's repository for a project whose `.git` came to lead
+    /// into one, by a link or a `gitdir:` file: not the branch steps, nor the fetch a clone is
+    /// made with, which would run git-upload-pack there.
+    #[test]
+    fn a_project_leading_into_a_clone_gets_no_host_git() {
+        let (host, repo, mut r) = setup("led");
+        branch(&host, &repo, &r, false).unwrap();
+        let other = repo.parent().unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&host, &other, &["init", "-q"]);
+        let mut c = crate::clone::tests::record(Stage::Ready);
+        (c.path, c.real) = (other.clone(), std::fs::canonicalize(&other).unwrap());
+        crate::clone::hand_over(&[c]);
+        std::fs::rename(repo.join(".git"), repo.parent().unwrap().join("acme.git")).unwrap();
+        std::os::unix::fs::symlink(other.join(".git"), repo.join(".git")).unwrap();
+        let refused = |why: String| assert!(why.contains("own clone"), "{why}");
+        refused(undo_branch(&host, &repo, &r).unwrap_err());
+        r.identity = Some(folder::make(&r).unwrap());
+        refused(repository(&host, &repo, &r).unwrap_err());
+        assert!(!r.path.join(".git/config").exists(), "git ran in the clone being made");
+        std::fs::remove_file(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git"), format!("gitdir: {}\n", other.join(".git").display()))
+            .unwrap();
+        refused(undo_branch(&host, &repo, &r).unwrap_err());
+        assert!(folder::delete(&r, At::Path, true).is_ok());
+        crate::clone::forget_guard();
+    }
+
+    /// git before 2.30 says a remote isn't there in words only, with the code every failure has.
+    #[test]
+    fn no_such_remote_is_told_on_every_git() {
+        assert!(no_such_remote(Some(2), "error: No such remote 'origin'"));
+        assert!(no_such_remote(Some(128), "fatal: No such remote 'origin'"));
+        assert!(!no_such_remote(Some(128), "fatal: bad config variable 'remote.origin.url'"));
+        assert!(!no_such_remote(Some(1), ""));
+        assert!(!no_such_remote(None, ""));
     }
 
     /// An object git's check refuses is said to be that, and nothing else is: not a path that

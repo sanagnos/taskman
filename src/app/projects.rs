@@ -391,7 +391,10 @@ fn github_site(repo: &Path) -> Result<String, String> {
 /// given (`clone::allowed`). Err, saying why, when it can't be resolved or isn't a folder.
 fn project_folder(path: &Path) -> Result<PathBuf, String> {
     let shown = crate::untrusted::path(path);
-    let path = std::fs::canonicalize(path).map_err(|e| format!("couldn't resolve {shown}: {e}"))?;
+    let path = std::fs::canonicalize(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("{shown} isn't there"),
+        _ => format!("couldn't resolve {shown}: {e}"),
+    })?;
     match github::main_checkout(&path) {
         Some(repo) => Ok(repo),
         None if path.is_dir() => Ok(path),

@@ -552,7 +552,7 @@ fn a_project_through_a_link_into_a_clone_is_refused() {
     let tried = [
         (link.clone(), "pick another folder"),
         // Its last part not there: never used as typed, which git would run in through the link.
-        (link.join("new"), "couldn't resolve"),
+        (link.join("new"), "isn't there"),
         (by_link, "pick another folder"),
         (by_file, "pick another folder"),
     ];

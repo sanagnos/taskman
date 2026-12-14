@@ -604,7 +604,11 @@ pub fn panics_log() -> String {
 #[cfg(test)]
 pub mod scratch {
     use std::cell::RefCell;
-    use std::path::PathBuf;
+    use std::ffi::{CStr, CString, OsStr, OsString};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -636,22 +640,76 @@ pub mod scratch {
 
     /// Removes the folder `path` and all in it, each folder opened to its owner first: a test
     /// that fails before it opens up a folder it closed off (mode 000, as a kept clone is) leaves
-    /// nothing behind. Links are removed, never followed.
-    pub fn remove(path: &std::path::Path) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        if !std::fs::symlink_metadata(path)?.is_dir() {
-            return std::fs::remove_file(path);
+    /// nothing behind. Walked by descriptor, each name in the folder it was read from, so a link
+    /// is removed and never followed, even one that takes a folder's place meanwhile.
+    pub fn remove(path: &Path) -> io::Result<()> {
+        let parent = std::fs::File::open(path.parent().unwrap_or(Path::new("/")))?;
+        let name = path.file_name().ok_or_else(|| io::Error::other("no folder name"))?;
+        remove_at(parent.as_raw_fd(), name)
+    }
+
+    fn remove_at(dir: RawFd, name: &OsStr) -> io::Result<()> {
+        let c = CString::new(name.as_bytes())?;
+        let failed = || Err(io::Error::last_os_error());
+        // A file or a link goes as it is.
+        // SAFETY: a descriptor that's open, and a NUL-terminated name that outlives the call.
+        if unsafe { libc::unlinkat(dir, c.as_ptr(), 0) } == 0 {
+            return Ok(());
         }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-        for entry in std::fs::read_dir(path)? {
-            // One gone meanwhile is as good as removed: only the folder's own NotFound says it's
-            // gone (`Dir`'s drop).
-            match remove(&entry?.path()) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                r => r?,
+        match io::Error::last_os_error().raw_os_error() {
+            // A folder: Linux says EISDIR, macOS EPERM.
+            Some(libc::EISDIR | libc::EPERM) => {}
+            Some(libc::ENOENT) => return Ok(()),
+            _ => return failed(),
+        }
+        // SAFETY: as above.
+        if unsafe { libc::fchmodat(dir, c.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return failed();
+        }
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: as above.
+        let fd = unsafe { libc::openat(dir, c.as_ptr(), flags) };
+        if fd < 0 {
+            return failed();
+        }
+        // SAFETY: a descriptor just opened, owned by nothing else.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        for child in names(&fd)? {
+            remove_at(fd.as_raw_fd(), &child)?;
+        }
+        // SAFETY: as above.
+        if unsafe { libc::unlinkat(dir, c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            return failed();
+        }
+        Ok(())
+    }
+
+    /// The names in the open folder `fd`, but `.` and `..`.
+    fn names(fd: &OwnedFd) -> io::Result<Vec<OsString>> {
+        let own = fd.try_clone()?.into_raw_fd();
+        // SAFETY: a descriptor of a folder, which the stream owns from here.
+        let d = unsafe { libc::fdopendir(own) };
+        if d.is_null() {
+            // SAFETY: not taken by the stream, so still ours to close.
+            unsafe { libc::close(own) };
+            return Err(io::Error::last_os_error());
+        }
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: a stream that's open; the entry is read before the next call.
+            let entry = unsafe { libc::readdir(d) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: readdir's entry holds a NUL-terminated name.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if name != b"." && name != b".." {
+                names.push(OsStr::from_bytes(name).to_os_string());
             }
         }
-        std::fs::remove_dir(path)
+        // SAFETY: the stream, closed once.
+        unsafe { libc::closedir(d) };
+        Ok(names)
     }
 
     thread_local! {
@@ -689,6 +747,30 @@ pub mod scratch {
     /// Makes `dir`, another thread's folder, this thread's; it's left for that thread to remove.
     pub fn lend(dir: PathBuf) {
         LENT.with(|l| *l.borrow_mut() = Some(dir));
+    }
+
+    /// Closed-off folders go, and so do links, without what they lead to.
+    #[test]
+    fn removes_closed_off_folders_and_follows_no_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = dir().join("remove");
+        let outside = dir().join("outside");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("a/b/f"), "f").unwrap();
+        std::fs::write(outside.join("kept"), "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("a/link")).unwrap();
+        let shut =
+            |p: &Path| std::fs::set_permissions(p, PermissionsExt::from_mode(0o000)).unwrap();
+        shut(&root.join("a/b"));
+        shut(&root.join("a"));
+        std::fs::set_permissions(&outside, PermissionsExt::from_mode(0o500)).unwrap();
+        remove(&root).unwrap();
+        assert!(!root.exists());
+        assert!(outside.join("kept").exists());
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o500, "the link was followed");
+        std::fs::set_permissions(&outside, PermissionsExt::from_mode(0o700)).unwrap();
     }
 }
 

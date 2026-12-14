@@ -1411,6 +1411,34 @@ pub(crate) mod tests {
             let shown = at.display();
             assert!(crate::git::refused(&e) && e.to_string().contains("own clone"), "{shown}: {e}");
         }
+        // A worktree's record, which git is given as its folder, a link into the clone's.
+        let acme = root.join("acme");
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git").arg("-C").arg(&acme).args(args).output();
+            assert!(o.unwrap().status.success(), "{args:?}");
+        };
+        std::fs::create_dir_all(&acme).unwrap();
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        let wt = root.join("wt");
+        git(&["worktree", "add", "-q", &wt.to_string_lossy()]);
+        let record = acme.join(".git/worktrees/wt");
+        std::fs::remove_dir_all(&record).unwrap();
+        std::os::unix::fs::symlink(root.join("clone/.git"), &record).unwrap();
+        let gitdir = format!("{}\n", wt.join(".git").display());
+        std::fs::write(root.join("clone/.git/gitdir"), gitdir).unwrap();
+        let e = crate::git::run_in(&acme, &wt, &["status"], Duration::from_secs(10)).unwrap_err();
+        assert!(crate::git::refused(&e) && e.to_string().contains("own clone"), "{e}");
         // Read from the saved state: no file is none for a command, but refuses a sandboxed
         // hook's; a newer format, one that can't be read, or an old development state refuses.
         let file = root.join("tickets.json");
