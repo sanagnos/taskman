@@ -2371,6 +2371,12 @@ fn attach_says_where_the_services_tmux_is_once_it_starts() {
     std::fs::write(dir.join("sd/active"), "inactive").unwrap();
     std::fs::remove_file(dir.join("sd/session")).unwrap();
     std::fs::write(dir.join("sd/session-after"), "1000000").unwrap();
+    // The service's taskman is the test's own, started below once the service is active. The fake
+    // systemd's start would start one too, after saying it's active: the two raced for the state
+    // folder's lock as install's ended, and when the fake's won it held the lock for 30 seconds,
+    // so attach saw a service taskman with no TMUX in it and waited.
+    std::fs::write(dir.join("sd/no-serve"), "").unwrap();
+    common::unserve(&dir.join("sd"));
     // SAFETY: getuid reads no memory and can't fail.
     let uid = unsafe { libc::getuid() };
     let folder = dir.join(format!("other/tmux-{uid}"));
