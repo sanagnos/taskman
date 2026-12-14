@@ -105,7 +105,7 @@ fn stdout(out: &Output) -> String {
 
 /// A project on a server behind a private CA: the test's folder, and the file with the CA's
 /// certificate.
-fn behind_a_private_ca(name: &str) -> (PathBuf, PathBuf) {
+fn behind_a_private_ca(name: &str) -> (common::Scratch, PathBuf) {
     let dir = common::scratch_dir(name);
     let (pem, issuer) = ca("Mock Private CA");
     let ca_file = dir.join("ca.pem");

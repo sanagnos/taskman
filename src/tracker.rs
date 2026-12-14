@@ -666,7 +666,7 @@ impl Clients {
             }
             self.tokens.insert(a.token.clone(), None);
             let (a, read) = (a.clone(), read.clone());
-            std::thread::spawn(move || read(a));
+            std::thread::spawn(crate::store::job(move || read(a)));
         }
         self.build(config, projects);
     }

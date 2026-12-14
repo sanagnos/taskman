@@ -688,11 +688,11 @@ impl App {
         let tv = &self.tickets[i];
         let text = crate::notify::text(tv.t.display(), tv.status.permission);
         let (tx, notifier, setting) = (self.tx.clone(), self.notifier.clone(), self.config.notify);
-        std::thread::spawn(move || {
+        std::thread::spawn(crate::store::job(move || {
             if notifier(setting, &text) {
                 let _ = tx.send(Msg::Notify(text));
             }
-        });
+        }));
     }
 
     /// Rereads Local files tickets whose file moved or changed. The files are local, so this runs

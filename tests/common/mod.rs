@@ -233,7 +233,95 @@ pub fn stub_cli(dir: &Path, pid_file: &Path) -> PathBuf {
     )
 }
 
-pub fn scratch_dir(name: &str) -> PathBuf {
+/// A test's folder in the temporary folder, removed when the test ends however it ends: a run of
+/// the tests leaves nothing there (CI checks), a copy of the binary included. A failed test's is
+/// kept, and said where, for a look at what it held; except on CI, where nobody can look and a
+/// rerun that passes would leave it behind. Declare it before what runs in it (a `Tui`, a
+/// service), so they're stopped first. A test a `Watchdog` ends drops none: the watchdog sees to
+/// them (`timed_out`).
+pub struct Scratch(PathBuf);
+
+/// Folders `keep` was asked to leave.
+static KEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The scratch folders of the tests under way, for a watchdog to see to as it ends the process.
+static LIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A lock that a test that failed holding it doesn't poison for the others.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Leaves `dir`, a scratch folder, when its test ends, saying `why`: for one a process still runs
+/// in, which the folder's removal would leave with nowhere to write.
+pub fn keep(dir: &Path, why: &str) {
+    let _ = writeln!(std::io::stderr(), "kept {} ({why})", dir.display());
+    lock(&KEPT).push(dir.to_path_buf());
+}
+
+/// The scratch folders of a process a watchdog is ending, which drops none, after `on_timeout`
+/// stopped what ran in them: removed on CI, where the test's rerun passing would leave them
+/// behind, and kept and said where elsewhere, as a failed test's are. Those `keep` was asked to
+/// leave stay either way.
+fn timed_out() {
+    let kept = lock(&KEPT).clone();
+    for dir in lock(&LIVE).iter().filter(|d| !kept.contains(d)) {
+        if std::env::var_os("CI").is_some() {
+            let _ = std::fs::remove_dir_all(dir);
+        } else {
+            let _ = writeln!(std::io::stderr(), "kept {} for a look", dir.display());
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        lock(&LIVE).retain(|d| *d != self.0);
+        if lock(&KEPT).contains(&self.0) {
+            return;
+        }
+        if std::thread::panicking() && std::env::var_os("CI").is_none() {
+            // eprintln!, captured, shows with the test's failure.
+            eprintln!("kept {} for a look at what the failed test left", self.0.display());
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Scratch {
+    /// The folder by its real path, as git reports one: macOS's temporary folder is behind a link.
+    /// Kept a `Scratch`, as `scratch_dir(..).canonicalize()` would remove the folder at once.
+    pub fn canonical(mut self) -> Self {
+        let real = self.0.canonicalize().unwrap();
+        for d in lock(&LIVE).iter_mut().filter(|d| **d == self.0) {
+            d.clone_from(&real);
+        }
+        self.0 = real;
+        self
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for Scratch {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+pub fn scratch_dir(name: &str) -> Scratch {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -243,7 +331,8 @@ pub fn scratch_dir(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    lock(&LIVE).push(dir.clone());
+    Scratch(dir)
 }
 
 pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -259,7 +348,8 @@ pub struct Watchdog {
 }
 
 impl Watchdog {
-    /// `on_timeout` runs first, to stop what the test started and add what it knows.
+    /// `on_timeout` runs first, to stop what the test started and add what it knows; then the
+    /// scratch folders are seen to (`timed_out`), as the process ends without dropping them.
     pub fn start(
         name: &'static str,
         limit: Duration,
@@ -283,6 +373,7 @@ impl Watchdog {
                 "\n{name} still at \"{at}\" after {limit:?}; ending it"
             );
             on_timeout();
+            timed_out();
             std::process::exit(101);
         });
         Watchdog { step, done }
@@ -602,7 +693,7 @@ impl Drop for Tui {
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // The folder is the test's `Scratch`, which removes it: kept if the test failed.
     }
 }
 

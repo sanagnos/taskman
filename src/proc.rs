@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn gives_up_and_stops_what_it_started() {
-        let dir = std::env::temp_dir().join(format!("taskman-proc-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("proc");
         std::fs::create_dir_all(&dir).unwrap();
         let pids = dir.join("pids");
         let start = Instant::now();
@@ -722,7 +722,7 @@ mod tests {
     fn alone(test: &str) -> String {
         // One each: the tests that call it run at once.
         let name = test.rsplit("::").next().unwrap_or(test);
-        let dir = std::env::temp_dir().join(format!("taskman-{name}-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture", "--test-threads=1"])
@@ -893,7 +893,7 @@ mod tests {
         let test = "proc::tests::a_signal_removes_the_leftovers_still_held";
         let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else {
             // Not `alone`, which removes the folder before this could look in it.
-            let dir = std::env::temp_dir().join(format!("taskman-signal-{}", std::process::id()));
+            let dir = crate::store::scratch::dir().join("signal");
             std::fs::create_dir_all(&dir).unwrap();
             let out = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", test, "--nocapture", "--test-threads=1"])
@@ -1002,7 +1002,7 @@ mod tests {
     /// stopped then removes its ref locks. One that doesn't end is killed after the grace.
     #[test]
     fn a_helper_at_its_limit_is_asked_before_it_is_killed() {
-        let dir = std::env::temp_dir().join(format!("taskman-limit-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("limit");
         std::fs::create_dir_all(&dir).unwrap();
         let start = |name: &str, on_term: &str| {
             let (pid, file) = (dir.join(format!("{name}.pid")), dir.join(name));
@@ -1050,7 +1050,7 @@ mod tests {
     /// killed, and the group isn't kept for a quit to signal once that's done.
     #[test]
     fn what_a_helper_leaves_at_its_limit_is_killed_after_the_grace() {
-        let dir = std::env::temp_dir().join(format!("taskman-left-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("left");
         std::fs::create_dir_all(&dir).unwrap();
         let pid = dir.join("pid");
         // The leader ends on SIGTERM; what it started ignores it, with its output elsewhere.

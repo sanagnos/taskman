@@ -57,10 +57,20 @@ jobs:
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest@0.9.148
+      # Built first, without the tests' temporary folder: what the build leaves in one (macOS's
+      # xcrun keeps its cache there) isn't the tests'.
+      - run: cargo nextest run --locked --profile ci --no-run
+      # The tests' temporary folder, empty, for the check below. From mktemp: a short path, as the
+      # tmux sockets tests/service.rs makes in theirs must fit in the 108 bytes a socket's path
+      # can have.
+      - id: tmp
+        run: echo "dir=$(mktemp -d)" >> "$GITHUB_OUTPUT"
       # The ci profile in .config/nextest.toml: a timeout per test, one rerun for the tests in
       # tests/, flaky ones reported. The crate is a binary only, so there are no doctests, which
       # nextest wouldn't run.
       - run: cargo nextest run --locked --profile ci
+        env:
+          TMPDIR: ${{ steps.tmp.outputs.dir }}
       # The failed and flaky tests in the run's summary, and a warning on the pull request for
       # each test that passed only on its rerun.
       - name: Report
@@ -79,6 +89,24 @@ jobs:
       - run: cargo build --locked && scripts/test-install.sh
       # The release script against a local origin, with gh and cargo faked.
       - run: scripts/test-release.sh
+      # Every test removes its scratch folders, however it ends: copies of the binary among them,
+      # a run of the tests would otherwise fill a developer's temporary folder. A step after the
+      # run rather than a test, as nextest runs each test in a process of its own, in parallel and
+      # in no set order, so no test runs last; and it sees what the unit tests and anything a test
+      # started that outlived it left too. A test its watchdog ends removes its folders first, so
+      # one that passes on its rerun stays a flaky pass; one nextest ends at its own timeout
+      # leaves them, and fails this. Last, so a leftover doesn't skip the scripts' tests.
+      - name: The tests left nothing in their temporary folder
+        env:
+          LEFT: ${{ steps.tmp.outputs.dir }}
+        run: |
+          left=$(find "$LEFT" -mindepth 1 -maxdepth 1 | sed 's|.*/||')
+          if [ -n "$left" ]; then
+            names=$(printf '%s\n' "$left" | head -20 | tr '\n' ' ')
+            echo "::error title=Left by the tests::$names"
+            ls -lA "$LEFT"
+            exit 1
+          fi
 
   # The supervisor's tests (tests/service.rs) on the oldest tmux the service runs on: Ubuntu 22.04's
   # is 3.2a, whose foreground server (`tmux -D`) differs from later ones (it goes on running without

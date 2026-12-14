@@ -269,7 +269,6 @@ fn an_ignored_hangup_leaves_a_command_running() {
     };
     let (_, quiet) = run(false);
     let (ended_early, hung_up) = run(true);
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(!ended_early, "the ignored hangup ended taskman status: {:?}", hung_up.status);
     assert_eq!(hung_up.status.signal(), None, "{:?}", hung_up.status);
     assert_eq!(hung_up.status.code(), quiet.status.code());

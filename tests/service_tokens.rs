@@ -62,5 +62,4 @@ fn a_command_in_the_service_is_told_where_the_service_reads_its_variables() {
         said.contains("TASKMAN_TEST_NOT_SET isn't set in the shell taskman started from"),
         "{said}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -620,7 +620,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("taskman-resume-{name}-{}", std::process::id()));
+        let d = crate::store::scratch::dir().join("resume").join(name);
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

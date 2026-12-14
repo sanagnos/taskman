@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{Tui, scratch_dir, script, taskman};
+use common::{Scratch, Tui, scratch_dir, script, taskman};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -26,7 +26,7 @@ fn input() -> String {
 /// A session's folder, its project's main checkout, the user's home and where its status file
 /// would be, all in `dir`.
 struct Session {
-    dir: PathBuf,
+    dir: Scratch,
     repo: PathBuf,
     main: PathBuf,
     status: PathBuf,
@@ -430,9 +430,32 @@ fn start_with(name: &'static str, dir: &Path, more: &str) -> Tui {
     Tui::start(name, dir, cmd, Duration::from_secs(90))
 }
 
-/// The footer, the screen's last row.
+/// The footer, the screen's last row, as it is once a frame that ended after all read so far has
+/// been written: so the frame that showed what the test last waited for is all on the screen, its
+/// last row, the footer, included, which a frame writes last. A check that something isn't in the
+/// footer then reads the footer that frame drew, not the one before it. Fails, naming its colour,
+/// if the row's last cell isn't on the footer's background: no footer to check.
+///
+/// This relies on ratatui writing the cursor's escape (hidden `\e[?25l` or shown `\e[?25h`) after
+/// each frame's cells (`Terminal::apply_buffer_with_cursor`), and on taskman drawing at least each
+/// second. Should a later ratatui stop writing it, every call here fails waiting for "a frame
+/// written to its end".
 fn footer(tui: &Tui) -> String {
-    tui.text().lines().last().unwrap_or_default().to_string()
+    let read = tui.with(|t| t.raw.len());
+    tui.wait_until("a frame written to its end", || {
+        tui.with(|t| t.raw[read..].windows(6).any(|w| w == b"\x1b[?25l" || w == b"\x1b[?25h"))
+    });
+    tui.with(|t| {
+        let s = t.screen();
+        let (rows, cols) = common::size(s);
+        let last = s.cell(rows - 1, cols - 1).map(vt100::Cell::bgcolor);
+        assert!(
+            last.is_some_and(|c| c != vt100::Color::Default),
+            "no footer: the last row's last cell has {last:?}; the screen:\n{}",
+            s.contents()
+        );
+        s.rows(0, cols).last().unwrap_or_default()
+    })
 }
 
 #[test]
@@ -443,7 +466,8 @@ fn each_sessions_limits_show_in_the_footer_and_the_users_status_line_still_print
     std::fs::write(dir.join("home/.claude/settings.json"), theirs).unwrap();
     let mut tui = start("each_sessions_limits_show_in_the_footer", &dir);
     tui.wait_text("stub ready for ENG-1");
-    assert!(!footer(&tui).contains('%'), "{}", footer(&tui));
+    let shown = footer(&tui);
+    assert!(!shown.contains('%'), "{shown}");
 
     // Claude Code runs the status line taskman gave it: the user's own prints as before, and
     // the limits it was given show in the footer.
@@ -480,7 +504,8 @@ fn a_project_with_a_status_line_of_its_own_starts_without_taskmans() {
     tui.send(b"used 24\r");
     tui.wait_text("line: []");
     assert_eq!(std::fs::read_to_string(dir.join("ENG-1.every")).unwrap(), "");
-    assert!(!footer(&tui).contains('%'), "{}", footer(&tui));
+    let shown = footer(&tui);
+    assert!(!shown.contains('%'), "{shown}");
     tui.quit();
 }
 
@@ -536,7 +561,8 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     // `a_limits_unit_follows_what_the_login_reports` has it.
     tui.send(b"cost 0\r");
     tui.wait_text("cost: 0 noted");
-    assert!(!tui.text().contains("Claude: ~"), "{}", tui.text());
+    let shown = footer(&tui);
+    assert!(!shown.contains("Claude: ~"), "{shown}");
     tui.send(b"cost 215\r");
     tui.wait_text("cost: 215 noted");
     tui.wait_text("Claude: ~43%");
@@ -582,7 +608,8 @@ fn a_login_with_no_limits_shows_what_its_sessions_cost_against_a_cap() {
     tui.wait_until("the closed ticket's record wasn't merged", || !stray.exists());
     tui.send(b"cost 215\r");
     tui.wait_text("cost: 215 noted");
-    assert!(!tui.text().contains("Claude: ~"), "{}", tui.text());
+    let shown = footer(&tui);
+    assert!(!shown.contains("Claude: ~"), "{shown}");
     tui.send(b"cost 240\r");
     tui.wait_text("Claude: ~60%");
     assert_eq!(spend_record(&dir).matches("\"base\"").count(), 1);
@@ -748,7 +775,8 @@ fn a_resumed_codex_sessions_last_reading_shows_before_its_first_turn() {
     tui.wait_text("stub ready for ENG-2");
     // No hook has run: Codex's shows, with its age.
     tui.wait_text("Codex: 3% (3h ago)");
-    assert!(!footer(&tui).contains("Claude"), "{}", footer(&tui));
+    let shown = footer(&tui);
+    assert!(!shown.contains("Claude"), "{shown}");
     // Claude's session has had no response, so with it selected the line says Claude has none.
     tui.send(b"\x01[");
     tui.wait_text("Claude: no reading yet · Codex: 3% (3h ago)");

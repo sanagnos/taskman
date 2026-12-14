@@ -241,10 +241,10 @@ impl Reporter {
         work: impl FnOnce() -> Msg + Send + 'static,
         failed: impl FnOnce(String) -> Msg + Send + 'static,
     ) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
+        std::thread::spawn(store::job(move || {
             let msg = self.reported(&what, work).unwrap_or_else(failed);
             let _ = self.tx.send(msg);
-        })
+        }))
     }
 
     /// Looks up the PRs of tickets in `repo` (`pr_lookups`) and sends each one's `Msg::Pr` with
@@ -554,7 +554,9 @@ impl App {
             }
             let report = report.clone();
             let login = self.github_login(&repo);
-            std::thread::spawn(move || report.send_lookups(&repo, login.as_deref(), ids, wanted));
+            std::thread::spawn(store::job(move || {
+                report.send_lookups(&repo, login.as_deref(), ids, wanted);
+            }));
         }
     }
 
@@ -694,7 +696,7 @@ impl App {
         };
         self.save();
         let report = self.reporter();
-        let thread = std::thread::spawn(move || {
+        let thread = std::thread::spawn(store::job(move || {
             let mut fetched = false;
             // No toast of its own: the failed worktree's says it (`drain_messages`).
             let res = report.caught(|| {
@@ -730,7 +732,7 @@ impl App {
                 let _ = tx.send(Msg::Jira(fetch, (repo.clone(), key.clone()), Err(e.clone())));
             }
             let _ = tx.send(Msg::Worktree(n, (repo, key), res.and_then(|r| r), base));
-        });
+        }));
         self.tickets[i].creation = Some(thread);
     }
 

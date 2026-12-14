@@ -470,10 +470,11 @@ fn ends_within(pid: i32, limit: Duration) -> bool {
 
 /// The supervisor in a scratch folder and its server, ended however the test ends, in the order
 /// tmux's own tests end theirs: the server stopped (`kill-server`), then a wait for it and the
-/// supervisor to end, then the folder removed; left, with what it holds, when the test failed or
-/// either runs on. The supervisor is asked to stop too, as systemd would, which stops it at any
-/// stage, a start included. Two supervisors in one folder each have a guard: every test that has
-/// two waits for the first to end before it starts the second.
+/// supervisor to end, then the folder removed by the test's `Scratch`; kept, with what it holds,
+/// when either runs on (`common::keep`), and when the test failed off CI. The supervisor is asked
+/// to stop too, as systemd would, which stops it at any stage, a start included. Two supervisors in
+/// one folder each have a guard: every test that has two waits for the first to end before it
+/// starts the second.
 struct Server {
     dir: PathBuf,
     /// The supervisor, as a pidfd taken as it was started: that process however its pid is reaped
@@ -495,8 +496,9 @@ impl Drop for Server {
             let _ = output_for(tmux(&self.dir).arg("kill-server"), LIMIT / 6);
         }
         let servers_ended = [first, then].into_iter().flatten().all(|p| ends_within(p, LIMIT / 3));
-        if supervisor_ended && servers_ended && !std::thread::panicking() {
-            let _ = std::fs::remove_dir_all(&self.dir);
+        // The folder is the test's `Scratch`, which removes it once the test ends.
+        if !(supervisor_ended && servers_ended) {
+            common::keep(&self.dir, "its supervisor or tmux server still runs");
         }
     }
 }
@@ -2369,6 +2371,12 @@ fn attach_says_where_the_services_tmux_is_once_it_starts() {
     std::fs::write(dir.join("sd/active"), "inactive").unwrap();
     std::fs::remove_file(dir.join("sd/session")).unwrap();
     std::fs::write(dir.join("sd/session-after"), "1000000").unwrap();
+    // The service's taskman is the test's own, started below once the service is active. The fake
+    // systemd's start would start one too, after saying it's active: the two raced for the state
+    // folder's lock as install's ended, and when the fake's won it held the lock for 30 seconds,
+    // so attach saw a service taskman with no TMUX in it and waited.
+    std::fs::write(dir.join("sd/no-serve"), "").unwrap();
+    common::unserve(&dir.join("sd"));
     // SAFETY: getuid reads no memory and can't fail.
     let uid = unsafe { libc::getuid() };
     let folder = dir.join(format!("other/tmux-{uid}"));
