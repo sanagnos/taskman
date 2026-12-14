@@ -21,10 +21,11 @@ pub const FOLDER_LISTS: [&str; 4] = ["PATH", "LD_LIBRARY_PATH", "NODE_PATH", "GC
 pub const PRELOADS: [&str; 2] = ["LD_PRELOAD", "LD_AUDIT"];
 
 /// Single paths a program loads code or configuration from: OpenSSL's configuration (which can
-/// load engines into the CLI, git and curl), the file every non-interactive bash sources, and the
-/// folder git runs its helpers from. Judged as a preload's entry is, and a bare name too, which is
-/// relative.
-pub const LOADED_PATHS: [&str; 3] = ["OPENSSL_CONF", "BASH_ENV", "GIT_EXEC_PATH"];
+/// load engines into the CLI, git and curl), the file every non-interactive bash sources, the
+/// folder git runs its helpers from, the folder zsh reads its startup files from (`.zshenv`, for
+/// every zsh) and the file a POSIX shell sources. Judged as a preload's entry is, and a bare name
+/// too, which is relative.
+pub const LOADED_PATHS: [&str; 5] = ["OPENSSL_CONF", "BASH_ENV", "GIT_EXEC_PATH", "ZDOTDIR", "ENV"];
 
 /// Folders the CLI loads plugins or modules from, which run on the host: each entry judged as a
 /// loaded path is. Taken apart at colons and commas, so a list in either form is judged entry by
@@ -40,11 +41,16 @@ pub const LOADED_FOLDERS: [&str; 4] = [
 /// path, but for a bare name, which is found through `PATH` (filtered).
 pub const SHELLS: [&str; 2] = ["SHELL", "CLAUDE_CODE_SHELL"];
 
-/// Command lines the CLI puts before what it runs: the program as a shell's; each other word an
-/// option with no `/` in it, or an absolute path judged as a loaded path. A bare word could be a
-/// script in the folder the command runs in, and quotes or a backslash can't be taken apart as
-/// the CLI would, so both refuse.
+/// Command lines the CLI puts before what it runs, in a shell's command line: the program as a
+/// shell's; each other word an option (`-x`, or `--opt=VALUE` with VALUE an absolute path judged as
+/// a loaded path where it has a `/`), or an absolute path judged so. A bare word could be a script
+/// in the folder the command runs in, and a word with a character outside `PREFIX_BYTES` could be
+/// more than a word to the shell, so both refuse.
 pub const PREFIXES: [&str; 2] = ["CLAUDE_CODE_SHELL_PREFIX", "CLAUDE_CODE_PROCESS_WRAPPER"];
+
+/// The characters a word of `PREFIXES` may hold, besides letters and digits: none a shell reads
+/// as anything but part of a word.
+const PREFIX_BYTES: &[u8] = b"._=:,+@%/-";
 
 /// Options for the runtimes the CLI and its tools run on (Node; Bun, which the CLI is built with),
 /// which can load code into them in many ways (`--require`, `--import`, `--preload`,
@@ -249,17 +255,32 @@ fn loaded<'a>(name: &str, value: &'a OsStr) -> Option<Result<Vec<(&'a OsStr, boo
     if !PREFIXES.contains(&name) {
         return None;
     }
-    if bytes.iter().any(|b| matches!(b, b'"' | b'\'' | b'\\')) {
-        return Some(Err("quotes or a backslash, which taskman can't take apart".into()));
+    let words: Vec<&[u8]> =
+        bytes.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()).collect();
+    let odd = |w: &&&[u8]| !w.iter().all(|b| b.is_ascii_alphanumeric() || PREFIX_BYTES.contains(b));
+    if let Some(word) = words.iter().find(odd) {
+        let word = crate::untrusted::line(&String::from_utf8_lossy(word)).to_string();
+        return Some(Err(format!(
+            "\"{word}\", with a character a shell could read as more than a word (a word there \
+             holds only letters, digits and . _ = : , + @ % / -)"
+        )));
     }
-    let mut words = bytes.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
-    let mut out: Vec<(&OsStr, bool)> =
-        words.next().map(|w| (OsStr::from_bytes(w), true)).into_iter().collect();
-    for word in words {
-        if word.starts_with(b"-") && !word.contains(&b'/') {
-            continue;
+    let mut out: Vec<(&OsStr, bool)> = Vec::new();
+    for (i, word) in words.into_iter().enumerate() {
+        if i == 0 {
+            out.push((OsStr::from_bytes(word), true));
+        } else if word.starts_with(b"-") {
+            // An option's value, where it's a path.
+            let value = word.iter().position(|b| *b == b'=').map(|at| &word[at + 1..]);
+            match value {
+                Some(v) if v.contains(&b'/') => out.push((OsStr::from_bytes(v), false)),
+                Some(_) => {}
+                None if word.contains(&b'/') => out.push((OsStr::from_bytes(word), false)),
+                None => {}
+            }
+        } else {
+            out.push((OsStr::from_bytes(word), false));
         }
-        out.push((OsStr::from_bytes(word), false));
     }
     Some(Ok(out))
 }
@@ -454,6 +475,10 @@ mod tests {
 
     #[test]
     fn loaded_paths_refuse_what_isnt_an_absolute_path_outside_the_write_list() {
+        // Shells' startup files among them: zsh's folder, and a POSIX shell's file.
+        for name in ["BASH_ENV", "ZDOTDIR", "ENV"] {
+            assert!(judged(name, "./x").is_err(), "{name}");
+        }
         for name in LOADED_PATHS {
             assert_eq!(judged(name, "/opt/lib/x.so"), Ok(None), "{name}");
             assert_eq!(judged(name, ""), Ok(None), "{name}");
@@ -483,15 +508,23 @@ mod tests {
             }
         }
         for name in PREFIXES {
-            for good in ["", "nice", "nice -n10", "/usr/bin --flag /opt/lib/x.so"] {
+            for good in
+                ["", "nice", "nice -n10", "/usr/bin --flag /opt/lib/x.so", "nice --c=/opt/lib/x.so"]
+            {
                 assert_eq!(judged(name, good), Ok(None), "{name}: {good}");
             }
             for (bad, said) in [
                 ("sh wrap.sh", "names wrap.sh"),
                 ("/usr/bin ./x", "names ./x"),
                 ("/clone/bin -x", "names /clone/bin"),
-                ("nice --config=./c", "names --config=./c"),
-                ("sh -c 'x'", "has quotes or a backslash"),
+                ("nice --config=./c", "names ./c"),
+                ("nice --config=/clone/bin", "names /clone/bin"),
+                ("sh -c 'x'", "has \"'x'\", with a character a shell"),
+                ("nice -n$(sh<.x)", "has \"-n$(sh<.x)\", with a character a shell"),
+                ("sh<.x;", "has \"sh<.x;\""),
+                ("a|b", "has \"a|b\""),
+                ("a&", "has \"a&\""),
+                ("a\\b", "has \"a\\b\""),
             ] {
                 let why = judged(name, bad).unwrap_err();
                 assert!(why.starts_with(&format!("{name} {said}")), "{why}");

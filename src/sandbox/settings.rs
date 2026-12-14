@@ -33,7 +33,7 @@ pub const DESKTOP_MANAGED: &str = "/etc/claude-desktop/managed-settings.json";
 /// path and value. The user's own settings can't change them, as `--settings` wins over theirs;
 /// managed settings win over `--settings`, so a managed file that sets one otherwise refuses the
 /// start. Every other key under `sandbox` refuses it in either (`SANDBOX_NARROWING`).
-pub const PINNED: [(&[&str], bool); 12] = [
+pub const PINNED: [(&[&str], bool); 13] = [
     (&["sandbox", "enabled"], true),
     // The CLI refuses to start rather than run its commands unsandboxed.
     (&["sandbox", "failIfUnavailable"], true),
@@ -51,6 +51,11 @@ pub const PINNED: [(&[&str], bool); 12] = [
     // A unix socket runs commands outside the sandbox (a tmux server, the user bus).
     (&["sandbox", "network", "allowAllUnixSockets"], false),
     (&["sandbox", "network", "allowLocalBinding"], false),
+    // The hosts a command may reach are the sandbox's list and nothing else: without it, a call
+    // can ask for hosts of its own (`allowed_domains`), which in auto mode a classifier approves,
+    // not a check (the CLI's description of `allowed_domains` and `network.strictAllowlist`).
+    // Refused set otherwise in the user's own file too (`PINNED_IN_USER`).
+    (&["sandbox", "network", "strictAllowlist"], true),
     // What would ask is refused, and the session carries on.
     (&["permissions", "denyInsteadOfPrompting"], true),
     // The clone's own `.mcp.json` is the session's to write, and its servers would run on the
@@ -60,6 +65,10 @@ pub const PINNED: [(&[&str], bool); 12] = [
     // `enableAllProjectMcpServers`), so a `true` in theirs refuses the start (`widening`).
     (&["enableAllProjectMcpServers"], false),
 ];
+
+/// Pins a user's own file may not set the other way either: the CLI says it honours this one from
+/// managed, `--settings` or user settings, which doesn't say that `--settings` wins.
+const PINNED_IN_USER: [&str; 1] = ["sandbox.network.strictAllowlist"];
 
 /// The keys under `sandbox` a user's or managed file may set besides `PINNED`: lists that only
 /// narrow what a session reaches, which the CLI adds to taskman's. Anything else there refuses the
@@ -125,7 +134,8 @@ const ENV_MOVES: [&str; 11] = [
 ///   form, can't be told not to open every host.
 /// - `Edit` and `Write` rules with a path become folders the sandbox's commands may write
 ///   ("Merged with paths from Edit(...) allow permission rules"), and where a relative one leads
-///   isn't known yet, so any refuses; the clone is writable without one.
+///   isn't known, so any refuses. Without a path, the file tools, which run on the host, may write
+///   anywhere.
 fn allow_refusal(rule: &str) -> Option<String> {
     let rule = rule.trim();
     let shown = crate::untrusted::line(rule);
@@ -134,23 +144,41 @@ fn allow_refusal(rule: &str) -> Option<String> {
         None => (rule, None),
     };
     let inner = rest.map(|r| r.strip_prefix('(').and_then(|r| r.strip_suffix(')')).map(str::trim));
-    match tool {
-        "WebFetch" => match inner.flatten().and_then(|r| r.strip_prefix("domain:")) {
-            Some(domain) => super::host(domain).err().map(|why| {
-                format!(
-                    "allows {shown} in permissions.allow, which opens it to the sandbox's \
-                     commands too, where Also reachable refuses it ({why})"
-                )
-            }),
+    // Told apart whatever their case, should the CLI match names so.
+    let tool = tool.to_ascii_lowercase();
+    let allows = format!("allows {shown} in permissions.allow");
+    match tool.as_str() {
+        "webfetch" => match inner {
             None => Some(format!(
-                "allows {shown} in permissions.allow, which may open every host to the \
-                 sandbox's commands; list hosts in the project's Also reachable instead"
+                "{allows}, which may open every host to the sandbox's commands; list hosts in \
+                 the project's Also reachable instead"
             )),
+            Some(inner) => {
+                let domain = inner.and_then(|r| {
+                    let (head, host) = r.split_at_checked("domain:".len())?;
+                    head.eq_ignore_ascii_case("domain:").then_some(host)
+                });
+                match domain {
+                    Some(domain) => super::host(domain).err().map(|why| {
+                        format!(
+                            "{allows}, which opens it to the sandbox's commands too, where Also \
+                             reachable refuses it ({why})"
+                        )
+                    }),
+                    None => Some(format!(
+                        "{allows}, which isn't a form taskman can check; write it as \
+                         WebFetch(domain:HOST)"
+                    )),
+                }
+            }
         },
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => Some(format!(
-            "allows {shown} in permissions.allow, which the CLI turns into a folder the \
-             sandbox's commands may write, and taskman can't yet tell where (the session may \
-             edit its clone without it)"
+        "edit" | "write" | "multiedit" | "notebookedit" if rest.is_none() => Some(format!(
+            "{allows}, which lets the file tools, which run outside the sandbox, change any file \
+             without asking"
+        )),
+        "edit" | "write" | "multiedit" | "notebookedit" => Some(format!(
+            "{allows}, which the CLI also turns into a folder the sandbox's commands may write, \
+             and taskman can't tell where that leads"
         )),
         _ => None,
     }
@@ -189,7 +217,8 @@ pub fn policy_folders(
         if !dir.is_absolute() {
             return Err(format!(
                 "{POLICY_VAR} is {}, which isn't an absolute path, so taskman can't tell which \
-                 managed settings the CLI would read",
+                 managed settings the CLI would read: unset it or make it absolute where taskman \
+                 starts, or turn Sandbox off for this project",
                 crate::untrusted::path(&dir)
             ));
         }
@@ -213,8 +242,8 @@ pub fn drop_ins(dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn unlisted(dir: &Path, e: &std::io::Error) -> String {
     format!(
-        "{} can't be listed ({e}), so taskman can't tell what managed settings say: fix it to \
-         start sandboxed",
+        "{} can't be listed ({e}), so taskman can't tell what managed settings say: ask whoever \
+         manages Claude Code on this computer, or turn Sandbox off for this project",
         crate::untrusted::path(dir)
     )
 }
@@ -254,6 +283,13 @@ pub fn refusal(files: &[File], seen: &Seen, writable: &Writable) -> Option<Strin
         let v = match parsed(f) {
             Ok(Some(v)) => v,
             Ok(None) => return None,
+            Err(why) if f.managed => {
+                return Some(format!(
+                    "{shown} can't be read ({why}), so taskman can't tell what it lets a session \
+                     do: ask whoever manages Claude Code on this computer, or turn Sandbox off \
+                     for this project"
+                ));
+            }
             Err(why) => {
                 return Some(format!(
                     "{shown} can't be read ({why}), so taskman can't tell what it lets a session \
@@ -320,9 +356,22 @@ fn widening(v: &Value, managed: bool) -> Option<String> {
     let said = |p: &str, what: &str| Some(format!("sets {p}, {what}"));
     let pinned = |path: &str, value: &Value| {
         let (_, pin) = PINNED.iter().find(|(p, _)| p.join(".") == path)?;
-        Some(!managed || value.is_null() || value.as_bool() == Some(*pin))
+        let checked = managed || PINNED_IN_USER.contains(&path);
+        // In a managed file even null, which the merge may keep over taskman's value.
+        Some(!checked || value.as_bool() == Some(*pin) || (!managed && value.is_null()))
     };
     let wins = "which wins over what taskman sets to hold the session in";
+    // A value that isn't an object where a pin's path goes would replace taskman's under it.
+    if managed {
+        for (path, _) in PINNED {
+            for k in 1..path.len() {
+                let found = path[..k].iter().try_fold(v, |v, key| v.get(*key));
+                if found.is_some_and(|x| !x.is_object()) {
+                    return said(&path[..k].join("."), wins);
+                }
+            }
+        }
+    }
     let mut found = Vec::new();
     leaves(&v["sandbox"], &mut vec!["sandbox".into()], &mut found);
     for (path, value) in found {
@@ -343,7 +392,7 @@ fn widening(v: &Value, managed: bool) -> Option<String> {
         );
     }
     for path in ["permissions.denyInsteadOfPrompting", "enableAllProjectMcpServers"] {
-        let value = path.split('.').fold(v, |v, k| &v[k]);
+        let Some(value) = path.split('.').try_fold(v, |v, k| v.get(k)) else { continue };
         if pinned(path, value) == Some(false) {
             return said(path, wins);
         }
@@ -505,7 +554,14 @@ mod tests {
             (r#"{"permissions":{"allow":["WebFetch(domain:*.internal)"]}}"#, "wildcards"),
             (r#"{"permissions":{"allow":"WebFetch(domain:localhost)"}}"#, "Also reachable"),
             (r#"{"permissions":{"allow":["WebFetch"]}}"#, "every host"),
-            (r#"{"permissions":{"allow":["WebFetch(https://x.com/*)"]}}"#, "every host"),
+            (r#"{"permissions":{"allow":["WebFetch(https://x.com/*)"]}}"#, "WebFetch(domain:HOST)"),
+            (r#"{"permissions":{"allow":["WebFetch()"]}}"#, "isn't a form taskman can check"),
+            // Whatever the case, should the CLI match tool names so.
+            (r#"{"permissions":{"allow":["webfetch(DOMAIN:localhost)"]}}"#, "Also reachable"),
+            (r#"{"permissions":{"allow":["edit(./x)"]}}"#, "can't tell where that leads"),
+            (r#"{"permissions":{"allow":["Edit"]}}"#, "change any file without asking"),
+            (r#"{"permissions":{"allow":["Write(./x)"]}}"#, "can't tell where that leads"),
+            (r#"{"sandbox":{"network":{"strictAllowlist":false}}}"#, "strictAllowlist"),
         ] {
             for managed in [false, true] {
                 let why = refused(text, managed).unwrap_or_else(|| panic!("taken: {text}"));
@@ -561,6 +617,11 @@ mod tests {
             (r#"{"sandbox":{"allowUnsandboxedCommands":{}}}"#, "allowUnsandboxedCommands"),
             (r#"{"sandbox":{"network":{"allowAllUnixSockets":[]}}}"#, "allowAllUnixSockets"),
             (r#"{"permissions":{"denyInsteadOfPrompting":{}}}"#, "denyInsteadOfPrompting"),
+            // Null at a pin, or a value that isn't an object where a pin's path goes.
+            (r#"{"sandbox":{"enabled":null}}"#, "sandbox.enabled"),
+            (r#"{"sandbox":false}"#, "sets sandbox, "),
+            (r#"{"sandbox":{"network":[]}}"#, "sets sandbox.network, "),
+            (r#"{"permissions":null}"#, "sets permissions, "),
         ] {
             let why = refused(text, true).unwrap_or_else(|| panic!("taken: {text}"));
             assert!(why.contains(named), "{why}");
@@ -568,6 +629,9 @@ mod tests {
             assert_eq!(refused(text, false), None, "{text}");
         }
         assert_eq!(refused(r#"{"sandbox":{"enabled":true}}"#, true), None);
+        // A user's file may set strictAllowlist only as taskman pins it.
+        assert_eq!(refused(r#"{"sandbox":{"network":{"strictAllowlist":true}}}"#, false), None);
+        assert_eq!(refused(r#"{"sandbox":{"network":{"strictAllowlist":true}}}"#, true), None);
     }
 
     #[test]
@@ -592,6 +656,13 @@ mod tests {
         let why = refusal(&[denied], &seen, &w).unwrap();
         let said = format!("{MANAGED_FILE} can't be read (permission denied)");
         assert!(why.starts_with(&said), "{why}");
+        assert!(
+            why.ends_with(
+                "ask whoever manages Claude Code on this computer, or turn Sandbox \
+                               off for this project"
+            ),
+            "{why}"
+        );
         for bad in ["{", "[]", "1"] {
             let why = refused(bad, false).unwrap();
             assert!(why.contains("can't be read"), "{bad}: {why}");
@@ -615,7 +686,8 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
         let got = drop_ins(&dir);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(got.unwrap_err().contains("can't be listed"));
+        let why = got.unwrap_err();
+        assert!(why.contains("can't be listed") && why.contains("ask whoever manages"), "{why}");
     }
 
     #[test]
@@ -648,6 +720,6 @@ mod tests {
         let both = vec![PathBuf::from(POLICY), PathBuf::from("/opt/policy")];
         assert_eq!(policy_folders(&env("/opt/policy")), Ok(both));
         let why = policy_folders(&env("policy")).unwrap_err();
-        assert!(why.contains("isn't an absolute path"), "{why}");
+        assert!(why.contains("isn't an absolute path") && why.contains("unset it"), "{why}");
     }
 }

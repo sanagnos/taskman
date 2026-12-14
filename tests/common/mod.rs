@@ -86,12 +86,15 @@ pub fn taskman(dir: &Path) -> Command {
 /// The folder a sandboxed start in the test at `dir` makes its temporary folders' root in
 /// (`sandbox::temp::parent`). Short, as the session's folder must be (`SESSION_PATH_MAX`), which
 /// a folder in the test's own is not, so in /tmp, named from `dir`. Not made here: a test that
-/// starts a sandboxed session makes it with `SandboxTmp::make`, which takes it away again.
+/// starts a sandboxed session makes it with `SandboxTmp::make`, which takes it away again. A
+/// sandboxed start in a test that didn't would make it itself (`ready_root`), and a test that's
+/// killed (a time limit, the watchdog) leaves it: a few empty or closed folders, each named for a
+/// run of its own, which nothing reuses.
 pub fn sandbox_tmp(dir: &Path) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     dir.hash(&mut hasher);
-    PathBuf::from(format!("/tmp/tm{:08x}", hasher.finish() >> 32))
+    PathBuf::from(format!("/tmp/tm{:06x}", hasher.finish() >> 40))
 }
 
 /// `sandbox_tmp`'s folder for the test at `dir`, made; taken away, with all in it, when dropped.
