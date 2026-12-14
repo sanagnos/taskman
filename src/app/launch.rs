@@ -359,7 +359,7 @@ impl App {
 
     /// The conversation `t`'s next start resumes: its own, when the CLI still has its transcript
     /// and no other ticket holds it, with where that transcript is. None starts a new one.
-    fn resumes<'a>(&self, t: &'a Ticket) -> Option<(&'a str, PathBuf)> {
+    pub(super) fn resumes<'a>(&self, t: &'a Ticket) -> Option<(&'a str, PathBuf)> {
         let sid = t.session_id.as_deref()?;
         let transcript = t.cli.transcript(sid)?;
         let claim = session_ids::claim(self.tickets.iter().map(|tv| &tv.t), t, sid);

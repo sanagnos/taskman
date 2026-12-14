@@ -56,6 +56,8 @@ mod limit;
 mod line_edit;
 mod mouse;
 mod poll;
+#[cfg(target_os = "linux")]
+mod preflight;
 mod projects;
 mod queue;
 mod reorder;
@@ -417,6 +419,13 @@ pub struct App {
     commons: std::collections::HashMap<PathBuf, PathBuf>,
     /// The last worktree creation's id (`create_worktree`).
     creations: u64,
+    /// The last sandboxed start's preflight's number (`preflight::Pending`).
+    #[cfg(target_os = "linux")]
+    preflights: u64,
+    /// Runs a sandboxed start's preflight (`sandbox::preflight::check`, on a thread); a test's
+    /// answers without the machine.
+    #[cfg(target_os = "linux")]
+    preflight: Arc<preflight::Preflighter>,
     /// The last tracker or PR fetch's id (`Remote::start`), or open issues list's
     /// (`add_form::Listing`), which its reply carries so a late one is told from the latest.
     fetches: u64,
@@ -574,6 +583,10 @@ impl App {
             recovering: Default::default(),
             commons: Default::default(),
             creations: 0,
+            #[cfg(target_os = "linux")]
+            preflights: 0,
+            #[cfg(target_os = "linux")]
+            preflight: Arc::new(crate::sandbox::preflight::check),
             fetches: 0,
             updater,
             save_errors: Default::default(),

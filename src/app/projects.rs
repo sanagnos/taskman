@@ -1116,6 +1116,9 @@ impl App {
             Some(p) => self.update_project(p, project),
             None => self.add_project(project),
         }
+        // A preflight under way judged the settings as they were.
+        #[cfg(target_os = "linux")]
+        self.drop_preflights(&repo);
         let agents = self.tickets.iter().filter(|tv| tv.t.repo == repo && tv.t.agent.is_some());
         match agents.count() {
             0 => {}

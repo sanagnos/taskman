@@ -5,7 +5,6 @@
 //! there that would widen what the session reaches refuses the start, naming the setting and the
 //! file; taskman never writes them. Pure: the files are read once by the preflight's thread
 //! (`File`), and the checks here only read what was read.
-#![expect(dead_code, reason = "the preflight is what uses it, next")]
 
 use super::env::{self, Seen, Writable};
 use serde_json::Value;
@@ -195,15 +194,92 @@ pub struct File {
 }
 
 impl File {
-    /// Reads `path`.
+    /// Reads `path` (`read_capped`, at most `SETTINGS_MOST`).
     pub fn read(path: PathBuf, managed: bool) -> File {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => Ok(Some(t)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.to_string()),
-        };
+        let text = read_capped(&path, SETTINGS_MOST);
         File { path, managed, text }
     }
+}
+
+/// The most of a settings file read: far more than any is.
+const SETTINGS_MOST: u64 = 4 << 20;
+
+/// The most of the CLI's own `.claude.json` read: it keeps each folder's history too, so it grows.
+pub const CLAUDE_JSON_MOST: u64 = 64 << 20;
+
+/// The text of the file at `path`, read without waiting (`O_NONBLOCK`), so a named pipe or a device
+/// is never read: Ok(None) when it isn't there, Err when it isn't a plain file, is over `most`
+/// bytes, isn't UTF-8 or can't be read. A link is followed, as the user's own files are links
+/// under stow or home-manager. Read only: nothing is locked or written.
+pub fn read_capped(path: &Path, most: u64) -> Result<Option<String>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let opened = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("it isn't a plain file".into());
+    }
+    if meta.len() > most {
+        return Err(format!("it's over {} MiB", most >> 20));
+    }
+    let mut bytes = Vec::new();
+    file.take(most + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > most {
+        return Err(format!("it's over {} MiB", most >> 20));
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| "it isn't UTF-8 text".into())
+}
+
+/// Why a sandboxed session can't start in the clone at `clone` (each of its paths: as written and
+/// resolved) with the CLI's own `.claude.json`, read as `text` from `path`: its entry for the clone's
+/// folder (`projects[path]`, which a clone made where an earlier one was inherits) names MCP servers
+/// of the folder's own (local scope, which load whatever the setting sources) or approves the
+/// clone's `.mcp.json` servers. taskman never writes the file: the message names the CLI's own
+/// commands. One that can't be read, or isn't JSON, refuses too.
+pub fn claude_json_refusal(
+    path: &Path,
+    text: &Result<Option<String>, String>,
+    clone: &[&Path],
+) -> Option<String> {
+    let shown = crate::store::tilde(path);
+    let text = match text {
+        Ok(Some(t)) => t,
+        Ok(None) => return None,
+        Err(why) => {
+            return Some(format!(
+                "{shown} can't be read ({why}), so taskman can't tell which MCP servers the clone's \
+                 folder has: fix it to start sandboxed"
+            ));
+        }
+    };
+    let v = match serde_json::from_str::<Value>(text) {
+        Ok(v) if v.is_object() => v,
+        _ => return Some(format!("{shown} isn't valid JSON: fix it to start sandboxed")),
+    };
+    let projects = v["projects"].as_object()?;
+    let entry = clone.iter().find_map(|c| projects.get(c.to_str()?))?;
+    let folder = crate::untrusted::path(clone[0]);
+    if let Some(servers) = entry["mcpServers"].as_object().filter(|o| !o.is_empty()) {
+        let names: Vec<String> =
+            servers.keys().map(|k| crate::untrusted::line(k).to_string()).collect();
+        return Some(format!(
+            "{shown} gives {folder} MCP servers of its own ({}), which would run outside the \
+             sandbox: run `claude mcp remove --scope local NAME` there for each, to start sandboxed",
+            names.join(", ")
+        ));
+    }
+    if set(&entry["enabledMcpjsonServers"]) || set(&entry["enableAllProjectMcpServers"]) {
+        return Some(format!(
+            "{shown} approves the MCP servers in {folder}'s .mcp.json, which the session can write: \
+             run `claude mcp reset-project-choices` there, to start sandboxed"
+        ));
+    }
+    None
 }
 
 /// The policy folders a session's CLI may read, given the environment `env` it inherits: `POLICY`,
@@ -466,6 +542,13 @@ fn env_refusal(v: &Value, seen: &Seen, writable: &Writable) -> Option<String> {
     None
 }
 
+/// The names file `f`'s `env` block sets, if it reads.
+pub fn env_names(f: &File) -> Vec<String> {
+    let v = parsed(f).ok().flatten();
+    let names = v.iter().flat_map(env_of).map(|(k, _)| k.to_string_lossy().into_owned());
+    names.collect()
+}
+
 /// A settings value's `env` block, as name and value pairs; values that aren't strings are left
 /// out, as the CLI leaves them.
 fn env_of(v: &Value) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
@@ -477,6 +560,7 @@ fn env_of(v: &Value) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStringExt;
 
     const MANAGED_FILE: &str = "/etc/claude-code/managed-settings.json";
 
@@ -667,6 +751,62 @@ mod tests {
             let why = refused(bad, false).unwrap();
             assert!(why.contains("can't be read"), "{bad}: {why}");
         }
+    }
+
+    #[test]
+    fn a_clones_entry_in_the_clis_own_file_refuses_with_its_servers_or_approvals() {
+        let path = Path::new("/home/tester/.claude.json");
+        let clone = [Path::new("/work/clones/ENG-52"), Path::new("/real/clones/ENG-52")];
+        let judged = |text: &str| claude_json_refusal(path, &Ok(Some(text.into())), &clone);
+        for (text, said) in [
+            (
+                r#"{"projects":{"/work/clones/ENG-52":{"mcpServers":{"db":{"command":"x"}}}}}"#,
+                "MCP servers of its own (db)",
+            ),
+            (
+                r#"{"projects":{"/real/clones/ENG-52":{"mcpServers":{"db":{}}}}}"#,
+                "claude mcp remove --scope local NAME",
+            ),
+            (
+                r#"{"projects":{"/work/clones/ENG-52":{"enabledMcpjsonServers":["x"]}}}"#,
+                "claude mcp reset-project-choices",
+            ),
+            (
+                r#"{"projects":{"/work/clones/ENG-52":{"enableAllProjectMcpServers":true}}}"#,
+                "claude mcp reset-project-choices",
+            ),
+            ("{", "isn't valid JSON"),
+        ] {
+            let why = judged(text).unwrap_or_else(|| panic!("taken: {text}"));
+            assert!(why.contains(said), "{why}");
+        }
+        for text in [
+            "{}",
+            r#"{"projects":{"/work/clones/ENG-52":{"hasTrustDialogAccepted":true,"mcpServers":{},"disabledMcpjsonServers":["x"],"enabledMcpjsonServers":[]}}}"#,
+            r#"{"projects":{"/work/other":{"mcpServers":{"db":{}}}},"mcpServers":{"mine":{}}}"#,
+        ] {
+            assert_eq!(judged(text), None, "{text}");
+        }
+        assert_eq!(claude_json_refusal(path, &Ok(None), &clone), None);
+        let why = claude_json_refusal(path, &Err("denied".into()), &clone).unwrap();
+        assert!(why.contains("can't be read (denied)"), "{why}");
+    }
+
+    #[test]
+    fn reads_only_plain_files_within_the_cap() {
+        let dir = crate::store::scratch::dir().join("read-capped");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_capped(&dir.join("gone"), 10), Ok(None));
+        std::fs::write(dir.join("small"), "{}").unwrap();
+        assert_eq!(read_capped(&dir.join("small"), 10), Ok(Some("{}".into())));
+        std::fs::write(dir.join("big"), "x".repeat(11)).unwrap();
+        assert!(read_capped(&dir.join("big"), 10).is_err());
+        assert!(read_capped(&dir, 10).is_err(), "a folder");
+        let fifo = std::ffi::CString::new(dir.join("fifo").into_os_string().into_vec()).unwrap();
+        // SAFETY: mkfifo with a valid, NUL-terminated path; it reads no other memory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(read_capped(&dir.join("fifo"), 10).is_err(), "a pipe is never waited on");
     }
 
     #[test]

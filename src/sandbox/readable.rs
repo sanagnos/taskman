@@ -2,7 +2,6 @@
 //! each leads to: the project settings take one by what its text says (`sandbox::readable`), and a
 //! link can lead anywhere. Pure: where each leads is looked at once, by the preflight's thread
 //! (`Seen`).
-#![cfg_attr(not(test), expect(dead_code, reason = "the preflight is what uses it, next"))]
 
 use super::env::Seen;
 use std::path::{Path, PathBuf};
@@ -22,9 +21,6 @@ pub struct Kept<'a> {
     pub drives: &'a [PathBuf],
 }
 
-/// Characters a path the sandbox is given can't hold: its rules read them as patterns.
-const PATTERN: [char; 9] = ['*', '?', '[', ']', '{', '}', '\\', '\n', '\r'];
-
 /// Folder `path` ("Also readable", as `sandbox::readable` made it from the text) as a sandboxed
 /// session may be given it: Ok(Some) with where it leads, Ok(None) when it isn't there (it holds
 /// nothing, so it's left out), and Err saying why it refuses the start.
@@ -42,7 +38,7 @@ pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, S
         mine.iter().any(|p| theirs.iter().any(|f| p.starts_with(f) || f.starts_with(p)))
     };
     let said = |why: &str| Err(format!("Also readable: {shown} {why}"));
-    if [path, real].iter().any(|p| p.to_str().is_none_or(|s| s.contains(PATTERN))) {
+    if [path, real].iter().any(|p| p.to_str().is_none_or(|s| s.contains(super::PATTERN))) {
         return said(
             "leads to a path with a character the sandbox can't be given (* ? [ ] { } \\ or a \
              line break): name another folder",

@@ -171,6 +171,9 @@ pub(super) enum Msg {
     /// A sandboxed session's clone's worker reported (`clones::Reply`).
     #[cfg(target_os = "linux")]
     Clone(super::clones::Reply),
+    /// A sandboxed start's preflight answered (`preflight::Reply`).
+    #[cfg(target_os = "linux")]
+    Preflight(super::preflight::Reply),
 }
 
 /// Where the threads send their `Msg`s: the App's channel, and the event loop's wake-up pipe
@@ -413,6 +416,8 @@ impl App {
                 #[cfg(target_os = "linux")]
                 // Saved as each is applied.
                 Msg::Clone(reply) => self.on_clone(reply),
+                #[cfg(target_os = "linux")]
+                Msg::Preflight(reply) => self.preflown(reply),
                 Msg::Removed(res) => {
                     toasts.push(match res {
                         Ok(done) => (Level::Info, done),

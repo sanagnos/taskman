@@ -67,7 +67,8 @@ pub struct TicketView {
     /// creation, from before the ticket closed and was added again, isn't this one's.
     pub(super) creation_id: u64,
     /// Its session was refused a start as a sandboxed one, and that was said.
-    pub(super) sandbox_said: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) preflight: Option<super::preflight::Pending>,
     /// Added by `taskman add` and not selected since; the sidebar marks it.
     pub new: bool,
     /// Its session starts without being selected, once its last CLI is gone: an agent `taskman
@@ -170,7 +171,8 @@ impl TicketView {
             creating: false,
             creation: None,
             creation_id: 0,
-            sandbox_said: false,
+            #[cfg(target_os = "linux")]
+            preflight: None,
             new: false,
             start: false,
             woken: false,

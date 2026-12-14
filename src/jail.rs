@@ -169,23 +169,10 @@ impl Programs {
     /// and a program found that resolves into one is refused. Else a session could put its own
     /// git or bubblewrap where taskman's host commands find them.
     pub fn find_apart(path: &OsStr, writable: &[PathBuf]) -> Result<Programs, String> {
-        let mut forms = writable.to_vec();
-        forms.extend(writable.iter().filter_map(|w| std::fs::canonicalize(w).ok()));
-        let inside = |p: &Path| forms.iter().any(|w| p.starts_with(w));
-        let kept: Vec<PathBuf> = std::env::split_paths(path)
-            .filter(|d| !inside(d) && !std::fs::canonicalize(d).is_ok_and(|r| inside(&r)))
-            .collect();
-        let kept = std::env::join_paths(kept).map_err(|e| format!("couldn't read PATH: {e}"))?;
-        let found = Programs::find(&kept)?;
-        for p in [&found.git, &found.bwrap] {
-            if inside(p) {
-                return Err(format!(
-                    "{} is in a folder a sandboxed session can write, so taskman won't run it",
-                    crate::untrusted::path(p)
-                ));
-            }
-        }
-        Ok(found)
+        let apart = |program| crate::sandbox::resolve_apart(program, path, writable);
+        let bwrap = apart("bwrap")?.ok_or("bubblewrap isn't installed")?;
+        let git = apart("git")?.ok_or("git isn't on PATH")?;
+        Ok(Programs { git, bwrap })
     }
 
     /// These, given on a command line: each absolute, and a file there now.

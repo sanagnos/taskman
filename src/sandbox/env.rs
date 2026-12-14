@@ -3,7 +3,6 @@
 //! programs and libraries through it, so nothing in it may lead to a folder the session can write
 //! (the write list). Pure: the folders it names are looked at once, by the preflight's thread
 //! (`Seen`), and the rules here only read what was seen.
-#![expect(dead_code, reason = "the preflight is what uses it, next")]
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -105,7 +104,8 @@ impl Seen {
         Seen { real: real.collect() }
     }
 
-    /// `look`, from what's given: for tests, and for what was seen another way.
+    /// `look`, from what's given.
+    #[cfg(test)]
     pub fn from(real: impl IntoIterator<Item = (PathBuf, Option<PathBuf>)>) -> Seen {
         Seen { real: real.into_iter().collect() }
     }

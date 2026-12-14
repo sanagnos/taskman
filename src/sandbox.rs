@@ -2,6 +2,8 @@
 //! `jail.rs`.
 
 pub mod env;
+#[cfg(target_os = "linux")]
+pub mod preflight;
 pub mod readable;
 pub mod settings;
 pub mod temp;
@@ -25,6 +27,11 @@ impl WriteList {
     pub fn new(records: &[crate::clone::Record]) -> WriteList {
         let clones = records.iter().flat_map(|r| [r.path.clone(), r.real.clone()]).collect();
         WriteList { clones, temp: temp::Places::here() }
+    }
+
+    /// Where its temporary folders are.
+    pub fn places(&self) -> &temp::Places {
+        &self.temp
     }
 
     /// Its folders, each as written and, for the temporary folders, also where it leads, as a
@@ -361,6 +368,34 @@ pub fn resolve(program: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
         .find(|p| runnable(p))
         .and_then(|p| std::fs::canonicalize(p).ok())
 }
+
+/// `resolve`, from no folder a sandboxed session can write (`writable`, each as given and
+/// resolved): a folder of `path`'s in or under one, as written or resolved, isn't looked in, and
+/// a program found that resolves into one is refused. Else a session could put its own program
+/// where taskman, or the CLI, finds it. Ok(None) when there's none.
+pub fn resolve_apart(
+    program: &str,
+    path: &std::ffi::OsStr,
+    writable: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    let mut forms = writable.to_vec();
+    forms.extend(writable.iter().filter_map(|w| std::fs::canonicalize(w).ok()));
+    let inside = |p: &Path| forms.iter().any(|w| p.starts_with(w));
+    let kept: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|d| !inside(d) && !std::fs::canonicalize(d).is_ok_and(|r| inside(&r)))
+        .collect();
+    let kept = std::env::join_paths(kept).map_err(|e| format!("couldn't read PATH: {e}"))?;
+    match resolve(program, &kept) {
+        Some(p) if inside(&p) => Err(format!(
+            "{} is in a folder a sandboxed session can write, so taskman won't run it",
+            crate::untrusted::path(&p)
+        )),
+        found => Ok(found),
+    }
+}
+
+/// Characters a path the sandbox's settings are given can't hold: its rules read them as patterns.
+pub(crate) const PATTERN: [char; 9] = ['*', '?', '[', ']', '{', '}', '\\', '\n', '\r'];
 
 /// Whether `p` is a file with an execute bit set, for its owner, its group or others.
 fn runnable(p: &Path) -> bool {

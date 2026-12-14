@@ -4,6 +4,7 @@
 use super::*;
 use crate::app::clones::{Change, Reply};
 use crate::clone::{Found, Record, Seen, Stage};
+use crate::session::End;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -442,21 +443,34 @@ fn a_sandboxed_ticket_starts_no_session() {
     lay_out(&mut app, 80, 24);
     app.projects[0].sandboxed = true;
     reaped(&mut app);
-    // Held by `taskman resume` here, so a start that's tried shows as running elsewhere, and no
-    // CLI starts in the test.
+    // Held by `taskman resume` here: the start is tried under the claim, so it shows as running
+    // elsewhere, and no preflight runs.
     let outside = held_outside("ENG-52");
     app.select(index(&app, "ENG-52"));
     app.tickets[app.sel].status.state = AgentState::NotStarted;
+    app.ensure_selected_session();
+    let tv = &app.tickets[app.sel];
+    assert!(tv.away.is_some() && tv.preflight.is_none() && tv.session.is_none());
+    drop(outside);
+    // Free, it runs one preflight, with the claim held, however often it's asked; the pane says
+    // why it didn't start.
+    let i = app.sel;
+    (app.tickets[i].away, app.tickets[i].status.state) = (None, AgentState::NotStarted);
+    // Its folder is there, or the start refuses before the preflight.
+    app.tickets[i].t.cwd = crate::store::scratch::dir();
     for _ in 0..3 {
         app.ensure_selected_session();
     }
-    let tv = &app.tickets[app.sel];
-    assert!(tv.away.is_none() && tv.session.is_none(), "a start was tried");
-    let said = "ENG-52's session can't start: sandboxed sessions can't start yet";
-    let times = app.toast_log.iter().filter(|l| l.msg.contains(said)).count();
-    let log: Vec<&str> = app.toast_log.iter().map(|l| l.msg.as_str()).collect();
-    assert_eq!(times, 1, "{log:?}");
-    drop(outside);
+    assert!(app.tickets[i].preflight.is_some(), "no preflight");
+    assert!(app.tickets[i].away.is_none(), "it took its own claim as another's");
+    let owner = resume::owner_file(&app.tickets[i].t.repo, "ENG-52");
+    assert!(matches!(resume::take(&owner), Ok(Err(_))), "the claim isn't held");
+    settle(&mut app);
+    let tv = &app.tickets[i];
+    assert!(tv.preflight.is_none() && tv.session.is_none(), "a session started");
+    assert_eq!(tv.end, Some(End::StartFailed("Sandbox: no sandbox in tests".into())));
+    assert_eq!(tv.status.state, AgentState::Exited);
+    assert!(matches!(resume::take(&owner), Ok(Ok(_))), "the claim is still held");
 
     let i = index(&app, "ENG-70");
     app.select(i);
@@ -481,6 +495,58 @@ fn a_sandboxed_ticket_starts_no_session() {
     let log: Vec<&str> = app.toast_log.iter().map(|l| l.msg.as_str()).collect();
     assert!(log.iter().any(|m| m.contains("can't be handed off")), "{log:?}");
     assert!(!log.iter().any(|m| m.contains("taskman resume")), "offered: {log:?}");
+}
+
+/// A preflight's reply from before its project's settings were saved is dropped, and the start
+/// runs it again; one that's its ticket's saves the session's temporary folder on the record and
+/// deletes the one it replaces, whatever the verdict.
+#[test]
+fn a_preflights_reply_is_applied_only_to_its_own_run() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    app.projects[0].sandboxed = true;
+    reaped(&mut app);
+    let i = index(&app, "ENG-52");
+    let mut r = crate::clone::tests::record(Stage::Ready);
+    r.owner.repo = app.tickets[i].t.repo.clone();
+    r.temp = Some("0000000000000000".into());
+    app.tickets[i].t.clone_id = Some(r.id.clone());
+    app.clones.push(r);
+    let root = crate::store::scratch::dir().join("preflight-root");
+    std::fs::create_dir_all(root.join("1111111111111111")).unwrap();
+    let made = root.clone();
+    app.preflight = std::sync::Arc::new(move |_| crate::sandbox::preflight::Checked {
+        temp: Some((made.clone(), "1111111111111111".into())),
+        verdict: Err("its clone isn't ready".into()),
+    });
+    app.select(i);
+    app.tickets[i].status.state = AgentState::NotStarted;
+    app.tickets[i].t.cwd = crate::store::scratch::dir();
+    app.ensure_selected_session();
+    assert!(app.tickets[i].preflight.is_some());
+    // Saved meanwhile: its reply is dropped, and the start is asked again.
+    let repo = app.tickets[i].t.repo.clone();
+    app.drop_preflights(&repo);
+    settle(&mut app);
+    let tv = &app.tickets[i];
+    assert!(tv.end.is_none() && tv.start, "the stale reply was applied");
+    assert_eq!(app.clones[0].temp.as_deref(), Some("0000000000000000"));
+    app.ensure_selected_session();
+    // A reply for the run before, coming while this one runs, is dropped too.
+    let n = app.tickets[i].preflight.as_ref().map(|p| p.n).unwrap();
+    let id = (app.tickets[i].t.repo.clone(), "ENG-52".to_string());
+    let verdict = Err("an earlier run's".into());
+    let checked = crate::sandbox::preflight::Checked { temp: None, verdict };
+    app.preflown(crate::app::preflight::Reply { id, n: n - 1, checked });
+    let tv = &app.tickets[i];
+    assert!(tv.end.is_none() && tv.preflight.is_some(), "an earlier run's reply was applied");
+    settle(&mut app);
+    let tv = &app.tickets[i];
+    let said = "Sandbox: its clone isn't ready";
+    assert_eq!(tv.end, Some(End::StartFailed(said.into())));
+    assert_eq!(app.clones[0].temp.as_deref(), Some("1111111111111111"));
+    let saved = store::load().unwrap();
+    assert_eq!(saved.clones[0].temp.as_deref(), Some("1111111111111111"));
 }
 
 /// A sandboxed ticket's clone never goes inside the main checkout: with the project's Folder set

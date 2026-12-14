@@ -1,0 +1,449 @@
+//! The check a sandboxed session's start runs before anything starts (docs/design.md, "Sandboxed
+//! sessions"): from the TUI's saved state, taken on the UI thread (`Snapshot`), it looks at the
+//! machine once on a worker (`look_folder`, `look_machine`), and then judges what it saw in the
+//! plan's order (`judge_folder`, `judge_machine`), refusing on anything it can't tell. Every
+//! judgement is pure, over what was looked at. What it gives is the policy the launch is built
+//! from (`Policy`); the pane and `taskman resume` build theirs from it alone.
+
+use super::env::{self, Seen, Writable};
+use super::{WriteList, readable, settings, temp};
+use crate::clone::{Found, Record, Stage};
+use crate::jail::Programs;
+use crate::store::Cli;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The oldest Claude Code a sandboxed session starts with: the one its settings, its sandbox's
+/// keys and the loading of a project's files were checked against (`--setting-sources user`,
+/// `sandbox.failIfUnavailable`, Bun's autoloading off). An older one may not know a key that
+/// holds the session in, and would run it unsandboxed without a word.
+pub const CLAUDE_FLOOR: &str = "2.1.346";
+
+/// How long the repository check and git's probe may take: past it, the start is refused, as
+/// it can't be told.
+const GIT_LIMIT: Duration = Duration::from_secs(10);
+
+/// What a start is judged by, from the TUI's saved state and memory alone: taken on the UI
+/// thread, so it reads nothing from the disk.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    /// The session's name, for messages.
+    pub name: String,
+    pub cli: Cli,
+    /// The project's main checkout.
+    pub repo: PathBuf,
+    /// The project's Folder setting is "Inside" (`WorktreePrefs::inside`).
+    pub inside: bool,
+    /// The folder the ticket's session starts in.
+    pub cwd: PathBuf,
+    /// The record the ticket points to, by id, and the record with that id, if any.
+    pub clone_id: Option<String>,
+    pub record: Option<Record>,
+    /// Every record's folder, as written and resolved: no session reads another's clone.
+    pub clones: Vec<PathBuf>,
+    /// "Also readable" and "Also reachable", as saved.
+    pub readable: Vec<String>,
+    pub hosts: Vec<String>,
+    /// It starts a new conversation, so it gets a new temporary folder.
+    pub fresh: bool,
+    /// The variables the project's tracker reads its token from (`env:NAME`), held from the
+    /// session's commands.
+    pub accounts: Vec<String>,
+    pub write: WriteList,
+    /// The environment the session inherits: the TUI's.
+    pub env: Vec<(OsString, OsString)>,
+    /// The home folder, Claude Code's own folder (`Cli::home`) and its `.claude.json`.
+    pub home: PathBuf,
+    pub claude_home: PathBuf,
+    pub claude_json: PathBuf,
+    /// taskman's own folders and files and the CLIs' own (`readable::Kept::own`).
+    pub own: Vec<PathBuf>,
+    /// The running taskman, which the session's hooks and status line run.
+    pub exe: PathBuf,
+}
+
+/// What `look_folder` saw: the repository check, where the record's path leads, and what's
+/// there.
+#[derive(Debug, Clone)]
+pub struct FolderLook {
+    pub git_dir: Result<(), String>,
+    pub resolved: Option<PathBuf>,
+    pub found: Option<Found>,
+}
+
+/// What `look_machine` saw, made and found.
+#[derive(Debug, Clone)]
+pub struct MachineLook {
+    /// The temporary folders' root and the session's own folder in it, by name, and the shared
+    /// folders made ready.
+    pub temp: Result<(PathBuf, String), String>,
+    pub shared: Result<(), String>,
+    pub version: Option<String>,
+    pub writable: Vec<PathBuf>,
+    pub programs: Result<Programs, String>,
+    pub socat: Result<PathBuf, String>,
+    /// The running taskman, resolved.
+    pub exe: Option<PathBuf>,
+    /// Whether the git found honours `GIT_CONFIG_COUNT` (`env::honours`).
+    pub probe: bool,
+    pub drives: Result<Vec<PathBuf>, String>,
+    pub settings: Vec<settings::File>,
+    pub drop_ins: Result<(), String>,
+    pub claude_json: Result<Option<String>, String>,
+    /// The temporary folders, which hold other sessions' files (`temp::Places::folders`).
+    pub temps: Vec<PathBuf>,
+    pub seen: Seen,
+}
+
+/// What a sandboxed session starts with, every part of it checked: what its launch (its settings,
+/// its environment and its hooks' command line) is built from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Policy {
+    /// The clone it works in, and its record's id and branch.
+    pub folder: PathBuf,
+    pub record: String,
+    pub branch: String,
+    /// The project's checkout, which it doesn't read, as written and resolved.
+    pub checkout: Vec<PathBuf>,
+    /// The temporary folders' root, and its own folder in it by name; the shared folders, which
+    /// it doesn't read.
+    pub temp_root: PathBuf,
+    pub temp: String,
+    pub shared: Vec<PathBuf>,
+    /// The programs taskman's own commands for it run, and the sandbox's socat.
+    pub programs: Programs,
+    pub socat: PathBuf,
+    /// What its environment changes from the TUI's: each variable set, or with None taken out.
+    pub env: Vec<(OsString, Option<OsString>)>,
+    /// "Also readable", where each leads; "Also reachable", as the sandbox takes them.
+    pub readable: Vec<PathBuf>,
+    pub hosts: Vec<String>,
+    /// The variables its commands don't see (`credentials.envVars`).
+    pub held: Vec<String>,
+}
+
+/// What a preflight found: the session's temporary folder in its root, by name, when it was made
+/// ready (saved on the record whatever the verdict, so no folder is left that nothing names), and
+/// the verdict.
+#[derive(Debug)]
+pub struct Checked {
+    pub temp: Option<(PathBuf, String)>,
+    pub verdict: Result<Policy, String>,
+}
+
+/// The preflight, in its order: the folder, then what it needs of the machine. Runs commands and
+/// makes the session's temporary folder, so on a worker, with the session's claim held.
+pub fn check(s: &Snapshot) -> Checked {
+    if let Err(why) = judge_folder(s, &look_folder(s)) {
+        return Checked { temp: None, verdict: Err(why) };
+    }
+    let look = look_machine(s);
+    Checked { temp: look.temp.clone().ok(), verdict: judge_machine(s, &look) }
+}
+
+/// Looks at the record's folder and the repository, for `judge_folder`.
+pub fn look_folder(s: &Snapshot) -> FolderLook {
+    let git_dir = git_dir(&s.repo);
+    let resolved = s.record.as_ref().and_then(|r| std::fs::canonicalize(&r.path).ok());
+    let found = s.record.as_ref().map(|r| crate::clone::observe(r).at_path);
+    FolderLook { git_dir, resolved, found }
+}
+
+/// Whether `repo` is definitely a repository: `git rev-parse --git-dir` answered, in time.
+fn git_dir(repo: &Path) -> Result<(), String> {
+    let shown = crate::untrusted::path(repo);
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["rev-parse", "--git-dir"]).current_dir(repo);
+    match crate::proc::run(&mut cmd, GIT_LIMIT) {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(_) => Err(format!("{shown} isn't a git repository")),
+        Err(e) => Err(format!(
+            "taskman couldn't tell whether {shown} is a git repository ({e}); press Enter to try \
+             again"
+        )),
+    }
+}
+
+/// Steps 1 and 2: the repository, and the folder the session starts in.
+pub fn judge_folder(s: &Snapshot, look: &FolderLook) -> Result<(), String> {
+    look.git_dir.clone()?;
+    if s.inside {
+        return Err("its project's Folder is Inside the checkout, which a sandboxed session \
+                    doesn't read: set Folder to Beside the repo in the project's settings"
+            .into());
+    }
+    let (Some(id), Some(record)) = (&s.clone_id, &s.record) else {
+        return Err("it has no clone yet".into());
+    };
+    let shown = crate::untrusted::path(&record.path);
+    if record.id != *id || record.owner.repo != s.repo {
+        return Err("its clone's record isn't its own; close the ticket and add it again".into());
+    }
+    if record.stage != Stage::Ready {
+        return Err(format!("its clone at {shown} isn't ready"));
+    }
+    if s.cwd != record.path {
+        return Err(format!("it would start outside its clone at {shown}"));
+    }
+    if look.resolved.as_deref() != Some(record.real.as_path()) {
+        return Err(format!("{shown} leads somewhere other than its clone; move what's there"));
+    }
+    match &look.found {
+        Some(Found::Ours { sealed: false, token }) if *token || has_birth(record) => Ok(()),
+        Some(Found::Ours { sealed: true, .. }) => Err(format!("its clone at {shown} is sealed")),
+        Some(Found::Unknown(why)) => Err(why.clone()),
+        Some(Found::Absent) => Err(format!("its clone at {shown} is gone")),
+        _ => Err(crate::clone::not_ours(record, true)),
+    }
+}
+
+fn has_birth(r: &Record) -> bool {
+    r.identity.is_some_and(|i| i.birth.is_some())
+}
+
+/// Looks at and makes ready what the session needs of the machine, for `judge_machine`: its
+/// temporary folders first, the CLI, the programs, git's probe, the drives, the settings files,
+/// the CLI's own file, and where every path the environment, the settings and the project name
+/// leads. Called with the session's claim held, as it makes the session's temporary folder.
+pub fn look_machine(s: &Snapshot) -> MachineLook {
+    let places = s.write.places();
+    let temp = temp::ready_root(&places.state, &places.parent).and_then(|root| {
+        let kept = s.record.as_ref().and_then(|r| r.temp.as_deref());
+        temp::session(&root, kept, s.fresh).map(|name| (root, name))
+    });
+    let shared = temp::ready_shared(&temp::shared(&places.env, uid(), &places.parent));
+    let version = s.cli.version();
+    let writable = s.write.look();
+    let path = var(&s.env, "PATH").unwrap_or_default();
+    let programs = Programs::find_apart(&path, &writable);
+    let socat = super::resolve_apart("socat", &path, &writable)
+        .and_then(|p| p.ok_or_else(|| "socat isn't installed".to_string()));
+    let exe = std::fs::canonicalize(&s.exe).ok();
+    let probe = programs.as_ref().is_ok_and(|p| probe(&p.git, &places.state));
+    // Each policy folder the CLI may read, with its drop-ins: Err when one can't be listed.
+    let policies: Result<Vec<(PathBuf, Vec<PathBuf>)>, String> = settings::policy_folders(&s.env)
+        .and_then(|folders| {
+            let listed =
+                |f: PathBuf| settings::drop_ins(&f.join(settings::DROP_INS)).map(|i| (f, i));
+            folders.into_iter().map(listed).collect()
+        });
+    let files: Vec<settings::File> =
+        settings::files(&s.claude_home, policies.as_deref().unwrap_or(&[]))
+            .into_iter()
+            .map(|(path, managed)| settings::File::read(path, managed))
+            .collect();
+    let claude_json = settings::read_capped(&s.claude_json, settings::CLAUDE_JSON_MOST);
+    let readable: Vec<PathBuf> =
+        s.readable.iter().filter_map(|t| super::readable(t, &s.home, &s.repo).ok()).collect();
+    let mut paths: Vec<PathBuf> = env::named(&s.env);
+    paths.extend(settings::named(&files));
+    paths.extend(readable);
+    paths.extend([s.home.clone(), s.repo.clone()]);
+    paths.extend(s.own.iter().cloned());
+    paths.extend(s.clones.iter().cloned());
+    paths.extend(writable.iter().cloned());
+    let temps = places.folders();
+    paths.extend(temps.iter().cloned());
+    MachineLook {
+        temp,
+        shared,
+        version,
+        writable,
+        programs,
+        socat,
+        exe,
+        probe,
+        drives: super::drives(),
+        settings: files,
+        drop_ins: policies.map(|_| ()),
+        claude_json,
+        temps,
+        seen: Seen::look(paths.iter().map(PathBuf::as_path)),
+    }
+}
+
+/// Asks `git` whether it honours `GIT_CONFIG_COUNT` (`env::PROBE`), in folder `dir`, with nothing
+/// of the environment but the probe's.
+fn probe(git: &Path, dir: &Path) -> bool {
+    let mut cmd = std::process::Command::new(git);
+    cmd.env_clear().envs(env::probe_env()).env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").current_dir(dir);
+    cmd.args(["config", "--get", env::PROBE.0]);
+    crate::proc::run(&mut cmd, GIT_LIMIT).is_ok_and(|out| env::honours(&out.stdout))
+}
+
+/// Steps 3 to 8, in order: the temporary folders, the machine, the user's and managed settings,
+/// "Also readable", then the policy.
+pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String> {
+    let record = s.record.as_ref().ok_or("it has no clone yet")?;
+    // 3. The temporary folders.
+    let (temp_root, temp) = look.temp.clone()?;
+    look.shared.clone()?;
+    // 4. The machine: the CLI, the programs, the environment, git's pins and the drives.
+    cli(s.cli, look.version.as_deref())?;
+    let writable = Writable(&look.writable);
+    let programs = look.programs.clone()?;
+    let socat = look.socat.clone()?;
+    let inside = |p: &Path| look.writable.iter().any(|w| p.starts_with(w));
+    match &look.exe {
+        Some(exe) if !inside(exe) && !inside(&s.exe) => {}
+        Some(_) => {
+            return Err(format!(
+                "taskman itself ({}) is in a folder a sandboxed session can write",
+                crate::untrusted::path(&s.exe)
+            ));
+        }
+        None => return Err("taskman couldn't find its own program".into()),
+    }
+    let mut changes = Vec::new();
+    for (name, value) in &s.env {
+        let judged = env::judge(name, value, &look.seen, &writable).map_err(|why| {
+            format!("{why}; change it where taskman starts, or turn Sandbox off for this project")
+        })?;
+        if let Some(f) = judged {
+            changes.push((name.clone(), Some(f.value)));
+        }
+    }
+    if !look.probe {
+        return Err(format!(
+            "{} doesn't take settings from its environment (GIT_CONFIG_COUNT, git 2.31 or later), \
+             which keeps the CLI's own git from running the clone's programs: install a newer git",
+            crate::untrusted::path(&programs.git)
+        ));
+    }
+    changes.extend(env::git_pins(&s.env)?);
+    let drives = look.drives.clone()?;
+    // 5. The user's and managed settings, and the CLI's own file.
+    look.drop_ins.clone()?;
+    if let Some(why) = settings::refusal(&look.settings, &look.seen, &writable) {
+        return Err(why);
+    }
+    let clone = [record.path.as_path(), record.real.as_path()];
+    if let Some(why) = settings::claude_json_refusal(&s.claude_json, &look.claude_json, &clone) {
+        return Err(why);
+    }
+    // 6. "Also readable", judged in full.
+    let own = [&s.own[..], &look.temps[..]].concat();
+    let kept = readable::Kept {
+        home: &s.home,
+        own: &own,
+        repos: &[&[s.repo.clone()][..], &s.clones[..]].concat(),
+        drives: &drives,
+    };
+    let mut reads = Vec::new();
+    for text in &s.readable {
+        let path =
+            super::readable(text, &s.home, &s.repo).map_err(|e| format!("Also readable: {e}"))?;
+        reads.extend(readable::judge(&path, &look.seen, &kept)?);
+    }
+    // 7. The policy: the checkout's denial, the hosts and what's held.
+    let checkout = denial(&s.repo, &look.seen)?;
+    let hosts = (s.hosts.iter())
+        .map(|h| super::host(h).map_err(|e| format!("Also reachable: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let held = held(&s.accounts, &s.env, &look.settings);
+    // 8. What its hooks are told, on their command line, comes from these.
+    let shared = temp::shared(&s.write.places().env, uid(), &s.write.places().parent);
+    Ok(Policy {
+        folder: record.path.clone(),
+        record: record.id.clone(),
+        branch: record.branch.clone(),
+        checkout,
+        temp_root,
+        temp,
+        shared,
+        programs,
+        socat,
+        env: changes,
+        readable: reads,
+        hosts,
+        held,
+    })
+}
+
+/// Step 4's check of the CLI: Claude Code, at least `CLAUDE_FLOOR`, answering its version.
+fn cli(cli: Cli, version: Option<&str>) -> Result<(), String> {
+    if cli != Cli::Claude {
+        return Err(format!("sandboxed sessions run Claude Code, not {}", cli.label()));
+    }
+    let floor = crate::update::parse(CLAUDE_FLOOR);
+    match version.and_then(crate::update::parse) {
+        Some(v) if Some(v) >= floor => Ok(()),
+        Some(_) => Err(format!(
+            "Claude Code {} is older than {CLAUDE_FLOOR}, which sandboxed sessions need: update \
+             it (claude update)",
+            crate::untrusted::line(version.unwrap_or_default())
+        )),
+        None => Err("Claude Code didn't say its version, so taskman can't tell it holds a \
+                     sandboxed session in"
+            .into()),
+    }
+}
+
+/// The checkout's denial: the project's folder as written and where it leads, each one the
+/// sandbox's settings can hold (no pattern character).
+fn denial(repo: &Path, seen: &Seen) -> Result<Vec<PathBuf>, String> {
+    let mut out = vec![repo.to_path_buf()];
+    out.extend(seen.real(repo).filter(|r| *r != repo).map(Path::to_path_buf));
+    for p in &out {
+        let plain = p.to_str().is_some_and(|t| !t.contains(super::PATTERN));
+        if !plain {
+            return Err(format!(
+                "the project's folder, {}, has a character the sandbox's settings can't hold \
+                 (* ? [ ] {{ }} \\ or a line break), so it can't be hidden from the session: \
+                 move or rename it",
+                crate::untrusted::path(p)
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The words that mark an environment variable as a secret, in its name.
+const SECRET_WORDS: [&str; 6] = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "KEY"];
+
+/// The endings and whole names that mark one too: a personal access token, a connection string
+/// with its password in it. Not `AUTH`, which would take `GIT_AUTHOR_NAME`, and commits need it.
+const SECRET_ENDS: [&str; 5] = ["_PAT", "_DSN", "_PASS", "_PWD", "_JWT"];
+const SECRET_NAMES: [&str; 2] = ["DATABASE_URL", "REDIS_URL"];
+
+/// Whether variable `name` reads as a secret's.
+fn secret(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SECRET_WORDS.iter().any(|w| upper.contains(w))
+        || SECRET_ENDS.iter().any(|e| upper.ends_with(e))
+        || SECRET_NAMES.contains(&upper.as_str())
+}
+
+/// The variables a session's commands don't see: its tracker's account variables, and every
+/// variable named like a secret in the environment it inherits and in the settings' `env` blocks.
+/// Each a name the CLI's settings take, once, in order.
+fn held(
+    accounts: &[String],
+    env: &[(OsString, OsString)],
+    files: &[settings::File],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let inherited = env.iter().filter_map(|(k, _)| k.to_str()).filter(|k| secret(k));
+    let set = files.iter().flat_map(settings::env_names).filter(|k| secret(k));
+    for name in accounts.iter().cloned().chain(inherited.map(String::from)).chain(set) {
+        if crate::store::is_env_name(&name) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Variable `name` in `env`.
+fn var(env: &[(OsString, OsString)], name: &str) -> Option<OsString> {
+    env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+}
+
+fn uid() -> u32 {
+    // SAFETY: getuid reads no memory and can't fail.
+    unsafe { libc::getuid() }
+}
+
+#[cfg(test)]
+mod tests;

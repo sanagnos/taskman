@@ -5,7 +5,6 @@
 //! keep what they read back, such as their background commands' output. Those shared folders are
 //! made here before a sandboxed session starts, so they're there to be hidden from it and kept off
 //! its programs' paths (the write list).
-#![cfg_attr(not(test), expect(dead_code, reason = "the preflight is what uses it, next"))]
 
 use std::ffi::OsString;
 use std::io;
@@ -143,20 +142,23 @@ pub fn session(root: &Path, kept: Option<&str>, fresh: bool) -> Result<String, S
     Ok(made.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string())
 }
 
-/// Deletes session folder `name` in `root`, a root in `parent`, on a thread: what a session left
-/// there can take a while to delete. Only a folder of the user's shaped as `session` names one in
-/// a root shaped as `ready_root` makes one, so a record that somehow named another folder deletes
-/// nothing.
-pub fn discard(parent: PathBuf, root: PathBuf, name: String) -> std::thread::JoinHandle<()> {
+/// Deletes session folder `name` in each root noted in the state folder `state` (`noted_roots`),
+/// roots in `parent`, on a thread: what a session left there can take a while to delete, and the
+/// root it's in may have been replaced since it was made. Only a folder of the user's shaped as
+/// `session` names one in a root shaped as `ready_root` makes one, so a record that somehow named
+/// another folder deletes nothing.
+pub fn discard(state: PathBuf, parent: PathBuf, name: String) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let dir = root.join(&name);
         let me = uid();
-        // The root itself first, never followed: a link put at a cleared root's name would
-        // lead elsewhere.
-        let root_ours = root_shaped(&root, &parent, me) && private(&root, ROOT_MODE);
-        let theirs = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && m.uid() == me);
-        if hex(&name) && root_ours && theirs {
-            let _ = std::fs::remove_dir_all(&dir);
+        for root in noted_roots(&state) {
+            let dir = root.join(&name);
+            // The root itself first, never followed: a link put at a cleared root's name would
+            // lead elsewhere.
+            let root_ours = root_shaped(&root, &parent, me) && private(&root, ROOT_MODE);
+            let theirs = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && m.uid() == me);
+            if hex(&name) && root_ours && theirs {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     })
 }
@@ -389,13 +391,20 @@ mod tests {
         assert_ne!(session(&root, Some("../x"), false).unwrap(), "../x");
         std::fs::remove_dir(root.join(&first)).unwrap();
         assert_ne!(session(&root, Some(&first), false).unwrap(), first);
-        // Discarded, only a folder of the right shape goes.
-        discard(parent.clone(), root.clone(), fresh.clone()).join().unwrap();
+        // Discarded, only a folder of the right shape goes, from whichever noted root holds it.
+        discard(state.clone(), parent.clone(), fresh.clone()).join().unwrap();
         assert!(!root.join(&fresh).exists());
-        let other = parent.join("keep");
+        let other = root.join("keep");
         std::fs::create_dir(&other).unwrap();
-        discard(parent.clone(), parent.clone(), "keep".into()).join().unwrap();
+        discard(state.clone(), parent.clone(), "keep".into()).join().unwrap();
         assert!(other.exists());
+        let earlier = session(&root, None, true).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let now = ready_root(&state, &parent).unwrap();
+        assert_ne!(now, root, "the root wasn't replaced");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(ROOT_MODE)).unwrap();
+        discard(state.clone(), parent.clone(), earlier.clone()).join().unwrap();
+        assert!(!root.join(&earlier).exists(), "left in a replaced root");
         // A link at a root's name leads nowhere it would delete, a folder shaped as a root is
         // included: only the link itself is looked at.
         let elsewhere = parent.join("elsewhere");
@@ -404,7 +413,12 @@ mod tests {
         std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(ROOT_MODE)).unwrap();
         let planted = parent.join(format!("taskman-{}-{}", uid(), "f".repeat(NAME_HEX)));
         std::os::unix::fs::symlink(&elsewhere, &planted).unwrap();
-        discard(parent.clone(), planted, name.into()).join().unwrap();
+        let mut noted = std::fs::read(note(&state)).unwrap();
+        noted.extend(b"\n");
+        noted.extend(planted.as_os_str().as_bytes());
+        std::fs::write(note(&state), noted).unwrap();
+        assert!(noted_roots(&state).contains(&planted));
+        discard(state.clone(), parent.clone(), name.into()).join().unwrap();
         assert!(elsewhere.join(name).exists());
     }
 
