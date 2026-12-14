@@ -57,6 +57,8 @@ pub fn taskman(dir: &Path) -> Command {
     }
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
     let path =
         format!("{}:{}", stub_tools(dir).display(), std::env::var("PATH").unwrap_or_default());
     cmd.env("XDG_STATE_HOME", dir.join("state"))
@@ -71,6 +73,10 @@ pub fn taskman(dir: &Path) -> Command {
         .env("TASKMAN_TEST_TMUX_TMP", dir.join("tmp"))
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        // The temporary folders the sessions it starts share, which a sandboxed start makes a
+        // `claude-UID` folder in (`sandbox::temp::shared`): not the developer's own.
+        .env("TMPDIR", &tmp)
+        .env("CLAUDE_CODE_TMPDIR", &tmp)
         .env("PATH", path);
     cmd
 }

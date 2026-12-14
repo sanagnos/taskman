@@ -20,8 +20,50 @@ pub const FOLDER_LISTS: [&str; 4] = ["PATH", "LD_LIBRARY_PATH", "NODE_PATH", "GC
 /// change their setup without a word.
 pub const PRELOADS: [&str; 2] = ["LD_PRELOAD", "LD_AUDIT"];
 
-/// Node's own options, which can load a module into the CLI itself.
-pub const NODE_OPTIONS: &str = "NODE_OPTIONS";
+/// Single paths a program loads code or configuration from: OpenSSL's configuration (which can
+/// load engines into the CLI, git and curl), the file every non-interactive bash sources, and the
+/// folder git runs its helpers from. Judged as a preload's entry is, and a bare name too, which is
+/// relative.
+pub const LOADED_PATHS: [&str; 3] = ["OPENSSL_CONF", "BASH_ENV", "GIT_EXEC_PATH"];
+
+/// Options for the runtimes the CLI and its tools run on (Node; Bun, which the CLI is built with),
+/// which can load code into them in many ways (`--require`, `--import`, `--preload`,
+/// `--env-file`, `--openssl-config`, a config file). Only the options known to load nothing pass
+/// (`RUNTIME_FLAGS`): anything else refuses the start, naming it.
+pub const RUNTIME_OPTIONS: [&str; 2] = ["NODE_OPTIONS", "BUN_OPTIONS"];
+
+/// The options `RUNTIME_OPTIONS` may hold, each with whether it takes a value: limits, warnings,
+/// certificates from the system's stores, and network defaults.
+const RUNTIME_FLAGS: [(&str, bool); 28] = [
+    ("--max-old-space-size", true),
+    ("--max-semi-space-size", true),
+    ("--stack-trace-limit", true),
+    ("--max-http-header-size", true),
+    ("--no-warnings", false),
+    ("--no-deprecation", false),
+    ("--disable-warning", true),
+    ("--trace-warnings", false),
+    ("--trace-deprecation", false),
+    ("--throw-deprecation", false),
+    ("--pending-deprecation", false),
+    ("--trace-uncaught", false),
+    ("--enable-source-maps", false),
+    ("--unhandled-rejections", true),
+    ("--dns-result-order", true),
+    ("--use-openssl-ca", false),
+    ("--use-bundled-ca", false),
+    ("--use-system-ca", false),
+    ("--tls-min-v1.2", false),
+    ("--tls-min-v1.3", false),
+    ("--tls-max-v1.2", false),
+    ("--tls-max-v1.3", false),
+    ("--network-family-autoselection", false),
+    ("--no-network-family-autoselection", false),
+    ("--network-family-autoselection-attempt-timeout", true),
+    ("--title", true),
+    ("--smol", false),
+    ("--silent", false),
+];
 
 /// What the preflight saw of the folders the environment names: for each, where it leads, or
 /// None when it isn't there. Gathered once (`Seen::look`), off the UI thread.
@@ -85,11 +127,19 @@ pub fn named(env: &[(OsString, OsString)]) -> Vec<PathBuf> {
             out.extend(std::env::split_paths(value).filter(|p| p.is_absolute()));
         } else if PRELOADS.contains(&name) {
             out.extend(preload_entries(value).map(PathBuf::from).filter(|p| p.is_absolute()));
-        } else if name == NODE_OPTIONS {
-            out.extend(node_modules(value).map(PathBuf::from).filter(|p| p.is_absolute()));
+        } else if LOADED_PATHS.contains(&name) && Path::new(value).is_absolute() {
+            out.push(PathBuf::from(value));
         }
     }
     out
+}
+
+/// What's kept of a folder list that lost entries (`judge`), with the first entry it lost and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Filtered {
+    pub value: OsString,
+    pub dropped: PathBuf,
+    pub why: &'static str,
 }
 
 /// What the rules make of variable `name` set to `value`: Ok(None) to keep it as it is, Ok(Some)
@@ -100,18 +150,27 @@ pub fn judge(
     value: &OsStr,
     seen: &Seen,
     writable: &Writable,
-) -> Result<Option<OsString>, String> {
+) -> Result<Option<Filtered>, String> {
     let shown = crate::untrusted::line(&name.to_string_lossy()).to_string();
     let name = name.to_str().unwrap_or_default();
     if FOLDER_LISTS.contains(&name) {
         let all: Vec<PathBuf> = std::env::split_paths(value).collect();
-        let kept: Vec<&PathBuf> =
-            all.iter().filter(|e| unsafe_folder(e, seen, writable).is_none()).collect();
-        if kept.len() == all.len() {
+        let judged: Vec<(&PathBuf, Option<&'static str>)> =
+            all.iter().map(|e| (e, unsafe_folder(e, seen, writable))).collect();
+        let Some((dropped, why)) = judged.iter().find_map(|(e, why)| Some((*e, (*why)?))) else {
             return Ok(None);
+        };
+        let kept: Vec<&PathBuf> =
+            (judged.iter()).filter(|(_, why)| why.is_none()).map(|(e, _)| *e).collect();
+        // With no PATH, nothing would be found, and the start would fail later saying less.
+        if name == "PATH" && kept.is_empty() {
+            return Err(format!(
+                "PATH holds no folder a sandboxed session's programs can be found in: {}",
+                entry_why(dropped, why)
+            ));
         }
         let joined = std::env::join_paths(kept).map_err(|e| format!("{shown}: {e}"))?;
-        return Ok(Some(joined));
+        return Ok(Some(Filtered { value: joined, dropped: dropped.clone(), why }));
     }
     if PRELOADS.contains(&name) {
         for entry in preload_entries(value) {
@@ -126,22 +185,35 @@ pub fn judge(
         }
         return Ok(None);
     }
-    if name == NODE_OPTIONS {
-        for module in node_modules(value) {
-            // A bare name (`ts-node/register`) is looked up from the folder Node runs in, the
-            // session's own, as a relative one is.
-            let why = if module.as_bytes().first() == Some(&b'/') {
-                unsafe_folder(Path::new(module), seen, writable)
-            } else {
-                Some("not an absolute path, so looked up in the folder the command runs in")
-            };
-            if let Some(why) = why {
-                return Err(refusal(&shown, module, why));
-            }
+    if LOADED_PATHS.contains(&name) {
+        // Empty, it names nothing to load.
+        if !value.is_empty()
+            && let Some(why) = unsafe_folder(Path::new(value), seen, writable)
+        {
+            return Err(refusal(&shown, value, why));
         }
         return Ok(None);
     }
+    if RUNTIME_OPTIONS.contains(&name) {
+        return match runtime_refusal(value) {
+            Some(word) => Err(format!(
+                "{shown} has {word}, which taskman doesn't know to load nothing into the CLI: \
+                 take it out of {shown} to start sandboxed"
+            )),
+            None => Ok(None),
+        };
+    }
     Ok(None)
+}
+
+/// "PATH entry: why", for a message.
+pub fn entry_why(entry: &Path, why: &str) -> String {
+    let shown = if entry.as_os_str().is_empty() {
+        "an empty entry".to_string()
+    } else {
+        crate::untrusted::path(entry).to_string()
+    };
+    format!("{shown} is {why}")
 }
 
 /// Why a start is refused over `entry` of variable `name`.
@@ -163,41 +235,39 @@ fn preload_entries(value: &OsStr) -> impl Iterator<Item = &OsStr> {
         .map(OsStr::from_bytes)
 }
 
-/// The modules a `NODE_OPTIONS` value loads (`--require`, `-r`, `--import`, `--loader`,
-/// `--experimental-loader`, as `--flag=value` or `--flag value`), each as written. Split on
-/// spaces, as Node splits it; quotes are taken off a value Node would take them off.
-fn node_modules(value: &OsStr) -> impl Iterator<Item = &OsStr> {
-    const LOADS: [&str; 5] = ["--require", "-r", "--import", "--loader", "--experimental-loader"];
-    let words: Vec<&[u8]> =
-        value.as_bytes().split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty()).collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < words.len() {
-        let word = words[i];
-        if LOADS.iter().any(|f| word == f.as_bytes()) {
-            if let Some(next) = words.get(i + 1) {
-                out.push(unquoted(next));
-            }
-            i += 2;
-            continue;
-        }
-        let split = word.iter().position(|b| *b == b'=');
-        if let Some(at) = split
-            && LOADS.iter().any(|f| &word[..at] == f.as_bytes())
-        {
-            out.push(unquoted(&word[at + 1..]));
-        }
-        i += 1;
+/// The first part of a runtime's options value (`RUNTIME_OPTIONS`) that isn't an option of
+/// `RUNTIME_FLAGS` with a plain value, as it would be shown; None when every part is. A value with
+/// quotes or a backslash refuses whole: Node reads those inside a word too (`--req"uire"`), and
+/// taskman doesn't take them apart as it does. Node takes `_` for `-` in an option's name.
+fn runtime_refusal(value: &OsStr) -> Option<String> {
+    let shown = |w: &str| format!("\"{}\"", crate::untrusted::line(w));
+    let Some(text) = value.to_str() else { return Some("text that isn't UTF-8".into()) };
+    if text.contains(['"', '\'', '\\']) {
+        return Some("quotes or a backslash".into());
     }
-    out.into_iter().map(OsStr::from_bytes)
-}
-
-/// `w` without the quotes around it, if it has a pair.
-fn unquoted(w: &[u8]) -> &[u8] {
-    match (w.first(), w.last()) {
-        (Some(b'"'), Some(b'"')) | (Some(b'\''), Some(b'\'')) if w.len() >= 2 => &w[1..w.len() - 1],
-        _ => w,
+    let plain = |v: &str| {
+        !v.is_empty()
+            && !v.starts_with('-')
+            && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:,".contains(&b))
+    };
+    let mut words = text.split_ascii_whitespace();
+    while let Some(word) = words.next() {
+        let (flag, inline) = word.split_once('=').map_or((word, None), |(f, v)| (f, Some(v)));
+        let folded = flag.replace('_', "-");
+        let Some((_, takes)) = RUNTIME_FLAGS.iter().find(|(f, _)| *f == folded) else {
+            return Some(shown(word));
+        };
+        let value = match (takes, inline) {
+            (false, None) => continue,
+            (false, Some(_)) => return Some(shown(word)),
+            (true, Some(v)) => v,
+            (true, None) => words.next().unwrap_or_default(),
+        };
+        if !plain(value) {
+            return Some(shown(word));
+        }
     }
+    None
 }
 
 /// git's configuration that runs a program on a read-only command, pinned for the CLI's own git on
@@ -237,7 +307,7 @@ pub fn git_pins(env: &[(OsString, OsString)]) -> Result<Vec<(OsString, Option<Os
     let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v);
     let theirs = match get("GIT_CONFIG_COUNT") {
         None => 0,
-        Some(v) => v.to_str().and_then(|v| v.trim().parse::<usize>().ok()).ok_or_else(|| {
+        Some(v) => v.to_str().and_then(|v| v.parse::<usize>().ok()).ok_or_else(|| {
             let shown = crate::untrusted::line(&v.to_string_lossy()).to_string();
             format!("GIT_CONFIG_COUNT is {shown}, which isn't a number: git refuses it too")
         })?,
@@ -293,7 +363,7 @@ mod tests {
     fn judged(name: &str, value: &str) -> Result<Option<String>, String> {
         let (seen, w) = world();
         let got = judge(OsStr::new(name), OsStr::new(value), &seen, &Writable(&w))?;
-        Ok(got.map(|v| v.to_string_lossy().into_owned()))
+        Ok(got.map(|f| f.value.to_string_lossy().into_owned()))
     }
 
     #[test]
@@ -302,7 +372,35 @@ mod tests {
             assert_eq!(judged(name, "/usr/bin:/usr/lib"), Ok(None), "{name}");
             let mixed = "/usr/bin::./bin:bin:/clone/bin:/home/u/bin:/gone:/tmp/s/x:/usr/lib";
             assert_eq!(judged(name, mixed), Ok(Some("/usr/bin:/usr/lib".into())), "{name}");
-            assert_eq!(judged(name, ""), Ok(Some(String::new())), "{name}");
+            if name != "PATH" {
+                assert_eq!(judged(name, ""), Ok(Some(String::new())), "{name}");
+            }
+        }
+        // What's dropped first is said, with why.
+        let (seen, w) = world();
+        let got =
+            judge(OsStr::new("PATH"), OsStr::new("/usr/bin:./bin:/gone"), &seen, &Writable(&w));
+        let f = got.unwrap().unwrap();
+        assert_eq!(
+            (f.dropped, f.why),
+            (PathBuf::from("./bin"), "relative, so in the folder the command runs in")
+        );
+        // A PATH left with nothing refuses, saying why.
+        for bad in ["", "./bin", "/clone/bin:/gone"] {
+            let why = judged("PATH", bad).unwrap_err();
+            assert!(why.starts_with("PATH holds no folder"), "{why}");
+        }
+    }
+
+    #[test]
+    fn loaded_paths_refuse_what_isnt_an_absolute_path_outside_the_write_list() {
+        for name in LOADED_PATHS {
+            assert_eq!(judged(name, "/opt/lib/x.so"), Ok(None), "{name}");
+            assert_eq!(judged(name, ""), Ok(None), "{name}");
+            for bad in ["x.cnf", "./x", "/clone/lib.so", "/gone", "/home/u/bin"] {
+                let why = judged(name, bad).unwrap_err();
+                assert!(why.starts_with(&format!("{name} names {bad}")), "{why}");
+            }
         }
     }
 
@@ -323,18 +421,31 @@ mod tests {
     }
 
     #[test]
-    fn node_options_refuse_a_module_that_isnt_absolute_and_outside() {
-        assert_eq!(judged(NODE_OPTIONS, "--max-old-space-size=4096"), Ok(None));
-        assert_eq!(judged(NODE_OPTIONS, "--require /opt/lib/x.so"), Ok(None));
-        for bad in [
-            "--require ./hook.js",
-            "-r hook.js",
-            "--require=ts-node/register",
-            "--import \"./x.mjs\"",
-            "--loader=/clone/lib.so",
-            "--experimental-loader /gone",
-        ] {
-            assert!(judged(NODE_OPTIONS, bad).is_err(), "{bad}");
+    fn runtime_options_pass_only_options_known_to_load_nothing() {
+        for name in RUNTIME_OPTIONS {
+            for good in [
+                "",
+                "--max-old-space-size=4096",
+                "  --max_old_space_size 8192\t--no-warnings ",
+                "--disable-warning=ExperimentalWarning --dns-result-order ipv4first",
+                "--use-system-ca --title claude",
+            ] {
+                assert_eq!(judged(name, good), Ok(None), "{name}: {good}");
+            }
+            for (bad, word) in [
+                ("--require /opt/lib/x.js", "\"--require\""),
+                ("--max-old-space-size=4096 -r x", "\"-r\""),
+                ("--env-file=.env", "\"--env-file=.env\""),
+                ("--max-old-space-size", "\"--max-old-space-size\""),
+                ("--no-warnings=1", "\"--no-warnings=1\""),
+                ("--title -r", "\"--title\""),
+                ("--title=a/b", "\"--title=a/b\""),
+                ("\"--require=./x.js\"", "quotes or a backslash"),
+                ("--req'uire'=./x", "quotes or a backslash"),
+            ] {
+                let why = judged(name, bad).unwrap_err();
+                assert!(why.starts_with(&format!("{name} has {word}, ")), "{why}");
+            }
         }
     }
 
@@ -344,13 +455,15 @@ mod tests {
             ("PATH", "/usr/bin:bin:/clone/bin"),
             ("LD_PRELOAD", "/opt/lib/x.so libc.so"),
             ("NODE_OPTIONS", "-r /opt/a.js --require b.js"),
+            ("OPENSSL_CONF", "/etc/ssl/x.cnf"),
+            ("BASH_ENV", "relative"),
             ("HOME", "/home/u"),
         ]
         .iter()
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
         let named: Vec<String> = named(&env).iter().map(|p| p.display().to_string()).collect();
-        assert_eq!(named, ["/usr/bin", "/clone/bin", "/opt/lib/x.so", "/opt/a.js"]);
+        assert_eq!(named, ["/usr/bin", "/clone/bin", "/opt/lib/x.so", "/etc/ssl/x.cnf"]);
     }
 
     #[test]
@@ -371,6 +484,8 @@ mod tests {
         assert_eq!(set(&pins, "GIT_CONFIG_VALUE_8"), Some(Some("cat".into())));
         assert_eq!(set(&pins, "GIT_CONFIG_KEY_1"), None, "theirs are left as they are");
         assert!(git_pins(&env(&[("GIT_CONFIG_COUNT", "two")])).is_err());
+        // git refuses what isn't the number alone, so taskman doesn't make it one.
+        assert!(git_pins(&env(&[("GIT_CONFIG_COUNT", "2 ")])).is_err());
         for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_3", "GIT_CONFIG_PARAMETERS"] {
             assert!(overrides_pins(name), "{name}");
         }
@@ -405,6 +520,17 @@ mod tests {
         assert!(honours(&out.stdout));
     }
 
+    /// Options that load nothing, for the property below.
+    fn safe() -> impl Strategy<Value = &'static str> {
+        prop_oneof![
+            Just("--no-warnings"),
+            Just("--max-old-space-size=4096"),
+            Just("--max_semi_space_size 64"),
+            Just("--use-system-ca"),
+            Just("--smol"),
+        ]
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -422,13 +548,42 @@ mod tests {
         ) {
             let value = entries.join(":");
             let (seen, w) = world();
+            let safe = |e: &str| e == "/usr/bin" || e == "/usr/lib";
             let kept = match judge(OsStr::new("PATH"), OsStr::new(&value), &seen, &Writable(&w)) {
                 Ok(None) => value.clone(),
-                Ok(Some(v)) => v.to_string_lossy().into_owned(),
-                Err(e) => return Err(TestCaseError::fail(e)),
+                Ok(Some(f)) => f.value.to_string_lossy().into_owned(),
+                // Refused only when nothing would be left.
+                Err(e) => {
+                    prop_assert!(!entries.iter().any(|e| safe(e)), "{e}");
+                    return Ok(());
+                }
             };
             for e in std::env::split_paths(&kept).filter(|_| !kept.is_empty()) {
-                prop_assert!(e == Path::new("/usr/bin") || e == Path::new("/usr/lib"), "{kept}");
+                prop_assert!(safe(&e.to_string_lossy()), "{kept}");
+            }
+        }
+
+        /// A word that loads code refuses the start wherever it is among options that don't,
+        /// however Node would spell it.
+        #[test]
+        fn a_loading_option_refuses_wherever_it_is(
+            before in proptest::collection::vec(safe(), 0..4),
+            after in proptest::collection::vec(safe(), 0..4),
+            loading in prop_oneof![
+                Just("--require ./x.js"), Just("-r x"), Just("--import=data:,x"),
+                Just("--loader=/opt/x.mjs"), Just("--experimental_loader ./x.mjs"),
+                Just("--experimental-loader=x"), Just("--env-file=.env"),
+                Just("--env-file-if-exists=.env"), Just("--openssl-config=./o.cnf"),
+                Just("--experimental-config-file=c.json"),
+                Just("--experimental-default-config-file"), Just("--snapshot-blob s.blob"),
+                Just("--inspect"), Just("--inspect-brk=0"), Just("--preload ./x.ts"),
+                Just("--config=./bunfig.toml"), Just("\"--require=./x.js\""),
+                Just("--req\"uire\"=./x"), Just("--require=\\x"),
+            ],
+        ) {
+            let value = before.iter().chain([&loading]).chain(&after).copied().collect::<Vec<_>>();
+            for name in RUNTIME_OPTIONS {
+                prop_assert!(judged(name, &value.join(" ")).is_err(), "{}", value.join(" "));
             }
         }
     }

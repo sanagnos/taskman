@@ -583,7 +583,10 @@ fn the_sandbox_row_shows_with_git_and_a_tracker() {
     choose(&mut app, "Sandbox", "On");
     let rows = shown(&app);
     assert!(rows.contains(&"Also readable") && rows.contains(&"Also reachable"), "{rows:?}");
-    assert!(hint_of(&app, "Sandbox").contains("hooks, plugins and MCP servers run outside it"));
+    assert!(
+        hint_of(&app, "Sandbox")
+            .contains("helper commands (apiKeyHelper and the like) run outside")
+    );
     // No tracker: agents only, which don't run sandboxed.
     app.open_settings(crate::app::SettingsItem::Project(1), true);
     assert!(!shown(&app).contains(&"Sandbox"));

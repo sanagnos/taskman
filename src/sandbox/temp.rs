@@ -35,27 +35,54 @@ pub fn parent() -> PathBuf {
     }
 }
 
-/// How many hex digits name the root and each session's folder: 64 bits each, too many to guess
-/// (the root can't be listed), and short, as the sandbox makes its proxy's unix sockets in the
-/// session's folder, and a socket's path is limited to about a hundred bytes. Claude Code
-/// 2.1.346's sandbox started with the folder's path 74 characters long and failed at 83.
+/// How many hex digits name the root and each session's folder: 64 bits each, too many to guess,
+/// and short, as the sandbox makes its proxy's unix sockets in the session's folder, and a
+/// socket's path is limited to about a hundred bytes (`SESSION_PATH_MAX`). The root can't be
+/// listed, though its name can be learned (a jail's command line shows its binds to anyone who
+/// can read `/proc`), which is why nothing here takes a root by its name alone.
 const NAME_HEX: usize = 16;
 
-/// The longest a session's folder's path may be, with the longest uid: see `NAME_HEX`.
-pub const PATH_MAX: usize = 64;
+/// The longest a session's folder's path may be. Claude Code 2.1.346's sandbox started with the
+/// session's `TMPDIR` (as taskman sets it) 74 characters long, and failed at 83 saying it couldn't
+/// create its bridge sockets (the old branch's runs, in its design notes). With `/tmp` and the
+/// longest uid the path is 57 (a unit test keeps it so), which leaves room for what the CLI adds
+/// under it; a longer one, possible only through tests' own parent folder, refuses the start.
+pub const SESSION_PATH_MAX: usize = 64;
 
-/// Where the root is recorded in taskman's state, so the TUI and `taskman resume` use the same
-/// one; the lock beside it keeps them from each making one.
+/// Why a session's folder in `root` would be too long a path for the sandbox's sockets.
+fn too_long(root: &Path) -> Option<String> {
+    let length = root.as_os_str().len() + 1 + NAME_HEX;
+    (length > SESSION_PATH_MAX).then(|| {
+        format!(
+            "a temporary folder in {} would be {length} characters long, and the sandbox's \
+             sockets need it {SESSION_PATH_MAX} at most",
+            crate::untrusted::path(root)
+        )
+    })
+}
+
+/// Where the roots are recorded in taskman's state, so the TUI and `taskman resume` use the same
+/// one: the one in use on the first line, then any it replaced while they're still there, which
+/// stay on the write list (`noted_roots`) for the sessions still in them. The lock beside it keeps
+/// two processes from each making one.
 fn note(state: &Path) -> PathBuf {
     state.join("sandbox-tmp.root")
+}
+
+/// The absolute paths `note` records, each as written, whether or not it checks out.
+pub fn noted_roots(state: &Path) -> Vec<PathBuf> {
+    let text = std::fs::read(note(state)).unwrap_or_default();
+    (text.split(|b| *b == b'\n'))
+        .map(|l| PathBuf::from(std::ffi::OsStr::from_bytes(l.trim_ascii())))
+        .filter(|p| p.is_absolute())
+        .collect()
 }
 
 /// The root recorded in state folder `state` for parent `parent`, while it still checks out: in
 /// `parent`, shaped as `ready_root` names one (`root_shaped`), and the user's alone with
 /// `ROOT_MODE`.
 pub fn noted_root(state: &Path, parent: &Path) -> Option<PathBuf> {
-    let text = std::fs::read(note(state)).ok()?;
-    let root = PathBuf::from(std::ffi::OsStr::from_bytes(text.trim_ascii()));
+    let root = noted_roots(state).into_iter().next()?;
     let ours = root_shaped(&root, parent, uid()) && private(&root, ROOT_MODE);
     ours.then_some(root)
 }
@@ -75,7 +102,14 @@ pub fn ready_root(state: &Path, parent: &Path) -> Result<PathBuf, String> {
     let shown = crate::untrusted::path(parent);
     std::fs::create_dir_all(parent).map_err(|e| format!("couldn't make {shown}: {e}"))?;
     let root = new_private(parent, &format!("taskman-{}-", uid()), ROOT_MODE)?;
-    crate::store::write_atomic(&note(state), root.as_os_str().as_bytes())
+    // The roots it replaces stay noted while they're there, for the sessions still in them.
+    let earlier = noted_roots(state).into_iter().filter(|r| std::fs::symlink_metadata(r).is_ok());
+    let mut text = root.as_os_str().as_bytes().to_vec();
+    for r in earlier {
+        text.push(b'\n');
+        text.extend(r.as_os_str().as_bytes());
+    }
+    crate::store::write_atomic(&note(state), &text)
         .map_err(|e| format!("couldn't note its temporary folders in taskman's state: {e}"))?;
     Ok(root)
 }
@@ -86,6 +120,12 @@ pub fn ready_root(state: &Path, parent: &Path) -> Result<PathBuf, String> {
 /// folder of a session running elsewhere; the caller saves the name on the record and discards
 /// the one it replaces (`discard`). Err says why there's none, and the session doesn't start.
 pub fn session(root: &Path, kept: Option<&str>, fresh: bool) -> Result<String, String> {
+    // A unit test's root is in its scratch folder, a long path: `too_long` has its own test.
+    if !cfg!(test)
+        && let Some(why) = too_long(root)
+    {
+        return Err(why);
+    }
     if !fresh && let Some(name) = kept.filter(|n| hex(n)) {
         let dir = root.join(name);
         if private(&dir, SESSION_MODE) {
@@ -104,8 +144,11 @@ pub fn discard(parent: PathBuf, root: PathBuf, name: String) -> std::thread::Joi
     std::thread::spawn(move || {
         let dir = root.join(&name);
         let me = uid();
+        // The root itself first, never followed: a link put at a cleared root's name would
+        // lead elsewhere.
+        let root_ours = root_shaped(&root, &parent, me) && private(&root, ROOT_MODE);
         let theirs = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && m.uid() == me);
-        if hex(&name) && root_shaped(&root, &parent, me) && theirs {
+        if hex(&name) && root_ours && theirs {
             let _ = std::fs::remove_dir_all(&dir);
         }
     })
@@ -155,11 +198,12 @@ impl Places {
         Places { state: crate::store::state_dir(), parent: parent(), env: tui_env() }
     }
 
-    /// The temporary folders a sandboxed session can write: the root recorded, if any, which
-    /// holds every session's own, and the shared folders (`shared`).
+    /// The temporary folders a sandboxed session can write: every root recorded (`noted_roots`),
+    /// whether or not it still checks out, as the list fails wide, and the shared folders
+    /// (`shared`).
     pub fn folders(&self) -> Vec<PathBuf> {
-        let root = noted_root(&self.state, &self.parent);
-        root.into_iter().chain(shared(&self.env, uid(), &self.parent)).collect()
+        let roots = noted_roots(&self.state);
+        roots.into_iter().chain(shared(&self.env, uid(), &self.parent)).collect()
     }
 }
 
@@ -294,11 +338,20 @@ mod tests {
         assert_eq!(mode, 0o300, "only makes folders and enters them, never lists");
         assert_eq!(ready_root(&state, &parent).unwrap(), root, "the one recorded is taken");
         assert_eq!(noted_root(&state, &parent), Some(root.clone()));
-        // Opened up, it's no longer the user's alone, and a new one replaces it.
+        // Opened up, it's no longer the user's alone, and a new one replaces it; the one it
+        // replaced stays noted while it's there, for the sessions still in it.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(noted_root(&state, &parent), None);
         let again = ready_root(&state, &parent).unwrap();
         assert_ne!(again, root);
+        assert_eq!(noted_roots(&state), [again.clone(), root.clone()]);
+        let places = Places { state: state.clone(), parent: parent.clone(), env: Vec::new() };
+        let folders = places.folders();
+        assert!(folders.contains(&root) && folders.contains(&again), "{folders:?}");
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::set_permissions(&again, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let third = ready_root(&state, &parent).unwrap();
+        assert_eq!(noted_roots(&state), [third, again], "a root that's gone is let go of");
         // A note naming another folder isn't taken, though it's the user's alone.
         let elsewhere = parent.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
@@ -330,12 +383,24 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         discard(parent.clone(), parent.clone(), "keep".into()).join().unwrap();
         assert!(other.exists());
+        // A link at a root's name leads nowhere it would delete.
+        let elsewhere = parent.join("elsewhere");
+        let name = "0123456789abcdef";
+        std::fs::create_dir_all(elsewhere.join(name)).unwrap();
+        let planted = parent.join(format!("taskman-{}-{}", uid(), "f".repeat(NAME_HEX)));
+        std::os::unix::fs::symlink(&elsewhere, &planted).unwrap();
+        discard(parent.clone(), planted, name.into()).join().unwrap();
+        assert!(elsewhere.join(name).exists());
     }
 
     #[test]
     fn a_session_folders_path_stays_short_enough_for_the_sandboxs_sockets() {
-        let longest = format!("/tmp/taskman-{}-{}/{}", u32::MAX, "f".repeat(16), "f".repeat(16));
-        assert!(longest.len() <= PATH_MAX, "{} > {PATH_MAX}", longest.len());
+        let root = format!("/tmp/taskman-{}-{}", u32::MAX, "f".repeat(NAME_HEX));
+        assert_eq!(too_long(Path::new(&root)), None);
+        assert_eq!(root.len() + 1 + NAME_HEX, 57);
+        let long = format!("/tmp/a-longer-parent-folder/taskman-{}-{}", u32::MAX, "f".repeat(16));
+        let why = too_long(Path::new(&long)).unwrap();
+        assert!(why.contains("would be 80 characters long"), "{why}");
     }
 
     #[test]

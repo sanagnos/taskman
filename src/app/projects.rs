@@ -350,7 +350,8 @@ fn sandbox_hint(on: bool) -> &'static str {
     if on {
         "each ticket's session works in a clone of its own, in Claude Code's sandbox; its commands \
          write only there and reach only the hosts below. Agents don't start. Your own hooks, \
-         plugins and MCP servers run outside it, in the clone, and can read and run its files"
+         plugins, MCP servers and helper commands (apiKeyHelper and the like) run outside it, in \
+         the clone, and can read and run its files"
     } else {
         "sessions do what your Claude settings allow · On: each ticket's session works in a clone \
          of its own, in Claude Code's sandbox"

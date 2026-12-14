@@ -27,9 +27,14 @@ impl WriteList {
         WriteList { clones, temp: temp::Places::here() }
     }
 
-    /// Its folders, each as written.
+    /// Its folders, each as written and, for the temporary folders, also where it leads, as a
+    /// clone's record holds both forms of its own (`env::Writable` compares both).
     pub fn look(&self) -> Vec<PathBuf> {
-        self.clones.iter().cloned().chain(self.temp.folders()).collect()
+        let temp = self.temp.folders().into_iter().flat_map(|t| {
+            let real = std::fs::canonicalize(&t).ok().filter(|r| *r != t);
+            std::iter::once(t).chain(real)
+        });
+        self.clones.iter().cloned().chain(temp).collect()
     }
 }
 
@@ -47,15 +52,15 @@ pub fn entries(text: &str) -> Vec<String> {
 /// anthropic-experimental/sandbox-runtime's domain-pattern.ts and resolved-address-guard.ts (commit
 /// 0bbebed, 2026-11-12). No wildcard: `*.example.com` would let a session reach any host of the
 /// domain's, one its owner never meant (which the public suffix list would be needed to bound).
-/// Never this machine's names (any with a label `localhost`, or `localhost` and digits) or
-/// addresses (loopback, unspecified, which reaches it too), nor a cloud's metadata service's
-/// (link-local addresses, `169.254.169.254`, and the others `refused` lists), which answers with
-/// the machine's credentials; nor those carried in an IPv6 address (mapped, IPv4-compatible,
-/// IPv4-translated, NAT64's well-known prefix, 6to4). A private network's are taken, for a git
-/// server of its own. Best effort, and closed: what a name resolves to is the resolver's, which
-/// taskman doesn't judge (Claude Code's proxy refuses a listed name that resolves to this machine
-/// or a metadata service), and an address carried another way (Teredo, a network's own NAT64
-/// prefix) is taken.
+/// Never this machine's names (any with a label `localhost`, `localhost` and digits,
+/// `ip6-localhost` or `ip6-loopback`) or addresses (loopback, unspecified, which reaches it too),
+/// nor a cloud's metadata service's (link-local addresses, `169.254.169.254`, and the others
+/// `refused` lists), which answers with the machine's credentials; nor those carried in an IPv6
+/// address (mapped, IPv4-compatible, IPv4-translated, NAT64's well-known prefix, 6to4). A private
+/// network's are taken, for a git server of its own. Best effort, and closed: what a name resolves
+/// to is the resolver's, which taskman doesn't judge (Claude Code's proxy refuses a listed name
+/// that resolves to this machine or a metadata service), and an address carried another way
+/// (Teredo, a network's own NAT64 prefix) is taken.
 pub fn host(text: &str) -> Result<String, String> {
     use std::net::IpAddr;
     let text = text.trim().to_ascii_lowercase();
@@ -135,6 +140,9 @@ fn named(text: &str, name: &str, shown: &str) -> Result<String, String> {
     // `localhost4.localdomain4` and `localhost6.localdomain6` too, as some systems name it.
     let local = |l: &str| {
         l.strip_prefix("localhost").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            // Debian's names for IPv6's loopback, in its default /etc/hosts.
+            || l == "ip6-localhost"
+            || l == "ip6-loopback"
     };
     if name.split('.').any(local) || METADATA.contains(&name) {
         return Err(format!(
@@ -434,6 +442,9 @@ pub(crate) mod tests {
             "localhost.example.com",
             "localhost4.localdomain4",
             "localhost6.localdomain6",
+            "ip6-localhost",
+            "ip6-loopback",
+            "ip6-localhost.example.com",
             "fd00:ec2::23",
             "[fd20:ce::254]:80",
             "168.63.129.16",
@@ -530,6 +541,8 @@ pub(crate) mod tests {
                 let labels = h.split(['.', ':']);
                 let local = |l: &str| {
                     l.strip_prefix("localhost").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                        || l == "ip6-localhost"
+                        || l == "ip6-loopback"
                 };
                 prop_assert!(!labels.into_iter().any(local), "{h}");
             }
@@ -629,6 +642,28 @@ pub(crate) mod tests {
         // Once made, the root is on it too, whatever the list was taken before.
         let root = temp::ready_root(&crate::store::state_dir(), &parent).unwrap();
         assert!(list.look().contains(&root), "{:?}", list.look());
+    }
+
+    #[test]
+    fn the_write_list_holds_a_temporary_folder_where_it_leads_too() {
+        let dir = crate::store::scratch::dir().join("write-list-linked");
+        let _ = std::fs::remove_dir_all(&dir);
+        // SAFETY: getuid reads no memory and can't fail.
+        let uid = unsafe { libc::getuid() };
+        let (data, linked) = (dir.join("data/tmp"), dir.join("home-tmp"));
+        std::fs::create_dir_all(data.join(format!("claude-{uid}"))).unwrap();
+        std::os::unix::fs::symlink(&data, &linked).unwrap();
+        let temp = temp::Places {
+            state: dir.join("state"),
+            parent: dir.join("parent"),
+            env: vec![("TMPDIR".into(), linked.clone().into())],
+        };
+        let list = WriteList { clones: Vec::new(), temp };
+        let folders = list.look();
+        let shared = format!("claude-{uid}");
+        assert!(folders.contains(&linked.join(&shared)), "{folders:?}");
+        let real = std::fs::canonicalize(data.join(&shared)).unwrap();
+        assert!(folders.contains(&real), "{folders:?}");
     }
 
     #[test]
