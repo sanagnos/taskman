@@ -17,17 +17,21 @@ pub fn entries(text: &str) -> Vec<String> {
 
 /// A host a sandboxed session may reach ("Also reachable"), as Claude Code's sandbox takes one in
 /// `sandbox.network.allowedDomains`: an exact name or address, lowercased, with a port if one is
-/// given (which keeps it to that port; with none, every port), an IPv6 address in brackets. As
-/// Claude Code's settings reference says of `allowedDomains`
-/// (code.claude.com/docs/en/settings-reference, read 2026-12-14) and sandbox-runtime's
-/// domain-pattern.ts and resolved-address-guard.ts do (commit 0bbebed, 2026-11-12); the real runs
-/// check it (R6). No wildcard: `*.example.com` would let a session reach any host of the domain's,
-/// one its owner never meant (which the public suffix list would be needed to bound). Never this
-/// machine's names (any with a `localhost` label) or addresses (loopback, unspecified, which
-/// reaches it too, the IPv4-compatible and NAT64 forms of those), nor a cloud's metadata service's
-/// (link-local addresses, `169.254.169.254`, and the others `refused` lists), which answers with
-/// the machine's credentials. A private network's are taken, for a git server of its own. What a
-/// name resolves to is the resolver's, which taskman doesn't judge.
+/// given (which keeps it to that port; with none, every port), an IPv6 address in brackets. Claude
+/// Code's settings reference says so of `allowedDomains`
+/// (code.claude.com/docs/en/settings-reference, read 2026-12-14), as do
+/// anthropic-experimental/sandbox-runtime's domain-pattern.ts and resolved-address-guard.ts (commit
+/// 0bbebed, 2026-11-12); it's to be seen working before release. No wildcard: `*.example.com` would
+/// let a session reach any host of the domain's, one its owner never meant (which the public suffix
+/// list would be needed to bound). Never this machine's names (any with a label starting
+/// `localhost`) or addresses (loopback, unspecified, which reaches it too), nor a cloud's metadata
+/// service's (link-local addresses, `169.254.169.254`, and the others `refused` lists), which
+/// answers with the machine's credentials; nor those carried in an IPv6 address (mapped,
+/// IPv4-compatible, IPv4-translated, NAT64's well-known prefix, 6to4). A private network's are
+/// taken, for a git server of its own. Best effort, and closed: what a name resolves to is the
+/// resolver's, which taskman doesn't judge (Claude Code's proxy refuses a listed name that resolves
+/// to this machine or a metadata service), and an address carried another way (Teredo, a network's
+/// own NAT64 prefix) is taken.
 pub fn host(text: &str) -> Result<String, String> {
     use std::net::IpAddr;
     let text = text.trim().to_ascii_lowercase();
@@ -92,6 +96,11 @@ fn named(text: &str, name: &str, shown: &str) -> Result<String, String> {
     };
     // A name ends in a word: what ends in a number is an address in a form a resolver may still
     // read (`127.1`, `0x7f.0.0.1`, `2130706433`), and a trailing dot leaves an empty label.
+    if let Some(bare) = name.strip_suffix('.')
+        && bare.rsplit('.').next().is_some_and(|l| l.starts_with(|c: char| c.is_ascii_alphabetic()))
+    {
+        return Err(format!("{shown}: leave out the trailing dot"));
+    }
     let last = name.rsplit('.').next().unwrap_or_default();
     if name.is_empty()
         || name.len() > 253
@@ -100,9 +109,11 @@ fn named(text: &str, name: &str, shown: &str) -> Result<String, String> {
     {
         return Err(format!("{shown} isn't a host name, like example.com or example.com:8080"));
     }
-    if name.split('.').any(|l| l == "localhost") || METADATA.contains(&name) {
+    // `localhost4.localdomain4` and `localhost6.localdomain6` too, as some systems name it.
+    if name.split('.').any(|l| l.starts_with("localhost")) || METADATA.contains(&name) {
         return Err(format!(
-            "{shown}: taskman doesn't allow this machine's names or the cloud's metadata services'"
+            "{shown}: taskman doesn't allow this machine's names or the cloud's metadata service \
+             names"
         ));
     }
     if !name.contains('.') {
@@ -125,22 +136,33 @@ fn refused(address: std::net::IpAddr) -> bool {
                 || v4.is_broadcast()
                 // Link-local, where most clouds' metadata service answers.
                 || v4.is_link_local()
-                // Alibaba Cloud's metadata service.
+                // Alibaba Cloud's metadata service, and Azure's WireServer.
                 || v4 == Ipv4Addr::new(100, 100, 100, 200)
+                || v4 == Ipv4Addr::new(168, 63, 129, 16)
         }
         IpAddr::V6(v6) => {
             let s = v6.segments();
-            let embedded = Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
-            // AWS's metadata service, over IPv6.
-            let aws = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+            let carried = |hi: u16, lo: u16| {
+                refused(IpAddr::V4(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo))))
+            };
+            // AWS's metadata service and EKS's Pod Identity Agent, over IPv6, and Google Cloud's
+            // metadata service on an IPv6-only machine.
+            let services = [
+                Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254),
+                Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23),
+                Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),
+            ];
             v6.is_loopback()
                 || v6.is_unspecified()
                 || (s[0] & 0xffc0) == 0xfe80
-                || v6 == aws
+                || services.contains(&v6)
                 // IPv4-compatible (deprecated; `::` and `::1` among them).
                 || s[..6] == [0; 6]
-                // NAT64, carrying an IPv4 address that's refused.
-                || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && refused(IpAddr::V4(embedded)))
+                // Carrying an IPv4 address that's refused: IPv4-translated, NAT64's well-known
+                // prefix, and 6to4.
+                || (s[..6] == [0, 0, 0, 0, 0xffff, 0] && carried(s[6], s[7]))
+                || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && carried(s[6], s[7]))
+                || (s[0] == 0x2002 && carried(s[1], s[2]))
         }
     }
 }
@@ -382,6 +404,13 @@ pub(crate) mod tests {
             "64:ff9b::a9fe:a9fe",
             "localhost.localdomain",
             "localhost.example.com",
+            "localhost4.localdomain4",
+            "localhost6.localdomain6",
+            "fd00:ec2::23",
+            "[fd20:ce::254]:80",
+            "168.63.129.16",
+            "::ffff:0:127.0.0.1",
+            "2002:a9fe:a9fe::",
             "[example.com]",
             "[example.com]:443",
             "example.com.",
@@ -397,6 +426,8 @@ pub(crate) mod tests {
         ] {
             assert!(super::host(typed).is_err(), "{typed}");
         }
+        let dot = super::host("git.example.com.").unwrap_err();
+        assert!(dot.ends_with("leave out the trailing dot"), "{dot}");
         assert_eq!(entries(" a.com, ,b.com,"), ["a.com", "b.com"]);
     }
 
@@ -436,6 +467,7 @@ pub(crate) mod tests {
                 "[a-zA-Z0-9.:*/ \\[\\]-]{0,24}",
                 "(127|169|0|10|255)\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}(:[0-9]{1,5})?",
                 "\\[?(::|fe80|fd00|::ffff)(:[0-9a-f]{0,4}){0,3}(\\]:[0-9]{1,3})?",
+                "(localhost|[a-z]{1,5})(\\.(localhost[0-9]?|[a-z]{1,5})){1,3}(:[0-9]{1,4})?",
             ]
         ) {
             if let Ok(h) = super::host(&text) {
@@ -465,14 +497,15 @@ pub(crate) mod tests {
                     }
                 }
                 let labels = h.split(['.', ':']);
-                prop_assert!(!labels.into_iter().any(|l| l == "localhost"), "{h}");
+                prop_assert!(!labels.into_iter().any(|l| l.starts_with("localhost")), "{h}");
             }
         }
 
         /// This machine's and the metadata services' addresses are refused however they're
-        /// written: as an address, mapped into IPv6, IPv4-compatible or NAT64, in brackets, with a
-        /// port, in capitals, and in the forms `inet_aton` reads (one number, hex, octal, fewer
-        /// parts), with a trailing dot. The list is written out here, apart from `host`'s.
+        /// written: as an address, carried in IPv6 (mapped, IPv4-compatible, IPv4-translated,
+        /// NAT64, 6to4), in brackets, with a port, in capitals, padded with spaces, and in the
+        /// forms `inet_aton` reads (one number, hex, octal, fewer parts), with a trailing dot. The
+        /// list is written out here, apart from `host`'s.
         #[test]
         fn this_machines_and_metadata_addresses_are_refused_however_written(
             v4 in prop_oneof![
@@ -482,6 +515,7 @@ pub(crate) mod tests {
                 Just([169, 254, 169, 254]),
                 Just([255, 255, 255, 255]),
                 Just([100, 100, 100, 200]),
+                Just([168, 63, 129, 16]),
             ],
             v6 in prop_oneof![
                 Just("::1".to_string()),
@@ -489,10 +523,12 @@ pub(crate) mod tests {
                 Just("0:0:0:0:0:0:0:1".to_string()),
                 Just("fd00:ec2::254".to_string()),
                 Just("fd00:0ec2:0000:0000:0000:0000:0000:0254".to_string()),
+                Just("fd00:ec2::23".to_string()),
+                Just("fd20:ce::254".to_string()),
                 (0xfe80u16..=0xfebf, any::<u16>()).prop_map(|(a, b)| format!("{a:x}::{b:x}")),
             ],
             port in 1u16..,
-            spelling in 0usize..18,
+            spelling in 0usize..24,
         ) {
             let [a, b, c, d] = v4;
             let n = u32::from_be_bytes(v4);
@@ -515,6 +551,12 @@ pub(crate) mod tests {
                 14 => v6.clone(),
                 15 => format!("[{}]", v6.to_uppercase()),
                 16 => format!("[{v6}]:{port}"),
+                17 => format!("::ffff:0:{a}.{b}.{c}.{d}"),
+                18 => format!("[2002:{hi:x}:{lo:x}::1]:{port}"),
+                19 => format!("64:ff9b::{a}.{b}.{c}.{d}"),
+                20 => format!(" \t{a}.{b}.{c}.{d} "),
+                21 => format!("0X{n:X}"),
+                22 => format!("\t[{v6}] "),
                 _ => format!("::ffff:{a}.{b}.{c}.{d}").to_uppercase(),
             };
             prop_assert!(super::host(&written).is_err(), "{written} was taken");

@@ -1276,17 +1276,20 @@ impl App {
 
     /// Why project `p`'s Sandbox can't be turned on now, if so.
     #[cfg(target_os = "linux")]
-    fn sandbox_refusal(&self, p: usize) -> Result<Vec<crate::resume::Hold>, String> {
+    pub(in crate::app) fn sandbox_refusal(
+        &self,
+        p: usize,
+    ) -> Result<Vec<crate::resume::Hold>, String> {
         use crate::resume::{self, Owner};
         let repo = &self.projects[p].repo;
         let tickets = || self.tickets.iter().filter(|tv| &tv.t.repo == repo);
         let owner = |tv: &crate::app::TicketView| resume::owner_file(&tv.t.repo, &tv.t.key);
         let held = |o: &Owner| matches!(o, Owner::Taskman(_) | Owner::Outside(_) | Owner::Stopping);
-        // A pane's session that has ended doesn't count: none starts again once it's saved.
+        // A pane's session that has ended doesn't count: none starts again once it's saved. Its
+        // ticket is claimed below like any other, once the TUI has let its claim go.
+        let live = |tv: &&crate::app::TicketView| tv.session.as_ref().is_some_and(|s| !s.exited());
         let running: Vec<&str> = tickets()
-            .filter(|tv| {
-                tv.session.as_ref().is_some_and(|s| !s.exited()) || held(&resume::peek(&owner(tv)))
-            })
+            .filter(|tv| live(tv) || held(&resume::peek(&owner(tv))))
             .map(|tv| tv.t.display())
             .collect();
         if !running.is_empty() {
@@ -1299,7 +1302,7 @@ impl App {
         // claim, either took it first (and is refused here) or reads Sandbox on. One that does
         // in this moment shows its owner file's old text, as though it ran; run again, it runs.
         let mut claims = Vec::new();
-        for tv in tickets().filter(|tv| tv.session.is_none()) {
+        for tv in tickets().filter(|tv| !live(tv)) {
             match resume::take(&owner(tv)) {
                 Ok(Ok(hold)) => claims.push(hold),
                 Ok(Err(o)) if held(&o) => {
@@ -1407,7 +1410,6 @@ impl App {
             .unwrap_or(0)
             .min(self.tickets.len().saturating_sub(1));
         let project = self.projects.remove(p);
-        self.commons.remove(&project.repo);
         if let Err(e) = self.try_save() {
             self.projects.insert(p, project);
             let mut all: Vec<_> =
@@ -1419,6 +1421,7 @@ impl App {
         }
         // A list still loading for it is dropped when it lands (`Listing`).
         self.open_issues.remove(&repo);
+        self.commons.remove(&repo);
         for (_, mut tv) in gone {
             tv.stop_session();
             tv.hold = None;

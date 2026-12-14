@@ -260,10 +260,10 @@ impl Host {
     /// git as a host command with no configuration of the user's: for repositories taskman makes
     /// for itself. It's ended with the thread that started it (`PR_SET_PDEATHSIG`), so a git
     /// taskman was running when it ended (a crash, a kill) never goes on writing a clone that the
-    /// next start's recovery deletes or makes again. By SIGTERM, on which git takes its lock files away
-    /// first: this git writes the user's repository too (its branch), which a lock left behind
-    /// would stop. Only git gets the signal: what it runs (`index-pack`, `upload-pack`) ends as
-    /// its pipes close.
+    /// next start's recovery deletes or makes again. By SIGTERM, on which git takes its lock
+    /// files away first: this git writes the user's repository too (its branch), which a lock
+    /// left behind would stop. Only git gets the signal: what it runs (`index-pack`,
+    /// `upload-pack`) ends as its pipes close.
     pub(crate) fn own_git(&self) -> Command {
         use std::os::unix::process::CommandExt;
         let mut cmd = self.command(Path::new("git"));

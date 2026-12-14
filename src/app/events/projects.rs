@@ -659,6 +659,27 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
     assert!(said.contains("2 agents in this project won't start while Sandbox is on"), "{said}");
 }
 
+/// Every ticket of the project with no live session is claimed while Sandbox is saved on, one
+/// whose pane session has ended included, so `taskman resume` can't take one meanwhile; they're
+/// let go after.
+#[cfg(target_os = "linux")]
+#[test]
+fn turning_the_sandbox_on_claims_every_session_not_running() {
+    let mut app = acme_app();
+    attach(&mut app, "ENG-52", "");
+    let i = index(&app, "ENG-52");
+    app.tickets[i].session.as_mut().unwrap().exit(0);
+    app.tickets[i].hold = None;
+    let owner = |key: &str| crate::resume::owner_file("/src/acme".as_ref(), key);
+    let claims = app.sandbox_refusal(0).unwrap();
+    for key in ["ENG-52", "ENG-61"] {
+        let taken = crate::resume::take(&owner(key)).unwrap();
+        assert!(taken.is_err(), "taskman resume could take {key}");
+    }
+    drop(claims);
+    assert!(crate::resume::take(&owner("ENG-52")).unwrap().is_ok(), "still claimed");
+}
+
 /// What a sandboxed session may also reach: exact hosts, a port allowed, and folders outside
 /// the checkout, each said when it isn't one.
 #[cfg(target_os = "linux")]
