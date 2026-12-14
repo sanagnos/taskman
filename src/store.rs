@@ -611,7 +611,9 @@ pub mod scratch {
 
 /// `f`, for a thread the app starts for a job. In unit tests it runs with the starting thread's
 /// scratch folder, so the job sees the test's state, as it would the app's, and nothing it writes
-/// outlives the test unless the job does. A thread a job starts in turn goes through `job` too.
+/// outlives the test unless the job does. A thread that reaches the state folder or config goes
+/// through `job`; a thread a job starts doesn't inherit the folder, so one that reaches them goes
+/// through `job` too.
 pub fn job<T>(f: impl FnOnce() -> T + Send + 'static) -> impl FnOnce() -> T + Send + 'static {
     #[cfg(test)]
     let f = {
