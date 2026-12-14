@@ -26,6 +26,26 @@ pub const PRELOADS: [&str; 2] = ["LD_PRELOAD", "LD_AUDIT"];
 /// relative.
 pub const LOADED_PATHS: [&str; 3] = ["OPENSSL_CONF", "BASH_ENV", "GIT_EXEC_PATH"];
 
+/// Folders the CLI loads plugins or modules from, which run on the host: each entry judged as a
+/// loaded path is. Taken apart at colons and commas, so a list in either form is judged entry by
+/// entry, and anything else is judged whole (and refuses, not being there).
+pub const LOADED_FOLDERS: [&str; 4] = [
+    "CLAUDE_CODE_PLUGIN_DIRS",
+    "CLAUDE_CODE_PLUGIN_CACHE_DIR",
+    "CLAUDE_CODE_PLUGIN_SEED_DIR",
+    "CLAUDE_DEV_MODS_DIR",
+];
+
+/// The shells the CLI runs commands and its shell snapshot with, on the host: judged as a loaded
+/// path, but for a bare name, which is found through `PATH` (filtered).
+pub const SHELLS: [&str; 2] = ["SHELL", "CLAUDE_CODE_SHELL"];
+
+/// Command lines the CLI puts before what it runs: the program as a shell's; each other word an
+/// option with no `/` in it, or an absolute path judged as a loaded path. A bare word could be a
+/// script in the folder the command runs in, and quotes or a backslash can't be taken apart as
+/// the CLI would, so both refuse.
+pub const PREFIXES: [&str; 2] = ["CLAUDE_CODE_SHELL_PREFIX", "CLAUDE_CODE_PROCESS_WRAPPER"];
+
 /// Options for the runtimes the CLI and its tools run on (Node; Bun, which the CLI is built with),
 /// which can load code into them in many ways (`--require`, `--import`, `--preload`,
 /// `--env-file`, `--openssl-config`, a config file). Only the options known to load nothing pass
@@ -127,8 +147,10 @@ pub fn named(env: &[(OsString, OsString)]) -> Vec<PathBuf> {
             out.extend(std::env::split_paths(value).filter(|p| p.is_absolute()));
         } else if PRELOADS.contains(&name) {
             out.extend(preload_entries(value).map(PathBuf::from).filter(|p| p.is_absolute()));
-        } else if LOADED_PATHS.contains(&name) && Path::new(value).is_absolute() {
-            out.push(PathBuf::from(value));
+        } else if let Some(Ok(entries)) = loaded(name, value) {
+            out.extend(
+                entries.into_iter().map(|(e, _)| PathBuf::from(e)).filter(|p| p.is_absolute()),
+            );
         }
     }
     out
@@ -185,25 +207,61 @@ pub fn judge(
         }
         return Ok(None);
     }
-    if LOADED_PATHS.contains(&name) {
-        // Empty, it names nothing to load.
-        if !value.is_empty()
-            && let Some(why) = unsafe_folder(Path::new(value), seen, writable)
-        {
-            return Err(refusal(&shown, value, why));
+    if let Some(entries) = loaded(name, value) {
+        for (entry, bare) in entries.map_err(|why| format!("{shown} has {why}"))? {
+            if bare && !entry.as_bytes().contains(&b'/') {
+                continue;
+            }
+            if let Some(why) = unsafe_folder(Path::new(entry), seen, writable) {
+                return Err(refusal(&shown, entry, why));
+            }
         }
         return Ok(None);
     }
     if RUNTIME_OPTIONS.contains(&name) {
         return match runtime_refusal(value) {
             Some(word) => Err(format!(
-                "{shown} has {word}, which taskman doesn't know to load nothing into the CLI: \
-                 take it out of {shown} to start sandboxed"
+                "{shown} has {word}, which taskman can't tell loads nothing into the CLI"
             )),
             None => Ok(None),
         };
     }
     Ok(None)
+}
+
+/// The paths variable `name` set to `value` names that are judged as loaded paths, each with
+/// whether a bare name may stand for one (found through `PATH`): `LOADED_PATHS`,
+/// `LOADED_FOLDERS`, `SHELLS` and `PREFIXES`. None for any other variable; Err with what can't be
+/// taken apart. Empty, a value names nothing to load.
+fn loaded<'a>(name: &str, value: &'a OsStr) -> Option<Result<Vec<(&'a OsStr, bool)>, String>> {
+    let bytes = value.as_bytes();
+    let whole = || if bytes.is_empty() { vec![] } else { vec![(value, false)] };
+    if LOADED_PATHS.contains(&name) {
+        return Some(Ok(whole()));
+    }
+    if SHELLS.contains(&name) {
+        return Some(Ok(whole().into_iter().map(|(e, _)| (e, true)).collect()));
+    }
+    if LOADED_FOLDERS.contains(&name) {
+        let parts = bytes.split(|b| *b == b':' || *b == b',').filter(|e| !e.is_empty());
+        return Some(Ok(parts.map(|e| (OsStr::from_bytes(e), false)).collect()));
+    }
+    if !PREFIXES.contains(&name) {
+        return None;
+    }
+    if bytes.iter().any(|b| matches!(b, b'"' | b'\'' | b'\\')) {
+        return Some(Err("quotes or a backslash, which taskman can't take apart".into()));
+    }
+    let mut words = bytes.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
+    let mut out: Vec<(&OsStr, bool)> =
+        words.next().map(|w| (OsStr::from_bytes(w), true)).into_iter().collect();
+    for word in words {
+        if word.starts_with(b"-") && !word.contains(&b'/') {
+            continue;
+        }
+        out.push((OsStr::from_bytes(word), false));
+    }
+    Some(Ok(out))
 }
 
 /// "PATH entry: why", for a message.
@@ -221,7 +279,7 @@ fn refusal(name: &str, entry: &OsStr, why: &str) -> String {
     let entry = crate::untrusted::line(&entry.to_string_lossy()).to_string();
     format!(
         "{name} names {entry}, which is {why}: a sandboxed session's programs would load it \
-         outside the sandbox; take it out of {name} to start sandboxed"
+         outside the sandbox"
     )
 }
 
@@ -236,7 +294,8 @@ fn preload_entries(value: &OsStr) -> impl Iterator<Item = &OsStr> {
 }
 
 /// The first part of a runtime's options value (`RUNTIME_OPTIONS`) that isn't an option of
-/// `RUNTIME_FLAGS` with a plain value, as it would be shown; None when every part is. A value with
+/// `RUNTIME_FLAGS`, given its plain value inline (`--flag=value`) where it takes one, as it would
+/// be shown; None when every part is. A value with
 /// quotes or a backslash refuses whole: Node reads those inside a word too (`--req"uire"`), and
 /// taskman doesn't take them apart as it does. Node takes `_` for `-` in an option's name.
 fn runtime_refusal(value: &OsStr) -> Option<String> {
@@ -250,8 +309,7 @@ fn runtime_refusal(value: &OsStr) -> Option<String> {
             && !v.starts_with('-')
             && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:,".contains(&b))
     };
-    let mut words = text.split_ascii_whitespace();
-    while let Some(word) = words.next() {
+    for word in text.split_ascii_whitespace() {
         let (flag, inline) = word.split_once('=').map_or((word, None), |(f, v)| (f, Some(v)));
         let folded = flag.replace('_', "-");
         let Some((_, takes)) = RUNTIME_FLAGS.iter().find(|(f, _)| *f == folded) else {
@@ -261,7 +319,9 @@ fn runtime_refusal(value: &OsStr) -> Option<String> {
             (false, None) => continue,
             (false, Some(_)) => return Some(shown(word)),
             (true, Some(v)) => v,
-            (true, None) => words.next().unwrap_or_default(),
+            // A value as a word of its own could be taken for a file to run (Bun takes a word
+            // that isn't an option for its entry file), so only `--flag=value`.
+            (true, None) => return Some(format!("{} without =VALUE", shown(word))),
         };
         if !plain(value) {
             return Some(shown(word));
@@ -405,6 +465,41 @@ mod tests {
     }
 
     #[test]
+    fn what_the_cli_loads_plugins_shells_and_wrappers_from_refuses_unless_safe() {
+        for name in LOADED_FOLDERS {
+            assert_eq!(judged(name, ""), Ok(None), "{name}");
+            assert_eq!(judged(name, "/usr/lib:/opt/lib/x.so,/usr/bin"), Ok(None), "{name}");
+            for bad in ["plugins", "/usr/lib:./p", "/usr/lib,/clone/bin", "/gone", "/home/u/bin"] {
+                assert!(judged(name, bad).unwrap_err().starts_with(&format!("{name} names ")));
+            }
+        }
+        for name in SHELLS {
+            for good in ["", "bash", "/usr/bin"] {
+                assert_eq!(judged(name, good), Ok(None), "{name}: {good}");
+            }
+            for bad in ["./bash", "bin/zsh", "/clone/bin", "/gone"] {
+                let why = judged(name, bad).unwrap_err();
+                assert!(why.starts_with(&format!("{name} names {bad}")), "{why}");
+            }
+        }
+        for name in PREFIXES {
+            for good in ["", "nice", "nice -n10", "/usr/bin --flag /opt/lib/x.so"] {
+                assert_eq!(judged(name, good), Ok(None), "{name}: {good}");
+            }
+            for (bad, said) in [
+                ("sh wrap.sh", "names wrap.sh"),
+                ("/usr/bin ./x", "names ./x"),
+                ("/clone/bin -x", "names /clone/bin"),
+                ("nice --config=./c", "names --config=./c"),
+                ("sh -c 'x'", "has quotes or a backslash"),
+            ] {
+                let why = judged(name, bad).unwrap_err();
+                assert!(why.starts_with(&format!("{name} {said}")), "{why}");
+            }
+        }
+    }
+
+    #[test]
     fn preloads_refuse_what_would_load_from_a_writable_folder() {
         for name in PRELOADS {
             assert_eq!(judged(name, "/opt/lib/x.so"), Ok(None), "{name}");
@@ -426,9 +521,9 @@ mod tests {
             for good in [
                 "",
                 "--max-old-space-size=4096",
-                "  --max_old_space_size 8192\t--no-warnings ",
-                "--disable-warning=ExperimentalWarning --dns-result-order ipv4first",
-                "--use-system-ca --title claude",
+                "  --max_old_space_size=8192\t--no-warnings ",
+                "--disable-warning=ExperimentalWarning --dns-result-order=ipv4first",
+                "--use-system-ca --title=claude",
             ] {
                 assert_eq!(judged(name, good), Ok(None), "{name}: {good}");
             }
@@ -436,9 +531,11 @@ mod tests {
                 ("--require /opt/lib/x.js", "\"--require\""),
                 ("--max-old-space-size=4096 -r x", "\"-r\""),
                 ("--env-file=.env", "\"--env-file=.env\""),
-                ("--max-old-space-size", "\"--max-old-space-size\""),
+                ("--max-old-space-size", "\"--max-old-space-size\" without =VALUE"),
+                // Bun would take 4096 for a file to run, in the folder the command runs in.
+                ("--max-old-space-size 4096", "\"--max-old-space-size\" without =VALUE"),
                 ("--no-warnings=1", "\"--no-warnings=1\""),
-                ("--title -r", "\"--title\""),
+                ("--title -r", "\"--title\" without =VALUE"),
                 ("--title=a/b", "\"--title=a/b\""),
                 ("\"--require=./x.js\"", "quotes or a backslash"),
                 ("--req'uire'=./x", "quotes or a backslash"),
@@ -458,12 +555,25 @@ mod tests {
             ("OPENSSL_CONF", "/etc/ssl/x.cnf"),
             ("BASH_ENV", "relative"),
             ("HOME", "/home/u"),
+            ("CLAUDE_CODE_PLUGIN_DIRS", "/opt/p:q,/opt/r"),
+            ("SHELL", "/bin/zsh"),
+            ("CLAUDE_CODE_PROCESS_WRAPPER", "wrap --x /opt/w.sh"),
         ]
         .iter()
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
         let named: Vec<String> = named(&env).iter().map(|p| p.display().to_string()).collect();
-        assert_eq!(named, ["/usr/bin", "/clone/bin", "/opt/lib/x.so", "/etc/ssl/x.cnf"]);
+        let all = [
+            "/usr/bin",
+            "/clone/bin",
+            "/opt/lib/x.so",
+            "/etc/ssl/x.cnf",
+            "/opt/p",
+            "/opt/r",
+            "/bin/zsh",
+            "/opt/w.sh",
+        ];
+        assert_eq!(named, all);
     }
 
     #[test]
@@ -525,7 +635,7 @@ mod tests {
         prop_oneof![
             Just("--no-warnings"),
             Just("--max-old-space-size=4096"),
-            Just("--max_semi_space_size 64"),
+            Just("--max_semi_space_size=64"),
             Just("--use-system-ca"),
             Just("--smol"),
         ]

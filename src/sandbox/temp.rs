@@ -49,16 +49,26 @@ const NAME_HEX: usize = 16;
 /// under it; a longer one, possible only through tests' own parent folder, refuses the start.
 pub const SESSION_PATH_MAX: usize = 64;
 
-/// Why a session's folder in `root` would be too long a path for the sandbox's sockets.
-fn too_long(root: &Path) -> Option<String> {
+/// Why a session's folder in `root` would be too long a path for the sandbox's sockets, `most`
+/// characters at most (`SESSION_PATH_MAX`, or a unit test's `LIMIT`).
+fn too_long(root: &Path, most: usize) -> Option<String> {
     let length = root.as_os_str().len() + 1 + NAME_HEX;
-    (length > SESSION_PATH_MAX).then(|| {
+    (length > most).then(|| {
         format!(
             "a temporary folder in {} would be {length} characters long, and the sandbox's \
-             sockets need it {SESSION_PATH_MAX} at most",
+             sockets need it {most} at most",
             crate::untrusted::path(root)
         )
     })
+}
+
+/// The limit `session` holds a session's folder's path to: `SESSION_PATH_MAX`, but in a unit test,
+/// whose root is in its long scratch folder, none unless the test sets one (`LIMIT`).
+fn limit() -> usize {
+    #[cfg(test)]
+    return tests::LIMIT.get();
+    #[cfg(not(test))]
+    SESSION_PATH_MAX
 }
 
 /// Where the roots are recorded in taskman's state, so the TUI and `taskman resume` use the same
@@ -120,10 +130,7 @@ pub fn ready_root(state: &Path, parent: &Path) -> Result<PathBuf, String> {
 /// folder of a session running elsewhere; the caller saves the name on the record and discards
 /// the one it replaces (`discard`). Err says why there's none, and the session doesn't start.
 pub fn session(root: &Path, kept: Option<&str>, fresh: bool) -> Result<String, String> {
-    // A unit test's root is in its scratch folder, a long path: `too_long` has its own test.
-    if !cfg!(test)
-        && let Some(why) = too_long(root)
-    {
+    if let Some(why) = too_long(root, limit()) {
         return Err(why);
     }
     if !fresh && let Some(name) = kept.filter(|n| hex(n)) {
@@ -321,6 +328,12 @@ fn uid() -> u32 {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// The limit `session` holds this test's folders to (`limit`): none, but where a test sets
+        /// one, as its scratch folder is a long path.
+        pub static LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+
     fn places(name: &str) -> (PathBuf, PathBuf) {
         let base = crate::store::scratch::dir().join(name);
         let _ = std::fs::remove_dir_all(&base);
@@ -383,10 +396,12 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         discard(parent.clone(), parent.clone(), "keep".into()).join().unwrap();
         assert!(other.exists());
-        // A link at a root's name leads nowhere it would delete.
+        // A link at a root's name leads nowhere it would delete, a folder shaped as a root is
+        // included: only the link itself is looked at.
         let elsewhere = parent.join("elsewhere");
         let name = "0123456789abcdef";
         std::fs::create_dir_all(elsewhere.join(name)).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(ROOT_MODE)).unwrap();
         let planted = parent.join(format!("taskman-{}-{}", uid(), "f".repeat(NAME_HEX)));
         std::os::unix::fs::symlink(&elsewhere, &planted).unwrap();
         discard(parent.clone(), planted, name.into()).join().unwrap();
@@ -396,11 +411,20 @@ mod tests {
     #[test]
     fn a_session_folders_path_stays_short_enough_for_the_sandboxs_sockets() {
         let root = format!("/tmp/taskman-{}-{}", u32::MAX, "f".repeat(NAME_HEX));
-        assert_eq!(too_long(Path::new(&root)), None);
+        assert_eq!(too_long(Path::new(&root), SESSION_PATH_MAX), None);
         assert_eq!(root.len() + 1 + NAME_HEX, 57);
         let long = format!("/tmp/a-longer-parent-folder/taskman-{}-{}", u32::MAX, "f".repeat(16));
-        let why = too_long(Path::new(&long)).unwrap();
+        let why = too_long(Path::new(&long), SESSION_PATH_MAX).unwrap();
         assert!(why.contains("would be 80 characters long"), "{why}");
+        // And a session's folder is held to it.
+        let (state, parent) = places("temp-too-long");
+        let root = ready_root(&state, &parent).unwrap();
+        let length = root.as_os_str().len() + 1 + NAME_HEX;
+        LIMIT.set(length - 1);
+        let why = session(&root, None, true).unwrap_err();
+        assert!(why.contains(&format!("would be {length} characters long")), "{why}");
+        LIMIT.set(length);
+        assert!(session(&root, None, true).is_ok());
     }
 
     #[test]

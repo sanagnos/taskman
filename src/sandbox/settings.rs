@@ -12,11 +12,22 @@ use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// The managed settings file, which every session gets and which wins over `--settings`.
-pub const MANAGED: &str = "/etc/claude-code/managed-settings.json";
+/// The machine's policy folder, which holds the managed settings file (`MANAGED`) and its drop-in
+/// folder (`DROP_INS`): every session gets them, and they win over `--settings`.
+pub const POLICY: &str = "/etc/claude-code";
 
-/// The managed settings' drop-in folder: each `.json` file in it, in name order.
-pub const MANAGED_DROP_INS: &str = "/etc/claude-code/managed-settings.d";
+/// A policy folder the CLI reads in place of `POLICY`, when it's set: both are read, so whichever
+/// the CLI reads is judged.
+pub const POLICY_VAR: &str = "CLAUDE_CODE_MANAGED_SETTINGS_PATH";
+
+/// The managed settings file in a policy folder, and its drop-in folder: each `.json` file in it,
+/// in name order.
+pub const MANAGED: &str = "managed-settings.json";
+pub const DROP_INS: &str = "managed-settings.d";
+
+/// Claude Desktop's managed settings, which the CLI reads too (its own words: "Claude Desktop's
+/// device profile holds … Claude Code settings").
+pub const DESKTOP_MANAGED: &str = "/etc/claude-desktop/managed-settings.json";
 
 /// Settings taskman gives a sandboxed session (`--settings`) whose value holds it in, each by its
 /// path and value. The user's own settings can't change them, as `--settings` wins over theirs;
@@ -106,11 +117,50 @@ const ENV_MOVES: [&str; 11] = [
     "XDG_RUNTIME_DIR",
 ];
 
+/// Why each `permissions.allow` rule a user's or managed file may not hold refuses, if one does:
+/// the CLI turns some into the sandbox's own rules.
+/// - `WebFetch(domain:X)` opens host X to the sandbox's commands too (the CLI's description of
+///   `sandbox.network.allowManagedDomainsOnly`), and to the WebFetch tool, which runs on the host:
+///   X must be one Also reachable takes (`sandbox::host`). A bare `WebFetch`, or one of another
+///   form, can't be told not to open every host.
+/// - `Edit` and `Write` rules with a path become folders the sandbox's commands may write
+///   ("Merged with paths from Edit(...) allow permission rules"), and where a relative one leads
+///   isn't known yet, so any refuses; the clone is writable without one.
+fn allow_refusal(rule: &str) -> Option<String> {
+    let rule = rule.trim();
+    let shown = crate::untrusted::line(rule);
+    let (tool, rest) = match rule.find('(') {
+        Some(at) => (rule[..at].trim(), Some(rule[at..].trim())),
+        None => (rule, None),
+    };
+    let inner = rest.map(|r| r.strip_prefix('(').and_then(|r| r.strip_suffix(')')).map(str::trim));
+    match tool {
+        "WebFetch" => match inner.flatten().and_then(|r| r.strip_prefix("domain:")) {
+            Some(domain) => super::host(domain).err().map(|why| {
+                format!(
+                    "allows {shown} in permissions.allow, which opens it to the sandbox's \
+                     commands too, where Also reachable refuses it ({why})"
+                )
+            }),
+            None => Some(format!(
+                "allows {shown} in permissions.allow, which may open every host to the \
+                 sandbox's commands; list hosts in the project's Also reachable instead"
+            )),
+        },
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => Some(format!(
+            "allows {shown} in permissions.allow, which the CLI turns into a folder the \
+             sandbox's commands may write, and taskman can't yet tell where (the session may \
+             edit its clone without it)"
+        )),
+        _ => None,
+    }
+}
+
 /// A settings file as the preflight's thread read it.
 #[derive(Debug, Clone)]
 pub struct File {
     pub path: PathBuf,
-    /// Managed (`MANAGED`, `MANAGED_DROP_INS`): it wins over `--settings`.
+    /// Managed (`files`): it wins over `--settings`.
     pub managed: bool,
     /// Its text; Ok(None) when it isn't there, Err with why it couldn't be read.
     pub text: Result<Option<String>, String>,
@@ -128,8 +178,30 @@ impl File {
     }
 }
 
-/// The files in the managed drop-in folder `dir` (`MANAGED_DROP_INS`): none when it isn't there,
-/// Err when it is and can't be listed, which refuses the start as an unreadable file does.
+/// The policy folders a session's CLI may read, given the environment `env` it inherits: `POLICY`,
+/// and the one `POLICY_VAR` names. Err when that isn't an absolute path.
+pub fn policy_folders(
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<Vec<PathBuf>, String> {
+    let mut out = vec![PathBuf::from(POLICY)];
+    if let Some((_, v)) = env.iter().find(|(k, _)| k == POLICY_VAR).filter(|(_, v)| !v.is_empty()) {
+        let dir = PathBuf::from(v);
+        if !dir.is_absolute() {
+            return Err(format!(
+                "{POLICY_VAR} is {}, which isn't an absolute path, so taskman can't tell which \
+                 managed settings the CLI would read",
+                crate::untrusted::path(&dir)
+            ));
+        }
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    Ok(out)
+}
+
+/// The files in the managed drop-in folder `dir` (`DROP_INS`): none when it isn't there, Err when
+/// it is and can't be listed, which refuses the start as an unreadable file does.
 pub fn drop_ins(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -148,13 +220,20 @@ fn unlisted(dir: &Path, e: &std::io::Error) -> String {
 }
 
 /// The settings files a sandboxed session gets: the user's own in Claude Code's folder `home`
-/// (`Cli::home`), the managed file and its drop-ins in name order (`drop_ins`, as listed).
-pub fn files(home: &Path, drop_ins: &[PathBuf]) -> Vec<(PathBuf, bool)> {
-    let mut ins: Vec<PathBuf> =
-        drop_ins.iter().filter(|p| p.extension().is_some_and(|x| x == "json")).cloned().collect();
-    ins.sort();
-    let mut out = vec![(home.join("settings.json"), false), (PathBuf::from(MANAGED), true)];
-    out.extend(ins.into_iter().map(|p| (p, true)));
+/// (`Cli::home`); for each policy folder (`policy_folders`, with its drop-ins as `drop_ins`
+/// listed them) its managed file and its drop-ins in name order; and Claude Desktop's.
+pub fn files(home: &Path, policies: &[(PathBuf, Vec<PathBuf>)]) -> Vec<(PathBuf, bool)> {
+    let mut out = vec![(home.join("settings.json"), false)];
+    for (folder, drop_ins) in policies {
+        let mut ins: Vec<PathBuf> = (drop_ins.iter())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .cloned()
+            .collect();
+        ins.sort();
+        out.push((folder.join(MANAGED), true));
+        out.extend(ins.into_iter().map(|p| (p, true)));
+    }
+    out.push((PathBuf::from(DESKTOP_MANAGED), true));
     out
 }
 
@@ -183,7 +262,18 @@ pub fn refusal(files: &[File], seen: &Seen, writable: &Writable) -> Option<Strin
             }
         };
         let why = widening(&v, f.managed).or_else(|| env_refusal(&v, seen, writable))?;
-        Some(format!("{shown} {why}, to start sandboxed"))
+        Some(if f.managed {
+            format!(
+                "{shown} {why}. It's managed settings, so sandboxed sessions can't start while \
+                 it's set: ask whoever manages Claude Code on this computer, or turn Sandbox off \
+                 for this project"
+            )
+        } else {
+            format!(
+                "{shown} {why}: take it out to start sandboxed (it applies to every Claude \
+                 session of yours), or turn Sandbox off for this project"
+            )
+        })
     })
 }
 
@@ -209,10 +299,11 @@ fn set(v: &Value) -> bool {
     }
 }
 
-/// Each value under `v` that isn't an object, with its path from `at`; objects are gone into.
+/// Each value under `v` that isn't an object, or is an empty one, with its path from `at`; other
+/// objects are gone into. An empty object at a pinned key is a value the pin doesn't take.
 fn leaves<'a>(v: &'a Value, at: &mut Vec<String>, out: &mut Vec<(String, &'a Value)>) {
     match v {
-        Value::Object(o) => {
+        Value::Object(o) if !o.is_empty() => {
             for (k, v) in o {
                 at.push(k.clone());
                 leaves(v, at, out);
@@ -223,10 +314,10 @@ fn leaves<'a>(v: &'a Value, at: &mut Vec<String>, out: &mut Vec<(String, &'a Val
     }
 }
 
-/// What a settings value `v` sets that lets a sandboxed session out, as "sets …: take it out";
+/// What a settings value `v` sets that lets a sandboxed session out, as "sets …, which …";
 /// `managed` for a managed file, which wins over taskman's `--settings` (`PINNED`).
 fn widening(v: &Value, managed: bool) -> Option<String> {
-    let said = |p: &str, what: &str| Some(format!("sets {p}, {what}: take it out"));
+    let said = |p: &str, what: &str| Some(format!("sets {p}, {what}"));
     let pinned = |path: &str, value: &Value| {
         let (_, pin) = PINNED.iter().find(|(p, _)| p.join(".") == path)?;
         Some(!managed || value.is_null() || value.as_bool() == Some(*pin))
@@ -248,7 +339,7 @@ fn widening(v: &Value, managed: bool) -> Option<String> {
             SANDBOX_WHY.iter().find(|(k, _)| path == *k || path.starts_with(&format!("{k}.")));
         return said(
             &shown,
-            why.map_or("which taskman doesn't know to keep a sandboxed session in", |(_, w)| *w),
+            why.map_or("which taskman can't tell doesn't widen the sandbox", |(_, w)| *w),
         );
     }
     for path in ["permissions.denyInsteadOfPrompting", "enableAllProjectMcpServers"] {
@@ -268,12 +359,8 @@ fn widening(v: &Value, managed: bool) -> Option<String> {
         Value::String(r) => vec![r],
         a => a.as_array().into_iter().flatten().filter_map(Value::as_str).collect(),
     };
-    if let Some(rule) = allow.into_iter().find(|r| edits_outside(r)) {
-        let rule = crate::untrusted::line(rule);
-        return Some(format!(
-            "allows {rule} in permissions.allow, which lets the session's file tools write \
-             outside its clone: take it out, or narrow it to a path inside the clone"
-        ));
+    if let Some(why) = allow.into_iter().find_map(allow_refusal) {
+        return Some(why);
     }
     if perms["defaultMode"].as_str() == Some("bypassPermissions") {
         return said("permissions.defaultMode to bypassPermissions", "which asks nothing");
@@ -290,32 +377,9 @@ fn widening(v: &Value, managed: bool) -> Option<String> {
     None
 }
 
-/// Whether `rule`, a `permissions.allow` rule, lets the file tools write a file outside the clone:
-/// `Edit` or `Write` with no path, or a path the CLI resolves outside the folder it runs in (one
-/// from the root, `//`, or the settings file's folder, `/`; one from the home folder, `~`; one
-/// that climbs out, `..`). A relative pattern is inside: its fixed part is the folder it runs in.
-fn edits_outside(rule: &str) -> bool {
-    let rule = rule.trim();
-    let tools = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
-    let Some(rest) = tools.iter().find_map(|t| rule.strip_prefix(t)) else { return false };
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return true;
-    }
-    let Some(path) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
-        // Another tool whose name starts so (`EditorX`): not a file tool's rule.
-        return false;
-    };
-    let path = path.trim();
-    path.is_empty()
-        || path.starts_with('/')
-        || path.starts_with('~')
-        || path.split(['/', '\\']).any(|part| part == "..")
-}
-
 /// A settings `env` value that the environment rules would drop from or refuse, that would set
 /// git's configuration over the pins, or that moves the folders taskman gives a session
-/// (`ENV_MOVES`), as "sets env.NAME …: take it out". The CLI applies these after taskman's
+/// (`ENV_MOVES`), as "sets env.NAME …". The CLI applies these after taskman's
 /// environment, and taskman can't change the file.
 fn env_refusal(v: &Value, seen: &Seen, writable: &Writable) -> Option<String> {
     for (name, value) in env_of(v) {
@@ -324,13 +388,18 @@ fn env_refusal(v: &Value, seen: &Seen, writable: &Writable) -> Option<String> {
         if env::overrides_pins(&text) {
             return Some(format!(
                 "sets env.{shown}, which would set git's configuration over what keeps the CLI's \
-                 own git from running the clone's programs: take it out"
+                 own git from running the clone's programs"
             ));
         }
         if ENV_MOVES.contains(&&*text) {
             return Some(format!(
                 "sets env.{shown}, which would move a folder taskman gives a sandboxed session \
-                 (its temporary folder, its home folder or Claude's own): take it out"
+                 (its temporary folder, its home folder or Claude's own)"
+            ));
+        }
+        if text == POLICY_VAR {
+            return Some(format!(
+                "sets env.{shown}, which would move where the CLI reads managed settings from"
             ));
         }
         match env::judge(&name, &value, seen, writable) {
@@ -338,7 +407,7 @@ fn env_refusal(v: &Value, seen: &Seen, writable: &Writable) -> Option<String> {
             Ok(Some(f)) => {
                 return Some(format!(
                     "sets env.{shown}, where {}, and its programs would be found there outside \
-                     the sandbox: take that entry out (the CLI doesn't expand $VARIABLES there)",
+                     the sandbox (the CLI doesn't expand $VARIABLES there)",
                     env::entry_why(&f.dropped, f.why)
                 ));
             }
@@ -360,9 +429,14 @@ fn env_of(v: &Value) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 mod tests {
     use super::*;
 
+    const MANAGED_FILE: &str = "/etc/claude-code/managed-settings.json";
+
     fn file(text: &str, managed: bool) -> File {
-        let path =
-            PathBuf::from(if managed { MANAGED } else { "/home/tester/.claude/settings.json" });
+        let path = PathBuf::from(if managed {
+            MANAGED_FILE
+        } else {
+            "/home/tester/.claude/settings.json"
+        });
         File { path, managed, text: Ok(Some(text.into())) }
     }
 
@@ -419,11 +493,32 @@ mod tests {
             (r#"{"env":{"OPENSSL_CONF":"./o.cnf"}}"#, "env.OPENSSL_CONF"),
             (r#"{"env":{"BASH_ENV":"/clone/x"}}"#, "env.BASH_ENV"),
             (r#"{"env":{"GIT_EXEC_PATH":"/gone"}}"#, "env.GIT_EXEC_PATH"),
+            (r#"{"env":{"CLAUDE_CODE_PLUGIN_DIRS":"./p"}}"#, "env.CLAUDE_CODE_PLUGIN_DIRS"),
+            (r#"{"env":{"CLAUDE_CODE_SHELL":"/clone/sh"}}"#, "env.CLAUDE_CODE_SHELL"),
+            (r#"{"env":{"CLAUDE_CODE_MANAGED_SETTINGS_PATH":"/x"}}"#, "managed settings from"),
+            // Every Edit or Write rule with a path, until where a relative one leads is known.
+            (r#"{"permissions":{"allow":["Edit(./src/**)"]}}"#, "Edit(./src/**)"),
+            (r#"{"permissions":{"allow":["Write(src/*.rs)"]}}"#, "Write(src/*.rs)"),
+            // A WebFetch rule opens its host to the sandbox's commands.
+            (r#"{"permissions":{"allow":["WebFetch(domain:localhost)"]}}"#, "localhost"),
+            (r#"{"permissions":{"allow":["WebFetch(domain:169.254.169.254)"]}}"#, "169.254"),
+            (r#"{"permissions":{"allow":["WebFetch(domain:*.internal)"]}}"#, "wildcards"),
+            (r#"{"permissions":{"allow":"WebFetch(domain:localhost)"}}"#, "Also reachable"),
+            (r#"{"permissions":{"allow":["WebFetch"]}}"#, "every host"),
+            (r#"{"permissions":{"allow":["WebFetch(https://x.com/*)"]}}"#, "every host"),
         ] {
             for managed in [false, true] {
                 let why = refused(text, managed).unwrap_or_else(|| panic!("taken: {text}"));
                 assert!(why.contains(named), "{why}");
-                assert!(why.ends_with("to start sandboxed"), "{why}");
+                let then = if managed {
+                    "ask whoever manages Claude Code on this computer, or turn Sandbox off for \
+                     this project"
+                } else {
+                    "take it out to start sandboxed (it applies to every Claude session of \
+                     yours), or turn Sandbox off for this project"
+                };
+                assert!(why.ends_with(then), "{why}");
+                assert_eq!(why.matches("to start sandboxed").count(), usize::from(!managed));
             }
         }
     }
@@ -432,7 +527,7 @@ mod tests {
     fn what_keeps_to_the_clone_starts() {
         for text in [
             "{}",
-            r#"{"permissions":{"allow":["Edit(./src/**)","Edit(src/*.rs)","Bash(ls)","Read(~/x)"]}}"#,
+            r#"{"permissions":{"allow":["Bash(ls)","Read(~/x)","EditorX","WebFetch(domain:github.com)"]}}"#,
             r#"{"permissions":{"defaultMode":"acceptEdits"},"env":{"PATH":"/usr/bin","FOO":"1"}}"#,
             r#"{"sandbox":{"excludedCommands":[],"network":{"allowedDomains":[]}}}"#,
             r#"{"sandbox":{"filesystem":{"denyRead":["~/x"],"denyWrite":["/y"]}}}"#,
@@ -461,6 +556,11 @@ mod tests {
             (r#"{"sandbox":{"network":{"allowLocalBinding":true}}}"#, "allowLocalBinding"),
             (r#"{"sandbox":{"autoAllowBashIfSandboxed":"x"}}"#, "autoAllowBashIfSandboxed"),
             (r#"{"sandbox":{"filesystem":{"disabled":"yes"}}}"#, "filesystem.disabled"),
+            // An empty object or list is a value the pin doesn't take.
+            (r#"{"sandbox":{"filesystem":{"disabled":{}}}}"#, "filesystem.disabled"),
+            (r#"{"sandbox":{"allowUnsandboxedCommands":{}}}"#, "allowUnsandboxedCommands"),
+            (r#"{"sandbox":{"network":{"allowAllUnixSockets":[]}}}"#, "allowAllUnixSockets"),
+            (r#"{"permissions":{"denyInsteadOfPrompting":{}}}"#, "denyInsteadOfPrompting"),
         ] {
             let why = refused(text, true).unwrap_or_else(|| panic!("taken: {text}"));
             assert!(why.contains(named), "{why}");
@@ -482,12 +582,16 @@ mod tests {
     fn a_file_that_cant_be_read_refuses_and_one_that_isnt_there_doesnt() {
         let seen = Seen::default();
         let w = Writable(&[]);
-        let gone = File { path: MANAGED.into(), managed: true, text: Ok(None) };
+        let gone = File { path: MANAGED_FILE.into(), managed: true, text: Ok(None) };
         assert_eq!(refusal(&[gone], &seen, &w), None);
-        let denied =
-            File { path: MANAGED.into(), managed: true, text: Err("permission denied".into()) };
+        let denied = File {
+            path: MANAGED_FILE.into(),
+            managed: true,
+            text: Err("permission denied".into()),
+        };
         let why = refusal(&[denied], &seen, &w).unwrap();
-        assert!(why.starts_with(&format!("{MANAGED} can't be read (permission denied)")), "{why}");
+        let said = format!("{MANAGED_FILE} can't be read (permission denied)");
+        assert!(why.starts_with(&said), "{why}");
         for bad in ["{", "[]", "1"] {
             let why = refused(bad, false).unwrap();
             assert!(why.contains("can't be read"), "{bad}: {why}");
@@ -516,18 +620,34 @@ mod tests {
 
     #[test]
     fn lists_the_users_and_managed_files_with_json_drop_ins_in_order() {
-        let ins = [PathBuf::from("/d/20-b.json"), PathBuf::from("/d/x.txt"), "/d/10-a.json".into()];
-        let files = files(Path::new("/home/tester/.claude"), &ins);
+        let ins =
+            vec![PathBuf::from("/d/20-b.json"), PathBuf::from("/d/x.txt"), "/d/10-a.json".into()];
+        let policies = [(PathBuf::from(POLICY), ins), (PathBuf::from("/p"), Vec::new())];
+        let files = files(Path::new("/home/tester/.claude"), &policies);
         let shown: Vec<(String, bool)> =
             files.iter().map(|(p, m)| (p.display().to_string(), *m)).collect();
         assert_eq!(
             shown,
             [
                 ("/home/tester/.claude/settings.json".into(), false),
-                (MANAGED.into(), true),
+                (MANAGED_FILE.into(), true),
                 ("/d/10-a.json".into(), true),
                 ("/d/20-b.json".into(), true),
+                ("/p/managed-settings.json".into(), true),
+                (DESKTOP_MANAGED.into(), true),
             ]
         );
+    }
+
+    #[test]
+    fn the_policy_folder_the_environment_names_is_read_too() {
+        let env = |v: &str| vec![(POLICY_VAR.into(), v.into())];
+        assert_eq!(policy_folders(&[]), Ok(vec![PathBuf::from(POLICY)]));
+        assert_eq!(policy_folders(&env("")), Ok(vec![PathBuf::from(POLICY)]));
+        assert_eq!(policy_folders(&env("/etc/claude-code")), Ok(vec![PathBuf::from(POLICY)]));
+        let both = vec![PathBuf::from(POLICY), PathBuf::from("/opt/policy")];
+        assert_eq!(policy_folders(&env("/opt/policy")), Ok(both));
+        let why = policy_folders(&env("policy")).unwrap_err();
+        assert!(why.contains("isn't an absolute path"), "{why}");
     }
 }
