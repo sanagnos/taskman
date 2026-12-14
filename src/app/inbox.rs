@@ -184,11 +184,11 @@ impl App {
         }
         let report = self.reporter();
         let login = self.github_login(&req.repo);
-        std::thread::spawn(move || {
+        std::thread::spawn(store::job(move || {
             report.send_lookups(&req.repo, login.as_deref(), ids, wanted);
             // After the lookups' messages, so the panels hold what they found.
             report.send(Msg::Close(id, req));
-        });
+        }));
     }
 
     /// Closes the `taskman close` requests whose lookups finished, unless a dialog or form refers
@@ -351,11 +351,11 @@ impl App {
             .collect();
         if !removed.is_empty() {
             let tx = self.tx.clone();
-            let removal = std::thread::spawn(move || {
+            let removal = std::thread::spawn(store::job(move || {
                 finish(steps, &mut |t| {
                     let _ = tx.send(Msg::Closed(t));
                 });
-            });
+            }));
             self.removing.push((removed, removal));
         } else {
             // Shown now rather than sent: a message that came after `drain_messages` (git

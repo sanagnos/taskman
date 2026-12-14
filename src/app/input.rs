@@ -198,7 +198,7 @@ impl App {
                     (_, _, Err(o)) => self.warn(left_open(&name, &o)),
                     (Some(check), Some((repo, _)), Ok(Closed { hold: Ok(hold), reaper })) => {
                         let tx = self.tx.clone();
-                        let removal = std::thread::spawn(move || {
+                        let removal = std::thread::spawn(store::job(move || {
                             // The CLI ran in the folder: gone first, then git deletes it.
                             if let Some(reaper) = reaper {
                                 reaper.wait();
@@ -207,7 +207,7 @@ impl App {
                             // Nothing could start the session until now: see `close_at`.
                             drop(hold);
                             let _ = tx.send(Msg::Removed(res));
-                        });
+                        }));
                         self.removing.push((vec![name], removal));
                     }
                     // Closed, but nothing reserves the folder: it stays, as `close_at` says.

@@ -241,10 +241,10 @@ impl Reporter {
         work: impl FnOnce() -> Msg + Send + 'static,
         failed: impl FnOnce(String) -> Msg + Send + 'static,
     ) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
+        std::thread::spawn(store::job(move || {
             let msg = self.reported(&what, work).unwrap_or_else(failed);
             let _ = self.tx.send(msg);
-        })
+        }))
     }
 
     /// Looks up the PRs of tickets in `repo` (`pr_lookups`) and sends each one's `Msg::Pr` with

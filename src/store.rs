@@ -532,11 +532,13 @@ pub fn panics_log() -> String {
 
 /// The state folder and config file of unit tests: a folder for each test, removed when it ends, so
 /// no test reads or writes the user's, and tests running at once don't share owner locks or saved
-/// state. A test runs on a thread of its own; a thread it spawns gets a folder of its own too,
-/// removed as the thread ends, or as the process exits for one still running then (a background
-/// job a test didn't wait for), which never drops its thread's.
+/// state. A test runs on a thread of its own. The app's jobs run with their test's folder (`job`),
+/// as they share the app's state folder; another thread a test spawns gets a folder of its own,
+/// removed as the thread ends, or as the process exits for one still running then, which never
+/// drops its thread's.
 #[cfg(test)]
 pub mod scratch {
+    use std::cell::RefCell;
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -545,8 +547,12 @@ pub mod scratch {
 
     impl Drop for Dir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-            live().retain(|d| *d != self.0);
+            // Still listed for `at_exit` when a write under way kept it from going.
+            let gone = std::fs::remove_dir_all(&self.0)
+                .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |()| true);
+            if gone {
+                live().retain(|d| *d != self.0);
+            }
         }
     }
 
@@ -564,6 +570,9 @@ pub mod scratch {
     }
 
     thread_local! {
+        /// The folder of the thread that started this one's job (`lend`), used instead of one of
+        /// its own.
+        static LENT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static DIR: Dir = {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             static AT_EXIT: std::sync::Once = std::sync::Once::new();
@@ -577,8 +586,28 @@ pub mod scratch {
     }
 
     pub fn dir() -> PathBuf {
-        DIR.with(|d| d.0.clone())
+        LENT.with(|l| l.borrow().clone()).unwrap_or_else(|| DIR.with(|d| d.0.clone()))
     }
+
+    /// Makes `dir`, another thread's folder, this thread's; it's left for that thread to remove.
+    pub fn lend(dir: PathBuf) {
+        LENT.with(|l| *l.borrow_mut() = Some(dir));
+    }
+}
+
+/// `f`, for a thread the app starts for a job. In unit tests it runs with the starting thread's
+/// scratch folder, so the job sees the test's state, as it would the app's, and nothing it writes
+/// outlives the test unless the job does.
+pub fn job<T>(f: impl FnOnce() -> T + Send + 'static) -> impl FnOnce() -> T + Send + 'static {
+    #[cfg(test)]
+    let f = {
+        let dir = scratch::dir();
+        move || {
+            scratch::lend(dir);
+            f()
+        }
+    };
+    f
 }
 
 /// The user's home folder. Unit tests get a made-up one, so what they draw (`tilde`) doesn't depend
