@@ -106,6 +106,14 @@ pub struct Project {
     /// (`old_sandbox_state`); a state with it on is written in format 2 (`Format::of`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sandboxed: bool,
+    /// Folders its sandboxed sessions may also read ("Also readable"), as typed (`~/path` or
+    /// `/path`); judged as each starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_readable: Vec<String>,
+    /// Hosts its sandboxed sessions may also reach ("Also reachable"), exact names with a port if
+    /// given (`sandbox::host`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_hosts: Vec<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -2501,6 +2509,8 @@ pub(crate) mod tests {
             worktrees,
             github_account: None,
             sandboxed: false,
+            sandbox_readable: Vec::new(),
+            sandbox_hosts: Vec::new(),
             extra: Default::default(),
         };
         let reload = |p: Project| {

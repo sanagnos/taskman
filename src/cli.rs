@@ -500,6 +500,8 @@ pub(crate) mod tests {
             worktrees: Default::default(),
             github_account: None,
             sandboxed: false,
+            sandbox_readable: Vec::new(),
+            sandbox_hosts: Vec::new(),
             extra: Default::default(),
         }
     }

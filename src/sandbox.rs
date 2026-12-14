@@ -9,6 +9,70 @@ pub fn writable(records: &[crate::clone::Record]) -> Vec<PathBuf> {
     records.iter().flat_map(|r| [r.path.clone(), r.real.clone()]).collect()
 }
 
+/// The entries of a project's list setting ("Also readable", "Also reachable"), as typed:
+/// separated by commas, spaces around each dropped, empty ones left out.
+pub fn entries(text: &str) -> Vec<String> {
+    text.split(',').map(str::trim).filter(|e| !e.is_empty()).map(String::from).collect()
+}
+
+/// A host a sandboxed session may reach ("Also reachable"), as Claude Code's sandbox takes one:
+/// an exact name, lowercased, with a port if one is given. No wildcard: `*.example.com` would let
+/// a session reach any host of the domain's, one its owner never meant (which the public suffix
+/// list would be needed to bound).
+pub fn host(text: &str) -> Result<String, String> {
+    let text = text.trim().to_ascii_lowercase();
+    let shown = crate::untrusted::line(&text);
+    if text.contains('*') {
+        return Err(format!("{shown}: give each host by its full name; wildcards aren't taken"));
+    }
+    let (name, port) = match text.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (text.as_str(), None),
+    };
+    if let Some(port) = port
+        && !(port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p > 0)
+            && !port.starts_with('0'))
+    {
+        return Err(format!("{shown}: the port after : is a number from 1 to 65535"));
+    }
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    if name.is_empty() || name.len() > 253 || !name.split('.').all(label) {
+        return Err(format!("{shown} isn't a host name, like example.com or example.com:8080"));
+    }
+    Ok(text)
+}
+
+/// A folder a sandboxed session may also read ("Also readable"), as typed: `~/path` or `/path`,
+/// with no `..`, and not in the project's checkout at `repo`, which a sandboxed session is kept
+/// from (its clone is its copy). Only what the text says: what it leads to is judged as each
+/// session starts, off the UI thread.
+pub fn readable(text: &str, home: &Path, repo: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let shown = crate::untrusted::line(text);
+    let path = match text.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None if text == "~" => home.to_path_buf(),
+        None if text.starts_with('/') => PathBuf::from(text),
+        None => return Err(format!("{shown}: give a folder as ~/path or /path")),
+    };
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err(format!("{shown}: give the folder without .."));
+    }
+    if path.starts_with(repo) || repo.starts_with(&path) {
+        return Err(format!(
+            "{shown} is the project's checkout, or holds it: a sandboxed session works in a clone \
+             of its own and doesn't read the checkout"
+        ));
+    }
+    Ok(path)
+}
+
 /// The folders Windows drives are mounted on, under WSL: the folder they go under (`[automount]
 /// root` in `/etc/wsl.conf`, `/mnt` by default), and each drive mounted anywhere else, as with
 /// `root = /` (`/c`, `/d`) or a drive in `/etc/fstab`, as `/proc/self/mountinfo` lists them
@@ -151,6 +215,76 @@ fn runnable(p: &Path) -> bool {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn takes_exact_hosts_only() {
+        for (typed, host) in [
+            ("example.com", "example.com"),
+            (" API.Example.com ", "api.example.com"),
+            ("example.com:8080", "example.com:8080"),
+            ("localhost", "localhost"),
+            ("10.0.0.2:443", "10.0.0.2:443"),
+        ] {
+            assert_eq!(super::host(typed).as_deref(), Ok(host), "{typed}");
+        }
+        for typed in [
+            "*.example.com",
+            "example.*",
+            "",
+            "exa mple.com",
+            "-example.com",
+            "example.com:",
+            "example.com:0",
+            "example.com:65536",
+            "example.com:080",
+            "https://example.com",
+            "example.com/path",
+            "a..b",
+        ] {
+            assert!(super::host(typed).is_err(), "{typed}");
+        }
+        assert_eq!(entries(" a.com, ,b.com,"), ["a.com", "b.com"]);
+    }
+
+    #[test]
+    fn takes_readable_folders_outside_the_checkout() {
+        let (home, repo) = (Path::new("/home/tester"), Path::new("/home/tester/src/acme"));
+        let read = |t: &str| readable(t, home, repo);
+        assert_eq!(read("~/notes"), Ok(PathBuf::from("/home/tester/notes")));
+        assert_eq!(read("/opt/docs"), Ok(PathBuf::from("/opt/docs")));
+        assert_eq!(
+            read("/home/tester/src/acme-docs"),
+            Ok(PathBuf::from("/home/tester/src/acme-docs"))
+        );
+        for refused in [
+            "notes",
+            "./notes",
+            "~user/x",
+            "/opt/../home",
+            "~/src/acme",
+            "~/src/acme/docs",
+            "~/src",
+            "~",
+            "/",
+        ] {
+            assert!(read(refused).is_err(), "{refused}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Whatever is typed, a host that's taken is lowercase, has no wildcard, and is taken
+        /// again as it is.
+        #[test]
+        fn a_host_taken_is_taken_again(text in "[a-zA-Z0-9.:*/ -]{0,24}") {
+            if let Ok(h) = super::host(&text) {
+                prop_assert!(!h.contains('*') && !h.contains('/') && !h.contains(' '));
+                prop_assert_eq!(&h, &h.to_ascii_lowercase());
+                prop_assert_eq!(super::host(&h), Ok(h.clone()));
+            }
+        }
+    }
 
     #[test]
     fn finds_programs_on_path_by_absolute_folders_only() {

@@ -100,6 +100,7 @@ impl App {
             .filter(|tv| {
                 tv.t.repo == *repo
                     && tv.t.agent.is_none()
+                    && !self.sandboxed(&tv.t)
                     && !tv.waiting()
                     && Some(tv.t.key.as_str()) != except
             })
@@ -120,6 +121,10 @@ impl App {
         }
         let proj = &self.projects[p];
         Err(match self.tickets.iter().find(|tv| tv.t.is(&proj.repo, key) && tv.t.agent.is_none()) {
+            // Its branch is in its own clone, which nothing else works in.
+            Some(tv) if self.sandboxed(&tv.t) => {
+                format!("{key} is sandboxed, so nothing stacks on it; start from the main branch")
+            }
             None => format!("{key} isn't open in {}; add it first", untrusted::line(&proj.name)),
             Some(tv) if tv.creating => {
                 format!("{key}'s worktree is still being created; try again in a moment")
@@ -281,6 +286,15 @@ impl App {
                 self.select(i);
             }
             return Ok(Added::Open(i));
+        }
+        // Agents work in the main checkout, which a sandboxed project's sessions never do.
+        if self.projects[p].sandboxed {
+            return Err(format!(
+                "{} is sandboxed, and agents don't run sandboxed: turn its Sandbox off in its \
+                 settings ({} ,) to add one",
+                untrusted::line(&self.projects[p].name),
+                keys::prefix()
+            ));
         }
         let key = store::agent_key(&self.projects[p].name, &name);
         // An agent added before the project was renamed can have it: agent web-x of project

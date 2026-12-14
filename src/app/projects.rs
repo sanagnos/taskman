@@ -8,6 +8,7 @@ use super::accounts::{account_defaults, not_saved, offers_file, stored_error, ta
 use super::add_form::{NO_WORKTREE, example_key};
 use super::forms::{Check, List};
 use super::sync::Msg;
+use super::toasts::Level;
 use super::{App, Field, Form, FormKind, Mode, Remote, SettingsItem};
 use crate::keychain::{self, Keychain};
 use crate::store::{self, Account, Config, Project, Provider, Tracker, WorktreePrefs};
@@ -110,6 +111,11 @@ pub(super) fn show_project_rows(
     let new = account && form.field("Account").is_some_and(|f| f.chosen_id().is_none());
     let saved = form.field("Account").is_some_and(|f| f.choices.len() > 1);
     let file = offers_file(form);
+    // A sandboxed session works in a clone of its ticket's repository: none without git or a
+    // tracker (agents aren't sandboxed), nor off Linux, where the jail doesn't run. Shown in
+    // every unit test, so the screens draw the same on any system.
+    let sandbox = (cfg!(target_os = "linux") || cfg!(test)) && tracker && git;
+    let on = form.value("Sandbox") == SANDBOX_ON;
     for f in &mut form.fields {
         f.hidden = match f.label {
             "Site" | "Workspace" => site_field != Some(f.label),
@@ -121,6 +127,8 @@ pub(super) fn show_project_rows(
             "Project" | "Team" | "Ticket prefix" => prefix_field != Some(f.label),
             "New tickets" | "Branch" | "Folder" => !(tracker && git),
             GH_ACCOUNT => !(git || provider == Some(Provider::Github)),
+            "Sandbox" => !sandbox,
+            ALSO_READABLE | ALSO_REACHABLE => !(sandbox && on),
             _ => false,
         };
         match f.label {
@@ -145,6 +153,17 @@ pub(super) fn show_project_rows(
             }
             "Account" if new => f.hint = not_saved(file).into(),
             "Account" => f.hint = "←/→ to pick, or + new account".into(),
+            "Sandbox" => f.hint = sandbox_hint(on).into(),
+            ALSO_READABLE => {
+                f.hint = "folders its sessions may read too, as ~/path or /path, separated by \
+                          commas; never the project's checkout"
+                    .into();
+            }
+            ALSO_REACHABLE => {
+                f.hint = "hosts its sessions' commands may reach, by full name, a port if needed \
+                          (example.com, example.com:8080), separated by commas"
+                    .into();
+            }
             _ => {}
         }
     }
@@ -321,6 +340,24 @@ fn possessive(name: &str) -> String {
     if name.ends_with('s') { format!("{name}'") } else { format!("{name}'s") }
 }
 
+const SANDBOX_OFF: &str = "Off";
+const SANDBOX_ON: &str = "On";
+const ALSO_READABLE: &str = "Also readable";
+const ALSO_REACHABLE: &str = "Also reachable";
+
+/// The Sandbox row's hint, off and on.
+fn sandbox_hint(on: bool) -> &'static str {
+    if on {
+        "each ticket's session works in a clone of its own, in Claude Code's sandbox: its commands \
+         write only the clone and reach only its tracker's and the hosts below, and what would ask \
+         is refused. Agents don't start. Your own Claude hooks, plugins and MCP servers still run \
+         outside the sandbox, in the clone's folder, where they can read and run its files"
+    } else {
+        "sessions do what your Claude settings allow · On: each ticket's session works in a clone \
+         of its own, in Claude Code's sandbox"
+    }
+}
+
 const BESIDE: &str = "Beside the repo";
 const INSIDE: &str = "Inside, like Claude";
 const CREATE_FOR_NEW: &str = "Create one";
@@ -356,6 +393,14 @@ pub(super) fn worktree_hints(form: &mut Form, repo: &Path) {
             f.hint = hint;
         }
     }
+}
+
+/// The Sessions section of a project's settings, as `submit_project` takes it.
+#[derive(Default)]
+struct Sandbox {
+    on: bool,
+    readable: Vec<String>,
+    hosts: Vec<String>,
 }
 
 /// The Worktrees section of a project's settings, keeping only what differs from the defaults.
@@ -455,6 +500,11 @@ impl App {
         let folder = if wt.inside { INSIDE } else { BESIDE };
         fields.push(Field::choice("Folder", vec![BESIDE.into(), INSIDE.into()], folder, ""));
         fields.push(Field::choice(GH_ACCOUNT, vec![], "", "").under("GitHub"));
+        let on = if proj.sandboxed { SANDBOX_ON } else { SANDBOX_OFF };
+        let choices = vec![SANDBOX_OFF.into(), SANDBOX_ON.into()];
+        fields.push(Field::choice("Sandbox", choices, on, "").under("Sessions"));
+        fields.push(Field::text(ALSO_READABLE, proj.sandbox_readable.join(", "), ""));
+        fields.push(Field::text(ALSO_REACHABLE, proj.sandbox_hosts.join(", "), ""));
         let mut form = Form::new(FormKind::ProjectSettings(p), "Project", fields);
         let n = self.tickets.iter().filter(|tv| tv.t.repo == proj.repo).count();
         let gh = self.gh(&proj.repo);
@@ -1022,6 +1072,10 @@ impl App {
             }
         }
 
+        let sandbox = match existing {
+            Some(p) => self.sandbox_from_form(form, p, tracker.is_some())?,
+            None => Sandbox::default(),
+        };
         let collapsed = existing.is_some_and(|p| self.projects[p].collapsed);
         let github_account = form
             .field(GH_ACCOUNT)
@@ -1038,8 +1092,9 @@ impl App {
             closed_agents,
             worktrees,
             github_account,
-            // Kept as saved: the form has no row for it yet.
-            sandboxed: existing.is_some_and(|p| self.projects[p].sandboxed),
+            sandboxed: sandbox.on,
+            sandbox_readable: sandbox.readable,
+            sandbox_hosts: sandbox.hosts,
             extra: existing.map(|p| self.projects[p].extra.clone()).unwrap_or_default(),
         };
         if let Some(board) = tracker.as_ref().and_then(|t| t.board(&project.repo)) {
@@ -1047,9 +1102,27 @@ impl App {
                 .map_err(|e| format!("Couldn't create {}: {e}", store::tilde(&board)))?;
         }
         let name = project.name.clone();
+        let turned_on = existing.is_some_and(|p| project.sandboxed && !self.projects[p].sandboxed);
+        if let Some(p) = existing {
+            self.save_sandbox_first(p, &project)?;
+        }
+        let repo = project.repo.clone();
         match existing {
             Some(p) => self.update_project(p, project),
             None => self.add_project(project),
+        }
+        let agents = self.tickets.iter().filter(|tv| tv.t.repo == repo && tv.t.agent.is_some());
+        match agents.count() {
+            0 => {}
+            n if turned_on => self.toast_at(
+                Level::Warn,
+                format!(
+                    "Saved {} · {n} agent{} in this project won't start while Sandbox is on",
+                    untrusted::line(&name),
+                    if n == 1 { "" } else { "s" }
+                ),
+            ),
+            _ => {}
         }
         if let Some(toast) = connected {
             let done = if existing.is_some() { "Saved" } else { "Added project" };
@@ -1133,6 +1206,107 @@ impl App {
         let i = self.keep_account(account, None);
         t.account = Some(self.config.accounts[i].id.clone());
         Ok(Some(toast))
+    }
+
+    /// The Sessions section of project `p`'s settings (`tracker`: whether the form has one). Kept
+    /// as saved while its rows are hidden. Turning Sandbox on is refused while a session of the
+    /// project runs, in the pane or through `taskman resume` (it would go on unsandboxed), and
+    /// for clones that would be kept where they're refused: inside the checkout, or on a Windows
+    /// drive.
+    fn sandbox_from_form(&self, form: &Form, p: usize, tracker: bool) -> Result<Sandbox, String> {
+        let proj = &self.projects[p];
+        let kept = Sandbox {
+            on: proj.sandboxed,
+            readable: proj.sandbox_readable.clone(),
+            hosts: proj.sandbox_hosts.clone(),
+        };
+        if form.field("Sandbox").is_none_or(|f| f.hidden) || !tracker {
+            return Ok(kept);
+        }
+        if form.value("Sandbox") != SANDBOX_ON {
+            return Ok(Sandbox { on: false, ..kept });
+        }
+        self.sandbox_on(form, p)
+    }
+
+    /// The Sessions section of project `p`'s settings with Sandbox on, checked.
+    #[cfg(target_os = "linux")]
+    fn sandbox_on(&self, form: &Form, p: usize) -> Result<Sandbox, String> {
+        let proj = &self.projects[p];
+        if form.value("Folder") == INSIDE {
+            return Err("Folder: a sandboxed project's clones go beside the repo, never inside \
+                        its checkout; choose Beside the repo"
+                .into());
+        }
+        let readable = self.readable_from_form(form, &proj.repo)?;
+        let hosts = (crate::sandbox::entries(&form.value(ALSO_REACHABLE)).iter())
+            .map(|h| crate::sandbox::host(h).map_err(|e| format!("{ALSO_REACHABLE}: {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !proj.sandboxed {
+            self.sandbox_refusal(p)?;
+        }
+        Ok(Sandbox { on: true, readable, hosts })
+    }
+
+    /// Never on: the row is shown on Linux only.
+    #[cfg(not(target_os = "linux"))]
+    fn sandbox_on(&self, _: &Form, _: usize) -> Result<Sandbox, String> {
+        Err("sandboxed sessions run on Linux only".into())
+    }
+
+    /// The "Also readable" folders as typed, each checked (`sandbox::readable`).
+    #[cfg(target_os = "linux")]
+    fn readable_from_form(&self, form: &Form, repo: &Path) -> Result<Vec<String>, String> {
+        let home = store::home();
+        let typed = crate::sandbox::entries(&form.value(ALSO_READABLE));
+        for t in &typed {
+            crate::sandbox::readable(t, &home, repo)
+                .map_err(|e| format!("{ALSO_READABLE}: {e}"))?;
+        }
+        Ok(typed)
+    }
+
+    /// Why project `p`'s Sandbox can't be turned on now, if so.
+    #[cfg(target_os = "linux")]
+    fn sandbox_refusal(&self, p: usize) -> Result<(), String> {
+        let repo = &self.projects[p].repo;
+        let running: Vec<&str> = (self.tickets.iter())
+            .filter(|tv| &tv.t.repo == repo)
+            .filter(|tv| {
+                tv.session.is_some()
+                    || crate::resume::runs(&crate::resume::owner_file(&tv.t.repo, &tv.t.key))
+            })
+            .map(|tv| tv.t.display())
+            .collect();
+        if !running.is_empty() {
+            return Err(format!(
+                "Sandbox: stop its sessions first ({}): they'd go on running unsandboxed",
+                untrusted::line(&running.join(", "))
+            ));
+        }
+        let drives = crate::sandbox::drives().map_err(|e| format!("Sandbox: {e}"))?;
+        if drives.iter().any(|d| repo.starts_with(d)) {
+            return Err("Sandbox: the project is on a Windows drive, where clones can't be kept; \
+                        move it into WSL's own disk (under ~) to sandbox it"
+                .into());
+        }
+        Ok(())
+    }
+
+    /// Saves project `p` changed to `project` before anything goes by it, when its sandbox
+    /// changes: a sandboxed session starts by the saved state (`taskman resume`, the hooks), so
+    /// the TUI's own view never runs ahead of it. Err, with nothing changed, when it can't be.
+    fn save_sandbox_first(&mut self, p: usize, project: &Project) -> Result<(), String> {
+        let old = &self.projects[p];
+        if (old.sandboxed, &old.sandbox_readable, &old.sandbox_hosts)
+            == (project.sandboxed, &project.sandbox_readable, &project.sandbox_hosts)
+        {
+            return Ok(());
+        }
+        let old = std::mem::replace(&mut self.projects[p], project.clone());
+        let saved = self.try_save();
+        self.projects[p] = old;
+        saved.map_err(|e| format!("Not saved: {e}"))
     }
 
     pub(super) fn add_project(&mut self, project: Project) {

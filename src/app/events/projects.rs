@@ -567,3 +567,112 @@ fn a_project_through_a_link_into_a_clone_is_refused() {
     assert!(saved().projects.is_empty());
     crate::clone::forget_guard();
 }
+
+// ---- the Sessions section: Sandbox and what a sandboxed session may also reach ---------------
+
+/// Sandbox shows for a project with git and a tracker; what it may also reach, only while it's
+/// on. Hidden, the saved value stays.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_row_shows_with_git_and_a_tracker() {
+    let mut app = acme_app();
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
+    let rows = shown(&app);
+    assert!(rows.contains(&"Sandbox") && !rows.contains(&"Also readable"), "{rows:?}");
+    choose(&mut app, "Sandbox", "On");
+    let rows = shown(&app);
+    assert!(rows.contains(&"Also readable") && rows.contains(&"Also reachable"), "{rows:?}");
+    assert!(hint_of(&app, "Sandbox").contains("hooks, plugins and MCP servers still run outside"));
+    // No tracker: agents only, which don't run sandboxed.
+    app.open_settings(crate::app::SettingsItem::Project(1), true);
+    assert!(!shown(&app).contains(&"Sandbox"));
+    // Saved on, then the tracker taken away: the row goes, the setting stays.
+    app.projects[0].sandboxed = true;
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
+    choose(&mut app, "Tracker", "None");
+    assert!(!shown(&app).contains(&"Sandbox"));
+    submit(&mut app);
+    assert!(saved().projects[0].sandboxed);
+}
+
+/// Turning Sandbox on is saved before anything goes by it, and refused while a session of the
+/// project runs, with Folder inside the checkout, or when it can't be saved. Agents are said not
+/// to start.
+#[cfg(target_os = "linux")]
+#[test]
+fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
+    let mut app = acme_app();
+    let on = |app: &mut App| {
+        app.open_settings(crate::app::SettingsItem::Project(0), true);
+        answer_choices(app, Ok(&[("ENG", "Engineering")]));
+        choose(app, "Sandbox", "On");
+        submit(app);
+    };
+    attach(&mut app, "ENG-52", "");
+    on(&mut app);
+    let why = form_error(&app).unwrap_or_default();
+    assert!(why.contains("stop its sessions first (ENG-52)"), "{why}");
+    assert!(!app.projects[0].sandboxed);
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+    app.tickets[i].session = None;
+    app.projects[0].worktrees.inside = true;
+    on(&mut app);
+    assert!(form_error(&app).unwrap_or_default().starts_with("Folder:"));
+    app.projects[0].worktrees.inside = false;
+    // A save that fails changes nothing.
+    use std::os::unix::fs::PermissionsExt;
+    let state = store::state_dir();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
+    on(&mut app);
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(form_error(&app).unwrap_or_default().starts_with("Not saved:"));
+    assert!(!app.projects[0].sandboxed);
+    on(&mut app);
+    assert_eq!(form_error(&app), None);
+    assert!(app.projects[0].sandboxed && saved().projects[0].sandboxed);
+    let file = std::fs::read_to_string(store::state_dir().join("tickets.json")).unwrap();
+    assert!(file.starts_with(r#"{"format":2"#) || file.contains(r#""format": 2"#), "{file}");
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("2 agents in this project won't start while Sandbox is on"), "{said}");
+}
+
+/// What a sandboxed session may also reach: exact hosts, a port allowed, and folders outside
+/// the checkout, each said when it isn't one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxed_project_takes_exact_hosts_and_folders_outside_its_checkout() {
+    let mut app = acme_app();
+    app.projects[0].sandboxed = true;
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
+    answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    fill(&mut app, "Also reachable", "*.example.com");
+    submit(&mut app);
+    let why = form_error(&app).unwrap_or_default();
+    assert!(why.starts_with("Also reachable:") && why.contains("wildcards"), "{why}");
+    fill(&mut app, "Also reachable", "Example.com:8080, api.example.com");
+    fill(&mut app, "Also readable", "/src/acme/docs");
+    submit(&mut app);
+    let why = form_error(&app).unwrap_or_default();
+    assert!(why.starts_with("Also readable:") && why.contains("checkout"), "{why}");
+    fill(&mut app, "Also readable", "~/notes, /opt/docs");
+    submit(&mut app);
+    assert_eq!(form_error(&app), None);
+    let acme = &saved().projects[0];
+    assert_eq!(acme.sandbox_hosts, ["example.com:8080", "api.example.com"]);
+    assert_eq!(acme.sandbox_readable, ["~/notes", "/opt/docs"]);
+}
+
+/// A sandboxed project takes no agent, and nothing stacks on a sandboxed ticket.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxed_project_takes_no_agent_and_no_stack() {
+    let mut app = acme_app();
+    assert!(!app.base_candidates(0, None).is_empty());
+    app.projects[0].sandboxed = true;
+    let why = app.add_agent(0, "helper", crate::store::Cli::Claude, None, false).err();
+    assert!(why.unwrap_or_default().contains("agents don't run sandboxed"));
+    assert!(app.base_candidates(0, None).is_empty());
+    let why = app.base_named(0, "ENG-52").unwrap_err();
+    assert!(why.contains("nothing stacks on it"), "{why}");
+}
