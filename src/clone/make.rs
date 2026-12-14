@@ -123,7 +123,9 @@ fn origin_default(host: &Host, repo: &Path) -> Result<Option<String>, String> {
     let o = ran(&mut cmd, None, GIT_LIMIT)?;
     match o.status.code() {
         Some(0) => {}
-        _ if no_such_remote(o.status.code(), &said(&o)) => return Ok(None),
+        _ if no_such_remote(o.status.code(), &String::from_utf8_lossy(&o.stderr)) => {
+            return Ok(None);
+        }
         _ => {
             return Err(format!(
                 "taskman couldn't tell whether the repository has an origin ({})",
@@ -143,10 +145,15 @@ fn origin_default(host: &Host, repo: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Whether `git remote get-url`'s answer says the remote isn't there: code 2 from git 2.30, and
-/// before that its message (in English: `LC_ALL=C`, `Host::env`) with code 128.
-fn no_such_remote(code: Option<i32>, said: &str) -> bool {
-    code == Some(2) || said.contains("No such remote")
+/// Whether `git remote get-url origin`'s answer says origin isn't there: code 2 from git 2.30,
+/// and before that code 128 with a line that is exactly its message (in English: `LC_ALL=C`,
+/// `Host::env`), never a word a path could hold.
+fn no_such_remote(code: Option<i32>, stderr: &str) -> bool {
+    match code {
+        Some(2) => true,
+        Some(128) => stderr.lines().any(|l| l.trim_end() == "fatal: No such remote 'origin'"),
+        _ => false,
+    }
 }
 
 /// Deletes the record's branch and its `set` ref together, in one transaction, with the branch's
@@ -427,6 +434,8 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
     };
     // A branch reset away from `start` meanwhile brings it no more: its `set` ref still holds it.
     if found(start)?.is_none() {
+        // Again: the first fetch may have taken long enough for `.git` to be pointed elsewhere.
+        crate::git::project_apart(repo).map_err(|e| e.to_string())?;
         let mut fetch = git();
         fetch.args(["fetch", "-q", "--no-recurse-submodules", "origin", &record.reference("set")]);
         run(&mut fetch, CLONE_LIMIT, fetching)?;
@@ -806,8 +815,9 @@ mod tests {
     }
 
     /// No git on the host runs in a clone's repository for a project whose `.git` came to lead
-    /// into one, by a link or a `gitdir:` file: not the branch steps, nor the fetch a clone is
-    /// made with, which would run git-upload-pack there.
+    /// into one, by a link or a `gitdir:` file, or whose git folder names a clone's as its common
+    /// folder: not the branch steps, nor the fetch a clone is made with, which would run
+    /// git-upload-pack there.
     #[test]
     fn a_project_leading_into_a_clone_gets_no_host_git() {
         let (host, repo, mut r) = setup("led");
@@ -829,6 +839,15 @@ mod tests {
         std::fs::write(repo.join(".git"), format!("gitdir: {}\n", other.join(".git").display()))
             .unwrap();
         refused(undo_branch(&host, &repo, &r).unwrap_err());
+        // Its own git folder again, naming the clone's as its common folder, which git follows.
+        std::fs::remove_file(repo.join(".git")).unwrap();
+        std::fs::rename(repo.parent().unwrap().join("acme.git"), repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/commondir"), format!("{}\n", other.join(".git").display()))
+            .unwrap();
+        let named = |why: String| assert!(why.contains("(commondir)"), "{why}");
+        named(undo_branch(&host, &repo, &r).unwrap_err());
+        named(repository(&host, &repo, &r).unwrap_err());
+        assert!(!r.path.join(".git/config").exists(), "git ran in the clone being made");
         assert!(folder::delete(&r, At::Path, true).is_ok());
         crate::clone::forget_guard();
     }
@@ -837,8 +856,12 @@ mod tests {
     #[test]
     fn no_such_remote_is_told_on_every_git() {
         assert!(no_such_remote(Some(2), "error: No such remote 'origin'"));
-        assert!(no_such_remote(Some(128), "fatal: No such remote 'origin'"));
+        assert!(no_such_remote(Some(128), "fatal: No such remote 'origin'\n"));
         assert!(!no_such_remote(Some(128), "fatal: bad config variable 'remote.origin.url'"));
+        // Not the words in a path git names.
+        let path = "fatal: bad config line 1 in file /src/No such remote 'origin'/.git/config";
+        assert!(!no_such_remote(Some(128), path));
+        assert!(!no_such_remote(Some(1), "fatal: No such remote 'origin'"));
         assert!(!no_such_remote(Some(1), ""));
         assert!(!no_such_remote(None, ""));
     }

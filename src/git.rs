@@ -341,12 +341,21 @@ fn apart_resolved(folders: &[&Path]) -> io::Result<()> {
 
 /// Whether git on the host may run in the project at `repo` with nothing pinned for it, as the
 /// git a clone is made with does (`clone::make`): the guard, as `pinned` applies it, on `repo`
-/// and its git and common folders, as given and as resolved. So no setting of a clone's is read
-/// or written, whatever `repo`'s `.git` became after the project was added.
+/// and its git and common folders, as given and as resolved; and refused when its git folder
+/// names another common folder (`commondir`), which git would follow with nothing pinned. So no
+/// git folder of a clone's is the one git works in, whatever `repo`'s `.git` became after the
+/// project was added. Folders only: a file the user links into a clone from inside their own git
+/// folder (its `config`, `hooks`, `objects/info/alternates`) isn't followed up.
 pub fn project_apart(repo: &Path) -> io::Result<()> {
     allowed(repo, repo)?;
     let own = own_folders(repo)?;
-    apart_resolved(&[repo, &own.git_dir, &own.common])
+    apart_resolved(&[repo, &own.git_dir, &own.common])?;
+    if !finds_common(&own.git_dir, &own.common) {
+        let why = "its git folder names another common folder (commondir), so taskman makes no \
+                   clone from it";
+        return Err(refusal(repo, why));
+    }
+    Ok(())
 }
 
 /// The paths whose owner is looked at before git is trusted with the repository `found`: at least

@@ -662,10 +662,7 @@ pub mod scratch {
             Some(libc::ENOENT) => return Ok(()),
             _ => return failed(),
         }
-        // SAFETY: as above.
-        if unsafe { libc::fchmodat(dir, c.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-            return failed();
-        }
+        open_up(dir, &c)?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: as above.
         let fd = unsafe { libc::openat(dir, c.as_ptr(), flags) };
@@ -682,6 +679,38 @@ pub mod scratch {
             return failed();
         }
         Ok(())
+    }
+
+    /// Opens up the folder `name` in `dir` to its owner (0700), never through a link.
+    fn open_up(dir: RawFd, name: &CStr) -> io::Result<()> {
+        // SAFETY: a descriptor that's open, and a NUL-terminated name that outlives the call.
+        if unsafe { libc::fchmodat(dir, name.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        // glibc before 2.32 has no fchmodat that follows no link: by the folder's descriptor.
+        #[cfg(target_os = "linux")]
+        if e.raw_os_error() == Some(libc::EOPNOTSUPP) {
+            return open_up_by_descriptor(dir, name);
+        }
+        Err(e)
+    }
+
+    /// What glibc 2.32's fchmodat does without following a link: the folder opened by its path
+    /// alone (a link refused), and changed through /proc's name for that descriptor.
+    #[cfg(target_os = "linux")]
+    fn open_up_by_descriptor(dir: RawFd, name: &CStr) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: a descriptor that's open, and a NUL-terminated name that outlives the call.
+        let fd = unsafe { libc::openat(dir, name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor just opened, owned by nothing else.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let at = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700))
     }
 
     /// The names in the open folder `fd`, but `.` and `..`.
@@ -747,6 +776,28 @@ pub mod scratch {
     /// Makes `dir`, another thread's folder, this thread's; it's left for that thread to remove.
     pub fn lend(dir: PathBuf) {
         LENT.with(|l| *l.borrow_mut() = Some(dir));
+    }
+
+    /// The way a folder is opened up where glibc can't: by its descriptor, a link refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opens_up_a_folder_by_its_descriptor() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = dir().join("open-up");
+        let outside = dir().join("open-up-outside");
+        std::fs::create_dir_all(root.join("shut")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        std::fs::set_permissions(root.join("shut"), PermissionsExt::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&outside, PermissionsExt::from_mode(0o500)).unwrap();
+        let parent = std::fs::File::open(&root).unwrap();
+        let name = |n: &str| CString::new(n).unwrap();
+        open_up_by_descriptor(parent.as_raw_fd(), &name("shut")).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&root.join("shut")), 0o700);
+        assert!(open_up_by_descriptor(parent.as_raw_fd(), &name("link")).is_err());
+        assert_eq!(mode(&outside), 0o500, "the link was followed");
+        std::fs::set_permissions(&outside, PermissionsExt::from_mode(0o700)).unwrap();
     }
 
     /// Closed-off folders go, and so do links, without what they lead to.

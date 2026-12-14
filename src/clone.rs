@@ -1389,12 +1389,19 @@ pub(crate) mod tests {
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{}", dir.display());
         }
         // Through git::run, on a repository git would otherwise run in.
-        let made = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .arg(root.join("clone"))
-            .status()
-            .unwrap();
-        assert!(made.success());
+        // The test's own git, apart from the developer's: no configuration of theirs or the
+        // system's, no hooks, and no repository the environment names.
+        let git = |dir: &Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
+                cmd.env_remove(var);
+            }
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd.env("HOME", &root).args(["-c", "core.hooksPath=/dev/null", "-C"]).arg(dir);
+            let o = cmd.args(["-c", "user.name=t", "-c", "user.email=t@e"]).args(args).output();
+            assert!(o.unwrap().status.success(), "{args:?}");
+        };
+        git(&root.join("clone"), &["init", "-q"]);
         let e = crate::git::run(&real, &["status"], Duration::from_secs(10)).unwrap_err();
         assert!(crate::git::refused(&e) && e.to_string().contains("own clone"), "{e}");
         // Paths outside the clone that lead into it, as resolved: the link itself, and projects
@@ -1406,32 +1413,24 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&by_file).unwrap();
         let gitdir = format!("gitdir: {}\n", root.join("clone/.git").display());
         std::fs::write(by_file.join(".git"), gitdir).unwrap();
-        for at in [&link, &by_link, &by_file] {
+        // One naming a folder in the clone that isn't there: compared as given, as it can't be
+        // resolved.
+        let by_missing = root.join("by-missing");
+        std::fs::create_dir_all(&by_missing).unwrap();
+        let gitdir = format!("gitdir: {}\n", root.join("clone/.git/missing").display());
+        std::fs::write(by_missing.join(".git"), gitdir).unwrap();
+        for at in [&link, &by_link, &by_file, &by_missing] {
             let e = crate::git::run(at, &["status"], Duration::from_secs(10)).unwrap_err();
             let shown = at.display();
             assert!(crate::git::refused(&e) && e.to_string().contains("own clone"), "{shown}: {e}");
         }
         // A worktree's record, which git is given as its folder, a link into the clone's.
         let acme = root.join("acme");
-        let git = |args: &[&str]| {
-            let o = std::process::Command::new("git").arg("-C").arg(&acme).args(args).output();
-            assert!(o.unwrap().status.success(), "{args:?}");
-        };
         std::fs::create_dir_all(&acme).unwrap();
-        git(&["init", "-q"]);
-        git(&[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@e",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "x",
-        ]);
+        git(&acme, &["init", "-q"]);
+        git(&acme, &["commit", "-q", "--allow-empty", "-m", "x"]);
         let wt = root.join("wt");
-        git(&["worktree", "add", "-q", &wt.to_string_lossy()]);
+        git(&acme, &["worktree", "add", "-q", &wt.to_string_lossy()]);
         let record = acme.join(".git/worktrees/wt");
         std::fs::remove_dir_all(&record).unwrap();
         std::os::unix::fs::symlink(root.join("clone/.git"), &record).unwrap();
