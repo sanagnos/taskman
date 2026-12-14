@@ -278,6 +278,10 @@ fn start_of(
 
 /// Where a sandboxed ticket's clone's branch starts, as `create` would start a worktree's
 /// (`start_of`).
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only sandboxed sessions use it, on Linux; tested everywhere")
+)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Starting {
     /// The commit, resolved.
@@ -292,6 +296,10 @@ pub struct Starting {
 
 /// Where a clone's `branch` starts (`Starting`): what `create` would check out, as a commit, made
 /// nowhere. Slow: it fetches.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only sandboxed sessions use it, on Linux; tested everywhere")
+)]
 pub fn starting_commit(repo: &Path, branch: &str, base: Option<&str>) -> Result<Starting, String> {
     if !ok(&git(repo, &["check-ref-format", "--branch", branch])) {
         return Err(format!(

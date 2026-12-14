@@ -2,9 +2,7 @@
 //! `jail.rs`.
 
 pub mod env;
-#[cfg(target_os = "linux")]
 pub mod launch;
-#[cfg(target_os = "linux")]
 pub mod preflight;
 pub mod readable;
 pub mod settings;
@@ -12,13 +10,9 @@ pub mod temp;
 
 use std::path::{Path, PathBuf};
 
-/// What a sandboxed session's launch is built from (`preflight::Policy`). None outside Linux,
-/// where sandboxed sessions don't start.
-#[cfg(target_os = "linux")]
+/// What a sandboxed session's launch is built from (`preflight::Policy`). Outside Linux, where
+/// sandboxed sessions don't start, main.rs's stand-in has one that can't be made.
 pub use preflight::Policy;
-#[cfg(not(target_os = "linux"))]
-#[derive(Debug, Clone, PartialEq)]
-pub enum Policy {}
 
 /// Every folder a sandboxed session can write (the write list), which no program taskman runs for
 /// one is found in (`jail::Programs::find_apart`, which resolves each) and no path its environment

@@ -250,6 +250,7 @@ fn hooks(command: impl Fn(&str) -> String) -> Value {
 /// which would run on the host, in the clone. Err, saying why, when a path can't be written into a
 /// command line whole (`Session::words`) or into the sandbox's settings (`sandbox::launch::apply`):
 /// the session doesn't start with less.
+#[cfg(target_os = "linux")]
 pub fn sandboxed_settings_json(
     exe: &Path,
     state: &Path,
@@ -272,7 +273,6 @@ pub fn sandboxed_settings_json(
     let state = quote(state.to_str().ok_or_else(|| odd(state))?);
     let program = quote(exe.to_str().ok_or_else(|| odd(exe))?);
     // What its turn's end fetches the clone's branch with (`fetch_turn`).
-    #[cfg(target_os = "linux")]
     let told = {
         let (git, bwrap) = (&policy.programs.git, &policy.programs.bwrap);
         let git = quote(git.to_str().ok_or_else(|| odd(git))?);
@@ -286,10 +286,7 @@ pub fn sandboxed_settings_json(
         "permissions": { "deny": guarded.deny_rules() },
         "statusLine": { "type": "command", "command": line, "refreshInterval": statusline::EVERY_SECS },
     });
-    #[cfg(target_os = "linux")]
     crate::sandbox::launch::apply(&mut settings, policy)?;
-    #[cfg(not(target_os = "linux"))]
-    match *policy {}
     Ok(settings.to_string())
 }
 
@@ -513,6 +510,7 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
 /// the 5 s Claude Code gives the hook, with time to start it, to set the record's `import` ref
 /// (`fetch::IMPORT_GRACE` past this), for a git that won't stop to be ended (`proc::STOP_GRACE`)
 /// and to end.
+#[cfg(target_os = "linux")]
 const TURN_FETCH_BY: Duration = Duration::from_millis(3800);
 
 /// The note beside a sandboxed session's status file `status` that says its branch wasn't brought
@@ -524,6 +522,7 @@ pub fn fetched_path(status: &Path) -> PathBuf {
 
 /// Writes the fetched note beside status file `status` (`fetched_path`): `none` when nothing came
 /// across, and why; or clears it when the branch was brought in and followed.
+#[cfg(target_os = "linux")]
 pub fn write_fetched(status: &Path, note: Option<(bool, &str)>) {
     let path = fetched_path(status);
     // Whole or not at all: the TUI may read it as it's written.

@@ -126,16 +126,19 @@ fn list_rows(app: &App) -> std::ops::Range<u16> {
 
 // ---- sessions, their claims and saving -----------------------------------------------------
 
+#[cfg(target_os = "linux")]
 /// A folder closed to writes (mode 500) until it's dropped, so a test that fails part-way still
 /// leaves it as it was.
 struct Shut(std::path::PathBuf);
 
+#[cfg(target_os = "linux")]
 fn shut(dir: &std::path::Path) -> Shut {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
     Shut(dir.to_path_buf())
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Shut {
     fn drop(&mut self) {
         use std::os::unix::fs::PermissionsExt;
@@ -143,6 +146,7 @@ impl Drop for Shut {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Whether the tests run as root, whom a folder closed to writes doesn't stop: a test that needs
 /// it to says it's skipped, rather than pass for nothing.
 fn skipped_as_root() -> bool {

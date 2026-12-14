@@ -49,9 +49,15 @@ mod proctree;
 #[cfg(test)]
 mod replay;
 mod resume;
-// Linux only, as the jail that uses it is.
+// Linux only, as the jail that uses it is. Elsewhere, only what code built everywhere names: a
+// policy that can't be made, so a sandboxed launch can't be either.
 #[cfg(target_os = "linux")]
 mod sandbox;
+#[cfg(not(target_os = "linux"))]
+mod sandbox {
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Policy {}
+}
 mod selection;
 mod service;
 mod session;
@@ -1420,5 +1426,336 @@ mod tests {
         let start = Instant::now();
         assert_eq!(tty.wait_held(wait), Input::Ready);
         assert!(start.elapsed() >= wait, "returned after {:?}", start.elapsed());
+    }
+    /// Code built on every platform names nothing in a Linux-only module, only what a stand-in
+    /// built elsewhere holds (main.rs's `mod sandbox`, with its `Policy`). Only macOS CI builds
+    /// the code elsewhere, so this reads the source instead, from main.rs along its `mod`s. A
+    /// Linux gate is a `cfg` naming `target_os = "linux"` with no `not` or `any`, on a `mod`,
+    /// an item, a field or a statement.
+    #[test]
+    fn code_built_everywhere_names_only_what_is_there_everywhere() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (modules, stand_ins) = linux_only::read(&src.join("main.rs"));
+        let gated = |path: &[&str]| modules.iter().any(|m| m.gated && m.path == path);
+        for known in [&["sandbox"][..], &["clone", "fetch"], &["app", "clones"], &["jail"]] {
+            assert!(gated(known), "{known:?} isn't found Linux-only");
+        }
+        assert!(!gated(&["hook"]) && !gated(&["app", "launch"]));
+        let wrong = linux_only::wrong(&modules, &stand_ins);
+        let wrong: Vec<String> = wrong
+            .iter()
+            .map(|(m, n)| {
+                let at = m.file.strip_prefix(&src).unwrap().display();
+                format!("src/{at}:{n}: {}", m.lines[n - 1].0.trim())
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "named outside Linux, where it isn't built:\n{}",
+            wrong.join("\n")
+        );
+    }
+
+    /// What the reading finds, on a crate of its own: a gated module's names from code built
+    /// everywhere, except its stand-in's; and nothing in comments, strings or gated code.
+    #[test]
+    fn a_linux_only_name_in_code_built_everywhere_is_found() {
+        let dir = crate::store::scratch::dir().join("linux-only");
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        let main = "#[cfg(target_os = \"linux\")]\nmod a;\n#[cfg(not(target_os = \"linux\"))]\n\
+                    mod a {\n    pub enum P {}\n}\nmod b;\n";
+        std::fs::write(dir.join("main.rs"), main).unwrap();
+        std::fs::write(dir.join("a.rs"), "pub mod c;\npub enum P {}\n").unwrap();
+        std::fs::write(dir.join("a/c.rs"), "pub fn f() {}\n").unwrap();
+        let b = [
+            "// crate::a::c::f in a comment",
+            "fn ok(p: crate::a::P) {}",
+            "#[cfg(target_os = \"linux\")]",
+            "#[cfg_attr(",
+            "    test,",
+            "    expect(dead_code)",
+            ")]",
+            "fn gated(",
+            "    x: u8,",
+            ") {",
+            "    crate::a::c::f();",
+            "}",
+            "fn s() {",
+            "    #[cfg(target_os = \"linux\")]",
+            "    let x = {",
+            "        crate::a::c::f()",
+            "    };",
+            "    let y = \"crate::a::c::f\";",
+            "    let z = r#\"crate::a::c::f\"#;",
+            "}",
+            "fn wrong() { crate::a::c::f(); }",
+            "use crate::a::{P, c};",
+            "fn also(p: crate::a::Q) {}",
+        ];
+        std::fs::write(dir.join("b.rs"), b.join("\n")).unwrap();
+        let (modules, stand_ins) = linux_only::read(&dir.join("main.rs"));
+        assert!(modules.iter().find(|m| m.path == ["a", "c"]).unwrap().gated);
+        assert_eq!(stand_ins[&vec!["a".to_string()]], ["P"]);
+        let lines: Vec<usize> =
+            linux_only::wrong(&modules, &stand_ins).iter().map(|w| w.1).collect();
+        assert_eq!(lines, [21, 22, 23]);
+    }
+}
+
+/// Reading the source for which code is built on Linux only (`tests::code_built_everywhere_…`).
+#[cfg(test)]
+mod linux_only {
+    use regex::Regex;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    /// A name, and a word's edge, in ASCII: the crate's regex has no Unicode classes.
+    const ID: &str = "[A-Za-z0-9_]+";
+    const B: &str = r"(?-u:\b)";
+
+    /// A module's file, its path in the crate, whether it's built on Linux only, and its lines
+    /// with comments and strings blanked, each with whether a gate holds it.
+    pub struct Module {
+        pub file: PathBuf,
+        pub path: Vec<String>,
+        pub gated: bool,
+        pub lines: Vec<(String, bool)>,
+    }
+
+    /// The modules from main.rs at `main` down, and the stand-ins' names (`walk`).
+    pub fn read(main: &Path) -> (Vec<Module>, HashMap<Vec<String>, Vec<String>>) {
+        let (mut modules, mut stand_ins) = (Vec::new(), HashMap::new());
+        walk(main, &[], false, &mut modules, &mut stand_ins);
+        (modules, stand_ins)
+    }
+
+    /// Each line, counted from 1, of a module built everywhere that names something in a
+    /// Linux-only one that its stand-in doesn't hold.
+    pub fn wrong<'a>(
+        modules: &'a [Module],
+        stand_ins: &HashMap<Vec<String>, Vec<String>>,
+    ) -> Vec<(&'a Module, usize)> {
+        let gated: Vec<&Vec<String>> =
+            modules.iter().filter(|m| m.gated).map(|m| &m.path).collect();
+        let mut out = Vec::new();
+        for m in modules.iter().filter(|m| !m.gated) {
+            let paths: Vec<(Paths, &[String])> = (gated.iter())
+                .map(|g| (Paths::new(&m.path, g), stand_ins.get(*g).map_or(&[][..], Vec::as_slice)))
+                .collect();
+            for (n, (line, gate)) in m.lines.iter().enumerate() {
+                let wrong = |(p, allowed): &(Paths, &[String])| {
+                    p.named(line).iter().any(|x| !allowed.contains(x))
+                };
+                if !gate && paths.iter().any(wrong) {
+                    out.push((m, n + 1));
+                }
+            }
+        }
+        out
+    }
+
+    /// The modules from `file` (module `path`) down, into `out`; and the names the stand-in for
+    /// each Linux-only module holds (`#[cfg(not(target_os = "linux"))] mod x { … }`).
+    pub fn walk(
+        file: &Path,
+        path: &[String],
+        gated: bool,
+        out: &mut Vec<Module>,
+        stand_ins: &mut HashMap<Vec<String>, Vec<String>>,
+    ) {
+        let text = std::fs::read_to_string(file).unwrap();
+        let raw: Vec<&str> = text.lines().collect();
+        let lines = gates(&raw, &blank(&text));
+        let dir = match file.file_name().and_then(|n| n.to_str()) {
+            Some("main.rs" | "mod.rs") => file.parent().unwrap().to_path_buf(),
+            _ => file.with_extension(""),
+        };
+        let declared =
+            Regex::new(&format!(r"^(?:pub(?:\([^)]*\))? )?mod ({ID}) *(;|\{{)")).unwrap();
+        let elsewhere = r#"#[cfg(not(target_os = "linux"))]"#;
+        let named = format!(r"{B}pub (?:enum|struct|fn|type|const|trait|mod) ({ID})");
+        let named = Regex::new(&named).unwrap();
+        for (n, (line, gate)) in lines.iter().enumerate() {
+            let Some(c) = declared.captures(line.trim()) else { continue };
+            let mut child = path.to_vec();
+            child.push(c[1].to_string());
+            if &c[2] == ";" {
+                let one = dir.join(format!("{}.rs", &c[1]));
+                let file = if one.exists() { one } else { dir.join(&c[1]).join("mod.rs") };
+                walk(&file, &child, gated || *gate, out, stand_ins);
+            } else if n > 0 && raw[n - 1].trim() == elsewhere {
+                let mut depth = 0;
+                let mut names = Vec::new();
+                for (l, _) in &lines[n..] {
+                    depth += brackets(l, "{", "}");
+                    names.extend(named.captures_iter(l).map(|c| c[1].to_string()));
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                stand_ins.insert(child, names);
+            }
+        }
+        out.push(Module { file: file.into(), path: path.to_vec(), gated, lines });
+    }
+
+    /// The paths by which module `from` can name what's in module `g`: the crate's own, and
+    /// those relative to `from`.
+    struct Paths {
+        last: String,
+        ways: Vec<Regex>,
+    }
+
+    impl Paths {
+        fn new(from: &[String], g: &[String]) -> Paths {
+            let (parent, last) = g.split_at(g.len() - 1);
+            let mut ways = vec![format!(r"{B}crate::{}", g.join("::"))];
+            if from == parent {
+                ways.push(format!(r"(?:^|[^:A-Za-z0-9_.])(?:self::)?{}", last[0]));
+            }
+            if from.len() == g.len() && from[..from.len() - 1] == *parent {
+                ways.push(format!(r"{B}super::{}", last[0]));
+            }
+            let ways = ways.iter().map(|w| Regex::new(&format!(r"{w}{B}(::({ID}|\{{))?")).unwrap());
+            Paths { last: last[0].clone(), ways: ways.collect() }
+        }
+
+        /// What `line` names through them: each name after a path (`{` for a list).
+        fn named(&self, line: &str) -> Vec<String> {
+            if !line.contains(&self.last) {
+                return Vec::new();
+            }
+            let mut found = Vec::new();
+            for c in self.ways.iter().flat_map(|re| re.captures_iter(line)) {
+                // A bare name with no path after it is another thing of that name.
+                match c.get(2) {
+                    Some(name) => found.push(name.as_str().to_string()),
+                    None if c[0].contains("::") => found.push(String::new()),
+                    None => {}
+                }
+            }
+            found
+        }
+    }
+
+    /// `text` with what's in comments, strings and characters blanked, its lines kept.
+    fn blank(text: &str) -> String {
+        let b: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        let keep = |c: char, out: &mut String| out.push(if c == '\n' { '\n' } else { ' ' });
+        while i < b.len() {
+            let at = |k: usize| b.get(i + k).copied().unwrap_or('\0');
+            if at(0) == '/' && at(1) == '/' {
+                while i < b.len() && b[i] != '\n' {
+                    i += 1;
+                }
+            } else if at(0) == '/' && at(1) == '*' {
+                while i < b.len() && !(b[i] == '*' && b.get(i + 1) == Some(&'/')) {
+                    keep(b[i], &mut out);
+                    i += 1;
+                }
+                i += 2;
+            } else if at(0) == 'r'
+                && (at(1) == '"' || (at(1) == '#' && (at(2) == '"' || at(2) == '#')))
+                && !b.get(i.wrapping_sub(1)).is_some_and(|c| c.is_alphanumeric() && *c != 'b')
+            {
+                let hashes = b[i + 1..].iter().take_while(|c| **c == '#').count();
+                let closes =
+                    |k: usize| b[k] == '"' && (1..=hashes).all(|h| b.get(k + h) == Some(&'#'));
+                out.push_str("\"\"");
+                i += 2 + hashes;
+                while i < b.len() && !closes(i) {
+                    keep(b[i], &mut out);
+                    i += 1;
+                }
+                i += 1 + hashes;
+            } else if at(0) == '"' {
+                out.push('"');
+                i += 1;
+                while i < b.len() && b[i] != '"' {
+                    if b[i] == '\\' {
+                        keep(b[i], &mut out);
+                        i += 1;
+                    }
+                    if i < b.len() {
+                        keep(b[i], &mut out);
+                    }
+                    i += 1;
+                }
+                out.push('"');
+                i += 1;
+            } else if at(0) == '\'' && (at(2) == '\'' || at(1) == '\\') {
+                let from = if at(1) == '\\' { i + 3 } else { i + 2 };
+                let end = (from..b.len().min(i + 12)).find(|&k| b[k] == '\'');
+                out.push_str("' '");
+                i = end.map_or(i + 1, |k| k + 1);
+            } else {
+                out.push(at(0));
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// How many more of `open` than of `close` there are in `line`.
+    fn brackets(line: &str, open: &str, close: &str) -> i32 {
+        line.chars().fold(0, |n, c| n + i32::from(open.contains(c)) - i32::from(close.contains(c)))
+    }
+
+    /// Whether attribute line `t` gates what follows on Linux.
+    fn linux(t: &str) -> bool {
+        t.starts_with("#[cfg(")
+            && t.contains(r#"target_os = "linux""#)
+            && !t.contains("not(")
+            && !t.contains("any(")
+    }
+
+    /// `text`'s lines (`raw` before `blank`), each with whether a Linux gate holds it: the
+    /// gate's own line, any attributes after it, then what it's on, to where that ends (`;`, `,`
+    /// or `}` back at the depth it started at, counting every kind of bracket).
+    fn gates(raw: &[&str], text: &str) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        let (mut depth, mut pending, mut gate, mut attr_from) = (0i32, false, None, None::<i32>);
+        for (line, raw) in text.lines().zip(raw) {
+            let t = line.trim();
+            let attr = raw.trim();
+            let moved = brackets(line, "({[", ")}]");
+            let ends = t.ends_with(';') || t.ends_with(',') || t.ends_with('}');
+            let before = depth;
+            depth += moved;
+            let held = if let Some(d) = gate {
+                if depth <= d && ends {
+                    gate = None;
+                }
+                true
+            } else if let Some(d) = attr_from {
+                // The rest of an attribute over several lines.
+                if depth <= d {
+                    attr_from = None;
+                }
+                true
+            } else if linux(attr) {
+                pending = true;
+                true
+            } else if pending && t.is_empty() {
+                true
+            } else if pending && attr.starts_with("#[") {
+                if depth > before {
+                    attr_from = Some(before);
+                }
+                true
+            } else if pending {
+                pending = false;
+                if !(depth <= before && ends) {
+                    gate = Some(before);
+                }
+                true
+            } else {
+                false
+            };
+            out.push((line.to_string(), held));
+        }
+        out
     }
 }

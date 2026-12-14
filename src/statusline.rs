@@ -203,6 +203,7 @@ impl Line {
     /// A sandboxed session's, for start `launch` with its status file at `status`: it saves the
     /// limits and the cost, and runs no line of the user's, which would run on the host, in the
     /// clone (`command` names no settings file, and `run` then runs nothing).
+    #[cfg(target_os = "linux")]
     pub fn sandboxed(status: &Path, launch: &str) -> Line {
         Line {
             own: Own::Quiet,

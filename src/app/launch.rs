@@ -60,6 +60,11 @@ pub struct Launch {
 #[derive(Clone, Copy)]
 pub enum Given<'a> {
     Token(Option<&'a crate::gh_auth::Token>),
+    // Made only by a sandboxed start, which runs on Linux only.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only sandboxed sessions use it, on Linux")
+    )]
     Sandbox(&'a crate::sandbox::Policy),
 }
 
@@ -609,7 +614,10 @@ impl App {
         policy: &crate::sandbox::Policy,
     ) -> Result<Launch, String> {
         #[cfg(not(target_os = "linux"))]
-        match *policy {}
+        {
+            let _ = (t, session, start, resume);
+            match *policy {}
+        }
         #[cfg(target_os = "linux")]
         {
             let url = self.issue_url(t).map(|u| format!(" ({u})")).unwrap_or_default();

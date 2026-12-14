@@ -383,6 +383,10 @@ fn apart_resolved(folders: &[&Path]) -> io::Result<()> {
 /// is: an entry that is a link into a clone (`config`, `refs`, `packed-refs`, `objects`, which git
 /// may write through), an `objects/info/alternates` line, or an `include.path` naming a clone's
 /// file.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only sandboxed sessions use it, on Linux; tested everywhere")
+)]
 pub fn project_folders(repo: &Path) -> io::Result<Folders> {
     allowed(repo, repo)?;
     let own = own_folders(repo)?;
@@ -413,6 +417,10 @@ pub fn project_folders(repo: &Path) -> io::Result<Folders> {
 }
 
 /// A project's git folder and common folder, resolved (`project_folders`).
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only sandboxed sessions use it, on Linux; tested everywhere")
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folders {
     pub git_dir: PathBuf,

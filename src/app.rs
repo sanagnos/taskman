@@ -407,13 +407,25 @@ pub struct App {
     closed_creating: std::collections::HashMap<u64, ClosedCreating>,
     /// The creation each clone being made is for, by record id: a worker's reply for another
     /// isn't its (`clones::Reply`).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only sandboxed sessions use it, on Linux")
+    )]
     clone_creations: std::collections::HashMap<String, u64>,
     /// Records not yet recovered since the start (`recover_clones`), by id: None while their
     /// folder is being looked at, else how long and why they're left alone ("this run: …",
     /// "until its step finishes: …"). Their tickets' clones aren't made, and the tickets don't
     /// close.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only sandboxed sessions use it, on Linux")
+    )]
     recovering: std::collections::HashMap<String, Option<String>>,
     /// Records whose branch a refresh is fetching (`fetch_clone`), by id: one fetch each at a time.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only sandboxed sessions use it, on Linux")
+    )]
     fetching: std::collections::HashSet<String>,
     /// Each sandboxed project's repository's common folder, resolved, as its clones' creations
     /// found it: a branch is one clone's across the checkouts of one repository. A hint, which

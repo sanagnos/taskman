@@ -524,6 +524,7 @@ pub fn not_ours(record: &Record, retry: bool) -> String {
 
 /// Whether `r`'s saved identity has a birth time, which tells its folder from a new one on the
 /// same inode without its token.
+#[cfg(target_os = "linux")]
 pub fn has_birth(r: &Record) -> bool {
     r.identity.is_some_and(|i| i.birth.is_some())
 }
@@ -900,6 +901,7 @@ fn read_listed(path: &Path, missing_ok: bool) -> Result<Paths, String> {
 /// Record `id`, as saved in the state folder `state`'s `tickets.json`: for a sandboxed session's
 /// hook, which is told the folder and the id on its command line. Err when it can't be read, as
 /// `read_listed` refuses it, or has no such record.
+#[cfg(target_os = "linux")]
 pub fn record_in(state: &Path, id: &str) -> Result<Record, String> {
     #[derive(Deserialize)]
     struct Saved {
