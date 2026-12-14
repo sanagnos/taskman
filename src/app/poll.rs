@@ -474,6 +474,7 @@ impl App {
         // once-a-second frame, which comes with the status poll after it: up to 1.3 s late.
         let now = crate::util::now();
         let limits_before = self.usage_line(now, usize::MAX);
+        let mut fetch_notes = Vec::new();
         for (i, tv) in self.tickets.iter_mut().enumerate() {
             if let Some(Away::Leaving(at)) = tv.away {
                 if tv.session.as_mut().is_none_or(Session::ended) || at.elapsed() >= HAND_OFF_WAIT {
@@ -568,6 +569,24 @@ impl App {
                     self.limits.fold(&reading, now);
                 }
             }
+            // A sandboxed session's last fetch says when its branch wasn't brought in, or didn't
+            // follow (`hook::fetched_path`): a toast when that's new, the pane's header while it
+            // holds.
+            if tv.t.clone_id.is_some() {
+                let note = crate::hook::fetched_path(&path);
+                let stamp = std::fs::metadata(&note).and_then(|m| m.modified()).ok();
+                if stamp != tv.fetch_stamp {
+                    tv.fetch_stamp = stamp;
+                    let text = stamp.and_then(|_| std::fs::read_to_string(&note).ok());
+                    let read = text.as_deref().and_then(crate::hook::read_fetched);
+                    let now = read.map(|(none, why)| (none, crate::untrusted::line(why)));
+                    if let Some(n) = now.as_ref().filter(|n| tv.fetch_note.as_ref() != Some(n)) {
+                        fetch_notes.push(fetch_toast(tv.t.display(), n));
+                    }
+                    tv.fetch_note = now;
+                    self.dirty.store(true, Ordering::Relaxed);
+                }
+            }
             // Whether Codex's reviewer or the user answers an approval request, from the screen.
             // Read only while one is held. A session running outside has no screen here, so no
             // reviewer shows: the request is the user's once `REVIEW_WAIT` is up.
@@ -637,6 +656,9 @@ impl App {
                         });
                 }
             }
+        }
+        for note in fetch_notes {
+            self.warn(note);
         }
         for i in handed_off {
             self.handed_off(i);
@@ -743,6 +765,14 @@ impl App {
             self.dirty.store(true, Ordering::Relaxed);
         }
         changed
+    }
+}
+
+/// What a toast says of ticket `name`'s fetch `note` (`TicketView::fetch_note`).
+pub(super) fn fetch_toast(name: &str, (none, why): &(bool, String)) -> String {
+    match none {
+        true => format!("{name}'s branch wasn't fetched: {why}"),
+        false => format!("{name}: {why}"),
     }
 }
 

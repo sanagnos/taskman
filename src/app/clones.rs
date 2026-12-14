@@ -20,6 +20,8 @@ const OBSERVE_LIMIT: Duration = Duration::from_secs(10);
 /// How long one of recovery's steps may take before it's said that its record is left alone
 /// until it finishes: a deletion can take minutes, within its own limit (`folder::delete`).
 const STEP_LIMIT: Duration = Duration::from_secs(30);
+/// How long a fetch a refresh asks for may take.
+const FETCH_LIMIT: Duration = clone::fetch::FETCH_LIMIT;
 
 /// What a clone's worker found or did, for the UI thread to save or apply.
 pub(in crate::app) enum Reply {
@@ -38,6 +40,8 @@ pub(in crate::app) enum Reply {
     /// A step recovery asked for hasn't finished in `STEP_LIMIT`: the record is said to be left
     /// alone until it does, when `Recovered` follows.
     Stalled { record: String, why: String },
+    /// A fetch a refresh asked for answered (`fetch_clone`).
+    Fetched { record: String, res: Result<clone::fetch::Fetched, String> },
 }
 
 pub(in crate::app) struct Reserved {
@@ -281,6 +285,7 @@ impl App {
             Reply::Built { n, record, res } => self.built(n, &record, res),
             Reply::Seen { record, seen, start } => self.seen(&record, &seen, start),
             Reply::Recovered { record, step, res } => self.recovered(&record, step, res),
+            Reply::Fetched { record, res } => self.fetched(&record, res),
             Reply::Stalled { record, why } => {
                 if let Some(r) = self.record(&record) {
                     let key = self.clones[r].owner.key.clone();
@@ -528,6 +533,74 @@ impl App {
     pub(crate) fn recover_clones(&mut self) {
         for record in self.clones.clone() {
             self.look_at(record, true);
+        }
+        // What fetches stopped part-way left in each repository (`fetch::sweep`).
+        let mut repos: Vec<PathBuf> = self.clones.iter().map(|r| r.owner.repo.clone()).collect();
+        repos.sort();
+        repos.dedup();
+        let writable = crate::sandbox::WriteList::new(&self.clones);
+        let report = self.reporter();
+        if !repos.is_empty() {
+            std::thread::spawn(move || {
+                let _ = report.caught(|| {
+                    let Ok(host) = Host::here(&writable.look()) else { return };
+                    for repo in &repos {
+                        clone::fetch::sweep(&host, repo);
+                    }
+                });
+            });
+        }
+    }
+
+    /// Fetches ticket `i`'s branch from its clone on a worker, as a refresh asks (`clone::fetch`):
+    /// only a clone that's ready and not being recovered, and one fetch of it at a time.
+    pub(in crate::app) fn fetch_clone(&mut self, i: usize) {
+        let Some(id) = self.tickets.get(i).and_then(|tv| tv.t.clone_id.clone()) else { return };
+        let Some(r) = self.record(&id) else { return };
+        if self.clones[r].stage != Stage::Ready || self.recovering.contains_key(&id) {
+            return;
+        }
+        if !self.fetching.insert(id.clone()) {
+            return;
+        }
+        let record = self.clones[r].clone();
+        let writable = crate::sandbox::WriteList::new(&self.clones);
+        let tx = self.tx.clone();
+        let report = self.reporter();
+        std::thread::spawn(move || {
+            let res = report
+                .caught(|| {
+                    let host = Host::here(&writable.look())?;
+                    clone::fetch::fetch(&host, &record, clone::fetch::Why::Asked, FETCH_LIMIT)
+                })
+                .and_then(|r| r);
+            let _ = tx.send(Msg::Clone(Reply::Fetched { record: record.id, res }));
+        });
+    }
+
+    /// A refresh's fetch of record `id` answered: its note goes where a turn's end puts it
+    /// (`hook::write_fetched`), and is taken as read, as a toast says it now.
+    fn fetched(&mut self, id: &str, res: Result<clone::fetch::Fetched, String>) {
+        self.fetching.remove(id);
+        let Some(i) = self.tickets.iter().position(|tv| tv.t.clone_id.as_deref() == Some(id))
+        else {
+            return;
+        };
+        let note = match res {
+            Ok(f) => f.kept.map(|why| (false, why)),
+            Err(why) => Some((true, why)),
+        };
+        let tv = &mut self.tickets[i];
+        let status = store::status_file(&tv.t.repo, &tv.t.key);
+        crate::hook::write_fetched(&status, note.as_ref().map(|(n, w)| (*n, w.as_str())));
+        let path = crate::hook::fetched_path(&status);
+        tv.fetch_stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let shown = note.map(|(none, why)| (none, crate::untrusted::line(&why)));
+        tv.fetch_note = shown.clone();
+        let name = tv.t.display().to_string();
+        match shown {
+            None => self.toast(format!("Fetched {name}'s branch")),
+            Some(n) => self.warn(super::poll::fetch_toast(&name, &n)),
         }
     }
 

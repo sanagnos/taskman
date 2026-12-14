@@ -413,6 +413,8 @@ pub struct App {
     /// "until its step finishes: …"). Their tickets' clones aren't made, and the tickets don't
     /// close.
     recovering: std::collections::HashMap<String, Option<String>>,
+    /// Records whose branch a refresh is fetching (`fetch_clone`), by id: one fetch each at a time.
+    fetching: std::collections::HashSet<String>,
     /// Each sandboxed project's repository's common folder, resolved, as its clones' creations
     /// found it: a branch is one clone's across the checkouts of one repository. A hint, which
     /// only widens that check: one gone stale refuses a branch it needn't, never takes one.
@@ -585,6 +587,7 @@ impl App {
             closed_creating: Default::default(),
             clone_creations: Default::default(),
             recovering: Default::default(),
+            fetching: Default::default(),
             commons: Default::default(),
             creations: 0,
             #[cfg(target_os = "linux")]

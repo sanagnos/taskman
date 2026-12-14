@@ -20,7 +20,8 @@ const CLONE_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// that isn't there, to keep its commands from writing them: inside the sandbox they show as files
 /// git hasn't been told of (on the host they aren't there), which a session's `git add -A` would
 /// commit. The clone's own exclude file leaves out those the checkout didn't make, so new files in
-/// a `.claude` or `.vscode` the repository has show as they should.
+/// a `.claude` or `.vscode` the repository has show as they should. It's written once: one the
+/// branch gains later (a rebase onto a main that has it) stays excluded, new files in it unseen.
 const SANDBOX_MOUNTS: [&str; 12] = [
     "/.bash_profile",
     "/.bashrc",
@@ -41,7 +42,7 @@ const SANDBOX_MOUNTS: [&str; 12] = [
 /// the system's (where a trace target would open a file or socket git hands its children), and
 /// its git folders named outright, resolved and apart from every clone (`git::project_folders`),
 /// so git finds no repository of its own.
-fn user_git(host: &Host, repo: &Path) -> Result<Command, String> {
+pub(super) fn user_git(host: &Host, repo: &Path) -> Result<Command, String> {
     let folders = crate::git::project_folders(repo).map_err(|e| e.to_string())?;
     let mut cmd = host.own_git();
     cmd.arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null"]);
@@ -49,7 +50,11 @@ fn user_git(host: &Host, repo: &Path) -> Result<Command, String> {
     Ok(cmd)
 }
 
-fn ran(cmd: &mut Command, input: Option<String>, limit: Duration) -> Result<Output, String> {
+pub(super) fn ran(
+    cmd: &mut Command,
+    input: Option<String>,
+    limit: Duration,
+) -> Result<Output, String> {
     let out = match input {
         Some(i) => crate::proc::run_with_input(cmd, i.into_bytes(), limit),
         None => crate::proc::run(cmd, limit),
@@ -57,12 +62,12 @@ fn ran(cmd: &mut Command, input: Option<String>, limit: Duration) -> Result<Outp
     out.map_err(|e| format!("could not run git: {e}"))
 }
 
-fn said(o: &Output) -> String {
+pub(super) fn said(o: &Output) -> String {
     crate::untrusted::line(String::from_utf8_lossy(&o.stderr).trim()).to_string()
 }
 
 /// The commit `rev` names in the user's repository, if any.
-fn commit(host: &Host, repo: &Path, rev: &str) -> Result<Option<String>, String> {
+pub(super) fn commit(host: &Host, repo: &Path, rev: &str) -> Result<Option<String>, String> {
     let mut cmd = user_git(host, repo)?;
     cmd.args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]);
     let o = ran(&mut cmd, None, GIT_LIMIT)?;
@@ -138,10 +143,16 @@ fn track_origin(host: &Host, repo: &Path, b: &str) -> Result<(), String> {
 /// The branch origin's `HEAD` names now, as `refs/heads/<name>`'s name: Ok(None) when the
 /// repository has no origin, Err when it has one whose `HEAD` can't be read, or when git can't
 /// tell whether it has one (a configuration it can't read).
-fn origin_default(host: &Host, repo: &Path) -> Result<Option<String>, String> {
+pub(super) fn origin_default(
+    host: &Host,
+    repo: &Path,
+    limit: Duration,
+) -> Result<Option<String>, String> {
+    let until = std::time::Instant::now() + limit;
+    let left = || until.saturating_duration_since(std::time::Instant::now());
     let mut cmd = user_git(host, repo)?;
     cmd.args(["remote", "get-url", "origin"]);
-    let o = ran(&mut cmd, None, GIT_LIMIT)?;
+    let o = ran(&mut cmd, None, left())?;
     match o.status.code() {
         Some(0) => {}
         _ if no_such_remote(o.status.code(), &String::from_utf8_lossy(&o.stderr)) => {
@@ -156,7 +167,7 @@ fn origin_default(host: &Host, repo: &Path) -> Result<Option<String>, String> {
     }
     let mut cmd = user_git(host, repo)?;
     cmd.args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
-    let o = ran(&mut cmd, None, GIT_LIMIT)?;
+    let o = ran(&mut cmd, None, left())?;
     let named = String::from_utf8_lossy(&o.stdout).trim().to_string();
     match named.strip_prefix("refs/remotes/origin/") {
         Some(b) if o.status.success() && !b.is_empty() => Ok(Some(b.to_string())),
@@ -211,7 +222,7 @@ pub fn undo_branch(host: &Host, repo: &Path, record: &Record) -> Result<Option<S
     if *b == record.default {
         return kept("it's the default branch");
     }
-    match origin_default(host, repo) {
+    match origin_default(host, repo, GIT_LIMIT) {
         Ok(Some(now)) if now == *b => return kept("it's origin's default branch"),
         Ok(_) => {}
         Err(why) => return kept(&why),
@@ -242,6 +253,11 @@ const STATE_CAP: u64 = 4096;
 /// anything that can't be read in time counts as using it, as does a reftable's `HEAD`, which
 /// says nothing here. Each file is opened without following a link, and only its start is read.
 pub fn checked_out(repo: &Path, branch: &str) -> Option<String> {
+    checked_out_by(repo, branch, GIT_LIMIT)
+}
+
+/// `checked_out`, given up on after `limit`, which counts as a checkout using it.
+pub(super) fn checked_out_by(repo: &Path, branch: &str, limit: Duration) -> Option<String> {
     let (repo, branch) = (repo.to_path_buf(), branch.to_string());
     let (tx, rx) = std::sync::mpsc::channel();
     let started = std::thread::Builder::new().name("taskman-checkouts".into()).spawn(move || {
@@ -250,7 +266,7 @@ pub fn checked_out(repo: &Path, branch: &str) -> Option<String> {
     if let Err(e) = started {
         return Some(format!("couldn't tell whether a checkout uses it ({e})"));
     }
-    rx.recv_timeout(GIT_LIMIT).unwrap_or_else(|_| {
+    rx.recv_timeout(limit).unwrap_or_else(|_| {
         Some(
             "taskman couldn't tell in time whether a checkout uses it; is the repository's drive \
              responding?"
@@ -494,20 +510,20 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::clone::{At, Stage, folder};
     use std::path::PathBuf;
 
     /// A host for git alone: this machine's git, the test's state folder.
-    fn host() -> Host {
+    pub(crate) fn host() -> Host {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let git = crate::sandbox::resolve("git", &path).expect("git");
         let programs = crate::jail::Programs { git, bwrap: "/bin/sh".into() };
         Host { programs, state: crate::store::state_dir(), home: "/home/tester".into() }
     }
 
-    fn git(host: &Host, dir: &Path, args: &[&str]) -> String {
+    pub(crate) fn git(host: &Host, dir: &Path, args: &[&str]) -> String {
         let mut cmd = host.own_git();
         cmd.arg("-C").arg(dir).args(args);
         cmd.env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@e");
@@ -519,7 +535,7 @@ mod tests {
 
     /// A user's repository at `name` with a commit on main, and a Cloning record for a clone of
     /// it beside it on `eng-52`, starting at main's commit.
-    fn setup(name: &str) -> (Host, PathBuf, Record) {
+    pub(crate) fn setup(name: &str) -> (Host, PathBuf, Record) {
         let host = host();
         let root = crate::store::state_dir().join("clone-make").join(name);
         let repo = root.join("acme");

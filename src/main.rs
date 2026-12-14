@@ -433,7 +433,7 @@ fn taskman() -> anyhow::Result<()> {
             // own and might otherwise run on, if the CLI's own cleanup misses it.
             proc::stop_on_signals();
             let state = args.get(2).map(String::as_str).unwrap_or("idle");
-            hook::run(state, args.get(3..).unwrap_or(&[]), false);
+            hook::run(state, args.get(3..).unwrap_or(&[]), None);
             return Ok(());
         }
         // A sandboxed session's hook, `sandbox-hook STATE_FOLDER STATE ...`: its git goes by the
@@ -452,7 +452,7 @@ fn taskman() -> anyhow::Result<()> {
             clone::guard_from(state);
             proc::stop_on_signals();
             let word = args.get(3).map(String::as_str).unwrap_or("idle");
-            hook::run(word, args.get(4..).unwrap_or(&[]), true);
+            hook::run(word, args.get(4..).unwrap_or(&[]), Some(state));
             return Ok(());
         }
         // Run by Claude Code as a session's status line (`hook::settings_json`). No signal

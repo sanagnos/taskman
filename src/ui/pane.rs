@@ -50,6 +50,11 @@ pub(super) fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Magenta),
         ));
     }
+    // Its branch wasn't brought in at its last fetch, or didn't follow; the toast said why.
+    if let Some((none, _)) = &tv.fetch_note {
+        let badge = if *none { " not fetched" } else { " branch kept" };
+        spans.push(Span::styled(badge, Style::new().fg(Color::Yellow)));
+    }
     // Claude titles its window with the session's --name; the label already shows that.
     let title = tv.window_title();
     let shown = title.trim_start_matches(|c: char| !c.is_alphanumeric()).trim();

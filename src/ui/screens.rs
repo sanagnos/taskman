@@ -2204,3 +2204,15 @@ fn a_sandboxed_clone_that_failed() {
     pending.error = Some("git init failed: no space left on device".into());
     assert_snapshot!(draw(&mut app, 100, 24));
 }
+
+/// A sandboxed ticket whose branch wasn't fetched at its last turn's end: its pane's header says
+/// so until a fetch brings it in.
+#[test]
+fn a_branch_not_fetched() {
+    let mut app = acme_app();
+    draw(&mut app, 100, 24);
+    attach(&mut app, "ENG-52", SESSION);
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+    app.tickets[i].fetch_note = Some((true, "its clone at /work/clones/ENG-52 is gone".into()));
+    assert_snapshot!(draw(&mut app, 100, 24));
+}

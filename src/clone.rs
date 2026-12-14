@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 
 // Linux only, as sandboxed sessions are: elsewhere a folder can't be opened for its path alone.
 #[cfg(target_os = "linux")]
+pub mod fetch;
+#[cfg(target_os = "linux")]
 pub mod folder;
 #[cfg(target_os = "linux")]
 pub mod make;
@@ -893,6 +895,29 @@ fn read_listed(path: &Path, missing_ok: bool) -> Result<Paths, String> {
         return Err("a clone's path in it isn't a full path".into());
     }
     Ok(listed.clones.into_iter().map(|r| (r.path, r.real)).collect())
+}
+
+/// Record `id`, as saved in the state folder `state`'s `tickets.json`: for a sandboxed session's
+/// hook, which is told the folder and the id on its command line. Err when it can't be read, as
+/// `read_listed` refuses it, or has no such record.
+pub fn record_in(state: &Path, id: &str) -> Result<Record, String> {
+    #[derive(Deserialize)]
+    struct Saved {
+        #[serde(default)]
+        format: Option<u64>,
+        #[serde(default)]
+        clones: Vec<Record>,
+    }
+    let bytes = std::fs::read(state.join("tickets.json")).map_err(|e| e.to_string())?;
+    let saved: Saved = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if saved.format.is_some_and(|n| n > crate::store::TICKETS_FORMAT) {
+        return Err("it's in a format newer than this taskman reads".into());
+    }
+    if let Some(why) = crate::store::old_sandbox_state(&bytes) {
+        return Err(why);
+    }
+    let found = saved.clones.into_iter().find(|r| r.id == id);
+    found.ok_or_else(|| "its clone's record is gone".into())
 }
 
 /// Clears what the guard read, for a test that sets up records of its own.

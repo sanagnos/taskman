@@ -604,6 +604,9 @@ impl App {
             tv.jira.request(true);
             tv.pr.request(true);
         }
+        // A sandboxed ticket's branch, brought in from its clone.
+        #[cfg(target_os = "linux")]
+        self.fetch_clone(self.sel);
         let repos = self.selected().map(|tv| vec![tv.t.repo.clone()]).unwrap_or_default();
         self.check_github(repos);
     }

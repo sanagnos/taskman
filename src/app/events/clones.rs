@@ -626,10 +626,10 @@ fn a_preflight_that_passes_starts_the_session_with_its_claim() {
     let mut account = app.config.accounts[0].clone();
     (account.id, account.token) = ("other-1".into(), "env:ACME_OTHER_TOKEN".into());
     app.config.accounts.push(account);
-    settle(&mut app);
-    assert!(app.tickets[i].preflight.is_some(), "it started on what changed");
-    settle(&mut app);
-    assert_eq!(made.lock().unwrap().len(), 3, "it didn't run again");
+    // The run's answer is on what changed, so it runs again: once, whether the second answer
+    // comes in the same drain of the App's messages or a later one.
+    settle_until(&mut app, |app| app.tickets[i].preflight.is_none());
+    assert_eq!(made.lock().unwrap().len(), 3, "it didn't run again on what changed");
     let tv = &app.tickets[i];
     assert!(tv.preflight.is_none() && tv.session.is_some(), "{:?}", tv.end);
     assert!(tv.hold.is_some(), "the claim was let go");
@@ -968,4 +968,94 @@ fn a_project_with_clones_isnt_deleted() {
     assert_eq!(app.projects.len(), p + 1);
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains("close its tickets first"), "{said}");
+}
+
+/// ENG-52 in acme, sandboxed, with a ready clone's record: the app and the ticket.
+fn sandboxed_eng_52() -> (App, usize) {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    app.projects[0].sandboxed = true;
+    let i = index(&app, "ENG-52");
+    let mut r = crate::clone::tests::record(Stage::Ready);
+    r.owner.repo = app.tickets[i].t.repo.clone();
+    app.tickets[i].t.clone_id = Some(r.id.clone());
+    app.clones.push(r);
+    (app, i)
+}
+
+/// A sandboxed session's turn's end leaves a note when its branch wasn't fetched, or didn't
+/// follow (`hook::write_fetched`): the poll says it once, keeps it in the pane's header while it's
+/// there, and drops it when it goes.
+#[test]
+fn a_note_that_a_branch_was_not_fetched_shows_once_and_clears() {
+    let (mut app, i) = sandboxed_eng_52();
+    let status = store::status_file(&app.tickets[i].t.repo, &app.tickets[i].t.key);
+    std::fs::create_dir_all(status.parent().unwrap()).unwrap();
+    crate::hook::write_fetched(&status, Some((true, "taskman's jail doesn't run (bwrap)")));
+    app.poll_status();
+    let said = "ENG-52's branch wasn't fetched: taskman's jail doesn't run (bwrap)";
+    assert_eq!(toast(&app), Some(said));
+    assert_eq!(app.tickets[i].fetch_note.as_ref().map(|n| n.0), Some(true));
+    // Unchanged, it isn't said again; nor when the next turn's end writes it again.
+    app.toast = None;
+    app.poll_status();
+    assert_eq!(toast(&app), None);
+    std::thread::sleep(Duration::from_millis(20));
+    crate::hook::write_fetched(&status, Some((true, "taskman's jail doesn't run (bwrap)")));
+    app.poll_status();
+    assert_eq!(toast(&app), None);
+    // Kept, which says so differently.
+    std::thread::sleep(Duration::from_millis(20));
+    crate::hook::write_fetched(
+        &status,
+        Some((false, "its commits are at refs/x, as eng-52 moved")),
+    );
+    app.poll_status();
+    assert_eq!(toast(&app), Some("ENG-52: its commits are at refs/x, as eng-52 moved"));
+    crate::hook::write_fetched(&status, None);
+    app.poll_status();
+    assert_eq!(app.tickets[i].fetch_note, None);
+    // A ticket that isn't sandboxed has no note read.
+    crate::hook::write_fetched(&status, Some((true, "stale")));
+    app.tickets[i].t.clone_id = None;
+    app.toast = None;
+    app.poll_status();
+    assert_eq!((toast(&app), &app.tickets[i].fetch_note), (None, &None));
+}
+
+/// A refresh's fetch answers once: what it says is the note the turn's end would leave, taken as
+/// read, so the poll doesn't say it twice; and a second refresh meanwhile starts no second fetch.
+#[test]
+fn a_refreshs_fetch_says_what_came_across() {
+    let (mut app, i) = sandboxed_eng_52();
+    let id = app.tickets[i].t.clone_id.clone().unwrap();
+    app.select(i);
+    // A refresh fetches on a worker (`refresh_selected`), whose answer is said: here, that its
+    // clone isn't there.
+    app.fetch_clone(i);
+    assert!(app.fetching.contains(&id));
+    settle_until(&mut app, |app| app.fetching.is_empty());
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.starts_with("ENG-52's branch wasn't fetched: "), "{said}");
+    // While one runs, another refresh starts none.
+    app.fetching.insert(id.clone());
+    app.fetch_clone(i);
+    assert!(app.rx.recv_timeout(Duration::from_secs(2)).is_err(), "a second fetch started");
+    let res = Err("its clone at /work/clones/ENG-52 is gone".to_string());
+    app.on_clone(Reply::Fetched { record: id.clone(), res });
+    assert!(app.fetching.is_empty());
+    assert_eq!(
+        toast(&app),
+        Some("ENG-52's branch wasn't fetched: its clone at /work/clones/ENG-52 is gone")
+    );
+    app.toast = None;
+    app.poll_status();
+    assert_eq!(toast(&app), None, "said twice");
+    let commit = "a".repeat(40);
+    let res = Ok(crate::clone::fetch::Fetched { commit, kept: None });
+    app.on_clone(Reply::Fetched { record: id, res });
+    assert_eq!(toast(&app), Some("Fetched ENG-52's branch"));
+    assert_eq!(app.tickets[i].fetch_note, None);
+    let status = store::status_file(&app.tickets[i].t.repo, &app.tickets[i].t.key);
+    assert!(!crate::hook::fetched_path(&status).exists());
 }

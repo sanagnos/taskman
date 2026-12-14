@@ -53,6 +53,11 @@ pub struct TicketView {
     /// When its session's reading of the account's usage limits was last written, as last read
     /// (`limits::file`).
     pub(super) limits_stamp: Option<SystemTime>,
+    /// A sandboxed session's note that its branch wasn't brought in at its last fetch, or didn't
+    /// follow (`hook::fetched_path`): whether nothing came across, and why, as shown; and when
+    /// the note was last written, as last read.
+    pub fetch_note: Option<(bool, String)>,
+    pub(super) fetch_stamp: Option<SystemTime>,
     /// When its session's record of what its conversations cost was last written, as last read
     /// (`spend::file`).
     pub(super) spend_stamp: Option<SystemTime>,
@@ -187,6 +192,8 @@ impl TicketView {
             jira_signal: None,
             gh_signal: None,
             limits_stamp: None,
+            fetch_note: None,
+            fetch_stamp: None,
             spend_stamp: None,
             local_file: None,
             creating: false,
