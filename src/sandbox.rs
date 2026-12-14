@@ -1,12 +1,36 @@
 //! Sandboxed sessions: what a sandboxed session needs of the machine it runs on. Its jail is in
 //! `jail.rs`.
 
+pub mod env;
+pub mod readable;
+pub mod settings;
+pub mod temp;
+
 use std::path::{Path, PathBuf};
 
-/// Every folder a sandboxed session can write, as written and resolved (the write list): each
-/// clone's folder, which no program of taskman's is found in (`jail::Programs::find_apart`).
-pub fn writable(records: &[crate::clone::Record]) -> Vec<PathBuf> {
-    records.iter().flat_map(|r| [r.path.clone(), r.real.clone()]).collect()
+/// Every folder a sandboxed session can write (the write list), which no program taskman runs for
+/// one is found in (`jail::Programs::find_apart`, which resolves each) and no path its environment
+/// names leads into (`env`): each clone's folder, its working folder, as written and resolved; and
+/// the temporary folders (`temp::Places::folders`): the root that holds each session's own, its
+/// `TMPDIR`, and the folders Claude sessions share. Taken on the caller's thread and looked at
+/// (`look`) on a worker's, as the root is read from the state folder.
+#[derive(Debug, Clone)]
+pub struct WriteList {
+    clones: Vec<PathBuf>,
+    temp: temp::Places,
+}
+
+impl WriteList {
+    /// The write list with clone records `records`, and this process's temporary folders.
+    pub fn new(records: &[crate::clone::Record]) -> WriteList {
+        let clones = records.iter().flat_map(|r| [r.path.clone(), r.real.clone()]).collect();
+        WriteList { clones, temp: temp::Places::here() }
+    }
+
+    /// Its folders, each as written.
+    pub fn look(&self) -> Vec<PathBuf> {
+        self.clones.iter().cloned().chain(self.temp.folders()).collect()
+    }
 }
 
 /// The entries of a project's list setting ("Also readable", "Also reachable"), as typed:
@@ -21,17 +45,17 @@ pub fn entries(text: &str) -> Vec<String> {
 /// Code's settings reference says so of `allowedDomains`
 /// (code.claude.com/docs/en/settings-reference, read 2026-12-14), as do
 /// anthropic-experimental/sandbox-runtime's domain-pattern.ts and resolved-address-guard.ts (commit
-/// 0bbebed, 2026-11-12); it's to be seen working before release. No wildcard: `*.example.com` would
-/// let a session reach any host of the domain's, one its owner never meant (which the public suffix
-/// list would be needed to bound). Never this machine's names (any with a label starting
-/// `localhost`) or addresses (loopback, unspecified, which reaches it too), nor a cloud's metadata
-/// service's (link-local addresses, `169.254.169.254`, and the others `refused` lists), which
-/// answers with the machine's credentials; nor those carried in an IPv6 address (mapped,
-/// IPv4-compatible, IPv4-translated, NAT64's well-known prefix, 6to4). A private network's are
-/// taken, for a git server of its own. Best effort, and closed: what a name resolves to is the
-/// resolver's, which taskman doesn't judge (Claude Code's proxy refuses a listed name that resolves
-/// to this machine or a metadata service), and an address carried another way (Teredo, a network's
-/// own NAT64 prefix) is taken.
+/// 0bbebed, 2026-11-12). No wildcard: `*.example.com` would let a session reach any host of the
+/// domain's, one its owner never meant (which the public suffix list would be needed to bound).
+/// Never this machine's names (any with a label `localhost`, or `localhost` and digits) or
+/// addresses (loopback, unspecified, which reaches it too), nor a cloud's metadata service's
+/// (link-local addresses, `169.254.169.254`, and the others `refused` lists), which answers with
+/// the machine's credentials; nor those carried in an IPv6 address (mapped, IPv4-compatible,
+/// IPv4-translated, NAT64's well-known prefix, 6to4). A private network's are taken, for a git
+/// server of its own. Best effort, and closed: what a name resolves to is the resolver's, which
+/// taskman doesn't judge (Claude Code's proxy refuses a listed name that resolves to this machine
+/// or a metadata service), and an address carried another way (Teredo, a network's own NAT64
+/// prefix) is taken.
 pub fn host(text: &str) -> Result<String, String> {
     use std::net::IpAddr;
     let text = text.trim().to_ascii_lowercase();
@@ -95,12 +119,8 @@ fn named(text: &str, name: &str, shown: &str) -> Result<String, String> {
             && !l.ends_with('-')
     };
     // A name ends in a word: what ends in a number is an address in a form a resolver may still
-    // read (`127.1`, `0x7f.0.0.1`, `2130706433`), and a trailing dot leaves an empty label.
-    if let Some(bare) = name.strip_suffix('.')
-        && bare.rsplit('.').next().is_some_and(|l| l.starts_with(|c: char| c.is_ascii_alphabetic()))
-    {
-        return Err(format!("{shown}: leave out the trailing dot"));
-    }
+    // read (`127.1`, `0x7f.0.0.1`, `2130706433`). A trailing dot is said once the rest is a name.
+    let (name, dotted) = name.strip_suffix('.').map_or((name, false), |bare| (bare, true));
     let last = name.rsplit('.').next().unwrap_or_default();
     if name.is_empty()
         || name.len() > 253
@@ -109,8 +129,14 @@ fn named(text: &str, name: &str, shown: &str) -> Result<String, String> {
     {
         return Err(format!("{shown} isn't a host name, like example.com or example.com:8080"));
     }
+    if dotted {
+        return Err(format!("{shown}: leave out the trailing dot"));
+    }
     // `localhost4.localdomain4` and `localhost6.localdomain6` too, as some systems name it.
-    if name.split('.').any(|l| l.starts_with("localhost")) || METADATA.contains(&name) {
+    let local = |l: &str| {
+        l.strip_prefix("localhost").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if name.split('.').any(local) || METADATA.contains(&name) {
         return Err(format!(
             "{shown}: taskman doesn't allow this machine's names or the cloud's metadata service \
              names"
@@ -359,6 +385,8 @@ pub(crate) mod tests {
             ("git.internal", "git.internal"),
             // Tailscale's addresses, and a NAT64 one of a private network's.
             ("100.64.0.1", "100.64.0.1"),
+            // A name that only starts like this machine's.
+            ("localhostname.example.com", "localhostname.example.com"),
             ("64:ff9b::a00:2", "[64:ff9b::a00:2]"),
         ] {
             assert_eq!(super::host(typed).as_deref(), Ok(host), "{typed}");
@@ -428,6 +456,9 @@ pub(crate) mod tests {
         }
         let dot = super::host("git.example.com.").unwrap_err();
         assert!(dot.ends_with("leave out the trailing dot"), "{dot}");
+        // Said once: a bad name with a dot is said to be no host name, not to drop the dot first.
+        let bad = super::host("exa_mple.com.").unwrap_err();
+        assert!(bad.contains("isn't a host name"), "{bad}");
         assert_eq!(entries(" a.com, ,b.com,"), ["a.com", "b.com"]);
     }
 
@@ -497,7 +528,10 @@ pub(crate) mod tests {
                     }
                 }
                 let labels = h.split(['.', ':']);
-                prop_assert!(!labels.into_iter().any(|l| l.starts_with("localhost")), "{h}");
+                let local = |l: &str| {
+                    l.strip_prefix("localhost").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                };
+                prop_assert!(!labels.into_iter().any(local), "{h}");
             }
         }
 
@@ -575,6 +609,26 @@ pub(crate) mod tests {
                 prop_assert!(!p.starts_with(repo) && !repo.starts_with(&p), "{p:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_write_list_holds_every_clone_and_the_temporary_folders() {
+        use crate::clone::{Stage, tests::record};
+        let mut r = record(Stage::Ready);
+        r.real = "/real/clones/ENG-52".into();
+        let list = WriteList::new(&[r]);
+        // SAFETY: getuid reads no memory and can't fail.
+        let uid = unsafe { libc::getuid() };
+        let parent = temp::parent();
+        let shared = parent.join(format!("claude-{uid}"));
+        let folders = list.look();
+        assert_eq!(
+            folders,
+            [PathBuf::from("/work/clones/ENG-52"), "/real/clones/ENG-52".into(), shared.clone()]
+        );
+        // Once made, the root is on it too, whatever the list was taken before.
+        let root = temp::ready_root(&crate::store::state_dir(), &parent).unwrap();
+        assert!(list.look().contains(&root), "{:?}", list.look());
     }
 
     #[test]

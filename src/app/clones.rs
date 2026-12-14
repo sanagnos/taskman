@@ -146,7 +146,7 @@ impl App {
         self.fetches += 1;
         let fetch = self.fetches;
         let records = self.clones.clone();
-        let writable = crate::sandbox::writable(&self.clones);
+        let writable = crate::sandbox::WriteList::new(&self.clones);
         let projects: Vec<PathBuf> = self.projects.iter().map(|p| p.repo.clone()).collect();
         // Worktrees, and those being made, whose folders aren't the guard's to know yet.
         let worktrees: Vec<PathBuf> = (self.tickets.iter())
@@ -212,7 +212,7 @@ impl App {
                 let default = worktree::default_branch_name(&repo);
                 let mut record = match retry {
                     Some(r) => {
-                        leftovers(&r, &writable)?;
+                        leftovers(&r, &writable.look())?;
                         Record { token: fresh_token()?, identity: None, start: None, ..r }
                     }
                     None => Record::reserve(owner, &folder, &branch, &default)?,
@@ -352,7 +352,7 @@ impl App {
             self.warn(format!("{}: {note}", self.qualified(&self.tickets[i].t)));
         }
         self.clone_creations.insert(record.id.clone(), n);
-        let writable = crate::sandbox::writable(&self.clones);
+        let writable = crate::sandbox::WriteList::new(&self.clones);
         let others: Vec<Record> =
             self.clones.iter().filter(|r| r.id != record.id).cloned().collect();
         let projects: Vec<PathBuf> = self.projects.iter().map(|p| p.repo.clone()).collect();
@@ -360,7 +360,7 @@ impl App {
         let thread = std::thread::spawn(move || {
             let id = record.id.clone();
             let res = report
-                .caught(|| build(&tx, n, record, track, &writable, &others, &projects))
+                .caught(|| build(&tx, n, record, track, &writable.look(), &others, &projects))
                 .unwrap_or_else(|why| {
                     Err(Failed { why, folder_gone: false, branch_undone: false })
                 });
@@ -676,7 +676,7 @@ impl App {
     /// Runs recovery's `step` for record `r` on a worker.
     fn recover_step(&mut self, r: usize, step: Step) {
         let record = self.clones[r].clone();
-        let writable = crate::sandbox::writable(&self.clones);
+        let writable = crate::sandbox::WriteList::new(&self.clones);
         let tx = self.tx.clone();
         let report = self.reporter();
         std::thread::spawn(move || {
@@ -684,7 +684,7 @@ impl App {
             let (done_tx, done_rx) = mpsc::channel();
             let r = record.clone();
             std::thread::spawn(move || {
-                let res = report.caught(|| run_step(&r, step, &writable)).and_then(|r| r);
+                let res = report.caught(|| run_step(&r, step, &writable.look())).and_then(|r| r);
                 let _ = done_tx.send(res);
             });
             let res = done_rx.recv_timeout(STEP_LIMIT).or_else(|_| {
