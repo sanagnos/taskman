@@ -66,7 +66,7 @@ fn stop_taskman(
 #[test]
 fn closes_tickets_and_removes_only_safe_worktrees() {
     // Real paths: git lists worktrees by them, and macOS's temp folder is behind a symlink.
-    let dir = scratch_dir("close").canonicalize().unwrap();
+    let dir = scratch_dir("close").canonical();
     let repo = acme(&dir);
     let (wt1, wt2, wt6) = (dir.join("wt-ENG-1"), dir.join("wt-ENG-2"), dir.join("wt-ENG-6"));
     // ENG-1: pushed and merged into main. ENG-2: a commit that is on no remote.
@@ -234,7 +234,7 @@ fn closes_tickets_and_removes_only_safe_worktrees() {
 /// before asking taskman anything. A whole key, the control, is queued for taskman to close.
 #[test]
 fn a_phrase_closes_nothing() {
-    let dir = scratch_dir("close-phrase").canonicalize().unwrap();
+    let dir = scratch_dir("close-phrase").canonical();
     let repo = acme(&dir);
     let state = dir.join("state/taskman");
     std::fs::create_dir_all(&state).unwrap();
@@ -281,7 +281,7 @@ fn a_phrase_closes_nothing() {
 /// it is refused until the removal is done. Through `taskman close` and the close dialog's `r`.
 #[test]
 fn a_ticket_comes_back_only_after_its_worktree_is_removed() {
-    let dir = scratch_dir("close-race").canonicalize().unwrap();
+    let dir = scratch_dir("close-race").canonical();
     let repo = acme(&dir);
     let (wt7, wt8) = (dir.join("wt-ENG-7"), dir.join("wt-ENG-8"));
     sh(
@@ -410,7 +410,7 @@ fn a_ticket_comes_back_only_after_its_worktree_is_removed() {
 /// normal quit waits for the removal and its reply.
 #[test]
 fn a_removal_keeps_the_ticket_out_after_taskman_ends() {
-    let dir = scratch_dir("close-kill").canonicalize().unwrap();
+    let dir = scratch_dir("close-kill").canonical();
     let repo = acme(&dir);
     let (wt9, wt10) = (dir.join("wt-ENG-9"), dir.join("wt-ENG-10"));
     sh(
@@ -470,7 +470,7 @@ fn a_removal_keeps_the_ticket_out_after_taskman_ends() {
         }
     };
     // The first taskman takes no keys and ends by a signal, and the second needs the folder it
-    // leaves: a `Tui` would remove it as it's dropped.
+    // leaves.
     let (tui, master) = spawn_in_pty(command());
     let stop = Arc::new(AtomicBool::new(false));
     let reader = drain(master, stop.clone());
@@ -486,7 +486,6 @@ fn a_removal_keeps_the_ticket_out_after_taskman_ends() {
                 // SAFETY: sends a signal; no memory is involved.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
                 kill_sessions();
-                let _ = std::fs::remove_dir_all(dir);
             },
         )
     };
@@ -627,7 +626,7 @@ fn branches(repo: &Path) -> String {
 /// nothing ran in it, unless the close asked to keep it.
 #[test]
 fn a_worktree_created_after_its_ticket_closed_goes() {
-    let dir = scratch_dir("close-creating").canonicalize().unwrap();
+    let dir = scratch_dir("close-creating").canonical();
     let (repo, tui) = held_at_add(
         &dir,
         "a_worktree_created_after_its_ticket_closed_goes",
@@ -675,7 +674,7 @@ fn a_worktree_created_after_its_ticket_closed_goes() {
 /// removal, before it ends.
 #[test]
 fn a_quit_waits_for_a_closed_tickets_worktree() {
-    let dir = scratch_dir("close-creating-quit").canonicalize().unwrap();
+    let dir = scratch_dir("close-creating-quit").canonical();
     let (repo, mut tui) =
         held_at_add(&dir, "a_quit_waits_for_a_closed_tickets_worktree", &["ENG-13"], slow_add_git);
     let wt13 = dir.join("acme-ENG-13");
@@ -709,7 +708,7 @@ fn a_quit_waits_for_a_closed_tickets_worktree() {
 /// finds the worktree taskman started, so closing the ticket still removes it.
 #[test]
 fn a_worktree_made_as_taskman_quit_is_still_taskmans() {
-    let dir = scratch_dir("close-quit-creating").canonicalize().unwrap();
+    let dir = scratch_dir("close-quit-creating").canonical();
     let name = "a_worktree_made_as_taskman_quit_is_still_taskmans";
     let (repo, mut tui) = held_at_add(&dir, name, &["ENG-14"], slow_added_git);
     let wt14 = dir.join("acme-ENG-14");
@@ -751,7 +750,7 @@ fn ended(pid: libc::pid_t) -> bool {
 /// none: `git::tests`.)
 #[test]
 fn a_quit_during_a_removal_stops_its_git_and_keeps_the_worktree() {
-    let dir = scratch_dir("close-quit-locked").canonicalize().unwrap();
+    let dir = scratch_dir("close-quit-locked").canonical();
     let repo = acme(&dir);
     let wt = dir.join("wt-ENG-15");
     // A file whose clean filter, in the repository's own configuration, waits once `dir/slow`

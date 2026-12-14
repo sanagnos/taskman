@@ -58,7 +58,7 @@ fn signal_quits(name: &'static str, signal: i32) {
 
 #[test]
 fn a_signal_waits_for_a_removal_like_prefix_q() {
-    let dir = scratch_dir("signal-removal").canonicalize().unwrap();
+    let dir = scratch_dir("signal-removal").canonical();
     let (tui, alive) = removing(&dir, "a_signal_waits_for_a_removal_like_prefix_q");
     let mut tui = tui;
 
@@ -84,7 +84,7 @@ fn a_signal_waits_for_a_removal_like_prefix_q() {
 
 #[test]
 fn a_second_signal_ends_the_wait() {
-    let dir = scratch_dir("signal-twice").canonicalize().unwrap();
+    let dir = scratch_dir("signal-twice").canonical();
     let (tui, alive) = removing(&dir, "a_second_signal_ends_the_wait");
     let mut tui = tui;
     let pid = tui.child.id().cast_signed();
@@ -391,6 +391,5 @@ fn a_tickets_json_it_cant_read_is_refused_and_kept() {
         assert_eq!(std::fs::read(state.join("tickets.json")).unwrap(), text);
         // Refused before it took the terminal.
         assert!(!String::from_utf8_lossy(&out.stdout).contains("\x1b[?1049h"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

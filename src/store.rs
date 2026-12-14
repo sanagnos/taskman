@@ -532,31 +532,98 @@ pub fn panics_log() -> String {
 
 /// The state folder and config file of unit tests: a folder for each test, removed when it ends, so
 /// no test reads or writes the user's, and tests running at once don't share owner locks or saved
-/// state. A test runs on a thread of its own; a thread it spawns gets a folder of its own too.
+/// state. A test runs on a thread of its own. The app's jobs run with their test's folder (`job`),
+/// as they share the app's state folder; another thread a test spawns gets a folder of its own,
+/// removed as the thread ends, or as the process exits for one still running then, which never
+/// drops its thread's. A job that outlives its test and writes there makes the folder again,
+/// unlisted: CI's check that the tests leave nothing in the temporary folder finds it, named
+/// after the test.
 #[cfg(test)]
 pub mod scratch {
+    use std::cell::RefCell;
     use std::path::PathBuf;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Dir(PathBuf);
 
     impl Drop for Dir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            // Still listed for `at_exit` when a write under way kept it from going.
+            let gone = std::fs::remove_dir_all(&self.0)
+                .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |()| true);
+            if gone {
+                live().retain(|d| *d != self.0);
+            }
+        }
+    }
+
+    /// The folders not yet removed, for `at_exit`.
+    static LIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    fn live() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    extern "C" fn at_exit() {
+        for dir in live().iter() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
     thread_local! {
+        /// The folder of the thread that started this one's job (`lend`), used instead of one of
+        /// its own.
+        static LENT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static DIR: Dir = {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
+            static AT_EXIT: std::sync::Once = std::sync::Once::new();
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            Dir(std::env::temp_dir().join(format!("taskman-unit-{}-{n}", std::process::id())))
+            let name = named(std::thread::current().name().unwrap_or("thread"));
+            let dir = std::env::temp_dir()
+                .join(format!("taskman-unit-{name}-{}-{n}", std::process::id()));
+            // SAFETY: registers a function, which takes nothing and can't unwind, to run at exit.
+            AT_EXIT.call_once(|| _ = unsafe { libc::atexit(at_exit) });
+            live().push(dir.clone());
+            Dir(dir)
         };
     }
 
-    pub fn dir() -> PathBuf {
-        DIR.with(|d| d.0.clone())
+    /// A thread's name as part of a folder's: libtest names a test's thread after the test, so a
+    /// folder left behind says whose it was. Its end, which names the test, when it's long.
+    fn named(thread: &str) -> String {
+        let safe: Vec<char> = thread
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        safe[safe.len().saturating_sub(48)..].iter().collect()
     }
+
+    pub fn dir() -> PathBuf {
+        LENT.with(|l| l.borrow().clone()).unwrap_or_else(|| DIR.with(|d| d.0.clone()))
+    }
+
+    /// Makes `dir`, another thread's folder, this thread's; it's left for that thread to remove.
+    pub fn lend(dir: PathBuf) {
+        LENT.with(|l| *l.borrow_mut() = Some(dir));
+    }
+}
+
+/// `f`, for a thread the app starts for a job. In unit tests it runs with the starting thread's
+/// scratch folder, so the job sees the test's state, as it would the app's, and nothing it writes
+/// outlives the test unless the job does. A thread that reaches the state folder or config goes
+/// through `job`; a thread a job starts doesn't inherit the folder, so one that reaches them goes
+/// through `job` too.
+pub fn job<T>(f: impl FnOnce() -> T + Send + 'static) -> impl FnOnce() -> T + Send + 'static {
+    #[cfg(test)]
+    let f = {
+        let dir = scratch::dir();
+        move || {
+            scratch::lend(dir);
+            f()
+        }
+    };
+    f
 }
 
 /// The user's home folder. Unit tests get a made-up one, so what they draw (`tilde`) doesn't depend
@@ -1355,7 +1422,7 @@ mod tests {
     use serde_json::Value;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("taskman-store-{name}-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("store").join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

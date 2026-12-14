@@ -1950,8 +1950,7 @@ mod tests {
     /// The second review's case: alpha and beta boards each have WP-1, and only alpha's is open.
     #[test]
     fn never_answers_with_another_projects_ticket() {
-        let root =
-            std::env::temp_dir().join(format!("taskman-status-boards-{}", std::process::id()));
+        let root = crate::store::scratch::dir().join("status-boards");
         let _ = std::fs::remove_dir_all(&root);
         let (alpha, beta) = (root.join("alpha"), root.join("beta"));
         for (repo, text) in [(&alpha, "Alpha's instructions"), (&beta, "Beta's instructions")] {
@@ -2013,8 +2012,7 @@ mod tests {
     /// printed on the ticket's one line, never as a line of its own.
     #[test]
     fn keeps_a_local_files_path_on_one_line() {
-        let root =
-            std::env::temp_dir().join(format!("taskman-status-newline-{}", std::process::id()));
+        let root = crate::store::scratch::dir().join("status-newline");
         let _ = std::fs::remove_dir_all(&root);
         let todo = root.join("workplan/todo");
         std::fs::create_dir_all(&todo).unwrap();
@@ -2102,8 +2100,7 @@ mod tests {
 
     #[test]
     fn reads_session_states_from_both_layouts() {
-        let dir =
-            std::env::temp_dir().join(format!("taskman-status-layout-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("status-layout");
         let _ = std::fs::remove_dir_all(&dir);
         let write = |path: PathBuf, record: String| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2171,8 +2168,7 @@ mod tests {
     /// free for another session to take.
     #[test]
     fn a_sleeping_session_says_so() {
-        let dir =
-            std::env::temp_dir().join(format!("taskman-status-asleep-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("status-asleep");
         let _ = std::fs::remove_dir_all(&dir);
         let s = boards();
         let t = &s.tickets[0];
@@ -2807,7 +2803,7 @@ mod tests {
             panic!("a Linear project with no account has no client")
         };
         // A board that is a link, named with the line break.
-        let dir = std::env::temp_dir().join(format!("taskman-odd-board-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("odd-board");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join(odd)).unwrap();

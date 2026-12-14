@@ -221,7 +221,7 @@ impl App {
         if let Some(name) = item {
             let tx = self.tx.clone();
             let k = self.keychain.clone().unwrap_or_else(Keychain::os);
-            std::thread::spawn(move || {
+            std::thread::spawn(store::job(move || {
                 let _ = tx.send(match k.delete(&name) {
                     Ok(()) => Msg::Toast(
                         Level::Info,
@@ -236,7 +236,7 @@ impl App {
                         format!("Deleted account {}, but {e}", gone.label()),
                     ),
                 });
-            });
+            }));
         }
     }
 

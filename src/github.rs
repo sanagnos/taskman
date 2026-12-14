@@ -2460,7 +2460,7 @@ mod tests {
 
     #[test]
     fn flags_a_branch_that_is_gone() {
-        let root = std::env::temp_dir().join(format!("taskman-github-gone-{}", std::process::id()));
+        let root = crate::store::scratch::dir().join("github-gone");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let sh = |dir: &Path, cmd: &str| {

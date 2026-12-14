@@ -15,7 +15,7 @@ const TOKEN: &str = "ATATT-mock-token-1";
 fn the_account_form_saves_a_token_to_the_keychain() {
     let dir = scratch_dir("keychain");
     let bin = dir.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(bin.join("items")).unwrap();
     let program = if cfg!(target_os = "macos") { "security" } else { "secret-tool" };
     script(&bin, program, include_str!("fixtures/keychain-stub.sh"));
     // In the folder `taskman` puts first on PATH, before its own stubs.

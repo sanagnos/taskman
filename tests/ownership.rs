@@ -133,7 +133,6 @@ fn restart_starts_a_new_copy_that_owns_the_session() {
     kill(Some(first));
     kill(Some(second));
     drop(watchdog);
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(restarted, "restarting stopped the session and started nothing");
     assert!(held, "the restarted session's owner file isn't locked");
     assert_eq!(record, format!("taskman {}", tui.id()));
@@ -193,7 +192,6 @@ fn killing_resume_leaves_the_session_to_its_cli() {
     let _ = third.wait();
     kill(session(&dir).filter(|p| *p != cli));
     drop(watchdog);
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(named, "taskman resume didn't name its CLI in the owner file");
     assert_eq!(started_again, None, "a second copy started while the first CLI ran");
@@ -257,7 +255,6 @@ fn ctrl_c_in_a_resumed_session_is_its_clis() {
     let _ = resume.wait();
     kill(Some(cli));
     drop(watchdog);
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(named, "taskman resume didn't name its CLI in the owner file");
     assert!(!interrupted, "ctrl+c ended taskman resume while its CLI ran");

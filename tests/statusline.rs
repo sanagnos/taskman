@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{Tui, scratch_dir, script, taskman};
+use common::{Scratch, Tui, scratch_dir, script, taskman};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -26,7 +26,7 @@ fn input() -> String {
 /// A session's folder, its project's main checkout, the user's home and where its status file
 /// would be, all in `dir`.
 struct Session {
-    dir: PathBuf,
+    dir: Scratch,
     repo: PathBuf,
     main: PathBuf,
     status: PathBuf,

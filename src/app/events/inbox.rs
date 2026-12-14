@@ -472,6 +472,11 @@ fn a_close_whose_lookup_panics_still_closes() {
     assert_eq!(app.tickets[i].pr.error.as_deref(), Some(BUG));
     app.close_next();
     assert!(!app.tickets.iter().any(|tv| tv.t.key == "ENG-70"));
+    // Its worktree's removal replies once done: waited for, so it doesn't write after the test.
+    for (_, removal) in app.removing.drain(..) {
+        removal.join().unwrap();
+    }
+    assert_eq!(reply("0006").len(), 1);
 }
 
 // ---- tickets a session's `taskman add --new` asked to create --------------------------------

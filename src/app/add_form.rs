@@ -766,7 +766,7 @@ mod tests {
         assert_eq!(local_input("Fix the login form", "WP"), Some(LocalInput::Title));
         // A number with no prefix to put before it is a title too.
         assert_eq!(local_input("2026", ""), Some(LocalInput::Title));
-        let dir = std::env::temp_dir().join(format!("taskman-add-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("add");
         let _ = std::fs::remove_dir_all(&dir);
         let board = local::board(&dir, "workplan");
         assert_eq!(local_ticket(&board, "WP", "Fix login"), Ok("WP-1".into()));

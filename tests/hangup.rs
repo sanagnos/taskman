@@ -87,7 +87,6 @@ fn hang_up_during(input: &[u8]) -> std::process::ExitStatus {
         unsafe { libc::kill(session, libc::SIGKILL) };
     }
     let alive_left = alive.exists();
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(ended.is_some(), "taskman was still running 15s after its terminal closed");
     assert!(!session_left, "the session was still running after taskman ended");
     assert!(!alive_left, "taskman ended without removing its heartbeat");

@@ -1027,7 +1027,7 @@ mod tests {
     /// takes no such lock, so the index stays as it was.
     #[test]
     fn a_status_never_writes_the_index_back() {
-        let dir = std::env::temp_dir().join(format!("taskman-git-locks-{}", std::process::id()));
+        let dir = crate::store::scratch::dir().join("git-locks");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // A committed file that looks changed (its time moved) and isn't: what a status refreshes.
