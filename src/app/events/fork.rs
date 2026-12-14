@@ -301,6 +301,40 @@ fn a_tickets_fork_runs_in_the_main_checkout() {
     assert_eq!(from.branch.as_deref(), Some("eng-52-login"));
 }
 
+/// A sandboxed ticket's session isn't forked, by the key or the inbox, also once its project's
+/// Sandbox is off and only its clone is left.
+#[test]
+fn a_sandboxed_session_is_not_forked() {
+    for project_on in [true, false] {
+        let mut app = acme_app();
+        has_conversation(&mut app, "ENG-52", "sid-52");
+        let i = index(&app, "ENG-52");
+        if project_on {
+            app.projects[0].sandboxed = true;
+        } else {
+            app.tickets[i].t.clone_id = Some("0123456789abcdef".into());
+        }
+        let before = app.tickets.len();
+        app.select(i);
+        prefix(&mut app, KeyCode::Char('f'));
+        assert!(matches!(app.mode, Mode::Normal));
+        let said = toast(&app).unwrap_or_default();
+        assert!(
+            said.contains("ENG-52 is sandboxed, and a sandboxed session isn't forked"),
+            "{said}"
+        );
+        let ask = crate::app::fork::ForkAsk {
+            repo: app.tickets[i].t.repo.clone(),
+            source: "ENG-52".into(),
+            name: "deep-dive".into(),
+            role: None,
+            from: None,
+        };
+        assert!(app.check_fork(&ask).is_err());
+        assert_eq!(app.tickets.len(), before, "a fork was added");
+    }
+}
+
 /// The user moved on while the CLI was asked: the fork is added without taking the selection.
 #[test]
 fn a_fork_leaves_the_selection_where_the_user_moved_it() {

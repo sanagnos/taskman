@@ -31,8 +31,8 @@ pub(in crate::app) enum Reply {
     Save { n: u64, record: String, change: Change, ack: mpsc::Sender<bool> },
     /// The clone is built, with what to say of it, or the attempt failed.
     Built { n: u64, record: String, res: Result<Option<String>, Failed> },
-    /// A record's folder looked at, at start.
-    Seen { record: String, seen: Seen },
+    /// A record's folder looked at: at start (`start`), or as its ticket closed.
+    Seen { record: String, seen: Seen, start: bool },
     /// A step recovery asked for finished.
     Recovered { record: String, step: Step, res: Result<Option<String>, String> },
     /// A step recovery asked for hasn't finished in `STEP_LIMIT`: the record is said to be left
@@ -47,6 +47,9 @@ pub(in crate::app) struct Reserved {
     /// The projects whose repository is the record's, by its common folder: its own, and any
     /// other checkout of it (a linked worktree added as a project), whose branches are the same.
     same_repo: Vec<PathBuf>,
+    /// The repository's common folder, resolved: to tell the checkouts of creations in flight
+    /// together, which `same_repo` didn't see.
+    common: Option<PathBuf>,
 }
 
 /// What a creation's worker asks to have saved (`Reply::Save`).
@@ -109,7 +112,12 @@ impl App {
                 return self
                     .clone_refused(i, "its clone's record is gone; close it and add it again");
             }
-            Some(Some(r)) if self.recovering.contains_key(&self.clones[r].id) => return,
+            // Made, or not, once it's looked at; one left alone says so again, as Enter cleared it.
+            Some(Some(r)) if self.recovering.contains_key(&self.clones[r].id) => {
+                let Some(Some(why)) = self.recovering.get(&self.clones[r].id) else { return };
+                let why = format!("it's left alone {why}");
+                return self.clone_refused(i, &why);
+            }
             Some(Some(r)) if self.clones[r].stage == Stage::Reserved => {
                 Some(self.clones[r].clone())
             }
@@ -235,7 +243,7 @@ impl App {
                 let starting = worktree::starting_commit(&repo, &record.branch, base)?;
                 record.start = Some(starting.commit);
                 let (track, note) = (starting.track, starting.note);
-                Ok(Box::new(Reserved { record, track, note, same_repo }))
+                Ok(Box::new(Reserved { record, track, note, same_repo, common: mine }))
             });
             // A panic before the fetch replied would leave its spinner on.
             if let Err(e) = &res
@@ -271,12 +279,13 @@ impl App {
                 let _ = ack.send(go);
             }
             Reply::Built { n, record, res } => self.built(n, &record, res),
-            Reply::Seen { record, seen } => self.seen(&record, &seen),
+            Reply::Seen { record, seen, start } => self.seen(&record, &seen, start),
             Reply::Recovered { record, step, res } => self.recovered(&record, step, res),
             Reply::Stalled { record, why } => {
                 if let Some(r) = self.record(&record) {
                     let key = self.clones[r].owner.key.clone();
-                    self.warn(format!("{key}'s clone is left alone this run: {why}"));
+                    let why = format!("until its step finishes: {why}");
+                    self.warn(format!("{key}'s clone is left alone {why}"));
                     self.recovering.insert(record, Some(why));
                 }
             }
@@ -303,10 +312,16 @@ impl App {
             app.error(format!("Couldn't make {key}'s clone: {why}"));
             app.save();
         };
-        let Reserved { mut record, track, note, same_repo } = match made {
+        let Reserved { mut record, track, note, mut same_repo, common } = match made {
             Ok(r) => *r,
             Err(why) => return fail(self, why),
         };
+        if let Some(common) = common {
+            same_repo.extend(
+                (self.commons.iter()).filter(|(_, c)| **c == common).map(|(p, _)| p.clone()),
+            );
+            self.commons.insert(record.owner.repo.clone(), common);
+        }
         let taken = self.clones.iter().filter(|r| r.id != record.id).find(|r| {
             r.holds(&record.path)
                 || r.holds(&record.real)
@@ -391,6 +406,7 @@ impl App {
         }
         let abandoned = self.clones[r].stage == Stage::Abandoned;
         let key = self.clones[r].owner.key.clone();
+        let before = self.clones[r].clone();
         match res {
             Ok(_) if abandoned => self.clones[r].stage = Stage::Closing,
             Ok(note) => return self.ready(r, owner, note),
@@ -421,7 +437,16 @@ impl App {
                 }
             }
         }
-        self.save();
+        // Not saved: the record stays as the file has it, which the next start looks at again.
+        if let Err(e) = self.try_save() {
+            match self.record(id) {
+                Some(r) => self.clones[r] = before,
+                None => self.clones.insert(r.min(self.clones.len()), before),
+            }
+            let why = format!("this run: couldn't save it: {e}");
+            self.warn(format!("{key}'s clone is left alone {why}"));
+            self.recovering.insert(id.to_string(), Some(why));
+        }
     }
 
     /// Record `r`'s clone is built: Ready, and its ticket `owner` works there, once that's saved.
@@ -446,7 +471,8 @@ impl App {
                 let pending = self.tickets[i].t.pending_worktree.get_or_insert_default();
                 pending.error = Some(why.clone());
             }
-            self.recovering.insert(self.clones[r].id.clone(), Some(why.clone()));
+            let left = format!("this run: {why}");
+            self.recovering.insert(self.clones[r].id.clone(), Some(left));
             return self.error(format!("Couldn't make {key}'s clone: {why}"));
         }
         if let Some(i) = owner {
@@ -461,7 +487,7 @@ impl App {
     }
 
     /// Why ticket `i` can't close now, if so: its clone's record is still being looked at, from
-    /// start, or is left alone this run.
+    /// start, or is left alone (this run, or until a step finishes).
     pub(in crate::app) fn clone_busy(&self, i: usize) -> Option<String> {
         let t = &self.tickets.get(i)?.t;
         let why = self.recovering.get(t.clone_id.as_ref()?)?;
@@ -469,7 +495,7 @@ impl App {
             None => {
                 format!("{}'s clone is still being looked at; try again in a moment", t.display())
             }
-            Some(why) => format!("{}'s clone is left alone this run: {why}", t.display()),
+            Some(why) => format!("{}'s clone is left alone {why}", t.display()),
         })
     }
 
@@ -485,7 +511,7 @@ impl App {
         match record.stage {
             Stage::Reserved if record.identity.is_some() || record.start.is_some() => {
                 self.clones[r].stage = Stage::Abandoned;
-                self.look_at(self.clones[r].clone());
+                self.look_at(self.clones[r].clone(), false);
             }
             Stage::Reserved => {
                 self.clones.remove(r);
@@ -501,12 +527,13 @@ impl App {
     /// record is used for nothing: its ticket's clone isn't made, and it doesn't close.
     pub(crate) fn recover_clones(&mut self) {
         for record in self.clones.clone() {
-            self.look_at(record);
+            self.look_at(record, true);
         }
     }
 
-    /// Looks at `record`'s folder on a worker, within a time limit, for recovery (`seen`).
-    fn look_at(&mut self, record: Record) {
+    /// Looks at `record`'s folder on a worker, within a time limit, for recovery (`seen`): at
+    /// taskman's start (`start`), or now.
+    fn look_at(&mut self, record: Record, start: bool) {
         self.recovering.insert(record.id.clone(), None);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -520,12 +547,13 @@ impl App {
                 let why = no_answer(&record);
                 Seen { at_path: Found::Unknown(why.clone()), removing: Found::Unknown(why) }
             });
-            let _ = tx.send(Msg::Clone(Reply::Seen { record: id, seen }));
+            let _ = tx.send(Msg::Clone(Reply::Seen { record: id, seen, start }));
         });
     }
 
-    /// What's done with record `id`, from what was seen at its path (`clone::recover`).
-    fn seen(&mut self, id: &str, seen: &Seen) {
+    /// What's done with record `id`, from what was seen at its path (`clone::recover`), at
+    /// taskman's start (`start`) or as its ticket closed.
+    fn seen(&mut self, id: &str, seen: &Seen, start: bool) {
         let Some(r) = self.record(id) else {
             self.recovering.remove(id);
             return;
@@ -548,12 +576,29 @@ impl App {
                 self.recovering.remove(id);
                 self.save();
             }
+            // Said as its ticket closed, or at the start before: forgotten now, its folder left as
+            // it is, as nothing of its own is known to be there. Its branch goes by its rule.
+            Action::Leave(_) if start => {
+                self.warn(format!(
+                    "{key}'s clone is forgotten: the folder at {} isn't one taskman can tell is its \
+                     own, so it's left as it is",
+                    crate::untrusted::path(&self.clones[r].path)
+                ));
+                if self.clones[r].start.is_some() {
+                    self.recover_step(r, Step::Drop);
+                } else {
+                    self.clones.remove(r);
+                    self.recovering.remove(id);
+                    self.save();
+                }
+            }
             Action::Leave(why) => {
                 self.recovering.remove(id);
                 self.warn(format!("{key}'s clone: {why}"));
             }
             Action::Wait(why) => {
-                self.warn(format!("{key}'s clone is left alone this run: {why}"));
+                let why = format!("this run: {why}");
+                self.warn(format!("{key}'s clone is left alone {why}"));
                 self.recovering.insert(id.to_string(), Some(why));
             }
             Action::Retry { why } => {
@@ -611,8 +656,8 @@ impl App {
         if let Err(e) = self.try_save() {
             self.clones[r] = before;
             let key = self.clones[r].owner.key.clone();
-            let why = format!("couldn't save what was found: {e}");
-            self.warn(format!("{key}'s clone is left alone this run: {why}"));
+            let why = format!("this run: couldn't save what was found: {e}");
+            self.warn(format!("{key}'s clone is left alone {why}"));
             self.recovering.insert(self.clones[r].id.clone(), Some(why));
             return;
         }

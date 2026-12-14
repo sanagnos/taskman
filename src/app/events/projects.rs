@@ -571,7 +571,8 @@ fn a_project_through_a_link_into_a_clone_is_refused() {
 // ---- the Sessions section: Sandbox and what a sandboxed session may also reach ---------------
 
 /// Sandbox shows for a project with git and a tracker; what it may also reach, only while it's
-/// on. Hidden, the saved value stays.
+/// on. A sandboxed project's tracker isn't taken away: it would start nothing, with no row to
+/// turn Sandbox off.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_sandbox_row_shows_with_git_and_a_tracker() {
@@ -582,17 +583,19 @@ fn the_sandbox_row_shows_with_git_and_a_tracker() {
     choose(&mut app, "Sandbox", "On");
     let rows = shown(&app);
     assert!(rows.contains(&"Also readable") && rows.contains(&"Also reachable"), "{rows:?}");
-    assert!(hint_of(&app, "Sandbox").contains("hooks, plugins and MCP servers still run outside"));
+    assert!(hint_of(&app, "Sandbox").contains("hooks, plugins and MCP servers run outside it"));
     // No tracker: agents only, which don't run sandboxed.
     app.open_settings(crate::app::SettingsItem::Project(1), true);
     assert!(!shown(&app).contains(&"Sandbox"));
-    // Saved on, then the tracker taken away: the row goes, the setting stays.
+    // Saved on, then the tracker taken away: refused.
     app.projects[0].sandboxed = true;
     app.open_settings(crate::app::SettingsItem::Project(0), true);
     choose(&mut app, "Tracker", "None");
     assert!(!shown(&app).contains(&"Sandbox"));
     submit(&mut app);
-    assert!(saved().projects[0].sandboxed);
+    let why = form_error(&app).unwrap_or_default();
+    assert!(why.contains("turn Sandbox off and save first"), "{why}");
+    assert!(app.projects[0].tracker.is_some() && app.projects[0].sandboxed);
 }
 
 /// Turning Sandbox on is saved before anything goes by it, and refused while a session of the
@@ -619,18 +622,36 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
     on(&mut app);
     assert!(form_error(&app).unwrap_or_default().starts_with("Folder:"));
     app.projects[0].worktrees.inside = false;
+    // A session `taskman resume` runs.
+    let outside = held_outside("ENG-61");
+    on(&mut app);
+    let why = form_error(&app).unwrap_or_default();
+    assert!(why.contains("stop its sessions first (ENG-61)"), "{why}");
+    drop(outside);
+    // A checkout on a Windows drive.
+    let drives = Some(vec![std::path::PathBuf::from("/src")]);
+    crate::sandbox::tests::DRIVES.set(drives);
+    on(&mut app);
+    crate::sandbox::tests::DRIVES.set(None);
+    let why = form_error(&app).unwrap_or_default();
+    assert!(why.contains("on a Windows drive"), "{why}");
+    assert!(!app.projects[0].sandboxed && !saved().projects.iter().any(|p| p.sandboxed));
     // A save that fails changes nothing.
-    use std::os::unix::fs::PermissionsExt;
     let state = store::state_dir();
     std::fs::create_dir_all(&state).unwrap();
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
-    on(&mut app);
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(form_error(&app).unwrap_or_default().starts_with("Not saved:"));
-    assert!(!app.projects[0].sandboxed);
+    if !skipped_as_root() {
+        let closed = shut(&state);
+        on(&mut app);
+        drop(closed);
+        assert!(form_error(&app).unwrap_or_default().starts_with("Not saved:"));
+        assert!(!app.projects[0].sandboxed);
+    }
     on(&mut app);
     assert_eq!(form_error(&app), None);
     assert!(app.projects[0].sandboxed && saved().projects[0].sandboxed);
+    // The sessions' claims, held while it was saved, are let go.
+    let owner = crate::resume::owner_file("/src/acme".as_ref(), "ENG-61");
+    assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "still claimed");
     let file = std::fs::read_to_string(store::state_dir().join("tickets.json")).unwrap();
     assert!(file.starts_with(r#"{"format":2"#) || file.contains(r#""format": 2"#), "{file}");
     let said = toast(&app).unwrap_or_default();

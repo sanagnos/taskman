@@ -407,9 +407,13 @@ pub struct App {
     /// isn't its (`clones::Reply`).
     clone_creations: std::collections::HashMap<String, u64>,
     /// Records not yet recovered since the start (`recover_clones`), by id: None while their
-    /// folder is being looked at, else why they're left alone this run. Their tickets' clones
-    /// aren't made, and the tickets don't close.
+    /// folder is being looked at, else how long and why they're left alone ("this run: …",
+    /// "until its step finishes: …"). Their tickets' clones aren't made, and the tickets don't
+    /// close.
     recovering: std::collections::HashMap<String, Option<String>>,
+    /// Each sandboxed project's repository's common folder, resolved, as its clones' creations
+    /// found it: a branch is one clone's across the checkouts of one repository.
+    commons: std::collections::HashMap<PathBuf, PathBuf>,
     /// The last worktree creation's id (`create_worktree`).
     creations: u64,
     /// The last tracker or PR fetch's id (`Remote::start`), or open issues list's
@@ -567,6 +571,7 @@ impl App {
             closed_creating: Default::default(),
             clone_creations: Default::default(),
             recovering: Default::default(),
+            commons: Default::default(),
             creations: 0,
             fetches: 0,
             updater,

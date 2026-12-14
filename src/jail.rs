@@ -258,24 +258,29 @@ impl Host {
     }
 
     /// git as a host command with no configuration of the user's: for repositories taskman makes
-    /// for itself. It dies with the thread that started it (`PR_SET_PDEATHSIG`), so a git taskman
+    /// for itself. It's ended with the thread that started it (`PR_SET_PDEATHSIG`), so a git taskman
     /// was running when it ended (a crash, a kill) never goes on writing a clone that the next
-    /// start's recovery deletes or makes again.
+    /// start's recovery deletes or makes again. By SIGTERM, on which git takes its lock files away
+    /// first: this git writes the user's repository too (its branch), which a lock left behind
+    /// would stop. Only git gets the signal: what it runs (`index-pack`, `upload-pack`) ends as
+    /// its pipes close.
     pub(crate) fn own_git(&self) -> Command {
         use std::os::unix::process::CommandExt;
         let mut cmd = self.command(Path::new("git"));
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
         let parent = std::process::id();
+        // prctl is variadic, and reads an unsigned long.
+        let signal = libc::c_ulong::from(libc::SIGTERM.cast_unsigned());
         // SAFETY: between fork and exec it calls only prctl and getppid, which are
-        // async-signal-safe, and reads a number copied in before.
+        // async-signal-safe, reads numbers copied in before and allocates nothing.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, signal) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 // Ended already, before the signal was asked for.
                 if libc::getppid().cast_unsigned() != parent {
-                    return Err(std::io::Error::other("taskman ended"));
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                 }
                 Ok(())
             });

@@ -26,6 +26,12 @@ fn web(app: &mut App, name: &str) -> (usize, PathBuf) {
     (app.projects.len() - 1, repo)
 }
 
+/// Whether this machine can't make clones, which needs taskman's jail: the test is skipped, saying
+/// why, and fails on CI instead (`jail::require`).
+fn no_jail() -> bool {
+    crate::jail::require().is_none()
+}
+
 /// Adds ticket ENG-5 to project `p`, its clone being made. Returns the ticket.
 fn add(app: &mut App, p: usize) -> usize {
     let added = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, true);
@@ -125,6 +131,9 @@ fn stage(app: &mut App, id: &str, stage: Stage) {
 /// there, on its branch. The state is written in format 2.
 #[test]
 fn a_sandboxed_ticket_works_in_a_clone_of_its_own() {
+    if no_jail() {
+        return;
+    }
     let mut app = offline(Saved::default());
     let (p, repo) = web(&mut app, "web");
     let i = add(&mut app, p);
@@ -156,6 +165,9 @@ fn a_sandboxed_ticket_works_in_a_clone_of_its_own() {
 /// tries again, with the same record and a fresh token.
 #[test]
 fn a_clone_that_fails_takes_away_what_it_made_and_enter_tries_again() {
+    if no_jail() {
+        return;
+    }
     let mut app = offline(Saved::default());
     let (p, repo) = web(&mut app, "web");
     refused_commit(&repo);
@@ -185,6 +197,9 @@ fn a_clone_that_fails_takes_away_what_it_made_and_enter_tries_again() {
 /// ticket isn't making it any more.
 #[test]
 fn a_reply_for_another_creation_is_dropped() {
+    if no_jail() {
+        return;
+    }
     let mut app = offline(Saved::default());
     let (p, _) = web(&mut app, "web");
     let i = add(&mut app, p);
@@ -211,6 +226,9 @@ fn a_reply_for_another_creation_is_dropped() {
 /// Closing a ticket whose clone failed drops its record, in the same save.
 #[test]
 fn closing_drops_a_reserved_record() {
+    if no_jail() {
+        return;
+    }
     let mut app = offline(Saved::default());
     let (p, repo) = web(&mut app, "web");
     refused_commit(&repo);
@@ -226,6 +244,9 @@ fn closing_drops_a_reserved_record() {
 /// the next change it asks to have saved and takes away what it made, and the record is dropped.
 #[test]
 fn closing_while_its_clone_is_made_takes_it_away() {
+    if no_jail() {
+        return;
+    }
     let mut app = offline(Saved::default());
     let (p, repo) = web(&mut app, "web");
     let i = add(&mut app, p);
@@ -243,6 +264,9 @@ fn closing_while_its_clone_is_made_takes_it_away() {
 /// Closing a ticket whose clone is made marks its record Closing, and leaves the folder.
 #[test]
 fn closing_a_made_clone_marks_it_closing() {
+    if no_jail() {
+        return;
+    }
     let (mut app, i, repo, r) = ready("web");
     app.close_at(i).unwrap();
     assert_eq!(saved().clones[0].stage, Stage::Closing);
@@ -253,6 +277,9 @@ fn closing_a_made_clone_marks_it_closing() {
 /// marked Closing.
 #[test]
 fn at_start_a_made_clone_is_kept_or_marked_closing() {
+    if no_jail() {
+        return;
+    }
     let (mut app, i, _, r) = ready("web");
     recover(&mut app);
     assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Ready);
@@ -267,6 +294,9 @@ fn at_start_a_made_clone_is_kept_or_marked_closing() {
 /// again for its ticket; or, its ticket closed meanwhile, deleted and the record dropped.
 #[test]
 fn at_start_a_clone_cut_short_is_deleted() {
+    if no_jail() {
+        return;
+    }
     let (mut app, _, repo, r) = ready("web");
     stage(&mut app, &r.id, Stage::Cloning);
     recover(&mut app);
@@ -287,6 +317,9 @@ fn at_start_a_clone_cut_short_is_deleted() {
 /// away, so a folder with work in it is left, and its ticket says why.
 #[test]
 fn at_start_a_clone_with_no_identity_is_only_tidied() {
+    if no_jail() {
+        return;
+    }
     let (mut app, i, _, r) = ready("web");
     stage(&mut app, &r.id, Stage::Cloning);
     app.clones[0].identity = None;
@@ -301,6 +334,9 @@ fn at_start_a_clone_with_no_identity_is_only_tidied() {
 /// closed, its branch undone and the record dropped.
 #[test]
 fn at_start_a_clone_with_no_folder_is_made_again_or_dropped() {
+    if no_jail() {
+        return;
+    }
     let (mut app, i, _, r) = ready("web");
     stage(&mut app, &r.id, Stage::Cloning);
     std::fs::remove_dir_all(&r.path).unwrap();
@@ -322,6 +358,9 @@ fn at_start_a_clone_with_no_folder_is_made_again_or_dropped() {
 /// still at its path is kept and closed off.
 #[test]
 fn at_start_a_closing_clone_is_removed_or_kept() {
+    if no_jail() {
+        return;
+    }
     let (mut app, i, _, r) = ready("web");
     app.tickets.remove(i);
     stage(&mut app, &r.id, Stage::Closing);
@@ -347,24 +386,36 @@ fn at_start_a_closing_clone_is_removed_or_kept() {
 /// is, and so is the record, with a word.
 #[test]
 fn at_start_a_folder_that_isnt_ours_is_left() {
-    let (mut app, i, _, r) = ready("web");
-    app.tickets.remove(i);
-    stage(&mut app, &r.id, Stage::Abandoned);
+    if no_jail() {
+        return;
+    }
+    let (mut app, i, repo, r) = ready("web");
+    stage(&mut app, &r.id, Stage::Reserved);
     std::fs::remove_dir_all(&r.path).unwrap();
     std::fs::create_dir(&r.path).unwrap();
     std::fs::write(r.path.join("mine"), "mine").unwrap();
-    recover(&mut app);
+    // As its ticket closes: said, and kept until the next start.
+    app.close_at(i).unwrap();
+    settle_until(&mut app, |app| app.recovering.is_empty());
     assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Abandoned);
-    assert!(app.recovering.is_empty());
-    assert!(r.path.join("mine").exists());
     let said = toast(&app).unwrap_or_default();
-    assert!(said.contains("can't tell is its own"), "{said}");
+    assert!(said.contains("can't tell is its own; move it, and taskman forgets it"), "{said}");
+    // At the next start: forgotten, its folder left as it is and its branch undone.
+    recover(&mut app);
+    assert!(app.clones.is_empty() && saved().clones.is_empty());
+    assert!(r.path.join("mine").exists());
+    assert!(!leaves_refs(&repo, &r), "{}", refs(&repo));
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("is forgotten: the folder at"), "{said}");
 }
 
 /// Until its record is looked at, and while it's left alone this run (its folder couldn't be
 /// looked at), a ticket's clone isn't made and the ticket doesn't close.
 #[test]
 fn a_record_not_yet_recovered_holds_its_ticket() {
+    if no_jail() {
+        return;
+    }
     let (mut app, i, _, r) = ready("web");
     stage(&mut app, &r.id, Stage::Reserved);
     app.tickets[i].t.pending_worktree = Some(Default::default());
@@ -377,7 +428,7 @@ fn a_record_not_yet_recovered_holds_its_ticket() {
     stage(&mut app, &r.id, Stage::Cloning);
     let unknown = Found::Unknown("its drive isn't mounted".into());
     let seen = Seen { at_path: unknown.clone(), removing: unknown };
-    apply(&mut app, Msg::Clone(Reply::Seen { record: r.id.clone(), seen }));
+    apply(&mut app, Msg::Clone(Reply::Seen { record: r.id.clone(), seen, start: true }));
     let Err(crate::close::Outcome::Unsaved(why)) = app.close_at(i) else { panic!("closed") };
     assert!(why.contains("left alone this run: its drive isn't mounted"), "{why}");
     assert_eq!(app.clones.len(), 1);
@@ -422,6 +473,14 @@ fn a_sandboxed_ticket_starts_no_session() {
     assert!(app.tickets[app.sel].away.is_none(), "handed off");
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains("can't be handed off"), "{said}");
+    // One handed off before Sandbox went on isn't offered `taskman resume`, which refuses it.
+    app.toast_log.clear();
+    app.tickets[app.sel].away = Some(crate::app::ticket::Away::HandedOff);
+    prefix(&mut app, KeyCode::Char('t'));
+    assert!(matches!(app.mode, Mode::Normal), "offered");
+    let log: Vec<&str> = app.toast_log.iter().map(|l| l.msg.as_str()).collect();
+    assert!(log.iter().any(|m| m.contains("can't be handed off")), "{log:?}");
+    assert!(!log.iter().any(|m| m.contains("taskman resume")), "offered: {log:?}");
 }
 
 /// A sandboxed ticket's clone never goes inside the main checkout: with the project's Folder set
@@ -452,6 +511,12 @@ fn mode(dir: &Path, mode: u32) {
 /// that's there.
 #[test]
 fn a_failed_deletion_keeps_the_folder_for_a_retry_or_a_close() {
+    if no_jail() {
+        return;
+    }
+    if skipped_as_root() {
+        return;
+    }
     for close in [false, true] {
         let mut app = offline(Saved::default());
         let (p, repo) = web(&mut app, if close { "web2" } else { "web" });
@@ -459,10 +524,10 @@ fn a_failed_deletion_keeps_the_folder_for_a_retry_or_a_close() {
         let i = add(&mut app, p);
         let save = held_save(&mut app);
         let src = repo.parent().unwrap().to_path_buf();
-        mode(&src, 0o500);
+        let closed = shut(&src);
         apply(&mut app, save);
         let r = made(&mut app, i);
-        mode(&src, 0o700);
+        drop(closed);
         assert_eq!(r.stage, Stage::Reserved);
         assert!(r.identity.is_some() && r.path.exists(), "{r:?}");
         let why = app.tickets[i].t.pending_worktree.as_ref().unwrap().error.clone();
@@ -490,6 +555,9 @@ fn a_failed_deletion_keeps_the_folder_for_a_retry_or_a_close() {
 /// the clone again.
 #[test]
 fn a_reserved_record_with_its_branch_made_undoes_it() {
+    if no_jail() {
+        return;
+    }
     for close in [true, false] {
         let (mut app, i, repo, r) = ready(if close { "web" } else { "web2" });
         stage(&mut app, &r.id, Stage::Cloning);
@@ -514,24 +582,30 @@ fn a_reserved_record_with_its_branch_made_undoes_it() {
 
 /// A save that fails at each stage change leaves nothing made and the user's branch as it was:
 /// the Cloning save (nothing made at all), the identity's (the folder and branch taken away, the
-/// record Reserved here and Cloning without identity in the file), and the start of a branch that
+/// record Cloning without identity, left alone this run), and the start of a branch that
 /// was there already (left as it was).
 #[test]
 fn a_save_that_fails_leaves_nothing_made() {
+    if no_jail() {
+        return;
+    }
+    if skipped_as_root() {
+        return;
+    }
     // The Cloning save.
     let mut app = offline(Saved::default());
     let (p, repo) = web(&mut app, "web");
     let state = store::state_dir();
     std::fs::create_dir_all(&state).unwrap();
     app.save();
-    mode(&state, 0o500);
+    let closed = shut(&state);
     let added = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, true);
     let i = match added {
         Ok(crate::app::ticket::Added::New(i)) => i,
         _ => panic!("not added"),
     };
     settle_until(&mut app, |app| !app.tickets[i].creating);
-    mode(&state, 0o700);
+    drop(closed);
     assert!(app.clones.is_empty() && app.tickets[i].t.clone_id.is_none());
     assert!(app.tickets[i].t.pending_worktree.as_ref().unwrap().error.is_some());
     assert!(!refs(&repo).contains("ENG-5"), "{}", refs(&repo));
@@ -543,11 +617,15 @@ fn a_save_that_fails_leaves_nothing_made() {
     let i = add(&mut app, p);
     let save = held_save(&mut app);
     let r = saved().clones[0].clone();
-    mode(&state, 0o500);
+    let closed = shut(&state);
     apply(&mut app, save);
     let back = made(&mut app, i);
-    mode(&state, 0o700);
-    assert_eq!(back.stage, Stage::Reserved);
+    drop(closed);
+    // As the file has it, which can't be changed either: left alone this run, made again at the
+    // next start.
+    assert_eq!(back.stage, Stage::Cloning);
+    let busy = app.clone_busy(i).unwrap_or_default();
+    assert!(busy.contains("left alone this run: couldn't save it"), "{busy}");
     assert!(!r.path.exists() && !leaves_refs(&repo, &r), "{}", refs(&repo));
     let on_disk = &saved().clones[0];
     assert_eq!((on_disk.stage, on_disk.identity), (Stage::Cloning, None));
@@ -558,9 +636,9 @@ fn a_save_that_fails_leaves_nothing_made() {
     let i = add(&mut app, p);
     let save = held_save(&mut app);
     apply(&mut app, save);
-    mode(&state, 0o500);
+    let closed = shut(&state);
     let r = made(&mut app, i);
-    mode(&state, 0o700);
+    drop(closed);
     assert_eq!(r.stage, Stage::Cloning);
     assert_eq!(app.tickets[i].t.cwd, app.tickets[i].t.repo, "it works in the clone");
     let why = app.tickets[i].t.pending_worktree.as_ref().unwrap().error.clone();
@@ -583,10 +661,10 @@ fn a_save_that_fails_leaves_nothing_made() {
     apply(&mut app, reserved);
     let save = held_save(&mut app);
     assert!(matches!(save, Msg::Clone(Reply::Save { change: Change::Start(_), .. })));
-    mode(&state, 0o500);
+    let closed = shut(&state);
     apply(&mut app, save);
     made(&mut app, i);
-    mode(&state, 0o700);
+    drop(closed);
     assert_eq!(refs(&repo), before, "the user's branch changed");
     sh(&repo, "test $(git rev-parse ENG-5) = $(git rev-parse main)");
 }
@@ -597,6 +675,9 @@ fn a_save_that_fails_leaves_nothing_made() {
 /// tell is tidied, and one that left more is kept.
 #[test]
 fn at_start_the_rest_of_what_recovery_does() {
+    if no_jail() {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let mode_of = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
     // Kept, not closed off.
@@ -653,25 +734,42 @@ fn at_start_the_rest_of_what_recovery_does() {
 }
 
 /// Two projects of one repository (its main checkout and a linked worktree) share its branches:
-/// a branch one's clone has isn't the other's too.
+/// a branch one's clone has isn't the other's too, also when both are being made at once.
 #[test]
 fn a_branch_is_one_clones_across_checkouts_of_its_repository() {
-    let (mut app, _, repo, _) = ready("web");
-    sh(&repo, "git worktree add -q ../web-checkout");
-    let other = repo.parent().unwrap().join("web-checkout");
-    let project = serde_json::json!({ "name": "web-checkout", "repo": other, "sandboxed": true });
-    app.projects.push(serde_json::from_value(project).unwrap());
-    let p = app.projects.len() - 1;
-    let i = add(&mut app, p);
-    settle_until(&mut app, |app| !app.tickets[i].creating);
-    let why = app.tickets[i].t.pending_worktree.as_ref().unwrap().error.clone();
-    assert!(why.unwrap_or_default().contains("has its folder or branch"));
-    assert_eq!(app.clones.len(), 1);
+    if no_jail() {
+        return;
+    }
+    for at_once in [false, true] {
+        let mut app = offline(Saved::default());
+        let (p, repo) = web(&mut app, if at_once { "web2" } else { "web" });
+        let checkout = repo.with_file_name(format!("{}-checkout", repo.display()));
+        sh(&repo, &format!("git worktree add -q {}", checkout.display()));
+        let project =
+            serde_json::json!({ "name": "checkout", "repo": checkout, "sandboxed": true });
+        app.projects.push(serde_json::from_value(project).unwrap());
+        let first = add(&mut app, p);
+        if !at_once {
+            made(&mut app, first);
+        }
+        let other = app.projects.len() - 1;
+        let second = add(&mut app, other);
+        settle_until(&mut app, |app| !app.tickets[first].creating && !app.tickets[second].creating);
+        let refused = |i: usize| {
+            let why = app.tickets[i].t.pending_worktree.as_ref().and_then(|w| w.error.clone());
+            why.is_some_and(|w| w.contains("has its folder or branch"))
+        };
+        assert!(refused(first) != refused(second), "both made, or neither");
+        assert_eq!(app.clones.len(), 1);
+    }
 }
 
 /// A project with clone records isn't deleted: its records would be left with no project.
 #[test]
 fn a_project_with_clones_isnt_deleted() {
+    if no_jail() {
+        return;
+    }
     let (mut app, _, _, _) = ready("web");
     let p = app.projects.len() - 1;
     app.delete_project(p);

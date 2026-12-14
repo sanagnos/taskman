@@ -160,8 +160,8 @@ pub(super) fn show_project_rows(
                     .into();
             }
             ALSO_REACHABLE => {
-                f.hint = "hosts its sessions' commands may reach, by full name, a port if needed \
-                          (example.com, example.com:8080), separated by commas"
+                f.hint = "hosts its sessions' commands may reach, by full name, separated by \
+                          commas; with a port, only that one (git.example.com:8443)"
                     .into();
             }
             _ => {}
@@ -348,10 +348,9 @@ const ALSO_REACHABLE: &str = "Also reachable";
 /// The Sandbox row's hint, off and on.
 fn sandbox_hint(on: bool) -> &'static str {
     if on {
-        "each ticket's session works in a clone of its own, in Claude Code's sandbox: its commands \
-         write only the clone and reach only its tracker's and the hosts below, and what would ask \
-         is refused. Agents don't start. Your own Claude hooks, plugins and MCP servers still run \
-         outside the sandbox, in the clone's folder, where they can read and run its files"
+        "each ticket's session works in a clone of its own, in Claude Code's sandbox; its commands \
+         write only there and reach only the hosts below. Agents don't start. Your own hooks, \
+         plugins and MCP servers run outside it, in the clone, and can read and run its files"
     } else {
         "sessions do what your Claude settings allow · On: each ticket's session works in a clone \
          of its own, in Claude Code's sandbox"
@@ -401,6 +400,9 @@ struct Sandbox {
     on: bool,
     readable: Vec<String>,
     hosts: Vec<String>,
+    /// With Sandbox turned on, the claims of the project's sessions, held until it's saved
+    /// (`sandbox_refusal`).
+    claims: Vec<crate::resume::Hold>,
 }
 
 /// The Worktrees section of a project's settings, keeping only what differs from the defaults.
@@ -1084,6 +1086,7 @@ impl App {
             .map(String::from);
         let closed_agents =
             existing.map(|p| self.projects[p].closed_agents.clone()).unwrap_or_default();
+        let claims = sandbox.claims;
         let project = Project {
             name,
             repo,
@@ -1106,6 +1109,7 @@ impl App {
         if let Some(p) = existing {
             self.save_sandbox_first(p, &project)?;
         }
+        drop(claims);
         let repo = project.repo.clone();
         match existing {
             Some(p) => self.update_project(p, project),
@@ -1219,7 +1223,13 @@ impl App {
             on: proj.sandboxed,
             readable: proj.sandbox_readable.clone(),
             hosts: proj.sandbox_hosts.clone(),
+            claims: Vec::new(),
         };
+        // A project with no tracker has agents only, which never start sandboxed: it would
+        // start nothing, with no row to turn it off.
+        if !tracker && proj.sandboxed {
+            return Err("Tracker: turn Sandbox off and save first, then remove the tracker".into());
+        }
         if form.field("Sandbox").is_none_or(|f| f.hidden) || !tracker {
             return Ok(kept);
         }
@@ -1242,10 +1252,8 @@ impl App {
         let hosts = (crate::sandbox::entries(&form.value(ALSO_REACHABLE)).iter())
             .map(|h| crate::sandbox::host(h).map_err(|e| format!("{ALSO_REACHABLE}: {e}")))
             .collect::<Result<Vec<_>, _>>()?;
-        if !proj.sandboxed {
-            self.sandbox_refusal(p)?;
-        }
-        Ok(Sandbox { on: true, readable, hosts })
+        let claims = if proj.sandboxed { Vec::new() } else { self.sandbox_refusal(p)? };
+        Ok(Sandbox { on: true, readable, hosts, claims })
     }
 
     /// Never on: the row is shown on Linux only.
@@ -1268,16 +1276,32 @@ impl App {
 
     /// Why project `p`'s Sandbox can't be turned on now, if so.
     #[cfg(target_os = "linux")]
-    fn sandbox_refusal(&self, p: usize) -> Result<(), String> {
+    fn sandbox_refusal(&self, p: usize) -> Result<Vec<crate::resume::Hold>, String> {
+        use crate::resume::{self, Owner};
         let repo = &self.projects[p].repo;
-        let running: Vec<&str> = (self.tickets.iter())
-            .filter(|tv| &tv.t.repo == repo)
-            .filter(|tv| {
-                tv.session.is_some()
-                    || crate::resume::runs(&crate::resume::owner_file(&tv.t.repo, &tv.t.key))
-            })
-            .map(|tv| tv.t.display())
-            .collect();
+        let mut claims = Vec::new();
+        let mut running = Vec::new();
+        for tv in self.tickets.iter().filter(|tv| &tv.t.repo == repo) {
+            if tv.session.is_some() {
+                running.push(tv.t.display());
+                continue;
+            }
+            // Held until it's saved, so `taskman resume`, which reads the state once it holds
+            // the claim, either took it first (and is refused here) or reads Sandbox on.
+            match resume::take(&resume::owner_file(&tv.t.repo, &tv.t.key)) {
+                Ok(Ok(hold)) => claims.push(hold),
+                Ok(Err(Owner::Taskman(_) | Owner::Outside(_) | Owner::Stopping)) => {
+                    running.push(tv.t.display());
+                }
+                Ok(Err(_)) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "Sandbox: couldn't claim {}'s session: {e}",
+                        tv.t.display()
+                    ));
+                }
+            }
+        }
         if !running.is_empty() {
             return Err(format!(
                 "Sandbox: stop its sessions first ({}): they'd go on running unsandboxed",
@@ -1290,7 +1314,7 @@ impl App {
                         move it into WSL's own disk (under ~) to sandbox it"
                 .into());
         }
-        Ok(())
+        Ok(claims)
     }
 
     /// Saves project `p` changed to `project` before anything goes by it, when its sandbox

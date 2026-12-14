@@ -109,7 +109,7 @@ impl App {
 
     /// The fork's project and source, by index; Err when the fork can't be made: the project or
     /// the source is gone, the source has no conversation yet, or the name is taken.
-    fn check_fork(&self, ask: &ForkAsk) -> Result<(usize, usize), String> {
+    pub(super) fn check_fork(&self, ask: &ForkAsk) -> Result<(usize, usize), String> {
         let Some(p) = self.projects.iter().position(|p| p.repo == ask.repo) else {
             return Err(format!(
                 "the project in {} is no longer in taskman",
@@ -140,6 +140,16 @@ impl App {
             return Err(format!("{} isn't open in taskman", untrusted::line(key)));
         };
         let t = &self.tickets[i].t;
+        // A fork starts unsandboxed, in the main checkout: it would carry a sandboxed session's
+        // conversation, and whatever was put into it, out of the sandbox. Its clone says so even
+        // once the project's Sandbox is off.
+        if self.sandboxed(t) {
+            return Err(format!(
+                "{} is sandboxed, and a sandboxed session isn't forked: its fork would run outside \
+                 the sandbox",
+                t.display()
+            ));
+        }
         if !t.session_id.as_deref().is_some_and(|sid| t.cli.has_conversation(sid)) {
             return Err(format!(
                 "{} has no conversation to fork yet: wait for its first turn",

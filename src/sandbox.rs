@@ -16,18 +16,36 @@ pub fn entries(text: &str) -> Vec<String> {
 }
 
 /// A host a sandboxed session may reach ("Also reachable"), as Claude Code's sandbox takes one:
-/// an exact name, lowercased, with a port if one is given. No wildcard: `*.example.com` would let
-/// a session reach any host of the domain's, one its owner never meant (which the public suffix
-/// list would be needed to bound).
+/// an exact name or address, lowercased, with a port if one is given (which keeps it to that port,
+/// as Claude Code's `allowedDomains` reads it; with none, every port). No wildcard: `*.example.com`
+/// would let a session reach any host of the domain's, one its owner never meant (which the public
+/// suffix list would be needed to bound). Never this machine (`localhost`, `127.0.0.1`, `::1`, an
+/// unspecified address, which reaches it too) nor a link-local address, where the cloud's
+/// metadata service answers with the machine's credentials (`169.254.169.254`). A private
+/// network's are taken, for a git server of its own. What a name leads to is the resolver's: a
+/// name can lead anywhere, this machine included.
 pub fn host(text: &str) -> Result<String, String> {
+    use std::net::IpAddr;
     let text = text.trim().to_ascii_lowercase();
     let shown = crate::untrusted::line(&text);
     if text.contains('*') {
         return Err(format!("{shown}: give each host by its full name; wildcards aren't taken"));
     }
-    let (name, port) = match text.rsplit_once(':') {
-        Some((name, port)) => (name, Some(port)),
-        None => (text.as_str(), None),
+    // An IPv6 address goes in brackets with a port, as in a URL.
+    let (name, port) = match text.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((addr, "")) => (addr, None),
+            Some((addr, port)) => match port.strip_prefix(':') {
+                Some(port) => (addr, Some(port)),
+                None => return Err(format!("{shown}: put a port after ], as [::2]:22")),
+            },
+            None => return Err(format!("{shown}: close the address with ]")),
+        },
+        None if text.matches(':').count() > 1 => (text.as_str(), None),
+        None => match text.rsplit_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (text.as_str(), None),
+        },
     };
     if let Some(port) = port
         && !(port.bytes().all(|b| b.is_ascii_digit())
@@ -36,17 +54,59 @@ pub fn host(text: &str) -> Result<String, String> {
     {
         return Err(format!("{shown}: the port after : is a number from 1 to 65535"));
     }
+    let address = match name.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => Some(v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4)),
+        Ok(v4) if !text.starts_with('[') => Some(v4),
+        _ => None,
+    };
+    if let Some(address) = address {
+        let link_local = match address {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        let this_machine = address.is_loopback()
+            || address.is_unspecified()
+            || matches!(address, IpAddr::V4(v4) if v4.octets()[0] == 0 || v4.is_broadcast());
+        if this_machine || link_local {
+            return Err(format!(
+                "{shown} is this machine or a link-local address, as the cloud's metadata \
+                 service is: a sandboxed session never reaches one"
+            ));
+        }
+        // Claude Code's sandbox takes an IPv6 address in brackets only.
+        let address = match address {
+            IpAddr::V6(v6) => format!("[{v6}]"),
+            v4 @ IpAddr::V4(_) => v4.to_string(),
+        };
+        return Ok(port.map_or(address.clone(), |port| format!("{address}:{port}")));
+    }
     let label = |l: &str| {
         (1..=63).contains(&l.len())
             && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             && !l.starts_with('-')
             && !l.ends_with('-')
     };
-    if name.is_empty() || name.len() > 253 || !name.split('.').all(label) {
+    // A name ends in a word: what ends in a number is an address in a form a resolver may still
+    // read (`127.1`, `0x7f.0.0.1`).
+    let last = name.rsplit('.').next().unwrap_or_default();
+    if name.is_empty()
+        || name.len() > 253
+        || !name.split('.').all(label)
+        || !last.starts_with(|c: char| c.is_ascii_alphabetic())
+    {
         return Err(format!("{shown} isn't a host name, like example.com or example.com:8080"));
+    }
+    if !name.contains('.') || name.ends_with(".localhost") || name == METADATA {
+        return Err(format!(
+            "{shown}: give a host by its full name, like git.example.com; this machine and the \
+             cloud's metadata service are never reached"
+        ));
     }
     Ok(text)
 }
+
+/// Google Cloud's name for its metadata service.
+const METADATA: &str = "metadata.google.internal";
 
 /// A folder a sandboxed session may also read ("Also readable"), as typed: `~/path` or `/path`,
 /// with no `..`, and not in the project's checkout at `repo`, which a sandboxed session is kept
@@ -82,6 +142,10 @@ pub fn readable(text: &str, home: &Path, repo: &Path) -> Result<PathBuf, String>
 /// can't be read or aren't in mountinfo's format: a drive taskman doesn't know of would be left
 /// reachable.
 pub fn drives() -> Result<Vec<PathBuf>, String> {
+    #[cfg(test)]
+    if let Some(drives) = tests::DRIVES.with_borrow(Clone::clone) {
+        return Ok(drives);
+    }
     if !cfg!(target_os = "linux") {
         return Ok(Vec::new());
     }
@@ -212,9 +276,14 @@ fn runnable(p: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    thread_local! {
+        /// The drives `drives` gives on this thread, in place of the machine's.
+        pub static DRIVES: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+    }
 
     #[test]
     fn takes_exact_hosts_only() {
@@ -222,8 +291,12 @@ mod tests {
             ("example.com", "example.com"),
             (" API.Example.com ", "api.example.com"),
             ("example.com:8080", "example.com:8080"),
-            ("localhost", "localhost"),
             ("10.0.0.2:443", "10.0.0.2:443"),
+            ("192.168.1.4", "192.168.1.4"),
+            ("fd00::2", "[fd00::2]"),
+            ("[FD00::2]:22", "[fd00::2]:22"),
+            ("[fd00::2]", "[fd00::2]"),
+            ("git.internal", "git.internal"),
         ] {
             assert_eq!(super::host(typed).as_deref(), Ok(host), "{typed}");
         }
@@ -240,6 +313,35 @@ mod tests {
             "https://example.com",
             "example.com/path",
             "a..b",
+            // This machine.
+            "localhost",
+            "localhost:22",
+            "a.localhost",
+            "127.0.0.1",
+            "127.8.9.1:2375",
+            "::1",
+            "[::1]:22",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "::",
+            "255.255.255.255",
+            // Link-local, and the metadata service.
+            "169.254.169.254",
+            "169.254.169.254:80",
+            "fe80::1",
+            "[fe80::1]:80",
+            "::ffff:169.254.169.254",
+            "metadata.google.internal",
+            // Addresses in other forms, and one-word names.
+            "127.1",
+            "2130706433",
+            "0x7f.0.0.1",
+            "1.2.3.4.5",
+            "intranet",
+            "[127.0.0.1]",
+            "[fd00::2]x",
+            "[fd00::2",
         ] {
             assert!(super::host(typed).is_err(), "{typed}");
         }
@@ -277,11 +379,54 @@ mod tests {
         /// Whatever is typed, a host that's taken is lowercase, has no wildcard, and is taken
         /// again as it is.
         #[test]
-        fn a_host_taken_is_taken_again(text in "[a-zA-Z0-9.:*/ -]{0,24}") {
+        fn a_host_taken_is_taken_again(
+            text in prop_oneof![
+                "[a-zA-Z0-9.:*/ \\[\\]-]{0,24}",
+                "(127|169|0|10|255)\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}(:[0-9]{1,5})?",
+                "\\[?(::|fe80|fd00|::ffff)(:[0-9a-f]{0,4}){0,3}(\\]:[0-9]{1,3})?",
+            ]
+        ) {
             if let Ok(h) = super::host(&text) {
                 prop_assert!(!h.contains('*') && !h.contains('/') && !h.contains(' '));
                 prop_assert_eq!(&h, &h.to_ascii_lowercase());
                 prop_assert_eq!(super::host(&h), Ok(h.clone()));
+                // Never this machine nor link-local, written any way.
+                let bare = h.strip_prefix('[').map_or_else(
+                    || h.rsplit_once(':').map_or(h.as_str(), |(a, _)| a),
+                    |rest| rest.split_once(']').map_or(rest, |(a, _)| a),
+                );
+                if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+                    let ip = match ip {
+                        std::net::IpAddr::V6(v6) => {
+                            v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4)
+                        }
+                        v4 @ std::net::IpAddr::V4(_) => v4,
+                    };
+                    prop_assert!(!ip.is_loopback() && !ip.is_unspecified(), "{h}");
+                    match ip {
+                        std::net::IpAddr::V4(v4) => {
+                            prop_assert!(!v4.is_link_local() && v4.octets()[0] != 0, "{h}");
+                        }
+                        std::net::IpAddr::V6(v6) => {
+                            prop_assert!(v6.segments()[0] & 0xffc0 != 0xfe80, "{h}");
+                        }
+                    }
+                }
+                prop_assert!(!h.starts_with("localhost") && !h.contains(".localhost"));
+            }
+        }
+
+        /// Whatever is typed, a folder that's taken is absolute, has no .., and neither holds
+        /// nor is inside the checkout.
+        #[test]
+        fn a_readable_folder_is_outside_the_checkout(text in "[~/a-z. ]{0,20}") {
+            let (home, repo) = (Path::new("/home/tester"), Path::new("/home/tester/src/acme"));
+            let text = format!("{text}{}", if text.len() % 3 == 0 { "/src/acme" } else { "" });
+            if let Ok(p) = readable(&text, home, repo) {
+                prop_assert!(p.is_absolute(), "{p:?}");
+                let up = std::path::Component::ParentDir;
+                prop_assert!(!p.components().any(|c| c == up), "{p:?}");
+                prop_assert!(!p.starts_with(repo) && !repo.starts_with(&p), "{p:?}");
             }
         }
     }

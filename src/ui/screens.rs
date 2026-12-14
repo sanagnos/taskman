@@ -1114,6 +1114,29 @@ fn project_settings_gh_account() {
     assert_snapshot!(crate::app::test_support::draw_cursor(&mut app, 120, 40));
 }
 
+/// A sandboxed project's settings, at its Sessions section: the hint, and what else its sessions
+/// may read and reach.
+#[test]
+fn project_settings_sandboxed() {
+    let mut app = acme_app();
+    app.projects[0].sandboxed = true;
+    app.projects[0].sandbox_readable = vec!["~/notes".into()];
+    app.projects[0].sandbox_hosts = vec!["git.example.com:8443".into(), "10.0.0.2".into()];
+    app.open_settings(SettingsItem::Project(0), true);
+    crate::app::test_support::answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    crate::app::test_support::gh_lists(&mut app, "github.com", &["you", "you-work"]);
+    for _ in 0..30 {
+        let Mode::Settings(s) = &app.mode else { panic!("Settings closed") };
+        if s.form.fields[s.form.focus].label == "Also reachable" {
+            break;
+        }
+        app.on_key(crate::app::test_support::key(KeyCode::Tab));
+    }
+    let Mode::Settings(s) = &app.mode else { panic!("Settings closed") };
+    assert_eq!(s.form.fields[s.form.focus].label, "Also reachable");
+    assert_snapshot!(crate::app::test_support::draw_cursor(&mut app, 120, 40));
+}
+
 // ---- first run: a new project with Jira, signed in, to its Jira project ---------------------
 
 /// A first run's app: no projects, and a keychain if `keychain`.

@@ -514,8 +514,16 @@ impl App {
     /// `ctrl+a t`: stops the session in the pane, so it can continue in another terminal with
     /// `taskman resume`. The CLI is asked to quit and given time to; see `handed_off`.
     pub(super) fn hand_off(&mut self) {
-        let Some(tv) = self.tickets.get_mut(self.sel) else { return };
+        let Some(tv) = self.tickets.get(self.sel) else { return };
         let name = tv.t.display().to_string();
+        // `taskman resume` refuses it, so it would have nowhere to go: not offered either, for one
+        // handed off before Sandbox went on.
+        if self.sandboxed(&tv.t) && !matches!(tv.away, Some(Away::Leaving(_) | Away::Outside)) {
+            return self.warn(format!(
+                "{name} is sandboxed, and a sandboxed session can't be handed off yet"
+            ));
+        }
+        let Some(tv) = self.tickets.get_mut(self.sel) else { return };
         match tv.away {
             Some(Away::Leaving(_)) => return,
             Some(Away::Outside) => {
@@ -525,13 +533,6 @@ impl App {
             None => {}
         }
         let unstarted = format!("{name}'s session hasn't started: there's nothing to hand off yet");
-        // `taskman resume` refuses it, so it would have nowhere to go.
-        if self.sandboxed(&self.tickets[self.sel].t) {
-            return self.warn(format!(
-                "{name} is sandboxed, and a sandboxed session can't be handed off yet"
-            ));
-        }
-        let Some(tv) = self.tickets.get_mut(self.sel) else { return };
         if tv.waiting() {
             return self.warn(unstarted);
         }

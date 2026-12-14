@@ -127,6 +127,34 @@ fn list_rows(app: &App) -> std::ops::Range<u16> {
 // ---- sessions, their claims and saving -----------------------------------------------------
 
 /// Holds ticket `key`'s claim as `taskman resume` does while it runs the session elsewhere.
+/// A folder closed to writes (mode 500) until it's dropped, so a test that fails part-way still
+/// leaves it as it was.
+struct Shut(std::path::PathBuf);
+
+fn shut(dir: &std::path::Path) -> Shut {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    Shut(dir.to_path_buf())
+}
+
+impl Drop for Shut {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Whether the tests run as root, whom a folder closed to writes doesn't stop: a test that needs
+/// it to says it's skipped, rather than pass for nothing.
+fn skipped_as_root() -> bool {
+    // SAFETY: geteuid reads no memory and can't fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    if root {
+        eprintln!("skipped: as root, a folder's mode doesn't stop a write");
+    }
+    root
+}
+
 fn held_outside(key: &str) -> resume::Hold {
     let mut hold = resume::take(&resume::owner_file("/src/acme".as_ref(), key)).unwrap().unwrap();
     hold.write("outside 4242");
