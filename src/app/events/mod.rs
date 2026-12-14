@@ -126,9 +126,9 @@ fn list_rows(app: &App) -> std::ops::Range<u16> {
 
 // ---- sessions, their claims and saving -----------------------------------------------------
 
-#[cfg(target_os = "linux")]
 /// A folder closed to writes (mode 500) until it's dropped, so a test that fails part-way still
 /// leaves it as it was.
+#[cfg(target_os = "linux")]
 struct Shut(std::path::PathBuf);
 
 #[cfg(target_os = "linux")]
@@ -146,9 +146,9 @@ impl Drop for Shut {
     }
 }
 
-#[cfg(target_os = "linux")]
 /// Whether the tests run as root, whom a folder closed to writes doesn't stop: a test that needs
 /// it to says it's skipped, rather than pass for nothing.
+#[cfg(target_os = "linux")]
 fn skipped_as_root() -> bool {
     // SAFETY: geteuid reads no memory and can't fail.
     let root = unsafe { libc::geteuid() } == 0;
