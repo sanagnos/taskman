@@ -160,8 +160,8 @@ pub(super) fn show_project_rows(
                     .into();
             }
             ALSO_REACHABLE => {
-                f.hint = "hosts its sessions' commands may reach, by full name, separated by \
-                          commas; with a port, only that one (git.example.com:8443)"
+                f.hint = "hosts its sessions' commands may reach, by full name or address, \
+                          separated by commas; with a port, only that one (git.example.com:8443)"
                     .into();
             }
             _ => {}
@@ -1279,34 +1279,41 @@ impl App {
     fn sandbox_refusal(&self, p: usize) -> Result<Vec<crate::resume::Hold>, String> {
         use crate::resume::{self, Owner};
         let repo = &self.projects[p].repo;
-        let mut claims = Vec::new();
-        let mut running = Vec::new();
-        for tv in self.tickets.iter().filter(|tv| &tv.t.repo == repo) {
-            if tv.session.is_some() {
-                running.push(tv.t.display());
-                continue;
-            }
-            // Held until it's saved, so `taskman resume`, which reads the state once it holds
-            // the claim, either took it first (and is refused here) or reads Sandbox on.
-            match resume::take(&resume::owner_file(&tv.t.repo, &tv.t.key)) {
-                Ok(Ok(hold)) => claims.push(hold),
-                Ok(Err(Owner::Taskman(_) | Owner::Outside(_) | Owner::Stopping)) => {
-                    running.push(tv.t.display());
-                }
-                Ok(Err(_)) => {}
-                Err(e) => {
-                    return Err(format!(
-                        "Sandbox: couldn't claim {}'s session: {e}",
-                        tv.t.display()
-                    ));
-                }
-            }
-        }
+        let tickets = || self.tickets.iter().filter(|tv| &tv.t.repo == repo);
+        let owner = |tv: &crate::app::TicketView| resume::owner_file(&tv.t.repo, &tv.t.key);
+        let held = |o: &Owner| matches!(o, Owner::Taskman(_) | Owner::Outside(_) | Owner::Stopping);
+        // A pane's session that has ended doesn't count: none starts again once it's saved.
+        let running: Vec<&str> = tickets()
+            .filter(|tv| {
+                tv.session.as_ref().is_some_and(|s| !s.exited()) || held(&resume::peek(&owner(tv)))
+            })
+            .map(|tv| tv.t.display())
+            .collect();
         if !running.is_empty() {
             return Err(format!(
                 "Sandbox: stop its sessions first ({}): they'd go on running unsandboxed",
                 untrusted::line(&running.join(", "))
             ));
+        }
+        // Held until it's saved, so `taskman resume`, which reads the state once it holds the
+        // claim, either took it first (and is refused here) or reads Sandbox on. One that does
+        // in this moment shows its owner file's old text, as though it ran; run again, it runs.
+        let mut claims = Vec::new();
+        for tv in tickets().filter(|tv| tv.session.is_none()) {
+            match resume::take(&owner(tv)) {
+                Ok(Ok(hold)) => claims.push(hold),
+                Ok(Err(o)) if held(&o) => {
+                    return Err(format!(
+                        "Sandbox: stop its sessions first ({}): they'd go on running unsandboxed",
+                        untrusted::line(tv.t.display())
+                    ));
+                }
+                Ok(Err(_)) => {}
+                Err(e) => {
+                    let name = tv.t.display();
+                    return Err(format!("Sandbox: couldn't claim {name}'s session: {e}"));
+                }
+            }
         }
         let drives = crate::sandbox::drives().map_err(|e| format!("Sandbox: {e}"))?;
         if drives.iter().any(|d| repo.starts_with(d)) {
@@ -1400,6 +1407,7 @@ impl App {
             .unwrap_or(0)
             .min(self.tickets.len().saturating_sub(1));
         let project = self.projects.remove(p);
+        self.commons.remove(&project.repo);
         if let Err(e) = self.try_save() {
             self.projects.insert(p, project);
             let mut all: Vec<_> =

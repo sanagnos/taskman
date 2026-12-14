@@ -579,10 +579,15 @@ impl App {
             // Said as its ticket closed, or at the start before: forgotten now, its folder left as
             // it is, as nothing of its own is known to be there. Its branch goes by its rule.
             Action::Leave(_) if start => {
+                let folder = crate::untrusted::path(&self.clones[r].path);
+                let then = if self.clones[r].start.is_some() {
+                    "is forgotten once its branch is looked at"
+                } else {
+                    "is forgotten"
+                };
                 self.warn(format!(
-                    "{key}'s clone is forgotten: the folder at {} isn't one taskman can tell is its \
-                     own, so it's left as it is",
-                    crate::untrusted::path(&self.clones[r].path)
+                    "{key}'s clone {then}: the folder at {folder} isn't one taskman can tell is \
+                     its own, so it's left as it is"
                 ));
                 if self.clones[r].start.is_some() {
                     self.recover_step(r, Step::Drop);

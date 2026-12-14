@@ -412,7 +412,8 @@ pub struct App {
     /// close.
     recovering: std::collections::HashMap<String, Option<String>>,
     /// Each sandboxed project's repository's common folder, resolved, as its clones' creations
-    /// found it: a branch is one clone's across the checkouts of one repository.
+    /// found it: a branch is one clone's across the checkouts of one repository. A hint, which
+    /// only widens that check: one gone stale refuses a branch it needn't, never takes one.
     commons: std::collections::HashMap<PathBuf, PathBuf>,
     /// The last worktree creation's id (`create_worktree`).
     creations: u64,

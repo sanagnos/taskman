@@ -126,7 +126,6 @@ fn list_rows(app: &App) -> std::ops::Range<u16> {
 
 // ---- sessions, their claims and saving -----------------------------------------------------
 
-/// Holds ticket `key`'s claim as `taskman resume` does while it runs the session elsewhere.
 /// A folder closed to writes (mode 500) until it's dropped, so a test that fails part-way still
 /// leaves it as it was.
 struct Shut(std::path::PathBuf);
@@ -155,6 +154,7 @@ fn skipped_as_root() -> bool {
     root
 }
 
+/// Holds ticket `key`'s claim as `taskman resume` does while it runs the session elsewhere.
 fn held_outside(key: &str) -> resume::Hold {
     let mut hold = resume::take(&resume::owner_file("/src/acme".as_ref(), key)).unwrap().unwrap();
     hold.write("outside 4242");

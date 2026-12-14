@@ -617,7 +617,8 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
     assert!(why.contains("stop its sessions first (ENG-52)"), "{why}");
     assert!(!app.projects[0].sandboxed);
     let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
-    app.tickets[i].session = None;
+    // Ended, it doesn't count: none starts again once Sandbox is saved on.
+    app.tickets[i].session.as_mut().unwrap().exit(0);
     app.projects[0].worktrees.inside = true;
     on(&mut app);
     assert!(form_error(&app).unwrap_or_default().starts_with("Folder:"));

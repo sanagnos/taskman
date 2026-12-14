@@ -406,7 +406,7 @@ fn at_start_a_folder_that_isnt_ours_is_left() {
     assert!(r.path.join("mine").exists());
     assert!(!leaves_refs(&repo, &r), "{}", refs(&repo));
     let said = toast(&app).unwrap_or_default();
-    assert!(said.contains("is forgotten: the folder at"), "{said}");
+    assert!(said.contains("is forgotten once its branch is looked at: the folder at"), "{said}");
 }
 
 /// Until its record is looked at, and while it's left alone this run (its folder couldn't be

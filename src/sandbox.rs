@@ -15,15 +15,19 @@ pub fn entries(text: &str) -> Vec<String> {
     text.split(',').map(str::trim).filter(|e| !e.is_empty()).map(String::from).collect()
 }
 
-/// A host a sandboxed session may reach ("Also reachable"), as Claude Code's sandbox takes one:
-/// an exact name or address, lowercased, with a port if one is given (which keeps it to that port,
-/// as Claude Code's `allowedDomains` reads it; with none, every port). No wildcard: `*.example.com`
-/// would let a session reach any host of the domain's, one its owner never meant (which the public
-/// suffix list would be needed to bound). Never this machine (`localhost`, `127.0.0.1`, `::1`, an
-/// unspecified address, which reaches it too) nor a link-local address, where the cloud's
-/// metadata service answers with the machine's credentials (`169.254.169.254`). A private
-/// network's are taken, for a git server of its own. What a name leads to is the resolver's: a
-/// name can lead anywhere, this machine included.
+/// A host a sandboxed session may reach ("Also reachable"), as Claude Code's sandbox takes one in
+/// `sandbox.network.allowedDomains`: an exact name or address, lowercased, with a port if one is
+/// given (which keeps it to that port; with none, every port), an IPv6 address in brackets. As
+/// Claude Code's settings reference says of `allowedDomains`
+/// (code.claude.com/docs/en/settings-reference, read 2026-12-14) and sandbox-runtime's
+/// domain-pattern.ts and resolved-address-guard.ts do (commit 0bbebed, 2026-11-12); the real runs
+/// check it (R6). No wildcard: `*.example.com` would let a session reach any host of the domain's,
+/// one its owner never meant (which the public suffix list would be needed to bound). Never this
+/// machine's names (any with a `localhost` label) or addresses (loopback, unspecified, which
+/// reaches it too, the IPv4-compatible and NAT64 forms of those), nor a cloud's metadata service's
+/// (link-local addresses, `169.254.169.254`, and the others `refused` lists), which answers with
+/// the machine's credentials. A private network's are taken, for a git server of its own. What a
+/// name resolves to is the resolver's, which taskman doesn't judge.
 pub fn host(text: &str) -> Result<String, String> {
     use std::net::IpAddr;
     let text = text.trim().to_ascii_lowercase();
@@ -59,27 +63,27 @@ pub fn host(text: &str) -> Result<String, String> {
         Ok(v4) if !text.starts_with('[') => Some(v4),
         _ => None,
     };
-    if let Some(address) = address {
-        let link_local = match address {
-            IpAddr::V4(v4) => v4.is_link_local(),
-            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
-        };
-        let this_machine = address.is_loopback()
-            || address.is_unspecified()
-            || matches!(address, IpAddr::V4(v4) if v4.octets()[0] == 0 || v4.is_broadcast());
-        if this_machine || link_local {
-            return Err(format!(
-                "{shown} is this machine or a link-local address, as the cloud's metadata \
-                 service is: a sandboxed session never reaches one"
-            ));
+    let Some(address) = address else {
+        if text.starts_with('[') {
+            return Err(format!("{shown}: brackets go around an IPv6 address only"));
         }
-        // Claude Code's sandbox takes an IPv6 address in brackets only.
-        let address = match address {
-            IpAddr::V6(v6) => format!("[{v6}]"),
-            v4 @ IpAddr::V4(_) => v4.to_string(),
-        };
-        return Ok(port.map_or(address.clone(), |port| format!("{address}:{port}")));
+        return named(&text, name, &shown);
+    };
+    if refused(address) {
+        return Err(format!(
+            "{shown}: taskman doesn't allow this machine's or the cloud's metadata addresses"
+        ));
     }
+    // Claude Code's sandbox takes an IPv6 address in brackets only.
+    let address = match address {
+        IpAddr::V6(v6) => format!("[{v6}]"),
+        v4 @ IpAddr::V4(_) => v4.to_string(),
+    };
+    Ok(port.map_or(address.clone(), |port| format!("{address}:{port}")))
+}
+
+/// `host` for a name, `text` as typed (lowercased, with its port) and `name` without its port.
+fn named(text: &str, name: &str, shown: &str) -> Result<String, String> {
     let label = |l: &str| {
         (1..=63).contains(&l.len())
             && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -87,7 +91,7 @@ pub fn host(text: &str) -> Result<String, String> {
             && !l.ends_with('-')
     };
     // A name ends in a word: what ends in a number is an address in a form a resolver may still
-    // read (`127.1`, `0x7f.0.0.1`).
+    // read (`127.1`, `0x7f.0.0.1`, `2130706433`), and a trailing dot leaves an empty label.
     let last = name.rsplit('.').next().unwrap_or_default();
     if name.is_empty()
         || name.len() > 253
@@ -96,17 +100,50 @@ pub fn host(text: &str) -> Result<String, String> {
     {
         return Err(format!("{shown} isn't a host name, like example.com or example.com:8080"));
     }
-    if !name.contains('.') || name.ends_with(".localhost") || name == METADATA {
+    if name.split('.').any(|l| l == "localhost") || METADATA.contains(&name) {
         return Err(format!(
-            "{shown}: give a host by its full name, like git.example.com; this machine and the \
-             cloud's metadata service are never reached"
+            "{shown}: taskman doesn't allow this machine's names or the cloud's metadata services'"
         ));
     }
-    Ok(text)
+    if !name.contains('.') {
+        return Err(format!("{shown}: give a host by its full name, like git.example.com"));
+    }
+    Ok(text.to_string())
 }
 
-/// Google Cloud's name for its metadata service.
-const METADATA: &str = "metadata.google.internal";
+/// Clouds' names for their metadata services: Google Cloud's and AWS's.
+const METADATA: [&str; 2] = ["metadata.google.internal", "instance-data.ec2.internal"];
+
+/// Whether `host` refuses an address: this machine's, or a metadata service's. An IPv4-mapped
+/// address comes as its IPv4 one.
+fn refused(address: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    match address {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.octets()[0] == 0
+                || v4.is_broadcast()
+                // Link-local, where most clouds' metadata service answers.
+                || v4.is_link_local()
+                // Alibaba Cloud's metadata service.
+                || v4 == Ipv4Addr::new(100, 100, 100, 200)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let embedded = Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
+            // AWS's metadata service, over IPv6.
+            let aws = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (s[0] & 0xffc0) == 0xfe80
+                || v6 == aws
+                // IPv4-compatible (deprecated; `::` and `::1` among them).
+                || s[..6] == [0; 6]
+                // NAT64, carrying an IPv4 address that's refused.
+                || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && refused(IpAddr::V4(embedded)))
+        }
+    }
+}
 
 /// A folder a sandboxed session may also read ("Also readable"), as typed: `~/path` or `/path`,
 /// with no `..`, and not in the project's checkout at `repo`, which a sandboxed session is kept
@@ -282,7 +319,8 @@ pub(crate) mod tests {
 
     thread_local! {
         /// The drives `drives` gives on this thread, in place of the machine's.
-        pub static DRIVES: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+        pub static DRIVES: std::cell::RefCell<Option<Vec<PathBuf>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     #[test]
@@ -297,6 +335,9 @@ pub(crate) mod tests {
             ("[FD00::2]:22", "[fd00::2]:22"),
             ("[fd00::2]", "[fd00::2]"),
             ("git.internal", "git.internal"),
+            // Tailscale's addresses, and a NAT64 one of a private network's.
+            ("100.64.0.1", "100.64.0.1"),
+            ("64:ff9b::a00:2", "[64:ff9b::a00:2]"),
         ] {
             assert_eq!(super::host(typed).as_deref(), Ok(host), "{typed}");
         }
@@ -333,6 +374,17 @@ pub(crate) mod tests {
             "[fe80::1]:80",
             "::ffff:169.254.169.254",
             "metadata.google.internal",
+            "instance-data.ec2.internal",
+            "fd00:ec2::254",
+            "[fd00:ec2::254]:80",
+            "100.100.100.200",
+            "::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "localhost.localdomain",
+            "localhost.example.com",
+            "[example.com]",
+            "[example.com]:443",
+            "example.com.",
             // Addresses in other forms, and one-word names.
             "127.1",
             "2130706433",
@@ -412,8 +464,60 @@ pub(crate) mod tests {
                         }
                     }
                 }
-                prop_assert!(!h.starts_with("localhost") && !h.contains(".localhost"));
+                let labels = h.split(['.', ':']);
+                prop_assert!(!labels.into_iter().any(|l| l == "localhost"), "{h}");
             }
+        }
+
+        /// This machine's and the metadata services' addresses are refused however they're
+        /// written: as an address, mapped into IPv6, IPv4-compatible or NAT64, in brackets, with a
+        /// port, in capitals, and in the forms `inet_aton` reads (one number, hex, octal, fewer
+        /// parts), with a trailing dot. The list is written out here, apart from `host`'s.
+        #[test]
+        fn this_machines_and_metadata_addresses_are_refused_however_written(
+            v4 in prop_oneof![
+                (any::<u8>(), any::<u8>(), any::<u8>()).prop_map(|(b, c, d)| [127, b, c, d]),
+                (any::<u8>(), any::<u8>(), any::<u8>()).prop_map(|(b, c, d)| [0, b, c, d]),
+                (any::<u8>(), any::<u8>()).prop_map(|(c, d)| [169, 254, c, d]),
+                Just([169, 254, 169, 254]),
+                Just([255, 255, 255, 255]),
+                Just([100, 100, 100, 200]),
+            ],
+            v6 in prop_oneof![
+                Just("::1".to_string()),
+                Just("::".to_string()),
+                Just("0:0:0:0:0:0:0:1".to_string()),
+                Just("fd00:ec2::254".to_string()),
+                Just("fd00:0ec2:0000:0000:0000:0000:0000:0254".to_string()),
+                (0xfe80u16..=0xfebf, any::<u16>()).prop_map(|(a, b)| format!("{a:x}::{b:x}")),
+            ],
+            port in 1u16..,
+            spelling in 0usize..18,
+        ) {
+            let [a, b, c, d] = v4;
+            let n = u32::from_be_bytes(v4);
+            let (hi, lo) = (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]));
+            let written = match spelling {
+                0 => format!("{a}.{b}.{c}.{d}"),
+                1 => format!("{a}.{b}.{c}.{d}:{port}"),
+                2 => format!("::ffff:{a}.{b}.{c}.{d}"),
+                3 => format!("[::FFFF:{a}.{b}.{c}.{d}]:{port}"),
+                4 => format!("::ffff:{hi:X}:{lo:x}"),
+                5 => format!("::{a}.{b}.{c}.{d}"),
+                6 => format!("[64:ff9b::{hi:x}:{lo:x}]"),
+                7 => format!("{n}"),
+                8 => format!("0x{n:X}"),
+                9 => format!("0{a:o}.0{b:o}.0{c:o}.0{d:o}"),
+                10 => format!("0x{a:x}.0x{b:x}.0x{c:x}.0x{d:x}"),
+                11 => format!("{a}.{}", u32::from_be_bytes([0, b, c, d])),
+                12 => format!("{a}.{b}.{lo}"),
+                13 => format!("{a}.{b}.{c}.{d}."),
+                14 => v6.clone(),
+                15 => format!("[{}]", v6.to_uppercase()),
+                16 => format!("[{v6}]:{port}"),
+                _ => format!("::ffff:{a}.{b}.{c}.{d}").to_uppercase(),
+            };
+            prop_assert!(super::host(&written).is_err(), "{written} was taken");
         }
 
         /// Whatever is typed, a folder that's taken is absolute, has no .., and neither holds
