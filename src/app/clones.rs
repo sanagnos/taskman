@@ -17,6 +17,9 @@ use std::time::Duration;
 
 /// How long looking at one record's folder at start may take (`clone::observe`).
 const OBSERVE_LIMIT: Duration = Duration::from_secs(10);
+/// How long one of recovery's steps may take before it's said that its record is left alone
+/// until it finishes: a deletion can take minutes, within its own limit (`folder::delete`).
+const STEP_LIMIT: Duration = Duration::from_secs(30);
 
 /// What a clone's worker found or did, for the UI thread to save or apply.
 pub(in crate::app) enum Reply {
@@ -32,12 +35,18 @@ pub(in crate::app) enum Reply {
     Seen { record: String, seen: Seen },
     /// A step recovery asked for finished.
     Recovered { record: String, step: Step, res: Result<Option<String>, String> },
+    /// A step recovery asked for hasn't finished in `STEP_LIMIT`: the record is said to be left
+    /// alone until it does, when `Recovered` follows.
+    Stalled { record: String, why: String },
 }
 
 pub(in crate::app) struct Reserved {
     record: Record,
     track: bool,
     note: Option<String>,
+    /// The projects whose repository is the record's, by its common folder: its own, and any
+    /// other checkout of it (a linked worktree added as a project), whose branches are the same.
+    same_repo: Vec<PathBuf>,
 }
 
 /// What a creation's worker asks to have saved (`Reply::Save`).
@@ -48,10 +57,19 @@ pub(in crate::app) enum Change {
     Identity(clone::Identity),
 }
 
-/// Why an attempt at a clone failed, and whether what it made was all taken away again.
+/// Why an attempt at a clone failed, and what of what it made was taken away again: the record
+/// keeps what wasn't (its identity, its `start`), for a retry, a close or recovery to take away.
 pub(in crate::app) struct Failed {
     why: String,
-    undone: bool,
+    folder_gone: bool,
+    branch_undone: bool,
+}
+
+impl Failed {
+    /// Failed before it made anything.
+    fn nothing(why: String) -> Failed {
+        Failed { why, folder_gone: true, branch_undone: true }
+    }
 }
 
 /// A step recovery runs on a worker (`Reply::Recovered`).
@@ -120,6 +138,7 @@ impl App {
         self.fetches += 1;
         let fetch = self.fetches;
         let records = self.clones.clone();
+        let writable = crate::sandbox::writable(&self.clones);
         let projects: Vec<PathBuf> = self.projects.iter().map(|p| p.repo.clone()).collect();
         // Worktrees, and those being made, whose folders aren't the guard's to know yet.
         let worktrees: Vec<PathBuf> = (self.tickets.iter())
@@ -142,8 +161,9 @@ impl App {
             .unwrap_or_else(|| worktree::folder_path(worktree::BESIDE, &repo, &key));
         let fixed_branch = retry.as_ref().map(|r| r.branch.clone()).or(pending.branch.clone());
         let base = pending.base.clone();
+        // Its spinner only for a fetch that runs: none with the branch known already.
         let started = match &access {
-            Access::Client(c) if c.remote() && retry.is_none() => {
+            Access::Client(c) if c.remote() && fixed_branch.is_none() => {
                 tv.jira.start(fetch);
                 true
             }
@@ -151,6 +171,7 @@ impl App {
         };
         let report = self.reporter();
         let thread = std::thread::spawn(move || {
+            let mut fetched = false;
             let res = report.caught(|| {
                 let issue = match (fixed_branch.is_none(), later.map_or(access, |f| f())) {
                     (true, Access::Client(client)) => Some(
@@ -170,6 +191,7 @@ impl App {
                     && started
                 {
                     let _ = tx.send(Msg::Jira(fetch, (repo.clone(), key.clone()), res));
+                    fetched = true;
                 }
                 let branch = fixed_branch.unwrap_or_else(|| {
                     worktree::branch_name(&format, provider, &key, &title, &tracker_branch)
@@ -181,9 +203,23 @@ impl App {
                 };
                 let default = worktree::default_branch_name(&repo);
                 let mut record = match retry {
-                    Some(r) => Record { token: fresh_token()?, identity: None, start: None, ..r },
+                    Some(r) => {
+                        leftovers(&r, &writable)?;
+                        Record { token: fresh_token()?, identity: None, start: None, ..r }
+                    }
                     None => Record::reserve(owner, &folder, &branch, &default)?,
                 };
+                let common = |p: &std::path::Path| {
+                    crate::git::common_folder(p).ok().and_then(|c| std::fs::canonicalize(c).ok())
+                };
+                let mine = common(&repo);
+                let mut same_repo = vec![repo.clone()];
+                for r in &records {
+                    let theirs = &r.owner.repo;
+                    if !same_repo.contains(theirs) && mine.is_some() && common(theirs) == mine {
+                        same_repo.push(theirs.clone());
+                    }
+                }
                 let others: Vec<Record> =
                     records.into_iter().filter(|r| r.id != record.id).collect();
                 let drives = crate::sandbox::drives()?;
@@ -198,8 +234,16 @@ impl App {
                 let base = base.as_ref().map(|b| b.branch.as_str());
                 let starting = worktree::starting_commit(&repo, &record.branch, base)?;
                 record.start = Some(starting.commit);
-                Ok(Box::new(Reserved { record, track: starting.track, note: starting.note }))
+                let (track, note) = (starting.track, starting.note);
+                Ok(Box::new(Reserved { record, track, note, same_repo }))
             });
+            // A panic before the fetch replied would leave its spinner on.
+            if let Err(e) = &res
+                && started
+                && !fetched
+            {
+                let _ = tx.send(Msg::Jira(fetch, (repo.clone(), key.clone()), Err(e.clone())));
+            }
             let made = res.and_then(|r| r);
             let _ = tx.send(Msg::Clone(Reply::Reserved { n, id: (repo, key), made }));
         });
@@ -229,6 +273,13 @@ impl App {
             Reply::Built { n, record, res } => self.built(n, &record, res),
             Reply::Seen { record, seen } => self.seen(&record, &seen),
             Reply::Recovered { record, step, res } => self.recovered(&record, step, res),
+            Reply::Stalled { record, why } => {
+                if let Some(r) = self.record(&record) {
+                    let key = self.clones[r].owner.key.clone();
+                    self.warn(format!("{key}'s clone is left alone this run: {why}"));
+                    self.recovering.insert(record, Some(why));
+                }
+            }
         }
     }
 
@@ -252,7 +303,7 @@ impl App {
             app.error(format!("Couldn't make {key}'s clone: {why}"));
             app.save();
         };
-        let Reserved { mut record, track, note } = match made {
+        let Reserved { mut record, track, note, same_repo } = match made {
             Ok(r) => *r,
             Err(why) => return fail(self, why),
         };
@@ -261,7 +312,7 @@ impl App {
                 || r.holds(&record.real)
                 || record.holds(&r.path)
                 || record.holds(&r.real)
-                || (r.owner.repo == record.owner.repo && r.branch == record.branch)
+                || (same_repo.contains(&r.owner.repo) && r.branch == record.branch)
         });
         if let Some(r) = taken {
             let why = format!(
@@ -295,7 +346,9 @@ impl App {
             let id = record.id.clone();
             let res = report
                 .caught(|| build(&tx, n, record, track, &writable, &others, &projects))
-                .unwrap_or_else(|why| Err(Failed { why, undone: false }));
+                .unwrap_or_else(|why| {
+                    Err(Failed { why, folder_gone: false, branch_undone: false })
+                });
             let _ = tx.send(Msg::Clone(Reply::Built { n, record: id, res }));
         });
         self.tickets[i].creation = Some(thread);
@@ -340,25 +393,9 @@ impl App {
         let key = self.clones[r].owner.key.clone();
         match res {
             Ok(_) if abandoned => self.clones[r].stage = Stage::Closing,
-            Ok(note) => {
-                let record = &mut self.clones[r];
-                record.stage = Stage::Ready;
-                let (path, branch) = (record.path.clone(), record.branch.clone());
-                if let Some(i) = owner {
-                    let key = self.qualified(&self.tickets[i].t);
-                    let t = &mut self.tickets[i].t;
-                    (t.cwd, t.branch) = (path.clone(), Some(branch.clone()));
-                    (t.pending_worktree, t.created_worktree) = (None, false);
-                    let note = note.map(|n| format!("; {n}")).unwrap_or_default();
-                    let msg = format!(
-                        "{key} works in its sandboxed clone {} on {branch}{note}",
-                        store::tilde(&path)
-                    );
-                    if note.is_empty() { self.toast(msg) } else { self.warn(msg) }
-                }
-            }
-            Err(Failed { why, undone }) if abandoned => {
-                if undone {
+            Ok(note) => return self.ready(r, owner, note),
+            Err(Failed { why, folder_gone, branch_undone }) if abandoned => {
+                if folder_gone && branch_undone {
                     self.clones.remove(r);
                 } else {
                     self.warn(format!(
@@ -367,9 +404,15 @@ impl App {
                     ));
                 }
             }
-            Err(Failed { why, .. }) => {
+            Err(Failed { why, folder_gone, branch_undone }) => {
                 let record = &mut self.clones[r];
-                (record.stage, record.identity, record.start) = (Stage::Reserved, None, None);
+                record.stage = Stage::Reserved;
+                if folder_gone {
+                    record.identity = None;
+                }
+                if branch_undone {
+                    record.start = None;
+                }
                 if let Some(i) = owner {
                     let key = self.qualified(&self.tickets[i].t);
                     let pending = self.tickets[i].t.pending_worktree.get_or_insert_default();
@@ -379,6 +422,42 @@ impl App {
             }
         }
         self.save();
+    }
+
+    /// Record `r`'s clone is built: Ready, and its ticket `owner` works there, once that's saved.
+    /// When it can't be, nothing changes in memory either: the record stays Cloning, which the
+    /// next start's recovery deletes and makes again, and the ticket says so.
+    fn ready(&mut self, r: usize, owner: Option<usize>, note: Option<String>) {
+        let before = (self.clones[r].clone(), owner.map(|i| self.tickets[i].t.clone()));
+        let record = &mut self.clones[r];
+        record.stage = Stage::Ready;
+        let (path, branch) = (record.path.clone(), record.branch.clone());
+        if let Some(i) = owner {
+            let t = &mut self.tickets[i].t;
+            (t.cwd, t.branch) = (path.clone(), Some(branch.clone()));
+            (t.pending_worktree, t.created_worktree) = (None, false);
+        }
+        if let Err(e) = self.try_save() {
+            self.clones[r] = before.0;
+            let key = self.clones[r].owner.key.clone();
+            let why = format!("it's made, but {e}; taskman makes it again at its next start");
+            if let (Some(i), Some(t)) = (owner, before.1) {
+                self.tickets[i].t = t;
+                let pending = self.tickets[i].t.pending_worktree.get_or_insert_default();
+                pending.error = Some(why.clone());
+            }
+            self.recovering.insert(self.clones[r].id.clone(), Some(why.clone()));
+            return self.error(format!("Couldn't make {key}'s clone: {why}"));
+        }
+        if let Some(i) = owner {
+            let key = self.qualified(&self.tickets[i].t);
+            let note = note.map(|n| format!("; {n}")).unwrap_or_default();
+            let msg = format!(
+                "{key} works in its sandboxed clone {} on {branch}{note}",
+                store::tilde(&path)
+            );
+            if note.is_empty() { self.toast(msg) } else { self.warn(msg) }
+        }
     }
 
     /// Why ticket `i` can't close now, if so: its clone's record is still being looked at, from
@@ -396,11 +475,18 @@ impl App {
 
     /// What closing ticket `t` does to its clone's record, in the same save as the close: a
     /// Reserved one is dropped, one being made is Abandoned (its worker stops at its next step
-    /// and takes away what it made), and a Ready one goes to Closing.
+    /// and takes away what it made), and a Ready one goes to Closing. A Reserved one an attempt
+    /// left something of (its folder, its branch) is Abandoned too, and recovery takes that
+    /// away now, as it would at the next start.
     pub(in crate::app) fn close_clone(&mut self, t: &store::Ticket) {
         let Some(id) = &t.clone_id else { return };
         let Some(r) = self.record(id) else { return };
-        match self.clones[r].stage {
+        let record = &self.clones[r];
+        match record.stage {
+            Stage::Reserved if record.identity.is_some() || record.start.is_some() => {
+                self.clones[r].stage = Stage::Abandoned;
+                self.look_at(self.clones[r].clone());
+            }
             Stage::Reserved => {
                 self.clones.remove(r);
             }
@@ -415,25 +501,27 @@ impl App {
     /// record is used for nothing: its ticket's clone isn't made, and it doesn't close.
     pub(crate) fn recover_clones(&mut self) {
         for record in self.clones.clone() {
-            self.recovering.insert(record.id.clone(), None);
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let id = record.id.clone();
-                let (seen_tx, seen_rx) = mpsc::channel();
-                let r = record.clone();
-                std::thread::spawn(move || {
-                    let _ = seen_tx.send(clone::observe(&r));
-                });
-                let seen = seen_rx.recv_timeout(OBSERVE_LIMIT).unwrap_or_else(|_| {
-                    let why = format!(
-                        "{} didn't answer in time; is its drive mounted?",
-                        crate::untrusted::path(&record.path)
-                    );
-                    Seen { at_path: Found::Unknown(why.clone()), removing: Found::Unknown(why) }
-                });
-                let _ = tx.send(Msg::Clone(Reply::Seen { record: id, seen }));
-            });
+            self.look_at(record);
         }
+    }
+
+    /// Looks at `record`'s folder on a worker, within a time limit, for recovery (`seen`).
+    fn look_at(&mut self, record: Record) {
+        self.recovering.insert(record.id.clone(), None);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let id = record.id.clone();
+            let (seen_tx, seen_rx) = mpsc::channel();
+            let r = record.clone();
+            std::thread::spawn(move || {
+                let _ = seen_tx.send(clone::observe(&r));
+            });
+            let seen = seen_rx.recv_timeout(OBSERVE_LIMIT).unwrap_or_else(|_| {
+                let why = no_answer(&record);
+                Seen { at_path: Found::Unknown(why.clone()), removing: Found::Unknown(why) }
+            });
+            let _ = tx.send(Msg::Clone(Reply::Seen { record: id, seen }));
+        });
     }
 
     /// What's done with record `id`, from what was seen at its path (`clone::recover`).
@@ -443,6 +531,11 @@ impl App {
             return;
         };
         let owned = owner_of(&self.tickets, &self.clones[r]);
+        // No ticket's, with a folder an attempt left: taken away as a closed ticket's would be.
+        let record = &self.clones[r];
+        if owned.is_none() && record.stage == Stage::Reserved && record.identity.is_some() {
+            self.clones[r].stage = Stage::Abandoned;
+        }
         let action = clone::recover(&self.clones[r], owned.is_some(), seen);
         let key = self.clones[r].owner.key.clone();
         match action {
@@ -465,7 +558,8 @@ impl App {
             }
             Action::Retry { why } => {
                 self.recovering.remove(id);
-                self.retry_clone(r, why);
+                // Its folder isn't there (or isn't its own): only its branch may be left.
+                self.retry_clone(r, why, true, false);
             }
             Action::Delete { then_drop } => {
                 self.recover_step(r, Step::Clear { tidy: false, then_drop });
@@ -494,15 +588,39 @@ impl App {
     }
 
     /// Back to Reserved, for its ticket to make it again: at once, or once the user presses
-    /// Enter, when something was left that it says (`why`).
-    fn retry_clone(&mut self, r: usize, why: Option<String>) {
+    /// Enter, when something was left that it says (`why`). What's still there of the attempt
+    /// before stays on the record (its identity unless `folder_gone`, its `start` unless
+    /// `branch_undone`), for the retry to take away first (`leftovers`). Left as it was this
+    /// run when that can't be saved.
+    fn retry_clone(
+        &mut self,
+        r: usize,
+        why: Option<String>,
+        folder_gone: bool,
+        branch_undone: bool,
+    ) {
+        let before = self.clones[r].clone();
         let record = &mut self.clones[r];
-        (record.stage, record.identity, record.start) = (Stage::Reserved, None, None);
+        record.stage = Stage::Reserved;
+        if folder_gone {
+            record.identity = None;
+        }
+        if branch_undone {
+            record.start = None;
+        }
+        if let Err(e) = self.try_save() {
+            self.clones[r] = before;
+            let key = self.clones[r].owner.key.clone();
+            let why = format!("couldn't save what was found: {e}");
+            self.warn(format!("{key}'s clone is left alone this run: {why}"));
+            self.recovering.insert(self.clones[r].id.clone(), Some(why));
+            return;
+        }
         if let Some(i) = owner_of(&self.tickets, &self.clones[r]) {
             let pending = self.tickets[i].t.pending_worktree.get_or_insert_default();
             pending.error = why;
+            self.save();
         }
-        self.save();
     }
 
     /// Runs recovery's `step` for record `r` on a worker.
@@ -513,7 +631,22 @@ impl App {
         let report = self.reporter();
         std::thread::spawn(move || {
             let id = record.id.clone();
-            let res = report.caught(|| run_step(&record, step, &writable)).and_then(|r| r);
+            let (done_tx, done_rx) = mpsc::channel();
+            let r = record.clone();
+            std::thread::spawn(move || {
+                let res = report.caught(|| run_step(&r, step, &writable)).and_then(|r| r);
+                let _ = done_tx.send(res);
+            });
+            let res = done_rx.recv_timeout(STEP_LIMIT).or_else(|_| {
+                let why = format!(
+                    "{} hasn't finished after {} seconds; is its drive mounted?",
+                    crate::untrusted::path(&record.path),
+                    STEP_LIMIT.as_secs()
+                );
+                let _ = tx.send(Msg::Clone(Reply::Stalled { record: id.clone(), why }));
+                done_rx.recv()
+            });
+            let res = res.unwrap_or_else(|_| Err("its step stopped without an answer".into()));
             let _ = tx.send(Msg::Clone(Reply::Recovered { record: id, step, res }));
         });
     }
@@ -530,19 +663,40 @@ impl App {
             (Step::Clear { then_drop: true, .. } | Step::Drop | Step::Finish, Ok(_)) => {
                 self.clones.remove(r);
             }
-            (Step::Clear { then_drop: false, .. }, Ok(_)) => return self.retry_clone(r, None),
+            (Step::Clear { then_drop: false, .. }, Ok(_)) => {
+                return self.retry_clone(r, None, true, true);
+            }
             (Step::Seal(_), Ok(_)) => self.clones[r].sealed = true,
             (Step::Finish, Err(why)) => {
                 self.clones[r].stage = Stage::Kept;
                 self.warn(format!("{key}'s clone is kept: {why}"));
             }
             (Step::Clear { then_drop: false, .. }, Err(why)) => {
-                return self.retry_clone(r, Some(why));
+                return self.retry_clone(r, Some(why), false, false);
             }
             (_, Err(why)) => self.warn(format!("{key}'s clone: {why}")),
         }
         self.save();
     }
+}
+
+/// Takes away what an earlier attempt at `record`'s clone left, before it's made again: its folder
+/// by its identity, and its branch by its `set` ref (`make::undo_branch`'s rules). On a worker.
+fn leftovers(record: &Record, writable: &[PathBuf]) -> Result<(), String> {
+    // A deletion cut short takes the token last: what it left is empty, which a tidy takes.
+    if record.identity.is_some() && folder::delete(record, At::Path, true).is_err() {
+        folder::tidy(record, At::Path)?;
+    }
+    if record.start.is_some() {
+        let host = Host::here(writable)?;
+        make::undo_branch(&host, &record.owner.repo, record)?;
+    }
+    Ok(())
+}
+
+/// What's said of a record whose folder didn't answer in time.
+fn no_answer(record: &Record) -> String {
+    format!("{} didn't answer in time; is its drive mounted?", crate::untrusted::path(&record.path))
 }
 
 /// A fresh token for an attempt at a clone.
@@ -563,7 +717,7 @@ fn build(
     others: &[Record],
     projects: &[PathBuf],
 ) -> Result<Option<String>, Failed> {
-    let nothing = |why: String| Failed { why, undone: true };
+    let nothing = Failed::nothing;
     let saved = |change: Change| {
         let (ack, acked) = mpsc::channel();
         let id = record.id.clone();
@@ -578,12 +732,12 @@ fn build(
     let repo = record.owner.repo.clone();
     let undo = |record: &Record, why: String, folder_gone: bool| {
         let kept = make::undo_branch(&host, &repo, record);
-        let undone = folder_gone && kept.is_ok();
+        let branch_undone = kept.is_ok();
         let why = match kept {
             Ok(None) => why,
             Ok(Some(k)) | Err(k) => format!("{why}; {k}"),
         };
-        Failed { why, undone }
+        Failed { why, folder_gone, branch_undone }
     };
     let tip = make::branch(&host, &repo, &record, track).map_err(nothing)?;
     if record.start.as_deref() != Some(&tip) {

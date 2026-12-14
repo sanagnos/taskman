@@ -560,6 +560,14 @@ fn resume(args: &[String]) -> Result<i32, String> {
         Ok(_) => return Err(format!("{name} changed in taskman just now; try again")),
         Err(e) => return Err(e),
     };
+    // Read under the claim, as the setting may have changed meanwhile.
+    let sandboxed = saved.projects.iter().any(|p| p.repo == t.repo && p.sandboxed);
+    if sandboxed || t.clone_id.is_some() {
+        return Err(format!(
+            "{name} is sandboxed, and a sandboxed session can't be resumed outside taskman yet: \
+             start it in taskman"
+        ));
+    }
     let exe =
         std::env::current_exe().map_err(|e| format!("couldn't find taskman's own binary: {e}"))?;
     let Some(launch) = app::App::resume_launch(&exe, saved, config, &t, &app::launch_id()) else {

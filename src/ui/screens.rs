@@ -2169,3 +2169,15 @@ fn a_turn_opened() {
     assert!(!screen.contains("**") && !screen.contains('`'), "{screen}");
     assert_snapshot!(screen);
 }
+
+/// A sandboxed ticket whose clone failed: said as the clone, with no main checkout offered.
+#[test]
+fn a_sandboxed_clone_that_failed() {
+    let mut app = acme_app();
+    app.projects[0].sandboxed = true;
+    select(&mut app, "ENG-53");
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-53").unwrap();
+    let pending = app.tickets[i].t.pending_worktree.get_or_insert_default();
+    pending.error = Some("git init failed: no space left on device".into());
+    assert_snapshot!(draw(&mut app, 100, 24));
+}

@@ -81,7 +81,7 @@ fn record<'a>(app: &'a App, id: &str) -> Option<&'a Record> {
 
 /// The refs in `repo`, one a line.
 fn refs(repo: &Path) -> String {
-    let o = std::process::Command::new("git")
+    let o = crate::clone::tests::isolated_git()
         .arg("-C")
         .arg(repo)
         .args(["for-each-ref", "--format=%(refname)"])
@@ -415,6 +415,13 @@ fn a_sandboxed_ticket_starts_no_session() {
     assert!(app.tickets[i].t.pending_worktree.is_some(), "it runs in the main checkout");
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains("M isn't for a sandboxed ticket"), "{said}");
+
+    // Nor is it handed off, as `taskman resume` refuses it.
+    app.select(index(&app, "ENG-52"));
+    prefix(&mut app, KeyCode::Char('t'));
+    assert!(app.tickets[app.sel].away.is_none(), "handed off");
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("can't be handed off"), "{said}");
 }
 
 /// A sandboxed ticket's clone never goes inside the main checkout: with the project's Folder set
@@ -431,4 +438,244 @@ fn a_clone_never_goes_inside_the_main_checkout() {
     let pending = app.tickets[i].t.pending_worktree.as_ref().unwrap();
     let why = pending.error.as_deref().unwrap_or_default();
     assert!(why.contains("can't go inside the main checkout"), "{why}");
+}
+
+/// Sets `dir`'s mode.
+fn mode(dir: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A failed attempt whose folder couldn't be deleted (its parent closed to writes as the fetch
+/// fails) keeps the folder's identity: Enter takes it away before making the clone again, and a
+/// close hands it to recovery, which takes it away, rather than dropping a record of a folder
+/// that's there.
+#[test]
+fn a_failed_deletion_keeps_the_folder_for_a_retry_or_a_close() {
+    for close in [false, true] {
+        let mut app = offline(Saved::default());
+        let (p, repo) = web(&mut app, if close { "web2" } else { "web" });
+        refused_commit(&repo);
+        let i = add(&mut app, p);
+        let save = held_save(&mut app);
+        let src = repo.parent().unwrap().to_path_buf();
+        mode(&src, 0o500);
+        apply(&mut app, save);
+        let r = made(&mut app, i);
+        mode(&src, 0o700);
+        assert_eq!(r.stage, Stage::Reserved);
+        assert!(r.identity.is_some() && r.path.exists(), "{r:?}");
+        let why = app.tickets[i].t.pending_worktree.as_ref().unwrap().error.clone();
+        assert!(why.unwrap_or_default().contains("couldn't delete"));
+        assert!(saved().clones[0].identity.is_some(), "the identity isn't kept");
+        if close {
+            app.close_at(i).unwrap();
+            assert_eq!(saved().clones[0].stage, Stage::Abandoned);
+            settle_until(&mut app, |app| app.clones.is_empty());
+            assert!(saved().clones.is_empty());
+        } else {
+            sh(&repo, "git update-ref refs/heads/main good");
+            app.select(i);
+            app.on_key(key(KeyCode::Enter));
+            app.resume_worktrees();
+            assert_eq!(made(&mut app, i).stage, Stage::Ready);
+            continue;
+        }
+        assert!(!r.path.exists(), "the folder is still there");
+    }
+}
+
+/// A record that goes back to Reserved with its branch still made keeps where it started: a
+/// close hands it to recovery, which undoes the branch and drops it; Enter undoes it and makes
+/// the clone again.
+#[test]
+fn a_reserved_record_with_its_branch_made_undoes_it() {
+    for close in [true, false] {
+        let (mut app, i, repo, r) = ready(if close { "web" } else { "web2" });
+        stage(&mut app, &r.id, Stage::Cloning);
+        std::fs::remove_dir_all(&r.path).unwrap();
+        recover(&mut app);
+        let back = record(&app, &r.id).unwrap();
+        assert_eq!(back.stage, Stage::Reserved);
+        assert!(back.start.is_some() && leaves_refs(&repo, &r), "the branch is forgotten");
+        if close {
+            app.close_at(i).unwrap();
+            settle_until(&mut app, |app| app.clones.is_empty());
+            assert!(saved().clones.is_empty());
+            assert!(!leaves_refs(&repo, &r), "{}", refs(&repo));
+        } else {
+            app.select(i);
+            app.on_key(key(KeyCode::Enter));
+            app.resume_worktrees();
+            assert_eq!(made(&mut app, i).stage, Stage::Ready);
+        }
+    }
+}
+
+/// A save that fails at each stage change leaves nothing made and the user's branch as it was:
+/// the Cloning save (nothing made at all), the identity's (the folder and branch taken away, the
+/// record Reserved here and Cloning without identity in the file), and the start of a branch that
+/// was there already (left as it was).
+#[test]
+fn a_save_that_fails_leaves_nothing_made() {
+    // The Cloning save.
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web");
+    let state = store::state_dir();
+    std::fs::create_dir_all(&state).unwrap();
+    app.save();
+    mode(&state, 0o500);
+    let added = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, true);
+    let i = match added {
+        Ok(crate::app::ticket::Added::New(i)) => i,
+        _ => panic!("not added"),
+    };
+    settle_until(&mut app, |app| !app.tickets[i].creating);
+    mode(&state, 0o700);
+    assert!(app.clones.is_empty() && app.tickets[i].t.clone_id.is_none());
+    assert!(app.tickets[i].t.pending_worktree.as_ref().unwrap().error.is_some());
+    assert!(!refs(&repo).contains("ENG-5"), "{}", refs(&repo));
+    assert_eq!(std::fs::read_dir(repo.parent().unwrap()).unwrap().count(), 1, "a folder made");
+
+    // The identity's.
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web2");
+    let i = add(&mut app, p);
+    let save = held_save(&mut app);
+    let r = saved().clones[0].clone();
+    mode(&state, 0o500);
+    apply(&mut app, save);
+    let back = made(&mut app, i);
+    mode(&state, 0o700);
+    assert_eq!(back.stage, Stage::Reserved);
+    assert!(!r.path.exists() && !leaves_refs(&repo, &r), "{}", refs(&repo));
+    let on_disk = &saved().clones[0];
+    assert_eq!((on_disk.stage, on_disk.identity), (Stage::Cloning, None));
+
+    // Ready's: not shown Ready, as the file still says Cloning, which the next start makes again.
+    let mut app = offline(Saved::default());
+    let (p, _) = web(&mut app, "web4");
+    let i = add(&mut app, p);
+    let save = held_save(&mut app);
+    apply(&mut app, save);
+    mode(&state, 0o500);
+    let r = made(&mut app, i);
+    mode(&state, 0o700);
+    assert_eq!(r.stage, Stage::Cloning);
+    assert_eq!(app.tickets[i].t.cwd, app.tickets[i].t.repo, "it works in the clone");
+    let why = app.tickets[i].t.pending_worktree.as_ref().unwrap().error.clone();
+    assert!(why.unwrap_or_default().contains("makes it again at its next start"));
+    assert_eq!(saved().clones[0].stage, Stage::Cloning);
+
+    // The start of a branch that was there already, and moved after the record was reserved.
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web3");
+    sh(&repo, "git branch ENG-5 good");
+    let i = add(&mut app, p);
+    let reserved = loop {
+        match next(&mut app) {
+            m @ Msg::Clone(Reply::Reserved { .. }) => break m,
+            m => apply(&mut app, m),
+        }
+    };
+    sh(&repo, "git commit -q --allow-empty -m two && git branch -f ENG-5 main");
+    let before = refs(&repo);
+    apply(&mut app, reserved);
+    let save = held_save(&mut app);
+    assert!(matches!(save, Msg::Clone(Reply::Save { change: Change::Start(_), .. })));
+    mode(&state, 0o500);
+    apply(&mut app, save);
+    made(&mut app, i);
+    mode(&state, 0o700);
+    assert_eq!(refs(&repo), before, "the user's branch changed");
+    sh(&repo, "test $(git rev-parse ENG-5) = $(git rev-parse main)");
+}
+
+/// The rest of what's done at start: a kept clone not yet closed off is closed off, and one whose
+/// folder isn't its own is left open; a clone being made whose folder isn't its own waits for
+/// Enter, saying why; a removal cut short that left an empty folder no token or birth time can
+/// tell is tidied, and one that left more is kept.
+#[test]
+fn at_start_the_rest_of_what_recovery_does() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode_of = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    // Kept, not closed off.
+    let (mut app, i, _, r) = ready("web");
+    app.tickets.remove(i);
+    stage(&mut app, &r.id, Stage::Kept);
+    recover(&mut app);
+    assert!(record(&app, &r.id).unwrap().sealed && mode_of(&r.path) == 0);
+
+    // Kept, its folder someone else's.
+    let (mut app, i, _, r) = ready("web2");
+    app.tickets.remove(i);
+    stage(&mut app, &r.id, Stage::Kept);
+    std::fs::remove_dir_all(&r.path).unwrap();
+    std::fs::create_dir(&r.path).unwrap();
+    recover(&mut app);
+    assert!(!record(&app, &r.id).unwrap().sealed && mode_of(&r.path) != 0);
+
+    // Being made, its folder someone else's: made again once it's moved.
+    let (mut app, i, _, r) = ready("web3");
+    stage(&mut app, &r.id, Stage::Cloning);
+    std::fs::remove_dir_all(&r.path).unwrap();
+    std::fs::create_dir(&r.path).unwrap();
+    recover(&mut app);
+    assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Reserved);
+    let why = app.tickets[i].t.pending_worktree.as_ref().unwrap().error.clone();
+    assert!(why.unwrap_or_default().contains("can't tell is its own"));
+    assert!(r.path.exists());
+
+    // A removal cut short: empty, tidied; with something left, kept.
+    for left in [false, true] {
+        let (mut app, i, _, r) = ready(if left { "web5" } else { "web4" });
+        app.tickets.remove(i);
+        stage(&mut app, &r.id, Stage::Closing);
+        app.clones[0].identity.as_mut().unwrap().birth = None;
+        let removing = r.path.parent().unwrap().join(r.removing_name());
+        std::fs::remove_dir_all(&r.path).unwrap();
+        std::fs::create_dir(&removing).unwrap();
+        let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&removing).unwrap());
+        app.clones[0].identity.as_mut().unwrap().ino = ino;
+        if left {
+            std::fs::write(removing.join("left"), "").unwrap();
+        }
+        recover(&mut app);
+        if left {
+            assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Kept);
+            assert_eq!(mode_of(&removing), 0, "not closed off again");
+            mode(&removing, 0o700);
+            assert!(removing.join("left").exists());
+        } else {
+            assert!(app.clones.is_empty() && !removing.exists());
+        }
+    }
+}
+
+/// Two projects of one repository (its main checkout and a linked worktree) share its branches:
+/// a branch one's clone has isn't the other's too.
+#[test]
+fn a_branch_is_one_clones_across_checkouts_of_its_repository() {
+    let (mut app, _, repo, _) = ready("web");
+    sh(&repo, "git worktree add -q ../web-checkout");
+    let other = repo.parent().unwrap().join("web-checkout");
+    let project = serde_json::json!({ "name": "web-checkout", "repo": other, "sandboxed": true });
+    app.projects.push(serde_json::from_value(project).unwrap());
+    let p = app.projects.len() - 1;
+    let i = add(&mut app, p);
+    settle_until(&mut app, |app| !app.tickets[i].creating);
+    let why = app.tickets[i].t.pending_worktree.as_ref().unwrap().error.clone();
+    assert!(why.unwrap_or_default().contains("has its folder or branch"));
+    assert_eq!(app.clones.len(), 1);
+}
+
+/// A project with clone records isn't deleted: its records would be left with no project.
+#[test]
+fn a_project_with_clones_isnt_deleted() {
+    let (mut app, _, _, _) = ready("web");
+    let p = app.projects.len() - 1;
+    app.delete_project(p);
+    assert_eq!(app.projects.len(), p + 1);
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("close its tickets first"), "{said}");
 }

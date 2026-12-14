@@ -1179,6 +1179,17 @@ impl App {
     /// resume` finds them. Nothing changes when it can't be saved, and the toast says so.
     pub(super) fn delete_project(&mut self, p: usize) {
         let repo = self.projects[p].repo.clone();
+        // A clone's record goes only through its ticket's close, which takes the clone away; with
+        // its project gone nothing would.
+        let records = self.clones.iter().filter(|r| r.owner.repo == repo).count();
+        if records > 0 {
+            return self.error(format!(
+                "Kept project {}: it has {records} sandboxed clone{}; close its tickets first, \
+                 and once they're gone, delete it",
+                untrusted::line(&self.projects[p].name),
+                if records == 1 { "" } else { "s" }
+            ));
+        }
         let sel = self.sel;
         let selected = self.tickets.get(self.sel).map(|tv| (tv.t.repo.clone(), tv.t.key.clone()));
         // Numbered, so a failed save can put them back in order.

@@ -216,6 +216,10 @@ impl Host {
     pub fn here(writable: &[PathBuf]) -> Result<Host, String> {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let programs = Programs::find_apart(&path, writable)?;
+        // A unit test's own home (`store::home`), never the developer's.
+        #[cfg(test)]
+        let home = crate::store::home();
+        #[cfg(not(test))]
         let home = crate::util::passwd_home()?;
         Ok(Host { programs, state: crate::store::state_dir(), home })
     }
@@ -254,10 +258,28 @@ impl Host {
     }
 
     /// git as a host command with no configuration of the user's: for repositories taskman makes
-    /// for itself.
+    /// for itself. It dies with the thread that started it (`PR_SET_PDEATHSIG`), so a git taskman
+    /// was running when it ended (a crash, a kill) never goes on writing a clone that the next
+    /// start's recovery deletes or makes again.
     pub(crate) fn own_git(&self) -> Command {
+        use std::os::unix::process::CommandExt;
         let mut cmd = self.command(Path::new("git"));
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+        let parent = std::process::id();
+        // SAFETY: between fork and exec it calls only prctl and getppid, which are
+        // async-signal-safe, and reads a number copied in before.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Ended already, before the signal was asked for.
+                if libc::getppid().cast_unsigned() != parent {
+                    return Err(std::io::Error::other("taskman ended"));
+                }
+                Ok(())
+            });
+        }
         cmd
     }
 

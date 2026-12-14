@@ -265,6 +265,17 @@ fn named_in(file: &Path, prefix: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())))
 }
 
+/// What a small file git reads with its end trimmed names after `prefix`: a worktree record's
+/// `gitdir`, a git folder's `HEAD`. git takes every space, tab and line end off their end
+/// (`strbuf_rtrim`), unlike a `.git` file or `commondir` (`named_in`); what's left must still be
+/// one path, as `pointer` takes it.
+fn trimmed_in(file: &Path, prefix: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = small_file(file)?;
+    let path = pointer(bytes.trim_ascii_end(), prefix)?;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())))
+}
+
 /// The path `bytes`, a pointer file's whole content, names after `prefix`, read as git reads it:
 /// the whole file, with one `\n` or `\r\n` taken off its end, and nothing else, so a space or tab
 /// at the end of the path is part of it, as it is to git. What git would read otherwise is refused
@@ -284,7 +295,7 @@ fn records(common: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut records: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     records.sort();
     let named = |record: PathBuf| {
-        let git_file = record.join(named_in(&record.join("gitdir"), "")?);
+        let git_file = record.join(trimmed_in(&record.join("gitdir"), "")?);
         Some((std::fs::canonicalize(git_file.parent()?).ok()?, record))
     };
     records.into_iter().filter_map(named).collect()
@@ -522,7 +533,7 @@ pub fn checkout_holding(repo: &Path, path: &Path) -> Option<PathBuf> {
 pub fn listed(repo: &Path) -> Option<crate::github::Worktrees> {
     let own = own_folders(repo).ok()?;
     let branch = |git_dir: &Path| {
-        let named = named_in(&git_dir.join("HEAD"), "ref: refs/heads/")?;
+        let named = trimmed_in(&git_dir.join("HEAD"), "ref: refs/heads/")?;
         named.to_str().map(str::to_string)
     };
     let real = |p: &Path| std::fs::canonicalize(p).ok();
@@ -590,6 +601,13 @@ mod tests {
         }
         assert_eq!(pointer(b"../..\n", ""), Some(&b"../.."[..]));
         assert_eq!(pointer(b". \n", ""), Some(&b". "[..]));
+        // HEAD and a worktree record's gitdir are trimmed, as git trims them.
+        let file = crate::store::scratch::dir().join("trimmed-pointer");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "ref: refs/heads/main \t\n\n").unwrap();
+        assert_eq!(trimmed_in(&file, "ref: refs/heads/"), Some(PathBuf::from("main")));
+        std::fs::write(&file, "ref: refs/heads/main\nX\n").unwrap();
+        assert_eq!(trimmed_in(&file, "ref: refs/heads/"), None);
         // Past what's read, none either.
         let file = crate::store::scratch::dir().join("long-pointer");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();

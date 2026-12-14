@@ -294,13 +294,22 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
         tv.t.pending_worktree.as_ref().and_then(|w| w.error.as_ref()).filter(|_| !tv.creating);
     match (&tv.session, failed) {
         (None, Some(error)) => {
-            let text = vec![
+            // A sandboxed ticket's session runs in its own clone only: no main checkout offered.
+            let sandboxed = app.sandboxed(&tv.t);
+            let title = if sandboxed {
+                format!("Couldn't make the sandboxed clone for {}", tv.t.display())
+            } else {
+                format!("Couldn't create a worktree for {}", tv.t.display())
+            };
+            let mut text = vec![
                 Line::from(""),
-                Line::from(format!("Couldn't create a worktree for {}", tv.t.display()).bold()),
+                Line::from(title.bold()),
                 Line::from(Span::styled(error.clone(), Style::new().fg(Color::Red))),
                 Line::from(""),
                 Line::from("Press Enter to try again once it's fixed."),
-                Line::from(Span::styled(
+            ];
+            if !sandboxed {
+                text.push(Line::from(Span::styled(
                     format!(
                         "Or {} M to run the {} session in the main checkout {}, shared with other sessions.",
                         prefix(),
@@ -308,8 +317,8 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                         tilde(&tv.t.repo)
                     ),
                     dim(),
-                )),
-            ];
+                )));
+            }
             f.render_widget(
                 Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
                 area,
