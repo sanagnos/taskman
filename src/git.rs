@@ -229,9 +229,13 @@ fn is_git_dir(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
-/// The first 8 KiB of `file`, one of the small files git keeps beside a repository. None for
-/// anything but a regular file: opened without waiting, so a named pipe put in its place holds
-/// nothing up.
+/// How much of one of git's small files is read (`small_file`): a pointer longer than this
+/// names nothing.
+const SMALL_FILE: u64 = 8192;
+
+/// `file`, one of the small files git keeps beside a repository, whole. None for anything but a
+/// regular file, opened without waiting, so a named pipe put in its place holds nothing up, and
+/// for one longer than `SMALL_FILE`.
 fn small_file(file: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -241,19 +245,31 @@ fn small_file(file: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let mut bytes = Vec::new();
-    f.take(8192).read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    f.take(SMALL_FILE + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= SMALL_FILE).then_some(bytes)
 }
 
-/// The path a small file names on its first line, after `prefix`: a `.git` file's `gitdir: `, a
-/// worktree record's `gitdir` or `commondir`, a git folder's `HEAD` (`ref: refs/heads/`). None
-/// when it isn't a regular file (`small_file`) or names none.
+/// The path a small file names after `prefix`: a `.git` file's `gitdir: `, a worktree record's
+/// `gitdir` or `commondir`, a git folder's `HEAD` (`ref: refs/heads/`). None when it isn't a
+/// regular file (`small_file`) or names none (`pointer`).
 fn named_in(file: &Path, prefix: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let bytes = small_file(file)?;
-    let line = bytes.split(|&b| b == b'\n').next()?;
-    let line = line.strip_prefix(prefix.as_bytes())?.trim_ascii_end();
-    (!line.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(line.to_vec())))
+    let path = pointer(&bytes, prefix)?;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())))
+}
+
+/// The path `bytes`, a pointer file's whole content, names after `prefix`, read as git writes
+/// one: the path, then at most one `\n` or `\r\n`. git reads the whole file and strips only
+/// line ends from its end, so anything else is refused (None) rather than read otherwise: another
+/// line, a NUL, a carriage return, or a space or tab at the end of the path, which git keeps and a
+/// reader that trimmed would drop, checking one folder while git used another.
+fn pointer<'a>(bytes: &'a [u8], prefix: &str) -> Option<&'a [u8]> {
+    let body = (bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n"))).unwrap_or(bytes);
+    let path = body.strip_prefix(prefix.as_bytes())?;
+    let odd = path.iter().any(|b| matches!(b, b'\n' | b'\r' | 0));
+    let blank_end = path.last().is_none_or(|b| b.is_ascii_whitespace());
+    (!odd && !blank_end).then_some(path)
 }
 
 /// The linked worktrees the git folder `common` records: for each, the folder its record names,
@@ -339,23 +355,38 @@ fn apart_resolved(folders: &[&Path]) -> io::Result<()> {
     crate::clone::allowed_resolved(&all)
 }
 
-/// Whether git on the host may run in the project at `repo` with nothing pinned for it, as the
-/// git a clone is made with does (`clone::make`): the guard, as `pinned` applies it, on `repo`
-/// and its git and common folders, as given and as resolved; and refused when its git folder
-/// names another common folder (`commondir`), which git would follow with nothing pinned. So no
-/// git folder of a clone's is the one git works in, whatever `repo`'s `.git` became after the
-/// project was added. Folders only: a file the user links into a clone from inside their own git
-/// folder (its `config`, `hooks`, `objects/info/alternates`) isn't followed up.
-pub fn project_apart(repo: &Path) -> io::Result<()> {
+/// The git folders host git is given for the project at `repo` where nothing else names them,
+/// as for the git a clone is made with (`clone::make`): its git folder and common folder, found as
+/// `own_folders` finds them, each resolved and kept apart from every clone, as given and resolved
+/// (the guard, as `pinned` applies it). The caller names both to git outright (`GIT_DIR`,
+/// `GIT_COMMON_DIR`), so git follows no pointer file of its own, only those taskman read as git
+/// writes them (`pointer`). Refused when the git folder names another common folder
+/// (`commondir`), which git's ref store follows whatever it's told. Folders only: a file inside
+/// the user's git folder that is a link into a clone (its `config`, `objects/info/alternates`)
+/// isn't followed up.
+pub fn project_folders(repo: &Path) -> io::Result<Folders> {
     allowed(repo, repo)?;
     let own = own_folders(repo)?;
     apart_resolved(&[repo, &own.git_dir, &own.common])?;
     if !finds_common(&own.git_dir, &own.common) {
-        let why = "its git folder names another common folder (commondir), so taskman makes no \
-                   clone from it";
+        let why = "taskman runs no git there: remove .git/commondir, which only a linked \
+                   worktree's record has";
         return Err(refusal(repo, why));
     }
-    Ok(())
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    match (real(&own.git_dir), real(&own.common)) {
+        (Some(git_dir), Some(common)) if git_dir.join("HEAD").is_file() && is_git_dir(&common) => {
+            Ok(Folders { git_dir, common })
+        }
+        _ => Err(refusal(repo, "its .git doesn't lead to a git folder; check what it names")),
+    }
+}
+
+/// A project's git folder and common folder, resolved (`project_folders`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folders {
+    pub git_dir: PathBuf,
+    pub common: PathBuf,
 }
 
 /// The paths whose owner is looked at before git is trusted with the repository `found`: at least
@@ -513,7 +544,79 @@ pub fn top_of(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::cell::Cell;
+
+    /// A pointer is read only as git writes one: the path, then at most one line end. Anything git
+    /// would read as another path than a trimming reader would names nothing.
+    #[test]
+    fn reads_pointers_as_git_writes_them() {
+        let read = |b: &[u8]| pointer(b, "gitdir: ").map(<[u8]>::to_vec);
+        for ok in [&b"gitdir: /a b\n"[..], b"gitdir: /a b\r\n", b"gitdir: /a b"] {
+            assert_eq!(read(ok).as_deref(), Some(&b"/a b"[..]), "{ok:?}");
+        }
+        for odd in [
+            &b"gitdir: /a \n"[..],
+            b"gitdir: /a\t",
+            b"gitdir: /a\nX",
+            b"gitdir: /a\n\n",
+            b"gitdir: /a\r",
+            b"gitdir: /a\0b\n",
+            b"gitdir: \n",
+            b"gitdir:/a\n",
+            b"",
+        ] {
+            assert_eq!(read(odd), None, "{odd:?}");
+        }
+        assert_eq!(pointer(b"../..\n", ""), Some(&b"../.."[..]));
+        assert_eq!(pointer(b". \n", ""), None);
+        // Past what's read, none either.
+        let file = crate::store::scratch::dir().join("long-pointer");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let long = format!("gitdir: /{}\n", "a".repeat(usize::try_from(SMALL_FILE).unwrap()));
+        std::fs::write(&file, long).unwrap();
+        assert_eq!(named_in(&file, "gitdir: "), None);
+    }
+
+    /// A project's git folders, as host git is given them: resolved, and only real git folders,
+    /// so a `.git` git wouldn't take never sends it looking in the folders above.
+    #[test]
+    fn project_folders_are_resolved_git_folders() {
+        let root = crate::store::scratch::dir().join("project-folders");
+        let repo = root.join("acme");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut init = std::process::Command::new("git");
+        init.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        init.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+        assert!(init.args(["init", "-q"]).arg(&repo).status().unwrap().success());
+        let real = std::fs::canonicalize(repo.join(".git")).unwrap();
+        let found = project_folders(&repo).unwrap();
+        assert_eq!(found, Folders { git_dir: real.clone(), common: real });
+        std::fs::remove_file(repo.join(".git/HEAD")).unwrap();
+        let e = project_folders(&repo).unwrap_err();
+        assert!(e.to_string().contains("doesn't lead to a git folder"), "{e}");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Whatever a pointer holds, what's read is exactly what git would read: written back
+        /// with a line end, it reads the same, and it holds nothing git would treat otherwise.
+        #[test]
+        fn a_pointer_reads_as_git_reads_it(bytes in proptest::collection::vec(any::<u8>(), 0..24)) {
+            if let Some(path) = pointer(&bytes, "") {
+                prop_assert!(!path.is_empty());
+                prop_assert!(!path.iter().any(|b| matches!(b, b'\n' | b'\r' | 0)));
+                prop_assert!(!path.last().unwrap().is_ascii_whitespace());
+                // git strips every line end at the end; nothing else is stripped.
+                let mut git = bytes.as_slice();
+                while let [rest @ .., b'\n' | b'\r'] = git {
+                    git = rest;
+                }
+                prop_assert_eq!(path, git);
+            }
+        }
+    }
 
     thread_local! {
         /// Set, the folders this thread runs git in count as another user's (`ours`). True also

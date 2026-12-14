@@ -6,7 +6,7 @@
 use super::Record;
 use crate::jail::Host;
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -19,12 +19,13 @@ const CLONE_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// git in the user's repository at `repo`, as a host command, for every ref taskman reads or
 /// changes there for a clone: none of the repository's hooks, no configuration of the user's or
 /// the system's (where a trace target would open a file or socket git hands its children), and
-/// never with a clone as the repository, nor its git folders, as given or resolved
-/// (`git::project_apart`).
+/// its git folders named outright, resolved and apart from every clone (`git::project_folders`),
+/// so git finds no repository of its own.
 fn user_git(host: &Host, repo: &Path) -> Result<Command, String> {
-    crate::git::project_apart(repo).map_err(|e| e.to_string())?;
+    let folders = crate::git::project_folders(repo).map_err(|e| e.to_string())?;
     let mut cmd = host.own_git();
     cmd.arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null"]);
+    cmd.env("GIT_DIR", &folders.git_dir).env("GIT_COMMON_DIR", &folders.common);
     Ok(cmd)
 }
 
@@ -361,17 +362,6 @@ fn read_capped(dir: &std::os::fd::OwnedFd, rel: &str) -> std::io::Result<Option<
     Ok(Some(String::from_utf8_lossy(&text).into_owned()))
 }
 
-/// The user's repository as a clone's origin: its git folder when that's a folder, else the
-/// checkout, whose `.git` file git follows.
-fn source(repo: &Path) -> PathBuf {
-    let dot_git = repo.join(".git");
-    if std::fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_dir()) {
-        dot_git
-    } else {
-        repo.into()
-    }
-}
-
 /// Whether git's message says its check of each object refused one (`transfer.fsckObjects`), as
 /// it says it with `LC_ALL=C`: never by a word a path could hold.
 fn fsck_refused(said: &str) -> bool {
@@ -390,8 +380,11 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
     let start = record.start.as_deref().ok_or("the clone's starting commit wasn't saved")?;
     let _working = super::folder::working(record, "making the repository in")?;
     let clone = &record.real;
+    // The clone's git folder, as `folder::make` made it, named outright as the user's are.
+    let clone_git = clone.join(".git");
     let git = || {
         let mut cmd = host.own_git();
+        cmd.env("GIT_DIR", &clone_git).env("GIT_COMMON_DIR", &clone_git);
         // Its messages in English, which `fsck_refused` reads.
         cmd.env("LC_ALL", "C");
         cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true"]);
@@ -415,17 +408,22 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
             Err(e) => Err(format!("could not run git: {e}")),
         }
     };
-    // The fetch runs git-upload-pack on the host in the user's repository: never in a clone's,
-    // whatever its `.git` leads to now.
-    crate::git::project_apart(repo).map_err(|e| e.to_string())?;
+    // The fetch runs git-upload-pack on the host in the user's repository: given its git folder
+    // as resolved and checked, never a clone's, and `--strict`, so it takes that folder as it is
+    // rather than trying `<folder>/.git` and the like first.
+    let folders = crate::git::project_folders(repo).map_err(|e| e.to_string())?;
+    let fetch = || {
+        let mut cmd = git();
+        cmd.args(["-c", "remote.origin.uploadpack=git-upload-pack --strict"]);
+        cmd.args(["fetch", "-q", "--no-recurse-submodules", "origin"]);
+        cmd
+    };
     run(git().args(["init", "-q", "--template="]), GIT_LIMIT, "git init")?;
-    run(git().args(["remote", "add", "origin"]).arg(source(repo)), GIT_LIMIT, "git remote")?;
+    run(git().args(["remote", "add", "origin"]).arg(&folders.git_dir), GIT_LIMIT, "git remote")?;
     let upstream = "+refs/remotes/origin/*:refs/remotes/upstream/*";
     run(git().args(["config", "--add", "remote.origin.fetch", upstream]), GIT_LIMIT, "git config")?;
     let fetching = "fetching the repository into the clone";
-    let mut fetch = git();
-    fetch.args(["fetch", "-q", "--no-recurse-submodules", "origin"]);
-    run(&mut fetch, CLONE_LIMIT, fetching)?;
+    run(&mut fetch(), CLONE_LIMIT, fetching)?;
     let found = |rev: &str| -> Result<Option<String>, String> {
         let mut cmd = git();
         cmd.args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]);
@@ -435,10 +433,10 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
     // A branch reset away from `start` meanwhile brings it no more: its `set` ref still holds it.
     if found(start)?.is_none() {
         // Again: the first fetch may have taken long enough for `.git` to be pointed elsewhere.
-        crate::git::project_apart(repo).map_err(|e| e.to_string())?;
-        let mut fetch = git();
-        fetch.args(["fetch", "-q", "--no-recurse-submodules", "origin", &record.reference("set")]);
-        run(&mut fetch, CLONE_LIMIT, fetching)?;
+        if crate::git::project_folders(repo).map_err(|e| e.to_string())? != folders {
+            return Err("your repository's .git changed while its clone was made".into());
+        }
+        run(fetch().arg(record.reference("set")), CLONE_LIMIT, fetching)?;
     }
     let b = &record.branch;
     run(
@@ -465,6 +463,7 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
 mod tests {
     use super::*;
     use crate::clone::{At, Stage, folder};
+    use std::path::PathBuf;
 
     /// A host for git alone: this machine's git, the test's state folder.
     fn host() -> Host {
@@ -844,12 +843,66 @@ mod tests {
         std::fs::rename(repo.parent().unwrap().join("acme.git"), repo.join(".git")).unwrap();
         std::fs::write(repo.join(".git/commondir"), format!("{}\n", other.join(".git").display()))
             .unwrap();
-        let named = |why: String| assert!(why.contains("(commondir)"), "{why}");
+        let named = |why: String| assert!(why.contains("remove .git/commondir"), "{why}");
         named(undo_branch(&host, &repo, &r).unwrap_err());
         named(repository(&host, &repo, &r).unwrap_err());
         assert!(!r.path.join(".git/config").exists(), "git ran in the clone being made");
+        // Relative, as git joins it onto the git folder.
+        std::fs::write(repo.join(".git/commondir"), "../../other/.git\n").unwrap();
+        named(undo_branch(&host, &repo, &r).unwrap_err());
+        // Read whole, as git reads it: a space at the end, or a second line, is part of the name
+        // git uses, here an entry that leads into the clone, not the git folder itself.
+        for (pointer, entry) in [(". \n", ". "), (".\nX\n", ".\nX")] {
+            std::fs::write(repo.join(".git/commondir"), pointer).unwrap();
+            let link = repo.join(".git").join(entry);
+            std::os::unix::fs::symlink(other.join(".git"), &link).unwrap();
+            named(undo_branch(&host, &repo, &r).unwrap_err());
+            std::fs::remove_file(link).unwrap();
+        }
+        std::fs::remove_file(repo.join(".git/commondir")).unwrap();
+        // A `.git` file whose path ends in a space, which git keeps: a link into the clone.
+        let real = repo.parent().unwrap().join("acme.git");
+        std::fs::rename(repo.join(".git"), &real).unwrap();
+        let spaced = repo.parent().unwrap().join("acme.git ");
+        std::os::unix::fs::symlink(other.join(".git"), spaced).unwrap();
+        std::fs::write(repo.join(".git"), format!("gitdir: {} \n", real.display())).unwrap();
+        let why = undo_branch(&host, &repo, &r).unwrap_err();
+        assert!(why.contains("isn't a git repository"), "{why}");
         assert!(folder::delete(&r, At::Path, true).is_ok());
         crate::clone::forget_guard();
+    }
+
+    /// The fetch takes the user's git folder as it is (`git-upload-pack --strict`): a `.git` in
+    /// it, which upload-pack would otherwise try first, isn't where the clone comes from.
+    #[test]
+    fn the_fetch_takes_the_git_folder_as_it_is() {
+        let (host, repo, mut r) = setup("strict");
+        let other = repo.parent().unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&host, &other, &["init", "-q", "-b", "main"]);
+        git(&host, &other, &["commit", "-q", "--allow-empty", "-m", "other"]);
+        let gitdir = format!("gitdir: {}\n", other.join(".git").display());
+        std::fs::write(repo.join(".git/.git"), gitdir).unwrap();
+        branch(&host, &repo, &r, false).unwrap();
+        r.identity = Some(folder::make(&r).unwrap());
+        assert_eq!(repository(&host, &repo, &r), Ok(None));
+        assert_eq!(git(&host, &r.path, &["rev-parse", "HEAD"]), r.start.clone().unwrap());
+        assert!(folder::delete(&r, At::Path, true).is_ok());
+    }
+
+    /// git in the user's repository finds nothing for itself: its git and common folders are
+    /// named, resolved.
+    #[test]
+    fn user_git_names_the_git_folders() {
+        let (host, repo, _) = setup("named");
+        let cmd = user_git(&host, &repo).unwrap();
+        let env = |name: &str| {
+            let found = cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name));
+            found.and_then(|(_, v)| v).map(PathBuf::from)
+        };
+        let real = std::fs::canonicalize(repo.join(".git")).unwrap();
+        assert_eq!(env("GIT_DIR"), Some(real.clone()));
+        assert_eq!(env("GIT_COMMON_DIR"), Some(real));
     }
 
     /// git before 2.30 says a remote isn't there in words only, with the code every failure has.

@@ -890,6 +890,15 @@ pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// git with none of the developer's environment but `PATH`, and no configuration of theirs
+    /// or the system's.
+    pub(crate) fn isolated_git() -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        cmd.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd
+    }
+
     pub(crate) fn record(stage: Stage) -> Record {
         Record {
             id: "0123456789abcdef".into(),
@@ -1219,7 +1228,8 @@ pub(crate) mod tests {
         // A project whose .git is a file: its git folder, elsewhere, is the project's too.
         let git_dir = root.join("elsewhere/acme.git");
         std::fs::create_dir_all(root.join("elsewhere")).unwrap();
-        let made = std::process::Command::new("git")
+        let made = isolated_git()
+            .env("HOME", &root)
             .args(["init", "-q", "--separate-git-dir"])
             .arg(&git_dir)
             .arg(root.join("separate"))
@@ -1389,14 +1399,10 @@ pub(crate) mod tests {
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{}", dir.display());
         }
         // Through git::run, on a repository git would otherwise run in.
-        // The test's own git, apart from the developer's: no configuration of theirs or the
-        // system's, no hooks, and no repository the environment names.
+        // The test's own git, apart from the developer's: none of their environment, no
+        // configuration of theirs or the system's, and no hooks.
         let git = |dir: &Path, args: &[&str]| {
-            let mut cmd = std::process::Command::new("git");
-            for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
-                cmd.env_remove(var);
-            }
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+            let mut cmd = isolated_git();
             cmd.env("HOME", &root).args(["-c", "core.hooksPath=/dev/null", "-C"]).arg(dir);
             let o = cmd.args(["-c", "user.name=t", "-c", "user.email=t@e"]).args(args).output();
             assert!(o.unwrap().status.success(), "{args:?}");
