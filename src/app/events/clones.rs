@@ -719,8 +719,7 @@ fn every_sandboxed_start_route_runs_the_preflight_and_the_one_builder() {
     };
     let (start, resumed) = started(&mut app, &|app| app.ensure_selected_session());
     assert!(!resumed);
-    let repo = app.tickets[i].t.repo.clone();
-    assert_eq!(app.config_absent.get(&repo), Some(&vec!["ide".to_string()]), "not noted");
+    assert_eq!(app.tickets[i].config_absent, vec!["ide".to_string()], "not noted");
     app.tickets[i].t.session_id = Some("sid-52".into());
     crate::store::Cli::Claude.leave_transcript("sid-52");
     // A restart (Enter on a session that's down, ctrl+a R).

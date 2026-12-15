@@ -793,13 +793,19 @@ fn tmux_offer() {
 #[cfg(target_os = "linux")]
 #[test]
 fn sandbox_config_offer() {
+    use std::os::unix::ffi::OsStrExt;
     let mut app = acme_app();
+    let odd = std::ffi::OsStr::from_bytes(b"../dotfiles/ag\xffents");
     let offer = |absent: Vec<&'static str>| {
         Mode::OfferConfig(Box::new(crate::app::ConfigOffer {
             repo: "/src/acme".into(),
             cfg: "/home/tester/.claude".into(),
             absent,
-            links: vec![("skills".into(), "../dotfiles/skills".into())],
+            links: vec![
+                ("skills".into(), "../dotfiles/skills".into()),
+                // Not text, so it can't be kept.
+                ("agents".into(), odd.into()),
+            ],
             shown: std::time::Instant::now(),
         }))
     };

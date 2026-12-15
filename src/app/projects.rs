@@ -346,10 +346,29 @@ const ALSO_READABLE: &str = "Also readable";
 const ALSO_REACHABLE: &str = "Also reachable";
 
 /// The Sandbox row's hint, off and on.
-/// The Sandbox row's hint, on, followed by the known entries Claude Code's folder lacked at the
-/// project's last sandboxed start, or when its offer was answered (`App::config_absent`): what a
-/// session or the host makes there meanwhile, an IDE's `ide/` included, rests on Claude Code's
-/// rules alone for that session.
+impl App {
+    /// The known entries of Claude Code's folder that rest on its rules alone for project `repo`'s
+    /// sessions: those it lacked when the project's offer was answered, and at the start of each
+    /// of its sessions still running, each once, in that order.
+    pub(super) fn config_absent(&self, repo: &Path) -> Vec<String> {
+        let running = (self.tickets.iter())
+            .filter(|tv| tv.t.repo == repo && tv.session.as_ref().is_some_and(|s| !s.exited()));
+        let mut out: Vec<String> = Vec::new();
+        let lists =
+            self.offer_absent.get(repo).into_iter().chain(running.map(|tv| &tv.config_absent));
+        for name in lists.flatten() {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+}
+
+/// The Sandbox row's hint, on, followed by the known entries Claude Code's folder lacked when the
+/// project's offer was answered or a session of it still running started (`App::config_absent`):
+/// what a session or the host makes there meanwhile, an IDE's `ide/` included, rests on Claude
+/// Code's rules alone for those sessions.
 fn note_config_absent(form: &mut Form, absent: &[String]) {
     if absent.is_empty() || form.value("Sandbox") != SANDBOX_ON {
         return;
@@ -362,7 +381,8 @@ fn note_config_absent(form: &mut Form, absent: &[String]) {
     let folder = store::tilde(&store::Cli::Claude.home());
     if let Some(f) = form.fields.iter_mut().find(|f| f.label == "Sandbox") {
         f.hint = format!(
-            "{} · Not in {folder} at its last start: {}. What's made there meanwhile, by a \
+            "{} · Not in {folder} when Sandbox was turned on, or when a session still running \
+             started: {}. What's made there meanwhile, by a \
              session or an IDE, its sessions can read and write under Claude Code's rules alone \
              (Bash can't see the folder); turn Sandbox off and on to make them",
             f.hint,
@@ -602,8 +622,7 @@ impl App {
         );
         worktree_hints(&mut form, &proj.repo);
         note_left_out(&mut form, self.left_out.get(&proj.repo).map_or(&[], Vec::as_slice));
-        let absent = self.config_absent.get(&proj.repo);
-        note_config_absent(&mut form, absent.map_or(&[], Vec::as_slice));
+        note_config_absent(&mut form, &self.config_absent(&proj.repo));
         let signs_in = self.sign_in(&form).is_some();
         choice_rows(&mut form, signs_in);
         Box::new(form)
@@ -660,8 +679,8 @@ impl App {
             worktree_hints(form, &self.projects[p].repo);
             let left = self.left_out.get(&self.projects[p].repo);
             note_left_out(form, left.map_or(&[], Vec::as_slice));
-            let absent = self.config_absent.get(&self.projects[p].repo);
-            note_config_absent(form, absent.map_or(&[], Vec::as_slice));
+            let absent = self.config_absent(&self.projects[p].repo);
+            note_config_absent(form, &absent);
             // gh checks each account with GitHub to list them: only as focus comes to the row.
             if before != form.focus
                 && form.fields.get(form.focus).is_some_and(|f| f.label == GH_ACCOUNT)

@@ -58,6 +58,10 @@ pub struct TicketView {
     /// the note was last written, as last read.
     pub fetch_note: Option<(bool, String)>,
     pub(super) fetch_stamp: Option<SystemTime>,
+    /// The known entries of Claude Code's folder that weren't there at its sandboxed session's
+    /// start (`sandbox::Policy::absent`): while that session runs, they rest on Claude Code's
+    /// rules alone for it, and its project's Sandbox row says so (`App::config_absent`).
+    pub config_absent: Vec<String>,
     /// When its session's record of what its conversations cost was last written, as last read
     /// (`spend::file`).
     pub(super) spend_stamp: Option<SystemTime>,
@@ -200,6 +204,7 @@ impl TicketView {
             limits_stamp: None,
             fetch_note: None,
             fetch_stamp: None,
+            config_absent: Vec::new(),
             spend_stamp: None,
             outbox_spend: Default::default(),
             local_file: None,

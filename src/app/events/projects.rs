@@ -722,6 +722,46 @@ fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
     let said = format!("Made {} empty entries in ", absent.len());
     assert!(toast(&app).unwrap_or_default().starts_with(&said), "{:?}", toast(&app));
     assert!(!hint_of(&app, "Sandbox").contains("Not in "));
+    // Nothing lacking now: only the link is listed, and OK keeps it, with nothing said made.
+    turn(&mut app, "Off");
+    turn(&mut app, "On");
+    let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer of the links") };
+    assert!(offer.absent.is_empty());
+    offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    app.on_key(key(KeyCode::Enter));
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.starts_with("Kept 1 link in ") && !said.contains("Made"), "{said}");
+    assert_eq!(app.projects[0].sandbox_links, links);
+}
+
+/// The Sandbox row names what Claude Code's folder lacked when the offer was answered and at the
+/// start of each of the project's sessions still running, each once: an entry an earlier session
+/// started without still shows after a later one started with it, until that session ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_row_names_what_each_running_session_started_without() {
+    let mut app = acme_app();
+    app.projects[0].sandboxed = true;
+    let repo = app.projects[0].repo.clone();
+    let hint = |app: &mut App| {
+        app.open_settings(crate::app::SettingsItem::Project(0), true);
+        hint_of(app, "Sandbox")
+    };
+    assert!(!hint(&mut app).contains("Not in "));
+    app.offer_absent.insert(repo.clone(), vec!["CLAUDE.md".into()]);
+    attach(&mut app, "ENG-52", "");
+    attach(&mut app, "ENG-61", "");
+    let (a, b) = (index(&app, "ENG-52"), index(&app, "ENG-61"));
+    app.tickets[a].config_absent = vec!["ide".into(), "CLAUDE.md".into()];
+    app.tickets[b].config_absent = Vec::new();
+    assert_eq!(app.config_absent(&repo), ["CLAUDE.md", "ide"]);
+    let said = hint(&mut app);
+    assert!(said.contains("or when a session still running started: CLAUDE.md, ide/."), "{said}");
+    // Its session ended: only what the offer's answer found.
+    app.tickets[a].session.as_mut().unwrap().exit(0);
+    assert_eq!(app.config_absent(&repo), ["CLAUDE.md"]);
+    app.offer_absent.clear();
+    assert!(!hint(&mut app).contains("Not in "));
 }
 
 /// A Claude Code folder that isn't there yet makes no offer, and says what to do.

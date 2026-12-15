@@ -217,16 +217,31 @@ fn draw_config_offer(f: &mut Frame, offer: &crate::app::ConfigOffer) {
         if !body.is_empty() {
             body.push(Line::default());
         }
-        body.push(Line::from(
-            "Its links are kept as yours: each start shows what they lead to, and refuses at any \
-             other link there.",
-        ));
-        for (name, said) in &offer.links {
+        // A name or target that isn't text can't be saved in the project's state.
+        let text = |(n, t): &&(std::ffi::OsString, std::path::PathBuf)| {
+            n.to_str().is_some() && t.to_str().is_some()
+        };
+        let (kept, odd): (Vec<_>, Vec<_>) = offer.links.iter().partition(text);
+        let link = |(name, said): &(std::ffi::OsString, std::path::PathBuf)| {
             let name = crate::untrusted::path(std::path::Path::new(name));
-            body.push(Line::from(Span::styled(
+            Line::from(Span::styled(
                 format!("  {name} → {}", crate::untrusted::path(said)),
                 Style::new().fg(accent()),
-            )));
+            ))
+        };
+        if !kept.is_empty() {
+            body.push(Line::from(
+                "Its links are kept as yours: each start shows what they lead to, and refuses at \
+                 any other link there, or one that leads nowhere.",
+            ));
+            body.extend(kept.into_iter().map(link));
+        }
+        if !odd.is_empty() {
+            body.push(Line::from(
+                "These can't be kept, as a name or target isn't text, and each start refuses at \
+                 them: rename them, or replace them with what they lead to.",
+            ));
+            body.extend(odd.into_iter().map(link));
         }
     }
     body.push(Line::default());

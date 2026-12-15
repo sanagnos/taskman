@@ -45,6 +45,7 @@ impl App {
         let links: Vec<(String, String)> = (offer.links.iter())
             .filter_map(|(n, t)| Some((n.to_str()?.to_string(), t.to_str()?.to_string())))
             .collect();
+        let kept = links.len();
         let old = std::mem::replace(&mut self.projects[p].sandbox_links, links);
         if let Err(e) = self.try_save() {
             self.projects[p].sandbox_links = old;
@@ -54,18 +55,27 @@ impl App {
         let made = if yes { offer::make(&offer.cfg, &offer.absent) } else { Ok(()) };
         match (&made, yes) {
             (Err(why), _) => self.error(format!("Sandbox is on, but taskman {why}")),
+            // Only links were listed, and only OK asked.
+            (Ok(()), _) if offer.absent.is_empty() => {
+                if kept > 0 {
+                    self.toast(format!(
+                        "Kept {kept} link{} in {folder} as yours; each sandboxed start shows what \
+                         they lead to",
+                        if kept == 1 { "" } else { "s" }
+                    ));
+                }
+            }
             (Ok(()), true) => self.toast(format!(
                 "Made {} empty entr{} in {folder}; each sandboxed start covers them",
                 offer.absent.len(),
                 if offer.absent.len() == 1 { "y" } else { "ies" }
             )),
-            (Ok(()), false) if !offer.absent.is_empty() => self.toast(format!(
+            (Ok(()), false) => self.toast(format!(
                 "Nothing made in {folder}; turning Sandbox on again offers it again"
             )),
-            (Ok(()), false) => {}
         }
         let absent = offer::absent(&offer.cfg).unwrap_or_else(|_| offer.absent.clone());
-        self.config_absent.insert(offer.repo, absent.into_iter().map(String::from).collect());
+        self.offer_absent.insert(offer.repo, absent.into_iter().map(String::from).collect());
         self.settings_show(SettingsItem::Project(p), self.project_settings_form(p), false);
     }
 }

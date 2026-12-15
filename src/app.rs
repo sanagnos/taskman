@@ -297,10 +297,11 @@ pub struct App {
     /// The toolchain folders each project's last sandboxed start left out of its cage, with why
     /// (`sandbox::Policy::left_out`), by the project's folder: its Sandbox row says them.
     pub left_out: std::collections::BTreeMap<PathBuf, Vec<(PathBuf, String)>>,
-    /// The known entries of Claude Code's folder that weren't there at each project's last
-    /// sandboxed start, or when its offer was answered (`sandbox::offer::absent`), by the
-    /// project's folder: its Sandbox row says them, as they rest on Claude Code's rules alone.
-    pub config_absent: std::collections::BTreeMap<PathBuf, Vec<String>>,
+    /// The known entries of Claude Code's folder that weren't there when each project's offer was
+    /// answered (`sandbox::offer::absent`), by the project's folder. Its Sandbox row says them,
+    /// with those its running sessions started without (`TicketView::config_absent`), as they
+    /// rest on Claude Code's rules alone (`App::config_absent`).
+    pub offer_absent: std::collections::BTreeMap<PathBuf, Vec<String>>,
     /// What Claude sessions cost, from every session's record the poll has read and the ledger
     /// saved at earlier runs (`spend::Total`): the footer shows it against a cap, where one is
     /// set and the login reports no limits (`estimate`).
@@ -580,7 +581,7 @@ impl App {
             limits: Default::default(),
             sandboxed_limits: Default::default(),
             left_out: Default::default(),
-            config_absent: Default::default(),
+            offer_absent: Default::default(),
             spend: Default::default(),
             cost_seen: false,
             limited: Vec::new(),

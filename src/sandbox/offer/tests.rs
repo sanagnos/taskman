@@ -38,6 +38,13 @@ fn yes_makes_exactly_the_absent_entries_and_each_is_covered() {
         assert!(cfg.join(n).is_dir(), "{n}");
         assert_eq!(std::fs::read_dir(cfg.join(n)).unwrap().count(), 0, "{n}");
     }
+    // The user's alone, whatever the umask lets through.
+    use std::os::unix::fs::PermissionsExt;
+    for n in &absent {
+        let mode = std::fs::metadata(cfg.join(n)).unwrap().permissions().mode() & 0o777;
+        let want = if cfg.join(n).is_dir() { 0o700 } else { 0o600 };
+        assert_eq!(mode, want, "{n}: {mode:o}");
+    }
     assert!(std::fs::symlink_metadata(cfg.join("skills")).unwrap().file_type().is_symlink());
     // At a start, every known entry is covered: read-only, the clone's own, or hidden.
     let links = links(&cfg).unwrap();

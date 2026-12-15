@@ -170,6 +170,14 @@ pub fn config_layout(
         // Where the mount goes in the cage, and what it shows from the host.
         let (to, from, kind) = if meta.file_type().is_symlink() {
             let said = std::fs::read_link(&at).unwrap_or_default();
+            // Its name or what it says isn't text, which the project's state can't hold.
+            if name.to_str().is_none() || said.to_str().is_none() {
+                return Err(format!(
+                    "{} is a link whose name or target isn't text, so taskman can't keep it as \
+                     yours: rename it, or replace it with what it leads to",
+                    shown(&at)
+                ));
+            }
             if !links.iter().any(|(n, t)| *n == name && *t == said) {
                 return Err(format!(
                     "{} is a link that wasn't there, or said something else, when Sandbox was \
@@ -180,8 +188,16 @@ pub fn config_layout(
                     shown(&at)
                 ));
             }
-            // The user's, which leads nowhere now: nothing to cover.
-            let Ok(real) = std::fs::canonicalize(&at) else { continue };
+            // The user's, which leads nowhere now: where it leads in the cage, a session could
+            // make what the next start's CLI reads through it, out of the deny rules' reach.
+            let real = std::fs::canonicalize(&at).map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => format!(
+                    "{} leads to {}, which doesn't exist: create it, or remove the link",
+                    shown(&at),
+                    shown(&said)
+                ),
+                _ => format!("couldn't tell where {} leads: {e}", shown(&at)),
+            })?;
             let real_cfg = std::fs::canonicalize(cfg).unwrap_or_else(|_| cfg.to_path_buf());
             if real.starts_with(&real_cfg) || real.starts_with(cfg) {
                 return Err(format!(

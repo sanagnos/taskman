@@ -167,13 +167,21 @@ fn allow_refusal(rule: &str, given: &Given) -> Option<String> {
         None => (rule, None),
     };
     let inner = rest.map(|r| r.strip_prefix('(').and_then(|r| r.strip_suffix(')')).map(str::trim));
-    // Told apart whatever their case, should the CLI match names so, and whatever unseen
-    // characters are in them, should it drop those.
-    let tool: String = (tool.chars())
-        .filter(|c| !c.is_whitespace() && !c.is_control())
-        .collect::<String>()
-        .to_ascii_lowercase();
     let allows = format!("allows {shown} in permissions.allow");
+    // A tool's name as written, before any trimming: anything but plain letters, digits and the
+    // marks MCP's names use could be read as another tool's by a CLI that trims or drops
+    // characters as taskman doesn't (JavaScript's trim takes U+FEFF, for one).
+    let named = raw.find('(').map_or(raw, |at| &raw[..at]);
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_:-".contains(&b);
+    if named.is_empty() || !named.bytes().all(plain) {
+        return Some(format!(
+            "{allows}, whose tool's name holds something other than letters, digits, _, : or -, \
+             so which tool the CLI takes it for isn't certain: write the name plainly, or take \
+             the rule out"
+        ));
+    }
+    // Told apart whatever their case, should the CLI match names so.
+    let tool = tool.to_ascii_lowercase();
     match tool.as_str() {
         "webfetch" => match inner {
             None => Some(format!(
@@ -883,11 +891,19 @@ mod tests {
             (r#"{"permissions":{"allow":["Edit(//clone/**/*.rs)"]}}"#, "replace with links"),
             // Spaces or unseen characters anywhere, which the CLI may not trim as taskman would.
             (r#"{"permissions":{"allow":["Edit(//clone/** )"]}}"#, "isn't seen"),
-            (r#"{"permissions":{"allow":[" Edit(//clone/**)"]}}"#, "isn't seen"),
+            (r#"{"permissions":{"allow":[" Edit(//clone/**)"]}}"#, "write the name plainly"),
             (r#"{"permissions":{"allow":["Edit(//clone/**)\n"]}}"#, "isn't seen"),
             (r#"{"permissions":{"allow":["Edit(\u00a0//clone/**)"]}}"#, "isn't seen"),
             (r#"{"permissions":{"allow":["Write(//clone/**\u0085)"]}}"#, "isn't seen"),
-            (r#"{"permissions":{"allow":["Edit (//clone/**)"]}}"#, "isn't seen"),
+            (r#"{"permissions":{"allow":["Edit (//clone/**)"]}}"#, "write the name plainly"),
+            // Characters a CLI could trim or drop that taskman's own trim doesn't, in any rule's
+            // tool's name.
+            (r#"{"permissions":{"allow":["\ufeffEdit(//home/u/.config/**)"]}}"#, "name plainly"),
+            (r#"{"permissions":{"allow":["Edit\ufeff(//home/u/.config/**)"]}}"#, "name plainly"),
+            (r#"{"permissions":{"allow":["\u200bWrite(//home/u/**)"]}}"#, "name plainly"),
+            (r#"{"permissions":{"allow":["Wr\u2060ite(//home/u/**)"]}}"#, "name plainly"),
+            (r#"{"permissions":{"allow":["\ufeffWebFetch"]}}"#, "name plainly"),
+            (r#"{"permissions":{"allow":[" Bash(ls)"]}}"#, "name plainly"),
             // A WebFetch host the project's Also reachable doesn't give, or gives with a port.
             (
                 r#"{"permissions":{"allow":["WebFetch(domain:example.com)"]}}"#,
@@ -947,9 +963,15 @@ mod tests {
                 0..6,
             ),
             under in proptest::bool::ANY,
-            tool in proptest::sample::select(vec!["Edit", "Write", "edit", "Ed\u{85}it", "Wr ite"]),
+            tool in proptest::sample::select(vec![
+                "Edit", "Write", "edit", "Ed\u{85}it", "Wr ite", "\u{feff}Edit", "Edit\u{200b}",
+                "Wr\u{2060}ite",
+            ]),
             ends in proptest::collection::vec(
-                proptest::sample::select(vec!["", "", " ", "\u{a0}", "\n", "\u{85}", "\t", "\0"]),
+                proptest::sample::select(vec![
+                    "", "", " ", "\u{a0}", "\n", "\u{85}", "\t", "\0", "\u{feff}", "\u{200b}",
+                    "\u{2060}",
+                ]),
                 4,
             ),
         ) {
@@ -959,6 +981,7 @@ mod tests {
             let taken = allow_refusal(&rule, &given).is_none();
             if taken {
                 proptest::prop_assert_eq!(&rule, &format!("{tool}({pattern})"));
+                proptest::prop_assert!(tool.bytes().all(|b| b.is_ascii_alphabetic()), "{:?}", tool);
             }
             let mut normal: Vec<&str> = Vec::new();
             for s in pattern[2..].split('/') {

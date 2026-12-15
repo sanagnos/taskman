@@ -107,15 +107,27 @@ fn a_link_in_the_config_folder_is_the_users_or_refuses() {
     let inside = [(OsString::from("CLAUDE.md"), PathBuf::from("kept/CLAUDE.md"))];
     let why = config_layout(&cfg, &own, &seeded, &inside).unwrap_err();
     assert!(why.contains("leads into Claude Code's folder"), "{why}");
-    // Leading nowhere: nothing to cover.
+    // Leading nowhere, recorded at any name: a session could make where it leads, in its own
+    // home, what the next start's CLI reads as the user's (stow-style dotfiles not checked out
+    // yet). Refused.
     std::fs::remove_dir_all(cfg.join("kept")).unwrap();
     std::fs::remove_file(cfg.join("CLAUDE.md")).unwrap();
-    link("../nowhere", "CLAUDE.md");
-    let gone = [(OsString::from("CLAUDE.md"), PathBuf::from("../nowhere"))];
-    assert_eq!(
-        config_layout(&cfg, &own, &seeded, &gone).unwrap(),
-        vec![Mount::Bind { from: cfg.clone(), to: cfg.clone() }]
-    );
+    for name in ["settings.json", "CLAUDE.md", "agents", "projects", "zzz"] {
+        let to = format!("../dotfiles/claude/{name}");
+        link(&to, name);
+        let gone = [(OsString::from(name), PathBuf::from(&to))];
+        let why = config_layout(&cfg, &own, &seeded, &gone).unwrap_err();
+        let said = format!("leads to {to}, which doesn't exist: create it, or remove the link");
+        assert!(why.contains(name) && why.contains(&said), "{why}");
+        std::fs::remove_file(cfg.join(name)).unwrap();
+    }
+    // A name or target that isn't text can't be recorded: not offered as kept.
+    use std::os::unix::ffi::OsStrExt;
+    let odd = std::ffi::OsStr::from_bytes(b"../dotfiles/sk\xffills");
+    std::os::unix::fs::symlink(odd, cfg.join("skills")).unwrap();
+    let why = config_layout(&cfg, &own, &seeded, &[]).unwrap_err();
+    assert!(why.contains("isn't text, so taskman can't keep it as yours"), "{why}");
+    assert!(!why.contains("off and on"), "{why}");
 }
 
 /// `sandbox-exec` opens each path `build` gave `--ro-bind-fd` without following a link, and

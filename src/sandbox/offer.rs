@@ -9,6 +9,7 @@
 use super::cage::{READ_ONLY, WRITABLE};
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// What an entry the offer makes holds, when it's a file: each as the CLI reads an empty one.
@@ -80,13 +81,16 @@ pub fn links(cfg: &Path) -> Result<Vec<(OsString, PathBuf)>, String> {
 pub fn make(cfg: &Path, names: &[&str]) -> Result<(), String> {
     for name in names {
         let at = cfg.join(name);
+        // The user's own alone, as taskman's copies of them are: never wider than what the CLI
+        // would have made in their place.
         let made = match file(name) {
             Some(text) => std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(&at)
                 .and_then(|mut f| io::Write::write_all(&mut f, text.as_bytes())),
-            None => std::fs::create_dir(&at),
+            None => std::fs::DirBuilder::new().mode(0o700).create(&at),
         };
         made.map_err(|e| {
             let why = if e.kind() == io::ErrorKind::AlreadyExists {
