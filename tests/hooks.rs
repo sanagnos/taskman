@@ -16,8 +16,10 @@ use std::time::Duration;
 /// none of the variables a hook once went by: where a record goes, and which start it's of, is
 /// what the command says. The SessionEnd hook is a process of its own, as Claude's is, so it
 /// outlives the kill that follows the hangup a moment later when taskman drops a session; it
-/// writes once the test lets it (`<KEY>.release`), or gives up. The CLI notes its arguments, then
-/// its pid, in `dir`.
+/// writes once the test lets it (`<KEY>.<PID>.release`), or gives up. The release names the CLI's
+/// pid, so it lets only that CLI's hook write: one for the ticket would let the next CLI's hook
+/// write too, on the hangup when taskman quits, and so after the test had removed its folder. The
+/// CLI notes its arguments, then its pid, in `dir`.
 fn hooked_cli(dir: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
 d='DIR'; t="$TASKMAN_TICKET"
@@ -37,8 +39,9 @@ ended() {
   # that sends to its process group would end a child that hadn't set it yet.
   trap '' HUP
   (
-    i=0; while [ ! -e "$d/$t.release" ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i + 1)); done
-    [ -e "$d/$t.release" ] || exit 0
+    r="$d/$t.$$.release"
+    i=0; while [ ! -e "$r" ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i + 1)); done
+    [ -e "$r" ] || exit 0
     printf '{"hook_event_name":"SessionEnd","reason":"other","session_id":"%s"}' "$sid" | sh -c "$ending"
   ) &
   exit 0
@@ -128,7 +131,7 @@ fn sidebar_row(tui: &Tui, key: &str) -> String {
 /// it: it reads status files every 300 ms, and what it mustn't do with this one shows nowhere.
 fn let_end(tui: &Tui, dir: &Path, key: &str, old: i32) {
     tui.wait_until("the old CLI didn't end", || !alive(old));
-    std::fs::write(dir.join(format!("{key}.release")), "").unwrap();
+    std::fs::write(dir.join(format!("{key}.{old}.release")), "").unwrap();
     tui.wait_until("the old session's end wasn't written", || {
         status(dir, key).contains("\"ended\"")
     });
