@@ -490,6 +490,14 @@ What stays as the repository has it:
 
 `git::trap` holds what the tests plant: a nested repository, a redirected `commondir` (the main checkout's and a worktree record's), a rewritten worktree `.git` file and a `config.worktree`, each leaving a mark when git runs what it names. A test of taskman's calls then runs plain git the same way to show the trap was live.
 
+## Sandboxed sessions
+
+A sandboxed project's sessions each work in a clone of their own (`clone.rs`), and the CLI runs in a bubblewrap cage (`sandbox/cage.rs`) inside Claude Code's own sandbox. The cage is what holds the session in: it shows the clone, a home, config, cache and outbox of the clone's own under the state folder, the system's programs read only and a `/tmp` of its own, and nothing else of the host's. So the pieces that once hid the host's folders from a session that could see them all are gone: the list of the host's folders and sockets in the session's `denyRead`, the project's checkout denied, and a temporary folder taskman made per start. What's left to keep from the session is what the cage has to show it, and each of those is handled where it's shown:
+
+- **The config folder** is Claude Code's own, at its real path, as the CLI expects. Each entry there at the start is covered: read only, a copy of the clone's own, or hidden, with the login file left live. A link in it is never followed: a session can write the folder, so a link there may be one it made to have the next start show some other folder of yours. A start refuses at a link the user's own setup didn't have when Sandbox was turned on, and the read-only entries are bound by descriptors opened without following a link just before the cage starts, so an entry changed after the check refuses the start too. Bash, in Claude Code's sandbox, can't read the folder at all.
+- **The outbox** is the one folder of taskman's the session writes. Its hook and status line write words from a fixed set and ASCII numbers into it, one flat file each, and the TUI reads them through descriptors, bounded and without following a link (`outbox.rs`). A turn's end is a Stop counter there; the TUI fetches the clone's branch for it, in taskman's git jail, never the session's hook.
+- **The numbers a sandboxed session reports are shown only.** Its usage limits and costs are the session's to write, so they never hold a session at a limit, count towards a cap or tell taskman which unit a login counts in. The footer shows its limits, and with a cap set, Settings shows its costs beside the count, marked as not counted. An account seen only through sandboxed sessions gets no automatic hold.
+
 ## Stacked tickets: taskman records the base, git and GitHub do the rest
 
 A ticket that builds on another's unmerged work needs its worktree started from that ticket's branch, its PR opened against it, and someone to notice when the base merges. taskman does those three and stops there (src/stack.rs).

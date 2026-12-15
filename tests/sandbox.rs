@@ -3,10 +3,15 @@
 mod common;
 
 use common::{project, scratch_dir, taskman};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::process::Stdio;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 /// What `taskman resume ENG-1` says on its way out.
-fn resume(dir: &std::path::Path) -> (Option<i32>, String) {
+fn resume(dir: &Path) -> (Option<i32>, String) {
     let out = taskman(dir)
         .args(["resume", "ENG-1"])
         .current_dir(dir)
@@ -41,4 +46,133 @@ fn a_sandboxed_session_is_not_resumed_outside_taskman() {
             "{said}"
         );
     }
+}
+
+/// Whether bubblewrap runs here: the sandboxed start needs it. Skipped with a note where it
+/// doesn't, and failed on CI, which has it (as the jail's unit tests are).
+#[cfg(target_os = "linux")]
+fn has_bwrap() -> bool {
+    let ok = std::process::Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "--unshare-user", "true"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok && std::env::var_os("CI").is_some() {
+        panic!("bubblewrap doesn't run on this CI runner");
+    }
+    if !ok {
+        eprintln!("skipped: this test needs bubblewrap, able to make its namespaces");
+    }
+    ok
+}
+
+/// The CLI a sandboxed session runs: Claude Code's version when asked, else, in its cage, it notes
+/// what it sees of the host's (the home's `.ssh`, the project's checkout) in its clone, commits
+/// there, and runs its Stop hook, the command its settings name, as Claude Code would at a turn's
+/// end. Then it waits.
+#[cfg(target_os = "linux")]
+fn caged_cli(dir: &Path, repo: &Path) -> PathBuf {
+    let text = r#"#!/bin/sh
+[ "$1" = --version ] && { echo "2.1.347 (Claude Code)"; exit 0; }
+named() {
+  e=$1; shift
+  perl -e 'my $e = shift; my $s = ""; while (@ARGV) { if (shift eq "--settings") { $s = shift; last } } if ($s =~ /"\Q$e\E":.*?"command":"((?:[^"\\]|\\.)*)"/s) { my $c = $1; $c =~ s/\\(.)/$1/g; print $c }' "$e" "$@"
+}
+stopped=$(named Stop "$@")
+{
+  [ -e "$HOME/.ssh" ] && echo "ssh shown" || echo "ssh hidden"
+  [ -e 'REPO' ] && echo "checkout shown" || echo "checkout hidden"
+} > seen.part && mv seen.part cage-seen
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+git commit -q --allow-empty -m "made in the cage"
+printf '{"hook_event_name":"Stop","session_id":"s1"}' | sh -c "$stopped"
+echo "the caged stub ran"
+while :; do sleep 0.1; done
+"#;
+    let bin = dir.join("cli");
+    std::fs::create_dir_all(&bin).unwrap();
+    common::script(&bin, "claude", &text.replace("REPO", &repo.display().to_string()))
+}
+
+/// A sandboxed ticket's session, started through the TUI, runs its CLI in its cage, in a clone of
+/// its own: the home's `.ssh` and the project's checkout aren't there. What its Stop hook writes,
+/// which is only its outbox, reaches the TUI as a turn's end, which fetches its branch into the
+/// project: the commit it made in the cage is there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxed_session_runs_in_its_cage_and_its_turn_reaches_the_tui() {
+    let dir = scratch_dir("sandbox-start");
+    if !has_bwrap() {
+        return;
+    }
+    // In a folder of its own: the clone goes beside it, and no one else may change a folder on
+    // the way to one (`clone::safe_path`), whatever the umask.
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    for private in [&dir, &src] {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(private, mode).unwrap();
+    }
+    let repo = common::acme(&src);
+    std::fs::create_dir_all(repo.join("workplan/todo")).unwrap();
+    std::fs::write(repo.join("workplan/todo/ENG-1-test.md"), "# ENG-1 test\n").unwrap();
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_ed25519"), "a key").unwrap();
+    let state = dir.join("state/taskman");
+    std::fs::create_dir_all(&state).unwrap();
+    let saved = serde_json::json!({
+        "format": 2,
+        "projects": [{
+            "name": "acme",
+            "repo": repo,
+            "sandboxed": true,
+            "tracker": {"provider": "local", "site": "workplan", "key": "ENG"},
+        }],
+        "tickets": [],
+    });
+    std::fs::write(state.join("tickets.json"), saved.to_string()).unwrap();
+    // The sandbox's proxy, which the preflight looks for; the stub CLI never runs it.
+    common::script(&common::stub_tools(&dir), "socat", "#!/bin/sh\nexit 1\n");
+    // The config's folder is one no clone may be in or around (`clone::private_folders`), and the
+    // scratch folder holds the clone.
+    let config = dir.join("config/config.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let mut cmd = taskman(&dir);
+    cmd.env("TASKMAN_CLAUDE", caged_cli(&dir, &repo)).env("TASKMAN_CONFIG", &config);
+    let mut tui = common::Tui::start("sandbox-start", &dir, cmd, Duration::from_secs(120));
+    tui.wait_text("acme");
+    // Added as an agent adds one: the TUI makes its clone, then starts its session there.
+    let added = taskman(&dir)
+        .args(["add", "ENG-1"])
+        .env("TASKMAN_CONFIG", &config)
+        .current_dir(&repo)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    tui.wait_text("ENG-1");
+    tui.wait_until("the session didn't start in its cage", || {
+        tui.text().contains("the caged stub ran")
+    });
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("tickets.json")).unwrap())
+            .unwrap();
+    let clone = PathBuf::from(saved["clones"][0]["path"].as_str().unwrap());
+    let branch = saved["clones"][0]["branch"].as_str().unwrap().to_string();
+    assert_ne!(clone, repo);
+    let seen = std::fs::read_to_string(clone.join("cage-seen")).unwrap();
+    assert_eq!(seen, "ssh hidden\ncheckout hidden\n");
+    // The turn's end, from the outbox: its branch fetched into the project.
+    let log = || {
+        let out = std::process::Command::new("git")
+            .args(["-C", &repo.display().to_string(), "log", "--format=%s", &branch, "--"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    tui.wait_until("the turn's commit wasn't fetched", || log().contains("made in the cage"));
+    tui.quit();
 }
