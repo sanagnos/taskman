@@ -571,16 +571,21 @@ fn a_project_through_a_link_into_a_clone_is_refused() {
 // ---- the Sessions section: Sandbox and what a sandboxed session may also reach ---------------
 
 /// Sandbox shows for a project with git and a tracker; what it may also reach, only while it's
-/// on. A sandboxed project's tracker isn't taken away: it would start nothing, with no row to
-/// turn Sandbox off.
+/// on, and the toolchain folders its last sandboxed start left out, with why. A sandboxed
+/// project's tracker isn't taken away: it would start nothing, with no row to turn Sandbox off.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_sandbox_row_shows_with_git_and_a_tracker() {
     let mut app = acme_app();
+    let why = "it holds the project's checkout, a worktree or a clone";
+    app.left_out.insert(app.projects[0].repo.clone(), vec![("/opt".into(), why.into())]);
     app.open_settings(crate::app::SettingsItem::Project(0), true);
     let rows = shown(&app);
     assert!(rows.contains(&"Sandbox") && !rows.contains(&"Also readable"), "{rows:?}");
+    assert!(!hint_of(&app, "Sandbox").contains("Not shown"), "said while off");
     choose(&mut app, "Sandbox", "On");
+    let said = format!("Not shown to its sessions: /opt, as {why}");
+    assert!(hint_of(&app, "Sandbox").contains(&said), "{}", hint_of(&app, "Sandbox"));
     let rows = shown(&app);
     assert!(rows.contains(&"Also readable") && rows.contains(&"Also reachable"), "{rows:?}");
     assert!(

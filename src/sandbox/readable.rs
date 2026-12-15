@@ -4,6 +4,7 @@
 //! (`Seen`).
 
 use super::env::Seen;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// What no sandboxed session is given to read, whatever a project lists.
@@ -19,13 +20,32 @@ pub struct Kept<'a> {
     pub repos: &'a [PathBuf],
     /// The folders Windows drives are mounted on (`sandbox::drives`).
     pub drives: &'a [PathBuf],
+    /// Where the user's unix sockets are (`socket_places`): a program that can connect to one
+    /// runs commands outside the sandbox (`tmux new-window`, `systemd-run --user`), and a
+    /// read-only folder lets it connect all the same.
+    pub sockets: &'a [PathBuf],
 }
 
-/// Folder `path` ("Also readable", as `sandbox::readable` made it from the text) as a sandboxed
-/// session may be given it: Ok(Some) with where it leads, Ok(None) when it isn't there (it holds
-/// nothing, so it's left out), and Err saying why it refuses the start.
-pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, String> {
-    let shown = crate::untrusted::path(path);
+/// Why a folder can't be shown to a sandboxed session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// It leads to a path with a character the sandbox's patterns would take as one.
+    Pattern,
+    /// It holds the home folder.
+    Home,
+    /// It holds or is inside taskman's or a CLI's own files, or the shared temporary folders.
+    Own,
+    /// It is, holds or is inside a checkout, worktree or clone.
+    Repos,
+    /// It holds or is inside a place the user's unix sockets are.
+    Sockets,
+    /// It's in the Windows drives' folder and leads elsewhere.
+    Drive,
+}
+
+/// Folder `path` as a sandboxed session may be given it: Ok(Some) with where it leads, Ok(None)
+/// when it isn't there, and Err with why it can't be.
+fn judged(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, Why> {
     let Some(real) = seen.real(path) else { return Ok(None) };
     let forms = |p: &Path| -> Vec<PathBuf> {
         let mut out = vec![p.to_path_buf()];
@@ -37,35 +57,118 @@ pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, S
         let theirs: Vec<PathBuf> = folders.iter().flat_map(|f| forms(f)).collect();
         mine.iter().any(|p| theirs.iter().any(|f| p.starts_with(f) || f.starts_with(p)))
     };
-    let said = |why: &str| Err(format!("Also readable: {shown} {why}"));
     if [path, real].iter().any(|p| p.to_str().is_none_or(|s| s.contains(super::PATTERN))) {
-        return said(
-            "leads to a path with a character the sandbox can't be given (* ? [ ] { } \\ or a \
-             line break): name another folder",
-        );
+        return Err(Why::Pattern);
     }
     if forms(kept.home).iter().any(|h| mine.iter().any(|p| h.starts_with(p))) {
-        return said("holds your home folder, which the sandbox hides: name a folder inside it");
+        return Err(Why::Home);
     }
     if meets(kept.own) {
-        return said(
-            "holds or is inside taskman's or a CLI's own files, or the sessions' temporary \
-             folders, which no session is given: name another folder",
-        );
+        return Err(Why::Own);
     }
     if meets(kept.repos) {
-        return said(
-            "is, holds or is inside the project's checkout, another ticket's worktree or a \
-             session's clone: a sandboxed session reads only its own clone",
-        );
+        return Err(Why::Repos);
+    }
+    if meets(kept.sockets) {
+        return Err(Why::Sockets);
     }
     if kept.drives.iter().any(|d| path.starts_with(d)) && real != path {
-        return said(
-            "is in the Windows drives' folder and leads elsewhere through a link: name the folder \
-             it leads to",
-        );
+        return Err(Why::Drive);
     }
     Ok(Some(real.to_path_buf()))
+}
+
+/// Folder `path` ("Also readable", as `sandbox::readable` made it from the text) as a sandboxed
+/// session may be given it: Ok(Some) with where it leads, Ok(None) when it isn't there (it holds
+/// nothing, so it's left out), and Err saying why it refuses the start.
+pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, String> {
+    let shown = crate::untrusted::path(path);
+    judged(path, seen, kept).map_err(|why| {
+        let why = match why {
+            Why::Pattern => {
+                "leads to a path with a character the sandbox can't be given (* ? [ ] { } \\ or a \
+                 line break): name another folder"
+            }
+            Why::Home => "holds your home folder, which the sandbox hides: name a folder inside it",
+            Why::Own => {
+                "holds or is inside taskman's or a CLI's own files, or the sessions' temporary \
+                 folders, which no session is given: name another folder"
+            }
+            Why::Repos => {
+                "is, holds or is inside the project's checkout, another ticket's worktree or a \
+                 session's clone: a sandboxed session reads only its own clone"
+            }
+            Why::Sockets => {
+                "holds or is inside a folder of your unix sockets (tmux's, the user bus's, an ssh \
+                 agent's), through which a program runs commands outside the sandbox: name \
+                 another folder"
+            }
+            Why::Drive => {
+                "is in the Windows drives' folder and leads elsewhere through a link: name the \
+                 folder it leads to"
+            }
+        };
+        format!("Also readable: {shown} {why}")
+    })
+}
+
+/// A toolchain folder the cage shows when it's there (`cage::toolchains`), judged as "Also
+/// readable" is: Ok(Some) with where it leads, Ok(None) when it isn't there, and Err with why it's
+/// left out. Never a refusal: the user didn't name it, so it's left out, and said.
+pub fn toolchain(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, String> {
+    judged(path, seen, kept).map_err(|why| {
+        match why {
+            Why::Pattern => "its path has a character the sandbox can't be given",
+            Why::Home => "it holds your home folder",
+            Why::Own => "it holds taskman's or a CLI's own files",
+            Why::Repos => "it holds the project's checkout, a worktree or a clone",
+            Why::Sockets => "it holds a folder of your unix sockets",
+            Why::Drive => "it leads out of the Windows drives' folder",
+        }
+        .to_string()
+    })
+}
+
+/// The top folders a socket place never is: one of these holds far more than its sockets.
+const SOCKET_TOPS: [&str; 5] = ["/", "/tmp", "/run", "/var/run", "/var/tmp"];
+
+/// Where the user's unix sockets are, from the environment `env` taskman starts in and user id
+/// `uid`: tmux's folder in /tmp and in `TMUX_TMPDIR`, and the folder of the socket `TMUX` names
+/// (the background service's tmux server's, when taskman runs in it); the runtime folder
+/// (`XDG_RUNTIME_DIR`: the user bus, gpg's agent, a rootless docker), and where it is by default;
+/// the user bus's folder (`DBUS_SESSION_BUS_ADDRESS`); an ssh agent's; X's and ICE's; and
+/// docker's socket. A socket right in one of `SOCKET_TOPS` is named itself.
+pub fn socket_places(env: &[(OsString, OsString)], uid: u32) -> Vec<PathBuf> {
+    let var = |name: &str| {
+        let value = env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        value.filter(|v| !v.is_empty()).map(PathBuf::from)
+    };
+    let place = |socket: &Path| match socket.parent() {
+        Some(p) if !SOCKET_TOPS.iter().any(|t| Path::new(t) == p) => p.to_path_buf(),
+        _ => socket.to_path_buf(),
+    };
+    let mut out = vec![PathBuf::from(format!("/tmp/tmux-{uid}"))];
+    out.extend(var("TMUX_TMPDIR").map(|d| d.join(format!("tmux-{uid}"))));
+    let tmux = var("TMUX");
+    let tmux = tmux.as_deref().and_then(Path::to_str).and_then(|t| t.rsplitn(3, ',').nth(2));
+    out.extend(tmux.filter(|t| !t.is_empty()).map(|t| place(Path::new(t))));
+    out.extend(var("XDG_RUNTIME_DIR"));
+    // Where it is by default too: an ssh or su login without pam_systemd doesn't say.
+    out.push(PathBuf::from(format!("/run/user/{uid}")));
+    let bus = var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+    for address in bus.to_str().unwrap_or_default().split(';') {
+        let Some(keys) = address.strip_prefix("unix:") else { continue };
+        let path = keys.split(',').find_map(|k| k.strip_prefix("path="));
+        out.extend(path.map(|p| place(Path::new(p))));
+    }
+    out.extend(var("SSH_AUTH_SOCK").as_deref().map(place));
+    out.extend(
+        ["/tmp/.X11-unix", "/tmp/.ICE-unix", "/run/docker.sock", "/var/run/docker.sock"]
+            .map(PathBuf::from),
+    );
+    out.retain(|p| p.is_absolute());
+    out.dedup();
+    out
 }
 
 /// The temporary folders Claude sessions of user `uid` share, given the environment `env` the
@@ -107,6 +210,8 @@ mod tests {
             there("/mnt/c"),
             there("/mnt/c/notes"),
             there("/srv/a*b"),
+            there("/run/user"),
+            there("/run/user/1000/docs"),
             (p("/home/u/to-repo"), Some(p("/home/u/repo/docs"))),
             (p("/home/u/to-home"), Some(p("/home"))),
             (p("/home/u/to-state"), Some(p("/home/u/.local/state/taskman/x"))),
@@ -117,7 +222,14 @@ mod tests {
         let own = [p("/home/u/.local/state/taskman"), p("/home/u/.claude")];
         let repos = [p("/home/u/repo"), p("/home/u/clones/eng-52"), p("/wt/acme-ENG-9")];
         let drives = [p("/mnt/c")];
-        let kept = Kept { home: Path::new("/home/u"), own: &own, repos: &repos, drives: &drives };
+        let sockets = [p("/run/user/1000"), p("/tmp/tmux-1000")];
+        let kept = Kept {
+            home: Path::new("/home/u"),
+            own: &own,
+            repos: &repos,
+            drives: &drives,
+            sockets: &sockets,
+        };
         let got = judge(Path::new(path), &seen, &kept)?;
         Ok(got.map(|g| g.display().to_string()))
     }
@@ -146,6 +258,8 @@ mod tests {
             ("/wt/acme-ENG-9/src", "another ticket's worktree"),
             ("/mnt/c/link", "leads elsewhere through a link"),
             ("/srv/to-pattern", "a character the sandbox can't be given"),
+            ("/run/user", "a folder of your unix sockets"),
+            ("/run/user/1000/docs", "a folder of your unix sockets"),
         ] {
             let got = judged(path).unwrap_err();
             assert!(got.starts_with(&format!("Also readable: {path} ")), "{got}");
@@ -165,5 +279,32 @@ mod tests {
         assert_eq!(shared_temps(&env, 7), want);
         let env = [("TMPDIR".into(), "/tmp".into())];
         assert_eq!(shared_temps(&env, 7), [PathBuf::from("/tmp/claude-7")]);
+    }
+
+    /// Where the user's sockets are: tmux's, the runtime folder (where its variable says and by
+    /// default), the user bus's where its address says, an ssh agent's. A socket straight in /tmp
+    /// names the socket, never /tmp; a relative one is dropped.
+    #[test]
+    fn the_users_socket_places_come_from_the_environment() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect()
+        };
+        let has = |places: &[PathBuf], p: &str| places.contains(&PathBuf::from(p));
+        let places = socket_places(
+            &env(&[
+                ("TMUX_TMPDIR", "/work/sockets"),
+                ("TMUX", "/srv/tmux/default,123,0"),
+                ("DBUS_SESSION_BUS_ADDRESS", "unix:guid=1,path=/srv/bus/socket;tcp:x"),
+            ]),
+            1000,
+        );
+        for p in ["/tmp/tmux-1000", "/work/sockets/tmux-1000", "/srv/tmux", "/srv/bus"] {
+            assert!(has(&places, p), "{p}: {places:?}");
+        }
+        assert!(has(&places, "/run/user/1000"), "{places:?}");
+        let places =
+            socket_places(&env(&[("SSH_AUTH_SOCK", "/tmp/agent.1"), ("TMUX", "rel,1,0")]), 1000);
+        assert!(has(&places, "/tmp/agent.1"), "{places:?}");
+        assert!(!places.iter().any(|p| p == Path::new("/tmp") || p.is_relative()), "{places:?}");
     }
 }

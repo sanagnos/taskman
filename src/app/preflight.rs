@@ -176,6 +176,8 @@ impl App {
             Ok(policy) => policy,
             Err(why) => return self.refuse_start(i, &why),
         };
+        let repo = self.tickets[i].t.repo.clone();
+        self.left_out.insert(repo, policy.left_out.clone());
         let checked = match record {
             Some(r) => told(&self.tickets[i].t, &policy, &self.exe)
                 .map_or_else(|| (self.at_launch)(&self.clones[r], &policy), Err),

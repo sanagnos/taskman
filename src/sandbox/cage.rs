@@ -115,9 +115,10 @@ pub enum Mount {
 
 /// The config folder `cfg` in the cage, as its entries are now: the folder itself bound
 /// read-write, then over each entry
-/// - `.credentials.json`: nothing, so it's live;
+/// - `.credentials.json`: nothing, so it's live; it must be a plain file;
 /// - `.claude.json`: the seeded copy at `seeded_claude_json`;
 /// - one of `READ_ONLY`: itself, read-only, by a descriptor `sandbox-exec` opens (`pin_entries`);
+///   only a file or a folder;
 /// - one of `WRITABLE`: the clone's own copy, in `per_clone_config`;
 /// - any other folder: an empty read-only one;
 /// - any other file: `/dev/null`, read-only.
@@ -145,17 +146,29 @@ pub fn config_layout(
     names.sort();
     let mut out = vec![Mount::Bind { from: cfg.to_path_buf(), to: cfg.to_path_buf() }];
     for name in names {
-        if name == CREDENTIALS {
-            continue;
-        }
         let at = cfg.join(&name);
         let meta = match std::fs::symlink_metadata(&at) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("couldn't look at {}: {e}", shown(&at))),
         };
+        // Left live: the login, which every session of the user's rewrites as its token is
+        // refreshed. A link there, which a session could make, would have them write it where
+        // the link leads, out of the sandbox's sight.
+        if name == CREDENTIALS {
+            if !meta.is_file() {
+                return Err(format!(
+                    "{} isn't a plain file, as Claude Code writes it: a sandboxed session could \
+                     have made it a link, which your other sessions would write your login \
+                     through. Remove it and run /login in Claude Code, or turn Sandbox off for \
+                     this project",
+                    shown(&at)
+                ));
+            }
+            continue;
+        }
         // Where the mount goes in the cage, and what it shows from the host.
-        let (to, from, is_dir) = if meta.file_type().is_symlink() {
+        let (to, from, kind) = if meta.file_type().is_symlink() {
             let said = std::fs::read_link(&at).unwrap_or_default();
             if !links.iter().any(|(n, t)| *n == name && *t == said) {
                 return Err(format!(
@@ -175,12 +188,21 @@ pub fn config_layout(
                     shown(&at)
                 ));
             }
-            (lexical(&cfg.join(&said)), real.clone(), real.is_dir())
+            let kind = std::fs::metadata(&real)
+                .map_err(|e| format!("couldn't look at {}: {e}", shown(&real)))?
+                .file_type();
+            (lexical(&cfg.join(&said)), real.clone(), kind)
         } else {
-            (at.clone(), at, meta.is_dir())
+            (at.clone(), at, meta.file_type())
         };
+        let is_dir = kind.is_dir();
         let mount = match name.to_str() {
             Some(CLAUDE_JSON) => Mount::Bind { from: seeded_claude_json.to_path_buf(), to },
+            // Shown as it is, so only a file or a folder: a pipe or a socket a session made there
+            // would stop the next one's CLI as it reads it.
+            Some(n) if READ_ONLY.contains(&n) && !(kind.is_file() || is_dir) => {
+                return Err(not_plain(&from));
+            }
             Some(n) if READ_ONLY.contains(&n) => Mount::ReadOnly { from, to },
             Some(n) if WRITABLE.contains(&n) => Mount::Bind { from: per_clone_config.join(n), to },
             _ if is_dir => Mount::Empty { at: to },
@@ -189,6 +211,15 @@ pub fn config_layout(
         out.push(mount);
     }
     Ok(out)
+}
+
+/// Why `at`, an entry shown in the cage, refuses the start: it's neither a file nor a folder.
+fn not_plain(at: &Path) -> String {
+    format!(
+        "{} is neither a file nor a folder, which a sandboxed session could have made to stop the \
+         next one: remove it, or turn Sandbox off for this project",
+        crate::untrusted::path(at)
+    )
 }
 
 /// `p` with each `.` left out and each `..` taking off the part before it, as written: where a
@@ -419,9 +450,9 @@ pub struct Look {
 }
 
 impl Look {
-    /// This machine as it is now, for a home folder `home` and "Also readable" folders
-    /// `readable`, as judged (`readable::judge`).
-    pub fn here(home: &Path, readable: &[PathBuf]) -> Look {
+    /// This machine as it is now, with folders `shown` as the preflight judged them: the
+    /// toolchain folders (`readable::toolchain`) and "Also readable" (`readable::judge`).
+    pub fn here(shown: &[PathBuf]) -> Look {
         let system = crate::jail::SYSTEM
             .iter()
             .map(Path::new)
@@ -439,17 +470,18 @@ impl Look {
         let resolver = std::fs::canonicalize(conf)
             .ok()
             .filter(|r| linked && r.is_file() && !r.starts_with("/etc") && !r.starts_with("/usr"));
-        let mut shown: Vec<PathBuf> = Vec::new();
-        for p in toolchains(home).into_iter().chain(readable.iter().cloned()) {
-            if p.is_dir() && !shown.contains(&p) {
-                shown.push(p);
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for p in shown {
+            if p.is_dir() && !folders.contains(p) {
+                folders.push(p.clone());
             }
         }
-        Look { system, resolver, shown }
+        Look { system, resolver, shown: folders }
     }
 }
 
-/// The toolchain folders the cage shows when they're there, for home folder `home`.
+/// The toolchain folders the cage shows when they're there and the preflight passes them
+/// (`readable::toolchain`), for home folder `home`.
 pub fn toolchains(home: &Path) -> Vec<PathBuf> {
     let in_home = HOME_TOOLCHAINS.iter().map(|t| home.join(t));
     in_home.chain(TOOLCHAINS.iter().map(PathBuf::from)).collect()
@@ -582,6 +614,10 @@ pub fn build(inputs: &CageInputs) -> Result<Cage, String> {
             Mount::Bind { from, to } => add(&["--bind".as_ref(), from.as_os_str(), to.as_os_str()]),
             // By a descriptor `sandbox-exec` opens as it starts the cage, never following a link
             // (`pin_entries`): the folder's writable, by other cages too, until then.
+            // `/dev/null`, over a file hidden, is the system's: bound by its path.
+            Mount::ReadOnly { from, to } if from == Path::new("/dev/null") => {
+                add(&["--ro-bind".as_ref(), from.as_os_str(), to.as_os_str()]);
+            }
             Mount::ReadOnly { from, to } => {
                 add(&[PIN.as_ref(), from.as_os_str(), to.as_os_str()]);
             }
@@ -727,6 +763,9 @@ pub fn pin_entries(
                 "{shown} became a link since taskman checked it, which a sandboxed session could \
                  have made: replace it with what it leads to, and start the session again"
             ));
+        }
+        if !(meta.is_file() || meta.is_dir()) {
+            return Err(not_plain(Path::new(from)));
         }
         out.push(fd.as_raw_fd().to_string().into());
         fds.push(fd);

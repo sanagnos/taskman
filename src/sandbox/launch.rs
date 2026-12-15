@@ -185,6 +185,8 @@ pub(crate) mod tests {
                 ("TMPDIR".into(), Some("/elsewhere".into())),
             ],
             readable: vec!["/home/tester/notes".into()],
+            toolchains: Vec::new(),
+            left_out: Vec::new(),
             hosts: vec!["registry.example.com".into()],
             held: vec!["ACME_TOKEN".into()],
             plugins: vec!["lint@acme".into()],

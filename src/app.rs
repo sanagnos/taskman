@@ -274,6 +274,9 @@ pub struct App {
     /// Each sandboxed session's last reading of the limits, by its clone's record: shown in the
     /// footer, never gone by, as the session writes them (`usage_line`).
     pub sandboxed_limits: std::collections::BTreeMap<String, crate::limits::Reading>,
+    /// The toolchain folders each project's last sandboxed start left out of its cage, with why
+    /// (`sandbox::Policy::left_out`), by the project's folder: its Sandbox row says them.
+    pub left_out: std::collections::BTreeMap<PathBuf, Vec<(PathBuf, String)>>,
     /// What Claude sessions cost, from every session's record the poll has read and the ledger
     /// saved at earlier runs (`spend::Total`): the footer shows it against a cap, where one is
     /// set and the login reports no limits (`estimate`).
@@ -545,6 +548,7 @@ impl App {
             toast_log: Default::default(),
             limits: Default::default(),
             sandboxed_limits: Default::default(),
+            left_out: Default::default(),
             spend: Default::default(),
             cost_seen: false,
             limited: Vec::new(),

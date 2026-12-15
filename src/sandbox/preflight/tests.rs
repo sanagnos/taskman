@@ -163,6 +163,39 @@ fn a_machine_that_holds_the_session_in_gives_its_policy() {
     assert!(c.cli.is_empty() && c.programs.is_empty() && c.config.is_empty());
 }
 
+/// The toolchain folders are judged as "Also readable" is: one that holds another ticket's
+/// worktree, or a CLI's own files, is left out, saying why, and never refuses the start, as the
+/// user didn't name it; one that passes is shown where it leads; one that isn't there, neither.
+#[test]
+fn a_toolchain_folder_that_holds_what_no_session_is_given_is_left_out() {
+    let p = |s: &str| PathBuf::from(s);
+    let there = |s: &str| (p(s), Some(p(s)));
+    let mut s = snapshot();
+    s.others = vec![p("/opt/worktrees/acme-ENG-9")];
+    s.own.push(p("/snap/codex"));
+    let mut l = machine_look();
+    for (path, real) in [
+        there("/opt"),
+        there("/snap"),
+        there("/home/tester/.rustup"),
+        (p("/home/tester/.cargo/bin"), Some(p("/srv/cargo/bin"))),
+        there("/srv/cargo/bin"),
+        (p("/nix/store"), None),
+    ] {
+        l.seen.insert(path, real);
+    }
+    let policy = judge_machine(&s, &l).unwrap();
+    assert_eq!(policy.toolchains, [p("/srv/cargo/bin"), p("/home/tester/.rustup")]);
+    let why = |s: &str| s.to_string();
+    assert_eq!(
+        policy.left_out,
+        [
+            (p("/opt"), why("it holds the project's checkout, a worktree or a clone")),
+            (p("/snap"), why("it holds taskman's or a CLI's own files")),
+        ]
+    );
+}
+
 /// The last step makes the cage ready on the machine: the clone's own folders and home files,
 /// git's author as the user set it, the config folder's mounts as it is now, and the CLI where
 /// its link leads, a script with its package's folder, which it loads files from.

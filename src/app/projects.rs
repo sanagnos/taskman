@@ -346,6 +346,19 @@ const ALSO_READABLE: &str = "Also readable";
 const ALSO_REACHABLE: &str = "Also reachable";
 
 /// The Sandbox row's hint, off and on.
+/// The Sandbox row's hint, on, followed by the toolchain folders the project's last sandboxed start
+/// left out of its cage, with why (`App::left_out`).
+fn note_left_out(form: &mut Form, left: &[(PathBuf, String)]) {
+    if left.is_empty() || form.value("Sandbox") != SANDBOX_ON {
+        return;
+    }
+    let said: Vec<String> =
+        left.iter().map(|(p, why)| format!("{}, as {why}", store::tilde(p))).collect();
+    if let Some(f) = form.fields.iter_mut().find(|f| f.label == "Sandbox") {
+        f.hint = format!("{} · Not shown to its sessions: {}", f.hint, said.join("; "));
+    }
+}
+
 fn sandbox_hint(on: bool) -> &'static str {
     if on {
         "each ticket's session works in a clone of its own, in Claude Code's sandbox; its commands \
@@ -563,6 +576,7 @@ impl App {
             self.keychain.as_ref(),
         );
         worktree_hints(&mut form, &proj.repo);
+        note_left_out(&mut form, self.left_out.get(&proj.repo).map_or(&[], Vec::as_slice));
         let signs_in = self.sign_in(&form).is_some();
         choice_rows(&mut form, signs_in);
         Box::new(form)
@@ -617,6 +631,8 @@ impl App {
         show_project_rows(form, git, &self.config, self.keychain.as_ref());
         if let FormKind::ProjectSettings(p) = form.kind {
             worktree_hints(form, &self.projects[p].repo);
+            let left = self.left_out.get(&self.projects[p].repo);
+            note_left_out(form, left.map_or(&[], Vec::as_slice));
             // gh checks each account with GitHub to list them: only as focus comes to the row.
             if before != form.focus
                 && form.fields.get(form.focus).is_some_and(|f| f.label == GH_ACCOUNT)

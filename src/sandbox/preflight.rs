@@ -122,6 +122,10 @@ pub struct Policy {
     pub env: Vec<(OsString, Option<OsString>)>,
     /// "Also readable", where each leads; "Also reachable", as the sandbox takes them.
     pub readable: Vec<PathBuf>,
+    /// The toolchain folders shown (`cage::toolchains`), each judged as "Also readable" is, and
+    /// those left out, with why: the user didn't name them, so one that fails isn't a refusal.
+    pub toolchains: Vec<PathBuf>,
+    pub left_out: Vec<(PathBuf, String)>,
     pub hosts: Vec<String>,
     /// The variables its commands don't see (`credentials.envVars`).
     pub held: Vec<String>,
@@ -174,7 +178,7 @@ pub fn ready(s: &Snapshot, look: &MachineLook, mut policy: Policy) -> Result<Pol
     };
     c.programs = vec![shown, c.taskman.clone()];
     c.cli = vec![cli.into_os_string()];
-    c.look = super::cage::Look::here(&s.home, &policy.readable);
+    c.look = super::cage::Look::here(&[&policy.toolchains[..], &policy.readable[..]].concat());
     // No link the last session left in its home takes a mount elsewhere on the host.
     let dests = super::cage::destinations(c);
     super::cage::unlink_on_the_way(&c.home, &c.places.home(), &dests)?;
@@ -338,6 +342,8 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
     let mut paths: Vec<PathBuf> = env::named(&s.env);
     paths.extend(settings::named(&files));
     paths.extend(readable);
+    paths.extend(super::cage::toolchains(&s.home));
+    paths.extend(readable::socket_places(&s.env, uid()));
     paths.extend([s.home.clone(), s.repo.clone()]);
     paths.extend(s.own.iter().cloned());
     paths.extend(s.clones.iter().cloned());
@@ -502,12 +508,22 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         own: &own,
         repos: &[&[s.repo.clone()][..], &s.others[..], &s.clones[..]].concat(),
         drives: &drives,
+        sockets: &readable::socket_places(&s.env, uid()),
     };
     let mut reads = Vec::new();
     for text in &s.readable {
         let path =
             super::readable(text, &s.home, &s.repo).map_err(|e| format!("Also readable: {e}"))?;
         reads.extend(readable::judge(&path, &look.seen, &kept)?);
+    }
+    let (mut toolchains, mut left_out) = (Vec::new(), Vec::new());
+    for path in super::cage::toolchains(&s.home) {
+        match readable::toolchain(&path, &look.seen, &kept) {
+            // Where it leads, as "Also readable" is shown: what was judged.
+            Ok(Some(real)) => toolchains.push(real),
+            Ok(None) => {}
+            Err(why) => left_out.push((path, why)),
+        }
     }
     // 7. The policy: the hosts and what's held.
     let hosts = (s.hosts.iter())
@@ -551,6 +567,8 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         base,
         env: changes,
         readable: reads,
+        toolchains,
+        left_out,
         hosts,
         held,
         plugins,

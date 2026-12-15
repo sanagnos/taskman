@@ -149,6 +149,71 @@ fn sandbox_exec_pins_each_entry_by_its_descriptor() {
     assert_eq!((out, fds.len()), (cli, 0));
 }
 
+/// Makes a named pipe at `at`.
+fn fifo(at: &Path) {
+    let c = std::ffi::CString::new(at.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: mkfifo reads the path, a NUL-terminated string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+}
+
+/// The login is left live, so it must be a plain file, as Claude Code writes it: a link there, or
+/// anything else, refuses the start, as the user's other sessions would write their login through
+/// it. A pipe or a socket at a name shown in the cage refuses too, as the next CLI would stop
+/// reading it, directly or through a link of the user's; one at any other name is hidden like
+/// any other file. And `sandbox-exec` refuses one made after the check.
+#[test]
+fn a_login_or_a_shown_entry_that_isnt_plain_refuses() {
+    let root = crate::store::scratch::dir();
+    let (cfg, own, seeded) = (root.join("cfg"), root.join("own"), root.join("seeded.json"));
+    let login = cfg.join(".credentials.json");
+    std::fs::create_dir_all(&cfg).unwrap();
+    // None yet, as before the first /login: nothing to check.
+    assert!(config_layout(&cfg, &own, &seeded, &[]).is_ok());
+    write(&root.join("elsewhere.json"), "{}");
+    std::os::unix::fs::symlink("../elsewhere.json", &login).unwrap();
+    let mine = [(OsString::from(".credentials.json"), PathBuf::from("../elsewhere.json"))];
+    for links in [&[][..], &mine[..]] {
+        let why = config_layout(&cfg, &own, &seeded, links).unwrap_err();
+        assert!(why.contains(".credentials.json isn't a plain file"), "{why}");
+        assert!(why.contains("run /login"), "{why}");
+    }
+    std::fs::remove_file(&login).unwrap();
+    std::fs::create_dir(&login).unwrap();
+    assert!(config_layout(&cfg, &own, &seeded, &[]).is_err(), "a folder");
+    std::fs::remove_dir(&login).unwrap();
+    write(&login, "{}");
+    assert_eq!(config_layout(&cfg, &own, &seeded, &[]).unwrap().len(), 1, "left live");
+
+    // A pipe at a name shown, or reached through a link of the user's; a socket.
+    let settings = cfg.join("settings.json");
+    fifo(&settings);
+    let why = config_layout(&cfg, &own, &seeded, &[]).unwrap_err();
+    assert!(why.contains("settings.json is neither a file nor a folder"), "{why}");
+    std::fs::remove_file(&settings).unwrap();
+    fifo(&root.join("pipe"));
+    std::os::unix::fs::symlink("../pipe", &settings).unwrap();
+    let mine = [(OsString::from("settings.json"), PathBuf::from("../pipe"))];
+    let why = config_layout(&cfg, &own, &seeded, &mine).unwrap_err();
+    assert!(why.contains("pipe is neither a file nor a folder"), "{why}");
+    std::fs::remove_file(&settings).unwrap();
+    // Through the folder's descriptor: its path is longer than a socket's may be.
+    let folder = std::fs::File::open(&cfg).unwrap();
+    let short = format!("/proc/self/fd/{}/CLAUDE.md", std::os::fd::AsRawFd::as_raw_fd(&folder));
+    let _socket = std::os::unix::net::UnixListener::bind(short).unwrap();
+    assert!(config_layout(&cfg, &own, &seeded, &[]).unwrap_err().contains("neither"));
+    std::fs::remove_file(cfg.join("CLAUDE.md")).unwrap();
+    // At any other name, hidden as any file is.
+    fifo(&cfg.join("zzz"));
+    let layout = config_layout(&cfg, &own, &seeded, &[]).unwrap();
+    let hidden = Mount::ReadOnly { from: "/dev/null".into(), to: cfg.join("zzz") };
+    assert!(layout.contains(&hidden), "{layout:?}");
+
+    // Made a pipe after the check.
+    let args: Vec<OsString> =
+        [PIN, &root.join("pipe").to_string_lossy(), "/c/x"].map(OsString::from).to_vec();
+    assert!(pin_entries(&args).unwrap_err().contains("neither a file nor a folder"));
+}
+
 /// Every name on the lists is covered by its list, never hidden or left live.
 #[test]
 fn each_listed_entry_gets_its_lists_mount() {
@@ -797,7 +862,7 @@ impl Scene {
             clone: self.clone.clone(),
             programs: vec![exe],
             cli,
-            look: Look::here(&self.home, &[]),
+            look: Look::here(&toolchains(&self.home)),
             env: env.iter().map(|(k, v)| (k.into(), v.into())).collect(),
         };
         build(&inputs).unwrap()
@@ -1045,7 +1110,7 @@ fn the_cage_holds_only_what_it_permits() {
     assert_eq!(ls(&scene.state), "clones");
     assert_eq!(ls(&scene.state.join("clones")), "0123456789abcdef,ENG-52");
     // Only the way to the resolver's file, when it's there.
-    let mnt = match Look::here(home, &[]).resolver.as_deref().map(|r| r.strip_prefix("/mnt")) {
+    let mnt = match Look::here(&[]).resolver.as_deref().map(|r| r.strip_prefix("/mnt")) {
         Some(Ok(rest)) => rest.iter().next().unwrap().to_string_lossy().into_owned(),
         _ => format!("error {}", libc::ENOENT),
     };
