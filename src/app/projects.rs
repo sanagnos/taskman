@@ -348,8 +348,9 @@ const ALSO_REACHABLE: &str = "Also reachable";
 /// The Sandbox row's hint, off and on.
 impl App {
     /// The known entries of Claude Code's folder that rest on its rules alone for project `repo`'s
-    /// sessions: those it lacked when the project's offer was answered, and at the start of each
-    /// of its sessions still running, each once, in that order.
+    /// sessions: those it lacked at taskman's start (`look_at_config`) or, since, when the
+    /// project's offer was answered, and at the start of each of its sessions still running, each
+    /// once, in that order.
     pub(super) fn config_absent(&self, repo: &Path) -> Vec<String> {
         let running = (self.tickets.iter())
             .filter(|tv| tv.t.repo == repo && tv.session.as_ref().is_some_and(|s| !s.exited()));
@@ -365,8 +366,9 @@ impl App {
     }
 }
 
-/// The Sandbox row's hint, on, followed by the known entries Claude Code's folder lacked when the
-/// project's offer was answered or a session of it still running started (`App::config_absent`):
+/// The Sandbox row's hint, on, followed by the known entries Claude Code's folder lacked at
+/// taskman's start or when the project's offer was answered since, or when a session of it still
+/// running started (`App::config_absent`):
 /// what a session or the host makes there meanwhile, an IDE's `ide/` included, rests on Claude
 /// Code's rules alone for those sessions.
 fn note_config_absent(form: &mut Form, absent: &[String]) {

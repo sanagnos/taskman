@@ -300,7 +300,10 @@ pub(super) fn pr_lookups(
     mut wanted: Vec<github::Wanted>,
 ) -> Vec<LookedUp> {
     let list = github::worktrees(repo).unwrap_or_default();
-    let worktrees: Vec<_> = wanted.iter().map(|w| github::pick_worktree(&list, &w.key)).collect();
+    // A clone ticket's branch is its own: no worktree found for its key is taken (spec S3).
+    let worktrees: Vec<_> = (wanted.iter())
+        .map(|w| if w.own_branch { None } else { github::pick_worktree(&list, &w.key) })
+        .collect();
     for (w, wt) in wanted.iter_mut().zip(&worktrees) {
         if let Some((_, b)) = wt {
             w.branch = Some(b.clone());
@@ -567,7 +570,14 @@ impl App {
                 let shown = keeps_details(i == self.sel, tv.pr.loud)
                     .then(|| tv.pr.data.clone().flatten())
                     .flatten();
-                wanted.push(github::Wanted { key: tv.t.key.clone(), branch, closes, shown });
+                let own_branch = tv.t.clone_id.is_some();
+                wanted.push(github::Wanted {
+                    key: tv.t.key.clone(),
+                    branch,
+                    closes,
+                    shown,
+                    own_branch,
+                });
             }
             let report = report.clone();
             let login = self.github_login(&repo);

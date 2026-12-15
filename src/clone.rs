@@ -90,7 +90,8 @@ pub struct Owner {
 /// path, through a parent taskman resolved. Without a birth time the inode alone could be a new
 /// folder's, so nothing is deleted or closed off there unless its token is in it too
 /// (`sealable`, `folder::delete`). Unknown fields are refused rather than dropped, so a new field
-/// needs a new `store::TICKETS_FORMAT`, or an older build reads it as broken.
+/// needs a new `store::TICKETS_FORMAT`, or an older build reads it as broken. `device` came
+/// without one, as only development builds had records then.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
@@ -202,6 +203,40 @@ pub fn resolved(path: &Path) -> Result<PathBuf, String> {
         format!("{} isn't there; is its drive mounted?", crate::untrusted::path(parent))
     })?;
     Ok(parent.join(name))
+}
+
+/// The sandboxed clone `folder` is in, if any: the record whose folder it is or is inside, as
+/// written or resolved on either side (spec S3, S4). The one place that decides whether a folder
+/// is a clone's, for everything that would put an ordinary session or a worktree there: adding a
+/// ticket, a PR lookup's worktree, an ordinary start in the TUI or through `taskman resume`. Err
+/// when where `folder` leads can't be told, other than its not being there, which callers refuse
+/// on: it could be a clone's.
+pub fn owner_of<'a>(folder: &Path, records: &'a [Record]) -> Result<Option<&'a Record>, String> {
+    let written = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let resolved = match std::fs::canonicalize(&written) {
+        Ok(real) => Some(real),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "couldn't tell whether {} is a sandboxed ticket's clone: {e}",
+                crate::untrusted::path(folder)
+            ));
+        }
+    };
+    let forms = std::iter::once(&written).chain(&resolved);
+    let found =
+        |r: &&Record| forms.clone().any(|f| f.starts_with(&r.path) || f.starts_with(&r.real));
+    Ok(records.iter().find(found))
+}
+
+/// What's said of an ordinary session or worktree that would be at `folder`, the clone of
+/// `record`'s ticket.
+pub fn a_clones(folder: &Path, record: &Record) -> String {
+    format!(
+        "{} is {}'s sandboxed clone, where only its sandboxed session runs",
+        crate::untrusted::path(folder),
+        crate::untrusted::line(&record.owner.key)
+    )
 }
 
 /// Whether one of the two paths is the other or inside it.
@@ -416,6 +451,19 @@ pub enum Found {
 pub struct Seen {
     pub at_path: Found,
     pub removing: Found,
+    /// The device of the folder at the path, as seen in this boot, when it's the record's: saved
+    /// in the record once its token matched in a boot other than its device's (`renewed`).
+    pub device: Option<Device>,
+}
+
+/// `record`'s identity with its device as `seen` in this boot, when that's new and the folder at
+/// its path is the record's by its token too: after a reboot (or for a record saved without one),
+/// so the device is compared again within this boot (spec S4). None when nothing changes.
+pub fn renewed(record: &Record, seen: &Seen) -> Option<Identity> {
+    let (saved, now) = (record.identity?, seen.device?);
+    let ours = matches!(seen.at_path, Found::Ours { token: true, .. });
+    (ours && saved.device.is_none_or(|d| d.boot != now.boot))
+        .then_some(Identity { device: Some(now), ..saved })
 }
 
 /// What recovery does with a record (`recover`).
@@ -552,7 +600,7 @@ pub fn has_birth(r: &Record) -> bool {
 pub fn observe(record: &Record) -> Seen {
     let Some(parent) = record.real.parent() else {
         let none = Found::Unknown("its path has no parent".into());
-        return Seen { at_path: none.clone(), removing: none };
+        return Seen { at_path: none.clone(), removing: none, device: None };
     };
     let dir = match open_dir(None, parent.as_os_str()) {
         Ok(d) => d,
@@ -560,35 +608,38 @@ pub fn observe(record: &Record) -> Seen {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let why =
                 Found::Unknown(format!("{} isn't there; is its drive mounted?", untrusted(parent)));
-            return Seen { at_path: why.clone(), removing: why };
+            return Seen { at_path: why.clone(), removing: why, device: None };
         }
         Err(e) => {
             let why = Found::Unknown(format!("couldn't look in {}: {e}", untrusted(parent)));
-            return Seen { at_path: why.clone(), removing: why };
+            return Seen { at_path: why.clone(), removing: why, device: None };
         }
     };
     let name = record.real.file_name().unwrap_or_default();
     let look = |name: &OsStr| match open_dir(Some(&dir), name) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Found::Absent,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Found::Absent, None),
         // A file or a link where the folder was: not the record's.
         Err(e)
             if e.raw_os_error() == Some(libc::ENOTDIR) || e.raw_os_error() == Some(libc::ELOOP) =>
         {
-            Found::Other
+            (Found::Other, None)
         }
-        Err(e) => Found::Unknown(format!("couldn't look at {}: {e}", untrusted(&record.path))),
+        Err(e) => {
+            (Found::Unknown(format!("couldn't look at {}: {e}", untrusted(&record.path))), None)
+        }
         Ok(folder) => match (record.identity, identity(&folder)) {
-            (Some(saved), Ok(now)) if same(&saved, &now) => Found::Ours {
-                token: holds_token(&folder, &record.token),
-                sealed: closed_off(&folder),
-            },
-            (_, Err(e)) => {
-                Found::Unknown(format!("couldn't look at {}: {e}", untrusted(&record.path)))
+            (Some(saved), Ok(now)) if same(&saved, &now) => {
+                let token = holds_token(&folder, &record.token);
+                (Found::Ours { token, sealed: closed_off(&folder) }, now.device)
             }
-            _ => Found::Other,
+            (_, Err(e)) => {
+                (Found::Unknown(format!("couldn't look at {}: {e}", untrusted(&record.path))), None)
+            }
+            _ => (Found::Other, None),
         },
     };
-    Seen { at_path: look(name), removing: look(OsStr::new(&record.removing_name())) }
+    let (at_path, device) = look(name);
+    Seen { at_path, removing: look(OsStr::new(&record.removing_name())).0, device }
 }
 
 fn untrusted(p: &Path) -> String {
@@ -654,14 +705,20 @@ pub fn identity(fd: &OwnedFd) -> io::Result<Identity> {
 /// be read, which leaves devices uncompared.
 #[cfg(target_os = "linux")]
 fn boot() -> Option<[u64; 2]> {
-    static BOOT: std::sync::OnceLock<Option<[u64; 2]>> = std::sync::OnceLock::new();
-    *BOOT.get_or_init(|| {
+    // Only an answer is kept: a read that failed (EMFILE, say) is tried again next time.
+    static BOOT: std::sync::OnceLock<[u64; 2]> = std::sync::OnceLock::new();
+    if let Some(boot) = BOOT.get() {
+        return Some(*boot);
+    }
+    let read = || {
         let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
         let hex: String = text.trim().chars().filter(|c| *c != '-').collect();
         let half = |h: &str| u64::from_str_radix(h, 16).ok();
         (hex.len() == 32 && hex.is_ascii()).then_some(())?;
         Some([half(&hex[..16])?, half(&hex[16..])?])
-    })
+    };
+    let boot = read()?;
+    Some(*BOOT.get_or_init(|| boot))
 }
 
 #[cfg(target_os = "linux")]
@@ -998,7 +1055,7 @@ pub(crate) mod tests {
     }
 
     fn seen(at_path: Found, removing: Found) -> Seen {
-        Seen { at_path, removing }
+        Seen { at_path, removing, device: None }
     }
 
     fn ours(token: bool) -> Found {
@@ -1255,6 +1312,32 @@ pub(crate) mod tests {
         kept.identity = Some(Identity { device: rebooted, ..bare });
         assert!(!sealable(&kept, false, false));
         assert!(sealable(&kept, true, false));
+    }
+
+    /// A record's device is saved again as seen in this boot only once the folder at its path is
+    /// its own by its token too, in a boot other than its device's or with none saved; otherwise
+    /// nothing changes.
+    #[test]
+    fn a_device_is_renewed_in_a_new_boot_once_the_token_matches() {
+        let then = Device { dev: 7, boot: [1, 2] };
+        let now = Device { dev: 9, boot: [1, 3] };
+        let mut r = record(Stage::Ready);
+        r.identity = Some(Identity { ino: 2, birth: Some((3, 4)), device: Some(then) });
+        let seen = |at_path: Found, device: Option<Device>| Seen {
+            at_path,
+            removing: Found::Absent,
+            device,
+        };
+        let ours = |token| Found::Ours { token, sealed: false };
+        let renewed = renewed(&r, &seen(ours(true), Some(now)));
+        assert_eq!(renewed, Some(Identity { device: Some(now), ..r.identity.unwrap() }));
+        assert_eq!(super::renewed(&r, &seen(ours(false), Some(now))), None, "no token");
+        assert_eq!(super::renewed(&r, &seen(Found::Other, Some(now))), None);
+        assert_eq!(super::renewed(&r, &seen(ours(true), None)), None, "the boot unknown");
+        let same_boot = Device { dev: 7, ..then };
+        assert_eq!(super::renewed(&r, &seen(ours(true), Some(same_boot))), None);
+        r.identity = r.identity.map(|i| Identity { device: None, ..i });
+        assert!(super::renewed(&r, &seen(ours(true), Some(now))).is_some(), "saved without one");
     }
 
     /// A record reads back with every field it had and any it didn't know; an identity with a

@@ -210,7 +210,10 @@ pub fn project_git_folders(repo: &Path) -> io::Result<Vec<PathBuf>> {
 /// folder's own entries (a bare repository's), each seen not to be there. One that can't be looked
 /// at, or holds any of them, isn't known to be plain. Looks at the disk, so not for the UI thread.
 pub fn plain_folder(repo: &Path) -> bool {
-    let absent = |name: &str| matches!(repo.join(name).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    let absent = |name: &str| {
+        let seen = repo.join(name).symlink_metadata();
+        matches!(seen, Err(e) if e.kind() == io::ErrorKind::NotFound)
+    };
     repo.is_dir() && [".git", "HEAD", "objects", "refs"].into_iter().all(absent)
 }
 

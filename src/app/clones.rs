@@ -656,7 +656,8 @@ impl App {
             }));
             let seen = seen_rx.recv_timeout(OBSERVE_LIMIT).unwrap_or_else(|_| {
                 let why = no_answer(&record);
-                Seen { at_path: Found::Unknown(why.clone()), removing: Found::Unknown(why) }
+                let unknown = Found::Unknown(why);
+                Seen { at_path: unknown.clone(), removing: unknown, device: None }
             });
             let _ = tx.send(Msg::Clone(Reply::Seen { record: id, seen, start }));
         }));
@@ -669,6 +670,12 @@ impl App {
             self.recovering.remove(id);
             return;
         };
+        // Its device as seen in this boot, once its token says the folder is the record's: kept
+        // from here on, if it's saved (`clone::renewed`).
+        let renewed = clone::renewed(&self.clones[r], seen);
+        if let Some(identity) = renewed {
+            self.clones[r].identity = Some(identity);
+        }
         let owned = owner_of(&self.tickets, &self.clones[r]);
         // No ticket's, with a folder an attempt left: taken away as a closed ticket's would be.
         let record = &self.clones[r];
@@ -745,6 +752,9 @@ impl App {
                 }
             }
             Action::Seal(at) => self.recover_step(r, Step::Seal(at)),
+        }
+        if renewed.is_some() {
+            self.save();
         }
     }
 

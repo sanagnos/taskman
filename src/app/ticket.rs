@@ -523,11 +523,16 @@ impl TicketView {
         worktree: Option<(PathBuf, String)>,
     ) -> bool {
         let mut changed = false;
+        // A clone ticket keeps its folder and its branch, its record's, whatever's found (spec
+        // S3): neither a PR's branch nor a worktree is taken.
+        let own = self.t.clone_id.is_some();
+        let worktree = worktree.filter(|_| !own);
         let res = res.map(|found| {
             self.feed_pr(&found);
             // Adopt an open PR's branch; forget a remembered branch that's gone. A fork's branch
             // isn't the ticket's: anyone can open a PR that says it closes the issue.
             if let Some(p) = &found.pr
+                && !own
                 && p.state == PrState::Open
                 && !p.cross_repository
                 && self.t.branch.is_none()
@@ -535,7 +540,7 @@ impl TicketView {
                 self.t.branch = Some(p.head.clone());
                 changed = true;
             }
-            if found.branch_gone && worktree.is_none() && self.t.branch.is_some() {
+            if found.branch_gone && !own && worktree.is_none() && self.t.branch.is_some() {
                 self.t.branch = None;
                 changed = true;
             }
@@ -1387,6 +1392,31 @@ mod tests {
             (tv.t.cwd.as_path(), tv.t.branch.as_deref()),
             (Path::new("/src/acme"), Some("eng-52-wt"))
         );
+    }
+
+    /// A sandboxed ticket's clone is its folder and branch whatever a lookup finds: neither a
+    /// PR's branch, nor a worktree git lists for its key, nor a branch said to be gone moves it
+    /// (spec S3). The PR still shows.
+    #[test]
+    fn a_clone_ticket_keeps_its_folder_and_branch() {
+        let clone = PathBuf::from("/src/clones/acme-ENG-52");
+        let t = Ticket {
+            cwd: clone.clone(),
+            branch: Some("eng-52".into()),
+            clone_id: Some("0123456789abcdef".into()),
+            ..ticket()
+        };
+        let mut tv = TicketView::new(t);
+        let wt = || Some((PathBuf::from("/src/acme-ENG-52"), "eng-52-wt".to_string()));
+        tv.take_pr(found(Some(pr("OPEN", "eng-52-login")), None, false), wt());
+        tv.take_pr(found(None, Some(14), true), wt());
+        tv.take_pr(found(None, None, true), None);
+        assert_eq!((&tv.t.cwd, tv.t.branch.as_deref()), (&clone, Some("eng-52")));
+        assert_eq!(tv.closed_pr, Some(14));
+        // Its clone still being made, it has no branch yet: a PR's isn't taken meanwhile.
+        tv.t.branch = None;
+        tv.take_pr(found(Some(pr("OPEN", "eng-52-login")), None, false), None);
+        assert_eq!(tv.t.branch, None);
     }
 
     /// A PR from a fork names a branch its author chose, and anyone can open one saying it closes

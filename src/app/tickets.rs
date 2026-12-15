@@ -173,11 +173,33 @@ impl App {
         if resume::peek(&resume::owner_file(&repo, &key)) == resume::Owner::Closing {
             return Err(resume::closing(&key));
         }
+        // A sandboxed project's ticket works in a clone of its own, made for it: never the main
+        // checkout, nor a worktree git finds for its key (spec S3).
+        let sandboxed = self.projects[p].sandboxed;
+        if sandboxed && !create {
+            return Err(format!(
+                "{} is sandboxed: each of its tickets works in a clone of its own, never in the \
+                 main checkout; add {} with a clone, or turn Sandbox off",
+                untrusted::line(&self.projects[p].name),
+                untrusted::line(&key)
+            ));
+        }
+        let found = if sandboxed { None } else { github::find_worktree(&repo, &key) };
+        if let Some((path, _)) = &found
+            && let Some(r) = crate::clone::owner_of(path, &self.clones)?
+        {
+            return Err(format!(
+                "{}, which git lists as {}'s worktree: if that's stale, run git worktree prune, \
+                 then add it again",
+                crate::clone::a_clones(path, r),
+                untrusted::line(&key)
+            ));
+        }
         // What a hook of its last session wrote after the ticket closed (see `TicketView::takes`).
         remove_status_at(&store::status_file(&repo, &key));
         remove_log_at(&store::status_file(&repo, &key));
-        let found = github::find_worktree(&repo, &key);
-        let create = found.is_none() && create && self.gh(&repo) != github::Gh::NotGit;
+        let create =
+            sandboxed || (found.is_none() && create && self.gh(&repo) != github::Gh::NotGit);
         let (cwd, branch) = match found {
             Some((path, b)) => (path, Some(b)),
             None => (repo.clone(), None),

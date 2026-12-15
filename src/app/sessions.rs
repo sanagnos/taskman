@@ -273,6 +273,32 @@ impl App {
             self.error(msg);
             return;
         }
+        // Nor an ordinary session in a sandboxed ticket's clone, whatever led its folder there (a
+        // worktree registration gone stale, a link changed): it would run the clone's git hooks
+        // and settings, which its session wrote, on the host (spec S3). Under the claim, as
+        // `taskman resume` checks.
+        if !sandboxed {
+            let refused = match crate::clone::owner_of(&self.tickets[i].t.cwd, &self.clones) {
+                Ok(None) => None,
+                Ok(Some(r)) => Some(format!(
+                    "{}'s session doesn't start: {}",
+                    untrusted::line(self.tickets[i].t.display()),
+                    crate::clone::a_clones(&self.tickets[i].t.cwd, r)
+                )),
+                Err(e) => Some(format!(
+                    "{}'s session doesn't start: {e}",
+                    untrusted::line(self.tickets[i].t.display())
+                )),
+            };
+            if let Some(why) = refused {
+                drop(hold);
+                let tv = &mut self.tickets[i];
+                tv.end = Some(End::StartFailed(why.clone()));
+                tv.status.state = AgentState::Exited;
+                self.error(why);
+                return;
+            }
+        }
         let hold = hold.taskman();
         // A sandboxed ticket's starts once its preflight passes, never in its clone, nor its
         // project's checkout, without the sandbox: it runs on a worker, with the claim held, and

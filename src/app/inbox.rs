@@ -175,7 +175,14 @@ impl App {
                 let branch = tv.t.branch.clone();
                 // Fetched in full, whatever the panel shows: the PR decides `--merged`.
                 let shown = None;
-                wanted.push(github::Wanted { key: tv.t.key.clone(), branch, closes, shown });
+                let own_branch = tv.t.clone_id.is_some();
+                wanted.push(github::Wanted {
+                    key: tv.t.key.clone(),
+                    branch,
+                    closes,
+                    shown,
+                    own_branch,
+                });
             }
         }
         if ids.is_empty() {
@@ -605,7 +612,9 @@ impl App {
                 }
                 add::Item::Ticket { key, title } => {
                     let proj = &self.projects[p];
-                    let create = req.worktree.unwrap_or_else(|| proj.worktrees.creates());
+                    // A sandboxed project's default is its clone; `--no-worktree` is refused.
+                    let create =
+                        req.worktree.unwrap_or_else(|| proj.sandboxed || proj.worktrees.creates());
                     match self.add_ticket(p, key.clone(), req.cli, create, base.clone(), false) {
                         Ok(Added::Open(_)) => {
                             add::Line::ok(format!("{key} is already open in taskman"))

@@ -568,6 +568,13 @@ fn resume(args: &[String]) -> Result<i32, String> {
              start it in taskman"
         ));
     }
+    // Nor an ordinary session in a sandboxed ticket's clone (`App::start_session`).
+    if let Some(r) = crate::clone::owner_of(&t.cwd, &saved.clones)? {
+        return Err(format!(
+            "{name}'s session doesn't start: {}",
+            crate::clone::a_clones(&t.cwd, r)
+        ));
+    }
     let exe =
         std::env::current_exe().map_err(|e| format!("couldn't find taskman's own binary: {e}"))?;
     let Some(launch) = app::App::resume_launch(&exe, saved, config, &t, &app::launch_id()) else {

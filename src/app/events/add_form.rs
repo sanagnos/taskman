@@ -666,3 +666,43 @@ fn a_listing_of_open_issues_that_panics_says_so() {
     settle_until(&mut app, |app| !loading(app));
     assert_eq!(listed(&app), [format!("Couldn't list the open issues: {BUG}")]);
 }
+
+/// A sandboxed project's ticket gets a clone of its own from the Add form and the inbox alike,
+/// whatever the project's default: the form offers nothing else, and the inbox refuses
+/// `--no-worktree` and makes a clone without it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxed_projects_ticket_is_added_with_a_clone_only() {
+    let mut app = acme_app();
+    let p = app.projects.iter().position(|p| p.repo == std::path::Path::new("/src/acme")).unwrap();
+    app.projects[p].sandboxed = true;
+    app.projects[p].worktrees.create = Some(false);
+    open_ticket_form_on_ticket(&mut app, p);
+    let Mode::Form(f) = &app.mode else { panic!("no form open") };
+    let wt = f.field("Worktree").unwrap();
+    assert_eq!((wt.choices.as_slice(), wt.value.as_str()), (&["Create".to_string()][..], "Create"));
+    assert!(wt.hint.contains("sandboxed"), "{}", wt.hint);
+    app.mode = Mode::Normal;
+    let by = crate::util::now() + 60;
+    let ticket = |key: &str| serde_json::json!([{ "kind": "ticket", "key": key }]);
+    request(
+        "0021",
+        &serde_json::json!({ "repo": "/src/acme", "worktree": false, "reply_by": by, "items": ticket("ENG-90") }),
+    );
+    request(
+        "0022",
+        &serde_json::json!({ "repo": "/src/acme", "reply_by": by, "items": ticket("ENG-91") }),
+    );
+    app.take_inbox();
+    let refused = reply("0021");
+    assert!(refused.iter().any(|l| l.text.contains("acme is sandboxed")), "{refused:?}");
+    assert!(!open_in_acme(&app, "ENG-90"));
+    let added = reply("0022");
+    assert!(!added.iter().any(|l| l.text.contains("sandboxed")), "{added:?}");
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-91").expect("not added");
+    let t = &app.tickets[i].t;
+    assert!(
+        t.pending_worktree.is_some() && t.cwd == std::path::Path::new("/src/acme"),
+        "no clone asked for"
+    );
+}

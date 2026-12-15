@@ -18,6 +18,13 @@ fn web(app: &mut App, name: &str) -> (usize, PathBuf) {
     let scratch = store::scratch::dir();
     std::fs::create_dir_all(&scratch).unwrap();
     std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A folder above it that others can write (a TMPDIR made group-writable) refuses every clone,
+    // as it should: said here, rather than as a wait for a clone that's never made.
+    if let Err(why) = crate::clone::safe_path(&scratch) {
+        panic!(
+            "clones can't be made under this test's scratch folder, so set TMPDIR to one only you can write: {why}"
+        );
+    }
     let repo = scratch.join("src").join(name);
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::set_permissions(scratch.join("src"), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -69,7 +76,16 @@ fn held_save(app: &mut App) -> Msg {
     loop {
         match next(app) {
             m @ Msg::Clone(Reply::Save { .. }) => return m,
-            m => apply(app, m),
+            m => {
+                apply(app, m);
+                // Refused before anything was saved: said now, not after a wait for nothing.
+                if !app.tickets.iter().any(|tv| tv.creating) {
+                    let why: Vec<String> = (app.tickets.iter())
+                        .filter_map(|tv| tv.t.pending_worktree.as_ref()?.error.clone())
+                        .collect();
+                    panic!("no clone is being made any more: {why:?}");
+                }
+            }
         }
     }
 }
@@ -180,6 +196,125 @@ fn a_clone_is_made_with_a_folder_only_project_open() {
     let r = made(&mut app, i);
     assert_eq!(r.stage, Stage::Ready);
     assert!(!r.path.starts_with(&notes));
+}
+
+/// A sandboxed project's ticket always gets a clone of its own: asked for no worktree, in the
+/// form or the inbox, it's refused, and a worktree git lists for its key isn't taken.
+#[test]
+fn a_sandboxed_ticket_always_gets_a_clone() {
+    if no_jail() {
+        return;
+    }
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web");
+    let wt = repo.with_file_name("worktrees").join("eng-5");
+    sh(&repo, &format!("git worktree add -q -b eng-5 {}", wt.display()));
+    assert!(crate::github::find_worktree(&repo, "ENG-5").is_some(), "git lists none for ENG-5");
+    let refused = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, false, None, true);
+    let Err(why) = refused else { panic!("added without a clone") };
+    assert!(why.contains("web is sandboxed: each of its tickets works in a clone"), "{why}");
+    assert!(app.tickets.is_empty());
+    let i = add(&mut app, p);
+    let t = &app.tickets[i].t;
+    assert!(t.cwd != wt && t.branch.is_none(), "took the worktree: {:?}", t.cwd);
+    let r = made(&mut app, i);
+    assert_eq!(app.tickets[i].t.cwd, r.path);
+}
+
+/// A worktree git lists for a key, at a folder that's a sandboxed ticket's clone (a registration
+/// gone stale, its folder since taken), isn't adopted by another project's ordinary ticket.
+#[test]
+fn a_clones_folder_is_never_adopted_as_a_worktree() {
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web");
+    app.projects[p].sandboxed = false;
+    let wt = repo.with_file_name("web-ENG-5");
+    sh(&repo, &format!("git worktree add -q -b eng-5 {}", wt.display()));
+    assert!(crate::github::find_worktree(&repo, "ENG-5").is_some(), "git lists none for ENG-5");
+    let mut r = crate::clone::tests::record(Stage::Ready);
+    (r.path, r.real) = (wt.clone(), std::fs::canonicalize(&wt).unwrap());
+    app.clones.push(r);
+    let refused = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, true);
+    let Err(why) = refused else { panic!("adopted a clone's folder") };
+    assert!(why.contains("is ENG-52's sandboxed clone") && why.contains("git worktree prune"));
+    assert!(app.tickets.is_empty());
+}
+
+/// An ordinary session never starts in a sandboxed ticket's clone, or a folder in it, whatever
+/// led its folder there: its pane says why.
+#[test]
+fn an_ordinary_session_never_starts_in_a_clone() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    let clone = store::scratch::dir().join("clones/ENG-52");
+    std::fs::create_dir_all(clone.join("src")).unwrap();
+    let mut r = crate::clone::tests::record(Stage::Ready);
+    (r.path, r.real) = (clone.clone(), std::fs::canonicalize(&clone).unwrap());
+    app.clones.push(r);
+    // A link that leads into it, as a saved folder can come to.
+    let link = store::scratch::dir().join("elsewhere");
+    std::os::unix::fs::symlink(clone.join("src"), &link).unwrap();
+    let i = index(&app, "ENG-70");
+    for cwd in [clone.clone(), clone.join("src"), link] {
+        app.tickets[i].t.cwd = cwd;
+        app.tickets[i].end = None;
+        app.tickets[i].status.state = AgentState::NotStarted;
+        app.select(i);
+        app.ensure_selected_session();
+        let tv = &app.tickets[i];
+        assert!(tv.session.is_none() && tv.hold.is_none(), "started in a clone");
+        let Some(End::StartFailed(why)) = &tv.end else { panic!("{:?}", tv.end) };
+        assert!(why.contains("is ENG-52's sandboxed clone"), "{why}");
+    }
+}
+
+/// A sandboxed ticket whose clone's folder is gone is a clone's still: Enter doesn't make a
+/// worktree there, and the ticket says why.
+#[test]
+fn a_clone_ticket_whose_folder_is_gone_is_never_made_a_worktree() {
+    if no_jail() {
+        return;
+    }
+    let (mut app, i, repo, r) = ready("gone");
+    mode(&r.path, 0o700);
+    std::fs::remove_dir_all(&r.path).unwrap();
+    app.remake_worktree(i);
+    assert!(!r.path.exists(), "made again as something");
+    let listed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&listed.stdout).matches("worktree ").count(), 1);
+    let why = app.tickets[i].t.pending_worktree.as_ref().and_then(|w| w.error.clone());
+    assert!(why.is_some_and(|w| w.contains("its clone is ready from an earlier run")));
+    assert_eq!(app.tickets[i].t.clone_id.as_ref(), Some(&r.id));
+}
+
+/// Found its own by its token in a boot other than the one its device was seen in, a record's
+/// device is saved as this boot's, so it's compared again from now on.
+#[test]
+fn a_clone_found_after_a_reboot_has_its_device_saved_again() {
+    if no_jail() {
+        return;
+    }
+    // A ticket's own clone, Ready: kept as it is, so only the device's change is saved.
+    let (mut app, _, _, r) = ready("reboot");
+    let then = crate::clone::Device { dev: 7, boot: [1, 2] };
+    let at = app.clones.iter().position(|c| c.id == r.id).unwrap();
+    let identity = app.clones[at].identity.unwrap();
+    app.clones[at].identity = Some(crate::clone::Identity { device: Some(then), ..identity });
+    app.save();
+    let now = crate::clone::Device { dev: 9, boot: [1, 3] };
+    let seen = crate::clone::Seen {
+        at_path: crate::clone::Found::Ours { token: true, sealed: false },
+        removing: crate::clone::Found::Absent,
+        device: Some(now),
+    };
+    app.on_clone(Reply::Seen { record: r.id.clone(), seen, start: true });
+    let saved = saved().clones.into_iter().find(|s| s.id == r.id).expect("dropped");
+    assert_eq!(saved.identity.and_then(|i| i.device), Some(now));
 }
 
 /// A step that fails takes away what that attempt made, the folder and the branch with its refs:
@@ -464,7 +599,7 @@ fn a_record_not_yet_recovered_holds_its_ticket() {
 
     stage(&mut app, &r.id, Stage::Cloning);
     let unknown = Found::Unknown("its drive isn't mounted".into());
-    let seen = Seen { at_path: unknown.clone(), removing: unknown };
+    let seen = Seen { at_path: unknown.clone(), removing: unknown, device: None };
     apply(&mut app, Msg::Clone(Reply::Seen { record: r.id.clone(), seen, start: true }));
     let Err(crate::close::Outcome::Unsaved(why)) = app.close_at(i) else { panic!("closed") };
     assert!(why.contains("left alone this run: its drive isn't mounted"), "{why}");
@@ -1367,7 +1502,8 @@ fn every_change_of_the_stop_counter_fetches_once_more() {
     turn(&mut app, &|| std::fs::write(outbox.join("stop"), "2").unwrap());
     assert!(app.fetch_wanted.contains(&id) && !app.fetching.contains(&id));
     let found = crate::clone::Found::Ours { token: true, sealed: false };
-    let seen = crate::clone::Seen { at_path: found, removing: crate::clone::Found::Absent };
+    let seen =
+        crate::clone::Seen { at_path: found, removing: crate::clone::Found::Absent, device: None };
     app.on_clone(Reply::Seen { record: id.clone(), seen, start: true });
     assert!(!app.recovering.contains_key(&id), "not recovered");
     assert!(

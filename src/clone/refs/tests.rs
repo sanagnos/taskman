@@ -133,7 +133,8 @@ fn a_name_or_value_that_isnt_plain_is_refused() {
         assert!(matches!(read(&host, &repo, &[name], soon()), Err(Unread::Failed(_))));
     }
     let bad = format!("{main}\ndelete refs/heads/main");
-    for value in [bad.as_str(), "main", &main[..39], &main.to_uppercase()] {
+    let (zero, zero256) = ("0".repeat(40), "0".repeat(64));
+    for value in [bad.as_str(), "main", &main[..39], &main.to_uppercase(), &zero, &zero256] {
         let e = up("refs/heads/x", value, &main).unwrap_err();
         assert!(e.contains("isn't an object's id"), "{value:?}: {e}");
         let e = up("refs/heads/x", &main, value).unwrap_err();

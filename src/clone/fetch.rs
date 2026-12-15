@@ -590,8 +590,8 @@ fn remove_probe(dir: &Path, mark: &str) {
 
 /// Removes what probes of records no longer in this state (`ids` are those that are) left in
 /// `clones`, ended part-way (a hook killed): each a folder by its name and mark, under its record's
-/// lock, so none that may still run is touched. A probe of a record that's there stays until its
-/// record goes. At taskman's start, on a worker.
+/// lock, so none that may still run is touched; one whose lock is held is left for the next time.
+/// A probe of a record that's there stays until its record goes. At taskman's start, on a worker.
 pub fn clear_probes(host: &Host, clones: &Path, ids: &[String]) {
     remove_probes(host, clones, |id| !ids.iter().any(|i| i == id));
 }
@@ -608,7 +608,11 @@ fn remove_probes(host: &Host, clones: &Path, of: impl Fn(&str) -> bool) {
         if of(id)
             && let Some(_held) = Lock::try_take(host, id)
         {
-            remove_probe(&e.path(), mark);
+            let path = e.path();
+            remove_probe(&path, mark);
+            // Ended before it was marked, it's empty: `rmdir` takes only an empty folder, never a
+            // link or one holding anything.
+            let _ = std::fs::remove_dir(&path);
         }
     }
 }
@@ -656,10 +660,19 @@ fn clone_git_dir(record: &Record) -> Result<GitDir, String> {
     let git_dir = GitDir::open(&record.real).map_err(|e| {
         format!("its clone's .git can't be read ({e}), so its branch isn't fetched")
     })?;
-    if record.identity.is_none_or(|id| id.ino != git_dir.root.1) {
+    let device = super::boot().map(|boot| super::Device { dev: git_dir.root.0, boot });
+    if !reopened(record, git_dir.root.1, device) {
         return Err(format!("the folder at {shown} changed as it was opened; try again"));
     }
     Ok(git_dir)
+}
+
+/// Whether the folder reopened (its inode `ino`, and its `device` in this boot) is the one
+/// `observe` found `record`'s: the same inode, and the same device in the boot its device was seen
+/// in (`same`); its birth time was looked at just before.
+fn reopened(record: &Record, ino: u64, device: Option<super::Device>) -> bool {
+    let now = super::Identity { ino, birth: None, device };
+    record.identity.is_some_and(|id| super::same(&super::Identity { birth: None, ..id }, &now))
 }
 
 /// git's `--upload-pack` with the jail's words.
@@ -1452,7 +1465,8 @@ pub(crate) mod tests {
         assert!(dir.is_dir());
         std::fs::remove_dir_all(&dir).unwrap();
         // Left by ended probes, made long ago: a record's that's there stays, as does an unmarked
-        // one; a gone record's goes, unless a fetch of it holds its lock.
+        // one with something in it; a gone record's goes, unless a fetch of it holds its lock, as
+        // does an empty one (a probe ended before it was marked).
         let mut left = Vec::new();
         for (rec, mark) in [(id, "5555555555555555"), (gone, "6666666666666666")] {
             let p = Probe::make_named(&clones, rec, mark).unwrap();
@@ -1461,22 +1475,51 @@ pub(crate) mod tests {
         }
         let unmarked = clones.join(format!("{PROBE}{gone}-7777777777777777"));
         std::fs::create_dir_all(&unmarked).unwrap();
+        std::fs::write(unmarked.join("sentinel"), "not a probe's").unwrap();
+        let empty = clones.join(format!("{PROBE}{gone}-9999999999999999"));
+        std::fs::create_dir_all(&empty).unwrap();
         let past = std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
-        for d in left.iter().chain([&unmarked]) {
+        for d in left.iter().chain([&unmarked, &empty]) {
             std::fs::File::open(d).unwrap().set_modified(past).unwrap();
         }
         let held = Lock::try_take(&host, gone).unwrap();
         clear_probes(&host, &clones, &[id.to_string()]);
-        assert!(left[1].is_dir(), "removed under a running fetch's lock");
+        assert!(left[1].is_dir() && empty.is_dir(), "removed under a running fetch's lock");
         drop(held);
+        // A child another thread forks holds a copy of the lock's descriptor until it execs, so a
+        // lock can still be taken a moment after it's dropped (under a millisecond, as seen), which
+        // a clear only skips: asked again until it's free.
+        let until = Instant::now() + Duration::from_secs(10);
         clear_probes(&host, &clones, &[id.to_string()]);
-        assert!(left[0].is_dir() && !left[1].exists() && unmarked.is_dir() && taken.is_dir());
+        while (left[1].exists() || empty.exists()) && Instant::now() < until {
+            std::thread::yield_now();
+            clear_probes(&host, &clones, &[id.to_string()]);
+        }
+        assert!(left[0].is_dir() && !left[1].exists() && !empty.exists());
+        assert!(unmarked.join("sentinel").is_file() && taken.join("sentinel").is_file());
         // As its record goes: its own, and no other record's.
         let other = Probe::make_named(&clones, gone, "8888888888888888").unwrap();
         let other_dir = other.dir.clone();
         std::mem::forget(other);
         clear_record_probes(&host, id);
         assert!(!left[0].exists() && other_dir.is_dir() && unmarked.is_dir());
+    }
+
+    /// The folder reopened for a fetch must be the one observed: by its inode, and by its device
+    /// within the boot the record's was seen in.
+    #[test]
+    fn the_folder_reopened_is_the_one_observed() {
+        use crate::clone::{Device, Identity};
+        let then = Device { dev: 7, boot: [1, 2] };
+        let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        r.identity = Some(Identity { ino: 2, birth: Some((3, 4)), device: Some(then) });
+        assert!(reopened(&r, 2, Some(then)));
+        assert!(!reopened(&r, 5, Some(then)));
+        assert!(!reopened(&r, 2, Some(Device { dev: 8, ..then })), "another device, this boot");
+        assert!(reopened(&r, 2, Some(Device { dev: 8, boot: [1, 3] })), "after a reboot");
+        assert!(reopened(&r, 2, None));
+        r.identity = None;
+        assert!(!reopened(&r, 2, Some(then)));
     }
 
     /// Whether the host's git is at least `major.minor`.

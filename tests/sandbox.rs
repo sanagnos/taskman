@@ -48,6 +48,34 @@ fn a_sandboxed_session_is_not_resumed_outside_taskman() {
     }
 }
 
+/// `taskman resume` starts no ordinary session in a sandboxed ticket's clone, or in a folder
+/// inside one: its CLI would run the clone's git hooks and settings, which its session wrote, on
+/// the host.
+#[test]
+fn an_ordinary_session_is_not_resumed_in_a_clone() {
+    let dir = scratch_dir("resume-in-clone");
+    let repo = project(&dir, &["ENG-1"]);
+    let clone = dir.join("clones/ENG-2");
+    std::fs::create_dir_all(clone.join("src")).unwrap();
+    let path = dir.join("state/taskman/tickets.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    saved["format"] = 2.into();
+    saved["clones"] = serde_json::json!([{
+        "id": "0123456789abcdef", "owner": { "repo": repo, "key": "ENG-2" },
+        "path": clone, "real": clone, "token": "fedcba9876543210", "branch": "eng-2",
+        "default": "main", "stage": "ready",
+    }]);
+    for cwd in [clone.clone(), clone.join("src")] {
+        saved["tickets"][0]["cwd"] = serde_json::json!(cwd);
+        saved["tickets"][0]["session_id"] = "11111111-2222-3333-4444-555555555555".into();
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let (code, said) = resume(&dir);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("is ENG-2's sandboxed clone, where only its sandboxed"), "{said}");
+    }
+}
+
 /// Whether bubblewrap runs here: the sandboxed start needs it. Skipped with a note where it
 /// doesn't, and failed on CI, which has it (as the jail's unit tests are).
 #[cfg(target_os = "linux")]
