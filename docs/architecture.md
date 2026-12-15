@@ -186,6 +186,12 @@ One thread draws the screen and feeds every session's terminal; everything slow 
 | `scripts/ci-junit-report.py` | CI's report of a nextest run: the failed tests, and those that passed only on their rerun, in the run's summary, with a warning on the pull request for each of the latter |
 | `scripts/coverage.sh` | coverage per file through cargo-llvm-cov: the unit tests, `tests/` and test-install.sh; CI reports it on Linux |
 
+### Specs
+
+| File | What it holds |
+|---|---|
+| `specs/` | a formal model of importing a sandboxed session's work and closing its clone (`clone_import.qnt`, in Quint, checked with TLC), its rules broken on purpose (`clone_import_test.qnt`), and `clone_import_check.sh`, which checks them all; `clone_import.md` says what it models, what it leaves out, what a run needs and the last result. Neither `cargo build`, `cargo test` nor CI runs it: it needs Quint 0.34.0, Java 21 and 16 GB of memory, and takes about 2 hours on 8 cores |
+
 ### Docs
 
 | File | What it holds |
