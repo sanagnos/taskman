@@ -272,9 +272,12 @@ pub fn sandboxed_settings_json(
     let outbox_word = quote(outbox.to_str().ok_or_else(|| odd(outbox))?);
     let program = quote(exe.to_str().ok_or_else(|| odd(exe))?);
     let line = Line::sandboxed(outbox, session.launch).command(exe).ok_or_else(|| odd(exe))?;
+    let hooks =
+        hooks(|word| format!("{program} sandbox-hook {outbox_word} {word}{told} || exit 1"));
+    let every = statusline::EVERY_SECS;
     let mut settings = json!({
-        "hooks": hooks(|word| format!("{program} sandbox-hook {outbox_word} {word}{told} || exit 1")),
-        "statusLine": { "type": "command", "command": line, "refreshInterval": statusline::EVERY_SECS },
+        "hooks": hooks,
+        "statusLine": { "type": "command", "command": line, "refreshInterval": every },
     });
     crate::sandbox::launch::apply(&mut settings, policy)?;
     Ok(settings.to_string())

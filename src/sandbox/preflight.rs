@@ -181,6 +181,11 @@ pub fn ready(s: &Snapshot, look: &MachineLook, mut policy: Policy) -> Result<Pol
     let host_json = s.claude_json.first().ok_or("taskman doesn't know Claude Code's own file")?;
     let (name, email) = &look.author;
     super::cage::prepare(&c.places, &c.clone, host_json, name, email)?;
+    // Nothing of its last start's is taken as this one's: all but the Stop counter, which the
+    // poll compares with what it last saw. Here, as a session can leave any number of names.
+    crate::outbox::clear_start(&c.places.outbox()).map_err(|e| {
+        format!("couldn't clear {}: {e}", crate::untrusted::path(&c.places.outbox()))
+    })?;
     c.config = super::cage::config_layout(&c.cfg, &c.places.config(), &c.places.claude_json())
         .map_err(|e| {
             format!("couldn't list Claude Code's folder, {}: {e}", crate::untrusted::path(&c.cfg))
@@ -201,6 +206,9 @@ pub fn ready(s: &Snapshot, look: &MachineLook, mut policy: Policy) -> Result<Pol
     c.programs = vec![shown, c.taskman.clone()];
     c.cli = vec![cli.into_os_string()];
     c.look = super::cage::Look::here(&s.home, &policy.readable);
+    // No link the last session left in its home takes a mount elsewhere on the host.
+    let dests = super::cage::destinations(c);
+    super::cage::unlink_on_the_way(&c.home, &c.places.home(), &dests)?;
     Ok(policy)
 }
 
@@ -693,8 +701,9 @@ fn hidden(
 /// Why a start is refused for path `p`, which the sandbox's settings can't name as it is.
 fn unheld(p: &Path) -> String {
     format!(
-        "{} isn't a full path, or has a character the sandbox's settings can't hold (* ? [ ] {{ }} \\ \
-         or a line break): rename or move it, or turn Sandbox off for this project",
+        "{} isn't a full path, or has a character the sandbox's settings can't hold \
+         (* ? [ ] {{ }} \\ or a line break): rename or move it, or turn Sandbox off for this \
+         project",
         crate::untrusted::path(p)
     )
 }

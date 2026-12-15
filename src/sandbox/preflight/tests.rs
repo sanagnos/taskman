@@ -194,8 +194,17 @@ fn the_cage_is_made_ready_for_the_cli_found() {
     p.readable = Vec::new();
     p.cage.places.root = root.join("own");
     (p.cage.home, p.cage.cfg, p.cage.clone) = (root.join("home"), cfg.clone(), root.join("clone"));
+    // What the last start's session left in its outbox, but its Stop counter, goes.
+    let outbox = p.cage.places.outbox();
+    std::fs::create_dir_all(&outbox).unwrap();
+    for name in ["stop", "state", "cost.x", "junk"] {
+        std::fs::write(outbox.join(name), "1").unwrap();
+    }
     let look = machine_look();
     let p = ready(&s, &look, p).unwrap();
+    let left: Vec<_> =
+        std::fs::read_dir(&outbox).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, ["stop"]);
     let c = &p.cage;
     let real = |path: PathBuf| std::fs::canonicalize(path).unwrap();
     assert_eq!(c.cli, [real(package.join("cli.js")).into_os_string()]);

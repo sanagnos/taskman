@@ -620,6 +620,10 @@ impl App {
             Some(n) if asked || new => self.warn(super::poll::fetch_toast(&name, &n)),
             Some(_) => {}
         }
+        // A turn that ended meanwhile: its commits may be past what this fetch saw.
+        if self.fetch_wanted.remove(id) && !self.fetch_clone(i, false) {
+            self.fetch_wanted.insert(id.to_string());
+        }
     }
 
     /// Looks at `record`'s folder on a worker, within a time limit, for recovery (`seen`): at

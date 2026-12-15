@@ -737,7 +737,7 @@ mod tests {
         let text = std::fs::read_to_string("tests/fixtures/limits/claude-both.json").unwrap();
         let now = 1_738_400_000;
         note_in_outbox(&outbox, &text, now);
-        let read = crate::outbox::limits(&outbox).unwrap();
+        let read = crate::outbox::limits(&outbox, now).unwrap();
         let want = Cli::Claude.limits(&text, now).unwrap();
         let used: Vec<_> = read.windows.iter().map(|w| (w.minutes, w.used, w.resets_at)).collect();
         let wanted: Vec<_> =

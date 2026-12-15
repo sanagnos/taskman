@@ -1027,7 +1027,8 @@ pub fn read_json<T: Stored>(path: &Path) -> Result<T, String> {
         && n > T::FORMAT
     {
         return Err(format!(
-            "couldn't read {}: it's in format {n}, and this taskman reads format {} and older\n{left}.",
+            "couldn't read {}: it's in format {n}, and this taskman reads format {} and \
+             older\n{left}.",
             tilde(path),
             T::FORMAT
         ));

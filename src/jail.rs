@@ -707,9 +707,9 @@ fn only_open(cmd: &mut Command, fds: &[RawFd]) {
 
 /// Makes every descriptor from 3 up close-on-exec, in a child between fork and exec: by
 /// `close_range` (Linux 5.11), or else one by one up to the limit on descriptors, refusing the
-/// start (`ENOTRECOVERABLE`, which `spawn_error` explains) when that's too high to go through. Nothing in
-/// it allocates. The one-by-one way stops at the limit, which taskman never lowers, so no
-/// descriptor of its own is above it.
+/// start (`ENOTRECOVERABLE`, which `spawn_error` explains) when that's too high to go through.
+/// Nothing in it allocates. The one-by-one way stops at the limit, which taskman never lowers, so
+/// no descriptor of its own is above it.
 pub(crate) fn close_others_on_exec() -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {

@@ -52,9 +52,13 @@ fn the_config_folder_is_covered_entry_by_entry() {
     );
     let empty = root.join("empty");
     std::fs::create_dir(&empty).unwrap();
+    // Nothing there: only `ide/` is covered, which an IDE could make later.
     assert_eq!(
         config_layout(&empty, &own, &seeded).unwrap(),
-        vec![Mount::Bind { from: empty.clone(), to: empty.clone() }]
+        vec![
+            Mount::Bind { from: empty.clone(), to: empty.clone() },
+            Mount::Empty { at: empty.join("ide") }
+        ]
     );
     assert!(config_layout(&root.join("missing"), &own, &seeded).is_err());
 }
@@ -78,7 +82,9 @@ fn each_listed_entry_gets_its_lists_mount() {
     for n in WRITABLE {
         assert!(layout.contains(&Mount::Bind { from: own.join(n), to: cfg.join(n) }), "{n}");
     }
-    assert_eq!(layout.len(), 1 + READ_ONLY.len() + WRITABLE.len());
+    // With `ide/`, which is covered whether it's there or not.
+    assert!(layout.contains(&Mount::Empty { at: cfg.join("ide") }));
+    assert_eq!(layout.len(), 1 + READ_ONLY.len() + WRITABLE.len() + 1);
 }
 
 fn mode(p: &Path) -> u32 {
@@ -120,6 +126,8 @@ fn prepare_makes_the_clones_own_folders_and_files() {
             "userID": "u1",
             "hasCompletedOnboarding": true,
             "autoUpdates": false,
+            "autoConnectIde": false,
+            "autoInstallIdeExtension": false,
             "projects": {clone_key: {"hasTrustDialogAccepted": true,
                                       "hasCompletedProjectOnboarding": true}},
         })
@@ -161,6 +169,34 @@ fn prepare_makes_the_clones_own_folders_and_files() {
     assert!(prepare(&places, &clone, &host, "eng", "e@example.com").is_err());
 }
 
+/// A link the last session left in its home, on the way to a mount's destination, goes before
+/// the next start, with what it leads to untouched; folders and paths outside the home stay.
+#[test]
+fn links_on_the_way_to_a_mount_are_taken_away() {
+    let root = crate::store::scratch::dir().join("unlink");
+    let (home, own) = (root.join("home"), root.join("own"));
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("bin")).unwrap();
+    std::fs::create_dir_all(own.join(".local/state")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, own.join(".cargo")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, own.join(".local/state/taskman")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, own.join(".gitconfig")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, own.join("unrelated")).unwrap();
+    let dests = [
+        home.join(".cargo/bin"),
+        home.join(".local/state/taskman/clones/x/outbox"),
+        home.join(".gitconfig"),
+        PathBuf::from("/usr/bin"),
+    ];
+    unlink_on_the_way(&home, &own, &dests).unwrap();
+    for gone in [".cargo", ".local/state/taskman", ".gitconfig"] {
+        assert!(std::fs::symlink_metadata(own.join(gone)).is_err(), "{gone}");
+    }
+    assert!(own.join(".local/state").is_dir(), "a folder on the way went");
+    assert!(std::fs::symlink_metadata(own.join("unrelated")).is_ok(), "not on any way");
+    assert!(elsewhere.join("bin").is_dir(), "what a link led to was touched");
+}
+
 /// git's configuration quotes what git would read otherwise, and refuses a line break, which
 /// would start a setting of its own.
 #[test]
@@ -189,7 +225,10 @@ fn stub_inputs() -> CageInputs {
     let env = [
         (
             "PATH",
-            "/home/tester/.cargo/bin:/usr/local/bin:/opt/tool/bin:/home/tester/.cargo/bin:/usr/bin:/home/tester/bin:/opt/../etc",
+            concat!(
+                "/home/tester/.cargo/bin:/usr/local/bin:/opt/tool/bin:/home/tester/.cargo/bin:",
+                "/usr/bin:/home/tester/bin:/opt/../etc"
+            ),
         ),
         ("HOME", "/somewhere/else"),
         ("USER", "tester"),
@@ -345,6 +384,8 @@ fn the_cages_environment_is_the_allow_list() {
         ("PIP_CACHE_DIR", &format!("{cache}/pip")),
         ("DISABLE_AUTOUPDATER", "1"),
         ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
+        ("CLAUDE_CODE_AUTO_CONNECT_IDE", "false"),
+        ("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1"),
         ("HTTPS_PROXY", "http://proxy.example.com:3128"),
         ("NO_PROXY", "localhost"),
     ]
@@ -434,7 +475,8 @@ fn stand_in_args(rest: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
 
 /// The probe's steps, each a word and a path, and a line of what it found for each: `see` (whether
 /// it's there), `ls` (its names), `read` (its text), `write` (whether a file can be written
-/// there), `env` (the environment) and `ioctls` (each ioctl that types into a terminal).
+/// there), `wait` (until it's there), `env` (the environment) and `ioctls` (each ioctl that types
+/// into a terminal).
 fn probe(steps: &[OsString]) -> String {
     let mut out = String::new();
     for pair in steps.chunks(2) {
@@ -474,6 +516,14 @@ fn probe(steps: &[OsString]) -> String {
                     Err(e) => format!("errno {}", e.raw_os_error().unwrap_or(0)),
                 };
                 out += &format!("PROBE write {shown} {said}\n");
+            }
+            "wait" => {
+                // Until the test outside makes it, for at most 20 seconds.
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !path.exists() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                out += &format!("PROBE wait {shown} {}\n", path.exists());
             }
             "env" => {
                 for (k, v) in std::env::vars_os() {
@@ -714,6 +764,45 @@ fn host_env(scene: &Scene) -> Vec<(String, String)> {
     .collect()
 }
 
+/// An IDE that starts while a session runs leaves its lock file, with the token to its server on
+/// the host, in the config folder's `ide/`: the cage never shows it, though `ide/` wasn't there
+/// when the cage started.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ides_lock_file_made_while_the_cage_runs_isnt_in_it() {
+    let Some(host) = crate::jail::require() else { return };
+    let scene = Scene::new();
+    let ide = scene.cfg.join("ide");
+    let _ = std::fs::remove_dir_all(&ide);
+    let (ready, go) = (scene.clone.join("ready"), scene.clone.join("go"));
+    let steps: [(&str, &Path); 3] = [("write", &ready), ("wait", &go), ("ls", &ide)];
+    let env = host_env(&scene);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let cage = scene.cage(&host.programs.bwrap, &env, &steps);
+    let child = std::process::Command::new(&cage.program)
+        .args(stand_in_args(cage.args.iter().cloned()))
+        .env_clear()
+        .envs(cage.env.iter().cloned())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !ready.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(ready.exists(), "the cage didn't start");
+    // The host's IDE, meanwhile, making the folder as it would.
+    std::fs::create_dir_all(&ide).unwrap();
+    std::fs::write(ide.join("40123.lock"), r#"{"authToken":"secret"}"#).unwrap();
+    std::fs::write(&go, "").unwrap();
+    let o = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&o.stdout);
+    let shown = format!("PROBE ls {} \n", ide.display());
+    assert!(text.contains(&shown), "{text}\n{}", String::from_utf8_lossy(&o.stderr));
+}
+
 /// From inside, the cage holds only what S2 permits: no checkout, no other clone, no private file
 /// of the home's, nothing else of the state folder's, no `/run/user` or drives, and none of the
 /// user's transcripts or history; the config folder covered entry by entry, a hidden entry and
@@ -869,6 +958,8 @@ fn the_cage_holds_only_what_it_permits() {
         "PIP_CACHE_DIR",
         "DISABLE_AUTOUPDATER",
         "ENABLE_CLAUDEAI_MCP_SERVERS",
+        "CLAUDE_CODE_AUTO_CONNECT_IDE",
+        "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL",
     ]
     .into();
     assert_eq!(names, allowed);

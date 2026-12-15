@@ -583,8 +583,12 @@ impl App {
                     }
                     self.cost_seen |= tv.outbox_spend.rose();
                     self.spend_unsaved |= self.spend.fold(&tv.outbox_spend);
-                    if let Some(reading) = crate::outbox::limits(outbox) {
-                        self.limits.fold(&reading, now);
+                    // Shown only: the session writes them, so they hold no session at a limit
+                    // (`App::usage_line`).
+                    if let (Some(id), Some(reading)) =
+                        (&tv.t.clone_id, crate::outbox::limits(outbox, now))
+                    {
+                        self.sandboxed_limits.insert(id.clone(), reading);
                     }
                 }
             }
@@ -699,7 +703,11 @@ impl App {
         // A sandboxed session's turns brought in from its clone, as its hooks can't from its jail.
         #[cfg(target_os = "linux")]
         for i in turn_ends {
-            self.fetch_clone(i, false);
+            if !self.fetch_clone(i, false)
+                && let Some(id) = self.tickets[i].t.clone_id.clone()
+            {
+                self.fetch_wanted.insert(id);
+            }
         }
         // No ticket has a clone where sessions aren't sandboxed.
         #[cfg(not(target_os = "linux"))]
@@ -823,20 +831,18 @@ pub(super) fn fetch_toast(name: &str, (none, why): &(bool, String)) -> String {
     }
 }
 
-/// When a sandboxed session's outbox last changed, as far as its status goes: the latest of its
-/// state's and its Stop counter's times.
+/// When a sandboxed session's outbox last changed, as far as its status goes: the latest of the
+/// folder's, its state's and its Stop counter's times.
 fn outbox_stamp(outbox: &std::path::Path) -> Option<std::time::SystemTime> {
-    let at = |name| std::fs::symlink_metadata(outbox.join(name)).and_then(|m| m.modified()).ok();
-    at("state").max(at("stop"))
+    let at = |p: &std::path::Path| std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
+    // The folder's too, which a counter taken away moves.
+    at(outbox).max(at(&outbox.join("state"))).max(at(&outbox.join("stop")))
 }
 
-/// When a sandboxed session's status line last noted its costs or the limits in its outbox.
+/// When anything in a sandboxed session's outbox last changed: the folder's own time, which each
+/// write's rename moves, so a cost or limit noted shows without listing the folder.
 fn outbox_numbers_stamp(outbox: &std::path::Path) -> Option<std::time::SystemTime> {
-    let at = |p: std::path::PathBuf| std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
-    let costs = std::fs::read_dir(outbox.join("cost"))
-        .ok()
-        .and_then(|files| files.flatten().take(64).filter_map(|f| at(f.path())).max());
-    costs.max(at(outbox.join("limits/at")))
+    std::fs::symlink_metadata(outbox).and_then(|m| m.modified()).ok()
 }
 
 /// The status record a sandboxed session's outbox stands for (`outbox::read`): its state, the

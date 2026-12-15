@@ -1156,11 +1156,15 @@ fn a_sandboxed_sessions_outbox_is_its_status() {
     let all = crate::spend::Period { start: 0, end: i64::MAX, date: 0 };
     assert_eq!(app.spend.spent(&all), 0);
     crate::outbox::note_cost(&outbox, conversation, 13_340).unwrap();
-    stamped(&outbox, &format!("cost/{conversation}"), 3);
+    stamped(&outbox, "", 3);
     app.poll_status();
     assert_eq!(app.spend.spent(&all), 12_340);
     assert!(app.cost_seen);
-    assert_eq!(app.limits.week(crate::store::Cli::Claude, now), Some(41.2), "no limits folded");
+    // The limits it noted are shown, but no session is held by them: the session wrote them.
+    assert_eq!(app.limits.week(crate::store::Cli::Claude, now), None, "gone by");
+    let shown = app.sandboxed_limits.get(&id).map(|r| r.windows.clone());
+    assert_eq!(shown.as_deref().map(|w| w[0].used), Some(41.2), "not shown");
+    assert!(app.usage_line(now, 120).is_some_and(|l| l.contains("41")), "not in the footer");
     // What isn't one of its words shows nothing new.
     std::fs::write(outbox.join("state"), "\u{1b}[2Jowned").unwrap();
     stamped(&outbox, "state", 2);
@@ -1168,9 +1172,59 @@ fn a_sandboxed_sessions_outbox_is_its_status() {
     assert_eq!(app.tickets[i].status.state, AgentState::Done);
 }
 
-/// Gives file `name` in `outbox` a time of its own, `n` seconds from now, as a later write gets on
-/// any file system, however coarse its times.
+/// Gives file `name` in `outbox` (the folder itself with no name) a time of its own, `n` seconds
+/// from now, as a later write gets on any file system, however coarse its times.
 fn stamped(outbox: &Path, name: &str, n: u64) {
-    let file = std::fs::File::options().write(true).open(outbox.join(name)).unwrap();
+    let path = outbox.join(name);
+    let file = match name {
+        "" => std::fs::File::open(path).unwrap(),
+        _ => std::fs::File::options().write(true).open(path).unwrap(),
+    };
     file.set_modified(std::time::SystemTime::now() + Duration::from_secs(n)).unwrap();
+}
+
+/// Any change of a sandboxed session's Stop counter is a turn's end, whatever it changes to: one
+/// lowered or taken away fetches its branch as one raised does. One that comes while a fetch is
+/// under way fetches once more when that one answers, so its turn's commits aren't left behind.
+#[test]
+fn every_change_of_the_stop_counter_fetches_once_more() {
+    use crate::status_file::{HookState, Record};
+    let (mut app, i) = sandboxed_eng_52();
+    let id = app.tickets[i].t.clone_id.clone().unwrap();
+    let _ = attach(&mut app, "ENG-52", "");
+    app.tickets[i].launch = Some("41-7".into());
+    let outbox = crate::clone::outbox(&store::state_dir(), &id);
+    std::fs::create_dir_all(&outbox).unwrap();
+    let done = Record { state: HookState::Done, ..Default::default() };
+    crate::outbox::publish(&outbox, &done, false).unwrap();
+    std::fs::write(outbox.join("stop"), "5").unwrap();
+    // The TUI's first look at a counter is a turn's end too: a fetch wanted before it started
+    // isn't lost with the TUI that wanted it.
+    app.poll_status();
+    assert!(app.fetching.contains(&id), "the first look fetched nothing");
+    settle_until(&mut app, |app| app.fetching.is_empty());
+    let mut n = 1;
+    let mut turn = |app: &mut App, change: &dyn Fn()| {
+        change();
+        stamped(&outbox, "state", n);
+        n += 1;
+        app.poll_status();
+    };
+    // Lowered, then taken away: each a turn's end.
+    turn(&mut app, &|| std::fs::write(outbox.join("stop"), "3").unwrap());
+    assert!(app.fetching.contains(&id), "a lowered counter wasn't a turn's end");
+    settle_until(&mut app, |app| app.fetching.is_empty());
+    turn(&mut app, &|| std::fs::remove_file(outbox.join("stop")).unwrap());
+    assert!(app.fetching.contains(&id), "a counter taken away wasn't a turn's end");
+    settle_until(&mut app, |app| app.fetching.is_empty());
+    // A turn's end while a fetch is under way: wanted, and fetched once its answer comes.
+    app.fetching.insert(id.clone());
+    turn(&mut app, &|| std::fs::write(outbox.join("stop"), "1").unwrap());
+    assert!(app.fetch_wanted.contains(&id));
+    let res = Err("its clone is gone".to_string());
+    app.on_clone(Reply::Fetched { record: id.clone(), res, asked: true });
+    assert!(app.fetching.contains(&id) && !app.fetch_wanted.contains(&id), "no second fetch");
+    settle_until(&mut app, |app| app.fetching.is_empty());
+    // And no third.
+    assert!(app.fetch_wanted.is_empty());
 }

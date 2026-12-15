@@ -1080,7 +1080,8 @@ pub(crate) mod tests {
                                 let a =
                                     recover(&r, owned, &seen(at_path.clone(), removing.clone()));
                                 let case = format!(
-                                    "{stage:?} {owned} {at_path:?} {removing:?} {identity:?} {sealed}: {a:?}"
+                                    "{stage:?} {owned} {at_path:?} {removing:?} {identity:?} \
+                                     {sealed}: {a:?}"
                                 );
                                 let looked = matches!(
                                     stage,

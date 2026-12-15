@@ -244,11 +244,11 @@ pub fn read_capped(path: &Path, most: u64) -> Result<Option<String>, String> {
 }
 
 /// Why a sandboxed session can't start in the clone at `clone` (each of its paths: as written and
-/// resolved) with the CLI's own `.claude.json`, read as `text` from `path`: its entry for the clone's
-/// folder (`projects[path]`, which a clone made where an earlier one was inherits) names MCP servers
-/// of the folder's own (local scope, which load whatever the setting sources) or approves the
-/// clone's `.mcp.json` servers. taskman never writes the file: the message names the CLI's own
-/// commands. One that can't be read, or isn't JSON, refuses too.
+/// resolved) with the CLI's own `.claude.json`, read as `text` from `path`: its entry for the
+/// clone's folder (`projects[path]`, which a clone made where an earlier one was inherits) names
+/// MCP servers of the folder's own (local scope, which load whatever the setting sources) or
+/// approves the clone's `.mcp.json` servers. taskman never writes the file: the message names the
+/// CLI's own commands. One that can't be read, or isn't JSON, refuses too.
 pub fn claude_json_refusal(
     path: &Path,
     text: &Result<Option<String>, String>,
@@ -290,14 +290,15 @@ pub fn claude_json_refusal(
             servers.keys().map(|k| crate::untrusted::line(k).to_string()).collect();
         return Some(format!(
             "{shown} gives {folder} MCP servers of its own ({}), which would run outside the \
-             sandbox: run `claude mcp remove --scope local NAME` there for each, to start sandboxed",
+             sandbox: run `claude mcp remove --scope local NAME` there for each, to start \
+             sandboxed",
             names.join(", ")
         ));
     }
     if set(&entry["enabledMcpjsonServers"]) || set(&entry["enableAllProjectMcpServers"]) {
         return Some(format!(
-            "{shown} approves the MCP servers in {folder}'s .mcp.json, which the session can write: \
-             run `claude mcp reset-project-choices` there, to start sandboxed"
+            "{shown} approves the MCP servers in {folder}'s .mcp.json, which the session can \
+             write: run `claude mcp reset-project-choices` there, to start sandboxed"
         ));
     }
     None
@@ -552,8 +553,8 @@ fn env_refusal(v: &Value, seen: &Seen, writable: &Writable) -> Option<String> {
         }
         if text == super::launch::NO_GIT_STATUS.0 {
             return Some(format!(
-                "sets env.{shown}, which would have the CLI's own git read the clone's files on the \
-                 host, where its programs run (taskman turns that off)"
+                "sets env.{shown}, which would have the CLI's own git read the clone's files on \
+                 the host, where its programs run (taskman turns that off)"
             ));
         }
         match env::judge(&name, &value, seen, writable) {

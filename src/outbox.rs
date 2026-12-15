@@ -1,20 +1,22 @@
 //! A sandboxed session's outbox: the one folder of taskman's its jail can write, where its hooks
 //! and status line leave what the TUI needs of it. Everything in it is the session's to write, so
 //! the TUI reads each file as ASCII digits or one word from a fixed set, up to `MOST` bytes, never
-//! following a link and never waiting on a pipe; anything else reads as nothing (spec S2, S3).
+//! following a link and never waiting on a pipe; anything else reads as nothing (spec S2, S3). It
+//! has no folders: a name in it is a file or nothing, so no read goes through a link the session
+//! put there, and the folder itself is a mount point in the jail, which the session can't move.
 //!
 //! - `state`: what its last hook said it's doing, one of `WORDS`;
 //! - `stop`: how many turns its Stop hook has seen end, which the TUI takes as a turn's end
 //!   whenever it changes, whatever it changes to (a forged or reset counter is one more);
 //! - `background`: the tasks the last turn's end said still run;
-//! - `cost/<conversation>`: what one conversation of the current start has cost, in millionths of
+//! - `cost.<conversation>`: what one conversation of the current start has cost, in millionths of
 //!   a dollar, a file per conversation so `/clear` can't move one's cost onto another;
-//! - `limits/at`, `limits/api_ms`, `limits/<minutes>.used` (hundredths of a percent) and
-//!   `limits/<minutes>.resets`: the account's usage limits as the status line last read them.
+//! - `limits.at`, `limits.api_ms`, `limits.<minutes>.used` (hundredths of a percent) and
+//!   `limits.<minutes>.resets`: the account's usage limits as the status line last read them.
 //!
 //! The jail ends with its CLI (`--die-with-parent`, and its process namespace with its first
-//! process), so nothing of an earlier start writes here after the next one starts, and the TUI
-//! clears `state` and the costs at each start (`clear_start`).
+//! process), so nothing of an earlier start writes here after the next one starts, and each start
+//! clears all but the Stop counter first (`clear_start`, on the preflight's worker).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -22,8 +24,18 @@ use std::path::{Path, PathBuf};
 /// The most of any one file read.
 pub const MOST: u64 = 4096;
 
-/// The most conversations' costs read for one start.
+/// The most conversations' costs read for one start, and the most of the folder's names looked
+/// at to find them, so a session that fills it costs the TUI no more than this.
 const MOST_COSTS: usize = 64;
+const MOST_NAMES: usize = 256;
+
+/// The most one reading of a conversation's cost counts for, in millionths of a dollar: a forged
+/// number moves the spend by no more than this.
+pub const COST_MOST: u64 = 500_000_000;
+
+/// The most transcripts' folders, and files in each, looked at for the conversation.
+const MOST_FOLDERS: usize = 16;
+const MOST_TRANSCRIPTS: usize = 256;
 
 /// The states a hook may write, as `status_file::HookState` names them.
 pub const WORDS: [&str; 5] = ["idle", "working", "needs", "done", "ended"];
@@ -91,16 +103,20 @@ pub fn read(dir: &Path) -> Said {
     }
 }
 
-/// The costs in the outbox at `dir`: each conversation's name and cost, for at most `MOST_COSTS`
-/// of them; a name that isn't a conversation's, or a file that isn't a number, is passed over.
+/// The costs in the outbox at `dir`: each conversation's name and cost, at most `COST_MOST`, for
+/// at most `MOST_COSTS` of them among its first `MOST_NAMES` names; a name that isn't a
+/// conversation's, or a file that isn't a number, is passed over.
 pub fn costs(dir: &Path) -> Vec<(String, u64)> {
-    let Ok(entries) = std::fs::read_dir(dir.join("cost")) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
-    for entry in entries.flatten().take(MOST_COSTS * 4) {
+    for entry in entries.flatten().take(MOST_NAMES) {
         let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|n| conversation(n)) else { continue };
+        let Some(id) = name.to_str().and_then(|n| n.strip_prefix("cost.")) else { continue };
+        if !conversation(id) {
+            continue;
+        }
         if let Some(cost) = number(&entry.path()) {
-            out.push((name.to_string(), cost));
+            out.push((id.to_string(), cost.min(COST_MOST)));
         }
         if out.len() == MOST_COSTS {
             break;
@@ -112,21 +128,27 @@ pub fn costs(dir: &Path) -> Vec<(String, u64)> {
 
 /// The usage limits in the outbox at `dir`, as the status line noted them: when, the API time
 /// that tells a new reading from one repeated, and each window's use (hundredths of a percent)
-/// and reset. None without a time.
-pub fn limits(dir: &Path) -> Option<crate::limits::Reading> {
-    let dir = dir.join("limits");
-    let at = i64::try_from(number(&dir.join("at"))?).ok()?;
+/// and reset. Only windows that can be a limit as of its time (`limits::Window::plausible`), and
+/// none dated after `now`: None without one, or without a time.
+pub fn limits(dir: &Path, now: i64) -> Option<crate::limits::Reading> {
+    let at = i64::try_from(number(&dir.join("limits.at"))?).ok()?;
+    if at > now.saturating_add(crate::limits::FUTURE) {
+        return None;
+    }
     let mut windows = Vec::new();
     for minutes in WINDOWS {
-        let Some(used) = number(&dir.join(format!("{minutes}.used"))) else { continue };
-        let resets_at =
-            number(&dir.join(format!("{minutes}.resets"))).and_then(|r| i64::try_from(r).ok());
+        let Some(used) = number(&dir.join(format!("limits.{minutes}.used"))) else { continue };
+        let resets = number(&dir.join(format!("limits.{minutes}.resets")));
+        let resets_at = resets.and_then(|r| i64::try_from(r).ok());
         // At most 100%, as no window is used past it, so a forged number can't show more.
         let used = f64::from(u32::try_from(used.min(10_000)).unwrap_or(10_000)) / 100.0;
-        windows.push(crate::limits::Window { minutes, resets_at, used });
+        let window = crate::limits::Window { minutes, resets_at, used };
+        if window.plausible(at) {
+            windows.push(window);
+        }
     }
-    Some(crate::limits::Reading {
-        api_ms: number(&dir.join("api_ms")),
+    (!windows.is_empty()).then(|| crate::limits::Reading {
+        api_ms: number(&dir.join("limits.api_ms")),
         at,
         cli: crate::store::Cli::Claude.label().to_string(),
         windows,
@@ -134,23 +156,43 @@ pub fn limits(dir: &Path) -> Option<crate::limits::Reading> {
     })
 }
 
+/// The folder at `path`, opened without following a link or waiting.
+fn open_folder(path: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(path)
+        .ok()
+}
+
+/// The path that names folder `opened` itself, so what's read through it is what was opened,
+/// even if its name is given to a link meanwhile.
+fn through(opened: &std::fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    PathBuf::from(format!("/proc/self/fd/{}", opened.as_raw_fd()))
+}
+
+/// At most `most` of the names in folder `opened`.
+fn names_in(opened: &std::fs::File, most: usize) -> Vec<std::ffi::OsString> {
+    let Ok(entries) = std::fs::read_dir(through(opened)) else { return Vec::new() };
+    entries.flatten().take(most).map(|e| e.file_name()).collect()
+}
+
 /// The conversation a sandboxed session holds now, from its transcripts in its own config folder
 /// (`projects`, the per-clone one the jail shows as the CLI's): the most recently written of the
 /// files named `<conversation>.jsonl` in its folders, by name and time alone, never read. At most
-/// so many folders and files looked at, as the session writes them.
+/// so many folders and files looked at, each folder opened without following a link.
 pub fn latest_conversation(projects: &Path) -> Option<String> {
     let mut best: Option<(std::time::SystemTime, String)> = None;
-    let folders = std::fs::read_dir(projects).ok()?;
-    for folder in folders.flatten().take(MOST_COSTS) {
-        if !folder.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let Ok(files) = std::fs::read_dir(folder.path()) else { continue };
-        for file in files.flatten().take(MOST_COSTS * 16) {
-            let name = file.file_name();
+    let top = open_folder(projects)?;
+    for folder in names_in(&top, MOST_FOLDERS * 4).into_iter().take(MOST_FOLDERS) {
+        let Some(opened) = open_folder(&through(&top).join(&folder)) else { continue };
+        let here = through(&opened);
+        for name in names_in(&opened, MOST_TRANSCRIPTS) {
             let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) else { continue };
             // Not followed: a link's own time, and only a regular file counts.
-            let Ok(meta) = file.metadata() else { continue };
+            let Ok(meta) = std::fs::symlink_metadata(here.join(&name)) else { continue };
             if !conversation(id) || !meta.is_file() {
                 continue;
             }
@@ -163,26 +205,32 @@ pub fn latest_conversation(projects: &Path) -> Option<String> {
     best.map(|(_, id)| id)
 }
 
-/// Clears what a start leaves for the TUI to take as its own: its state, background tasks and
-/// costs. The Stop counter stays, as the TUI compares it with what it last saw.
+/// Clears what a start leaves for the TUI to take as its own: everything in the outbox at `dir`
+/// but the Stop counter, which the TUI compares with what it last saw. Before the session starts,
+/// so nothing writes meanwhile, and on a worker, as a session can leave any number of names.
 #[cfg_attr(
     all(not(target_os = "linux"), not(test)),
-    expect(dead_code, reason = "sessions are sandboxed on Linux only")
+    expect(dead_code, reason = "only a sandboxed start clears an outbox, on Linux")
 )]
-pub fn clear_start(dir: &Path) {
-    for name in ["state", "background"] {
-        let _ = std::fs::remove_file(dir.join(name));
+pub fn clear_start(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        if entry.file_name() == "stop" {
+            continue;
+        }
+        // Not followed: a link goes, never what it leads to.
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => std::fs::remove_dir_all(entry.path())?,
+            _ => std::fs::remove_file(entry.path())?,
+        }
     }
-    let _ = std::fs::remove_dir_all(dir.join("cost"));
+    Ok(())
 }
 
 /// Writes `text` to `path` whole: to a name of this process's own beside it, then renamed over
 /// it, so the TUI never reads half of it.
 fn write(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp: PathBuf = path.with_extension(format!("{}.tmp", std::process::id()));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     std::fs::write(&tmp, text)?;
     std::fs::rename(tmp, path)
 }
@@ -217,7 +265,7 @@ pub fn note_cost(dir: &Path, conversation_id: &str, cost: u64) -> std::io::Resul
     if !conversation(conversation_id) {
         return Ok(());
     }
-    write(&dir.join("cost").join(conversation_id), &cost.to_string())
+    write(&dir.join(format!("cost.{conversation_id}")), &cost.to_string())
 }
 
 /// A percentage in whole hundredths, from 0 to 10000.
@@ -232,28 +280,28 @@ fn hundredths(percent: f64) -> u16 {
 
 /// The usage limits `reading` in the outbox at `dir` (`limits`).
 pub fn note_limits(dir: &Path, reading: &crate::limits::Reading) -> std::io::Result<()> {
-    let dir = dir.join("limits");
+    let at = |name: &str| dir.join(format!("limits.{name}"));
     for w in &reading.windows {
         if !WINDOWS.contains(&w.minutes) {
             continue;
         }
         let used = hundredths(w.used);
-        write(&dir.join(format!("{}.used", w.minutes)), &used.to_string())?;
+        write(&at(&format!("{}.used", w.minutes)), &used.to_string())?;
         match w.resets_at.and_then(|r| u64::try_from(r).ok()) {
-            Some(r) => write(&dir.join(format!("{}.resets", w.minutes)), &r.to_string())?,
+            Some(r) => write(&at(&format!("{}.resets", w.minutes)), &r.to_string())?,
             None => {
-                let _ = std::fs::remove_file(dir.join(format!("{}.resets", w.minutes)));
+                let _ = std::fs::remove_file(at(&format!("{}.resets", w.minutes)));
             }
         }
     }
     match reading.api_ms {
-        Some(ms) => write(&dir.join("api_ms"), &ms.to_string())?,
+        Some(ms) => write(&at("api_ms"), &ms.to_string())?,
         None => {
-            let _ = std::fs::remove_file(dir.join("api_ms"));
+            let _ = std::fs::remove_file(at("api_ms"));
         }
     }
     // Last: the TUI reads none of it without the time.
-    write(&dir.join("at"), &reading.at.max(0).to_string())
+    write(&at("at"), &reading.at.max(0).to_string())
 }
 
 #[cfg(test)]
@@ -279,12 +327,26 @@ mod tests {
         publish(&d, &rec, true).unwrap();
         publish(&d, &rec, true).unwrap();
         assert_eq!(read(&d), Said { state: Some("done"), stop: Some(2), background: Some(2) });
-        clear_start(&d);
-        assert_eq!(read(&d), Said { state: None, stop: Some(2), background: None });
         // Nothing of the writes is left beside them.
+        let mut names: Vec<_> =
+            std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["background", "state", "stop"]);
+        // A start clears all but the counter, whatever the session left: a folder, a link and
+        // many names, the link's target untouched.
+        let kept = dir("outbox-publish-elsewhere").join("kept");
+        std::fs::write(&kept, "the user's").unwrap();
+        std::os::unix::fs::symlink(&kept, d.join("cost.x")).unwrap();
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        for i in 0..2000 {
+            std::fs::write(d.join(format!("junk{i}")), "").unwrap();
+        }
+        clear_start(&d).unwrap();
+        assert_eq!(read(&d), Said { state: None, stop: Some(2), background: None });
         let names: Vec<_> =
             std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(names, ["stop"]);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the user's");
     }
 
     /// Whatever the session puts there, the TUI reads a word, a number or nothing.
@@ -342,14 +404,17 @@ mod tests {
         note_cost(&d, one, 1500).unwrap();
         note_cost(&d, two, 20).unwrap();
         note_cost(&d, "../../escape", 9).unwrap();
-        std::fs::write(d.join("cost/not-an-id"), "7").unwrap();
-        std::fs::write(d.join("cost").join(one.to_uppercase()), "7").unwrap();
+        std::fs::write(d.join("cost.not-an-id"), "7").unwrap();
+        std::fs::write(d.join(format!("cost.{}", one.to_uppercase())), "7").unwrap();
         assert_eq!(costs(&d), [(one.to_string(), 1500), (two.to_string(), 20)]);
         assert!(!d.join("escape").exists() && !d.parent().unwrap().join("escape").exists());
+        // A forged amount counts for no more than one reading may.
+        note_cost(&d, two, 9_999_999_999_999_999_999).unwrap();
+        assert_eq!(costs(&d)[1], (two.to_string(), COST_MOST));
         // Many: only so many read.
         for i in 0..200 {
             let id = format!("{i:08x}-0000-4000-8000-000000000000");
-            std::fs::write(d.join("cost").join(id), "1").unwrap();
+            std::fs::write(d.join(format!("cost.{id}")), "1").unwrap();
         }
         assert_eq!(costs(&d).len(), MOST_COSTS);
     }
@@ -367,15 +432,30 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(limits(&d), None, "none noted");
+        let now = reading.at + 60;
+        assert_eq!(limits(&d, now), None, "none noted");
         note_limits(&d, &reading).unwrap();
-        let back = limits(&d).unwrap();
+        let back = limits(&d, now).unwrap();
         assert_eq!((back.at, back.api_ms), (reading.at, reading.api_ms));
         assert_eq!(back.windows, reading.windows);
         assert_eq!(back.cli, crate::store::Cli::Claude.label());
         // A forged use past 100% shows as 100%.
-        std::fs::write(d.join("limits/300.used"), "999999").unwrap();
-        assert_eq!(limits(&d).unwrap().windows[0].used, 100.0);
+        std::fs::write(d.join("limits.300.used"), "999999").unwrap();
+        assert_eq!(limits(&d, now).unwrap().windows[0].used, 100.0);
+        // A reset further out than the window allows isn't a limit's.
+        std::fs::write(d.join("limits.300.resets"), "9000000000000000000").unwrap();
+        assert_eq!(limits(&d, now).unwrap().windows.len(), 1, "the forged window was taken");
+        std::fs::write(d.join("limits.10080.resets"), "9000000000000000000").unwrap();
+        assert_eq!(limits(&d, now), None, "no window that can be a limit");
+        // Nor is a reading dated after now.
+        note_limits(&d, &reading).unwrap();
+        std::fs::write(d.join("limits.300.resets"), "1800003600").unwrap();
+        assert!(limits(&d, now).is_some());
+        assert_eq!(limits(&d, reading.at - 3600), None, "a reading from the future was taken");
+        // Through a link, nothing.
+        std::fs::rename(d.join("limits.at"), d.join("at-real")).unwrap();
+        std::os::unix::fs::symlink(d.join("at-real"), d.join("limits.at")).unwrap();
+        assert_eq!(limits(&d, now), None);
     }
 
     #[test]
@@ -405,13 +485,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(latest_conversation(&d).as_deref(), Some(two));
+        // Nor is a folder that's a link, however new what it leads to.
+        let elsewhere = dir("outbox-transcripts-elsewhere");
+        let three = "c0ffee00-0000-4000-8000-000000000000";
+        std::fs::write(elsewhere.join(format!("{three}.jsonl")), "{}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, d.join("-linked")).unwrap();
+        assert_eq!(latest_conversation(&d).as_deref(), Some(two));
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
         /// Any bytes read as a number are digits that print back as themselves.
         #[test]
-        fn any_bytes_are_a_number_only_when_digits(bytes in prop::collection::vec(any::<u8>(), 0..24)) {
+        fn any_bytes_are_a_number_only_when_digits(
+            bytes in prop::collection::vec(any::<u8>(), 0..24)
+        ) {
             match digits(&bytes) {
                 Some(n) => prop_assert_eq!(n.to_string().into_bytes().len() <= bytes.len(), true),
                 None => prop_assert!(bytes.is_empty() || bytes.len() > 19

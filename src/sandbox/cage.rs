@@ -102,6 +102,9 @@ const SYSTEM_PATH: &str = "/usr/bin:/bin";
 /// The host's proxies, passed on when they hold no credentials.
 const PROXIES: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"];
 
+/// The config folder's entry where IDEs leave their lock files, which a cage never shows.
+const IDE: &str = "ide";
+
 /// A mount of the cage's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mount {
@@ -135,6 +138,11 @@ pub fn config_layout(
         .collect::<io::Result<Vec<OsString>>>()?;
     names.sort();
     let mut out = vec![Mount::Bind { from: cfg.to_path_buf(), to: cfg.to_path_buf() }];
+    // `ide/` hidden even when it isn't there yet (bubblewrap makes it, empty, in the real folder):
+    // an IDE's lock file written there later holds the token to its server on the host.
+    if !names.iter().any(|n| n == IDE) {
+        out.push(Mount::Empty { at: cfg.join(IDE) });
+    }
     for name in names {
         let at = cfg.join(&name);
         let mount = match name.to_str() {
@@ -199,8 +207,9 @@ impl Places {
 /// writable entry (an empty `history.jsonl`), keeping what's in them from the clone's last start;
 /// and writes, afresh, the seeded `.claude.json` (from the user's, at `host_claude_json`, which
 /// may not be there) for the clone at `clone`, and a `.gitconfig` naming the author `name` and
-/// `email`, each left out when empty. Before the cage starts, so a folder that can't be made fails the start. The home's
-/// files are replaced by rename, never written through a link the last session left there.
+/// `email`, each left out when empty. Before the cage starts, so a folder that can't be made fails
+/// the start. The home's files are replaced by rename, never written through a link the last
+/// session left there.
 pub fn prepare(
     places: &Places,
     clone: &Path,
@@ -296,6 +305,8 @@ fn seeded_claude_json(host: Option<&str>, clone: &Path) -> Result<String, String
         ACCOUNT_KEYS.iter().filter_map(|k| Some((k.to_string(), host.get(*k)?.clone()))).collect();
     out.insert("hasCompletedOnboarding".into(), Value::Bool(true));
     out.insert("autoUpdates".into(), Value::Bool(false));
+    out.insert("autoConnectIde".into(), Value::Bool(false));
+    out.insert("autoInstallIdeExtension".into(), Value::Bool(false));
     let clone = clone.to_str().ok_or("the clone's folder isn't UTF-8")?;
     out.insert(
         "projects".into(),
@@ -399,6 +410,50 @@ impl Look {
 pub fn toolchains(home: &Path) -> Vec<PathBuf> {
     let in_home = HOME_TOOLCHAINS.iter().map(|t| home.join(t));
     in_home.chain(TOOLCHAINS.iter().map(PathBuf::from)).collect()
+}
+
+/// Every path the cage mounts something at, as `build` gives them to bubblewrap: the shown
+/// folders, the config folder and its entries, the clone's own folders, the clone, the programs
+/// and the home's files.
+pub fn destinations(i: &CageInputs) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = i.look.shown.clone();
+    out.push(i.cfg.clone());
+    out.extend(i.config.iter().map(|m| match m {
+        Mount::Bind { to, .. } | Mount::ReadOnly { to, .. } => to.clone(),
+        Mount::Empty { at } => at.clone(),
+    }));
+    out.extend([i.places.outbox(), i.places.cache(), i.clone.clone()]);
+    out.extend(i.programs.iter().cloned());
+    out.extend([i.home.join(".gitconfig"), i.home.join(CLAUDE_JSON)]);
+    out
+}
+
+/// Takes away each link on the way to a mount's destination under the home `home`, in the clone's
+/// own home `own_home`, which is shown at `home` and which the last session could write: bubblewrap
+/// makes a missing destination where the path leads, and a link there, aimed through its old root,
+/// would have it make folders on the host. Each link goes, never what it leads to; bubblewrap then
+/// makes the folders afresh in the clone's home. Before the cage starts, while no session of the
+/// clone's runs.
+pub fn unlink_on_the_way(home: &Path, own_home: &Path, dests: &[PathBuf]) -> Result<(), String> {
+    for dest in dests {
+        let Ok(rel) = dest.strip_prefix(home) else { continue };
+        let mut at = own_home.to_path_buf();
+        for part in rel.components() {
+            at.push(part);
+            match std::fs::symlink_metadata(&at) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    std::fs::remove_file(&at).map_err(|e| {
+                        format!("couldn't take away a link at {}: {e}", crate::untrusted::path(&at))
+                    })?;
+                    break;
+                }
+                Ok(m) if m.is_dir() => {}
+                // A file, or nothing: bubblewrap makes the rest, or fails the start on a file.
+                _ => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A session's start in its cage: `program` with `args` and only `env`.
@@ -548,6 +603,10 @@ fn environment(i: &CageInputs) -> Result<Vec<(OsString, OsString)>, String> {
         ("PIP_CACHE_DIR".into(), cache.join("pip").into()),
         ("DISABLE_AUTOUPDATER".into(), "1".into()),
         ("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()),
+        // No IDE: its extension's server is on the host, its token in a lock file in `ide/`,
+        // and its tools run code there. Over `autoConnectIde`, which the seeded file sets too.
+        ("CLAUDE_CODE_AUTO_CONNECT_IDE".into(), "false".into()),
+        ("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL".into(), "1".into()),
     ];
     for k in ["USER", "LOGNAME", "COLORTERM", "TZ"] {
         if let Some(v) = host(k) {

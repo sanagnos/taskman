@@ -271,6 +271,9 @@ pub struct App {
     /// Every reading of the accounts' usage limits the poll has read, merged window by window
     /// into one fact per window for each CLI (`poll_status`), which the footer shows.
     pub limits: crate::limits::Facts,
+    /// Each sandboxed session's last reading of the limits, by its clone's record: shown in the
+    /// footer, never gone by, as the session writes them (`usage_line`).
+    pub sandboxed_limits: std::collections::BTreeMap<String, crate::limits::Reading>,
     /// What Claude sessions cost, from every session's record the poll has read and the ledger
     /// saved at earlier runs (`spend::Total`): the footer shows it against a cap, where one is
     /// set and the login reports no limits (`estimate`).
@@ -418,6 +421,11 @@ pub struct App {
     /// Records whose branch a refresh is fetching (`fetch_clone`), by id: one fetch each at a time.
     #[cfg(target_os = "linux")]
     fetching: std::collections::HashSet<String>,
+    /// Records whose session's turn ended while their branch couldn't be fetched (a fetch was
+    /// under way, or the clone wasn't ready), by id: fetched once more when the fetch answers, so
+    /// that turn's commits aren't left for the next one (`App::fetched`).
+    #[cfg(target_os = "linux")]
+    fetch_wanted: std::collections::HashSet<String>,
     /// Each sandboxed project's repository's common folder, resolved, as its clones' creations
     /// found it: a branch is one clone's across the checkouts of one repository. A hint, which
     /// only widens that check: one gone stale refuses a branch it needn't, never takes one.
@@ -536,6 +544,7 @@ impl App {
             toast: None,
             toast_log: Default::default(),
             limits: Default::default(),
+            sandboxed_limits: Default::default(),
             spend: Default::default(),
             cost_seen: false,
             limited: Vec::new(),
@@ -594,6 +603,8 @@ impl App {
             recovering: Default::default(),
             #[cfg(target_os = "linux")]
             fetching: Default::default(),
+            #[cfg(target_os = "linux")]
+            fetch_wanted: Default::default(),
             commons: Default::default(),
             creations: 0,
             #[cfg(target_os = "linux")]
@@ -796,7 +807,16 @@ impl App {
         let estimate = self.estimate(now);
         let limit =
             |cli| self.percent_limit(cli).filter(|_| self.limits.week_held(cli, now).is_some());
-        self.limits.line_with(now, room, selected, estimate.as_ref(), &limit)
+        if self.sandboxed_limits.is_empty() {
+            return self.limits.line_with(now, room, selected, estimate.as_ref(), &limit);
+        }
+        // With what sandboxed sessions said, which only the line shows: the limit's mark and
+        // `App::at_limit` go by `limits` alone.
+        let mut shown = self.limits.clone();
+        for reading in self.sandboxed_limits.values() {
+            shown.fold(reading, now);
+        }
+        shown.line_with(now, room, selected, estimate.as_ref(), &limit)
     }
 
     /// Toasts a failed save, and keeps toasting it until a save works: later toasts would hide a

@@ -598,8 +598,9 @@ pub(crate) mod tests {
                     }
                 }
                 let labels = h.split(['.', ':']);
+                let digits = |n: &str| n.bytes().all(|b| b.is_ascii_digit());
                 let local = |l: &str| {
-                    l.strip_prefix("localhost").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                    l.strip_prefix("localhost").is_some_and(digits)
                         || l == "ip6-localhost"
                         || l == "ip6-loopback"
                 };
