@@ -176,8 +176,9 @@ fn own_folders(repo: &Path) -> io::Result<Found> {
     if let Some(named) = named_in(&dot, "gitdir: ") {
         // Beside the file when relative, as git takes it, and kept as written (a submodule's
         // `../.git/modules/x`, a path through a link): git matches `includeIf "gitdir:"` against
-        // it as well as where it leads, as it does for the user. The guard compares where it
-        // leads (`apart_resolved`).
+        // it as well as where it leads, as it does for the user. The guard compares it both as
+        // written and where it leads, and one written through `..` by the part before its first
+        // `..` and where the whole leads (`apart_resolved`).
         let git_dir = repo.join(named);
         if !git_dir.is_dir() {
             return Err(refusal(&repo, "its .git file names a folder that isn't there; check it"));
@@ -374,15 +375,22 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
 
 /// The guard (`clone::allowed_resolved`) on `folders`, each as given and as resolved: one that
 /// can't be resolved is one git can't open either, but is compared as given all the same. One
-/// written through `..` (a submodule's git folder) is compared where it leads only, as the guard
-/// takes no `..` as written; one that leads nowhere is still given, and refused.
+/// written through `..` (a submodule's git folder), which the guard takes no `..` of as written,
+/// is compared where it leads and by the part before its first `..`, as written: git walks that
+/// part as it's written, so a folder there in a clone, which its session could make a link
+/// between this check and git's, is refused. One that leads nowhere is still given, and refused.
 fn apart_resolved(folders: &[&Path]) -> io::Result<()> {
+    use std::path::Component;
     let real: Vec<PathBuf> = folders.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
-    let through = |p: &&Path| p.components().any(|c| c == std::path::Component::ParentDir);
+    let through = |p: &&Path| p.components().any(|c| c == Component::ParentDir);
     let resolves = |p: &&Path| std::fs::canonicalize(p).is_ok();
+    let before: Vec<PathBuf> = (folders.iter().filter(|p| through(p)))
+        .map(|p| p.components().take_while(|c| *c != Component::ParentDir).collect())
+        .collect();
     let all: Vec<&Path> = (folders.iter().copied())
         .filter(|p| !(through(p) && resolves(p)))
         .chain(real.iter().map(PathBuf::as_path))
+        .chain(before.iter().map(PathBuf::as_path))
         .collect();
     crate::clone::allowed_resolved(&all)
 }
@@ -902,6 +910,31 @@ mod tests {
         (r.path, r.real) = (clone.clone(), clone);
         crate::clone::hand_over(&[r]);
         check();
+        crate::clone::forget_guard();
+    }
+
+    /// A `.git` file whose path goes into a sandboxed session's clone and out again through `..`
+    /// gets no git: git walks the part in the clone as written, which the session could make a
+    /// link between taskman's check and git's open, though the whole leads outside it.
+    #[test]
+    fn a_git_folder_written_through_a_clone_gets_no_git() {
+        let root = scratch("git-through-clone");
+        let script = format!(
+            "mkdir -p clones/c/x && \
+             git init -q -b main --separate-git-dir=\"$PWD/apart.git\" apart && \
+             git -C apart {ID} commit -q --allow-empty -m one && \
+             printf 'gitdir: %s\\n' \"$PWD/clones/c/x/../../../apart.git\" > apart/.git"
+        );
+        sh(&root, &script);
+        let apart = root.join("apart");
+        assert_eq!(out(run(&apart, &BRANCH, LIMIT)), "main", "no clone recorded");
+        let clone = root.join("clones/c");
+        let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        (r.path, r.real) = (clone.clone(), clone);
+        crate::clone::hand_over(&[r]);
+        let e = run(&apart, &BRANCH, LIMIT).unwrap_err();
+        assert!(refused(&e) && e.to_string().contains("own clone"), "{e}");
+        assert!(project_folders(&apart).is_err());
         crate::clone::forget_guard();
     }
 
