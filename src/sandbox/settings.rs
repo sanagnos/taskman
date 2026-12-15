@@ -151,13 +151,15 @@ const ENV_MOVES: [&str; 11] = [
 ///   `sandbox.network.allowManagedDomainsOnly`), and to the WebFetch tool: X must be one of the
 ///   project's Also reachable, without a port, as the rule opens every one. A bare `WebFetch`, or
 ///   one of another form, can't be told not to open every host.
-/// - `Edit` and `Write` rules with a path become folders the sandbox's commands may write
-///   ("Merged with paths from Edit(...) allow permission rules"): one whose fixed part, before
-///   any pattern character, is inside the clone is taken (S1). Only an absolute one (`//path`)
-///   can be told to be: where a relative one, or `/path` (from the settings file's folder), leads
-///   for the sandbox's list isn't documented, so it refuses. Without a path, the file tools may
+/// - `Edit` and `Write` rules with a path become paths the sandbox's commands may write
+///   ("Merged with paths from Edit(...) allow permission rules"): only one naming the clone's
+///   folder as a whole (`//CLONE`, `//CLONE/`, `//CLONE/**`) is taken (S1, `in_clone`). Where a
+///   relative one, or `/path` (from the settings file's folder), leads for the sandbox's list
+///   isn't documented, so it refuses, as does one holding a space or a control character
+///   anywhere, which the CLI may read otherwise than trimmed. Without a path, the file tools may
 ///   write anywhere.
 fn allow_refusal(rule: &str, given: &Given) -> Option<String> {
+    let raw = rule;
     let rule = rule.trim();
     let shown = crate::untrusted::line(rule);
     let (tool, rest) = match rule.find('(') {
@@ -165,8 +167,12 @@ fn allow_refusal(rule: &str, given: &Given) -> Option<String> {
         None => (rule, None),
     };
     let inner = rest.map(|r| r.strip_prefix('(').and_then(|r| r.strip_suffix(')')).map(str::trim));
-    // Told apart whatever their case, should the CLI match names so.
-    let tool = tool.to_ascii_lowercase();
+    // Told apart whatever their case, should the CLI match names so, and whatever unseen
+    // characters are in them, should it drop those.
+    let tool: String = (tool.chars())
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
     let allows = format!("allows {shown} in permissions.allow");
     match tool.as_str() {
         "webfetch" => match inner {
@@ -200,6 +206,15 @@ fn allow_refusal(rule: &str, given: &Given) -> Option<String> {
             "{allows}, which lets the file tools, which run outside the sandbox, change any file \
              without asking"
         )),
+        "edit" | "write" | "multiedit" | "notebookedit"
+            if raw.contains(|c: char| c.is_whitespace() || c.is_control()) =>
+        {
+            Some(format!(
+                "{allows}, which holds a space or another character that isn't seen, so where \
+                 the CLI takes it to lead isn't certain: write it as //CLONE/** with nothing \
+                 around it, or take it out"
+            ))
+        }
         "edit" | "write" | "multiedit" | "notebookedit" => match inner.flatten() {
             Some(p) if in_clone(p, given.clone) == Some(true) => None,
             Some(p) if in_clone(p, given.clone) == Some(false) => Some(format!(
@@ -866,6 +881,13 @@ mod tests {
             (r#"{"permissions":{"allow":["Write(//clone/*/x)"]}}"#, "replace with links"),
             (r#"{"permissions":{"allow":["Edit(//clone/*/[.][.]/x/**)"]}}"#, "replace with links"),
             (r#"{"permissions":{"allow":["Edit(//clone/**/*.rs)"]}}"#, "replace with links"),
+            // Spaces or unseen characters anywhere, which the CLI may not trim as taskman would.
+            (r#"{"permissions":{"allow":["Edit(//clone/** )"]}}"#, "isn't seen"),
+            (r#"{"permissions":{"allow":[" Edit(//clone/**)"]}}"#, "isn't seen"),
+            (r#"{"permissions":{"allow":["Edit(//clone/**)\n"]}}"#, "isn't seen"),
+            (r#"{"permissions":{"allow":["Edit(\u00a0//clone/**)"]}}"#, "isn't seen"),
+            (r#"{"permissions":{"allow":["Write(//clone/**\u0085)"]}}"#, "isn't seen"),
+            (r#"{"permissions":{"allow":["Edit (//clone/**)"]}}"#, "isn't seen"),
             // A WebFetch host the project's Also reachable doesn't give, or gives with a port.
             (
                 r#"{"permissions":{"allow":["WebFetch(domain:example.com)"]}}"#,
@@ -912,8 +934,9 @@ mod tests {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
 
         /// The only Edit or Write rules taken name the clone's folder as a whole (`//clone`,
-        /// `//clone/`, `//clone/**`), whatever segments follow it: `..` and `.` after a glob,
-        /// empty ones, backslashes, brackets, a sibling's name, a deeper folder.
+        /// `//clone/`, `//clone/**`) with nothing around it, whatever segments follow it: `..`
+        /// and `.` after a glob, empty ones, backslashes, brackets, a sibling's name, a deeper
+        /// folder, and spaces or control characters at either end of the rule or of its path.
         #[test]
         fn a_rule_taken_keeps_to_the_clone(
             segments in proptest::collection::vec(
@@ -924,9 +947,19 @@ mod tests {
                 0..6,
             ),
             under in proptest::bool::ANY,
+            tool in proptest::sample::select(vec!["Edit", "Write", "edit", "Ed\u{85}it", "Wr ite"]),
+            ends in proptest::collection::vec(
+                proptest::sample::select(vec!["", "", " ", "\u{a0}", "\n", "\u{85}", "\t", "\0"]),
+                4,
+            ),
         ) {
             let pattern = format!("//{}{}", if under { "clone/" } else { "" }, segments.join("/"));
-            let taken = in_clone(&pattern, &[Path::new("/clone")]) == Some(true);
+            let rule = format!("{}{tool}({}{pattern}{}){}", ends[0], ends[1], ends[2], ends[3]);
+            let given = Given { clone: &[Path::new("/clone")], hosts: &[] };
+            let taken = allow_refusal(&rule, &given).is_none();
+            if taken {
+                proptest::prop_assert_eq!(&rule, &format!("{tool}({pattern})"));
+            }
             let mut normal: Vec<&str> = Vec::new();
             for s in pattern[2..].split('/') {
                 match s {

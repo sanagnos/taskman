@@ -107,6 +107,20 @@ fn each_folder_step_refuses_what_it_cant_tell_or_isnt_so() {
     let mut l = folder_look();
     l.dot_git = false;
     refused(&snapshot(), &l, "isn't a folder");
+    // A clone whose path, as written or where it leads, a rule would read as a pattern.
+    for c in ["*", "?", "[", "]", "{", "}"] {
+        let mut s = snapshot();
+        let r = s.record.as_mut().unwrap();
+        r.path = format!("/work/clones/ENG{c}52").into();
+        s.cwd = r.path.clone();
+        refused(&s, &folder_look(), "read as a pattern");
+        let mut s = snapshot();
+        let r = s.record.as_mut().unwrap();
+        r.real = format!("/work/real{c}/ENG-52").into();
+        let mut l = folder_look();
+        l.resolved = Some(r.real.clone());
+        refused(&s, &l, "read as a pattern");
+    }
     for (found, said) in [
         (Found::Other, "can't tell is its own"),
         (Found::Absent, "is gone"),

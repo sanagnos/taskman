@@ -291,6 +291,16 @@ fn judge_clone(
     dot_git: bool,
 ) -> Result<(), String> {
     let shown = crate::untrusted::path(&record.path);
+    // Its path goes into the sandbox's rules as a pattern (`//CLONE/**`), where these would match
+    // other folders too.
+    let glob = |p: &Path| p.to_string_lossy().contains(['*', '?', '[', ']', '{', '}']);
+    if glob(&record.path) || glob(&record.real) {
+        return Err(format!(
+            "its clone's path, {shown}, holds a character the sandbox's rules read as a pattern \
+             (* ? [ ] {{ }}): move the project to a folder whose path has none, or turn Sandbox \
+             off for this project"
+        ));
+    }
     if resolved != Some(record.real.as_path()) {
         return Err(format!("{shown} leads somewhere other than its clone; move what's there"));
     }
