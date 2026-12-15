@@ -103,6 +103,8 @@ pub struct MachineLook {
     pub settings: Vec<settings::File>,
     pub drop_ins: Result<(), String>,
     pub claude_json: Vec<Result<Option<String>, String>>,
+    /// The git author the user set, name and email, each empty when it isn't set (`author`).
+    pub author: (String, String),
     /// The temporary folders, which hold other sessions' files (`temp::Places::folders`).
     pub temps: Vec<PathBuf>,
     pub seen: Seen,
@@ -143,6 +145,11 @@ pub struct Policy {
     pub hosts: Vec<String>,
     /// The variables its commands don't see (`credentials.envVars`).
     pub held: Vec<String>,
+    /// The plugins the user's settings name, each turned off for it (`enabledPlugins`).
+    pub plugins: Vec<String>,
+    /// What its cage is made from (`cage::build`), its folders made and the machine looked at
+    /// (`ready`), with the CLI's program alone as its command line: the launch adds the rest.
+    pub cage: super::cage::CageInputs,
 }
 
 /// What a preflight found: the session's temporary folder in its root, by name, when it was made
@@ -161,7 +168,61 @@ pub fn check(s: &Snapshot) -> Checked {
         return Checked { temp: None, verdict: Err(why) };
     }
     let look = look_machine(s);
-    Checked { temp: look.temp.clone().ok(), verdict: judge_machine(s, &look) }
+    let verdict = judge_machine(s, &look).and_then(|p| ready(s, &look, p));
+    Checked { temp: look.temp.clone().ok(), verdict }
+}
+
+/// Step 9: makes ready what the cage of `policy` shows, as its verdict stands (`cage::prepare`):
+/// its own folders, its home's files and the config folder's mounts as the folder is now, the
+/// programs it runs and the machine's folders it shows. Last, as it writes; a folder that can't be
+/// made refuses the start.
+pub fn ready(s: &Snapshot, look: &MachineLook, mut policy: Policy) -> Result<Policy, String> {
+    let c = &mut policy.cage;
+    let host_json = s.claude_json.first().ok_or("taskman doesn't know Claude Code's own file")?;
+    let (name, email) = &look.author;
+    super::cage::prepare(&c.places, &c.clone, host_json, name, email)?;
+    c.config = super::cage::config_layout(&c.cfg, &c.places.config(), &c.places.claude_json())
+        .map_err(|e| {
+            format!("couldn't list Claude Code's folder, {}: {e}", crate::untrusted::path(&c.cfg))
+        })?;
+    // The CLI where its link leads, as nothing else of the folder it's found in is shown; a script
+    // (an npm install's) with its package's folder, whose files it loads.
+    let cli = std::fs::canonicalize(&policy.claude).map_err(|e| {
+        format!("couldn't find where {} leads: {e}", crate::untrusted::path(&policy.claude))
+    })?;
+    let script = std::fs::File::open(&cli).and_then(|mut f| {
+        let mut start = [0u8; 2];
+        std::io::Read::read_exact(&mut f, &mut start).map(|()| start == *b"#!")
+    });
+    let shown = match (script, cli.parent()) {
+        (Ok(true), Some(package)) => package.to_path_buf(),
+        _ => cli.clone(),
+    };
+    c.programs = vec![shown, c.taskman.clone()];
+    c.cli = vec![cli.into_os_string()];
+    c.look = super::cage::Look::here(&s.home, &policy.readable);
+    Ok(policy)
+}
+
+/// The git author the user set, as git run outside any repository finds it: name and email,
+/// each empty when it isn't set, can't be read or isn't one line of text.
+fn author(git: &Path, env: &[(OsString, OsString)]) -> (String, String) {
+    let get = |key: &str| {
+        let mut cmd = std::process::Command::new(git);
+        cmd.env_clear().current_dir("/").args(["config", "--get", key]);
+        // Only what says where the user's own configuration is.
+        for name in ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+            if let Some(v) = var(env, name) {
+                cmd.env(name, v);
+            }
+        }
+        let out = crate::proc::run(&mut cmd, GIT_LIMIT).ok().filter(|o| o.status.success());
+        let text = out.and_then(|o| String::from_utf8(o.stdout).ok()).unwrap_or_default();
+        let line = text.strip_suffix('\n').unwrap_or(&text);
+        let fits = line.len() <= 256 && !line.chars().any(char::is_control);
+        if fits { line.to_string() } else { String::new() }
+    };
+    (get("user.name"), get("user.email"))
 }
 
 /// Looks at the record's folder and the repository, for `judge_folder`.
@@ -292,6 +353,7 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
         .and_then(|p| p.ok_or_else(|| "socat isn't installed".to_string()));
     let exe = std::fs::canonicalize(&s.exe).ok();
     let probe = programs.as_ref().is_ok_and(|p| probe(&p.git, &places.state));
+    let author = programs.as_ref().map(|p| author(&p.git, &s.env)).unwrap_or_default();
     // Each policy folder the CLI may read, with its drop-ins: Err when one can't be listed.
     let policies: Result<Vec<(PathBuf, Vec<PathBuf>)>, String> = settings::policy_folders(&s.env)
         .and_then(|folders| {
@@ -335,6 +397,7 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
         settings: files,
         drop_ins: policies.map(|_| ()),
         claude_json,
+        author,
         temps,
         seen: Seen::look(paths.iter().map(PathBuf::as_path)),
     }
@@ -496,6 +559,7 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         .map(|h| super::host(h).map_err(|e| format!("Also reachable: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
     let held = held(&s.accounts, &s.env, &look.settings);
+    let plugins = settings::plugins(&look.settings);
     // 8. What its hooks are told, on their command line, comes from these.
     let shared = temp::shared(&s.write.places().env, uid(), &s.write.places().parent);
     // The settings name these as they are: one they can't hold would be left out, and the
@@ -506,6 +570,26 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         }
     }
     let hidden = hidden(s, look, record, &temp_root, &drives, &reads)?;
+    let exe = look.exe.clone().ok_or("taskman couldn't find its own program")?;
+    let base: Vec<(OsString, OsString)> = (s.env.iter())
+        .filter(|(k, _)| !k.as_encoded_bytes().starts_with(b"TASKMAN_"))
+        .cloned()
+        .collect();
+    let cage = super::cage::CageInputs {
+        taskman: exe,
+        bwrap: programs.bwrap.clone(),
+        home: s.home.clone(),
+        places: super::cage::Places {
+            root: crate::clone::own_folder(&s.write.places().state, &record.id),
+        },
+        cfg: s.claude_home.clone(),
+        config: Vec::new(),
+        clone: record.path.clone(),
+        programs: Vec::new(),
+        cli: Vec::new(),
+        look: super::cage::Look::default(),
+        env: base.clone(),
+    };
     Ok(Policy {
         folder: record.path.clone(),
         real: record.real.clone(),
@@ -519,14 +603,13 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         claude,
         programs,
         socat,
-        base: (s.env.iter())
-            .filter(|(k, _)| !k.as_encoded_bytes().starts_with(b"TASKMAN_"))
-            .cloned()
-            .collect(),
+        base,
         env: changes,
         readable: reads,
         hosts,
         held,
+        plugins,
+        cage,
     })
 }
 

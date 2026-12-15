@@ -619,8 +619,10 @@ fn a_preflight_that_passes_starts_the_session_with_its_claim() {
     let here = crate::store::scratch::dir();
     let pass = move || {
         let mut p = crate::sandbox::launch::tests::policy();
-        p.claude = "/bin/true".into();
+        // What starts is taskman's launcher (`sandbox-exec`), which runs the cage.
+        p.cage.taskman = "/bin/true".into();
         p.folder = here.clone();
+        p.cage.clone = here.clone();
         Ok(p)
     };
     let (mut app, i, _, made) = preflown_app(pass);
@@ -659,8 +661,10 @@ fn a_clone_gone_just_before_the_spawn_refuses_the_start() {
     let gone = crate::store::scratch::dir().join("gone-before-spawn");
     let pass = move || {
         let mut p = crate::sandbox::launch::tests::policy();
-        p.claude = "/bin/true".into();
+        // What starts is taskman's launcher (`sandbox-exec`), which runs the cage.
+        p.cage.taskman = "/bin/true".into();
         p.folder = gone.clone();
+        p.cage.clone = gone.clone();
         Ok(p)
     };
     let (mut app, i, _, _) = preflown_app(pass);

@@ -51,7 +51,7 @@ pub struct Launch {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(&'static str, OsString)>,
-    /// A sandboxed session's whole environment, which replaces the TUI's (`sandbox::launch::env`).
+    /// A sandboxed session's whole environment, which replaces the TUI's (`sandbox::cage::build`).
     pub whole: Option<Vec<(OsString, OsString)>>,
 }
 
@@ -627,7 +627,7 @@ impl App {
                 t.key
             );
             brief += &crate::sandbox::launch::brief(policy);
-            let outbox = crate::clone::outbox(&store::state_dir(), &policy.record);
+            let outbox = policy.cage.places.outbox();
             // The hook's own record, in its outbox, as nothing else of taskman's is in its jail.
             let status = outbox.join(hook::OUTBOX_RECORD);
             let told = hook::Session {
@@ -639,15 +639,29 @@ impl App {
                 launch: start,
                 cli: t.cli,
             };
-            let guarded = hook::Guarded::current();
-            let settings =
-                hook::sandboxed_settings_json(&self.exe, &outbox, &guarded, &told, policy)?;
+            // Its hooks and status line run the taskman its cage shows.
+            let exe = &policy.cage.taskman;
+            let settings = hook::sandboxed_settings_json(exe, &outbox, &told, policy)?;
             let mut args = crate::sandbox::launch::flags();
             args.extend(t.cli.args(session, &brief, resume, &[settings]));
-            let whole = Some(crate::sandbox::launch::env(policy));
-            // The CLI the preflight found and read the version of.
-            let program = policy.claude.to_string_lossy().into_owned();
-            Ok(Launch { program, args, cwd: policy.folder.clone(), env: Vec::new(), whole })
+            let mut inputs = policy.cage.clone();
+            inputs.cli.extend(args.into_iter().map(OsString::from));
+            let cage = crate::sandbox::cage::build(&inputs)?;
+            let text = |o: OsString| {
+                o.into_string().map_err(|o| {
+                    format!(
+                        "{} isn't text, which taskman can't start a session with",
+                        crate::untrusted::path(Path::new(&o))
+                    )
+                })
+            };
+            Ok(Launch {
+                program: text(cage.program.into_os_string())?,
+                args: cage.args.into_iter().map(text).collect::<Result<_, _>>()?,
+                cwd: policy.folder.clone(),
+                env: Vec::new(),
+                whole: Some(cage.env),
+            })
         }
     }
 
@@ -901,10 +915,12 @@ mod tests {
         assert_eq!(cmd.get_env("GH_TOKEN").and_then(|v| v.to_str()), Some("gho_mock_work_token"));
     }
 
-    /// A sandboxed session starts from its policy alone: the CLI the preflight found, only the
-    /// user's settings, the sandbox's settings with every pin, hooks told everything on their
-    /// command line and failing as plain errors, no taskman command allowed, nothing of taskman's
-    /// or gh's in its environment, and the environment the preflight filtered.
+    /// A sandboxed session starts from its policy alone, in its cage: taskman's launcher starting
+    /// bubblewrap, its argv and environment the cage builder's for the same inputs (`cage::build`),
+    /// and in it the CLI the preflight found with only the user's settings, no MCP server, the
+    /// sandbox's settings with every pin, hooks told their outbox on their command line and
+    /// failing as plain errors, no taskman command allowed and nothing of taskman's or gh's in its
+    /// environment.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_sandboxed_launch_is_built_from_its_policy_alone() {
@@ -916,40 +932,51 @@ mod tests {
         let cmd = app.build_command(&t, "ENG-52", "1-1", None, Given::Sandbox(&policy)).unwrap();
         let argv: Vec<String> =
             cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(argv[0], "/usr/bin/claude");
-        let after = |flag: &str| argv[argv.iter().position(|a| a == flag).unwrap() + 1].clone();
+        assert_eq!(argv[..4], ["/usr/bin/taskman", "sandbox-exec", "--", "/usr/bin/bwrap"]);
+        // The CLI, at the end, after bubblewrap's own arguments.
+        let at = argv.iter().rposition(|a| a == "/usr/bin/claude").unwrap();
+        assert_eq!(argv[at - 1], "--");
+        let cli = &argv[at + 1..];
+        let mut inputs = policy.cage.clone();
+        inputs.cli.extend(cli.iter().map(OsString::from));
+        let cage = crate::sandbox::cage::build(&inputs).unwrap();
+        assert_eq!(cage.program.to_str(), Some(argv[0].as_str()));
+        assert_eq!(cage.args, argv[1..].iter().map(OsString::from).collect::<Vec<_>>());
+        // Its environment is the cage's, the terminal's type as every session's.
+        let mut want: Vec<(String, String)> = (cage.env.iter())
+            .filter(|(k, _)| k != "TERM")
+            .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
+            .chain([("TERM".into(), "xterm-256color".into())])
+            .collect();
+        want.sort();
+        let mut got: Vec<(String, String)> =
+            cmd.iter_full_env_as_str().map(|(k, v)| (k.into(), v.into())).collect();
+        got.sort();
+        assert_eq!(got, want);
+        let after = |flag: &str| cli[cli.iter().position(|a| a == flag).unwrap() + 1].clone();
         assert_eq!(after("--setting-sources"), "user");
         assert!(after("--tools").split(',').any(|t| t == "Bash"));
+        assert_eq!(after("--mcp-config"), r#"{"mcpServers":{}}"#);
+        assert!(cli.iter().any(|a| a == "--strict-mcp-config"));
         let settings: Value = serde_json::from_str(&after("--settings")).unwrap();
         for (path, value) in crate::sandbox::settings::PINNED {
             assert_eq!(path.iter().fold(&settings, |v, k| &v[*k]), &json!(value), "{path:?}");
         }
         let hook = settings["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
-        // Told its outbox, the one folder of taskman's in its jail.
-        let outbox = crate::clone::outbox(&crate::store::state_dir(), &policy.record);
-        let (exe, outbox) = (hook::shell_quote(&app.exe), hook::shell_quote(&outbox));
+        // Told its outbox, the one folder of taskman's in its cage, and run as the cage's taskman.
+        let outbox = hook::shell_quote(&policy.cage.places.outbox());
+        let exe = hook::shell_quote(&policy.cage.taskman);
         let start = format!("{exe} sandbox-hook {outbox} done ");
         assert!(hook.starts_with(&start) && hook.ends_with(" || exit 1"), "{hook}");
         assert!(hook.contains(" --cwd '/work/clones/ENG-52' --repo "), "{hook}");
         assert!(settings["permissions"]["allow"].is_null(), "{settings}");
-        // Only git's status kept out, over any settings' `env` that says otherwise.
         assert_eq!(settings["env"], json!({ "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1" }));
         let line = settings["statusLine"]["command"].as_str().unwrap();
         assert!(line.contains(&format!(" statusline --outbox {outbox} ")), "{line}");
         assert!(!line.contains("--user") && !line.contains("--status"), "{line}");
-        let env = |k: &str| cmd.get_env(k).map(|v| v.to_string_lossy().into_owned());
-        assert_eq!(env("PATH").as_deref(), Some("/usr/bin"));
-        assert_eq!(env("GIT_CONFIG_PARAMETERS"), None);
-        // The judged environment, changed, and nothing of this process's own.
-        let mut names: Vec<_> = cmd.iter_full_env_as_str().map(|(k, _)| k).collect();
-        names.sort_unstable();
-        let whole = ["CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "CLAUDE_CODE_TMPDIR", "HOME", "PATH"];
-        assert_eq!(names, [&whole[..], &["TERM", "TMPDIR"]].concat());
         // Nothing of taskman's own: its commands aren't available to the session.
         let l = app.launch(&t, "ENG-52", "1-1", None, Given::Sandbox(&policy)).unwrap();
         assert!(l.env.is_empty(), "{:?}", l.env);
-        let tmp = "/tmp/taskman-1000-0123456789abcdef/fedcba9876543210";
-        assert_eq!(env("TMPDIR").as_deref(), Some(tmp));
         assert_eq!(
             cmd.get_cwd().map(|c| c.to_string_lossy().into_owned()).as_deref(),
             Some("/work/clones/ENG-52")

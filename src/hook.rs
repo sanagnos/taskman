@@ -68,7 +68,7 @@ impl Guarded {
 /// the system resolves it when that differs: a deny rule matches either the path a tool is given or
 /// the file it resolves to, so a path through a link (macOS's `/var`, a linked home) needs both
 /// forms to cover a tool given the other. A file not made yet resolves through its folder.
-fn forms(p: &Path) -> Vec<PathBuf> {
+pub(crate) fn forms(p: &Path) -> Vec<PathBuf> {
     let Ok(abs) = std::path::absolute(p) else { return vec![] };
     let real = std::fs::canonicalize(&abs).ok().or_else(|| {
         let real = std::fs::canonicalize(abs.parent()?).ok()?;
@@ -88,7 +88,7 @@ fn forms(p: &Path) -> Vec<PathBuf> {
 /// (checked with Claude Code 2.1.330). A path with a control character gets no rule, as one that
 /// isn't UTF-8: gitignore reads a pattern per line, so a line break would leave a second pattern,
 /// relative and matching at any depth.
-fn pattern(p: &Path, folder: bool) -> Option<String> {
+pub(crate) fn pattern(p: &Path, folder: bool) -> Option<String> {
     let s = p.to_str().filter(|s| s.starts_with('/') && !s.chars().any(char::is_control))?;
     let mut glob = String::from("/");
     for c in s.chars() {
@@ -254,7 +254,6 @@ fn hooks(command: impl Fn(&str) -> String) -> Value {
 pub fn sandboxed_settings_json(
     exe: &Path,
     outbox: &Path,
-    guarded: &Guarded,
     session: &Session,
     policy: &crate::sandbox::Policy,
 ) -> Result<String, String> {
@@ -275,7 +274,6 @@ pub fn sandboxed_settings_json(
     let line = Line::sandboxed(outbox, session.launch).command(exe).ok_or_else(|| odd(exe))?;
     let mut settings = json!({
         "hooks": hooks(|word| format!("{program} sandbox-hook {outbox_word} {word}{told} || exit 1")),
-        "permissions": { "deny": guarded.deny_rules() },
         "statusLine": { "type": "command", "command": line, "refreshInterval": statusline::EVERY_SECS },
     });
     crate::sandbox::launch::apply(&mut settings, policy)?;
@@ -1114,7 +1112,7 @@ mod tests {
             .unwrap();
         let policy = crate::sandbox::launch::tests::policy();
         let session = eng_52(Cli::Claude);
-        let json = sandboxed_settings_json(&exe, &dir, &Guarded::current(), &session, &policy);
+        let json = sandboxed_settings_json(&exe, &dir, &session, &policy);
         let v: Value = serde_json::from_str(&json.unwrap()).unwrap();
         let run = |command: &str| -> Vec<String> {
             let out = std::process::Command::new("/bin/sh").args(["-c", command]).output();
@@ -1167,7 +1165,7 @@ mod tests {
             .unwrap();
         let policy = crate::sandbox::launch::tests::policy();
         let session = eng_52(Cli::Claude);
-        let json = sandboxed_settings_json(&exe, &dir, &Guarded::current(), &session, &policy);
+        let json = sandboxed_settings_json(&exe, &dir, &session, &policy);
         let v: Value = serde_json::from_str(&json.unwrap()).unwrap();
         for event in ["SessionStart", "PreToolUse", "UserPromptSubmit", "Stop"] {
             let command = v["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
@@ -1177,14 +1175,14 @@ mod tests {
         // Nor does it start without what its command line must say.
         use std::os::unix::ffi::OsStrExt;
         let odd = Path::new(std::ffi::OsStr::from_bytes(b"/state/\xff"));
-        let unsaid = sandboxed_settings_json(&exe, odd, &Guarded::current(), &session, &policy);
+        let unsaid = sandboxed_settings_json(&exe, odd, &session, &policy);
         assert!(unsaid.unwrap_err().contains("isn't text"), "a state folder that isn't text");
-        let unsaid = sandboxed_settings_json(odd, &dir, &Guarded::current(), &session, &policy);
+        let unsaid = sandboxed_settings_json(odd, &dir, &session, &policy);
         assert!(unsaid.unwrap_err().contains("isn't text"), "a taskman that isn't text");
         // Nor with a path its sandbox's settings can't name.
         let mut odd = policy.clone();
-        odd.hidden.push("/srv/a*".into());
-        let unsaid = sandboxed_settings_json(&exe, &dir, &Guarded::current(), &session, &odd);
+        odd.cage.cfg = "/srv/a*".into();
+        let unsaid = sandboxed_settings_json(&exe, &dir, &session, &odd);
         assert!(unsaid.unwrap_err().contains("can't hold"));
     }
 

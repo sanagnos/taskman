@@ -54,6 +54,7 @@ fn machine_look() -> MachineLook {
         settings: Vec::new(),
         drop_ins: Ok(()),
         claude_json: vec![Ok(None)],
+        author: ("Eng".into(), "eng@example.com".into()),
         temps: vec!["/tmp/taskman-1000-0123456789abcdef".into(), "/tmp/claude-1000".into()],
         seen: Seen::from([
             there("/usr/bin"),
@@ -151,6 +152,75 @@ fn a_machine_that_holds_the_session_in_gives_its_policy() {
     assert_eq!(p.claude, PathBuf::from("/usr/bin/claude"), "not the CLI the version came from");
     assert_eq!(p.real, PathBuf::from("/work/clones/ENG-52"));
     assert_eq!(p.hidden, [PathBuf::from("/home/tester")]);
+    // Its cage, from the same: made ready later (`ready`), on what the CLI reads.
+    let c = &p.cage;
+    assert_eq!(
+        (c.taskman.to_str(), c.bwrap.to_str()),
+        (Some("/usr/bin/taskman"), Some("/usr/bin/bwrap"))
+    );
+    assert_eq!(
+        (c.home.to_str(), c.cfg.to_str()),
+        (Some("/home/tester"), Some("/home/tester/.claude"))
+    );
+    assert_eq!(c.clone, p.folder);
+    let own = crate::clone::own_folder(&s.write.places().state, "0123456789abcdef");
+    assert_eq!(c.places.root, own);
+    assert_eq!(c.env, p.base);
+    assert!(c.cli.is_empty() && c.programs.is_empty() && c.config.is_empty());
+}
+
+/// The last step makes the cage ready on the machine: the clone's own folders and home files,
+/// git's author as the user set it, the config folder's mounts as it is now, and the CLI where
+/// its link leads, a script with its package's folder, which it loads files from.
+#[test]
+fn the_cage_is_made_ready_for_the_cli_found() {
+    use crate::sandbox::cage::Mount;
+    let root = crate::store::scratch::dir().join("ready-cage");
+    let cfg = root.join("home/.claude");
+    std::fs::create_dir_all(cfg.join("agents")).unwrap();
+    std::fs::write(cfg.join("settings.json"), "{}").unwrap();
+    std::fs::create_dir_all(root.join("clone")).unwrap();
+    // An npm install's CLI: a script in its package, linked from a bin folder.
+    let package = root.join("lib/node_modules/claude-code");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::os::unix::fs::symlink(package.join("cli.js"), root.join("bin/claude")).unwrap();
+    let mut s = snapshot();
+    (s.home, s.claude_home) = (root.join("home"), cfg.clone());
+    s.claude_json = vec![root.join("home/.claude.json")];
+    let mut p = crate::sandbox::launch::tests::policy();
+    p.claude = root.join("bin/claude");
+    p.readable = Vec::new();
+    p.cage.places.root = root.join("own");
+    (p.cage.home, p.cage.cfg, p.cage.clone) = (root.join("home"), cfg.clone(), root.join("clone"));
+    let look = machine_look();
+    let p = ready(&s, &look, p).unwrap();
+    let c = &p.cage;
+    let real = |path: PathBuf| std::fs::canonicalize(path).unwrap();
+    assert_eq!(c.cli, [real(package.join("cli.js")).into_os_string()]);
+    assert_eq!(c.programs, [real(package.clone()), PathBuf::from("/usr/bin/taskman")]);
+    let git = std::fs::read_to_string(c.places.gitconfig()).unwrap();
+    assert_eq!(git, "[user]\n\tname = \"Eng\"\n\temail = \"eng@example.com\"\n");
+    assert!(c.places.outbox().is_dir() && c.places.cache().is_dir());
+    assert!(
+        c.config.contains(&Mount::ReadOnly { from: cfg.join("agents"), to: cfg.join("agents") })
+    );
+    assert!(c.config.contains(&Mount::ReadOnly {
+        from: cfg.join("settings.json"),
+        to: cfg.join("settings.json")
+    }));
+    // A program of its own is shown as it is, where its link leads.
+    let binary = root.join("bin/claude-native");
+    std::fs::write(&binary, b"\x7fELF").unwrap();
+    let mut q = p.clone();
+    q.claude = binary.clone();
+    let q = ready(&s, &look, q).unwrap();
+    assert_eq!(q.cage.programs[0], real(binary));
+    // A config folder that isn't there refuses the start.
+    let mut q = p.clone();
+    q.cage.cfg = root.join("none");
+    assert!(ready(&s, &look, q).unwrap_err().contains("couldn't list"));
 }
 
 /// What's hidden from a session: the home as written and as it resolves, the Windows drives, and

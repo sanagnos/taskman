@@ -32,7 +32,7 @@ pub const DESKTOP_MANAGED: &str = "/etc/claude-desktop/managed-settings.json";
 /// path and value. The user's own settings can't change them, as `--settings` wins over theirs;
 /// managed settings win over `--settings`, so a managed file that sets one otherwise refuses the
 /// start. Every other key under `sandbox` refuses it in either (`SANDBOX_NARROWING`).
-pub const PINNED: [(&[&str], bool); 13] = [
+pub const PINNED: [(&[&str], bool); 14] = [
     (&["sandbox", "enabled"], true),
     // The CLI refuses to start rather than run its commands unsandboxed.
     (&["sandbox", "failIfUnavailable"], true),
@@ -63,6 +63,9 @@ pub const PINNED: [(&[&str], bool); 13] = [
     // user hasn't trusted, a `true` in any file it honours is enough (settings-reference,
     // `enableAllProjectMcpServers`), so a `true` in theirs refuses the start (`widening`).
     (&["enableAllProjectMcpServers"], false),
+    // claude.ai's connectors, MCP servers of the account's that would run in the session; the
+    // environment turns them off too (`cage`).
+    (&["disableClaudeAiConnectors"], true),
 ];
 
 /// Pins a user's own file may not set the other way either: the CLI says it honours this one from
@@ -391,7 +394,9 @@ pub fn refusal(files: &[File], seen: &Seen, writable: &Writable) -> Option<Strin
                 ));
             }
         };
-        let why = widening(&v, f.managed).or_else(|| env_refusal(&v, seen, writable))?;
+        let why = (widening(&v, f.managed))
+            .or_else(|| plugin_refusal(&v, f.managed))
+            .or_else(|| env_refusal(&v, seen, writable))?;
         Some(if f.managed {
             format!(
                 "{shown} {why}. It's managed settings, so sandboxed sessions can't start while \
@@ -566,6 +571,37 @@ fn env_refusal(v: &Value, seen: &Seen, writable: &Writable) -> Option<String> {
     None
 }
 
+/// The plugins the user's own files name in `enabledPlugins`, on or off: a sandboxed session's
+/// `--settings` turns each off, as its servers and hooks would run in the session. Managed files'
+/// win over `--settings`, so one that turns a plugin on refuses the start (`plugin_refusal`).
+pub fn plugins(files: &[File]) -> Vec<String> {
+    let mut names: Vec<String> = (files.iter().filter(|f| !f.managed))
+        .filter_map(|f| parsed(f).ok().flatten())
+        .flat_map(|v| {
+            v["enabledPlugins"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, _)| k.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Why managed settings `v` can't be held to no plugins: they turn one on, over `--settings`.
+fn plugin_refusal(v: &Value, managed: bool) -> Option<String> {
+    let on = v["enabledPlugins"].as_object()?.iter().find(|(_, on)| set(on))?;
+    managed.then(|| {
+        format!(
+            "turns on plugin {}, whose servers and hooks would run in a sandboxed session",
+            crate::untrusted::line(on.0)
+        )
+    })
+}
+
 /// The names file `f`'s `env` block sets, if it reads.
 pub fn env_names(f: &File) -> Vec<String> {
     let v = parsed(f).ok().flatten();
@@ -604,6 +640,25 @@ mod tests {
         ]);
         let w = vec![PathBuf::from("/clone")];
         refusal(&[file(text, managed)], &seen, &Writable(&w))
+    }
+
+    /// Every plugin the user's files name is turned off for a sandboxed session; managed files'
+    /// win over that, so one that turns a plugin on refuses the start, and one that turns it off
+    /// doesn't.
+    #[test]
+    fn plugins_are_turned_off_or_refuse_the_start() {
+        let user = r#"{"enabledPlugins":{"lint@acme":true,"docs@acme":false}}"#;
+        let other = file(r#"{"enabledPlugins":{"lint@acme":true,"x@y":true}}"#, false);
+        let managed = file(r#"{"enabledPlugins":{"held@acme":true}}"#, true);
+        assert_eq!(
+            plugins(&[file(user, false), other, managed]),
+            ["docs@acme", "lint@acme", "x@y"]
+        );
+        assert_eq!(refused(user, false), None);
+        let why = refused(r#"{"enabledPlugins":{"held@acme":true}}"#, true).unwrap();
+        assert!(why.contains("plugin held@acme") && why.contains("managed"), "{why}");
+        assert_eq!(refused(r#"{"enabledPlugins":{"held@acme":false}}"#, true), None);
+        assert!(plugins(&[file("not json", false)]).is_empty());
     }
 
     #[test]

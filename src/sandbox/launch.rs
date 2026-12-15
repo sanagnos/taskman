@@ -5,7 +5,6 @@
 use super::preflight::Policy;
 use super::settings::PINNED;
 use serde_json::{Value, json};
-use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// The built-in tools a sandboxed session has (`--tools`): the file tools, the shell, search,
@@ -80,21 +79,43 @@ fn paths<'a>(ps: impl IntoIterator<Item = &'a PathBuf>) -> Result<Vec<&'a str>, 
     Ok(out)
 }
 
-/// Adds to a sandboxed session's `--settings` what holds it in: every pinned value (`PINNED`),
-/// what its commands may and may not read, the hosts they may reach and the variables they don't
-/// see, and the permissions that hold its file tools to its clone.
+/// What a sandboxed session's commands and file tools don't read in its cage, though the CLI does:
+/// Claude Code's folder (the login, and the clone's own entries), its seeded `.claude.json` and
+/// the outbox its hooks write. Each as given and resolved (`hook::forms`), as a rule matches
+/// either.
+fn kept_from_tools(p: &Policy) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let c = &p.cage;
+    let roots = [c.cfg.clone(), c.places.outbox()];
+    let folders = roots.iter().flat_map(|f| crate::hook::forms(f)).collect();
+    (folders, crate::hook::forms(&c.home.join(".claude.json")))
+}
+
+/// Adds to a sandboxed session's `--settings` what holds it in, inside its cage: every pinned
+/// value (`PINNED`); what its commands don't read and the only folders they write (its clone, its
+/// caches and its `/tmp`), the hosts they may reach and the variables they don't see; the
+/// permissions that keep its file tools off what the CLI keeps (`kept_from_tools`), with
+/// `Read` and `Edit` rules alone, as an `Edit` rule covers every tool that writes files; no mode
+/// that bypasses them; and every plugin the user's settings name turned off.
 pub fn apply(settings: &mut Value, p: &Policy) -> Result<(), String> {
     for (path, value) in PINNED {
         set(settings, path, json!(value));
     }
-    // Hidden: the project's checkout, the temporary folders other Claude sessions share, the home
-    // folder, the drives and the user's sockets. Opened inside those: its clone and what the
-    // project lists as Also readable.
-    let hidden = paths(p.checkout.iter().chain(&p.shared).chain(&p.hidden))?;
+    let (folders, files) = kept_from_tools(p);
+    let hidden = paths(folders.iter().chain(&files))?;
     set(settings, &["sandbox", "filesystem", "denyRead"], json!(hidden));
-    let opened = paths([&p.folder, &p.real].into_iter().chain(&p.readable))?;
-    set(settings, &["sandbox", "filesystem", "allowRead"], json!(opened));
+    let (cache, tmp) = (p.cage.places.cache(), PathBuf::from("/tmp"));
+    let written = paths([&p.folder, &cache, &tmp])?;
+    set(settings, &["sandbox", "filesystem", "allowWrite"], json!(written));
     set(settings, &["sandbox", "network", "allowedDomains"], json!(p.hosts));
+    let folders = folders.iter().filter_map(|f| crate::hook::pattern(f, true));
+    let files = files.iter().filter_map(|f| crate::hook::pattern(f, false));
+    let deny: Vec<String> =
+        (folders.chain(files)).flat_map(|r| [format!("Read({r})"), format!("Edit({r})")]).collect();
+    set(settings, &["permissions", "deny"], json!(deny));
+    set(settings, &["permissions", "disableBypassPermissionsMode"], json!("disable"));
+    let off: serde_json::Map<String, Value> =
+        p.plugins.iter().map(|name| (name.clone(), json!(false))).collect();
+    set(settings, &["enabledPlugins"], Value::Object(off));
     let held: Vec<Value> =
         p.held.iter().map(|name| json!({ "name": name, "mode": "deny" })).collect();
     set(settings, &["sandbox", "credentials", "envVars"], json!(held));
@@ -109,29 +130,12 @@ pub fn apply(settings: &mut Value, p: &Policy) -> Result<(), String> {
 /// settings, never the clone's (its hooks, MCP servers, skills and subagents would run outside the
 /// sandbox, from files the session writes), and the built-in tools it keeps.
 pub fn flags() -> Vec<String> {
-    vec!["--setting-sources".into(), "user".into(), "--tools".into(), TOOLS.join(",")]
-}
-
-/// What a sandboxed session's environment changes from the TUI's, each set or, with None, taken
-/// out: the preflight's (the filtered paths, git's pins), its own temporary folder, and no `git
-/// status` in its context.
-pub fn env(p: &Policy) -> Vec<(OsString, OsString)> {
-    let tmp = p.temp_root.join(&p.temp).into_os_string();
-    let mut changes = p.env.clone();
-    changes.retain(|(k, _)| k != "TMPDIR" && k != "CLAUDE_CODE_TMPDIR");
-    changes.push(("TMPDIR".into(), Some(tmp.clone())));
-    changes.push(("CLAUDE_CODE_TMPDIR".into(), Some(tmp)));
-    changes.push((NO_GIT_STATUS.0.into(), Some(NO_GIT_STATUS.1.into())));
-    // The folder the TUI was in, which may be the project's hidden checkout, is no one's business.
-    let mut out = p.base.clone();
-    out.retain(|(k, _)| k != "PWD" && k != "OLDPWD");
-    for (name, value) in changes {
-        out.retain(|(k, _)| *k != name);
-        if let Some(value) = value {
-            out.push((name, value));
-        }
-    }
-    out
+    let mut flags = vec!["--setting-sources".into(), "user".into(), "--tools".into()];
+    flags.push(TOOLS.join(","));
+    // No MCP server but the ones given, and none is: not the clone's `.mcp.json`.
+    flags.extend(["--strict-mcp-config".into(), "--mcp-config".into()]);
+    flags.push(r#"{"mcpServers":{}}"#.into());
+    flags
 }
 
 /// What a sandboxed session's brief says of it, so it doesn't look for what isn't there or take a
@@ -188,6 +192,29 @@ pub(crate) mod tests {
             readable: vec!["/home/tester/notes".into()],
             hosts: vec!["registry.example.com".into()],
             held: vec!["ACME_TOKEN".into()],
+            plugins: vec!["lint@acme".into()],
+            cage: crate::sandbox::cage::CageInputs {
+                taskman: "/usr/bin/taskman".into(),
+                bwrap: "/usr/bin/bwrap".into(),
+                home: "/home/tester".into(),
+                places: crate::sandbox::cage::Places {
+                    root: "/state/taskman/clones/0123456789abcdef0123456789abcdef".into(),
+                },
+                cfg: "/home/tester/.claude".into(),
+                config: vec![crate::sandbox::cage::Mount::Bind {
+                    from: "/home/tester/.claude".into(),
+                    to: "/home/tester/.claude".into(),
+                }],
+                clone: "/work/clones/ENG-52".into(),
+                programs: vec!["/usr/bin/claude".into(), "/usr/bin/taskman".into()],
+                cli: vec!["/usr/bin/claude".into()],
+                look: crate::sandbox::cage::Look::default(),
+                env: vec![
+                    ("PATH".into(), "/usr/bin".into()),
+                    ("HOME".into(), "/home/tester".into()),
+                    ("TERM".into(), "xterm".into()),
+                ],
+            },
         }
     }
 
@@ -203,20 +230,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// The cage shows what the CLI keeps (its folder, its seeded file and the outbox), so its
+    /// commands and file tools are kept from them; its commands write only the clone, its caches
+    /// and `/tmp`; and the plugins the user's settings name are turned off.
     #[test]
-    fn hides_what_the_policy_hides_and_opens_its_clone_and_readable_folders() {
+    fn keeps_its_tools_off_what_the_cli_keeps_and_writes_only_its_own() {
         let mut settings = json!({ "hooks": { "Stop": [] } });
         apply(&mut settings, &policy()).unwrap();
         let fs = &settings["sandbox"]["filesystem"];
-        let hidden = json!([
-            "/work/acme",
-            "/srv/acme",
-            "/tmp/claude-1000",
-            "/home/tester",
-            "/run/user/1000"
-        ]);
-        assert_eq!(fs["denyRead"], hidden);
-        assert_eq!(fs["allowRead"], json!(["/work/clones/ENG-52", "/home/tester/notes"]));
+        let outbox = "/state/taskman/clones/0123456789abcdef0123456789abcdef/outbox";
+        let kept = json!(["/home/tester/.claude", outbox, "/home/tester/.claude.json"]);
+        assert_eq!(fs["denyRead"], kept);
+        assert!(fs["allowRead"].is_null(), "the cage shows only what it may read");
+        let cache = "/state/taskman/clones/0123456789abcdef0123456789abcdef/cache";
+        assert_eq!(fs["allowWrite"], json!(["/work/clones/ENG-52", cache, "/tmp"]));
+        let rules = |p: &str| [format!("Read({p})"), format!("Edit({p})")];
+        let deny: Vec<String> = [
+            rules("//home/tester/.claude/**"),
+            rules(&format!("/{outbox}/**")),
+            rules("//home/tester/.claude.json"),
+        ]
+        .concat();
+        assert_eq!(settings["permissions"]["deny"], json!(deny));
+        assert_eq!(settings["permissions"]["disableBypassPermissionsMode"], "disable");
+        assert_eq!(settings["enabledPlugins"], json!({ "lint@acme": false }));
         assert_eq!(
             settings["sandbox"]["network"]["allowedDomains"],
             json!(["registry.example.com"])
@@ -226,9 +263,10 @@ pub(crate) mod tests {
         assert_eq!(settings["permissions"]["defaultMode"], "acceptEdits");
         assert_eq!(settings["hooks"], json!({ "Stop": [] }), "the rest is left as it was");
         // A path the settings can't hold is never left out, which would open what it hides.
-        for odd in ["/tmp/build[1]/claude-1000", "relative/claude-1000"] {
+        // (One that isn't a full path never gets here: the cage refuses it, `cage::build`.)
+        for odd in ["/home/build[1]/.claude", "/home/a*/.claude"] {
             let mut p = policy();
-            p.shared = vec![odd.into()];
+            p.cage.cfg = odd.into();
             let why = apply(&mut json!({}), &p).unwrap_err();
             assert!(why.contains("can't hold"), "{why}");
         }
@@ -238,20 +276,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn gives_the_session_its_own_temporary_folder_and_the_filtered_environment() {
-        let env = env(&policy());
-        let got = |k: &str| {
-            env.iter().filter(|(n, _)| n == k).map(|(_, v)| v.clone()).collect::<Vec<_>>()
-        };
-        let tmp = OsString::from("/tmp/taskman-1000-0123456789abcdef/fedcba9876543210");
-        assert_eq!(got("TMPDIR"), std::slice::from_ref(&tmp), "once, the session's own");
-        assert_eq!(got("CLAUDE_CODE_TMPDIR"), [tmp]);
-        assert_eq!(got("PATH"), ["/usr/bin"], "the policy's, over what it was");
-        assert_eq!(got("HOME"), ["/home/tester"], "the rest of the judged environment");
-        assert!(got("GIT_CONFIG_PARAMETERS").is_empty(), "taken out");
-        assert_eq!(got(NO_GIT_STATUS.0), [NO_GIT_STATUS.1]);
+    fn starts_with_the_users_settings_alone_and_no_mcp_server() {
         let flags = flags();
         assert_eq!(flags[..2], ["--setting-sources", "user"]);
         assert!(!flags[3].split(',').any(|t| t == "WebFetch" || t == "AskUserQuestion"));
+        assert_eq!(flags[4..], ["--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#]);
     }
 }

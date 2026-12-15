@@ -171,6 +171,9 @@ fn the_gitconfig_holds_only_the_author() {
     );
     assert!(gitconfig("eng\n[core]\n\thooksPath = /x", "e").is_err());
     assert!(gitconfig("eng", "e\r").is_err());
+    // What the user hasn't set is left out, not set empty, which git would refuse.
+    assert_eq!(gitconfig("", "e@example.com").unwrap(), "[user]\n\temail = \"e@example.com\"\n");
+    assert_eq!(gitconfig("", "").unwrap(), "");
 }
 
 fn stub_inputs() -> CageInputs {

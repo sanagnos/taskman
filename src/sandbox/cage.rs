@@ -199,7 +199,7 @@ impl Places {
 /// writable entry (an empty `history.jsonl`), keeping what's in them from the clone's last start;
 /// and writes, afresh, the seeded `.claude.json` (from the user's, at `host_claude_json`, which
 /// may not be there) for the clone at `clone`, and a `.gitconfig` naming the author `name` and
-/// `email`. Before the cage starts, so a folder that can't be made fails the start. The home's
+/// `email`, each left out when empty. Before the cage starts, so a folder that can't be made fails the start. The home's
 /// files are replaced by rename, never written through a link the last session left there.
 pub fn prepare(
     places: &Places,
@@ -313,15 +313,19 @@ fn gitconfig(name: &str, email: &str) -> Result<String, String> {
         }
         Ok(format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")))
     };
-    Ok(format!(
-        "[user]\n\tname = {}\n\temail = {}\n",
-        quoted("user name", name)?,
-        quoted("email", email)?
-    ))
+    // One the user hasn't set is left out, as git falls back from a missing one but refuses an
+    // empty one.
+    let mut lines = String::new();
+    for (key, what, v) in [("name", "user name", name), ("email", "email", email)] {
+        if !v.is_empty() {
+            lines += &format!("\t{key} = {}\n", quoted(what, v)?);
+        }
+    }
+    Ok(if lines.is_empty() { lines } else { format!("[user]\n{lines}") })
 }
 
 /// What the cage is made from: everything it shows, given, so `build` looks at nothing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CageInputs {
     /// taskman's own program, which runs `sandbox-exec` outside the cage.
     pub taskman: PathBuf,
