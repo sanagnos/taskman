@@ -930,29 +930,7 @@ mod tests {
         t.cwd = "/work/clones/ENG-52-moved".into();
         let policy = crate::sandbox::launch::tests::policy();
         let cmd = app.build_command(&t, "ENG-52", "1-1", None, Given::Sandbox(&policy)).unwrap();
-        let argv: Vec<String> =
-            cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(argv[..4], ["/usr/bin/taskman", "sandbox-exec", "--", "/usr/bin/bwrap"]);
-        // The CLI, at the end, after bubblewrap's own arguments.
-        let at = argv.iter().rposition(|a| a == "/usr/bin/claude").unwrap();
-        assert_eq!(argv[at - 1], "--");
-        let cli = &argv[at + 1..];
-        let mut inputs = policy.cage.clone();
-        inputs.cli.extend(cli.iter().map(OsString::from));
-        let cage = crate::sandbox::cage::build(&inputs).unwrap();
-        assert_eq!(cage.program.to_str(), Some(argv[0].as_str()));
-        assert_eq!(cage.args, argv[1..].iter().map(OsString::from).collect::<Vec<_>>());
-        // Its environment is the cage's, the terminal's type as every session's.
-        let mut want: Vec<(String, String)> = (cage.env.iter())
-            .filter(|(k, _)| k != "TERM")
-            .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
-            .chain([("TERM".into(), "xterm-256color".into())])
-            .collect();
-        want.sort();
-        let mut got: Vec<(String, String)> =
-            cmd.iter_full_env_as_str().map(|(k, v)| (k.into(), v.into())).collect();
-        got.sort();
-        assert_eq!(got, want);
+        let cli = caged(&cmd, &policy);
         let after = |flag: &str| cli[cli.iter().position(|a| a == flag).unwrap() + 1].clone();
         assert_eq!(after("--setting-sources"), "user");
         assert!(after("--tools").split(',').any(|t| t == "Bash"));
@@ -984,6 +962,68 @@ mod tests {
         let brief = after("--append-system-prompt");
         assert!(brief.contains("runs sandboxed") && !brief.contains("run `taskman status`"));
         assert!(brief.contains("read CLAUDE.md"), "its instructions aren't loaded for it: {brief}");
+    }
+
+    /// The CLI's arguments in `cmd`, a sandboxed session's, once its argv and environment are
+    /// checked to be the cage builder's for `policy` and them (`cage::build`): taskman's launcher
+    /// starting bubblewrap, the CLI at the end, after bubblewrap's own arguments.
+    #[cfg(target_os = "linux")]
+    fn caged(cmd: &CommandBuilder, policy: &crate::sandbox::Policy) -> Vec<String> {
+        let argv: Vec<String> =
+            cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(argv[..4], ["/usr/bin/taskman", "sandbox-exec", "--", "/usr/bin/bwrap"]);
+        let at = argv.iter().rposition(|a| a == "/usr/bin/claude").unwrap();
+        assert_eq!(argv[at - 1], "--");
+        let cli = argv[at + 1..].to_vec();
+        let mut inputs = policy.cage.clone();
+        inputs.cli.extend(cli.iter().map(OsString::from));
+        let cage = crate::sandbox::cage::build(&inputs).unwrap();
+        assert_eq!(cage.program.to_str(), Some(argv[0].as_str()));
+        assert_eq!(cage.args, argv[1..].iter().map(OsString::from).collect::<Vec<_>>());
+        // Its environment is the cage's, the terminal's type as every session's.
+        let mut want: Vec<(String, String)> = (cage.env.iter())
+            .filter(|(k, _)| k != "TERM")
+            .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
+            .chain([("TERM".into(), "xterm-256color".into())])
+            .collect();
+        want.sort();
+        let mut got: Vec<(String, String)> =
+            cmd.iter_full_env_as_str().map(|(k, v)| (k.into(), v.into())).collect();
+        got.sort();
+        assert_eq!(got, want);
+        cli
+    }
+
+    /// Each start path of a sandboxed session, a start, a wake and a restart's resume of its
+    /// conversation, goes through `starting` to the one builder: its argv and environment are the
+    /// cage builder's for the same policy, and differ only in the conversation it resumes (S1).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_sandboxed_start_path_is_the_one_builders() {
+        let mut app = acme_app();
+        let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+        let policy = crate::sandbox::launch::tests::policy();
+        let path = |app: &App, woken: bool| {
+            let now = Instant::now();
+            let given = Given::Sandbox(&policy);
+            let (cmd, _, transcript) = app.starting(i, "ENG-52", "1-1", now, woken, given).unwrap();
+            (caged(&cmd, &policy), transcript.is_some())
+        };
+        // A start: a new conversation.
+        let (start, resumed) = path(&app, false);
+        assert!(!resumed && !start.iter().any(|a| a == "--resume"));
+        // A restart's resume, and a wake, of the conversation it had.
+        app.tickets[i].t.session_id = Some("sid-52".into());
+        Cli::Claude.leave_transcript("sid-52");
+        for woken in [false, true] {
+            let (args, resumed) = path(&app, woken);
+            assert!(resumed);
+            let at = args.iter().position(|a| a == "--resume").unwrap();
+            assert_eq!(args[at + 1], "sid-52");
+            let mut without = args.clone();
+            without.drain(at..at + 2);
+            assert_eq!(without, start, "woken: {woken}");
+        }
     }
 
     fn ticket_in(app: &App, key: &str) -> Ticket {

@@ -171,7 +171,8 @@ impl Programs {
     /// git or bubblewrap where taskman's host commands find them.
     pub fn find_apart(path: &OsStr, writable: &[PathBuf]) -> Result<Programs, String> {
         let apart = |program| crate::sandbox::resolve_apart(program, path, writable);
-        let bwrap = apart("bwrap")?.ok_or("bubblewrap isn't installed")?;
+        let bwrap = apart("bwrap")?
+            .ok_or_else(|| format!("bubblewrap isn't installed: install {NEEDED}"))?;
         let git = apart("git")?.ok_or("git isn't on PATH")?;
         Ok(Programs { git, bwrap })
     }

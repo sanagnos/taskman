@@ -83,6 +83,9 @@ pub struct FolderLook {
 pub struct MachineLook {
     /// The CLI found apart from the write list, and what it says its version is.
     pub claude: Result<PathBuf, String>,
+    /// Whether it's a program, or Claude Code's `cli.js` that a node program runs: Err with why
+    /// it's neither (`cli_kind`).
+    pub kind: Result<(), String>,
     pub version: Option<String>,
     pub writable: Vec<PathBuf>,
     pub programs: Result<Programs, String>,
@@ -91,9 +94,14 @@ pub struct MachineLook {
     pub exe: Option<PathBuf>,
     /// Whether the git found honours `GIT_CONFIG_COUNT` (`env::honours`).
     pub probe: bool,
+    /// Why taskman's jail doesn't run here with the programs found, if so (`jail::missing`):
+    /// the cage takes the same bubblewrap, options and seccomp filter.
+    pub jail: Option<String>,
     pub drives: Result<Vec<PathBuf>, String>,
     pub settings: Vec<settings::File>,
     pub drop_ins: Result<(), String>,
+    /// The managed MCP servers' files that are there (`settings::MANAGED_MCP`).
+    pub managed_mcp: Vec<PathBuf>,
     pub claude_json: Vec<Result<Option<String>, String>>,
     /// The git author the user set, name and email, each empty when it isn't set (`author`).
     pub author: (String, String),
@@ -316,11 +324,23 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
     let claude = find_cli(&s.program, &path, &writable);
     let version = (claude.as_ref().ok())
         .and_then(|c| version(c, &s.env, &super::path_apart(&path, &writable).ok()?, state));
+    let kind = match &claude {
+        Ok(c) => cli_kind(c, &path, &writable),
+        Err(_) => Ok(()),
+    };
     let programs = Programs::find_apart(&path, &writable);
     let socat = super::resolve_apart("socat", &path, &writable)
         .and_then(|p| p.ok_or_else(|| "socat isn't installed".to_string()));
     let exe = std::fs::canonicalize(&s.exe).ok();
     let probe = programs.as_ref().is_ok_and(|p| probe(&p.git, state));
+    let jail = programs.as_ref().ok().and_then(|p| {
+        let host = crate::jail::Host {
+            programs: p.clone(),
+            state: state.to_path_buf(),
+            home: s.home.clone(),
+        };
+        crate::jail::missing_within(&host, GIT_LIMIT)
+    });
     let author = programs.as_ref().map(|p| author(&p.git, &s.env)).unwrap_or_default();
     // Each policy folder the CLI may read, with its drop-ins: Err when one can't be listed.
     let policies: Result<Vec<(PathBuf, Vec<PathBuf>)>, String> = settings::policy_folders(&s.env)
@@ -334,6 +354,10 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
             .into_iter()
             .map(|(path, managed)| settings::File::read(path, managed))
             .collect();
+    let managed_mcp = (settings::policy_folders(&s.env).unwrap_or_default().into_iter())
+        .map(|f| f.join(settings::MANAGED_MCP))
+        .filter(|f| std::fs::symlink_metadata(f).is_ok())
+        .collect();
     let claude_json = (s.claude_json.iter())
         .map(|f| settings::read_capped(f, settings::CLAUDE_JSON_MOST))
         .collect();
@@ -352,15 +376,18 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
     paths.extend(writable.iter().cloned());
     MachineLook {
         claude,
+        kind,
         version,
         writable,
         programs,
         socat,
         exe,
         probe,
+        jail,
         drives: super::drives(),
         settings: files,
         drop_ins: policies.map(|_| ()),
+        managed_mcp,
         claude_json,
         author,
         seen: Seen::look(paths.iter().map(PathBuf::as_path)),
@@ -386,6 +413,54 @@ fn find_cli(program: &str, path: &OsStr, writable: &[PathBuf]) -> Result<PathBuf
     super::resolve_apart(name, path, writable)?.ok_or_else(|| {
         format!("{} isn't installed where taskman can find it", crate::untrusted::line(program))
     })
+}
+
+/// The start of an ELF file, a program.
+const ELF: &[u8] = b"\x7fELF";
+
+/// What the CLI found, `claude`, is, by what it leads to: Ok for a program (ELF), or for Claude
+/// Code's `cli.js` (an npm install's) with node, which runs it, a program found on `path` apart
+/// from the write list (`resolve_apart`). Err for anything else: a script, such as a version
+/// manager's shim, which could run whatever it names as the session starts (S1, #4).
+fn cli_kind(claude: &Path, path: &OsStr, writable: &[PathBuf]) -> Result<(), String> {
+    let shown = crate::untrusted::path(claude);
+    let start = |p: &Path| -> Result<Vec<u8>, String> {
+        let mut head = Vec::new();
+        std::fs::File::open(p)
+            .and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 256), &mut head))
+            .map_err(|e| format!("couldn't read {}: {e}", crate::untrusted::path(p)))?;
+        Ok(head)
+    };
+    let real = std::fs::canonicalize(claude)
+        .map_err(|e| format!("couldn't find where {shown} leads: {e}"))?;
+    let head = start(&real)?;
+    if head.starts_with(ELF) {
+        return Ok(());
+    }
+    let line = head.split(|b| *b == b'\n').next().unwrap_or_default();
+    let by_node = line.starts_with(b"#!") && (line.ends_with(b"/node") || line.ends_with(b" node"));
+    if by_node && real.file_name().is_some_and(|n| n == "cli.js") {
+        let node = super::resolve_apart("node", path, writable)?.ok_or(
+            "Claude Code's cli.js needs node, which isn't on PATH apart from what sandboxed \
+             sessions can write: install node, or Claude Code's native build",
+        )?;
+        let real_node = std::fs::canonicalize(&node).map_err(|e| {
+            format!("couldn't find where {} leads: {e}", crate::untrusted::path(&node))
+        })?;
+        if start(&real_node)?.starts_with(ELF) {
+            return Ok(());
+        }
+        return Err(format!(
+            "{} isn't a program but a script, which runs node for Claude Code: point PATH at the \
+             real node, or install Claude Code's native build",
+            crate::untrusted::path(&node)
+        ));
+    }
+    Err(format!(
+        "{shown} isn't Claude Code's program but a script, such as a version manager's shim, \
+         which could run anything as the session starts: install Claude Code's native build, or \
+         point PATH at the real program"
+    ))
 }
 
 /// What `claude --version` is run with of the TUI's environment.
@@ -436,9 +511,13 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
     let record = s.record.as_ref().ok_or("it has no clone yet")?;
     // 4. The machine: the CLI, the programs, the environment, git's pins and the drives.
     let claude = look.claude.clone()?;
+    look.kind.clone()?;
     cli(s.cli, look.version.as_deref())?;
     let writable = Writable(&look.writable);
-    let programs = look.programs.clone()?;
+    let programs = look.programs.clone().map_err(|why| jail_refusal(&why))?;
+    if let Some(why) = &look.jail {
+        return Err(jail_refusal(why));
+    }
     let socat = look.socat.clone()?;
     let inside = |p: &Path| look.writable.iter().any(|w| p.starts_with(w));
     match &look.exe {
@@ -472,6 +551,15 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
             "{name} {why}; change it where taskman starts, or turn Sandbox off for this project"
         ));
     }
+    // A login other than the config folder's, which a sandboxed session uses alone.
+    let login = settings::LOGIN_VARS.iter().find(|n| var(&s.env, n).is_some_and(|v| !v.is_empty()));
+    if let Some(name) = login {
+        return Err(format!(
+            "{name} is set where taskman starts, a login other than a Claude account's, and \
+             sandboxed sessions use only the login in Claude Code's folder: unset it and run \
+             /login with a Claude account, or turn Sandbox off for this project"
+        ));
+    }
     let mut changes = Vec::new();
     for (name, value) in &s.env {
         let judged = env::judge(name, value, &look.seen, &writable).map_err(|why| {
@@ -492,7 +580,18 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
     let drives = look.drives.clone()?;
     // 5. The user's and managed settings, and the CLI's own file.
     look.drop_ins.clone()?;
-    if let Some(why) = settings::refusal(&look.settings, &look.seen, &writable) {
+    if let Some(file) = look.managed_mcp.first() {
+        return Err(format!(
+            "{} gives every Claude session MCP servers, which would run outside the sandbox: ask \
+             your administrator, or turn Sandbox off for this project",
+            crate::untrusted::path(file)
+        ));
+    }
+    let hosts = (s.hosts.iter())
+        .map(|h| super::host(h).map_err(|e| format!("Also reachable: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let given = settings::Given { clone: &[&record.path, &record.real], hosts: &hosts };
+    if let Some(why) = settings::refusal(&look.settings, &look.seen, &writable, &given) {
         return Err(why);
     }
     let clone = [record.path.as_path(), record.real.as_path()];
@@ -525,10 +624,7 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
             Err(why) => left_out.push((path, why)),
         }
     }
-    // 7. The policy: the hosts and what's held.
-    let hosts = (s.hosts.iter())
-        .map(|h| super::host(h).map_err(|e| format!("Also reachable: {e}")))
-        .collect::<Result<Vec<_>, _>>()?;
+    // 7. The policy: what's held, and the plugins turned off.
     let held = held(&s.accounts, &s.env, &look.settings);
     let plugins = settings::plugins(&look.settings);
     // 8. What its hooks are told, on their command line, comes from these. The settings name the
@@ -583,6 +679,21 @@ fn unheld(p: &Path) -> String {
          (* ? [ ] {{ }} \\ or a line break): rename or move it, or turn Sandbox off for this \
          project",
         crate::untrusted::path(p)
+    )
+}
+
+/// Why a start is refused when taskman's jail doesn't run here (`jail::missing`), with what to do
+/// (§4): a newer bubblewrap, user namespaces let on, or Sandbox off.
+fn jail_refusal(why: &str) -> String {
+    let what = if why.contains("namespace") && !why.contains("shares taskman's") {
+        "; let users make namespaces (sysctl kernel.unprivileged_userns_clone=1, or on Ubuntu \
+         kernel.apparmor_restrict_unprivileged_userns=0)"
+    } else {
+        ""
+    };
+    format!(
+        "sandboxed sessions run in taskman's jail, which doesn't run here: {why}{what}; or turn \
+         Sandbox off for this project"
     )
 }
 

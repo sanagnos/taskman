@@ -76,9 +76,9 @@ fn sidebar_row(tui: &common::Tui) -> String {
     rows[at..].iter().take(2).cloned().collect()
 }
 
-/// The CLI a sandboxed session runs: Claude Code's version when asked, else, in its cage, it notes
-/// what it sees of the host's (the home's `.ssh`, the project's checkout) in its clone, commits
-/// there and asks for a permission, through the hook its settings name for that. Once the test
+/// The CLI a sandboxed session runs, a program (`elf_stub`): Claude Code's version when asked;
+/// else, in its cage, it notes what it sees of the host's (the home's `.ssh`, the project's
+/// checkout) in its clone, commits there and asks for a permission, through the hook its settings name for that. Once the test
 /// writes `end-the-turn` in the clone, it runs its Stop hook, as Claude Code would at a turn's
 /// end. Then it waits.
 #[cfg(target_os = "linux")]
@@ -103,9 +103,121 @@ printf '{"hook_event_name":"Stop","session_id":"s1"}' | sh -c "$stopped"
 echo "the caged stub ran"
 while :; do sleep 0.1; done
 "#;
+    elf_stub(dir, &text.replace("REPO", &repo.display().to_string()))
+}
+
+/// A program, `dir/cli/claude`, that runs `script` with `/bin/sh`, given its arguments: a stand-in
+/// CLI the preflight takes, as it takes a program and no script (S1). Built with rustc, which the
+/// tests have.
+#[cfg(target_os = "linux")]
+fn elf_stub(dir: &Path, script: &str) -> PathBuf {
     let bin = dir.join("cli");
     std::fs::create_dir_all(&bin).unwrap();
-    common::script(&bin, "claude", &text.replace("REPO", &repo.display().to_string()))
+    let source = bin.join("claude.rs");
+    let main = format!(
+        "use std::os::unix::process::CommandExt;\n\
+         fn main() {{\n\
+             let e = std::process::Command::new(\"/bin/sh\").arg(\"-c\").arg({script:?})\n\
+                 .arg(\"claude\").args(std::env::args_os().skip(1)).exec();\n\
+             eprintln!(\"{{e}}\");\n\
+             std::process::exit(1)\n\
+         }}\n"
+    );
+    std::fs::write(&source, main).unwrap();
+    let out = bin.join("claude");
+    let built = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "-C", "debuginfo=0", "-o"])
+        .arg(&out)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    out
+}
+
+/// A sandboxed project `acme` with no tickets, in a scratch folder outside `/tmp` and `/dev`, which
+/// the cage covers with its own (so it's the cage's allow-list that keeps the home and checkout
+/// out of it): its repository, a home with a `.ssh` key, and the config file in a folder of its
+/// own. None where bubblewrap doesn't run.
+#[cfg(target_os = "linux")]
+struct Sandboxed {
+    dir: common::Scratch,
+    repo: PathBuf,
+    state: PathBuf,
+    config: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Sandboxed {
+    fn new(name: &str) -> Option<Sandboxed> {
+        let dir = common::scratch_dir_in(Path::new("/var/tmp"), name);
+        if !has_bwrap() {
+            return None;
+        }
+        assert!(!dir.starts_with("/tmp") && !dir.starts_with("/dev"), "{}", dir.display());
+        // In a folder of its own: the clone goes beside it, and no one else may change a folder
+        // on the way to one (`clone::safe_path`), whatever the umask.
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for private in [&*dir, &src] {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            std::fs::set_permissions(private, mode).unwrap();
+        }
+        let repo = common::acme(&src);
+        std::fs::create_dir_all(repo.join("workplan/todo")).unwrap();
+        std::fs::write(repo.join("workplan/todo/ENG-1-test.md"), "# ENG-1 test\n").unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".ssh/id_ed25519"), "a key").unwrap();
+        let state = dir.join("state/taskman");
+        std::fs::create_dir_all(&state).unwrap();
+        let saved = serde_json::json!({
+            "format": 2,
+            "projects": [{
+                "name": "acme",
+                "repo": repo,
+                "sandboxed": true,
+                "tracker": {"provider": "local", "site": "workplan", "key": "ENG"},
+            }],
+            "tickets": [],
+        });
+        std::fs::write(state.join("tickets.json"), saved.to_string()).unwrap();
+        // The sandbox's proxy, which the preflight looks for; the stub CLI never runs it.
+        common::script(&common::stub_tools(&dir), "socat", "#!/bin/sh\nexit 1\n");
+        // The config's folder is one no clone may be in or around (`clone::private_folders`),
+        // and the scratch folder holds the clone.
+        let config = dir.join("config/config.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        Some(Sandboxed { dir, repo, state, config })
+    }
+
+    /// taskman on it, its sessions running `cli`.
+    fn taskman(&self, cli: &Path) -> std::process::Command {
+        let mut cmd = taskman(&self.dir);
+        cmd.env("TASKMAN_CLAUDE", cli).env("TASKMAN_CONFIG", &self.config);
+        cmd
+    }
+
+    /// Adds ENG-1 as an agent adds one: the TUI makes its clone, then starts its session there.
+    fn add(&self) {
+        let added = taskman(&self.dir)
+            .args(["add", "ENG-1"])
+            .env("TASKMAN_CONFIG", &self.config)
+            .current_dir(&self.repo)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    }
+
+    /// ENG-1's clone, as tickets.json records it: its folder and branch.
+    fn clone(&self) -> (PathBuf, String) {
+        let text = std::fs::read_to_string(self.state.join("tickets.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let clone = PathBuf::from(saved["clones"][0]["path"].as_str().unwrap());
+        (clone, saved["clones"][0]["branch"].as_str().unwrap().to_string())
+    }
 }
 
 /// A sandboxed ticket's session, started through the TUI, runs its CLI in its cage, in a clone of
@@ -117,68 +229,18 @@ while :; do sleep 0.1; done
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sandboxed_session_runs_in_its_cage_and_its_turn_reaches_the_tui() {
-    let dir = common::scratch_dir_in(Path::new("/var/tmp"), "sandbox-start");
-    if !has_bwrap() {
-        return;
-    }
-    assert!(!dir.starts_with("/tmp") && !dir.starts_with("/dev"), "{}", dir.display());
-    // In a folder of its own: the clone goes beside it, and no one else may change a folder on
-    // the way to one (`clone::safe_path`), whatever the umask.
-    let src = dir.join("src");
-    std::fs::create_dir_all(&src).unwrap();
-    for private in [&dir, &src] {
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-        std::fs::set_permissions(private, mode).unwrap();
-    }
-    let repo = common::acme(&src);
-    std::fs::create_dir_all(repo.join("workplan/todo")).unwrap();
-    std::fs::write(repo.join("workplan/todo/ENG-1-test.md"), "# ENG-1 test\n").unwrap();
-    let home = dir.join("home");
-    std::fs::create_dir_all(home.join(".claude")).unwrap();
-    std::fs::create_dir_all(home.join(".ssh")).unwrap();
-    std::fs::write(home.join(".ssh/id_ed25519"), "a key").unwrap();
-    let state = dir.join("state/taskman");
-    std::fs::create_dir_all(&state).unwrap();
-    let saved = serde_json::json!({
-        "format": 2,
-        "projects": [{
-            "name": "acme",
-            "repo": repo,
-            "sandboxed": true,
-            "tracker": {"provider": "local", "site": "workplan", "key": "ENG"},
-        }],
-        "tickets": [],
-    });
-    std::fs::write(state.join("tickets.json"), saved.to_string()).unwrap();
-    // The sandbox's proxy, which the preflight looks for; the stub CLI never runs it.
-    common::script(&common::stub_tools(&dir), "socat", "#!/bin/sh\nexit 1\n");
-    // The config's folder is one no clone may be in or around (`clone::private_folders`), and the
-    // scratch folder holds the clone.
-    let config = dir.join("config/config.json");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    let mut cmd = taskman(&dir);
-    cmd.env("TASKMAN_CLAUDE", caged_cli(&dir, &repo)).env("TASKMAN_CONFIG", &config);
-    let mut tui = common::Tui::start("sandbox-start", &dir, cmd, Duration::from_secs(120));
+    let Some(sb) = Sandboxed::new("sandbox-start") else { return };
+    let (dir, repo) = (&sb.dir, &sb.repo);
+    let cmd = sb.taskman(&caged_cli(dir, repo));
+    let mut tui = common::Tui::start("sandbox-start", dir, cmd, Duration::from_secs(120));
     tui.wait_text("acme");
-    // Added as an agent adds one: the TUI makes its clone, then starts its session there.
-    let added = taskman(&dir)
-        .args(["add", "ENG-1"])
-        .env("TASKMAN_CONFIG", &config)
-        .current_dir(&repo)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    sb.add();
     tui.wait_text("ENG-1");
     tui.wait_until("the session didn't start in its cage", || {
         tui.text().contains("the caged stub committed")
     });
-    let saved: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(state.join("tickets.json")).unwrap())
-            .unwrap();
-    let clone = PathBuf::from(saved["clones"][0]["path"].as_str().unwrap());
-    let branch = saved["clones"][0]["branch"].as_str().unwrap().to_string();
-    assert_ne!(clone, repo);
+    let (clone, branch) = sb.clone();
+    assert_ne!(&clone, repo);
     let seen = std::fs::read_to_string(clone.join("cage-seen")).unwrap();
     assert_eq!(seen, "ssh hidden\ncheckout hidden\n");
     let log = || {
@@ -196,5 +258,49 @@ fn a_sandboxed_session_runs_in_its_cage_and_its_turn_reaches_the_tui() {
     std::fs::write(clone.join("end-the-turn"), "").unwrap();
     tui.wait_text("the caged stub ran");
     tui.wait_until("the turn's commit wasn't fetched", || log().contains("made in the cage"));
+    tui.quit();
+}
+
+/// A bubblewrap without `--ro-bind-fd`, which the cage binds the config folder's entries by,
+/// refuses a sandboxed start, saying what to do, and the CLI never runs. The clone is made, and a
+/// session run, with the real one first, through a stand-in that passes everything on; then the
+/// stand-in leaves the option out of its help, as an older bubblewrap's lacks it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_bubblewrap_without_what_the_cage_needs_refuses_the_start() {
+    let Some(sb) = Sandboxed::new("sandbox-old-bwrap") else { return };
+    let dir = &sb.dir;
+    let out = std::process::Command::new("sh").args(["-c", "command -v bwrap"]).output().unwrap();
+    let real = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let tools = common::stub_tools(dir);
+    common::script(&tools, "bwrap", &format!("#!/bin/sh\nexec '{real}' \"$@\"\n"));
+    let cli = elf_stub(
+        dir,
+        "[ \"$1\" = --version ] && { echo \"2.1.347 (Claude Code)\"; exit 0; }\n\
+         echo ran >> runs\necho \"the stub ran\"\nwhile :; do sleep 0.1; done\n",
+    );
+    let mut tui =
+        common::Tui::start("sandbox-old-bwrap", dir, sb.taskman(&cli), Duration::from_secs(120));
+    tui.wait_text("acme");
+    sb.add();
+    tui.wait_text("the stub ran");
+    tui.quit();
+    let runs = sb.clone().0.join("runs");
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "ran\n");
+    common::script(
+        &tools,
+        "bwrap",
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --help ] && {{ '{real}' --help 2>&1 | grep -v -- --ro-bind-fd; \
+             exit 0; }}\nexec '{real}' \"$@\"\n"
+        ),
+    );
+    let mut tui =
+        common::Tui::start("sandbox-old-bwrap", dir, sb.taskman(&cli), Duration::from_secs(120));
+    tui.wait_text("ENG-1");
+    tui.wait_text("Sandbox: sandboxed sessions run in taskman's jail");
+    tui.wait_text("bubblewrap here lacks --ro-bind-fd");
+    tui.wait_text("or turn Sandbox off for this project");
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "ran\n", "the CLI ran");
     tui.quit();
 }

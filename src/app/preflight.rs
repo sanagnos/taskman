@@ -37,6 +37,16 @@ pub(in crate::app) struct Reply {
     pub(in crate::app) checked: Result<Policy, String>,
 }
 
+/// Why a clone's ticket doesn't start once its project's Sandbox is off: its session runs only
+/// sandboxed, in its clone (#34).
+const OFF_WITH_CLONE: &str = "Sandbox is off for its project, and its session works in a clone, \
+                              which runs only sandboxed: turn Sandbox back on, or close the \
+                              ticket (the clone's work is kept)";
+
+/// How long a preflight may take: one that hasn't answered by then, held up by a drive that
+/// doesn't answer or a command that hangs, refuses the start (S1), and its answer is dropped.
+pub(in crate::app) const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// What a test's preflight answers in place of the machine's (`App::preflight`).
 pub(in crate::app) type Preflighter = dyn Fn(&Snapshot) -> Result<Policy, String> + Send + Sync;
 
@@ -72,12 +82,24 @@ impl App {
         let basis = Basis::of(&snapshot);
         self.tickets[i].preflight = Some(Pending { n, hold, woken, basis });
         let run = self.preflight.clone();
-        let again = id.clone();
-        self.reporter().spawn(
-            format!("checking {}'s sandbox", untrusted::line(&snapshot.name)),
-            move || Msg::Preflight(Box::new(Reply { id, n, checked: run(&snapshot) })),
-            move |e| Msg::Preflight(Box::new(Reply { id: again, n, checked: Err(e) })),
-        );
+        let limit = self.preflight_limit;
+        let report = self.reporter();
+        let tx = self.tx.clone();
+        let what = format!("checking {}'s sandbox", untrusted::line(&snapshot.name));
+        std::thread::spawn(store::job(move || {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(store::job(move || {
+                let _ = done_tx.send(report.reported(&what, || run(&snapshot)).and_then(|c| c));
+            }));
+            let checked = done_rx.recv_timeout(limit).unwrap_or_else(|_| {
+                Err(format!(
+                    "checking its sandbox took over {} seconds, held up by a drive or a program \
+                     that doesn't answer; press Enter to try again",
+                    limit.as_secs()
+                ))
+            });
+            let _ = tx.send(Msg::Preflight(Box::new(Reply { id, n, checked })));
+        }));
     }
 
     /// What ticket `i`'s preflight judges, from the TUI's state: Err when that alone refuses.
@@ -85,6 +107,9 @@ impl App {
         let t = &self.tickets[i].t;
         let p = self.project_of(t).ok_or("its project is gone")?;
         let project = &self.projects[p];
+        if t.clone_id.is_some() && !project.sandboxed {
+            return Err(OFF_WITH_CLONE.into());
+        }
         let record = t.clone_id.as_deref().and_then(|id| self.clones.iter().find(|r| r.id == id));
         let mut clones = Vec::new();
         for r in &self.clones {
@@ -220,11 +245,25 @@ impl App {
     }
 
     /// Drops the preflights under way for project `repo`'s tickets, whose settings changed: each
-    /// lets go of its claim, its reply is dropped, and its start is tried again.
+    /// lets go of its claim, its reply is dropped, and its start is tried again, unless Sandbox
+    /// was turned off, which refuses it: the start was asked for sandboxed (S1).
     pub(in crate::app) fn drop_preflights(&mut self, repo: &std::path::Path) {
-        for tv in self.tickets.iter_mut().filter(|tv| tv.t.repo == repo) {
-            if tv.preflight.take().is_some() {
+        let on = self.projects.iter().any(|p| p.repo == repo && p.sandboxed);
+        for i in 0..self.tickets.len() {
+            let tv = &mut self.tickets[i];
+            if tv.t.repo != repo || tv.preflight.take().is_none() {
+                continue;
+            }
+            if on {
                 tv.start = true;
+            } else if tv.t.clone_id.is_some() {
+                self.refuse_start(i, OFF_WITH_CLONE);
+            } else {
+                self.refuse_start(
+                    i,
+                    "Sandbox was turned off for its project while its start was checked: press \
+                     Enter to start it without",
+                );
             }
         }
     }

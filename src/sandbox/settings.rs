@@ -19,6 +19,10 @@ pub const POLICY: &str = "/etc/claude-code";
 /// the CLI reads is judged.
 pub const POLICY_VAR: &str = "CLAUDE_CODE_MANAGED_SETTINGS_PATH";
 
+/// The managed MCP servers' file in a policy folder: servers given to every session, which a
+/// sandboxed session can't take (S1).
+pub const MANAGED_MCP: &str = "managed-mcp.json";
+
 /// The managed settings file in a policy folder, and its drop-in folder: each `.json` file in it,
 /// in name order.
 pub const MANAGED: &str = "managed-settings.json";
@@ -70,7 +74,20 @@ pub const PINNED: [(&[&str], bool); 14] = [
 
 /// Pins a user's own file may not set the other way either: the CLI says it honours this one from
 /// managed, `--settings` or user settings, which doesn't say that `--settings` wins.
-const PINNED_IN_USER: [&str; 1] = ["sandbox.network.strictAllowlist"];
+const PINNED_IN_USER: [&str; 3] = [
+    "sandbox.network.strictAllowlist",
+    // Refused in the user's file as S1 lists them, whatever `--settings` wins.
+    "sandbox.allowUnsandboxedCommands",
+    "sandbox.enableWeakerNestedSandbox",
+];
+
+/// What a sandboxed session is given that a settings file's rules are judged against: its clone,
+/// as written and where it leads, and the hosts the project's Also reachable gives it, as the
+/// sandbox takes them (`sandbox::host`).
+pub struct Given<'a> {
+    pub clone: &'a [&'a Path],
+    pub hosts: &'a [String],
+}
 
 /// The keys under `sandbox` a user's or managed file may set besides `PINNED`: lists that only
 /// narrow what a session reaches, which the CLI adds to taskman's. Anything else there refuses the
@@ -131,14 +148,16 @@ const ENV_MOVES: [&str; 11] = [
 /// Why each `permissions.allow` rule a user's or managed file may not hold refuses, if one does:
 /// the CLI turns some into the sandbox's own rules.
 /// - `WebFetch(domain:X)` opens host X to the sandbox's commands too (the CLI's description of
-///   `sandbox.network.allowManagedDomainsOnly`), and to the WebFetch tool, which runs on the host:
-///   X must be one Also reachable takes (`sandbox::host`). A bare `WebFetch`, or one of another
-///   form, can't be told not to open every host.
+///   `sandbox.network.allowManagedDomainsOnly`), and to the WebFetch tool: X must be one of the
+///   project's Also reachable, without a port, as the rule opens every one. A bare `WebFetch`, or
+///   one of another form, can't be told not to open every host.
 /// - `Edit` and `Write` rules with a path become folders the sandbox's commands may write
-///   ("Merged with paths from Edit(...) allow permission rules"), and where a relative one leads
-///   isn't known, so any refuses. Without a path, the file tools, which run on the host, may write
-///   anywhere.
-fn allow_refusal(rule: &str) -> Option<String> {
+///   ("Merged with paths from Edit(...) allow permission rules"): one whose fixed part, before
+///   any pattern character, is inside the clone is taken (S1). Only an absolute one (`//path`)
+///   can be told to be: where a relative one, or `/path` (from the settings file's folder), leads
+///   for the sandbox's list isn't documented, so it refuses. Without a path, the file tools may
+///   write anywhere.
+fn allow_refusal(rule: &str, given: &Given) -> Option<String> {
     let rule = rule.trim();
     let shown = crate::untrusted::line(rule);
     let (tool, rest) = match rule.find('(') {
@@ -160,13 +179,16 @@ fn allow_refusal(rule: &str) -> Option<String> {
                     let (head, host) = r.split_at_checked("domain:".len())?;
                     head.eq_ignore_ascii_case("domain:").then_some(host)
                 });
-                match domain {
-                    Some(domain) => super::host(domain).err().map(|why| {
-                        format!(
-                            "{allows}, which opens it to the sandbox's commands too, where Also \
-                             reachable refuses it ({why})"
-                        )
-                    }),
+                match domain.map(super::host) {
+                    Some(Ok(host)) if given.hosts.contains(&host) => None,
+                    Some(Ok(_)) => Some(format!(
+                        "{allows}, which opens that host to the sandbox's commands too: list it in \
+                         the project's Also reachable as well, without a port"
+                    )),
+                    Some(Err(why)) => Some(format!(
+                        "{allows}, which opens it to the sandbox's commands too, where Also \
+                         reachable refuses it ({why})"
+                    )),
                     None => Some(format!(
                         "{allows}, which isn't a form taskman can check; write it as \
                          WebFetch(domain:HOST)"
@@ -178,12 +200,29 @@ fn allow_refusal(rule: &str) -> Option<String> {
             "{allows}, which lets the file tools, which run outside the sandbox, change any file \
              without asking"
         )),
+        "edit" | "write" | "multiedit" | "notebookedit"
+            if inner.flatten().is_some_and(|p| in_clone(p, given.clone)) =>
+        {
+            None
+        }
         "edit" | "write" | "multiedit" | "notebookedit" => Some(format!(
-            "{allows}, which the CLI also turns into a folder the sandbox's commands may write, \
-             and taskman can't tell where that leads"
+            "{allows}, which the CLI also turns into a folder the sandbox's commands may write \
+             outside the clone, or where taskman can't tell it leads: write it as //PATH inside \
+             the clone, or take it out"
         )),
         _ => None,
     }
+}
+
+/// Whether an `Edit` or `Write` rule's path `pattern` is inside a clone, `clone` as written and
+/// where it leads: absolute (`//path`), with its fixed part, before any pattern character, at or
+/// under one, and no `..` in it.
+fn in_clone(pattern: &str, clone: &[&Path]) -> bool {
+    let Some(abs) = pattern.strip_prefix("//") else { return false };
+    let fixed = &abs[..abs.find(['*', '?', '[', '{']).unwrap_or(abs.len())];
+    let fixed = Path::new("/").join(fixed);
+    !fixed.components().any(|c| c == std::path::Component::ParentDir)
+        && clone.iter().any(|c| fixed.starts_with(c))
 }
 
 /// A settings file as the preflight's thread read it.
@@ -282,6 +321,13 @@ pub fn claude_json_refusal(
             ));
         }
     };
+    if set(&v["primaryApiKey"]) {
+        return Some(format!(
+            "{shown} holds an API key (primaryApiKey), and sandboxed sessions use only a Claude \
+             account's login: run /login with a Claude account, or turn Sandbox off for this \
+             project"
+        ));
+    }
     let projects = v["projects"].as_object()?;
     let entry = clone.iter().find_map(|c| projects.get(c.to_str()?))?;
     let folder = crate::untrusted::path(clone[0]);
@@ -375,7 +421,7 @@ pub fn named(files: &[File]) -> Vec<PathBuf> {
 
 /// Why a sandboxed session can't start with these settings files, if it can't; `seen` and
 /// `writable` are what the environment rules go by (`env::judge`).
-pub fn refusal(files: &[File], seen: &Seen, writable: &Writable) -> Option<String> {
+pub fn refusal(files: &[File], seen: &Seen, writable: &Writable, given: &Given) -> Option<String> {
     files.iter().find_map(|f| {
         let shown = crate::store::tilde(&f.path);
         let v = match parsed(f) {
@@ -395,7 +441,18 @@ pub fn refusal(files: &[File], seen: &Seen, writable: &Writable) -> Option<Strin
                 ));
             }
         };
-        let why = (widening(&v, f.managed))
+        if let Some(why) = login_refusal(&v) {
+            let what = if f.managed {
+                "ask whoever manages Claude Code on this computer"
+            } else {
+                "take it out and run /login with a Claude account"
+            };
+            return Some(format!(
+                "{shown} {why}, and sandboxed sessions use only the login in Claude Code's folder: \
+                 {what}, or turn Sandbox off for this project"
+            ));
+        }
+        let why = (widening(&v, f.managed, given))
             .or_else(|| plugin_refusal(&v, f.managed))
             .or_else(|| env_refusal(&v, seen, writable))?;
         Some(if f.managed {
@@ -450,9 +507,29 @@ fn leaves<'a>(v: &'a Value, at: &mut Vec<String>, out: &mut Vec<(String, &'a Val
     }
 }
 
+/// The variables that give Claude Code a login other than the one in its folder: an API key, a
+/// token, or another provider's. A sandboxed session uses only the folder's (S1).
+pub const LOGIN_VARS: [&str; 4] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+];
+
+/// What a settings value `v` sets that gives Claude Code a login other than its folder's, as
+/// "sets …": `apiKeyHelper`, or one of `LOGIN_VARS` in its `env`.
+fn login_refusal(v: &Value) -> Option<String> {
+    if set(&v["apiKeyHelper"]) && v["apiKeyHelper"] != "" {
+        return Some("sets apiKeyHelper, a command that gives Claude Code a key".into());
+    }
+    let env = v["env"].as_object()?;
+    let name = LOGIN_VARS.iter().find(|n| env.get(**n).is_some_and(|v| set(v) && *v != ""))?;
+    Some(format!("sets {name} in env, a login other than a Claude account's"))
+}
+
 /// What a settings value `v` sets that lets a sandboxed session out, as "sets …, which …";
 /// `managed` for a managed file, which wins over taskman's `--settings` (`PINNED`).
-fn widening(v: &Value, managed: bool) -> Option<String> {
+fn widening(v: &Value, managed: bool, given: &Given) -> Option<String> {
     let said = |p: &str, what: &str| Some(format!("sets {p}, {what}"));
     let pinned = |path: &str, value: &Value| {
         let (_, pin) = PINNED.iter().find(|(p, _)| p.join(".") == path)?;
@@ -508,7 +585,7 @@ fn widening(v: &Value, managed: bool) -> Option<String> {
         Value::String(r) => vec![r],
         a => a.as_array().into_iter().flatten().filter_map(Value::as_str).collect(),
     };
-    if let Some(why) = allow.into_iter().find_map(allow_refusal) {
+    if let Some(why) = allow.into_iter().find_map(|r| allow_refusal(r, given)) {
         return Some(why);
     }
     if perms["defaultMode"].as_str() == Some("bypassPermissions") {
@@ -640,7 +717,8 @@ mod tests {
             (PathBuf::from("/clone/bin"), Some(PathBuf::from("/clone/bin"))),
         ]);
         let w = vec![PathBuf::from("/clone")];
-        refusal(&[file(text, managed)], &seen, &Writable(&w))
+        let given = Given { clone: &[Path::new("/clone")], hosts: &["github.com".into()] };
+        refusal(&[file(text, managed)], &seen, &Writable(&w), &given)
     }
 
     /// Every plugin the user's files name is turned off for a sandboxed session; managed files'
@@ -660,6 +738,34 @@ mod tests {
         assert!(why.contains("plugin held@acme") && why.contains("managed"), "{why}");
         assert_eq!(refused(r#"{"enabledPlugins":{"held@acme":false}}"#, true), None);
         assert!(plugins(&[file("not json", false)]).is_empty());
+    }
+
+    /// A login other than the one in Claude Code's folder refuses, naming the setting and its
+    /// file, with what to do: `apiKeyHelper`, or a key, a token or another provider in `env`. An
+    /// empty one is no login. `primaryApiKey` in the CLI's own file refuses too.
+    #[test]
+    fn a_login_other_than_a_claude_accounts_refuses() {
+        for (text, said) in [
+            (r#"{"apiKeyHelper":"~/bin/key"}"#, "sets apiKeyHelper"),
+            (r#"{"env":{"ANTHROPIC_API_KEY":"sk-mock"}}"#, "sets ANTHROPIC_API_KEY in env"),
+            (r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"t"}}"#, "sets ANTHROPIC_AUTH_TOKEN in env"),
+            (r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#, "sets CLAUDE_CODE_USE_BEDROCK in env"),
+            (r#"{"env":{"CLAUDE_CODE_USE_VERTEX":"1"}}"#, "sets CLAUDE_CODE_USE_VERTEX in env"),
+        ] {
+            let why = refused(text, false).unwrap_or_default();
+            assert!(why.starts_with("~/.claude/settings.json ") && why.contains(said), "{why}");
+            assert!(why.contains("run /login with a Claude account"), "{why}");
+            let why = refused(text, true).unwrap_or_default();
+            assert!(why.starts_with(MANAGED_FILE) && why.contains(said), "{why}");
+            assert!(why.contains("ask whoever manages Claude Code"), "{why}");
+        }
+        assert_eq!(refused(r#"{"env":{"ANTHROPIC_API_KEY":""},"apiKeyHelper":""}"#, false), None);
+        let path = Path::new("/home/tester/.claude.json");
+        let why =
+            claude_json_refusal(path, &Ok(Some(r#"{"primaryApiKey":"sk-mock"}"#.into())), &[])
+                .unwrap_or_default();
+        assert!(why.contains("holds an API key (primaryApiKey)"), "{why}");
+        assert!(why.contains("run /login with a Claude account"), "{why}");
     }
 
     #[test]
@@ -711,9 +817,21 @@ mod tests {
             (r#"{"env":{"CLAUDE_CODE_PLUGIN_DIRS":"./p"}}"#, "env.CLAUDE_CODE_PLUGIN_DIRS"),
             (r#"{"env":{"CLAUDE_CODE_SHELL":"/clone/sh"}}"#, "env.CLAUDE_CODE_SHELL"),
             (r#"{"env":{"CLAUDE_CODE_MANAGED_SETTINGS_PATH":"/x"}}"#, "managed settings from"),
-            // Every Edit or Write rule with a path, until where a relative one leads is known.
+            // An Edit or Write rule with a path outside the clone, or one that isn't absolute, as
+            // where that leads for the sandbox's list isn't documented.
             (r#"{"permissions":{"allow":["Edit(./src/**)"]}}"#, "Edit(./src/**)"),
             (r#"{"permissions":{"allow":["Write(src/*.rs)"]}}"#, "Write(src/*.rs)"),
+            (r#"{"permissions":{"allow":["Edit(//clone/../etc/**)"]}}"#, "//PATH inside the clone"),
+            (r#"{"permissions":{"allow":["Edit(//clonex/**)"]}}"#, "//PATH inside the clone"),
+            (r#"{"permissions":{"allow":["Edit(///**)"]}}"#, "//PATH inside the clone"),
+            // A WebFetch host the project's Also reachable doesn't give, or gives with a port.
+            (
+                r#"{"permissions":{"allow":["WebFetch(domain:example.com)"]}}"#,
+                "Also reachable as well",
+            ),
+            // Pins that S1 refuses set the other way in the user's file too.
+            (r#"{"sandbox":{"allowUnsandboxedCommands":true}}"#, "allowUnsandboxedCommands"),
+            (r#"{"sandbox":{"enableWeakerNestedSandbox":true}}"#, "enableWeakerNestedSandbox"),
             // A WebFetch rule opens its host to the sandbox's commands.
             (r#"{"permissions":{"allow":["WebFetch(domain:localhost)"]}}"#, "localhost"),
             (r#"{"permissions":{"allow":["WebFetch(domain:169.254.169.254)"]}}"#, "169.254"),
@@ -724,14 +842,17 @@ mod tests {
             (r#"{"permissions":{"allow":["WebFetch()"]}}"#, "isn't a form taskman can check"),
             // Whatever the case, should the CLI match tool names so.
             (r#"{"permissions":{"allow":["webfetch(DOMAIN:localhost)"]}}"#, "Also reachable"),
-            (r#"{"permissions":{"allow":["edit(./x)"]}}"#, "can't tell where that leads"),
+            (r#"{"permissions":{"allow":["edit(./x)"]}}"#, "//PATH inside the clone"),
             (r#"{"permissions":{"allow":["Edit"]}}"#, "change any file without asking"),
-            (r#"{"permissions":{"allow":["Write(./x)"]}}"#, "can't tell where that leads"),
+            (r#"{"permissions":{"allow":["Write(./x)"]}}"#, "//PATH inside the clone"),
             (r#"{"sandbox":{"network":{"strictAllowlist":false}}}"#, "strictAllowlist"),
         ] {
             for managed in [false, true] {
                 let why = refused(text, managed).unwrap_or_else(|| panic!("taken: {text}"));
                 assert!(why.contains(named), "{why}");
+                // Its file, by name.
+                let file = if managed { MANAGED_FILE } else { "~/.claude/settings.json" };
+                assert!(why.starts_with(&format!("{file} ")), "{why}");
                 let then = if managed {
                     "ask whoever manages Claude Code on this computer, or turn Sandbox off for \
                      this project"
@@ -757,6 +878,9 @@ mod tests {
             r#"{"enableAllProjectMcpServers":false,"enabledMcpjsonServers":[]}"#,
             r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}}"#,
             r#"{"permissions":{"defaultMode":"dontAsk"}}"#,
+            // Edit and Write inside the clone (S1).
+            r#"{"permissions":{"allow":["Edit(//clone/src/**)","Write(//clone/*.md)","Edit(//clone)"]}}"#,
+            r#"{"sandbox":{"allowUnsandboxedCommands":false,"enableWeakerNestedSandbox":false}}"#,
         ] {
             for managed in [false, true] {
                 assert_eq!(refused(text, managed), None, "{text}");
@@ -768,7 +892,6 @@ mod tests {
     fn managed_settings_may_not_turn_a_pin_the_other_way() {
         for (text, named) in [
             (r#"{"sandbox":{"enabled":false}}"#, "sandbox.enabled"),
-            (r#"{"sandbox":{"allowUnsandboxedCommands":true}}"#, "allowUnsandboxedCommands"),
             (r#"{"sandbox":{"network":{"allowAllUnixSockets":true}}}"#, "allowAllUnixSockets"),
             (r#"{"permissions":{"denyInsteadOfPrompting":false}}"#, "denyInsteadOfPrompting"),
             (r#"{"sandbox":{"failIfUnavailable":false}}"#, "sandbox.failIfUnavailable"),
@@ -780,7 +903,6 @@ mod tests {
             (r#"{"sandbox":{"filesystem":{"disabled":"yes"}}}"#, "filesystem.disabled"),
             // An empty object or list is a value the pin doesn't take.
             (r#"{"sandbox":{"filesystem":{"disabled":{}}}}"#, "filesystem.disabled"),
-            (r#"{"sandbox":{"allowUnsandboxedCommands":{}}}"#, "allowUnsandboxedCommands"),
             (r#"{"sandbox":{"network":{"allowAllUnixSockets":[]}}}"#, "allowAllUnixSockets"),
             (r#"{"permissions":{"denyInsteadOfPrompting":{}}}"#, "denyInsteadOfPrompting"),
             // Null at a pin, or a value that isn't an object where a pin's path goes.
@@ -790,11 +912,19 @@ mod tests {
             (r#"{"permissions":null}"#, "sets permissions, "),
         ] {
             let why = refused(text, true).unwrap_or_else(|| panic!("taken: {text}"));
-            assert!(why.contains(named), "{why}");
+            assert!(why.contains(named) && why.starts_with(MANAGED_FILE), "{why}");
             // The user's own lose to `--settings`.
             assert_eq!(refused(text, false), None, "{text}");
         }
         assert_eq!(refused(r#"{"sandbox":{"enabled":true}}"#, true), None);
+        // Those S1 lists refuse in the user's file too; null there is the default.
+        let empty = r#"{"sandbox":{"allowUnsandboxedCommands":{}}}"#;
+        for managed in [false, true] {
+            assert!(
+                refused(empty, managed).is_some_and(|w| w.contains("allowUnsandboxedCommands"))
+            );
+        }
+        assert_eq!(refused(r#"{"sandbox":{"allowUnsandboxedCommands":null}}"#, false), None);
         // A user's file may set strictAllowlist only as taskman pins it.
         assert_eq!(refused(r#"{"sandbox":{"network":{"strictAllowlist":true}}}"#, false), None);
         assert_eq!(refused(r#"{"sandbox":{"network":{"strictAllowlist":true}}}"#, true), None);
@@ -812,14 +942,15 @@ mod tests {
     fn a_file_that_cant_be_read_refuses_and_one_that_isnt_there_doesnt() {
         let seen = Seen::default();
         let w = Writable(&[]);
+        let given = Given { clone: &[], hosts: &[] };
         let gone = File { path: MANAGED_FILE.into(), managed: true, text: Ok(None) };
-        assert_eq!(refusal(&[gone], &seen, &w), None);
+        assert_eq!(refusal(&[gone], &seen, &w, &given), None);
         let denied = File {
             path: MANAGED_FILE.into(),
             managed: true,
             text: Err("permission denied".into()),
         };
-        let why = refusal(&[denied], &seen, &w).unwrap();
+        let why = refusal(&[denied], &seen, &w, &given).unwrap();
         let said = format!("{MANAGED_FILE} can't be read (permission denied)");
         assert!(why.starts_with(&said), "{why}");
         assert!(
@@ -860,7 +991,7 @@ mod tests {
             ("{", "isn't valid JSON"),
         ] {
             let why = judged(text).unwrap_or_else(|| panic!("taken: {text}"));
-            assert!(why.contains(said), "{why}");
+            assert!(why.contains(said) && why.starts_with("~/.claude.json "), "{why}");
         }
         for text in [
             "{}",

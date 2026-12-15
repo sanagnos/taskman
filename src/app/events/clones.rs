@@ -565,6 +565,69 @@ fn a_preflights_reply_is_applied_only_to_its_own_run() {
     assert_eq!(tv.end, Some(End::StartFailed(said.into())));
 }
 
+/// Sandbox turned off while a preflight runs refuses the start, its claim let go, rather than
+/// start it unsandboxed; a clone's ticket says to turn it back on or close it, at every start
+/// after (#34).
+#[test]
+fn sandbox_turned_off_refuses_a_clones_ticket_and_a_start_being_checked() {
+    let (mut app, i, runs) = preflown_app(|| Err("its clone isn't ready".into()));
+    app.ensure_selected_session();
+    assert!(app.tickets[i].preflight.is_some());
+    let owner = crate::resume::owner_file(&app.tickets[i].t.repo, "ENG-52");
+    app.projects[0].sandboxed = false;
+    let repo = app.tickets[i].t.repo.clone();
+    app.drop_preflights(&repo);
+    settle(&mut app);
+    let tv = &app.tickets[i];
+    let off = "turn Sandbox back on, or close the ticket (the clone's work is kept)";
+    assert!(matches!(&tv.end, Some(End::StartFailed(w)) if w.ends_with(off)), "{:?}", tv.end);
+    assert!(!tv.start && tv.preflight.is_none());
+    assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "the claim is held");
+    // Enter: it's still a sandboxed session, refused before any preflight runs.
+    app.tickets[i].end = None;
+    app.tickets[i].status.state = AgentState::NotStarted;
+    app.ensure_selected_session();
+    let tv = &app.tickets[i];
+    assert!(matches!(&tv.end, Some(End::StartFailed(w)) if w.ends_with(off)), "{:?}", tv.end);
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(app.tickets[i].session.is_none());
+    // A ticket with no clone yet, its project's Sandbox turned off while its start was checked.
+    let (mut app, i, _) = preflown_app(|| Err("its clone isn't ready".into()));
+    app.tickets[i].t.clone_id = None;
+    app.ensure_selected_session();
+    assert!(app.tickets[i].preflight.is_some());
+    app.projects[0].sandboxed = false;
+    let repo = app.tickets[i].t.repo.clone();
+    app.drop_preflights(&repo);
+    settle(&mut app);
+    let tv = &app.tickets[i];
+    let said = "Sandbox: Sandbox was turned off for its project while its start was checked";
+    assert!(matches!(&tv.end, Some(End::StartFailed(w)) if w.starts_with(said)), "{:?}", tv.end);
+    assert!(!tv.start && tv.session.is_none());
+}
+
+/// A preflight that doesn't answer within its limit refuses the start, its claim let go; its
+/// answer, should it come later, is dropped.
+#[test]
+fn a_preflight_that_doesnt_answer_in_time_refuses_the_start() {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let rx = std::sync::Mutex::new(rx);
+    let (mut app, i, _) = preflown_app(move || {
+        let _ = rx.lock().unwrap().recv();
+        Err("a late answer".into())
+    });
+    app.preflight_limit = std::time::Duration::from_millis(50);
+    app.ensure_selected_session();
+    settle(&mut app);
+    let tv = &app.tickets[i];
+    let said = "Sandbox: checking its sandbox took over 0 seconds";
+    assert!(matches!(&tv.end, Some(End::StartFailed(w)) if w.starts_with(said)), "{:?}", tv.end);
+    assert!(tv.preflight.is_none());
+    let owner = crate::resume::owner_file(&app.tickets[i].t.repo, "ENG-52");
+    assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "the claim is held");
+    drop(tx);
+}
+
 /// A preflight that passes starts the session from its policy, once its clone checks out again,
 /// with the claim it held carried into the session; one whose clone changed since says why. What
 /// the run judged that changed meanwhile (an account's variable, here) runs it again first.

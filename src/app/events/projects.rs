@@ -588,10 +588,7 @@ fn the_sandbox_row_shows_with_git_and_a_tracker() {
     assert!(hint_of(&app, "Sandbox").contains(&said), "{}", hint_of(&app, "Sandbox"));
     let rows = shown(&app);
     assert!(rows.contains(&"Also readable") && rows.contains(&"Also reachable"), "{rows:?}");
-    assert!(
-        hint_of(&app, "Sandbox")
-            .contains("helper commands (apiKeyHelper and the like) run outside")
-    );
+    assert!(hint_of(&app, "Sandbox").contains("Your own hooks run outside Claude Code's sandbox"));
     // No tracker: agents only, which don't run sandboxed.
     app.open_settings(crate::app::SettingsItem::Project(1), true);
     assert!(!shown(&app).contains(&"Sandbox"));
@@ -654,6 +651,9 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
         drop(closed);
         assert!(form_error(&app).unwrap_or_default().starts_with("Not saved:"));
         assert!(!app.projects[0].sandboxed);
+        // And lets go of the claims it took to save (S1).
+        let owner = crate::resume::owner_file("/src/acme".as_ref(), "ENG-61");
+        assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "still claimed");
     }
     on(&mut app);
     assert_eq!(form_error(&app), None);

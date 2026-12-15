@@ -40,6 +40,7 @@ fn machine_look() -> MachineLook {
     let there = |p: &str| (PathBuf::from(p), Some(PathBuf::from(p)));
     MachineLook {
         claude: Ok("/usr/bin/claude".into()),
+        kind: Ok(()),
         version: Some("2.1.346".into()),
         writable: vec![
             "/work/clones/ENG-52".into(),
@@ -49,9 +50,11 @@ fn machine_look() -> MachineLook {
         socat: Ok("/usr/bin/socat".into()),
         exe: Some("/usr/bin/taskman".into()),
         probe: true,
+        jail: None,
         drives: Ok(Vec::new()),
         settings: Vec::new(),
         drop_ins: Ok(()),
+        managed_mcp: Vec::new(),
         claude_json: vec![Ok(None)],
         author: ("Eng".into(), "eng@example.com".into()),
         seen: Seen::from([
@@ -259,6 +262,43 @@ fn the_cage_is_made_ready_for_the_cli_found() {
     assert!(ready(&s, &look, q).unwrap_err().contains("couldn't list"));
 }
 
+/// The CLI is a program (ELF), or Claude Code's `cli.js` with node, a program found apart from
+/// what sessions write; a script, such as a version manager's shim, refuses, as does `cli.js` run
+/// by a node that's a script or isn't found.
+#[test]
+fn the_cli_is_a_program_or_node_with_claude_codes_cli_js() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::store::scratch::dir();
+    let (bin, pkg) = (dir.join("bin"), dir.join("lib/node_modules/@anthropic-ai/claude-code"));
+    for d in [&bin, &pkg] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let elf = b"\x7fELF\x02\x01\x01\0rest of a program";
+    let path = bin.as_os_str();
+    let kind = |claude: &Path| cli_kind(claude, path, &[]);
+    std::fs::write(bin.join("claude"), elf).unwrap();
+    assert_eq!(kind(&bin.join("claude")), Ok(()));
+    // A version manager's shim, or any other script.
+    std::fs::write(bin.join("shim"), "#!/bin/sh\nexec mise x -- claude \"$@\"\n").unwrap();
+    let why = kind(&bin.join("shim")).unwrap_err();
+    assert!(why.contains("isn't Claude Code's program but a script"), "{why}");
+    assert!(why.contains("install Claude Code's native build"), "{why}");
+    // An npm install: a link to its package's cli.js, which node runs.
+    std::fs::write(pkg.join("cli.js"), "#!/usr/bin/env node\nimport './x.js'\n").unwrap();
+    std::os::unix::fs::symlink(pkg.join("cli.js"), bin.join("npm-claude")).unwrap();
+    let why = kind(&bin.join("npm-claude")).unwrap_err();
+    assert!(why.contains("needs node"), "{why}");
+    std::fs::write(bin.join("node"), "#!/bin/sh\nexec node22 \"$@\"\n").unwrap();
+    std::fs::set_permissions(bin.join("node"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let why = kind(&bin.join("npm-claude")).unwrap_err();
+    assert!(why.contains("runs node for Claude Code"), "{why}");
+    std::fs::write(bin.join("node"), elf).unwrap();
+    assert_eq!(kind(&bin.join("npm-claude")), Ok(()));
+    // A script run by node that isn't Claude Code's cli.js.
+    std::fs::write(pkg.join("other.js"), "#!/usr/bin/env node\n").unwrap();
+    assert!(kind(&pkg.join("other.js")).is_err());
+}
+
 /// The CLI is found apart from the folders a session can write, and that's the one launched: a
 /// bare name on `PATH` skips a folder in the clone, a full path is taken as it is unless a session
 /// can write it, and a relative one refuses.
@@ -339,6 +379,9 @@ fn each_machine_step_refuses_in_order() {
     l.claude =
         Err("/work/clones/ENG-52/claude is in a folder a sandboxed session can write".into());
     refused(&s, &l, "a sandboxed session can write");
+    let mut l = machine_look();
+    l.kind = Err("/usr/bin/claude isn't Claude Code's program but a script".into());
+    refused(&s, &l, "isn't Claude Code's program but a script");
     for (version, said) in [(None, "didn't say its version"), (Some("2.1.345"), "is older than")] {
         let mut l = machine_look();
         l.version = version.map(String::from);
@@ -348,8 +391,36 @@ fn each_machine_step_refuses_in_order() {
     c.cli = Cli::Codex;
     refused(&c, &machine_look(), "run Claude Code, not Codex");
     let mut l = machine_look();
-    l.programs = Err("bubblewrap isn't installed".into());
-    refused(&s, &l, "bubblewrap isn't installed");
+    l.programs = Err("bubblewrap isn't installed: install a bubblewrap with --ro-bind-fd".into());
+    refused(&s, &l, "bubblewrap isn't installed: install a bubblewrap with --ro-bind-fd");
+    refused(&s, &l, "or turn Sandbox off for this project");
+    // The jail itself, as its own check found it, with what to do (§4).
+    let mut l = machine_look();
+    l.jail = Some("bubblewrap here lacks --ro-bind-fd, which taskman's jail needs".into());
+    refused(&s, &l, "taskman's jail, which doesn't run here: bubblewrap here lacks --ro-bind-fd");
+    refused(&s, &l, "or turn Sandbox off for this project");
+    l.jail = Some(
+        "bubblewrap couldn't start a jail: setting up uid map: Permission denied; no \
+                   permission to create a new namespace"
+            .into(),
+    );
+    refused(&s, &l, "sysctl kernel.unprivileged_userns_clone=1");
+    l.jail = Some(
+        "bubblewrap ran a command without isolating it: shares taskman's net namespace".into(),
+    );
+    let why = judge_machine(&s, &l).unwrap_err();
+    assert!(!why.contains("sysctl"), "{why}");
+    let mut l = machine_look();
+    l.managed_mcp = vec!["/etc/claude-code/managed-mcp.json".into()];
+    refused(&s, &l, "/etc/claude-code/managed-mcp.json gives every Claude session MCP servers");
+    refused(&s, &l, "ask your administrator, or turn Sandbox off");
+    let mut k = snapshot();
+    k.env.push(("ANTHROPIC_API_KEY".into(), "sk-mock".into()));
+    refused(&k, &machine_look(), "ANTHROPIC_API_KEY is set where taskman starts");
+    refused(&k, &machine_look(), "run /login with a Claude account");
+    let mut k = snapshot();
+    k.env.push(("ANTHROPIC_API_KEY".into(), "".into()));
+    assert!(judge_machine(&k, &machine_look()).is_ok(), "an empty one is no login");
     let mut l = machine_look();
     l.socat = Err("socat isn't installed".into());
     refused(&s, &l, "socat");

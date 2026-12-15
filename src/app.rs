@@ -442,6 +442,10 @@ pub struct App {
     /// answers without the machine.
     #[cfg(target_os = "linux")]
     preflight: Arc<preflight::Preflighter>,
+    /// How long a preflight may take before its start is refused (`preflight::LIMIT`); a test's
+    /// is shorter.
+    #[cfg(target_os = "linux")]
+    preflight_limit: std::time::Duration,
     /// Checks again, as a sandboxed session starts, what its preflight checked by path
     /// (`sandbox::preflight::at_launch`); a test's answers in place of the disk.
     #[cfg(target_os = "linux")]
@@ -615,6 +619,8 @@ impl App {
             preflights: 0,
             #[cfg(target_os = "linux")]
             preflight: Arc::new(crate::sandbox::preflight::check),
+            #[cfg(target_os = "linux")]
+            preflight_limit: preflight::LIMIT,
             #[cfg(target_os = "linux")]
             at_launch: Arc::new(crate::sandbox::preflight::at_launch),
             fetches: 0,
