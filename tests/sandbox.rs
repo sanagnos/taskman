@@ -67,10 +67,20 @@ fn has_bwrap() -> bool {
     ok
 }
 
+/// ENG-1's rows of the sidebar, which is 30 columns wide on the test terminal.
+#[cfg(target_os = "linux")]
+fn sidebar_row(tui: &common::Tui) -> String {
+    let text = tui.text();
+    let rows: Vec<String> = text.lines().map(|l| l.chars().take(30).collect()).collect();
+    let at = rows.iter().position(|r| r.contains("ENG-1")).unwrap_or(rows.len());
+    rows[at..].iter().take(2).cloned().collect()
+}
+
 /// The CLI a sandboxed session runs: Claude Code's version when asked, else, in its cage, it notes
 /// what it sees of the host's (the home's `.ssh`, the project's checkout) in its clone, commits
-/// there, and once the test writes `end-the-turn` in the clone, runs its Stop hook, the command its
-/// settings name, as Claude Code would at a turn's end. Then it waits.
+/// there and asks for a permission, through the hook its settings name for that. Once the test
+/// writes `end-the-turn` in the clone, it runs its Stop hook, as Claude Code would at a turn's
+/// end. Then it waits.
 #[cfg(target_os = "linux")]
 fn caged_cli(dir: &Path, repo: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
@@ -79,7 +89,7 @@ named() {
   e=$1; shift
   perl -e 'my $e = shift; my $s = ""; while (@ARGV) { if (shift eq "--settings") { $s = shift; last } } if ($s =~ /"\Q$e\E":.*?"command":"((?:[^"\\]|\\.)*)"/s) { my $c = $1; $c =~ s/\\(.)/$1/g; print $c }' "$e" "$@"
 }
-stopped=$(named Stop "$@")
+stopped=$(named Stop "$@"); asking=$(named PermissionRequest "$@")
 {
   [ -e "$HOME/.ssh" ] && echo "ssh shown" || echo "ssh hidden"
   [ -e 'REPO' ] && echo "checkout shown" || echo "checkout hidden"
@@ -87,6 +97,7 @@ stopped=$(named Stop "$@")
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
 git commit -q --allow-empty -m "made in the cage"
 echo "the caged stub committed"
+printf '{"hook_event_name":"PermissionRequest","tool_name":"Bash","session_id":"s1"}' | sh -c "$asking"
 i=0; while [ ! -e end-the-turn ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
 printf '{"hook_event_name":"Stop","session_id":"s1"}' | sh -c "$stopped"
 echo "the caged stub ran"
@@ -177,8 +188,9 @@ fn a_sandboxed_session_runs_in_its_cage_and_its_turn_reaches_the_tui() {
             .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    // Nothing fetches it before the turn ends: a few of the TUI's polls go by.
-    std::thread::sleep(Duration::from_millis(1500));
+    // Nothing fetches it before the turn ends: the TUI has read the outbox since the commit once
+    // it shows the session asking, which the stub wrote after committing.
+    tui.wait_until("the session's ask didn't show", || sidebar_row(&tui).contains('▲'));
     assert!(!log().contains("made in the cage"), "fetched before the turn ended");
     // The turn's end, from the outbox: its branch fetched into the project.
     std::fs::write(clone.join("end-the-turn"), "").unwrap();
