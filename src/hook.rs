@@ -241,19 +241,19 @@ fn hooks(command: impl Fn(&str) -> String) -> Value {
 }
 
 /// A sandboxed session's `--settings` JSON (`sandbox::launch::apply` adds what holds it in): its
-/// hooks run `taskman sandbox-hook`, told the state folder `state` (the TUI's, fixed here, never
-/// one the environment says) and the rest on their command line, and no taskman command is
+/// hooks run `taskman sandbox-hook` in its jail, told its outbox `outbox` (the one folder of
+/// taskman's they can write) and the rest on their command line, and no taskman command is
 /// allowed, as none is available to it. Each hook's command ends `|| exit 1`, so a hook that
 /// fails, as with a taskman too old to know `sandbox-hook`, which exits 2, fails as a plain
 /// error: Claude Code reads exit 2 as blocking the tool call, the prompt or the stop. The status
-/// line saves the account's limits and the session's cost, and runs no command of the user's,
-/// which would run on the host, in the clone. Err, saying why, when a path can't be written into a
-/// command line whole (`Session::words`) or into the sandbox's settings (`sandbox::launch::apply`):
-/// the session doesn't start with less.
+/// line notes the account's limits and the session's cost in the outbox, and runs no command of
+/// the user's. Err, saying why, when a path can't be written into a command line whole
+/// (`Session::words`) or into the sandbox's settings (`sandbox::launch::apply`): the session
+/// doesn't start with less.
 #[cfg(target_os = "linux")]
 pub fn sandboxed_settings_json(
     exe: &Path,
-    state: &Path,
+    outbox: &Path,
     guarded: &Guarded,
     session: &Session,
     policy: &crate::sandbox::Policy,
@@ -270,19 +270,11 @@ pub fn sandboxed_settings_json(
                     hold: rename or move it"
             .into());
     }
-    let state = quote(state.to_str().ok_or_else(|| odd(state))?);
+    let outbox_word = quote(outbox.to_str().ok_or_else(|| odd(outbox))?);
     let program = quote(exe.to_str().ok_or_else(|| odd(exe))?);
-    // What its turn's end fetches the clone's branch with (`fetch_turn`).
-    let told = {
-        let (git, bwrap) = (&policy.programs.git, &policy.programs.bwrap);
-        let git = quote(git.to_str().ok_or_else(|| odd(git))?);
-        let bwrap = quote(bwrap.to_str().ok_or_else(|| odd(bwrap))?);
-        format!("{told} --record {} --git {git} --bwrap {bwrap}", quote(&policy.record))
-    };
-    let line =
-        Line::sandboxed(session.status, session.launch).command(exe).ok_or_else(|| odd(exe))?;
+    let line = Line::sandboxed(outbox, session.launch).command(exe).ok_or_else(|| odd(exe))?;
     let mut settings = json!({
-        "hooks": hooks(|word| format!("{program} sandbox-hook {state} {word}{told} || exit 1")),
+        "hooks": hooks(|word| format!("{program} sandbox-hook {outbox_word} {word}{told} || exit 1")),
         "permissions": { "deny": guarded.deny_rules() },
         "statusLine": { "type": "command", "command": line, "refreshInterval": statusline::EVERY_SECS },
     });
@@ -376,11 +368,6 @@ struct Told {
     launch: Option<String>,
     /// Its CLI's label (`logs_messages`).
     cli: Option<String>,
-    /// A sandboxed session's: its clone's record's id, and the git and bwrap its preflight found
-    /// (`sandbox::Policy`), which its turn's end fetches the clone's branch with (`fetch_turn`).
-    record: Option<String>,
-    git: Option<PathBuf>,
-    bwrap: Option<PathBuf>,
 }
 
 impl Told {
@@ -402,13 +389,11 @@ impl Told {
             name: text("TASKMAN_SESSION_NAME"),
             launch: text("TASKMAN_LAUNCH"),
             cli: text("TASKMAN_CLI"),
-            ..Told::default()
         })
     }
 
     /// What `args`, the command line after `hook <state>`, says: `--status FILE`, `--cwd FOLDER`,
-    /// `--repo FOLDER`, `--name NAME`, `--launch ID` and `--cli LABEL`, and a sandboxed session's
-    /// `--record ID`, `--git PROGRAM` and `--bwrap PROGRAM`, in any order. None when
+    /// `--repo FOLDER`, `--name NAME`, `--launch ID` and `--cli LABEL`, in any order. None when
     /// it names no status file. A folder or file that isn't an absolute path is left out, and
     /// anything else is skipped, so a later taskman can say more to this one.
     fn parse(args: &[String]) -> Option<Told> {
@@ -424,9 +409,6 @@ impl Told {
                 "--name" => told.name = args.next().cloned(),
                 "--launch" => told.launch = args.next().cloned(),
                 "--cli" => told.cli = args.next().cloned(),
-                "--record" => told.record = args.next().cloned(),
-                "--git" => told.git = path(args.next()),
-                "--bwrap" => told.bwrap = path(args.next()),
                 _ => {}
             }
         }
@@ -435,13 +417,18 @@ impl Told {
 }
 
 /// `taskman hook <state> <args>`, with the CLI's hook input on stdin; for a sandboxed session's
-/// (`taskman sandbox-hook`), `sandboxed` is taskman's state folder its command line names.
+/// (`taskman sandbox-hook`), run in its jail, `sandboxed` is its outbox (`outbox`), the one folder
+/// of taskman's it can write: it keeps its own record there (`OUTBOX_RECORD`) and leaves the TUI
+/// only words and numbers (`outbox::publish`). It runs no git and touches nothing else.
 pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
-    let began = Instant::now();
     // A sandboxed session's goes by its command line alone: the environment and the input are the
     // CLI's, which the session's own settings can change.
     let told = match sandboxed {
-        Some(_) => Told::parse(args),
+        Some(outbox) => {
+            let mut args = args.to_vec();
+            args.extend(["--status".into(), outbox.join(OUTBOX_RECORD).display().to_string()]);
+            Told::parse(&args)
+        }
         None => Told::read(args, std::env::var_os),
     };
     let Some(told) = told else { return };
@@ -450,7 +437,7 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
     let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
 
     let path = told.status.as_path();
-    if v["hook_event_name"] == "PostToolUse" {
+    if v["hook_event_name"] == "PostToolUse" && sandboxed.is_none() {
         // Tell the TUI to refresh a panel right away when Claude may have changed what it shows.
         let tool = v["tool_name"].as_str().unwrap_or("");
         let command = v["tool_input"]["command"].as_str().unwrap_or("");
@@ -482,6 +469,10 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
     out.launch = told.launch.clone().filter(|l| !l.is_empty());
     out.background = background(cli, &v, out.launch.as_deref(), &prev);
     let _ = status_file::write(path, &out);
+    if let Some(outbox) = sandboxed {
+        let _ = crate::outbox::publish(outbox, &out, v["hook_event_name"] == "Stop");
+        return;
+    }
     // Before the turn's log, whose git calls can use up what time the CLI gives a hook.
     save_limits(path, cli, &v);
     // After the status record, so the git calls a turn's end makes never hold up "done": nothing
@@ -489,29 +480,13 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
     if logs_messages(told.cli.as_deref()) {
         log_message(path, &v);
     }
-    let dir = match sandboxed {
-        // Its git only with both folders its command line gives, each a full path (`parse`).
-        Some(_) => told.cwd.clone().filter(|_| told.repo.is_some()),
-        None => session_dir(told.cwd.clone(), &v),
-    };
+    let dir = session_dir(told.cwd.clone(), &v);
     log_turn(path, &v, told.repo.as_deref(), dir.as_deref());
-    // Last, so the turn's line is written whatever the fetch takes.
-    #[cfg(target_os = "linux")]
-    if let Some(state) = sandboxed
-        && v["hook_event_name"] == "Stop"
-    {
-        fetch_turn(state, &told, path, began + TURN_FETCH_BY);
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = began;
 }
 
-/// How long after a sandboxed session's turn-end hook starts its fetch must be over by: within
-/// the 5 s Claude Code gives the hook, with time to start it, to set the record's `import` ref
-/// (`fetch::IMPORT_GRACE` past this), for a git that won't stop to be ended (`proc::STOP_GRACE`)
-/// and to end.
-#[cfg(target_os = "linux")]
-const TURN_FETCH_BY: Duration = Duration::from_millis(3800);
+/// The record a sandboxed session's hook keeps for itself in its outbox, as a status file: what
+/// the next hook reads to tell its state (`entry_for`). The TUI never reads it.
+pub const OUTBOX_RECORD: &str = "hook.json";
 
 /// The note beside a sandboxed session's status file `status` that says its branch wasn't brought
 /// in at its last turn's end, or didn't follow: its first line `not fetched` or `kept`, the rest
@@ -544,39 +519,6 @@ pub fn read_fetched(text: &str) -> Option<(bool, &str)> {
         "not fetched" => Some((true, why.trim_end())),
         "kept" => Some((false, why.trim_end())),
         _ => None,
-    }
-}
-
-/// Fetches a sandboxed session's branch from its clone at its turn's end, by `until`
-/// (`clone::fetch`), and writes the note the TUI shows if it couldn't, or its branch didn't follow
-/// (`write_fetched`); clears it if it did. Only a clone that's ready: one being closed is fetched
-/// by the close.
-#[cfg(target_os = "linux")]
-fn fetch_turn(state: &Path, told: &Told, status: &Path, until: Instant) {
-    use crate::clone::fetch::{Why, fetch};
-    let fetched = (|| -> Result<Option<String>, String> {
-        let id = told.record.as_deref().ok_or("its hook wasn't told its clone")?;
-        let record = crate::clone::record_in(state, id)?;
-        if record.stage != crate::clone::Stage::Ready {
-            return Ok(None);
-        }
-        let (git, bwrap) = match (&told.git, &told.bwrap) {
-            (Some(git), Some(bwrap)) => (git, bwrap),
-            _ => return Err("its hook wasn't told taskman's programs".into()),
-        };
-        let programs = crate::jail::Programs::given(git, bwrap)?;
-        // A unit test's own home (`store::home`), never the developer's.
-        #[cfg(test)]
-        let home = crate::store::home();
-        #[cfg(not(test))]
-        let home = crate::util::passwd_home()?;
-        let host = crate::jail::Host { programs, state: state.to_path_buf(), home };
-        let left = until.saturating_duration_since(Instant::now());
-        Ok(fetch(&host, &record, Why::Turn, left)?.kept)
-    })();
-    match &fetched {
-        Ok(kept) => write_fetched(status, kept.as_deref().map(|why| (false, why))),
-        Err(why) => write_fetched(status, Some((true, why))),
     }
 }
 
@@ -1158,123 +1100,42 @@ mod tests {
         }
     }
 
-    /// A sandboxed session's hooks are told its clone's record and the programs its preflight
-    /// found, which its turn's end fetches with, through the shell as they were.
+    /// A sandboxed session's hooks are told its outbox, through the shell as it was, and the
+    /// status line its outbox and start; nothing of the state folder, its clone's record or
+    /// taskman's programs, which it has no use for in its jail.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_sandboxed_hook_is_told_its_clone_and_programs() {
-        let dir = crate::store::scratch::dir().join("told o'clone");
+    fn a_sandboxed_hook_is_told_its_outbox() {
+        let dir = crate::store::scratch::dir().join("told o'outbox");
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("taskman");
         std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
         std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
-        let mut policy = crate::sandbox::launch::tests::policy();
-        policy.programs.git = "/opt/my git/bin/git".into();
+        let policy = crate::sandbox::launch::tests::policy();
         let session = eng_52(Cli::Claude);
         let json = sandboxed_settings_json(&exe, &dir, &Guarded::current(), &session, &policy);
         let v: Value = serde_json::from_str(&json.unwrap()).unwrap();
-        let command = v["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
-        let out = std::process::Command::new("/bin/sh").args(["-c", command]).output().unwrap();
-        let args: Vec<String> = String::from_utf8(out.stdout)
-            .unwrap()
-            .split_terminator('\0')
-            .map(String::from)
-            .collect();
+        let run = |command: &str| -> Vec<String> {
+            let out = std::process::Command::new("/bin/sh").args(["-c", command]).output();
+            let out = String::from_utf8(out.unwrap().stdout).unwrap();
+            out.split_terminator('\0').map(String::from).collect()
+        };
+        let args = run(v["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap());
         assert_eq!(
             args[..3],
             ["sandbox-hook".to_string(), dir.display().to_string(), "done".into()]
         );
-        let told = Told::parse(&args[3..]).unwrap();
-        assert_eq!(told.record.as_deref(), Some(policy.record.as_str()));
-        assert_eq!(told.git.as_deref(), Some(Path::new("/opt/my git/bin/git")));
-        assert_eq!(told.bwrap, Some(policy.programs.bwrap.clone()));
-        assert_eq!(told.status, session.status);
-    }
-
-    /// A sandboxed session's turn's end brings its branch in from its clone, by the record its
-    /// state folder holds, through the jail, and clears the note; a fetch that can't says why in
-    /// it, for the TUI.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_sandboxed_turns_end_fetches_its_branch_and_notes_why_not() {
-        use crate::clone::fetch::tests::{ready, rev};
-        let Some((host, repo, r, work)) = ready("hook-turn") else { return };
-        let state = crate::store::scratch::dir().join("hook-turn-state");
-        std::fs::create_dir_all(&state).unwrap();
-        let saved = json!({ "format": crate::store::TICKETS_FORMAT, "clones": [r] });
-        std::fs::write(state.join("tickets.json"), saved.to_string()).unwrap();
-        let status = state.join("ENG-52.json");
-        let told = Told {
-            status: status.clone(),
-            record: Some(r.id.clone()),
-            git: Some(host.programs.git.clone()),
-            bwrap: Some(host.programs.bwrap.clone()),
-            ..Told::default()
-        };
-        write_fetched(&status, Some((true, "an earlier turn's")));
-        let until = || Instant::now() + Duration::from_secs(60);
-        fetch_turn(&state, &told, &status, until());
-        assert!(!fetched_path(&status).exists(), "the note stayed");
-        assert_eq!(rev(&host, &repo, "refs/heads/eng-52"), Some(work));
-        // Its clone gone: nothing comes across, and the note says why.
-        std::fs::remove_dir_all(&r.path).unwrap();
-        fetch_turn(&state, &told, &status, until());
-        let note = std::fs::read_to_string(fetched_path(&status)).unwrap();
-        assert_eq!(read_fetched(&note).map(|(none, _)| none), Some(true), "{note}");
-        // Nor without its record, or what it's told.
-        let other = Told { record: Some("fedcba9876543210".into()), ..told };
-        fetch_turn(&state, &other, &status, until());
-        let note = std::fs::read_to_string(fetched_path(&status)).unwrap();
-        assert!(note.contains("record is gone"), "{note}");
-    }
-
-    /// A turn's end whose fetch takes all its time still ends within Claude Code's 5 s: the
-    /// `import` ref is set in a little more, the branch left for the next fetch, which the note
-    /// says. Timed with a short deadline; that the hook's own adds up is checked from the
-    /// constants.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_late_fetch_still_ends_in_the_hooks_time() {
-        use crate::clone::fetch::IMPORT_GRACE;
-        use crate::clone::fetch::tests::{LATE, ready, rev};
-        let Some((host, repo, r, work)) = ready("hook-late") else { return };
-        let state = crate::store::scratch::dir().join("hook-late-state");
-        std::fs::create_dir_all(&state).unwrap();
-        let saved = json!({ "format": crate::store::TICKETS_FORMAT, "clones": [r] });
-        std::fs::write(state.join("tickets.json"), saved.to_string()).unwrap();
-        let status = state.join("ENG-52.json");
-        let told = Told {
-            status: status.clone(),
-            record: Some(r.id.clone()),
-            git: Some(host.programs.git.clone()),
-            bwrap: Some(host.programs.bwrap.clone()),
-            ..Told::default()
-        };
-        // The jail checked first, as a real hook's start has long since.
-        assert!(crate::jail::missing(&host).is_none());
-        let by = Duration::from_millis(1500);
-        LATE.set(true);
-        let began = Instant::now();
-        fetch_turn(&state, &told, &status, began + by);
-        let took = began.elapsed();
-        LATE.set(false);
-        let grace = crate::proc::STOP_GRACE;
-        assert!(took < by + IMPORT_GRACE + grace + Duration::from_millis(200), "{took:?}");
-        let note = std::fs::read_to_string(fetched_path(&status)).unwrap();
-        // The branch never moves this late. `import` is set in its grace, or on a slow machine
-        // not (that grace's bound is pinned by `a_hung_import_is_ended_in_its_grace`).
-        assert_eq!(rev(&host, &repo, "refs/heads/eng-52"), r.start);
-        if note.ends_with("eng-52 follows at the next fetch\n") {
-            assert_eq!(rev(&host, &repo, &r.reference("import")), Some(work));
-        } else {
-            assert!(note.contains("couldn't set") || note.contains("too long"), "{note}");
-            assert_eq!(rev(&host, &repo, &r.reference("import")), None);
+        for word in ["--record", "--git", "--bwrap"] {
+            assert!(!args.iter().any(|a| a == word), "{args:?}");
         }
-        // A fetch that ends at its deadline, its `import` then set and a git that won't stop
-        // ended, all before the 5 s with time to start and end.
-        let whole = TURN_FETCH_BY + IMPORT_GRACE + grace * 2 + Duration::from_millis(300);
-        assert!(whole <= Duration::from_secs(5), "{whole:?}");
+        let told = Told::parse(&args[3..]).unwrap();
+        assert_eq!((told.status, told.launch.as_deref()), (session.status.into(), Some("41-7")));
+        let line = run(v["statusLine"]["command"].as_str().unwrap());
+        assert_eq!(
+            line,
+            ["statusline", "--outbox", &dir.display().to_string(), "--launch", "41-7"]
+        );
     }
 
     /// A note of a fetch that didn't bring the branch in, or that it didn't follow, reads back as
@@ -2429,7 +2290,6 @@ mod tests {
                 name: Some("acme lead/ENG-52".into()),
                 launch: Some("41-7".into()),
                 cli: Some("Codex".into()),
-                ..Told::default()
             })
         );
         // A path that isn't UTF-8 can't be written in the settings: such a session's hooks are
@@ -2468,7 +2328,6 @@ mod tests {
                 name: Some("ENG-52".into()),
                 launch: Some("41-7".into()),
                 cli: Some("Codex".into()),
-                ..Told::default()
             }
         );
         // What the command line leaves out stays out: nothing fills it in.
@@ -2511,7 +2370,6 @@ mod tests {
                 name: Some("ENG-52".into()),
                 launch: Some("41-7".into()),
                 cli: Some("Claude".into()),
-                ..Told::default()
             })
         );
         // Outside a session of taskman's there's nothing to go by, and the hook does nothing.

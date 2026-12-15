@@ -61,6 +61,9 @@ pub struct TicketView {
     /// When its session's record of what its conversations cost was last written, as last read
     /// (`spend::file`).
     pub(super) spend_stamp: Option<SystemTime>,
+    /// A sandboxed session's costs as its outbox gave them, in a ledger of its own
+    /// (`app::poll`), as a session's status line keeps its own file.
+    pub(super) outbox_spend: crate::spend::Ledger,
     /// A Local files ticket's file and its modification time when last read; the panel rereads
     /// it when either changes.
     pub local_file: Option<(PathBuf, Option<SystemTime>)>,
@@ -92,6 +95,9 @@ pub struct TicketView {
     /// Which start of its session the pane runs (`launch::launch_id`), which its hooks' records
     /// name; see `takes`.
     pub(super) launch: Option<String>,
+    /// A sandboxed session's Stop counter as the poll last read it from its outbox (`outbox`):
+    /// any change is a turn's end.
+    pub(super) outbox_stop: Option<u64>,
     /// Why its session didn't start the last time it was tried: the owner lock couldn't be taken
     /// (`start_session`), as "<file>: <error>". Enter tries again.
     pub lock_error: Option<String>,
@@ -195,6 +201,7 @@ impl TicketView {
             fetch_note: None,
             fetch_stamp: None,
             spend_stamp: None,
+            outbox_spend: Default::default(),
             local_file: None,
             creating: false,
             creation: None,
@@ -207,6 +214,7 @@ impl TicketView {
             name: None,
             hold: None,
             launch: None,
+            outbox_stop: None,
             lock_error: None,
             gone: None,
             away: None,

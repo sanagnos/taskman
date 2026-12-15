@@ -40,8 +40,8 @@ pub(in crate::app) enum Reply {
     /// A step recovery asked for hasn't finished in `STEP_LIMIT`: the record is said to be left
     /// alone until it does, when `Recovered` follows.
     Stalled { record: String, why: String },
-    /// A fetch a refresh asked for answered (`fetch_clone`).
-    Fetched { record: String, res: Result<clone::fetch::Fetched, String> },
+    /// A fetch answered (`fetch_clone`): one a refresh asked for, or one a turn's end started.
+    Fetched { record: String, res: Result<clone::fetch::Fetched, String>, asked: bool },
 }
 
 pub(in crate::app) struct Reserved {
@@ -289,7 +289,7 @@ impl App {
             Reply::Built { n, record, res } => self.built(n, &record, res),
             Reply::Seen { record, seen, start } => self.seen(&record, &seen, start),
             Reply::Recovered { record, step, res } => self.recovered(&record, step, res),
-            Reply::Fetched { record, res } => self.fetched(&record, res),
+            Reply::Fetched { record, res, asked } => self.fetched(&record, res, asked),
             Reply::Stalled { record, why } => {
                 if let Some(r) = self.record(&record) {
                     let key = self.clones[r].owner.key.clone();
@@ -561,9 +561,10 @@ impl App {
         }
     }
 
-    /// Fetches ticket `i`'s branch from its clone on a worker, as a refresh asks (`clone::fetch`):
-    /// only a clone that's ready and not being recovered, and one fetch of it at a time.
-    pub(in crate::app) fn fetch_clone(&mut self, i: usize) -> bool {
+    /// Fetches ticket `i`'s branch from its clone on a worker (`clone::fetch`), as a refresh asks
+    /// (`asked`) or at a turn's end its outbox shows (`app::poll`): only a clone that's ready and
+    /// not being recovered, and one fetch of it at a time.
+    pub(in crate::app) fn fetch_clone(&mut self, i: usize, asked: bool) -> bool {
         let Some(id) = self.tickets.get(i).and_then(|tv| tv.t.clone_id.clone()) else {
             return false;
         };
@@ -585,14 +586,15 @@ impl App {
                     clone::fetch::fetch(&host, &record, clone::fetch::Why::Asked, FETCH_LIMIT)
                 })
                 .and_then(|r| r);
-            let _ = tx.send(Msg::Clone(Reply::Fetched { record: record.id, res }));
+            let _ = tx.send(Msg::Clone(Reply::Fetched { record: record.id, res, asked }));
         }));
         true
     }
 
-    /// A refresh's fetch of record `id` answered: its note goes where a turn's end puts it
-    /// (`hook::write_fetched`), and is taken as read, as a toast says it now.
-    fn fetched(&mut self, id: &str, res: Result<clone::fetch::Fetched, String>) {
+    /// A fetch of record `id` answered: its note goes beside the ticket's status file
+    /// (`hook::write_fetched`), and is taken as read, as a toast says it now: always for one a
+    /// refresh asked for, and for a turn's only when its note is new.
+    fn fetched(&mut self, id: &str, res: Result<clone::fetch::Fetched, String>, asked: bool) {
         self.fetching.remove(id);
         let Some(i) = self.tickets.iter().position(|tv| tv.t.clone_id.as_deref() == Some(id))
         else {
@@ -608,11 +610,15 @@ impl App {
         let path = crate::hook::fetched_path(&status);
         tv.fetch_stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let shown = note.map(|(none, why)| (none, crate::untrusted::line(&why)));
+        let new = shown != tv.fetch_note;
         tv.fetch_note = shown.clone();
+        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         let name = tv.t.display().to_string();
         match shown {
-            None => self.toast(format!("Fetched {name}'s branch")),
-            Some(n) => self.warn(super::poll::fetch_toast(&name, &n)),
+            None if asked => self.toast(format!("Fetched {name}'s branch")),
+            None => {}
+            Some(n) if asked || new => self.warn(super::poll::fetch_toast(&name, &n)),
+            Some(_) => {}
         }
     }
 

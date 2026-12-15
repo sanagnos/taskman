@@ -627,7 +627,9 @@ impl App {
                 t.key
             );
             brief += &crate::sandbox::launch::brief(policy);
-            let status = store::status_file(&t.repo, &t.key);
+            let outbox = crate::clone::outbox(&store::state_dir(), &policy.record);
+            // The hook's own record, in its outbox, as nothing else of taskman's is in its jail.
+            let status = outbox.join(hook::OUTBOX_RECORD);
             let told = hook::Session {
                 ticket: &t.key,
                 status: &status,
@@ -638,9 +640,8 @@ impl App {
                 cli: t.cli,
             };
             let guarded = hook::Guarded::current();
-            let state = store::state_dir();
             let settings =
-                hook::sandboxed_settings_json(&self.exe, &state, &guarded, &told, policy)?;
+                hook::sandboxed_settings_json(&self.exe, &outbox, &guarded, &told, policy)?;
             let mut args = crate::sandbox::launch::flags();
             args.extend(t.cli.args(session, &brief, resume, &[settings]));
             let whole = Some(crate::sandbox::launch::env(policy));
@@ -924,16 +925,18 @@ mod tests {
             assert_eq!(path.iter().fold(&settings, |v, k| &v[*k]), &json!(value), "{path:?}");
         }
         let hook = settings["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
-        let state = crate::store::state_dir();
-        let (exe, state) = (hook::shell_quote(&app.exe), hook::shell_quote(&state));
-        let start = format!("{exe} sandbox-hook {state} done ");
+        // Told its outbox, the one folder of taskman's in its jail.
+        let outbox = crate::clone::outbox(&crate::store::state_dir(), &policy.record);
+        let (exe, outbox) = (hook::shell_quote(&app.exe), hook::shell_quote(&outbox));
+        let start = format!("{exe} sandbox-hook {outbox} done ");
         assert!(hook.starts_with(&start) && hook.ends_with(" || exit 1"), "{hook}");
         assert!(hook.contains(" --cwd '/work/clones/ENG-52' --repo "), "{hook}");
         assert!(settings["permissions"]["allow"].is_null(), "{settings}");
         // Only git's status kept out, over any settings' `env` that says otherwise.
         assert_eq!(settings["env"], json!({ "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1" }));
         let line = settings["statusLine"]["command"].as_str().unwrap();
-        assert!(line.contains(" statusline --status ") && !line.contains("--user"), "{line}");
+        assert!(line.contains(&format!(" statusline --outbox {outbox} ")), "{line}");
+        assert!(!line.contains("--user") && !line.contains("--status"), "{line}");
         let env = |k: &str| cmd.get_env(k).map(|v| v.to_string_lossy().into_owned());
         assert_eq!(env("PATH").as_deref(), Some("/usr/bin"));
         assert_eq!(env("GIT_CONFIG_PARAMETERS"), None);

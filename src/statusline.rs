@@ -178,6 +178,9 @@ pub struct Line {
     user: PathBuf,
     /// The session's folder and its project's main checkout.
     projects: Vec<PathBuf>,
+    /// A sandboxed session's outbox, where it notes the limits and the cost instead
+    /// (`outbox::note_limits`, `outbox::note_cost`).
+    outbox: Option<PathBuf>,
 }
 
 impl Line {
@@ -190,6 +193,7 @@ impl Line {
             launch: "41-7".into(),
             user: "/home/tester/.claude/settings.json".into(),
             projects: vec!["/src/acme".into()],
+            outbox: None,
         }
     }
 
@@ -200,17 +204,18 @@ impl Line {
         Line::of(&[cwd, repo], &Cli::Claude.home().join("settings.json"), status, launch)
     }
 
-    /// A sandboxed session's, for start `launch` with its status file at `status`: it saves the
-    /// limits and the cost, and runs no line of the user's, which would run on the host, in the
-    /// clone (`command` names no settings file, and `run` then runs nothing).
+    /// A sandboxed session's, for start `launch` with its outbox at `outbox`, run in its jail: it
+    /// notes the limits and the cost there, and runs no line of the user's (`command` names no
+    /// settings file, and `run` then runs nothing).
     #[cfg(target_os = "linux")]
-    pub fn sandboxed(status: &Path, launch: &str) -> Line {
+    pub fn sandboxed(outbox: &Path, launch: &str) -> Line {
         Line {
             own: Own::Quiet,
-            status: status.into(),
+            status: PathBuf::new(),
             launch: launch.into(),
             user: PathBuf::new(),
             projects: Vec::new(),
+            outbox: Some(outbox.into()),
         }
     }
 
@@ -230,6 +235,7 @@ impl Line {
             launch: launch.into(),
             user: user.into(),
             projects: folders,
+            outbox: None,
         }
     }
 
@@ -239,12 +245,20 @@ impl Line {
         if self.own == Own::Leave {
             return None;
         }
-        let mut command = format!(
-            "{} statusline --status {} --launch {}",
-            shell_quote(exe),
-            shell_quote(&self.status),
-            quote(&self.launch),
-        );
+        let mut command = match &self.outbox {
+            Some(outbox) => format!(
+                "{} statusline --outbox {} --launch {}",
+                shell_quote(exe),
+                shell_quote(outbox),
+                quote(&self.launch),
+            ),
+            None => format!(
+                "{} statusline --status {} --launch {}",
+                shell_quote(exe),
+                shell_quote(&self.status),
+                quote(&self.launch),
+            ),
+        };
         if !self.user.as_os_str().is_empty() {
             command += &format!(" --user {}", shell_quote(&self.user));
         }
@@ -260,6 +274,8 @@ impl Line {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Args {
     status: Option<PathBuf>,
+    /// A sandboxed session's outbox (`Line::sandboxed`).
+    outbox: Option<PathBuf>,
     /// Which start of the session runs it. A session an older taskman started says none.
     launch: Option<String>,
     user: Option<PathBuf>,
@@ -274,6 +290,7 @@ impl Args {
             let mut path = || args.next().map(PathBuf::from).filter(|p| p.is_absolute());
             match arg.as_str() {
                 "--status" => out.status = path(),
+                "--outbox" => out.outbox = path(),
                 "--launch" => {
                     out.launch = args.next().filter(|l| !l.is_empty() && l.len() <= 128).cloned();
                 }
@@ -293,11 +310,34 @@ fn named(input: &[u8]) -> Option<PathBuf> {
     v["workspace"]["project_dir"].as_str().map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
+/// How much of a sandboxed session's status line input is read (spec S2's bound).
+const OUTBOX_INPUT_MOST: u64 = 1 << 20;
+
+/// Notes in a sandboxed session's `outbox` what its status line's input `text` says, as numbers:
+/// the account's limits and what its conversation has cost.
+fn note_in_outbox(outbox: &Path, text: &str, now: i64) {
+    if let Some(reading) = Cli::Claude.limits(text, now) {
+        let _ = crate::outbox::note_limits(outbox, &reading);
+    }
+    if let Some((session, cost)) = spend::reading(text) {
+        let _ = crate::outbox::note_cost(outbox, &session, cost);
+    }
+}
+
 /// `taskman statusline`, run by Claude Code with the status line's input on stdin and `args` as
 /// the TUI wrote them.
 pub fn run(args: &[String]) -> i32 {
     let args = Args::parse(args);
     let mut input = Vec::new();
+    if let Some(outbox) = &args.outbox {
+        // In a sandboxed session's jail: numbers only, into its outbox, and no line printed.
+        if std::io::stdin().take(OUTBOX_INPUT_MOST).read_to_end(&mut input).is_ok()
+            && let Ok(text) = std::str::from_utf8(&input)
+        {
+            note_in_outbox(outbox, text, crate::util::now());
+        }
+        return 0;
+    }
     if std::io::stdin().read_to_end(&mut input).is_err() {
         return 0;
     }
@@ -638,6 +678,7 @@ mod tests {
             Args::parse(&words[2..]),
             Args {
                 status: Some(status.into()),
+                outbox: None,
                 launch: Some("41-1796139600-7".into()),
                 user: Some(f.user.clone()),
                 projects: vec![f.project.clone(), f.main.clone()],
@@ -686,6 +727,30 @@ mod tests {
         assert_eq!(Line::at_start(&cwd, &repo, &status, "41-7").own, theirs());
     }
 
+    /// A sandboxed session's status line notes in its outbox, as numbers, the limits and the
+    /// conversation's cost a real input gave, which the TUI reads back as they were.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_line_notes_numbers_in_its_outbox() {
+        let outbox = crate::store::scratch::dir().join("line-outbox");
+        std::fs::create_dir_all(&outbox).unwrap();
+        let text = std::fs::read_to_string("tests/fixtures/limits/claude-both.json").unwrap();
+        let now = 1_738_400_000;
+        note_in_outbox(&outbox, &text, now);
+        let read = crate::outbox::limits(&outbox).unwrap();
+        let want = Cli::Claude.limits(&text, now).unwrap();
+        let used: Vec<_> = read.windows.iter().map(|w| (w.minutes, w.used, w.resets_at)).collect();
+        let wanted: Vec<_> =
+            want.windows.iter().map(|w| (w.minutes, w.used, w.resets_at)).collect();
+        assert_eq!(used, wanted);
+        let (session, cost) = spend::reading(&text).unwrap();
+        assert_eq!(crate::outbox::costs(&outbox), [(session, cost)]);
+        let line = Line::sandboxed(&outbox, "41-7").command(Path::new("/opt/taskman")).unwrap();
+        assert!(
+            line.contains("--outbox") && !line.contains("--status") && !line.contains("--user")
+        );
+    }
+
     #[test]
     fn arguments_it_does_not_know_are_passed_over() {
         let args =
@@ -695,6 +760,7 @@ mod tests {
             args(&["--later", "--status", "/s.json", "x", "--project", "/a", "--project", "/b"]),
             Args {
                 status: Some("/s.json".into()),
+                outbox: None,
                 launch: None,
                 user: None,
                 projects: vec!["/a".into(), "/b".into()]

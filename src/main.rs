@@ -43,6 +43,7 @@ mod local;
 mod markdown;
 mod net;
 mod notify;
+mod outbox;
 mod proc;
 mod process;
 mod proctree;
@@ -442,23 +443,22 @@ fn taskman() -> anyhow::Result<()> {
             hook::run(state, args.get(3..).unwrap_or(&[]), None);
             return Ok(());
         }
-        // A sandboxed session's hook, `sandbox-hook STATE_FOLDER STATE ...`: its git goes by the
-        // records in the state folder its command line names. A command an older taskman doesn't
-        // know, so after a downgrade a sandboxed session still running fails its hooks (exit 2,
-        // which the command turns into 1: `hook::sandboxed_settings_json`) rather than have one
-        // without the guard run git in its clone.
+        // A sandboxed session's hook, `sandbox-hook OUTBOX STATE ...`, run in its jail: it writes
+        // only its outbox (`hook::run`). A command an older taskman doesn't know, so after a
+        // downgrade a sandboxed session still running fails its hooks (exit 2, which the command
+        // turns into 1: `hook::sandboxed_settings_json`).
         Some("sandbox-hook") => {
-            // First, out of the clone the CLI starts it in, whose files the session writes: into
-            // the state folder its command line names, never one the environment says.
-            let state = std::path::Path::new(args.get(2).map_or("", String::as_str));
-            if !state.is_absolute() || std::env::set_current_dir(state).is_err() {
-                eprintln!("taskman: a sandboxed session's hook can't go to its state folder");
+            // First, out of the clone the CLI starts it in, whose files the session writes.
+            let outbox = std::path::Path::new(args.get(2).map_or("", String::as_str));
+            if !outbox.is_absolute() || std::env::set_current_dir(outbox).is_err() {
+                eprintln!("taskman: a sandboxed session's hook can't go to its outbox");
                 std::process::exit(1);
             }
-            clone::guard_from(state);
+            // It runs no git.
+            clone::guard_refusing();
             proc::stop_on_signals();
             let word = args.get(3).map(String::as_str).unwrap_or("idle");
-            hook::run(word, args.get(4..).unwrap_or(&[]), Some(state));
+            hook::run(word, args.get(4..).unwrap_or(&[]), Some(outbox));
             return Ok(());
         }
         // Run by Claude Code as a session's status line (`hook::settings_json`). No signal

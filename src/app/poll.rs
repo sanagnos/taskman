@@ -475,6 +475,7 @@ impl App {
         let now = crate::util::now();
         let limits_before = self.usage_line(now, usize::MAX);
         let mut fetch_notes = Vec::new();
+        let mut turn_ends = Vec::new();
         for (i, tv) in self.tickets.iter_mut().enumerate() {
             if let Some(Away::Leaving(at)) = tv.away {
                 if tv.session.as_mut().is_none_or(Session::ended) || at.elapsed() >= HAND_OFF_WAIT {
@@ -509,10 +510,30 @@ impl App {
                 }
             }
             let path = store::status_file(&tv.t.repo, &tv.t.key);
-            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            // A sandboxed session's hooks write its outbox, in its jail, never the status file.
+            let outbox =
+                tv.t.clone_id.as_deref().map(|id| crate::clone::outbox(&store::state_dir(), id));
+            let mtime = match &outbox {
+                Some(outbox) => outbox_stamp(outbox),
+                None => std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+            };
             if mtime.is_some() && mtime != tv.status.mtime {
                 tv.status.mtime = mtime;
-                let record = status_file::read(&path);
+                let record = match &outbox {
+                    Some(outbox) => {
+                        let said = crate::outbox::read(outbox);
+                        // A turn's end: any change of the counter, never compared by size.
+                        if said.stop != tv.outbox_stop {
+                            if tv.outbox_stop.is_some() || said.stop.is_some() {
+                                turn_ends.push(i);
+                            }
+                            tv.outbox_stop = said.stop;
+                        }
+                        let projects = outbox.with_file_name("config").join("projects");
+                        outbox_record(&said, tv.launch.as_deref(), &projects)
+                    }
+                    None => status_file::read(&path),
+                };
                 // A hook of an earlier start can write late (see `takes`): not this session's.
                 if let Some(mut rec) = record.filter(|rec| tv.takes(rec)) {
                     tv.status.hook_fired();
@@ -549,8 +570,26 @@ impl App {
             // limits until the next poll, which reads as a login that has none
             // (`App::limit_unit`).
             let spend_file = spend::file(&path);
+            // A sandboxed session's status line notes them in its outbox, as numbers: kept in a
+            // ledger of the ticket's own, as the status line keeps its file, and merged the same.
+            if let Some(outbox) = &outbox {
+                let stamp = outbox_numbers_stamp(outbox);
+                if stamp != tv.spend_stamp {
+                    tv.spend_stamp = stamp;
+                    if let Some(launch) = &tv.launch {
+                        for (conversation, cost) in crate::outbox::costs(outbox) {
+                            tv.outbox_spend.note(&spend::key(launch, &conversation), now, cost);
+                        }
+                    }
+                    self.cost_seen |= tv.outbox_spend.rose();
+                    self.spend_unsaved |= self.spend.fold(&tv.outbox_spend);
+                    if let Some(reading) = crate::outbox::limits(outbox) {
+                        self.limits.fold(&reading, now);
+                    }
+                }
+            }
             let stamp = std::fs::metadata(&spend_file).and_then(|m| m.modified()).ok();
-            if stamp != tv.spend_stamp {
+            if outbox.is_none() && stamp != tv.spend_stamp {
                 tv.spend_stamp = stamp;
                 if let Some(record) = spend::read(&spend_file) {
                     self.cost_seen |= record.rose();
@@ -563,7 +602,7 @@ impl App {
             // its session.
             let limits_file = limits::file(&path);
             let stamp = std::fs::metadata(&limits_file).and_then(|m| m.modified()).ok();
-            if stamp != tv.limits_stamp {
+            if outbox.is_none() && stamp != tv.limits_stamp {
                 tv.limits_stamp = stamp;
                 if let Some(reading) = limits::read(&limits_file) {
                     self.limits.fold(&reading, now);
@@ -657,6 +696,14 @@ impl App {
                 }
             }
         }
+        // A sandboxed session's turns brought in from its clone, as its hooks can't from its jail.
+        #[cfg(target_os = "linux")]
+        for i in turn_ends {
+            self.fetch_clone(i, false);
+        }
+        // No ticket has a clone where sessions aren't sandboxed.
+        #[cfg(not(target_os = "linux"))]
+        drop(turn_ends);
         for note in fetch_notes {
             self.warn(note);
         }
@@ -776,6 +823,41 @@ pub(super) fn fetch_toast(name: &str, (none, why): &(bool, String)) -> String {
     }
 }
 
+/// When a sandboxed session's outbox last changed, as far as its status goes: the latest of its
+/// state's and its Stop counter's times.
+fn outbox_stamp(outbox: &std::path::Path) -> Option<std::time::SystemTime> {
+    let at = |name| std::fs::symlink_metadata(outbox.join(name)).and_then(|m| m.modified()).ok();
+    at("state").max(at("stop"))
+}
+
+/// When a sandboxed session's status line last noted its costs or the limits in its outbox.
+fn outbox_numbers_stamp(outbox: &std::path::Path) -> Option<std::time::SystemTime> {
+    let at = |p: std::path::PathBuf| std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
+    let costs = std::fs::read_dir(outbox.join("cost"))
+        .ok()
+        .and_then(|files| files.flatten().take(64).filter_map(|f| at(f.path())).max());
+    costs.max(at(outbox.join("limits/at")))
+}
+
+/// The status record a sandboxed session's outbox stands for (`outbox::read`): its state, the
+/// tasks still running, its conversation from its transcripts' names (`projects`), and the start
+/// that's running, as nothing of an earlier one writes there once it's gone (`outbox`). None
+/// without a state.
+fn outbox_record(
+    said: &crate::outbox::Said,
+    launch: Option<&str>,
+    projects: &std::path::Path,
+) -> Option<status_file::Record> {
+    let state = status_file::HookState::from_word(said.state?);
+    Some(status_file::Record {
+        state,
+        background: said.background.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0),
+        session_id: crate::outbox::latest_conversation(projects),
+        launch: launch.map(String::from),
+        ts: crate::util::now(),
+        ..Default::default()
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -213,7 +213,15 @@ impl App {
             None => Err("its clone's record is gone".into()),
         };
         match checked {
-            Ok(()) => self.spawn_session(i, hold, woken, Given::Sandbox(&policy), None),
+            Ok(()) => {
+                // Nothing of its last start's is taken as this one's (`outbox`). Its Stop counter
+                // stays, and the poll compares it with what it last saw.
+                crate::outbox::clear_start(&crate::clone::outbox(
+                    &store::state_dir(),
+                    &policy.record,
+                ));
+                self.spawn_session(i, hold, woken, Given::Sandbox(&policy), None);
+            }
             Err(why) => self.refuse_start(i, &why),
         }
     }

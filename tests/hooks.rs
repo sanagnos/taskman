@@ -435,60 +435,59 @@ fn stop_with_git(dir: &Path, repo: &Path, head: &str, git: &str) -> (String, Dur
 }
 
 /// A sandbox-off session's hook reads nothing of the sandbox's: with a tickets.json it can't read,
-/// its git still runs, as it did before there were sandboxed sessions. A sandboxed session's hook
-/// goes by the state folder its command line names, never the environment's: its git runs only
-/// once that's read.
+/// its git still runs, as it did before there were sandboxed sessions. A sandboxed session's hook,
+/// which runs in its jail, writes only its outbox, as words and numbers: it runs no git, reads no
+/// state folder and writes nothing beside the status file the environment names.
 #[test]
-fn only_a_sandboxed_hook_goes_by_the_saved_clones() {
+fn a_sandboxed_hook_writes_only_its_outbox() {
     let dir = scratch_dir("hook-guard");
     let state = dir.join("state/taskman");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(state.join("tickets.json"), "not json").unwrap();
     let ran = dir.join("git.ran");
     let git = format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", ran.display());
-    let status = dir.join("status/acme/ENG-52.json");
-    let (status, here) = (status.to_str().unwrap(), dir.to_str().unwrap());
-    // A sandboxed hook goes by its command line alone: what follows the state, as the TUI writes.
-    let told = ["--status", status, "--cwd", here, "--repo", here];
-    let run_with = |words: &[&str], told: &[&str]| {
-        let _ = std::fs::remove_file(&ran);
-        let words: Vec<&str> = words.iter().chain(told).copied().collect();
-        let (mut child, _) = start_hook(&dir, &dir, "abc", &git, &words);
-        let code = child.wait().unwrap().code();
-        (ran.exists(), code)
-    };
+    let outbox = dir.join("clones/0123456789abcdef/outbox");
+    std::fs::create_dir_all(&outbox).unwrap();
+    let here = dir.to_str().unwrap();
     let run = |words: &[&str]| {
-        let told: &[&str] = if words[0] == "hook" { &[] } else { &told };
-        let (ran, code) = run_with(words, told);
-        assert_eq!(code, Some(0), "{words:?}");
-        ran
+        let _ = std::fs::remove_file(&ran);
+        let (mut child, status) = start_hook(&dir, &dir, "abc", &git, words);
+        let code = child.wait().unwrap().code();
+        (ran.exists(), code, status)
     };
-    assert!(run(&["hook", "done"]), "a sandbox-off hook's git didn't run");
-    let folder = state.to_str().unwrap();
-    assert!(!run(&["sandbox-hook", folder, "done"]), "a sandboxed hook ran git unguarded");
-    // The command line's folder and the environment's hold different states, so a hook that read
-    // the environment's would do otherwise: none in the one named, and the environment's fine.
-    let elsewhere = dir.join("elsewhere");
-    std::fs::create_dir_all(&elsewhere).unwrap();
-    let named = elsewhere.to_str().unwrap();
-    std::fs::write(state.join("tickets.json"), "{}").unwrap();
-    assert!(!run(&["sandbox-hook", named, "done"]), "the environment's state folder was read");
-    // The one named fine, and the environment's not.
-    std::fs::write(elsewhere.join("tickets.json"), "{}").unwrap();
-    std::fs::write(state.join("tickets.json"), "not json").unwrap();
-    assert!(run(&["sandbox-hook", named, "done"]), "the named state folder wasn't read");
-    // Its git runs only with both folders on its command line, never the environment's or the
-    // input's (`TASKMAN_CWD` names one here).
-    let (ran, code) = run_with(&["sandbox-hook", named, "done"], &told[..4]);
-    assert!(!ran && code == Some(0), "git ran with no --repo");
-    let (ran, code) = run_with(&["sandbox-hook", named, "done"], &[]);
-    assert!(!ran && code == Some(0), "git ran with what the environment said");
-    // A folder that isn't a full path, or none at all, fails the hook as a plain error, whatever
-    // the environment's says, and runs no git.
-    std::fs::write(state.join("tickets.json"), "{}").unwrap();
-    for folder in ["state/taskman", ""] {
-        let (ran, code) = run_with(&["sandbox-hook", folder, "done"], &told);
-        assert!(!ran && code == Some(1), "{folder:?}: {ran} {code:?}");
+    let (ran_git, code, status) = run(&["hook", "done"]);
+    assert!(ran_git && code == Some(0), "a sandbox-off hook's git didn't run");
+    // What the sandbox-off hook left beside the environment's status file, which a sandboxed
+    // hook mustn't change: it couldn't write that folder in its jail.
+    let beside = || -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(status.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap())
+            })
+            .filter(|(name, _)| !name.ends_with(".turn.jsonl"))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = beside();
+    let folder = outbox.to_str().unwrap();
+    let told = ["--cwd", here, "--repo", here, "--launch", "41-7", "--cli", "Claude"];
+    let words: Vec<&str> = ["sandbox-hook", folder, "done"].into_iter().chain(told).collect();
+    let (ran_git, code, _) = run(&words);
+    assert!(!ran_git && code == Some(0), "{ran_git} {code:?}");
+    let read = |name: &str| std::fs::read_to_string(outbox.join(name)).unwrap_or_default();
+    assert_eq!((read("state").as_str(), read("stop").as_str()), ("done", "1"));
+    let (_, _, _) = run(&words);
+    assert_eq!(read("stop"), "2", "each turn's end counts one more");
+    assert!(beside() == before, "written beside the environment's status file");
+    assert!(!state.join("status").exists(), "written in the state folder");
+    // An outbox that isn't a full path, or none at all, fails the hook as a plain error, and
+    // runs no git.
+    for folder in ["clones/0123456789abcdef/outbox", ""] {
+        let (ran_git, code, _) = run(&["sandbox-hook", folder, "done"]);
+        assert!(!ran_git && code == Some(1), "{folder:?}: {ran_git} {code:?}");
     }
 }
 

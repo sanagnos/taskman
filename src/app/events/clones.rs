@@ -1058,16 +1058,16 @@ fn a_refreshs_fetch_says_what_came_across() {
     app.select(i);
     // A refresh fetches on a worker (`refresh_selected`), whose answer is said: here, that its
     // clone isn't there.
-    assert!(app.fetch_clone(i));
+    assert!(app.fetch_clone(i, true));
     assert!(app.fetching.contains(&id));
     settle_until(&mut app, |app| app.fetching.is_empty());
     let said = toast(&app).unwrap_or_default();
     assert!(said.starts_with("ENG-52's branch wasn't fetched: "), "{said}");
     // While one runs, another refresh starts none.
     app.fetching.insert(id.clone());
-    assert!(!app.fetch_clone(i), "a second fetch started");
+    assert!(!app.fetch_clone(i, true), "a second fetch started");
     let res = Err("its clone is gone".to_string());
-    app.on_clone(Reply::Fetched { record: id.clone(), res });
+    app.on_clone(Reply::Fetched { record: id.clone(), res, asked: true });
     assert!(app.fetching.is_empty());
     assert_eq!(toast(&app), Some("ENG-52's branch wasn't fetched: its clone is gone"));
     app.toast = None;
@@ -1075,7 +1075,7 @@ fn a_refreshs_fetch_says_what_came_across() {
     assert_eq!(toast(&app), None, "said twice");
     let commit = "a".repeat(40);
     let res = Ok(crate::clone::fetch::Fetched { commit, kept: None });
-    app.on_clone(Reply::Fetched { record: id, res });
+    app.on_clone(Reply::Fetched { record: id, res, asked: true });
     assert_eq!(toast(&app), Some("Fetched ENG-52's branch"));
     assert_eq!(app.tickets[i].fetch_note, None);
     let status = store::status_file(&app.tickets[i].t.repo, &app.tickets[i].t.key);
@@ -1099,4 +1099,74 @@ fn a_sandbox_off_state_is_saved_as_main_saves_it() {
         let ours = std::fs::read_to_string(ours).unwrap();
         assert_eq!(ours, std::fs::read_to_string(main.join(file)).unwrap(), "{file}");
     }
+}
+
+/// A sandboxed session's hooks and status line write its outbox, in its jail, and the poll reads it
+/// back: its state is the session's, any change of its Stop counter is a turn's end that fetches
+/// its branch, its costs and limits are folded as a status line's file is, and what isn't a word
+/// or a number shows nothing.
+#[test]
+fn a_sandboxed_sessions_outbox_is_its_status() {
+    use crate::status_file::{HookState, Record};
+    let (mut app, i) = sandboxed_eng_52();
+    let id = app.tickets[i].t.clone_id.clone().unwrap();
+    let _ = attach(&mut app, "ENG-52", "");
+    app.tickets[i].launch = Some("41-7".into());
+    let outbox = crate::clone::outbox(&store::state_dir(), &id);
+    std::fs::create_dir_all(&outbox).unwrap();
+    // Its CLI's transcripts, in its own config folder: their names are its conversation.
+    let conversation = "0d7f3c2e-6f0b-4a39-9c51-1f2e3d4c5b6a";
+    let projects = outbox.with_file_name("config").join("projects/-work-clones-ENG-52");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(projects.join(format!("{conversation}.jsonl")), "{}").unwrap();
+    let working = Record { state: HookState::Working, ..Default::default() };
+    crate::outbox::publish(&outbox, &working, false).unwrap();
+    app.poll_status();
+    assert_eq!(app.tickets[i].status.state, AgentState::Working);
+    assert!(app.fetching.is_empty(), "fetched before a turn ended");
+    assert_eq!(app.tickets[i].t.session_id.as_deref(), Some(conversation));
+    // A turn's end: the Stop counter moves, and its branch is fetched.
+    let done = Record { state: HookState::Done, ..Default::default() };
+    crate::outbox::publish(&outbox, &done, true).unwrap();
+    stamped(&outbox, "stop", 1);
+    app.poll_status();
+    assert_eq!(app.tickets[i].status.state, AgentState::Done);
+    assert!(app.fetching.contains(&id), "no fetch at a turn's end");
+    settle_until(&mut app, |app| app.fetching.is_empty());
+    // Read again unchanged, it fetches nothing more.
+    app.poll_status();
+    assert!(app.fetching.is_empty());
+    // Its costs and limits, as its status line notes them.
+    let now = crate::util::now();
+    let week = crate::limits::Window { minutes: 10_080, resets_at: Some(now + 3_600), used: 41.2 };
+    let reading = crate::limits::Reading {
+        at: now,
+        cli: crate::store::Cli::Claude.label().into(),
+        windows: vec![week],
+        ..Default::default()
+    };
+    crate::outbox::note_limits(&outbox, &reading).unwrap();
+    // A start's first reading is where its counter starts, and what it rose by is what was spent.
+    crate::outbox::note_cost(&outbox, conversation, 1_000).unwrap();
+    app.poll_status();
+    let all = crate::spend::Period { start: 0, end: i64::MAX, date: 0 };
+    assert_eq!(app.spend.spent(&all), 0);
+    crate::outbox::note_cost(&outbox, conversation, 13_340).unwrap();
+    stamped(&outbox, &format!("cost/{conversation}"), 3);
+    app.poll_status();
+    assert_eq!(app.spend.spent(&all), 12_340);
+    assert!(app.cost_seen);
+    assert_eq!(app.limits.week(crate::store::Cli::Claude, now), Some(41.2), "no limits folded");
+    // What isn't one of its words shows nothing new.
+    std::fs::write(outbox.join("state"), "\u{1b}[2Jowned").unwrap();
+    stamped(&outbox, "state", 2);
+    app.poll_status();
+    assert_eq!(app.tickets[i].status.state, AgentState::Done);
+}
+
+/// Gives file `name` in `outbox` a time of its own, `n` seconds from now, as a later write gets on
+/// any file system, however coarse its times.
+fn stamped(outbox: &Path, name: &str, n: u64) {
+    let file = std::fs::File::options().write(true).open(outbox.join(name)).unwrap();
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(n)).unwrap();
 }

@@ -790,6 +790,24 @@ pub fn guard_off() {
     with_guard(|g| g.set(Source::Off));
 }
 
+/// The folder of record `id`'s own beside its clone, in the state folder `state`: the jail's home,
+/// its config entries, caches and outbox (`sandbox::cage`), and nothing of the clone's.
+pub fn own_folder(state: &Path, id: &str) -> PathBuf {
+    state.join("clones").join(id)
+}
+
+/// Record `id`'s outbox (`outbox`), in its own folder (`own_folder`).
+pub fn outbox(state: &Path, id: &str) -> PathBuf {
+    own_folder(state, id).join("outbox")
+}
+
+/// Has the guard refuse every git call: a sandboxed session's hook, which runs in its jail and
+/// runs no git. Not a records file, which the session could write in its outbox.
+pub fn guard_refusing() {
+    let why = "a sandboxed session's hook runs no git".to_string();
+    with_guard(|g| g.set(Source::Given(Err(why))));
+}
+
 /// Has the guard go by the records in the state folder `state`, for a sandboxed session's hook,
 /// whose command line names the folder (the TUI's own, fixed at the session's start, never one
 /// the environment says): a file that isn't there, or can't be read, refuses every call.
@@ -896,30 +914,6 @@ fn read_listed(path: &Path, missing_ok: bool) -> Result<Paths, String> {
         return Err("a clone's path in it isn't a full path".into());
     }
     Ok(listed.clones.into_iter().map(|r| (r.path, r.real)).collect())
-}
-
-/// Record `id`, as saved in the state folder `state`'s `tickets.json`: for a sandboxed session's
-/// hook, which is told the folder and the id on its command line. Err when it can't be read, as
-/// `read_listed` refuses it, or has no such record.
-#[cfg(target_os = "linux")]
-pub fn record_in(state: &Path, id: &str) -> Result<Record, String> {
-    #[derive(Deserialize)]
-    struct Saved {
-        #[serde(default)]
-        format: Option<u64>,
-        #[serde(default)]
-        clones: Vec<Record>,
-    }
-    let bytes = std::fs::read(state.join("tickets.json")).map_err(|e| e.to_string())?;
-    let saved: Saved = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if saved.format.is_some_and(|n| n > crate::store::TICKETS_FORMAT) {
-        return Err("it's in a format newer than this taskman reads".into());
-    }
-    if let Some(why) = crate::store::old_sandbox_state(&bytes) {
-        return Err(why);
-    }
-    let found = saved.clones.into_iter().find(|r| r.id == id);
-    found.ok_or_else(|| "its clone's record is gone".into())
 }
 
 /// Clears what the guard read, for a test that sets up records of its own.
