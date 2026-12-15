@@ -395,6 +395,13 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn taskman() -> anyhow::Result<()> {
+    // A sandboxed session's start (`sandbox::cage::exec`): first, as it reads nothing but its
+    // arguments, which are paths and so may not be UTF-8.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "sandbox-exec") {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        std::process::exit(sandbox::cage::exec(&args));
+    }
     let Some(args) =
         std::env::args_os().map(|a| a.into_string().ok()).collect::<Option<Vec<String>>>()
     else {

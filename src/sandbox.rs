@@ -1,6 +1,12 @@
 //! Sandboxed sessions: what a sandboxed session needs of the machine it runs on. Its jail is in
 //! `jail.rs`.
 
+// The launch through it comes in a later commit; `exec` is `taskman sandbox-exec`'s.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "sandboxed sessions' launch, in a later commit, uses the rest")
+)]
+pub mod cage;
 pub mod env;
 pub mod launch;
 pub mod preflight;

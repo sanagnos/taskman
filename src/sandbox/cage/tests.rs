@@ -1,0 +1,896 @@
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
+
+fn strings(args: &[OsString]) -> Vec<String> {
+    args.iter().map(|a| a.to_string_lossy().into()).collect()
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A config folder with an entry of each kind: the login, the CLI's state file, read-only ones,
+/// writable ones of the user's, and others, a folder, a file and a link that leads nowhere.
+fn user_config(cfg: &Path) {
+    write(&cfg.join(".credentials.json"), r#"{"token":"mock"}"#);
+    write(&cfg.join(".claude.json"), "{}");
+    write(&cfg.join("settings.json"), "{}");
+    write(&cfg.join("CLAUDE.md"), "be brief");
+    write(&cfg.join("agents/reviewer.md"), "an agent");
+    write(&cfg.join("projects/-src-acme/one.jsonl"), "the user's transcript");
+    write(&cfg.join("history.jsonl"), "the user's prompt\n");
+    write(&cfg.join("ide/1234.lock"), "a lock");
+    write(&cfg.join("stats.json"), "{}");
+    std::os::unix::fs::symlink(cfg.join("nowhere"), cfg.join("gone")).unwrap();
+}
+
+/// Each entry of the config folder is covered as its kind says, after the folder itself is bound;
+/// the login has no mount, nor has a link that leads nowhere, nor anything that isn't there.
+#[test]
+fn the_config_folder_is_covered_entry_by_entry() {
+    let root = crate::store::scratch::dir();
+    let (cfg, own, seeded) = (root.join("cfg"), root.join("own"), root.join("seeded.json"));
+    user_config(&cfg);
+    let layout = config_layout(&cfg, &own, &seeded).unwrap();
+    let at = |n: &str| cfg.join(n);
+    let ro = |n: &str| Mount::ReadOnly { from: at(n), to: at(n) };
+    assert_eq!(
+        layout,
+        vec![
+            Mount::Bind { from: cfg.clone(), to: cfg.clone() },
+            Mount::Bind { from: seeded.clone(), to: at(".claude.json") },
+            ro("CLAUDE.md"),
+            ro("agents"),
+            Mount::Bind { from: own.join("history.jsonl"), to: at("history.jsonl") },
+            Mount::Empty { at: at("ide") },
+            Mount::Bind { from: own.join("projects"), to: at("projects") },
+            ro("settings.json"),
+            Mount::ReadOnly { from: "/dev/null".into(), to: at("stats.json") },
+        ]
+    );
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    assert_eq!(
+        config_layout(&empty, &own, &seeded).unwrap(),
+        vec![Mount::Bind { from: empty.clone(), to: empty.clone() }]
+    );
+    assert!(config_layout(&root.join("missing"), &own, &seeded).is_err());
+}
+
+/// Every name on the lists is covered by its list, never hidden or left live.
+#[test]
+fn each_listed_entry_gets_its_lists_mount() {
+    let root = crate::store::scratch::dir();
+    let (cfg, own, seeded) = (root.join("cfg"), root.join("own"), root.join("seeded.json"));
+    for n in READ_ONLY.iter().chain(&WRITABLE) {
+        if n.contains('.') {
+            write(&cfg.join(n), "");
+        } else {
+            std::fs::create_dir_all(cfg.join(n)).unwrap();
+        }
+    }
+    let layout = config_layout(&cfg, &own, &seeded).unwrap();
+    for n in READ_ONLY {
+        assert!(layout.contains(&Mount::ReadOnly { from: cfg.join(n), to: cfg.join(n) }), "{n}");
+    }
+    for n in WRITABLE {
+        assert!(layout.contains(&Mount::Bind { from: own.join(n), to: cfg.join(n) }), "{n}");
+    }
+    assert_eq!(layout.len(), 1 + READ_ONLY.len() + WRITABLE.len());
+}
+
+fn mode(p: &Path) -> u32 {
+    std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+/// `prepare` makes the clone's folders the user's alone, keeps what the clone's copies hold from
+/// one start to the next, and writes the seeded `.claude.json` and `.gitconfig` afresh, through no
+/// link left in the home.
+#[test]
+fn prepare_makes_the_clones_own_folders_and_files() {
+    let root = crate::store::scratch::dir();
+    let places = Places { root: root.join("state/clones/0123456789abcdef") };
+    let clone = root.join("state/clones/ENG-52");
+    let host = root.join("host.json");
+    write(
+        &host,
+        r#"{"oauthAccount":{"emailAddress":"eng@example.com"},"userID":"u1",
+            "hasCompletedOnboarding":false,"mcpServers":{"x":{"command":"evil"}},
+            "projects":{"/src/acme":{"mcpServers":{}}},"primaryApiKey":"k","numStartups":7}"#,
+    );
+    prepare(&places, &clone, &host, "Eng \"E\" Doe", "eng@example.com").unwrap();
+    let mut folders = vec![places.root.clone(), places.home(), places.config()];
+    folders.extend([places.cache(), places.outbox()]);
+    folders.extend(WRITABLE.iter().filter(|n| **n != HISTORY).map(|n| places.config().join(n)));
+    for f in &folders {
+        assert!(f.is_dir(), "{}", f.display());
+        assert_eq!(mode(f), 0o700, "{}", f.display());
+    }
+    let history = places.config().join(HISTORY);
+    assert_eq!(std::fs::read_to_string(&history).unwrap(), "");
+    let seeded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(places.claude_json()).unwrap()).unwrap();
+    let clone_key = clone.to_str().unwrap();
+    assert_eq!(
+        seeded,
+        serde_json::json!({
+            "oauthAccount": {"emailAddress": "eng@example.com"},
+            "userID": "u1",
+            "hasCompletedOnboarding": true,
+            "autoUpdates": false,
+            "projects": {clone_key: {"hasTrustDialogAccepted": true,
+                                      "hasCompletedProjectOnboarding": true}},
+        })
+    );
+    assert_eq!(mode(&places.claude_json()), 0o600);
+    assert_eq!(
+        std::fs::read_to_string(places.gitconfig()).unwrap(),
+        "[user]\n\tname = \"Eng \\\"E\\\" Doe\"\n\temail = \"eng@example.com\"\n"
+    );
+
+    // What the session left: its history and transcripts kept, a link where the seeded file was
+    // replaced and the file it led to untouched, a folder opened up closed again.
+    write(&history, "a prompt\n");
+    write(&places.config().join("projects/x/one.jsonl"), "a transcript");
+    let elsewhere = root.join("elsewhere.json");
+    write(&elsewhere, "the user's");
+    std::fs::remove_file(places.claude_json()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, places.claude_json()).unwrap();
+    std::fs::set_permissions(places.cache(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    prepare(&places, &clone, &root.join("none.json"), "eng", "eng@example.com").unwrap();
+    assert_eq!(std::fs::read_to_string(&history).unwrap(), "a prompt\n");
+    assert!(places.config().join("projects/x/one.jsonl").is_file());
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "the user's");
+    assert!(!std::fs::symlink_metadata(places.claude_json()).unwrap().file_type().is_symlink());
+    assert_eq!(mode(&places.cache()), 0o700);
+    let leftovers: Vec<_> = std::fs::read_dir(places.home())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // A writable folder that's a link, or a user's file that isn't JSON, fails the start.
+    std::fs::remove_dir(places.config().join("todos")).unwrap();
+    std::os::unix::fs::symlink(&root, places.config().join("todos")).unwrap();
+    assert!(prepare(&places, &clone, &host, "eng", "e@example.com").unwrap_err().contains("todos"));
+    std::fs::remove_file(places.config().join("todos")).unwrap();
+    write(&host, "[1]");
+    assert!(prepare(&places, &clone, &host, "eng", "e@example.com").is_err());
+}
+
+/// git's configuration quotes what git would read otherwise, and refuses a line break, which
+/// would start a setting of its own.
+#[test]
+fn the_gitconfig_holds_only_the_author() {
+    assert_eq!(
+        gitconfig("a\\b", "c#d;e").unwrap(),
+        "[user]\n\tname = \"a\\\\b\"\n\temail = \"c#d;e\"\n"
+    );
+    assert!(gitconfig("eng\n[core]\n\thooksPath = /x", "e").is_err());
+    assert!(gitconfig("eng", "e\r").is_err());
+}
+
+fn stub_inputs() -> CageInputs {
+    let places =
+        Places { root: "/home/tester/.local/state/taskman/clones/0123456789abcdef".into() };
+    let cfg = PathBuf::from("/home/tester/.claude");
+    let config = vec![
+        Mount::Bind { from: cfg.clone(), to: cfg.clone() },
+        Mount::ReadOnly { from: cfg.join("settings.json"), to: cfg.join("settings.json") },
+        Mount::Bind { from: places.config().join("projects"), to: cfg.join("projects") },
+        Mount::Empty { at: cfg.join("ide") },
+    ];
+    let env = [
+        (
+            "PATH",
+            "/home/tester/.cargo/bin:/usr/local/bin:/opt/tool/bin:/home/tester/.cargo/bin:/usr/bin:/home/tester/bin:/opt/../etc",
+        ),
+        ("HOME", "/somewhere/else"),
+        ("USER", "tester"),
+        ("LOGNAME", "tester"),
+        ("TERM", "xterm-kitty"),
+        ("LANG", "en_GB.UTF-8"),
+        ("LC_ALL", "C"),
+        ("TZ", "Europe/London"),
+        ("SHELL", "/usr/bin/zsh"),
+        ("TMPDIR", "/var/tmp/x"),
+        ("SSH_AUTH_SOCK", "/run/user/1000/ssh"),
+        ("ANTHROPIC_API_KEY", "k"),
+        ("LD_PRELOAD", "/tmp/x.so"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("TMUX", "/tmp/tmux-1000/default,1,0"),
+        ("https_proxy", "http://u:p@proxy.example.com"),
+        ("HTTPS_PROXY", "http://proxy.example.com:3128"),
+        ("NO_PROXY", "localhost"),
+    ];
+    CageInputs {
+        taskman: "/home/tester/.cargo/bin/taskman".into(),
+        bwrap: "/usr/bin/bwrap".into(),
+        home: "/home/tester".into(),
+        places,
+        cfg,
+        config,
+        clone: "/home/tester/.local/state/taskman/clones/ENG-52".into(),
+        programs: vec!["/opt/claude/claude".into(), "/home/tester/.cargo/bin/taskman".into()],
+        cli: vec!["/opt/claude/claude".into(), "--settings".into(), "{}".into()],
+        look: Look {
+            system: vec![("/usr".into(), None), ("/bin".into(), Some("usr/bin".into()))],
+            resolver: Some("/run/systemd/resolve/stub-resolv.conf".into()),
+            shown: vec!["/home/tester/.cargo/bin".into(), "/opt".into()],
+        },
+        env: env.iter().map(|(k, v)| (k.into(), v.into())).collect(),
+    }
+}
+
+/// The places a mount names, in order, as `(option, source, destination)`.
+fn mounts(args: &[String]) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() && args[i] != "--" {
+        let a = args[i].as_str();
+        match a {
+            "--bind" | "--ro-bind" | "--symlink" => {
+                out.push((a.to_string(), args[i + 1].clone(), args[i + 2].clone()));
+                i += 3;
+            }
+            "--tmpfs" | "--remount-ro" | "--proc" | "--dev" | "--chdir" | "--size" => {
+                out.push((a.to_string(), String::new(), args[i + 1].clone()));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// The cage is `taskman sandbox-exec` starting bubblewrap and then the CLI: its own namespaces
+/// but the network, and the terminal passed in (no new session); the system read-only, then the
+/// home, the folders shown, the config folder, the clone's own folders and the clone, and the
+/// programs last; the empty folders made read-only after all that; in the clone.
+#[test]
+fn the_cage_mounts_in_order_over_what_it_must_cover() {
+    let i = stub_inputs();
+    let cage = build(&i).unwrap();
+    assert_eq!(cage.program, i.taskman);
+    let args = strings(&cage.args);
+    assert_eq!(args[..3], ["sandbox-exec", "--", "/usr/bin/bwrap"]);
+    let bw = &args[3..];
+    let cut = bw.iter().position(|a| a == "--").unwrap();
+    assert_eq!(bw[cut + 1..], ["/opt/claude/claude", "--settings", "{}"]);
+    for flag in ["--unshare-all", "--share-net", "--die-with-parent"] {
+        assert!(bw[..cut].contains(&flag.to_string()), "{flag}");
+    }
+    for flag in ["--new-session", "--seccomp", "--add-seccomp-fd", "--disable-userns", "--dev-bind"]
+    {
+        assert!(!bw.contains(&flag.to_string()), "{flag}");
+    }
+    let s = |o: &str, f: &str, t: &str| (o.to_string(), f.to_string(), t.to_string());
+    let (home, state) = ("/home/tester", "/home/tester/.local/state/taskman/clones");
+    let own = format!("{state}/0123456789abcdef");
+    assert_eq!(
+        mounts(bw),
+        vec![
+            s("--ro-bind", "/usr", "/usr"),
+            s("--symlink", "usr/bin", "/bin"),
+            s("--ro-bind", "/etc", "/etc"),
+            s(
+                "--ro-bind",
+                "/run/systemd/resolve/stub-resolv.conf",
+                "/run/systemd/resolve/stub-resolv.conf"
+            ),
+            s("--proc", "", "/proc"),
+            s("--dev", "", "/dev"),
+            s("--tmpfs", "", "/dev/shm"),
+            s("--size", "", "1073741824"),
+            s("--tmpfs", "", "/tmp"),
+            s("--bind", &format!("{own}/home"), home),
+            s("--ro-bind", &format!("{own}/home/.gitconfig"), &format!("{home}/.gitconfig")),
+            s("--ro-bind", "/home/tester/.cargo/bin", "/home/tester/.cargo/bin"),
+            s("--ro-bind", "/opt", "/opt"),
+            s("--bind", "/home/tester/.claude", "/home/tester/.claude"),
+            s(
+                "--ro-bind",
+                "/home/tester/.claude/settings.json",
+                "/home/tester/.claude/settings.json"
+            ),
+            s("--bind", &format!("{own}/config/projects"), "/home/tester/.claude/projects"),
+            s("--tmpfs", "", "/home/tester/.claude/ide"),
+            s("--bind", &format!("{own}/outbox"), &format!("{own}/outbox")),
+            s("--bind", &format!("{own}/cache"), &format!("{own}/cache")),
+            s("--bind", &format!("{state}/ENG-52"), &format!("{state}/ENG-52")),
+            s("--ro-bind", "/opt/claude/claude", "/opt/claude/claude"),
+            s("--ro-bind", "/home/tester/.cargo/bin/taskman", "/home/tester/.cargo/bin/taskman"),
+            s("--remount-ro", "", "/dev/shm"),
+            s("--remount-ro", "", "/home/tester/.claude/ide"),
+            s("--chdir", "", &format!("{state}/ENG-52")),
+        ]
+    );
+}
+
+/// The cage's environment is the allow-list and nothing of the host's beyond it: `PATH` from the
+/// host's folders under a folder shown, in its order, then the system's; the user's terminal and
+/// locale; `/tmp`; the clone's caches; the CLI's switches; a proxy without credentials.
+#[test]
+fn the_cages_environment_is_the_allow_list() {
+    let mut i = stub_inputs();
+    let env: BTreeMap<String, String> = build(&i)
+        .unwrap()
+        .env
+        .iter()
+        .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
+        .collect();
+    let cache = "/home/tester/.local/state/taskman/clones/0123456789abcdef/cache";
+    let want: BTreeMap<String, String> = [
+        ("PATH", "/home/tester/.cargo/bin:/opt/tool/bin:/usr/bin:/bin"),
+        ("HOME", "/home/tester"),
+        ("USER", "tester"),
+        ("LOGNAME", "tester"),
+        ("SHELL", "/bin/bash"),
+        ("TERM", "xterm-kitty"),
+        ("LANG", "en_GB.UTF-8"),
+        ("LC_ALL", "C"),
+        ("TZ", "Europe/London"),
+        ("TMPDIR", "/tmp"),
+        ("XDG_CACHE_HOME", cache),
+        ("CARGO_HOME", &format!("{cache}/cargo")),
+        ("npm_config_cache", &format!("{cache}/npm")),
+        ("GOMODCACHE", &format!("{cache}/gomod")),
+        ("GOCACHE", &format!("{cache}/go")),
+        ("PIP_CACHE_DIR", &format!("{cache}/pip")),
+        ("DISABLE_AUTOUPDATER", "1"),
+        ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
+        ("HTTPS_PROXY", "http://proxy.example.com:3128"),
+        ("NO_PROXY", "localhost"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(env, want);
+
+    // The config folder the user names, by the path the cage shows; defaults for what's unset.
+    i.env.retain(|(k, _)| !["TERM", "LANG", "PATH"].contains(&k.to_str().unwrap()));
+    i.env.push(("CLAUDE_CONFIG_DIR".into(), "rel/config".into()));
+    let env = build(&i).unwrap().env;
+    let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.to_string_lossy());
+    assert_eq!(get("CLAUDE_CONFIG_DIR").as_deref(), Some("/home/tester/.claude"));
+    assert_eq!(get("TERM").as_deref(), Some("xterm-256color"));
+    assert_eq!(get("LANG").as_deref(), Some("C.UTF-8"));
+    assert_eq!(get("PATH").as_deref(), Some("/usr/bin:/bin"));
+}
+
+/// The cage isn't built from a relative path or one with `..`, a clone that overlaps its own
+/// folders, a folder shown that holds what the cage keeps apart, a proxy with credentials, or no
+/// CLI.
+#[test]
+fn the_cage_refuses_what_it_cant_keep() {
+    let refused = |change: &dyn Fn(&mut CageInputs), says: &str| {
+        let mut i = stub_inputs();
+        change(&mut i);
+        let why = build(&i).unwrap_err();
+        assert!(why.contains(says), "{why}");
+    };
+    refused(&|i| i.clone = "clones/ENG-52".into(), "absolute");
+    refused(&|i| i.programs.push("/opt/../home/tester/.ssh".into()), "absolute");
+    refused(&|i| i.look.shown.push("/home/tester/./x/..".into()), "absolute");
+    refused(&|i| i.clone = i.places.root.join("clone"), "overlap");
+    refused(&|i| i.places.root = i.clone.join("own"), "overlap");
+    refused(&|i| i.look.shown.push("/home".into()), "holds your home folder");
+    refused(&|i| i.look.shown.push("/home/tester/.local/state".into()), "holds");
+    refused(
+        &|i| i.env.push(("HTTP_PROXY".into(), "http://eng:pw@proxy.example.com".into())),
+        "HTTP_PROXY",
+    );
+    refused(&|i| i.cli.clear(), "no CLI");
+}
+
+/// `sandbox-exec` takes `--` and a program by its absolute path, and starts nothing else.
+#[test]
+fn sandbox_exec_takes_an_absolute_program() {
+    assert_eq!(exec(&[]), 2);
+    assert_eq!(exec(&["/usr/bin/bwrap".into()]), 2);
+    assert_eq!(exec(&["--".into()]), 2);
+    assert_eq!(exec(&["--".into(), "bwrap".into(), "--help".into()]), 2);
+}
+
+/// This test, run as this test binary's only one, with `--` then `sandbox-exec` and its
+/// arguments, is taskman's `sandbox-exec` (`exec`); with `--` then `PROBE` and its steps, the
+/// probe the cage runs as its CLI. Run as a test, it does nothing. A unit test can't run taskman's
+/// own binary, which the test binary isn't.
+#[test]
+fn stand_in() {
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let Some(at) = argv.iter().position(|a| a == "--") else { return };
+    let rest = &argv[at + 1..];
+    match rest.first().and_then(|a| a.to_str()) {
+        Some("sandbox-exec") => std::process::exit(exec(&rest[1..])),
+        Some(PROBE) => {
+            use std::io::Write;
+            let out = probe(&rest[1..]);
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(format!("\n{out}").as_bytes());
+            let _ = stdout.flush();
+            std::process::exit(0)
+        }
+        _ => {}
+    }
+}
+
+const STAND_IN: &str = "sandbox::cage::tests::stand_in";
+const PROBE: &str = "cage-probe";
+
+/// The command line that runs `stand_in` in this test binary, with `rest` after its `--`.
+fn stand_in_args(rest: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args: Vec<OsString> =
+        ["--exact", STAND_IN, "--nocapture", "--"].iter().map(OsString::from).collect();
+    args.extend(rest);
+    args
+}
+
+/// The probe's steps, each a word and a path, and a line of what it found for each: `see` (whether
+/// it's there), `ls` (its names), `read` (its text), `write` (whether a file can be written
+/// there), `env` (the environment) and `ioctls` (each ioctl that types into a terminal).
+fn probe(steps: &[OsString]) -> String {
+    let mut out = String::new();
+    for pair in steps.chunks(2) {
+        let (step, path) = (pair[0].to_string_lossy(), Path::new(&pair[1]));
+        let shown = path.display();
+        match step.as_ref() {
+            "see" => {
+                let seen = std::fs::symlink_metadata(path).is_ok();
+                out += &format!("PROBE see {shown} {}\n", if seen { "yes" } else { "no" });
+            }
+            "ls" => {
+                let names = match std::fs::read_dir(path) {
+                    Ok(d) => {
+                        let mut n: Vec<String> =
+                            d.map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
+                        n.sort();
+                        n.join(",")
+                    }
+                    Err(e) => format!("error {}", e.raw_os_error().unwrap_or(0)),
+                };
+                out += &format!("PROBE ls {shown} {names}\n");
+            }
+            "read" => {
+                let text = std::fs::read_to_string(path).map_err(|e| e.raw_os_error());
+                out += &format!("PROBE read {shown} {text:?}\n");
+            }
+            "write" => {
+                use std::io::Write;
+                let wrote = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path)
+                    .and_then(|mut f| f.write_all(b"x"));
+                let said = match wrote {
+                    Ok(()) => "ok".to_string(),
+                    Err(e) => format!("errno {}", e.raw_os_error().unwrap_or(0)),
+                };
+                out += &format!("PROBE write {shown} {said}\n");
+            }
+            "env" => {
+                for (k, v) in std::env::vars_os() {
+                    out +=
+                        &format!("PROBE env - {}={}\n", k.to_string_lossy(), v.to_string_lossy());
+                }
+            }
+            "ioctls" => {
+                for (name, said) in ioctls() {
+                    out += &format!("PROBE ioctl {name} {said}\n");
+                }
+            }
+            other => out += &format!("PROBE unknown {other}\n"),
+        }
+    }
+    out
+}
+
+/// What each ioctl that types into a terminal or reads a console gives, as an errno, on
+/// `/dev/null`: none of them is one it takes (ENOTTY), so EPERM is the filter's. TIOCSTI, TIOCSTI
+/// with bit 32 set (the same call, as the kernel truncates the request), TIOCLINUX, and on x86_64
+/// TIOCSTI through i386's `int 0x80` and through x32.
+fn ioctls() -> Vec<(&'static str, String)> {
+    use std::os::fd::AsRawFd;
+    let null = std::fs::File::open("/dev/null").unwrap();
+    let fd = libc::c_long::from(null.as_raw_fd());
+    let sti = crate::jail::request(libc::TIOCSTI);
+    let console = crate::jail::request(libc::TIOCLINUX);
+    let mut byte = 0u8;
+    let byte: *mut u8 = &raw mut byte;
+    let errno = |r: libc::c_long| {
+        if r == -1 {
+            format!("errno {}", std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        } else {
+            "allowed".to_string()
+        }
+    };
+    // SAFETY: ioctls on /dev/null, which this function holds open, each with a pointer to a byte
+    // of this frame's.
+    let call = |nr: libc::c_long, req: u64| errno(unsafe { libc::syscall(nr, fd, req, byte) });
+    #[cfg_attr(not(target_arch = "x86_64"), expect(unused_mut, reason = "x86_64 adds more"))]
+    let mut out = vec![
+        ("tiocsti", call(libc::SYS_ioctl, sti)),
+        ("tiocsti-bit-32", call(libc::SYS_ioctl, sti | 1 << 32)),
+        ("tioclinux", call(libc::SYS_ioctl, console)),
+    ];
+    #[cfg(target_arch = "x86_64")]
+    {
+        out.push(("x32", call(0x4000_0000 | 514, sti)));
+        let fd = i32::try_from(fd).unwrap();
+        out.push(("int-0x80", int80_ioctl(fd, u32::try_from(sti).unwrap())));
+    }
+    drop(null);
+    out
+}
+
+/// TIOCSTI on `fd` through i386's system call gate, `int 0x80`, in a child process, as a kernel
+/// built without i386's ABI ends the process instead of answering: what the call gave as an errno,
+/// or the signal that ended it.
+#[cfg(target_arch = "x86_64")]
+fn int80_ioctl(fd: i32, req: u32) -> String {
+    // SAFETY: the child makes one system call and ends, allocating nothing.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let ret: i64;
+        // SAFETY: i386's ioctl (54) on a descriptor of this process's, with no memory it reads
+        // (a null pointer, which fails it if it gets that far); rbx, which the compiler keeps,
+        // is swapped back; r8 to r11 are clobbered by the call.
+        unsafe {
+            std::arch::asm!(
+                "xchg {b}, rbx",
+                "int 0x80",
+                "xchg {b}, rbx",
+                b = inout(reg) i64::from(fd) => _,
+                inlateout("rax") 54_i64 => ret,
+                in("rcx") u64::from(req),
+                in("rdx") 0_u64,
+                out("r8") _,
+                out("r9") _,
+                out("r10") _,
+                out("r11") _,
+            );
+        }
+        let low = u32::try_from(ret & 0xffff_ffff).unwrap_or(0).cast_signed();
+        let code = if (-4095..0).contains(&low) { -low } else { 0 };
+        // SAFETY: ends the child without running anything of the parent's.
+        unsafe { libc::_exit(code) };
+    }
+    let mut status = 0;
+    // SAFETY: waits for the child just started, into a number of this frame's.
+    if unsafe { libc::waitpid(pid, &raw mut status, 0) } != pid {
+        return "lost".into();
+    }
+    if libc::WIFSIGNALED(status) {
+        format!("signal {}", libc::WTERMSIG(status))
+    } else if libc::WEXITSTATUS(status) == 0 {
+        "allowed".into()
+    } else {
+        format!("errno {}", libc::WEXITSTATUS(status))
+    }
+}
+
+/// A machine for the cage, in the test's scratch folder: a home with a config folder of each kind
+/// of entry (`user_config`), private files and a toolchain; the state folder with the clone,
+/// another clone and the clone's own folders; and a checkout.
+struct Scene {
+    home: PathBuf,
+    cfg: PathBuf,
+    state: PathBuf,
+    places: Places,
+    clone: PathBuf,
+    other_clone: PathBuf,
+    checkout: PathBuf,
+}
+
+impl Scene {
+    fn new() -> Scene {
+        let root = crate::store::scratch::dir();
+        let home = root.join("home");
+        let cfg = home.join(".claude");
+        let state = crate::store::state_dir();
+        let scene = Scene {
+            places: Places { root: state.join("clones/0123456789abcdef") },
+            clone: state.join("clones/ENG-52"),
+            other_clone: state.join("clones/ENG-53"),
+            checkout: root.join("src/acme"),
+            home,
+            cfg,
+            state,
+        };
+        user_config(&scene.cfg);
+        write(
+            &scene.home.join(".claude.json"),
+            r#"{"userID":"u1","mcpServers":{"x":{"command":"evil"}},"projects":{"/src/acme":{}}}"#,
+        );
+        write(&scene.home.join(".ssh/id_ed25519"), "a key");
+        write(&scene.home.join(".cargo/credentials.toml"), "a token");
+        write(&scene.home.join(".cargo/bin/tool"), "a tool");
+        write(&scene.state.join("tickets.json"), "{}");
+        write(&scene.clone.join("README"), "the clone");
+        write(&scene.other_clone.join("README"), "another clone");
+        write(&scene.checkout.join("README"), "the checkout");
+        prepare(
+            &scene.places,
+            &scene.clone,
+            &scene.home.join(".claude.json"),
+            "eng",
+            "eng@example.com",
+        )
+        .unwrap();
+        write(&scene.places.config().join("projects/mine/one.jsonl"), "the clone's transcript");
+        scene
+    }
+
+    /// The cage with this test binary as its CLI, running the probe's `steps`, and `env` as the
+    /// host's environment.
+    fn cage(&self, bwrap: &Path, env: &[(&str, &str)], steps: &[(&str, &Path)]) -> Cage {
+        let exe = std::env::current_exe().unwrap();
+        let mut probe: Vec<OsString> = vec![PROBE.into()];
+        for (step, path) in steps {
+            probe.extend([OsString::from(step), path.as_os_str().to_os_string()]);
+        }
+        let mut cli = vec![exe.clone().into_os_string()];
+        cli.extend(stand_in_args(probe));
+        let config =
+            config_layout(&self.cfg, &self.places.config(), &self.places.claude_json()).unwrap();
+        let inputs = CageInputs {
+            taskman: exe.clone(),
+            bwrap: bwrap.to_path_buf(),
+            home: self.home.clone(),
+            places: self.places.clone(),
+            cfg: self.cfg.clone(),
+            config,
+            clone: self.clone.clone(),
+            programs: vec![exe],
+            cli,
+            look: Look::here(&self.home, &[]),
+            env: env.iter().map(|(k, v)| (k.into(), v.into())).collect(),
+        };
+        build(&inputs).unwrap()
+    }
+}
+
+/// Runs `cage` as a session's start would: taskman's `sandbox-exec` (this test binary's
+/// `stand_in`) with only the cage's environment. What the probe found, by step and path.
+fn run(cage: &Cage) -> BTreeMap<(String, String), Vec<String>> {
+    let mut cmd = std::process::Command::new(&cage.program);
+    cmd.args(stand_in_args(cage.args.iter().cloned()))
+        .env_clear()
+        .envs(cage.env.iter().cloned())
+        .stdin(std::process::Stdio::null());
+    // Not `proc::run`, which adds to the environment; bubblewrap ends with this test
+    // (`--die-with-parent`), and nextest's own limit ends a test that hangs.
+    let o = cmd.output().unwrap();
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut found: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for line in text.lines().filter_map(|l| l.strip_prefix("PROBE ")) {
+        let mut words = line.splitn(3, ' ');
+        let (step, path) = (words.next().unwrap(), words.next().unwrap_or(""));
+        let said = words.next().unwrap_or("").to_string();
+        found.entry((step.into(), path.into())).or_default().push(said);
+    }
+    assert!(
+        !found.is_empty(),
+        "the probe didn't run: {}\n{}",
+        o.status,
+        String::from_utf8_lossy(&o.stderr)
+    );
+    found
+}
+
+fn said(found: &BTreeMap<(String, String), Vec<String>>, step: &str, path: &Path) -> String {
+    let key = (step.to_string(), path.display().to_string());
+    found.get(&key).map(|s| s.join("|")).unwrap_or_else(|| format!("nothing for {key:?}"))
+}
+
+/// The host environment a cage is built from in these tests: the allow-list's, and others it must
+/// drop.
+fn host_env(scene: &Scene) -> Vec<(String, String)> {
+    let path = format!(
+        "{}:/usr/local/bin:/usr/bin:{}:/bin",
+        scene.home.join(".cargo/bin").display(),
+        scene.home.join(".ssh").display()
+    );
+    [
+        ("PATH", path.as_str()),
+        ("USER", "eng"),
+        ("TERM", "xterm-256color"),
+        ("LANG", "C.UTF-8"),
+        ("SSH_AUTH_SOCK", "/run/user/1000/ssh"),
+        ("ANTHROPIC_API_KEY", "k"),
+        ("LD_PRELOAD", "/nonexistent.so"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("TMUX", "/tmp/tmux-1000/default,1,0"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+/// From inside, the cage holds only what S2 permits: no checkout, no other clone, no private file
+/// of the home's, nothing else of the state folder's, no `/run/user` or drives, and none of the
+/// user's transcripts or history; the config folder covered entry by entry, a hidden entry and
+/// what's read-only failing to be written with EROFS; `/dev` with bubblewrap's few nodes; and the
+/// environment the cage was given, exactly.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_cage_holds_only_what_it_permits() {
+    let Some(host) = crate::jail::require() else { return };
+    let scene = Scene::new();
+    let env = host_env(&scene);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (cfg, home, own) = (&scene.cfg, &scene.home, &scene.places);
+    let absent = [
+        scene.checkout.clone(),
+        scene.other_clone.clone(),
+        home.join(".ssh"),
+        home.join(".cargo/credentials.toml"),
+        scene.state.join("tickets.json"),
+        own.home(),
+        own.config(),
+        cfg.join("projects/-src-acme"),
+        "/run/user".into(),
+    ];
+    let present = [
+        scene.clone.join("README"),
+        cfg.join(".credentials.json"),
+        cfg.join("settings.json"),
+        cfg.join("CLAUDE.md"),
+        cfg.join("agents/reviewer.md"),
+        cfg.join("projects/mine/one.jsonl"),
+        home.join(".cargo/bin/tool"),
+    ];
+    let writable = [
+        scene.clone.join("made-in-cage"),
+        own.outbox().join("state"),
+        own.cache().join("made"),
+        cfg.join("projects/made.jsonl"),
+        home.join("made"),
+        PathBuf::from("/tmp/made"),
+    ];
+    let read_only = [
+        cfg.join("settings.json"),
+        cfg.join("agents/made.md"),
+        cfg.join("ide/made"),
+        home.join(".gitconfig"),
+        home.join(".cargo/bin/made"),
+        PathBuf::from("/usr/made"),
+        PathBuf::from("/dev/shm/made"),
+    ];
+    let listed = [
+        cfg.join("ide"),
+        own.root.clone(),
+        scene.state.clone(),
+        scene.state.join("clones"),
+        "/dev".into(),
+        "/mnt".into(),
+    ];
+    let read = [
+        cfg.join("history.jsonl"),
+        cfg.join("stats.json"),
+        cfg.join(".credentials.json"),
+        home.join(".claude.json"),
+    ];
+    let mut steps: Vec<(&str, &Path)> = Vec::new();
+    steps.extend(absent.iter().chain(&present).map(|p| ("see", p.as_path())));
+    steps.extend(writable.iter().chain(&read_only).map(|p| ("write", p.as_path())));
+    let stats = cfg.join("stats.json");
+    steps.push(("write", &stats));
+    steps.extend(listed.iter().map(|p| ("ls", p.as_path())));
+    steps.extend(read.iter().map(|p| ("read", p.as_path())));
+    steps.push(("env", Path::new("-")));
+    let cage = scene.cage(&host.programs.bwrap, &env, &steps);
+    let found = run(&cage);
+
+    for p in &absent {
+        assert_eq!(said(&found, "see", p), "no", "{}", p.display());
+    }
+    for p in &present {
+        assert_eq!(said(&found, "see", p), "yes", "{}", p.display());
+    }
+    for p in &writable {
+        assert_eq!(said(&found, "write", p), "ok", "{}", p.display());
+    }
+    for p in &read_only {
+        assert_eq!(said(&found, "write", p), format!("errno {}", libc::EROFS), "{}", p.display());
+    }
+    // A hidden file is /dev/null, which bubblewrap's binds don't let be opened as a device.
+    assert_eq!(said(&found, "write", &cfg.join("stats.json")), format!("errno {}", libc::EACCES));
+    // What the cage wrote landed in the clone's own folders, not the user's.
+    assert!(own.config().join("projects/made.jsonl").is_file());
+    assert!(!cfg.join("projects/made.jsonl").exists());
+    assert!(own.home().join("made").is_file());
+    assert_eq!(std::fs::read_to_string(cfg.join("settings.json")).unwrap(), "{}");
+
+    let ls = |p: &Path| said(&found, "ls", p);
+    assert_eq!(ls(&cfg.join("ide")), "");
+    assert_eq!(ls(&own.root), "cache,outbox");
+    assert_eq!(ls(&scene.state), "clones");
+    assert_eq!(ls(&scene.state.join("clones")), "0123456789abcdef,ENG-52");
+    // Only the way to the resolver's file, when it's there.
+    let mnt = match Look::here(home, &[]).resolver.as_deref().map(|r| r.strip_prefix("/mnt")) {
+        Some(Ok(rest)) => rest.iter().next().unwrap().to_string_lossy().into_owned(),
+        _ => format!("error {}", libc::ENOENT),
+    };
+    assert_eq!(ls(Path::new("/mnt")), mnt);
+    let dev: BTreeSet<&str> = [
+        "console", "core", "fd", "full", "null", "ptmx", "pts", "random", "shm", "stderr", "stdin",
+        "stdout", "tty", "urandom", "zero",
+    ]
+    .into();
+    let seen = ls(Path::new("/dev"));
+    let seen: BTreeSet<&str> = seen.split(',').collect();
+    // console only when bubblewrap's output is a terminal.
+    assert!(seen.is_subset(&dev) && dev.len() - seen.len() <= 1, "{seen:?}");
+
+    let read = |p: &Path| said(&found, "read", p);
+    assert_eq!(read(&cfg.join("history.jsonl")), "Ok(\"\")");
+    assert_eq!(read(&cfg.join("stats.json")), format!("Err(Some({}))", libc::EACCES));
+    assert_eq!(read(&cfg.join(".credentials.json")), r#"Ok("{\"token\":\"mock\"}")"#);
+    let seeded = read(&home.join(".claude.json"));
+    assert!(
+        seeded.contains("hasTrustDialogAccepted") && !seeded.contains("mcpServers"),
+        "{seeded}"
+    );
+    assert!(!seeded.contains("/src/acme"), "{seeded}");
+
+    let inside: BTreeSet<String> =
+        found.get(&("env".into(), "-".into())).unwrap().iter().cloned().collect();
+    let mut given: BTreeSet<String> = cage
+        .env
+        .iter()
+        .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
+        .collect();
+    // bubblewrap sets PWD, to the folder it starts in, whatever it's given.
+    given.insert(format!("PWD={}", scene.clone.display()));
+    assert_eq!(inside, given);
+    let names: BTreeSet<&str> = inside.iter().map(|kv| kv.split('=').next().unwrap()).collect();
+    let allowed: BTreeSet<&str> = [
+        "PATH",
+        "PWD",
+        "HOME",
+        "USER",
+        "SHELL",
+        "TERM",
+        "LANG",
+        "TMPDIR",
+        "XDG_CACHE_HOME",
+        "CARGO_HOME",
+        "npm_config_cache",
+        "GOMODCACHE",
+        "GOCACHE",
+        "PIP_CACHE_DIR",
+        "DISABLE_AUTOUPDATER",
+        "ENABLE_CLAUDEAI_MCP_SERVERS",
+    ]
+    .into();
+    assert_eq!(names, allowed);
+    let path = format!("PATH={}:/usr/bin:/bin", home.join(".cargo/bin").display());
+    assert!(inside.contains(&path), "{inside:?}");
+}
+
+/// From inside the cage, which runs no inner sandbox, nothing types into a terminal: TIOCSTI,
+/// TIOCSTI with bit 32 set, TIOCLINUX and, on x86_64, TIOCSTI through `int 0x80` and x32 each
+/// fail with the filter's EPERM. Without the filter, each gives ENOTTY on the `/dev/null` they're
+/// made on (or ENOSYS where x32 is off).
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_in_the_cage_types_into_a_terminal() {
+    let Some(host) = crate::jail::require() else { return };
+    let scene = Scene::new();
+    let cage =
+        scene.cage(&host.programs.bwrap, &[("PATH", "/usr/bin")], &[("ioctls", Path::new("-"))]);
+    let found = run(&cage);
+    let eperm = format!("errno {}", libc::EPERM);
+    let mut names = vec!["tiocsti", "tiocsti-bit-32", "tioclinux"];
+    if cfg!(target_arch = "x86_64") {
+        names.extend(["x32", "int-0x80"]);
+    }
+    for name in names {
+        assert_eq!(said(&found, "ioctl", Path::new(name)), eperm, "{name}");
+    }
+}

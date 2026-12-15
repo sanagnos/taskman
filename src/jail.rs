@@ -34,7 +34,8 @@ const SYSTEM_PATH: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
 /// The system folders the jail shows, read-only, when they're there: each a folder bound as it
 /// is, with whatever is mounted under it, or a link (a merged `/usr`'s `/bin`) made again as the
 /// same link.
-const SYSTEM: [&str; 7] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32"];
+pub(crate) const SYSTEM: [&str; 7] =
+    ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32"];
 
 /// Where else a git the jail runs may be installed, with its libraries (`git_files`): nowhere but
 /// the system's folders and these (a git from Nix on another distribution). Not the home folder,
@@ -709,7 +710,7 @@ fn only_open(cmd: &mut Command, fds: &[RawFd]) {
 /// start (`ENOTRECOVERABLE`, which `spawn_error` explains) when that's too high to go through. Nothing in
 /// it allocates. The one-by-one way stops at the limit, which taskman never lowers, so no
 /// descriptor of its own is above it.
-fn close_others_on_exec() -> std::io::Result<()> {
+pub(crate) fn close_others_on_exec() -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let (first, last): (libc::c_uint, libc::c_uint) = (3, libc::c_uint::MAX);
@@ -800,19 +801,78 @@ fn seccomp_filter() -> Option<Vec<u8>> {
         prog.extend([(JEQ_K, 0, 1, nr), (RET_K, 0, 0, ERRNO_EPERM)]);
     }
     prog.push((RET_K, 0, 0, ALLOW));
+    Some(encode(&prog))
+}
+
+/// The seccomp filter a sandboxed session's CLI runs under (`sandbox::cage`), as bubblewrap's
+/// `--seccomp` takes it: an `ioctl` whose request's low 32 bits are `TIOCSTI` or `TIOCLINUX`
+/// fails with EPERM, so nothing in the jail can type into the terminal it was given, or read and
+/// select on a Linux console. The kernel truncates the request to 32 bits, so only the low word is
+/// compared: a request with a high bit set is the same call (CVE-2019-10063). A call through
+/// another ABI (i386's `int 0x80`, x32) fails too, as its numbers aren't the ones compared. Not
+/// `socket`, unlike `seccomp_filter`: the CLI needs the network. Everything else is allowed. None
+/// on an architecture taskman has no numbers for, and on a big-endian one, where the low word of
+/// an argument is at another offset.
+pub fn cli_filter() -> Option<Vec<u8>> {
+    if cfg!(target_endian = "big") {
+        return None;
+    }
+    let (arch, x32) = ARCH?;
+    let ioctl = u32::try_from(libc::SYS_ioctl).ok()?;
+    let sti = u32::try_from(libc::TIOCSTI).ok()?;
+    let console = u32::try_from(libc::TIOCLINUX).ok()?;
+    const LD_ABS_W: u16 = 0x20;
+    const JEQ_K: u16 = 0x15;
+    const JSET_K: u16 = 0x45;
+    const RET_K: u16 = 0x06;
+    const ALLOW: u32 = 0x7fff_0000;
+    const ERRNO_EPERM: u32 = 0x0005_0000 | 1;
+    // struct seccomp_data: int nr; u32 arch; u64 instruction_pointer; u64 args[6]. So args[1] is
+    // at 24, and its low word is there too on a little-endian machine.
+    const ARG1_LOW: u32 = 24;
+    let mut prog: Vec<(u16, u8, u8, u32)> = vec![
+        (LD_ABS_W, 0, 0, 4), // the architecture
+        (JEQ_K, 1, 0, arch),
+        (RET_K, 0, 0, ERRNO_EPERM),
+        (LD_ABS_W, 0, 0, 0), // the call's number
+    ];
+    if let Some(bit) = x32 {
+        prog.extend([(JSET_K, 0, 1, bit), (RET_K, 0, 0, ERRNO_EPERM)]);
+    }
+    prog.extend([
+        (JEQ_K, 0, 3, ioctl),
+        (LD_ABS_W, 0, 0, ARG1_LOW),
+        (JEQ_K, 2, 0, sti),
+        (JEQ_K, 1, 0, console),
+        (RET_K, 0, 0, ALLOW),
+        (RET_K, 0, 0, ERRNO_EPERM),
+    ]);
+    Some(encode(&prog))
+}
+
+/// A classic BPF program as the kernel takes it: each instruction's code, jumps and constant, in
+/// this machine's byte order.
+fn encode(prog: &[(u16, u8, u8, u32)]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(prog.len() * 8);
-    for (code, jt, jf, k) in prog {
+    for &(code, jt, jf, k) in prog {
         bytes.extend(code.to_ne_bytes());
         bytes.extend([jt, jf]);
         bytes.extend(k.to_ne_bytes());
     }
-    Some(bytes)
+    bytes
 }
 
 /// A pipe's reading end holding the seccomp filter, for bubblewrap to read once.
 fn seccomp_fd() -> Result<OwnedFd, String> {
-    use std::io::Write;
     let filter = seccomp_filter().ok_or("taskman's jail doesn't run on this architecture")?;
+    filter_pipe(&filter, true)
+}
+
+/// A pipe's reading end holding `filter`, for bubblewrap to read once: closed on exec when
+/// `cloexec`, else left open for a program exec'd next (`sandbox::cage::exec`). The writing end
+/// is closed, so bubblewrap reads to its end.
+pub(crate) fn filter_pipe(filter: &[u8], cloexec: bool) -> Result<OwnedFd, String> {
+    use std::io::Write;
     let mut ends = [0 as RawFd; 2];
     #[cfg(target_os = "linux")]
     // SAFETY: pipe2 writes two descriptors into `ends`, which has room for them.
@@ -829,8 +889,15 @@ fn seccomp_fd() -> Result<OwnedFd, String> {
     };
     // Far smaller than a pipe holds, so the write doesn't wait for a reader.
     std::fs::File::from(write)
-        .write_all(&filter)
+        .write_all(filter)
         .map_err(|e| format!("couldn't write the jail's seccomp filter: {e}"))?;
+    // SAFETY: fcntl on a descriptor this function owns.
+    if !cloexec && unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFD, 0) } == -1 {
+        return Err(format!(
+            "couldn't pass on the seccomp filter: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
     Ok(read)
 }
 
@@ -1208,6 +1275,15 @@ pub fn require() -> Option<Host> {
     }
 }
 
+/// An ioctl request as a number, whichever type libc gives it (`c_ulong`, or `c_int` on musl).
+#[cfg(test)]
+pub(crate) fn request<T>(r: T) -> u64
+where
+    u64: TryFrom<T>,
+{
+    u64::try_from(r).unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1399,9 +1475,16 @@ mod tests {
         assert_eq!(o.stdout, bytes);
     }
 
-    /// What the seccomp filter `bytes` decides for a call `nr` from architecture `arch`, run as
-    /// the kernel runs it: the few instructions it's made of, jumps taken as they say.
+    /// What the seccomp filter `bytes` decides for a call `nr` from architecture `arch`.
     fn decide(bytes: &[u8], arch: u32, nr: u32) -> u32 {
+        decide_with(bytes, arch, nr, 0)
+    }
+
+    /// What the seccomp filter `bytes` decides for a call `nr` from architecture `arch` with
+    /// second argument `arg1`, run as the kernel runs it: the few instructions it's made of, each
+    /// load from `struct seccomp_data` as a little-endian machine lays it out, jumps taken as they
+    /// say.
+    fn decide_with(bytes: &[u8], arch: u32, nr: u32, arg1: u64) -> u32 {
         let ins: Vec<(u16, u8, u8, u32)> = bytes
             .chunks(8)
             .map(|c| {
@@ -1414,9 +1497,18 @@ mod tests {
             let (code, jt, jf, k) = ins[pc];
             pc += 1;
             match code {
-                0x20 => acc = if k == 4 { arch } else { nr },
+                0x20 => {
+                    acc = match k {
+                        0 => nr,
+                        4 => arch,
+                        24 => u32::try_from(arg1 & 0xffff_ffff).unwrap(),
+                        28 => u32::try_from(arg1 >> 32).unwrap(),
+                        other => panic!("a load the filter shouldn't make: {other}"),
+                    }
+                }
                 0x15 => pc += usize::from(if acc == k { jt } else { jf }),
                 0x35 => pc += usize::from(if acc >= k { jt } else { jf }),
+                0x45 => pc += usize::from(if acc & k != 0 { jt } else { jf }),
                 0x06 => return k,
                 other => panic!("an instruction the filter shouldn't have: {other:#x}"),
             }
@@ -1448,6 +1540,42 @@ mod tests {
         if let Some(bit) = x32 {
             assert_eq!(decide(&bytes, arch, bit | 41), kill, "x32");
         }
+    }
+
+    /// Run as the kernel runs it, the CLI's filter fails an `ioctl` with EPERM when its request's
+    /// low word is TIOCSTI or TIOCLINUX, whatever the high word holds, as the kernel truncates
+    /// it; fails every call from another architecture or ABI; and allows the rest, sockets and
+    /// other ioctls among them.
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn the_clis_filter_keeps_the_terminal_from_being_typed_into() {
+        let (arch, x32) = ARCH.unwrap();
+        let bytes = cli_filter().unwrap();
+        let (eperm, allow) = (0x0005_0001, 0x7fff_0000);
+        let n = |nr: libc::c_long| u32::try_from(nr).unwrap();
+        let ioctl = n(libc::SYS_ioctl);
+        let (sti, console, winsz) =
+            (request(libc::TIOCSTI), request(libc::TIOCLINUX), request(libc::TIOCSWINSZ));
+        for req in [sti, console, sti | 1 << 32, console | 0xffff_ffff << 32] {
+            assert_eq!(decide_with(&bytes, arch, ioctl, req), eperm, "{req:#x}");
+        }
+        for req in [winsz, 0, sti << 32, sti + 1] {
+            assert_eq!(decide_with(&bytes, arch, ioctl, req), allow, "{req:#x}");
+        }
+        for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_socket, libc::SYS_execve] {
+            assert_eq!(decide_with(&bytes, arch, n(nr), sti), allow, "{nr}");
+        }
+        // i386's ioctl is 54, arm32's also 54.
+        for other in [0x4000_0003, 0x4000_0028] {
+            assert_eq!(decide_with(&bytes, other, 54, sti), eperm, "{other:#x}");
+            assert_eq!(decide_with(&bytes, other, 3, 0), eperm, "{other:#x}");
+        }
+        if let Some(bit) = x32 {
+            // x32's ioctl is 514.
+            assert_eq!(decide_with(&bytes, arch, bit | 514, sti), eperm, "x32 ioctl");
+            assert_eq!(decide_with(&bytes, arch, bit | n(libc::SYS_read), 0), eperm, "x32");
+        }
+        assert_eq!(bytes.len(), if x32.is_some() { 12 } else { 10 } * 8);
     }
 
     proptest::proptest! {
