@@ -478,6 +478,18 @@ fn cli_kind(claude: &Path, path: &OsStr, writable: &[PathBuf]) -> Result<Option<
         let real_node = std::fs::canonicalize(&node).map_err(|e| {
             format!("couldn't find where {} leads: {e}", crate::untrusted::path(&node))
         })?;
+        // A version manager's shim can be a link to its own program (mise's, volta's), which
+        // works out what to run from the name it's run by: run as itself, with cli.js, it could
+        // run what the clone's files name.
+        let named_node = real_node.file_name().is_some_and(|n| n == "node" || n == "nodejs");
+        if !named_node {
+            return Err(format!(
+                "{} leads to {}, which isn't node but another program, such as a version \
+                 manager's: point PATH at the real node, or install Claude Code's native build",
+                crate::untrusted::path(&node),
+                crate::untrusted::path(&real_node)
+            ));
+        }
         if start(&real_node)?.starts_with(ELF) {
             return Ok(Some(real_node));
         }

@@ -203,9 +203,9 @@ fn allow_refusal(rule: &str, given: &Given) -> Option<String> {
         "edit" | "write" | "multiedit" | "notebookedit" => match inner.flatten() {
             Some(p) if in_clone(p, given.clone) == Some(true) => None,
             Some(p) if in_clone(p, given.clone) == Some(false) => Some(format!(
-                "{allows}, a folder inside the clone, which the CLI turns into a folder the \
-                 sandbox's commands may write and a session could replace with a link out of the \
-                 clone: write it for the clone's whole folder (//CLONE/**), or take it out"
+                "{allows}, part of the clone, which the CLI turns into paths the sandbox's \
+                 commands may write and a session could replace with links out of the clone: \
+                 write it for the clone's whole folder (//CLONE/**), or take it out"
             )),
             _ => Some(format!(
                 "{allows}, which the CLI also turns into a folder the sandbox's commands may \
@@ -218,26 +218,25 @@ fn allow_refusal(rule: &str, given: &Given) -> Option<String> {
 }
 
 /// Whether an `Edit` or `Write` rule's path `pattern` keeps to a clone, `clone` as written and
-/// where it leads: Some(true) when it's absolute (`//path`) and its fixed part, before any pattern
-/// character, is the clone's folder itself (`//clone`, `//clone/**`, `//clone/*.md`), Some(false)
-/// when that part is deeper in the clone, and None otherwise. A `.` or `..` anywhere in it, a
-/// backslash, which a matcher may take for an escape, or a brace, which expands into another path
-/// (`{a,..}`), keeps it from either: where it leads once normalised or expanded isn't the path it
-/// names. Deeper refuses as well (spec's F3): the CLI turns the rule
-/// into a folder the sandbox's commands may write, which the session can replace with a link.
+/// where it leads: Some(true) when it names the clone's folder as a whole (`//clone`, `//clone/`
+/// or `//clone/**`), Some(false) when it names part of the clone (a folder or file in it, or a
+/// glob over them), and None otherwise. A `.` or `..` anywhere in it, a backslash, which a
+/// matcher may take for an escape, or a brace, which expands into another path (`{a,..}`), keeps
+/// it from either: where it leads once normalised or expanded isn't the path it names. Part of
+/// the clone refuses as well (spec's F3): the CLI turns the rule into paths the sandbox's commands
+/// may write, and the session can replace any of them with a link, which whether Claude Code's
+/// sandbox follows isn't known yet.
 fn in_clone(pattern: &str, clone: &[&Path]) -> Option<bool> {
     let abs = pattern.strip_prefix("//")?;
     if abs.contains(['\\', '{', '}']) || abs.contains("..") || abs.split('/').any(|s| s == ".") {
         return None;
     }
     let path = format!("/{abs}");
-    let fixed = &path[..path.find(['*', '?', '[', '{']).unwrap_or(path.len())];
     clone.iter().filter_map(|c| c.to_str()).find_map(|c| {
         let c = c.strip_suffix('/').unwrap_or(c);
         // The clone's own folder, or anything in it: never a sibling that starts the same.
-        let rest =
-            if fixed == c && path == c { "" } else { fixed.strip_prefix(c)?.strip_prefix('/')? };
-        Some(rest.is_empty())
+        let rest = if path == c { "" } else { path.strip_prefix(c)?.strip_prefix('/')? };
+        Some(matches!(rest, "" | "**"))
     })
 }
 
@@ -858,8 +857,15 @@ mod tests {
             (r#"{"permissions":{"allow":["Edit(//clone/{a,..}/**)"]}}"#, "(//CLONE/**)"),
             (r#"{"permissions":{"allow":["Edit(//clone/{.,x}./**)"]}}"#, "(//CLONE/**)"),
             // A folder deeper in the clone, which the session could make a link.
-            (r#"{"permissions":{"allow":["Edit(//clone/src/**)"]}}"#, "replace with a link"),
-            (r#"{"permissions":{"allow":["Write(//clone/build)"]}}"#, "replace with a link"),
+            (r#"{"permissions":{"allow":["Edit(//clone/src/**)"]}}"#, "replace with links"),
+            (r#"{"permissions":{"allow":["Write(//clone/build)"]}}"#, "replace with links"),
+            // A glob over part of the clone, whose matches the session could make links.
+            (r#"{"permissions":{"allow":["Write(//clone/*.md)"]}}"#, "replace with links"),
+            (r#"{"permissions":{"allow":["Edit(//clone/*/.config/**)"]}}"#, "(//CLONE/**)"),
+            (r#"{"permissions":{"allow":["Edit(//clone/**/build/**)"]}}"#, "replace with links"),
+            (r#"{"permissions":{"allow":["Write(//clone/*/x)"]}}"#, "replace with links"),
+            (r#"{"permissions":{"allow":["Edit(//clone/*/[.][.]/x/**)"]}}"#, "replace with links"),
+            (r#"{"permissions":{"allow":["Edit(//clone/**/*.rs)"]}}"#, "replace with links"),
             // A WebFetch host the project's Also reachable doesn't give, or gives with a port.
             (
                 r#"{"permissions":{"allow":["WebFetch(domain:example.com)"]}}"#,
@@ -905,15 +911,15 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
 
-        /// No Edit or Write rule that's taken leads anywhere but the clone's folder once
-        /// normalised as a path, whatever segments follow it: `..` and `.` after a glob, empty
-        /// ones, backslashes, a sibling's name.
+        /// The only Edit or Write rules taken name the clone's folder as a whole (`//clone`,
+        /// `//clone/`, `//clone/**`), whatever segments follow it: `..` and `.` after a glob,
+        /// empty ones, backslashes, brackets, a sibling's name, a deeper folder.
         #[test]
         fn a_rule_taken_keeps_to_the_clone(
             segments in proptest::collection::vec(
                 proptest::sample::select(vec![
                     "..", ".", "", "a", "*", "**", "*.md", "a\\b", "\\..", "clone", "clonex",
-                    "clone*", "{a,..}", "{.,x}.", ".",
+                    "clone*", "{a,..}", "{.,x}.", ".", "[.][.]", ".config", "?",
                 ]),
                 0..6,
             ),
@@ -936,9 +942,9 @@ mod tests {
                 // Nothing in it a matcher could read as a way out, and the folder is the clone's.
                 let plain = !pattern.contains(['\\', '{']) && !pattern.contains("..");
                 proptest::prop_assert!(plain, "{}", pattern);
-                let glob = normal.iter().position(|s| s.contains(['*', '?', '[', '{']));
-                proptest::prop_assert!(glob.is_none_or(|g| g == 1), "{}", pattern);
-                proptest::prop_assert!(glob.is_some() || normal.len() == 1, "{}", pattern);
+                // Only the clone's folder as a whole: never part of it, nor a glob over parts.
+                let whole = ["//clone", "//clone/", "//clone/**"].contains(&pattern.as_str());
+                proptest::prop_assert!(whole, "{}", pattern);
             }
         }
     }
@@ -956,7 +962,7 @@ mod tests {
             r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}}"#,
             r#"{"permissions":{"defaultMode":"dontAsk"}}"#,
             // Edit and Write inside the clone (S1).
-            r#"{"permissions":{"allow":["Edit(//clone/**)","Write(//clone/*.md)","Edit(//clone)","Edit(//clone/**/*.rs)"]}}"#,
+            r#"{"permissions":{"allow":["Edit(//clone/**)","Write(//clone/)","Edit(//clone)"]}}"#,
             r#"{"sandbox":{"allowUnsandboxedCommands":false,"enableWeakerNestedSandbox":false}}"#,
         ] {
             for managed in [false, true] {

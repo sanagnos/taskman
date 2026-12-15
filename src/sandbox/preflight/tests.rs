@@ -323,12 +323,27 @@ fn the_cli_is_a_program_or_node_with_claude_codes_cli_js() {
     std::fs::set_permissions(bin.join("node"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let why = kind(&bin.join("npm-claude")).unwrap_err();
     assert!(why.contains("runs node for Claude Code"), "{why}");
-    std::fs::write(bin.join("node"), elf).unwrap();
-    // The node judged, where it leads, is what the cage runs.
-    std::fs::rename(bin.join("node"), bin.join("node-real")).unwrap();
-    std::os::unix::fs::symlink(bin.join("node-real"), bin.join("node")).unwrap();
-    let real_node = std::fs::canonicalize(bin.join("node-real")).unwrap();
-    assert_eq!(kind(&bin.join("npm-claude")), Ok(Some(real_node)));
+    // A version manager's shim: a link to its own program, which picks what to run by its name.
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(tools.join("node-22/bin")).unwrap();
+    let program = |p: &Path| {
+        std::fs::write(p, elf).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    program(&tools.join("mise"));
+    std::fs::remove_file(bin.join("node")).unwrap();
+    std::os::unix::fs::symlink(tools.join("mise"), bin.join("node")).unwrap();
+    let why = kind(&bin.join("npm-claude")).unwrap_err();
+    assert!(why.contains("which isn't node but another program"), "{why}");
+    // The node judged, where it leads, is what the cage runs: named node or nodejs.
+    for name in ["node", "nodejs"] {
+        let real = tools.join("node-22/bin").join(name);
+        program(&real);
+        std::fs::remove_file(bin.join("node")).unwrap();
+        std::os::unix::fs::symlink(&real, bin.join("node")).unwrap();
+        let real = std::fs::canonicalize(real).unwrap();
+        assert_eq!(kind(&bin.join("npm-claude")), Ok(Some(real)), "{name}");
+    }
     // A script run by node that isn't Claude Code's cli.js.
     std::fs::write(pkg.join("other.js"), "#!/usr/bin/env node\n").unwrap();
     assert!(kind(&pkg.join("other.js")).is_err());
