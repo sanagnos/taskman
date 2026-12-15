@@ -565,6 +565,14 @@ pub fn build(inputs: &CageInputs) -> Result<Cage, String> {
         ));
     }
     let Some(cli) = i.cli.first() else { return Err("there's no CLI to start".into()) };
+    // The program it starts is one shown read-only where it is, as the preflight judged it:
+    // never one found on the cage's PATH.
+    if !i.programs.iter().any(|p| p.as_os_str() == cli) {
+        return Err(format!(
+            "{} isn't among the programs the sandbox shows, so it can't be what starts there",
+            crate::untrusted::path(Path::new(cli))
+        ));
+    }
     if i.clone.starts_with(root) || root.starts_with(&i.clone) {
         return Err(format!(
             "the clone {} and its sandbox's own folders overlap",

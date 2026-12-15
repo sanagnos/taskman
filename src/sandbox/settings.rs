@@ -200,29 +200,45 @@ fn allow_refusal(rule: &str, given: &Given) -> Option<String> {
             "{allows}, which lets the file tools, which run outside the sandbox, change any file \
              without asking"
         )),
-        "edit" | "write" | "multiedit" | "notebookedit"
-            if inner.flatten().is_some_and(|p| in_clone(p, given.clone)) =>
-        {
-            None
-        }
-        "edit" | "write" | "multiedit" | "notebookedit" => Some(format!(
-            "{allows}, which the CLI also turns into a folder the sandbox's commands may write \
-             outside the clone, or where taskman can't tell it leads: write it as //PATH inside \
-             the clone, or take it out"
-        )),
+        "edit" | "write" | "multiedit" | "notebookedit" => match inner.flatten() {
+            Some(p) if in_clone(p, given.clone) == Some(true) => None,
+            Some(p) if in_clone(p, given.clone) == Some(false) => Some(format!(
+                "{allows}, a folder inside the clone, which the CLI turns into a folder the \
+                 sandbox's commands may write and a session could replace with a link out of the \
+                 clone: write it for the clone's whole folder (//CLONE/**), or take it out"
+            )),
+            _ => Some(format!(
+                "{allows}, which the CLI also turns into a folder the sandbox's commands may \
+                 write outside the clone, or where taskman can't tell it leads: write it for the \
+                 clone's whole folder (//CLONE/**), or take it out"
+            )),
+        },
         _ => None,
     }
 }
 
-/// Whether an `Edit` or `Write` rule's path `pattern` is inside a clone, `clone` as written and
-/// where it leads: absolute (`//path`), with its fixed part, before any pattern character, at or
-/// under one, and no `..` in it.
-fn in_clone(pattern: &str, clone: &[&Path]) -> bool {
-    let Some(abs) = pattern.strip_prefix("//") else { return false };
-    let fixed = &abs[..abs.find(['*', '?', '[', '{']).unwrap_or(abs.len())];
-    let fixed = Path::new("/").join(fixed);
-    !fixed.components().any(|c| c == std::path::Component::ParentDir)
-        && clone.iter().any(|c| fixed.starts_with(c))
+/// Whether an `Edit` or `Write` rule's path `pattern` keeps to a clone, `clone` as written and
+/// where it leads: Some(true) when it's absolute (`//path`) and its fixed part, before any pattern
+/// character, is the clone's folder itself (`//clone`, `//clone/**`, `//clone/*.md`), Some(false)
+/// when that part is deeper in the clone, and None otherwise. A `.` or `..` anywhere in it, a
+/// backslash, which a matcher may take for an escape, or a brace, which expands into another path
+/// (`{a,..}`), keeps it from either: where it leads once normalised or expanded isn't the path it
+/// names. Deeper refuses as well (spec's F3): the CLI turns the rule
+/// into a folder the sandbox's commands may write, which the session can replace with a link.
+fn in_clone(pattern: &str, clone: &[&Path]) -> Option<bool> {
+    let abs = pattern.strip_prefix("//")?;
+    if abs.contains(['\\', '{', '}']) || abs.contains("..") || abs.split('/').any(|s| s == ".") {
+        return None;
+    }
+    let path = format!("/{abs}");
+    let fixed = &path[..path.find(['*', '?', '[', '{']).unwrap_or(path.len())];
+    clone.iter().filter_map(|c| c.to_str()).find_map(|c| {
+        let c = c.strip_suffix('/').unwrap_or(c);
+        // The clone's own folder, or anything in it: never a sibling that starts the same.
+        let rest =
+            if fixed == c && path == c { "" } else { fixed.strip_prefix(c)?.strip_prefix('/')? };
+        Some(rest.is_empty())
+    })
 }
 
 /// A settings file as the preflight's thread read it.
@@ -509,11 +525,15 @@ fn leaves<'a>(v: &'a Value, at: &mut Vec<String>, out: &mut Vec<(String, &'a Val
 
 /// The variables that give Claude Code a login other than the one in its folder: an API key, a
 /// token, or another provider's. A sandboxed session uses only the folder's (S1).
-pub const LOGIN_VARS: [&str; 4] = [
+pub const LOGIN_VARS: [&str; 7] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    // Not a login, but where the login is sent.
+    "ANTHROPIC_BASE_URL",
 ];
 
 /// What a settings value `v` sets that gives Claude Code a login other than its folder's, as
@@ -524,7 +544,9 @@ fn login_refusal(v: &Value) -> Option<String> {
     }
     let env = v["env"].as_object()?;
     let name = LOGIN_VARS.iter().find(|n| env.get(**n).is_some_and(|v| set(v) && *v != ""))?;
-    Some(format!("sets {name} in env, a login other than a Claude account's"))
+    Some(format!(
+        "sets {name} in env, a login other than a Claude account's, or another place to send it"
+    ))
 }
 
 /// What a settings value `v` sets that lets a sandboxed session out, as "sets …, which …";
@@ -751,6 +773,9 @@ mod tests {
             (r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"t"}}"#, "sets ANTHROPIC_AUTH_TOKEN in env"),
             (r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#, "sets CLAUDE_CODE_USE_BEDROCK in env"),
             (r#"{"env":{"CLAUDE_CODE_USE_VERTEX":"1"}}"#, "sets CLAUDE_CODE_USE_VERTEX in env"),
+            (r#"{"env":{"CLAUDE_CODE_USE_FOUNDRY":"1"}}"#, "sets CLAUDE_CODE_USE_FOUNDRY in env"),
+            (r#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"t"}}"#, "sets CLAUDE_CODE_OAUTH_TOKEN in env"),
+            (r#"{"env":{"ANTHROPIC_BASE_URL":"https://x"}}"#, "sets ANTHROPIC_BASE_URL in env"),
         ] {
             let why = refused(text, false).unwrap_or_default();
             assert!(why.starts_with("~/.claude/settings.json ") && why.contains(said), "{why}");
@@ -821,9 +846,20 @@ mod tests {
             // where that leads for the sandbox's list isn't documented.
             (r#"{"permissions":{"allow":["Edit(./src/**)"]}}"#, "Edit(./src/**)"),
             (r#"{"permissions":{"allow":["Write(src/*.rs)"]}}"#, "Write(src/*.rs)"),
-            (r#"{"permissions":{"allow":["Edit(//clone/../etc/**)"]}}"#, "//PATH inside the clone"),
-            (r#"{"permissions":{"allow":["Edit(//clonex/**)"]}}"#, "//PATH inside the clone"),
-            (r#"{"permissions":{"allow":["Edit(///**)"]}}"#, "//PATH inside the clone"),
+            (r#"{"permissions":{"allow":["Edit(//clone/../etc/**)"]}}"#, "(//CLONE/**)"),
+            (r#"{"permissions":{"allow":["Edit(//clonex/**)"]}}"#, "(//CLONE/**)"),
+            (r#"{"permissions":{"allow":["Edit(///**)"]}}"#, "(//CLONE/**)"),
+            // `..` after a glob, `.` anywhere, a backslash, and a glob right after the clone's
+            // name, which matches its siblings.
+            (r#"{"permissions":{"allow":["Edit(//clone/*/../../home/u/**)"]}}"#, "(//CLONE/**)"),
+            (r#"{"permissions":{"allow":["Edit(//clone/./**)"]}}"#, "(//CLONE/**)"),
+            (r#"{"permissions":{"allow":["Edit(//clone/\\.\\./**)"]}}"#, "(//CLONE/**)"),
+            (r#"{"permissions":{"allow":["Edit(//clone*/**)"]}}"#, "(//CLONE/**)"),
+            (r#"{"permissions":{"allow":["Edit(//clone/{a,..}/**)"]}}"#, "(//CLONE/**)"),
+            (r#"{"permissions":{"allow":["Edit(//clone/{.,x}./**)"]}}"#, "(//CLONE/**)"),
+            // A folder deeper in the clone, which the session could make a link.
+            (r#"{"permissions":{"allow":["Edit(//clone/src/**)"]}}"#, "replace with a link"),
+            (r#"{"permissions":{"allow":["Write(//clone/build)"]}}"#, "replace with a link"),
             // A WebFetch host the project's Also reachable doesn't give, or gives with a port.
             (
                 r#"{"permissions":{"allow":["WebFetch(domain:example.com)"]}}"#,
@@ -842,9 +878,9 @@ mod tests {
             (r#"{"permissions":{"allow":["WebFetch()"]}}"#, "isn't a form taskman can check"),
             // Whatever the case, should the CLI match tool names so.
             (r#"{"permissions":{"allow":["webfetch(DOMAIN:localhost)"]}}"#, "Also reachable"),
-            (r#"{"permissions":{"allow":["edit(./x)"]}}"#, "//PATH inside the clone"),
+            (r#"{"permissions":{"allow":["edit(./x)"]}}"#, "(//CLONE/**)"),
             (r#"{"permissions":{"allow":["Edit"]}}"#, "change any file without asking"),
-            (r#"{"permissions":{"allow":["Write(./x)"]}}"#, "//PATH inside the clone"),
+            (r#"{"permissions":{"allow":["Write(./x)"]}}"#, "(//CLONE/**)"),
             (r#"{"sandbox":{"network":{"strictAllowlist":false}}}"#, "strictAllowlist"),
         ] {
             for managed in [false, true] {
@@ -866,6 +902,47 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// No Edit or Write rule that's taken leads anywhere but the clone's folder once
+        /// normalised as a path, whatever segments follow it: `..` and `.` after a glob, empty
+        /// ones, backslashes, a sibling's name.
+        #[test]
+        fn a_rule_taken_keeps_to_the_clone(
+            segments in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "..", ".", "", "a", "*", "**", "*.md", "a\\b", "\\..", "clone", "clonex",
+                    "clone*", "{a,..}", "{.,x}.", ".",
+                ]),
+                0..6,
+            ),
+            under in proptest::bool::ANY,
+        ) {
+            let pattern = format!("//{}{}", if under { "clone/" } else { "" }, segments.join("/"));
+            let taken = in_clone(&pattern, &[Path::new("/clone")]) == Some(true);
+            let mut normal: Vec<&str> = Vec::new();
+            for s in pattern[2..].split('/') {
+                match s {
+                    "" | "." => {}
+                    ".." => {
+                        normal.pop();
+                    }
+                    s => normal.push(s),
+                }
+            }
+            if taken {
+                proptest::prop_assert_eq!(normal.first(), Some(&"clone"), "{}", pattern);
+                // Nothing in it a matcher could read as a way out, and the folder is the clone's.
+                let plain = !pattern.contains(['\\', '{']) && !pattern.contains("..");
+                proptest::prop_assert!(plain, "{}", pattern);
+                let glob = normal.iter().position(|s| s.contains(['*', '?', '[', '{']));
+                proptest::prop_assert!(glob.is_none_or(|g| g == 1), "{}", pattern);
+                proptest::prop_assert!(glob.is_some() || normal.len() == 1, "{}", pattern);
+            }
+        }
+    }
+
     #[test]
     fn what_keeps_to_the_clone_starts() {
         for text in [
@@ -879,7 +956,7 @@ mod tests {
             r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}}"#,
             r#"{"permissions":{"defaultMode":"dontAsk"}}"#,
             // Edit and Write inside the clone (S1).
-            r#"{"permissions":{"allow":["Edit(//clone/src/**)","Write(//clone/*.md)","Edit(//clone)"]}}"#,
+            r#"{"permissions":{"allow":["Edit(//clone/**)","Write(//clone/*.md)","Edit(//clone)","Edit(//clone/**/*.rs)"]}}"#,
             r#"{"sandbox":{"allowUnsandboxedCommands":false,"enableWeakerNestedSandbox":false}}"#,
         ] {
             for managed in [false, true] {

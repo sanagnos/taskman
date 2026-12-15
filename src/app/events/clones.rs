@@ -673,6 +673,81 @@ fn a_preflight_that_passes_starts_the_session_with_its_claim() {
     assert!(matches!(resume::take(&owner), Ok(Err(_))), "the claim isn't held");
 }
 
+/// Each route a sandboxed session starts by, a start, a restart's resume of its conversation and
+/// a wake through the inbox, runs the preflight and starts what the one builder builds from its
+/// answer: the same argv and environment, but for the conversation it resumes (S1). A route that
+/// skipped the preflight, or built its command another way, fails it.
+#[test]
+fn every_sandboxed_start_route_runs_the_preflight_and_the_one_builder() {
+    let here = crate::store::scratch::dir();
+    let mut policy = crate::sandbox::launch::tests::policy();
+    // What starts is taskman's launcher (`sandbox-exec`), which runs the cage.
+    policy.cage.taskman = "/bin/true".into();
+    (policy.folder, policy.cage.clone) = (here.clone(), here);
+    let answer = policy.clone();
+    let (mut app, i, runs) = preflown_app(move || Ok(answer.clone()));
+    app.at_launch = std::sync::Arc::new(|_, _| Ok(()));
+    // Starts it by `route`, then waits for its preflight: what was spawned, as the one builder
+    // made it, and whether it resumed a conversation.
+    let started = |app: &mut App, route: &dyn Fn(&mut App)| {
+        let before = (app.spawned.len(), runs.load(std::sync::atomic::Ordering::SeqCst));
+        route(app);
+        assert!(app.tickets[i].preflight.is_some(), "it started without its preflight");
+        settle_until(app, |app| app.tickets[i].preflight.is_none());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), before.1 + 1);
+        assert_eq!(app.spawned.len(), before.0 + 1, "{:?}", app.tickets[i].end);
+        let args = crate::app::launch::tests::caged(app.spawned.last().unwrap(), &policy);
+        // Each start's own id, which its hooks and status line name.
+        let launch = app.tickets[i].launch.clone().expect("no launch id");
+        let args: Vec<String> = args.iter().map(|a| a.replace(&launch, "<launch>")).collect();
+        let resumed = args.iter().position(|a| a == "--resume");
+        let mut without = args.clone();
+        if let Some(at) = resumed {
+            assert_eq!(args[at + 1], "sid-52");
+            without.drain(at..at + 2);
+        }
+        (without, resumed.is_some())
+    };
+    // Ends its session as a restart or sleep would find it: its CLI gone.
+    let ended = |app: &mut App| {
+        app.tickets[i].stop_session();
+        if let Some(reaper) = app.tickets[i].take_reaper() {
+            reaper.wait();
+        }
+    };
+    let (start, resumed) = started(&mut app, &|app| app.ensure_selected_session());
+    assert!(!resumed);
+    app.tickets[i].t.session_id = Some("sid-52".into());
+    crate::store::Cli::Claude.leave_transcript("sid-52");
+    // A restart (Enter on a session that's down, ctrl+a R).
+    ended(&mut app);
+    let restart = |app: &mut App| {
+        app.restart_session(i);
+        app.ensure_selected_session();
+    };
+    let (args, resumed) = started(&mut app, &restart);
+    assert!(resumed);
+    assert_eq!(args, start, "a restart's start");
+    // A wake, through the inbox, of the ticket asleep.
+    ended(&mut app);
+    let tv = &mut app.tickets[i];
+    (tv.session, tv.asleep, tv.status.state) = (None, true, AgentState::Done);
+    let wake = |app: &mut App| {
+        let req = serde_json::json!({
+            "repo": app.tickets[i].t.repo, "from": "✦ lead",
+            "reply_by": crate::util::now() + 20,
+            "items": [{ "kind": "wake", "key": "ENG-52" }],
+        });
+        request("0052", &req);
+        app.take_inbox();
+        assert!(app.tickets[i].start && app.tickets[i].woken, "the wake wasn't taken");
+        app.ensure_selected_session();
+    };
+    let (args, resumed) = started(&mut app, &wake);
+    assert!(resumed);
+    assert_eq!(args, start, "a wake's start");
+}
+
 /// A clone's folder gone between the last check and the spawn refuses the start, where the
 /// terminal would start the CLI in the home folder, and leaves the session's files as they were.
 #[test]

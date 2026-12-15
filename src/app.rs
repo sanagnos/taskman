@@ -446,6 +446,9 @@ pub struct App {
     /// is shorter.
     #[cfg(target_os = "linux")]
     preflight_limit: std::time::Duration,
+    /// Each command a session was spawned with, in order: a test's view of what started.
+    #[cfg(test)]
+    spawned: Vec<portable_pty::CommandBuilder>,
     /// Checks again, as a sandboxed session starts, what its preflight checked by path
     /// (`sandbox::preflight::at_launch`); a test's answers in place of the disk.
     #[cfg(target_os = "linux")]
@@ -621,6 +624,8 @@ impl App {
             preflight: Arc::new(crate::sandbox::preflight::check),
             #[cfg(target_os = "linux")]
             preflight_limit: preflight::LIMIT,
+            #[cfg(test)]
+            spawned: Vec::new(),
             #[cfg(target_os = "linux")]
             at_launch: Arc::new(crate::sandbox::preflight::at_launch),
             fetches: 0,

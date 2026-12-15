@@ -335,6 +335,8 @@ impl App {
         let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
         let wake = self.wake.clone();
         let (scrollback, colours) = (self.config.scrollback, self.theme.colours);
+        #[cfg(test)]
+        self.spawned.push(cmd.clone());
         match Session::spawn(cmd.clone(), &name, area.height, area.width, scrollback, wake, colours)
         {
             Ok(s) => {

@@ -83,9 +83,9 @@ pub struct FolderLook {
 pub struct MachineLook {
     /// The CLI found apart from the write list, and what it says its version is.
     pub claude: Result<PathBuf, String>,
-    /// Whether it's a program, or Claude Code's `cli.js` that a node program runs: Err with why
-    /// it's neither (`cli_kind`).
-    pub kind: Result<(), String>,
+    /// Whether it's a program (None), or Claude Code's `cli.js` and the node program, resolved,
+    /// that runs it in the cage (Some): Err with why it's neither (`cli_kind`).
+    pub kind: Result<Option<PathBuf>, String>,
     pub version: Option<String>,
     pub writable: Vec<PathBuf>,
     pub programs: Result<Programs, String>,
@@ -171,8 +171,9 @@ pub fn ready(s: &Snapshot, look: &MachineLook, mut policy: Policy) -> Result<Pol
     let links = [];
     c.config =
         super::cage::config_layout(&c.cfg, &c.places.config(), &c.places.claude_json(), &links)?;
-    // The CLI where its link leads, as nothing else of the folder it's found in is shown; a script
-    // (an npm install's) with its package's folder, whose files it loads.
+    // The CLI where its link leads, as nothing else of the folder it's found in is shown; Claude
+    // Code's `cli.js` (an npm install's) with its package's folder, whose files it loads, run by
+    // the node the preflight judged (`cli_kind`), shown read-only where it leads.
     let cli = std::fs::canonicalize(&policy.claude).map_err(|e| {
         format!("couldn't find where {} leads: {e}", crate::untrusted::path(&policy.claude))
     })?;
@@ -180,12 +181,23 @@ pub fn ready(s: &Snapshot, look: &MachineLook, mut policy: Policy) -> Result<Pol
         let mut start = [0u8; 2];
         std::io::Read::read_exact(&mut f, &mut start).map(|()| start == *b"#!")
     });
-    let shown = match (script, cli.parent()) {
-        (Ok(true), Some(package)) => package.to_path_buf(),
-        _ => cli.clone(),
-    };
-    c.programs = vec![shown, c.taskman.clone()];
-    c.cli = vec![cli.into_os_string()];
+    match (script, look.kind.clone()?, cli.parent()) {
+        (Ok(false), None, _) => {
+            c.programs = vec![cli.clone(), c.taskman.clone()];
+            c.cli = vec![cli.into_os_string()];
+        }
+        (Ok(true), Some(node), Some(package)) => {
+            c.programs = vec![package.to_path_buf(), node.clone(), c.taskman.clone()];
+            c.cli = vec![node.into_os_string(), cli.into_os_string()];
+        }
+        // It changed since it was judged.
+        _ => {
+            return Err(format!(
+                "{} changed while it was checked; press Enter to try again",
+                crate::untrusted::path(&policy.claude)
+            ));
+        }
+    }
     c.look = super::cage::Look::here(&[&policy.toolchains[..], &policy.readable[..]].concat());
     // No link the last session left in its home takes a mount elsewhere on the host.
     let dests = super::cage::destinations(c);
@@ -326,7 +338,7 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
         .and_then(|c| version(c, &s.env, &super::path_apart(&path, &writable).ok()?, state));
     let kind = match &claude {
         Ok(c) => cli_kind(c, &path, &writable),
-        Err(_) => Ok(()),
+        Err(_) => Ok(None),
     };
     let programs = Programs::find_apart(&path, &writable);
     let socat = super::resolve_apart("socat", &path, &writable)
@@ -418,11 +430,16 @@ fn find_cli(program: &str, path: &OsStr, writable: &[PathBuf]) -> Result<PathBuf
 /// The start of an ELF file, a program.
 const ELF: &[u8] = b"\x7fELF";
 
-/// What the CLI found, `claude`, is, by what it leads to: Ok for a program (ELF), or for Claude
-/// Code's `cli.js` (an npm install's) with node, which runs it, a program found on `path` apart
-/// from the write list (`resolve_apart`). Err for anything else: a script, such as a version
-/// manager's shim, which could run whatever it names as the session starts (S1, #4).
-fn cli_kind(claude: &Path, path: &OsStr, writable: &[PathBuf]) -> Result<(), String> {
+/// The name in Claude Code's npm package's `package.json`.
+const PACKAGE: &str = "@anthropic-ai/claude-code";
+
+/// What the CLI found, `claude`, is, by what it leads to: Ok(None) for a program (ELF), or
+/// Ok(Some) for Claude Code's `cli.js` (an npm install's: its `package.json` names `PACKAGE`), with
+/// node, a program found on `path` apart from the write list (`resolve_apart`), where it leads:
+/// the cage runs that node with `cli.js`, never the script's own `#!` line, which would look for
+/// node on the cage's `PATH`. Err for anything else: a script, such as a version manager's shim,
+/// which could run whatever it names as the session starts (S1, #4).
+fn cli_kind(claude: &Path, path: &OsStr, writable: &[PathBuf]) -> Result<Option<PathBuf>, String> {
     let shown = crate::untrusted::path(claude);
     let start = |p: &Path| -> Result<Vec<u8>, String> {
         let mut head = Vec::new();
@@ -435,11 +452,16 @@ fn cli_kind(claude: &Path, path: &OsStr, writable: &[PathBuf]) -> Result<(), Str
         .map_err(|e| format!("couldn't find where {shown} leads: {e}"))?;
     let head = start(&real)?;
     if head.starts_with(ELF) {
-        return Ok(());
+        return Ok(None);
     }
     let line = head.split(|b| *b == b'\n').next().unwrap_or_default();
     let by_node = line.starts_with(b"#!") && (line.ends_with(b"/node") || line.ends_with(b" node"));
-    if by_node && real.file_name().is_some_and(|n| n == "cli.js") {
+    let package = real.parent().map(|p| p.join("package.json"));
+    let named = package.as_deref().and_then(|p| settings::read_capped(p, 1 << 20).ok().flatten());
+    let claude_code = named
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|v| v["name"] == PACKAGE);
+    if by_node && real.file_name().is_some_and(|n| n == "cli.js") && claude_code {
         let node = super::resolve_apart("node", path, writable)?.ok_or(
             "Claude Code's cli.js needs node, which isn't on PATH apart from what sandboxed \
              sessions can write: install node, or Claude Code's native build",
@@ -448,7 +470,7 @@ fn cli_kind(claude: &Path, path: &OsStr, writable: &[PathBuf]) -> Result<(), Str
             format!("couldn't find where {} leads: {e}", crate::untrusted::path(&node))
         })?;
         if start(&real_node)?.starts_with(ELF) {
-            return Ok(());
+            return Ok(Some(real_node));
         }
         return Err(format!(
             "{} isn't a program but a script, which runs node for Claude Code: point PATH at the \
@@ -555,8 +577,8 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
     let login = settings::LOGIN_VARS.iter().find(|n| var(&s.env, n).is_some_and(|v| !v.is_empty()));
     if let Some(name) = login {
         return Err(format!(
-            "{name} is set where taskman starts, a login other than a Claude account's, and \
-             sandboxed sessions use only the login in Claude Code's folder: unset it and run \
+            "{name} is set where taskman starts, a login other than a Claude account's or \
+             another place to send it, and sandboxed sessions use only the login in Claude Code's folder: unset it and run \
              /login with a Claude account, or turn Sandbox off for this project"
         ));
     }

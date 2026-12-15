@@ -556,8 +556,8 @@ fn the_cages_environment_is_the_allow_list() {
 }
 
 /// The cage isn't built from a relative path or one with `..`, a clone that overlaps its own
-/// folders, a folder shown that holds what the cage keeps apart, a proxy with credentials, or no
-/// CLI.
+/// folders, a folder shown that holds what the cage keeps apart, a proxy with credentials, no
+/// CLI, or a CLI's program it doesn't show read-only, which the cage's PATH would find.
 #[test]
 fn the_cage_refuses_what_it_cant_keep() {
     let refused = |change: &dyn Fn(&mut CageInputs), says: &str| {
@@ -567,6 +567,8 @@ fn the_cage_refuses_what_it_cant_keep() {
         assert!(why.contains(says), "{why}");
     };
     refused(&|i| i.clone = "clones/ENG-52".into(), "absolute");
+    refused(&|i| i.cli[0] = "node".into(), "isn't among the programs the sandbox shows");
+    refused(&|i| i.cli[0] = "/opt/node/bin/node".into(), "isn't among the programs");
     refused(&|i| i.programs.push("/opt/../home/tester/.ssh".into()), "absolute");
     refused(&|i| i.look.shown.push("/home/tester/./x/..".into()), "absolute");
     refused(&|i| i.clone = i.places.root.join("clone"), "overlap");

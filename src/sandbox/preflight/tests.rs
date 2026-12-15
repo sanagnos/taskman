@@ -40,7 +40,7 @@ fn machine_look() -> MachineLook {
     let there = |p: &str| (PathBuf::from(p), Some(PathBuf::from(p)));
     MachineLook {
         claude: Ok("/usr/bin/claude".into()),
-        kind: Ok(()),
+        kind: Ok(None),
         version: Some("2.1.346".into()),
         writable: vec![
             "/work/clones/ENG-52".into(),
@@ -230,15 +230,30 @@ fn the_cage_is_made_ready_for_the_cli_found() {
     for name in ["stop", "state", "cost.x", "junk"] {
         std::fs::write(outbox.join(name), "1").unwrap();
     }
-    let look = machine_look();
+    // The node the preflight judged, elsewhere than any folder the cage's PATH would show.
+    let node = root.join("node-judged/node");
+    std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+    std::fs::write(&node, b"\x7fELF").unwrap();
+    let mut look = machine_look();
+    look.kind = Ok(Some(node.clone()));
+    // Judged a program, it's changed into a script since: refused.
+    let why = ready(&s, &machine_look(), p.clone()).unwrap_err();
+    assert!(why.contains("changed while it was checked"), "{why}");
     let p = ready(&s, &look, p).unwrap();
     let left: Vec<_> =
         std::fs::read_dir(&outbox).unwrap().flatten().map(|e| e.file_name()).collect();
     assert_eq!(left, ["stop"]);
     let c = &p.cage;
     let real = |path: PathBuf| std::fs::canonicalize(path).unwrap();
-    assert_eq!(c.cli, [real(package.join("cli.js")).into_os_string()]);
-    assert_eq!(c.programs, [real(package.clone()), PathBuf::from("/usr/bin/taskman")]);
+    // Node runs cli.js: its `#!` line, which would look for node on the cage's PATH, never does.
+    assert_eq!(
+        c.cli,
+        [node.clone().into_os_string(), real(package.join("cli.js")).into_os_string()]
+    );
+    assert_eq!(
+        c.programs,
+        [real(package.clone()), node.clone(), PathBuf::from("/usr/bin/taskman")]
+    );
     let git = std::fs::read_to_string(c.places.gitconfig()).unwrap();
     assert_eq!(git, "[user]\n\tname = \"Eng\"\n\temail = \"eng@example.com\"\n");
     assert!(c.places.outbox().is_dir() && c.places.cache().is_dir());
@@ -254,8 +269,13 @@ fn the_cage_is_made_ready_for_the_cli_found() {
     std::fs::write(&binary, b"\x7fELF").unwrap();
     let mut q = p.clone();
     q.claude = binary.clone();
-    let q = ready(&s, &look, q).unwrap();
-    assert_eq!(q.cage.programs[0], real(binary));
+    let q = ready(&s, &machine_look(), q).unwrap();
+    assert_eq!(q.cage.programs[0], real(binary.clone()));
+    assert_eq!(q.cage.cli, [real(binary.clone()).into_os_string()]);
+    // Judged a script run by node, it's changed into a program since: refused.
+    let mut q = p.clone();
+    q.claude = binary;
+    assert!(ready(&s, &look, q).unwrap_err().contains("changed while it was checked"));
     // A config folder that isn't there refuses the start.
     let mut q = p.clone();
     q.cage.cfg = root.join("none");
@@ -277,7 +297,7 @@ fn the_cli_is_a_program_or_node_with_claude_codes_cli_js() {
     let path = bin.as_os_str();
     let kind = |claude: &Path| cli_kind(claude, path, &[]);
     std::fs::write(bin.join("claude"), elf).unwrap();
-    assert_eq!(kind(&bin.join("claude")), Ok(()));
+    assert_eq!(kind(&bin.join("claude")), Ok(None));
     // A version manager's shim, or any other script.
     std::fs::write(bin.join("shim"), "#!/bin/sh\nexec mise x -- claude \"$@\"\n").unwrap();
     let why = kind(&bin.join("shim")).unwrap_err();
@@ -286,6 +306,16 @@ fn the_cli_is_a_program_or_node_with_claude_codes_cli_js() {
     // An npm install: a link to its package's cli.js, which node runs.
     std::fs::write(pkg.join("cli.js"), "#!/usr/bin/env node\nimport './x.js'\n").unwrap();
     std::os::unix::fs::symlink(pkg.join("cli.js"), bin.join("npm-claude")).unwrap();
+    // Only Claude Code's package's: its package.json names it.
+    for named in [None, Some(r#"{"name":"left-pad"}"#), Some("{")] {
+        let _ = std::fs::remove_file(pkg.join("package.json"));
+        if let Some(text) = named {
+            std::fs::write(pkg.join("package.json"), text).unwrap();
+        }
+        let why = kind(&bin.join("npm-claude")).unwrap_err();
+        assert!(why.contains("isn't Claude Code's program but a script"), "{named:?}: {why}");
+    }
+    std::fs::write(pkg.join("package.json"), r#"{"name":"@anthropic-ai/claude-code"}"#).unwrap();
     let why = kind(&bin.join("npm-claude")).unwrap_err();
     assert!(why.contains("needs node"), "{why}");
     std::fs::write(bin.join("node"), "#!/bin/sh\nexec node22 \"$@\"\n").unwrap();
@@ -293,7 +323,11 @@ fn the_cli_is_a_program_or_node_with_claude_codes_cli_js() {
     let why = kind(&bin.join("npm-claude")).unwrap_err();
     assert!(why.contains("runs node for Claude Code"), "{why}");
     std::fs::write(bin.join("node"), elf).unwrap();
-    assert_eq!(kind(&bin.join("npm-claude")), Ok(()));
+    // The node judged, where it leads, is what the cage runs.
+    std::fs::rename(bin.join("node"), bin.join("node-real")).unwrap();
+    std::os::unix::fs::symlink(bin.join("node-real"), bin.join("node")).unwrap();
+    let real_node = std::fs::canonicalize(bin.join("node-real")).unwrap();
+    assert_eq!(kind(&bin.join("npm-claude")), Ok(Some(real_node)));
     // A script run by node that isn't Claude Code's cli.js.
     std::fs::write(pkg.join("other.js"), "#!/usr/bin/env node\n").unwrap();
     assert!(kind(&pkg.join("other.js")).is_err());
@@ -414,10 +448,15 @@ fn each_machine_step_refuses_in_order() {
     l.managed_mcp = vec!["/etc/claude-code/managed-mcp.json".into()];
     refused(&s, &l, "/etc/claude-code/managed-mcp.json gives every Claude session MCP servers");
     refused(&s, &l, "ask your administrator, or turn Sandbox off");
-    let mut k = snapshot();
-    k.env.push(("ANTHROPIC_API_KEY".into(), "sk-mock".into()));
-    refused(&k, &machine_look(), "ANTHROPIC_API_KEY is set where taskman starts");
-    refused(&k, &machine_look(), "run /login with a Claude account");
+    for name in settings::LOGIN_VARS {
+        let mut k = snapshot();
+        k.env.push((name.into(), "mock".into()));
+        refused(&k, &machine_look(), &format!("{name} is set where taskman starts"));
+        refused(&k, &machine_look(), "run /login with a Claude account");
+    }
+    assert!(settings::LOGIN_VARS.contains(&"CLAUDE_CODE_USE_FOUNDRY"));
+    assert!(settings::LOGIN_VARS.contains(&"ANTHROPIC_BASE_URL"));
+    assert!(settings::LOGIN_VARS.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
     let mut k = snapshot();
     k.env.push(("ANTHROPIC_API_KEY".into(), "".into()));
     assert!(judge_machine(&k, &machine_look()).is_ok(), "an empty one is no login");
