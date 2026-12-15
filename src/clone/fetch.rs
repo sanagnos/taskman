@@ -40,7 +40,7 @@ const CLONE_URL: &str = "/taskman/clone";
 
 /// The start of a quarantine folder's name, in the user's repository's `objects`, then the
 /// record's id and a random part: what one fetch brings, before it's moved in (`fetch`).
-const INCOMING: &str = "taskman-incoming-";
+pub(crate) const INCOMING: &str = "taskman-incoming-";
 
 /// The settings every git on the user's repository here runs with. Nothing fetched from anywhere
 /// the clone's configuration names: only the local protocol the clone is read by, no bundle or
@@ -698,9 +698,10 @@ fn move_in(incoming: &Path, objects: &Path) -> Result<(), String> {
 
 /// Puts the file at `from` at `to`, never replacing one there, as git moves an object in
 /// (`finalize_object_file`): linked, then its old name dropped; where the drive takes no links
-/// (some network and FUSE drives, FAT), renamed without replacing; where that isn't known either,
-/// renamed once nothing is seen there.
-fn put(from: &Path, to: &Path) -> std::io::Result<()> {
+/// (some network and FUSE drives, FAT), renamed without replacing. Where it takes neither, Err:
+/// a plain rename once nothing is seen there could still replace a file another fetch put there
+/// meanwhile, so the preflight refuses such a drive (`sandbox::layout::moves`).
+pub(crate) fn put(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::io::ErrorKind;
     let linked = {
         #[cfg(test)]
@@ -720,9 +721,9 @@ fn put(from: &Path, to: &Path) -> std::io::Result<()> {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
-                if std::fs::symlink_metadata(to).is_err() {
-                    return std::fs::rename(from, to);
-                }
+                return Err(std::io::Error::other(
+                    "the drive takes neither a hard link nor a rename that won't replace a file",
+                ));
             }
             Err(e) => return Err(e),
         },
@@ -1462,6 +1463,8 @@ pub(crate) mod tests {
 
     /// On a drive that takes no links, objects are renamed in, and one already there is never
     /// replaced: by a rename that won't, or where that's refused, by looking first.
+    /// On a drive without links, objects move in by a rename that won't replace one there; on
+    /// one without that either, they don't move at all, and nothing there is touched.
     #[test]
     fn objects_move_in_on_a_drive_without_links() {
         let dir = crate::store::scratch::dir().join("no-links");
@@ -1483,6 +1486,13 @@ pub(crate) mod tests {
             NO_LINKS.set(how);
             let moved = move_in(&incoming, &objects);
             NO_LINKS.set(0);
+            if how == 2 {
+                let why = moved.unwrap_err();
+                assert!(why.contains("neither a hard link nor a rename"), "{why}");
+                assert_eq!(std::fs::read_to_string(objects.join("ab/cd")).unwrap(), "there");
+                assert!(!objects.join("pack/p.pack").exists());
+                continue;
+            }
             moved.unwrap();
             let read = |p: &str| std::fs::read_to_string(objects.join(p)).unwrap();
             assert_eq!(

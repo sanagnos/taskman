@@ -471,6 +471,7 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
     // it is rather than trying `<folder>/.git` and the like first. The common folder, not a linked
     // worktree's record: it holds every branch, and outlives the worktree.
     let folders = crate::git::project_folders(repo).map_err(|e| e.to_string())?;
+    crate::sandbox::layout::not_apart(host, repo, &folders)?;
     not_shallow(&folders.common)?;
     let fetch = || {
         let mut cmd = git();
@@ -831,10 +832,11 @@ pub(crate) mod tests {
         assert!(folder::delete(&r, At::Path, true).is_ok());
     }
 
-    /// A project whose `.git` is a file is cloned too: a linked worktree, whose clone's origin is
-    /// the repository's common folder, and a checkout whose git folder is elsewhere.
+    /// A project whose `.git` is a file is cloned when it's a linked worktree, from the
+    /// repository's common folder; one whose `.git` names a separate git folder isn't (spec §4),
+    /// and nothing's fetched into its clone.
     #[test]
-    fn a_project_whose_git_is_a_file_is_cloned() {
+    fn a_linked_worktree_is_cloned_and_a_separate_git_folder_refused() {
         let (host, main, _) = setup("git-file");
         let root = main.parent().unwrap().to_path_buf();
         let linked = root.join("linked");
@@ -846,15 +848,23 @@ pub(crate) mod tests {
         std::fs::write(separate.join("README"), "acme").unwrap();
         git(&host, &separate, &["add", "README"]);
         git(&host, &separate, &["commit", "-q", "-m", "first"]);
-        for (repo, common) in [(&linked, main.join(".git")), (&separate, elsewhere.clone())] {
+        for repo in [&linked, &separate] {
             let clone = root.join(format!("clone-{}", repo.file_name().unwrap().display()));
             let mut r = record_for(&host, repo, &clone);
             branch(&host, repo, &r, false).unwrap();
             r.identity = Some(folder::make(&r).unwrap());
-            assert_eq!(repository(&host, repo, &r), Ok(None), "{}", repo.display());
-            assert_eq!(git(&host, &r.path, &["rev-parse", "HEAD"]), r.start.clone().unwrap());
-            let origin = git(&host, &r.path, &["remote", "get-url", "origin"]);
-            assert_eq!(PathBuf::from(origin), std::fs::canonicalize(common).unwrap());
+            let made = repository(&host, repo, &r);
+            if repo == &separate {
+                let why = made.unwrap_err();
+                assert!(why.contains("names a separate git folder"), "{why}");
+                assert!(!r.path.join(".git/config").exists(), "the clone was made");
+            } else {
+                assert_eq!(made, Ok(None));
+                assert_eq!(git(&host, &r.path, &["rev-parse", "HEAD"]), r.start.clone().unwrap());
+                let origin = git(&host, &r.path, &["remote", "get-url", "origin"]);
+                let common = std::fs::canonicalize(main.join(".git")).unwrap();
+                assert_eq!(PathBuf::from(origin), common);
+            }
             assert!(folder::delete(&r, At::Path, true).is_ok());
         }
     }

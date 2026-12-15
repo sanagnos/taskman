@@ -453,7 +453,7 @@ pub fn refusal(files: &[File], seen: &Seen, writable: &Writable, given: &Given) 
             Err(why) => {
                 return Some(format!(
                     "{shown} can't be read ({why}), so taskman can't tell what it lets a session \
-                     do: fix it, or move it away, to start sandboxed"
+                     do: fix or remove the file named"
                 ));
             }
         };
@@ -1040,6 +1040,7 @@ mod tests {
         for bad in ["{", "[]", "1"] {
             let why = refused(bad, false).unwrap();
             assert!(why.contains("can't be read"), "{bad}: {why}");
+            assert!(why.ends_with(": fix or remove the file named"), "{bad}: {why}");
         }
     }
 

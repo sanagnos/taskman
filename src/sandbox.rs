@@ -4,6 +4,7 @@
 pub mod cage;
 pub mod env;
 pub mod launch;
+pub mod layout;
 pub mod preflight;
 pub mod readable;
 pub mod settings;

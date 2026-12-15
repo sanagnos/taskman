@@ -92,11 +92,12 @@ pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, S
             Why::Home => "holds your home folder, which the sandbox hides: name a folder inside it",
             Why::Own => {
                 "holds or is inside taskman's or a CLI's own files, or the sessions' temporary \
-                 folders, which no session is given: name another folder"
+                 folders, which no session is given: remove it from Also readable"
             }
             Why::Repos => {
                 "is, holds or is inside the project's checkout, another ticket's worktree or a \
-                 session's clone: a sandboxed session reads only its own clone"
+                 session's clone, as a sandboxed session reads only its own clone: remove it from \
+                 Also readable"
             }
             Why::Sockets => {
                 "holds or is inside a folder of your unix sockets (tmux's, the user bus's, an ssh \
@@ -264,6 +265,10 @@ mod tests {
             let got = judged(path).unwrap_err();
             assert!(got.starts_with(&format!("Also readable: {path} ")), "{got}");
             assert!(got.contains(why), "{path}: {got}");
+            // What spec §4 has it say to do, for a checkout, a clone or the state folder.
+            if why == "own files" || why.ends_with("clone") || why.ends_with("worktree") {
+                assert!(got.ends_with(": remove it from Also readable"), "{got}");
+            }
         }
     }
 

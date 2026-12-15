@@ -1279,7 +1279,7 @@ impl App {
     /// Never on: the row is shown on Linux only.
     #[cfg(not(target_os = "linux"))]
     fn sandbox_on(&self, _: &Form, _: usize) -> Result<Sandbox, String> {
-        Err("sandboxed sessions run on Linux only".into())
+        Err("sandboxed sessions are Linux only for now: turn Sandbox off for this project".into())
     }
 
     /// The "Also readable" folders as typed, each checked (`sandbox::readable`).

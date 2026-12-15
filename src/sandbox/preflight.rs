@@ -97,6 +97,9 @@ pub struct MachineLook {
     /// Why taskman's jail doesn't run here with the programs found, if so (`jail::missing`):
     /// the cage takes the same bubblewrap, options and seccomp filter.
     pub jail: Option<String>,
+    /// Why the project's repository refuses, if it does: its layout, and the drives its objects
+    /// and taskman's state are on (`layout::refusal`).
+    pub layout: Option<String>,
     pub drives: Result<Vec<PathBuf>, String>,
     pub settings: Vec<settings::File>,
     pub drop_ins: Result<(), String>,
@@ -242,7 +245,10 @@ fn git_dir(repo: &Path) -> Result<(), String> {
     cmd.args(["rev-parse", "--git-dir"]).current_dir(repo);
     match crate::proc::run(&mut cmd, GIT_LIMIT) {
         Ok(out) if out.status.success() => Ok(()),
-        Ok(_) => Err(format!("{shown} isn't a git repository")),
+        Ok(_) => Err(format!(
+            "{shown} isn't a git repository: turn Sandbox off for this project; it needs a git \
+             repository"
+        )),
         Err(e) => Err(format!(
             "taskman couldn't tell whether {shown} is a git repository ({e}); press Enter to try \
              again"
@@ -345,14 +351,16 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
         .and_then(|p| p.ok_or_else(|| "socat isn't installed".to_string()));
     let exe = std::fs::canonicalize(&s.exe).ok();
     let probe = programs.as_ref().is_ok_and(|p| probe(&p.git, state));
-    let jail = programs.as_ref().ok().and_then(|p| {
-        let host = crate::jail::Host {
-            programs: p.clone(),
-            state: state.to_path_buf(),
-            home: s.home.clone(),
-        };
-        crate::jail::missing_within(&host, GIT_LIMIT)
+    let host = programs.as_ref().ok().map(|p| crate::jail::Host {
+        programs: p.clone(),
+        state: state.to_path_buf(),
+        home: s.home.clone(),
     });
+    let jail = host.as_ref().and_then(|h| crate::jail::missing_within(h, GIT_LIMIT));
+    let layout = match (&host, &s.record) {
+        (Some(h), Some(r)) => super::layout::refusal(h, &s.repo, &r.id),
+        _ => None,
+    };
     let author = programs.as_ref().map(|p| author(&p.git, &s.env)).unwrap_or_default();
     // Each policy folder the CLI may read, with its drop-ins: Err when one can't be listed.
     let policies: Result<Vec<(PathBuf, Vec<PathBuf>)>, String> = settings::policy_folders(&s.env)
@@ -396,6 +404,7 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
         exe,
         probe,
         jail,
+        layout,
         drives: super::drives(),
         settings: files,
         drop_ins: policies.map(|_| ()),
@@ -539,6 +548,9 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
     let programs = look.programs.clone().map_err(|why| jail_refusal(&why))?;
     if let Some(why) = &look.jail {
         return Err(jail_refusal(why));
+    }
+    if let Some(why) = &look.layout {
+        return Err(why.clone());
     }
     let socat = look.socat.clone()?;
     let inside = |p: &Path| look.writable.iter().any(|w| p.starts_with(w));
@@ -722,7 +734,11 @@ fn jail_refusal(why: &str) -> String {
 /// Step 4's check of the CLI: Claude Code, at least `CLAUDE_FLOOR`, answering its version.
 fn cli(cli: Cli, version: Option<&str>) -> Result<(), String> {
     if cli != Cli::Claude {
-        return Err(format!("sandboxed sessions run Claude Code, not {}", cli.label()));
+        return Err(format!(
+            "sandboxed sessions run Claude Code, not {}: choose Claude Code for this project, or \
+             turn Sandbox off",
+            cli.label()
+        ));
     }
     let floor = crate::update::parse(CLAUDE_FLOOR);
     match version.and_then(crate::update::parse) {

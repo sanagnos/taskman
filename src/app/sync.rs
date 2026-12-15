@@ -676,7 +676,10 @@ impl App {
             #[cfg(not(target_os = "linux"))]
             {
                 let pending = self.tickets[i].t.pending_worktree.get_or_insert_default();
-                pending.error = Some("sandboxed sessions run on Linux only".into());
+                pending.error = Some(
+                    "sandboxed sessions are Linux only for now: turn Sandbox off for this project"
+                        .into(),
+                );
                 return;
             }
         }

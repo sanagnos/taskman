@@ -51,6 +51,7 @@ fn machine_look() -> MachineLook {
         exe: Some("/usr/bin/taskman".into()),
         probe: true,
         jail: None,
+        layout: None,
         drives: Ok(Vec::new()),
         settings: Vec::new(),
         drop_ins: Ok(()),
@@ -423,11 +424,19 @@ fn each_machine_step_refuses_in_order() {
     }
     let mut c = snapshot();
     c.cli = Cli::Codex;
-    refused(&c, &machine_look(), "run Claude Code, not Codex");
+    refused(
+        &c,
+        &machine_look(),
+        "run Claude Code, not Codex: choose Claude Code for this project, or turn Sandbox off",
+    );
     let mut l = machine_look();
     l.programs = Err("bubblewrap isn't installed: install a bubblewrap with --ro-bind-fd".into());
     refused(&s, &l, "bubblewrap isn't installed: install a bubblewrap with --ro-bind-fd");
     refused(&s, &l, "or turn Sandbox off for this project");
+    // The project's layout, as `layout::refusal` judged it, said as it is.
+    let mut l = machine_look();
+    l.layout = Some("/src/acme is a submodule of another repository: add the outer one".into());
+    refused(&s, &l, "/src/acme is a submodule of another repository: add the outer one");
     // The jail itself, as its own check found it, with what to do (§4).
     let mut l = machine_look();
     l.jail = Some("bubblewrap here lacks --ro-bind-fd, which taskman's jail needs".into());
@@ -586,7 +595,13 @@ fn the_repository_check_says_what_it_found() {
     let dir = crate::store::scratch::dir().join("preflight-git-dir");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    assert!(git_dir(&dir).unwrap_err().contains("isn't a git repository"));
+    let why = git_dir(&dir).unwrap_err();
+    assert!(
+        why.ends_with(
+            "isn't a git repository: turn Sandbox off for this project; it needs a git repository"
+        ),
+        "{why}"
+    );
     let mut git = crate::clone::tests::isolated_git();
     assert!(git.args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
     assert_eq!(git_dir(&dir), Ok(()));
