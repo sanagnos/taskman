@@ -1,0 +1,1 @@
+- Closing a ticket no longer deletes main when the ticket's branch is a link to it (made with `git symbolic-ref`) or when its worktree had checked out main: that branch is kept, and the toast says why.

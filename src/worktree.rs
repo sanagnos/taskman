@@ -400,9 +400,9 @@ pub fn removal_check(
     let list = checked(repo, &["worktree", "list", "--porcelain"])?;
     let list = github::parse_worktrees(&String::from_utf8_lossy(&list.stdout));
     // The main checkout is never removed, whatever the ticket thinks.
-    let Some(listed) = list.iter().skip(1).find(|w| same_path(&w.path, path)) else {
+    if !list.iter().skip(1).any(|w| same_path(&w.path, path)) {
         return Ok(None);
-    };
+    }
     let head = checked_in(repo, path, &["rev-parse", "--verify", "HEAD"])?;
     let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
     // Asked for outright, since the repository's settings can hide work from `git status`:
@@ -424,8 +424,9 @@ pub fn removal_check(
     let remotes = checked(repo, &["remote"])?;
     let local = String::from_utf8_lossy(&remotes.stdout).trim().is_empty();
     let base = if local { checkout_branch(repo) } else { local_default_branch(repo) };
+    let branch = own_branch(repo, path);
     let mut args = vec!["rev-list", "--count", head.as_str(), "--not"];
-    let own = listed.branch.as_ref().map(|b| format!("--exclude={b}"));
+    let own = branch.as_ref().map(|b| format!("--exclude={b}"));
     match (local, &base) {
         (false, _) => args.push("--remotes"),
         (true, Some(b)) => args.push(b),
@@ -469,8 +470,19 @@ pub fn removal_check(
     }
     let within = |tip: &str| ok(&git(repo, &["merge-base", "--is-ancestor", &head, tip]));
     let merged = pr_head.as_deref().is_some_and(within) || base.as_deref().is_some_and(within);
-    let branch = listed.branch.clone().filter(|_| merged);
+    let branch = branch.filter(|_| merged);
     Ok(Some(RemoveCheck { path: path.to_path_buf(), problems, branch, head, ignored }))
+}
+
+/// The branch the worktree at `path` is on, by the name its HEAD gives: None when it's detached.
+/// Not `worktree list`'s, which follows a branch that's a link to another (`git symbolic-ref
+/// refs/heads/eng-5 refs/heads/main`) and names the one it leads to, so removal would delete main.
+/// A git that can't tell counts as detached, and the branch stays.
+fn own_branch(repo: &Path, path: &Path) -> Option<String> {
+    let args = ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"];
+    let o = git::run_in(repo, path, &args, GIT_LIMIT).ok().filter(|o| o.status.success())?;
+    let r = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    r.strip_prefix("refs/heads/").map(str::to_string)
 }
 
 /// Runs git in `dir` for the removal check. Err says what went wrong, as the reply shows it:
@@ -722,11 +734,33 @@ pub fn remove(
 
 /// Deletes branch `b` only if it still points at `head`, in one step: a commit made after the
 /// check moves it, and then it stays. Not `branch -d`: a squash-merged branch isn't an ancestor of
-/// anything, but the check found its work merged.
+/// anything, but the check found its work merged. A branch that's a link to another stays, as
+/// deleting through it deletes the branch it leads to, and so does one checked out in another
+/// folder, which `branch -D` would refuse too.
 fn delete_branch(repo: &Path, b: &str, head: &str) -> Result<(), String> {
-    match git(repo, &["update-ref", "-d", &format!("refs/heads/{b}"), head]) {
+    let r = format!("refs/heads/{b}");
+    match git(repo, &["symbolic-ref", "--quiet", "--no-recurse", &r]) {
+        Ok(o) if o.status.success() => {
+            let to = String::from_utf8_lossy(&o.stdout);
+            return Err(format!("it's a link to {}", short_branch(to.trim())));
+        }
+        // 1 is "not a link", which a missing branch is too: the delete below then fails.
+        Ok(o) if o.status.code() == Some(1) => {}
+        Ok(o) => return Err(git_error(&o)),
+        Err(e) => return Err(e.to_string()),
+    }
+    let list = git(repo, &["worktree", "list", "--porcelain"]).map_err(|e| e.to_string())?;
+    if !list.status.success() {
+        return Err(git_error(&list));
+    }
+    let list = github::parse_worktrees(&String::from_utf8_lossy(&list.stdout));
+    if let Some(w) = list.iter().find(|w| w.branch.as_deref() == Some(b)) {
+        return Err(format!("it's checked out in {}", untrusted::path(&w.path)));
+    }
+    // `--no-deref`: should it have become a link since the look above, only the link goes.
+    match git(repo, &["update-ref", "--no-deref", "-d", &r, head]) {
         Ok(o) if o.status.success() => {}
-        Ok(_) if rev(repo, &format!("refs/heads/{b}")).is_some_and(|now| now != head) => {
+        Ok(_) if rev(repo, &r).is_some_and(|now| now != head) => {
             return Err("it has new commits".into());
         }
         Ok(o) => return Err(git_error(&o)),
@@ -2119,10 +2153,50 @@ mod tests {
         assert!(wt.exists());
 
         // The branch moved between the worktree going and the branch going: kept.
+        sh(&repo, &format!("git worktree remove '{}'", wt.display()));
         assert_eq!(delete_branch(&repo, "ENG-5", &pr_head), Err("it has new commits".into()));
         assert_eq!(branch_at("ENG-5").as_deref(), Some(during.as_str()));
         assert_eq!(delete_branch(&repo, "ENG-5", &during), Ok(()));
         assert_eq!(branch_at("ENG-5"), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A worktree whose branch leads to main, as a link made by hand or a checkout of main itself:
+    /// removing it takes the folder and leaves main where it was.
+    #[test]
+    fn never_deletes_main_through_a_worktrees_branch() {
+        let (root, repo) = scratch_repo("leads-to-main");
+        let lock = hold(&root);
+        let sh = |dir: &Path, cmd: &str| {
+            assert!(
+                Command::new("sh").arg("-c").arg(cmd).current_dir(dir).status().unwrap().success(),
+                "{cmd}"
+            );
+        };
+        let main = rev(&repo, "refs/heads/main").unwrap();
+        let add = |key: &str| {
+            create(&repo, &folder_path(BESIDE, &repo, key), key, None, false).unwrap().path
+        };
+
+        let linked = add("ENG-5");
+        sh(&repo, "git symbolic-ref refs/heads/ENG-5 refs/heads/main");
+        let check = removal_check(&repo, &linked, None).unwrap().unwrap();
+        assert_eq!((check.safe(), check.branch.as_deref()), (true, Some("ENG-5")));
+        let done = remove(&repo, &check, None, &lock).unwrap();
+        assert!(done.ends_with("kept branch ENG-5: it's a link to main"), "{done}");
+        assert!(!linked.exists());
+        assert_eq!(rev(&repo, "refs/heads/main").as_deref(), Some(main.as_str()));
+        let link = git(&repo, &["symbolic-ref", "--no-recurse", "refs/heads/ENG-5"]).unwrap();
+        assert_eq!(String::from_utf8_lossy(&link.stdout).trim(), "refs/heads/main");
+
+        let on_main = add("ENG-6");
+        sh(&on_main, "git checkout -q --ignore-other-worktrees main");
+        let check = removal_check(&repo, &on_main, None).unwrap().unwrap();
+        assert_eq!((check.safe(), check.branch.as_deref()), (true, Some("main")));
+        let done = remove(&repo, &check, None, &lock).unwrap();
+        assert!(done.contains("kept branch main: it's checked out in "), "{done}");
+        assert!(!on_main.exists());
+        assert_eq!(rev(&repo, "refs/heads/main").as_deref(), Some(main.as_str()));
         let _ = std::fs::remove_dir_all(root);
     }
 
