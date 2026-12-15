@@ -174,7 +174,11 @@ fn own_folders(repo: &Path) -> io::Result<Found> {
         return Ok(Found { git_dir: dot.clone(), common: dot, checkout: Some(repo) });
     }
     if let Some(named) = named_in(&dot, "gitdir: ") {
-        let git_dir = repo.join(named);
+        // As git takes it: beside the file when relative, then resolved, so a submodule's
+        // `../.git/modules/x` names its folder as a full path.
+        let git_dir = std::fs::canonicalize(repo.join(named)).map_err(|_| {
+            refusal(&repo, "its .git file names a folder that isn't there; check it")
+        })?;
         let common = recorded_in(&git_dir).unwrap_or_else(|| git_dir.clone());
         return Ok(Found { git_dir, common, checkout: Some(repo) });
     }
@@ -236,8 +240,8 @@ fn is_git_dir(dir: &Path) -> bool {
 }
 
 /// How much of one of git's small files is read (`small_file`): a pointer longer than this
-/// names nothing.
-const SMALL_FILE: u64 = 8192;
+/// names nothing. git's own limit for a `.git` file, which it refuses past 1 MiB.
+const SMALL_FILE: u64 = 1 << 20;
 
 /// `file`, one of the small files git keeps beside a repository, whole. None for anything but a
 /// regular file, opened without waiting, so a named pipe put in its place holds nothing up, and
@@ -737,45 +741,92 @@ mod tests {
     const BRANCH: [&str; 3] = ["symbolic-ref", "--short", "HEAD"];
 
     /// A project's own folders are found as git finds them, whatever its layout, and a worktree
-    /// made from it is then found in its records.
+    /// made from it is then found in its records. The same once a sandboxed session's clone is
+    /// recorded: the guard keeps taskman's git out of clones, never out of a sandbox-off project.
     #[test]
     fn a_projects_own_git_folders_are_found_in_every_layout() {
         let root = scratch("git-layouts");
+        // `ended`'s `.git` file ends in more than one line end, `big`'s in 9 KiB of them and
+        // `most`'s fills git's limit of 1 MiB; git reads each as it does one line end. `over`'s is
+        // a byte longer, which git refuses. `super/sub` is a submodule, whose `.git` file names its
+        // git folder relative to itself, through `..`.
         let script = format!(
             "git init -q -b main plain && git -C plain {ID} commit -q --allow-empty -m one && \
-             git init -q -b main --separate-git-dir=\"$PWD/apart.git\" apart && \
-             git -C apart {ID} commit -q --allow-empty -m one && \
-             git init -q -b main --separate-git-dir=\"$PWD/ended.git\" ended && \
-             git -C ended {ID} commit -q --allow-empty -m one && \
+             for n in apart ended big most over; do \
+               git init -q -b main --separate-git-dir=\"$PWD/$n.git\" $n && \
+               git -C $n {ID} commit -q --allow-empty -m one || exit 1; \
+             done && \
              printf 'gitdir: %s\\r\\n\\n' \"$PWD/ended.git\" > ended/.git && \
+             ends() {{ p=\"gitdir: $PWD/$1.git\"; printf %s \"$p\" > $1/.git && \
+               head -c $(($2 - ${{#p}})) /dev/zero | tr '\\0' '\\n' >> $1/.git; }} && \
+             ends big 9216 && ends most 1048576 && ends over 1048577 && \
              git -C plain worktree add -q -b side \"$PWD/linked\" && \
-             git clone -q --bare plain bare.git"
+             git clone -q --bare plain bare.git && \
+             git init -q -b main super && git -C super {ID} commit -q --allow-empty -m one && \
+             git -C super -c protocol.file.allow=always submodule add -q \"$PWD/plain\" sub && \
+             git -C super/sub checkout -q -B main"
         );
         sh(&root, &script);
-        // `ended`'s `.git` file ends in more than one line end, which git reads as it does one.
-        let ended = ("ended", "main");
-        for (name, branch) in [("plain", "main"), ("apart", "main"), ended, ("linked", "side")] {
+        assert_eq!(std::fs::metadata(root.join("most/.git")).unwrap().len(), 1 << 20);
+        layouts_work(&root, "eng-1");
+        let clone = root.join("clones/c");
+        std::fs::create_dir_all(&clone).unwrap();
+        let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        (r.path, r.real) = (clone.clone(), clone);
+        crate::clone::hand_over(&[r]);
+        layouts_work(&root, "eng-2");
+        crate::clone::forget_guard();
+    }
+
+    /// Every layout `a_projects_own_git_folders_are_found_in_every_layout` makes runs as git runs
+    /// it, and gets a worktree named after `ticket`.
+    fn layouts_work(root: &Path, ticket: &str) {
+        let layouts = [
+            ("plain", "main"),
+            ("apart", "main"),
+            ("ended", "main"),
+            ("big", "main"),
+            ("most", "main"),
+            ("linked", "side"),
+            ("super/sub", "main"),
+        ];
+        for (name, branch) in layouts {
             let repo = root.join(name);
             assert_eq!(out(run(&repo, &BRANCH, LIMIT)), branch, "{name}");
             assert_eq!(out(run(&repo, &["status", "--porcelain"], LIMIT)), "", "{name}");
-            let made = root.join(format!("{name}-eng-1"));
-            let new = format!("{name}-eng-1");
+            // The git folder is the one git finds there by itself.
+            let git = crate::clone::tests::isolated_git()
+                .args(["rev-parse", "--absolute-git-dir"])
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            let found = PathBuf::from(String::from_utf8_lossy(&git.stdout).trim());
+            let ours = &project_git_folders(&repo).unwrap()[0];
+            assert_eq!(std::fs::canonicalize(ours).unwrap(), found, "{name}");
+            let new = format!("{}-{ticket}", name.replace('/', "-"));
+            let made = root.join(&new);
             let add = ["worktree", "add", "-q", "-b", &new, made.to_str().unwrap()];
             out(run(&repo, &add, LIMIT));
             assert_eq!(out(run_in(&repo, &made, &BRANCH, LIMIT)), new, "{name}");
             assert_eq!(checkout_holding(&repo, &made), Some(made.clone()), "{name}");
         }
+        // A `.git` file longer than git reads names nothing, for git and taskman alike.
+        let over = root.join("over");
+        let git = crate::clone::tests::isolated_git().arg("status").current_dir(&over).output();
+        assert!(!git.unwrap().status.success());
+        assert!(refused(&run(&over, &["status"], LIMIT).unwrap_err()));
         // A bare repository has no checkout, and worktrees are still made from it.
         let bare = root.join("bare.git");
         assert_eq!(out(run(&bare, &["rev-parse", "--is-bare-repository"], LIMIT)), "true");
-        let made = root.join("bare-eng-1");
-        let add = ["worktree", "add", "-q", "-b", "bare-eng-1", made.to_str().unwrap()];
+        let new = format!("bare-{ticket}");
+        let made = root.join(&new);
+        let add = ["worktree", "add", "-q", "-b", &new, made.to_str().unwrap()];
         out(run(&bare, &add, LIMIT));
-        assert_eq!(out(run_in(&bare, &made, &BRANCH, LIMIT)), "bare-eng-1");
+        assert_eq!(out(run_in(&bare, &made, &BRANCH, LIMIT)), new);
         // Listed with no branch for itself, as git lists it.
         let listed = listed(&bare).unwrap();
         assert_eq!((listed[0].path.clone(), listed[0].branch.clone()), (bare.clone(), None));
-        assert_eq!(listed[1].branch.as_deref(), Some("bare-eng-1"));
+        assert!(listed[1..].iter().any(|w| w.branch.as_deref() == Some(new.as_str())));
         // A folder with no repository gets no git.
         let none = root.join("none");
         std::fs::create_dir_all(&none).unwrap();

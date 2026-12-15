@@ -1,0 +1,114 @@
+{
+  "format": 1,
+  "projects": [
+    {
+      "name": "acme",
+      "repo": "/src/acme",
+      "tracker": {
+        "provider": "linear",
+        "site": "acme",
+        "key": "ENG"
+      },
+      "collapsed": false
+    },
+    {
+      "name": "notes",
+      "repo": "/src/notes",
+      "tracker": null,
+      "collapsed": true
+    }
+  ],
+  "tickets": [
+    {
+      "key": "acme-lead",
+      "repo": "/src/acme",
+      "cwd": "/src/acme",
+      "branch": null,
+      "session_id": null,
+      "seen_jira": null,
+      "seen_gh": null,
+      "agent": "lead",
+      "role": "Coordinate the tickets"
+    },
+    {
+      "key": "acme-release-notes-reviewer",
+      "repo": "/src/acme",
+      "cwd": "/src/acme",
+      "branch": null,
+      "session_id": null,
+      "seen_jira": null,
+      "seen_gh": null,
+      "agent": "release-notes-reviewer"
+    },
+    {
+      "key": "ENG-52",
+      "repo": "/src/acme",
+      "cwd": "/src/acme-ENG-52",
+      "branch": "eng-52-login",
+      "session_id": null,
+      "seen_jira": [
+        "c1"
+      ],
+      "seen_gh": [
+        "r:r1"
+      ],
+      "created_worktree": true
+    },
+    {
+      "key": "ENG-53",
+      "repo": "/src/acme",
+      "cwd": "/src/acme-ENG-53",
+      "branch": "eng-53-work",
+      "session_id": null,
+      "seen_jira": [],
+      "seen_gh": [],
+      "created_worktree": true,
+      "base": {
+        "key": "ENG-52",
+        "branch": "eng-52-login"
+      }
+    },
+    {
+      "key": "ENG-61",
+      "repo": "/src/acme",
+      "cwd": "/src/acme-ENG-61",
+      "cli": "codex",
+      "branch": "eng-61-work",
+      "session_id": null,
+      "seen_jira": [],
+      "seen_gh": [],
+      "created_worktree": true
+    },
+    {
+      "key": "ENG-70",
+      "repo": "/src/acme",
+      "cwd": "/src/acme-ENG-70",
+      "branch": "eng-70-work",
+      "session_id": null,
+      "seen_jira": [],
+      "seen_gh": [],
+      "created_worktree": true
+    },
+    {
+      "key": "notes-writer",
+      "repo": "/src/notes",
+      "cwd": "/src/notes",
+      "branch": null,
+      "session_id": null,
+      "seen_jira": null,
+      "seen_gh": null,
+      "agent": "writer"
+    }
+  ],
+  "selected": 2,
+  "ui": {
+    "sidebar_collapsed": false,
+    "show_jira": true,
+    "show_comments": true,
+    "show_gh": true,
+    "codex_explained": false,
+    "github": {
+      "/src/acme": "ready"
+    }
+  }
+}

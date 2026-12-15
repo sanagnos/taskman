@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "accounts": [
+    {
+      "id": "linear-1",
+      "provider": "linear",
+      "site": "acme",
+      "email": "",
+      "token": "env:ACME_LINEAR_TOKEN"
+    }
+  ],
+  "auto_update": true,
+  "prefix": "ctrl+a",
+  "sleep_after": 3600,
+  "max_awake": null,
+  "scrollback": 10000,
+  "theme": "auto",
+  "notify": "auto"
+}

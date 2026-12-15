@@ -2077,6 +2077,23 @@ pub(crate) mod tests {
         assert!(read.github.is_empty());
     }
 
+    /// The state and config main saves for mock state (`tests/fixtures/state-main`, written by
+    /// main's own save) load, and save back byte for byte: a sandbox-off user's files are as main
+    /// left them, so main still reads them after a downgrade.
+    #[test]
+    fn main_state_saves_back_byte_for_byte() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state-main");
+        let tickets = std::fs::read(dir.join("tickets.json")).unwrap();
+        let config = std::fs::read(dir.join("config.json")).unwrap();
+        std::fs::create_dir_all(state_dir()).unwrap();
+        std::fs::write(state_dir().join("tickets.json"), &tickets).unwrap();
+        std::fs::write(config_path(), &config).unwrap();
+        save(&load().unwrap()).unwrap();
+        save_config(&load_config().unwrap()).unwrap();
+        assert_eq!(std::fs::read(state_dir().join("tickets.json")).unwrap(), tickets);
+        assert_eq!(std::fs::read(config_path()).unwrap(), config);
+    }
+
     /// tickets.json and config.json as the first private build wrote them: its own serializer's
     /// output for mock state.
     #[test]

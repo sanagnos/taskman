@@ -1468,17 +1468,19 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&by_file).unwrap();
         let gitdir = format!("gitdir: {}\n", root.join("clone/.git").display());
         std::fs::write(by_file.join(".git"), gitdir).unwrap();
-        // One naming a folder in the clone that isn't there: compared as given, as it can't be
-        // resolved.
-        let by_missing = root.join("by-missing");
-        std::fs::create_dir_all(&by_missing).unwrap();
-        let gitdir = format!("gitdir: {}\n", root.join("clone/.git/missing").display());
-        std::fs::write(by_missing.join(".git"), gitdir).unwrap();
-        for at in [&link, &by_link, &by_file, &by_missing] {
+        for at in [&link, &by_link, &by_file] {
             let e = crate::git::run(at, &["status"], Duration::from_secs(10)).unwrap_err();
             let shown = at.display();
             assert!(crate::git::refused(&e) && e.to_string().contains("own clone"), "{shown}: {e}");
         }
+        // One naming a folder in the clone that isn't there names nothing, as git reads it: it's
+        // refused before any comparison.
+        let by_missing = root.join("by-missing");
+        std::fs::create_dir_all(&by_missing).unwrap();
+        let gitdir = format!("gitdir: {}\n", root.join("clone/.git/missing").display());
+        std::fs::write(by_missing.join(".git"), gitdir).unwrap();
+        let e = crate::git::run(&by_missing, &["status"], Duration::from_secs(10)).unwrap_err();
+        assert!(crate::git::refused(&e) && e.to_string().contains("isn't there"), "{e}");
         // A worktree's record, which git is given as its folder, a link into the clone's.
         let acme = root.join("acme");
         std::fs::create_dir_all(&acme).unwrap();

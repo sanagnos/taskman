@@ -966,6 +966,28 @@ mod tests {
         app.launch(&t, &app.qualified(&t), "1-1", None, Given::Token(None)).unwrap()
     }
 
+    /// A sandbox-off ticket's session and an agent start as main starts them: the same program,
+    /// arguments (the `--settings` JSON and the brief among them), folder and environment
+    /// (`tests/fixtures/state-main/launch.json`, written by main for the same mock app).
+    #[test]
+    fn sandbox_off_sessions_start_as_main_starts_them() {
+        let app = acme_app();
+        let state = crate::store::state_dir().display().to_string();
+        let mut all = Vec::new();
+        for key in ["ENG-52", "acme-lead"] {
+            let l = launch_of(&app, key);
+            assert!(l.whole.is_none(), "{key}");
+            let env: Vec<_> = l.env.iter().map(|(k, v)| json!([k, v.to_string_lossy()])).collect();
+            let start =
+                json!({"key": key, "program": l.program, "args": l.args, "cwd": l.cwd, "env": env});
+            all.push(start);
+        }
+        let ours = serde_json::to_string_pretty(&all).unwrap().replace(&state, "<state>") + "\n";
+        let main =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state-main/launch.json");
+        assert_eq!(ours, std::fs::read_to_string(main).unwrap());
+    }
+
     #[test]
     fn each_start_has_an_id_no_other_taskman_gives() {
         let (one, two) = (launch_id(), launch_id());

@@ -1081,3 +1081,22 @@ fn a_refreshs_fetch_says_what_came_across() {
     let status = store::status_file(&app.tickets[i].t.repo, &app.tickets[i].t.key);
     assert!(!crate::hook::fetched_path(&status).exists());
 }
+
+/// With no project sandboxed and no clone, the mock app's state and config are saved byte for
+/// byte as main saves them (`tests/fixtures/state-main`, written by main's own save of the same
+/// app), so main reads them as its own.
+#[test]
+fn a_sandbox_off_state_is_saved_as_main_saves_it() {
+    let mut app = acme_app();
+    assert!(app.clones.is_empty() && app.projects.iter().all(|p| !p.sandboxed));
+    app.try_save().unwrap();
+    app.save_config();
+    let main = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state-main");
+    for (ours, file) in [
+        (store::state_dir().join("tickets.json"), "tickets.json"),
+        (store::config_path(), "config.json"),
+    ] {
+        let ours = std::fs::read_to_string(ours).unwrap();
+        assert_eq!(ours, std::fs::read_to_string(main.join(file)).unwrap(), "{file}");
+    }
+}
