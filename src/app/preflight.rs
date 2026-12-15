@@ -38,7 +38,7 @@ pub(in crate::app) struct Reply {
 }
 
 /// Why a clone's ticket doesn't start once its project's Sandbox is off: its session runs only
-/// sandboxed, in its clone (#34).
+/// sandboxed, in its clone.
 const OFF_WITH_CLONE: &str = "Sandbox is off for its project, and its session works in a clone, \
                               which runs only sandboxed: turn Sandbox back on, or close the \
                               ticket (the clone's work is kept)";

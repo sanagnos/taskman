@@ -3,7 +3,7 @@
 //! entries; no makes nothing; either way the links are recorded as the user's, and the project's
 //! Sandbox row says what its sessions' starts don't cover.
 
-use super::{App, ConfigOffer, Mode, SettingsItem};
+use super::{App, ConfigOffer, Mode, Msg, SettingsItem};
 use crate::sandbox::offer;
 use crate::store;
 use std::path::Path;
@@ -32,6 +32,31 @@ impl App {
             return self.answer_offer(offer, false);
         }
         self.mode = Mode::OfferConfig(Box::new(offer));
+    }
+
+    /// What Claude Code's folder lacks, looked at on a worker at taskman's start, for the Sandbox
+    /// row of each sandboxed project (`config_looked_at`): the offer's answer, from before this
+    /// start, isn't kept.
+    pub(crate) fn look_at_config(&self) {
+        if !self.projects.iter().any(|p| p.sandboxed) {
+            return;
+        }
+        self.reporter().spawn(
+            "looking at Claude Code's folder".into(),
+            || {
+                let cfg = store::Cli::Claude.home();
+                let absent = offer::absent(&cfg).unwrap_or_default();
+                Msg::ConfigAbsent(absent.into_iter().map(String::from).collect())
+            },
+            |_| Msg::ConfigAbsent(Vec::new()),
+        );
+    }
+
+    /// What `look_at_config` found, for each sandboxed project that hasn't had an answer since.
+    pub(super) fn config_looked_at(&mut self, absent: &[String]) {
+        for p in self.projects.iter().filter(|p| p.sandboxed) {
+            self.offer_absent.entry(p.repo.clone()).or_insert_with(|| absent.to_vec());
+        }
     }
 
     /// The offer's answer, `yes` to make what's absent: the links are recorded either way, and the

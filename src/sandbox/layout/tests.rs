@@ -31,7 +31,7 @@ fn host() -> Host {
 /// repository kept beside its worktrees are taken (S4); a `.git` that names a separate git
 /// folder, and a submodule, refuse with §4's action; so do a shallow, a SHA-256 and a partial
 /// clone, by the extension or by a promisor remote. A remote whose `promisor` is false isn't
-/// one (ext3 C).
+/// one.
 #[test]
 fn a_projects_layout_is_taken_or_refused_with_what_to_do() {
     let root = scratch("layouts");

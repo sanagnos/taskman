@@ -1,6 +1,12 @@
 use super::*;
 use crate::clone::make::tests::{git, setup};
 
+thread_local! {
+    /// Run once by `change` between its read and `update-ref`, on the test's own thread.
+    pub(super) static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// A while to do each in.
 fn soon() -> Instant {
     by(Duration::from_secs(20))
@@ -78,4 +84,60 @@ fn a_change_applies_whole_at_the_values_named_or_not_at_all() {
         assert_eq!(git(&host, &repo, &["rev-parse", "main"]), second);
         assert_eq!(one(&host, &repo, b), Ok(None));
     }
+}
+
+/// A ref made symbolic between the read and the commit, an alias of main, has the alias itself
+/// changed or deleted, never main (`--no-deref`).
+#[test]
+fn a_ref_made_symbolic_meanwhile_never_moves_or_deletes_main() {
+    let (host, repo, _) = setup("meanwhile");
+    let first = git(&host, &repo, &["rev-parse", "main"]);
+    git(&host, &repo, &["commit", "-q", "--allow-empty", "-m", "second"]);
+    let second = git(&host, &repo, &["rev-parse", "main"]);
+    git(&host, &repo, &["update-ref", "refs/heads/main", &first]);
+    let b = "refs/heads/b";
+    let alias = {
+        let (host, repo) = (host.clone(), repo.clone());
+        move || {
+            git(&host, &repo, &["update-ref", "-d", b]);
+            git(&host, &repo, &["symbolic-ref", b, "refs/heads/main"]);
+        }
+    };
+    for op in
+        [Op::Update { name: b, new: &second, old: &first }, Op::Delete { name: b, old: &first }]
+    {
+        git(&host, &repo, &["update-ref", b, &first]);
+        let made = alias.clone();
+        BETWEEN.with_borrow_mut(|hook| *hook = Some(Box::new(made)));
+        let _ = change(&host, &repo, &[op], soon());
+        assert_eq!(git(&host, &repo, &["rev-parse", "refs/heads/main"]), first, "{op:?}");
+        // Whatever's left at b, the alias or a plain ref: gone before the next.
+        let mut cmd = host.own_git();
+        cmd.arg("-C").arg(&repo).args(["update-ref", "--no-deref", "-d", b]);
+        let _ = crate::proc::run(&mut cmd, Duration::from_secs(20));
+    }
+}
+
+/// A name or value that could split or add a line of `update-ref --stdin` is refused before
+/// anything runs: nothing is changed.
+#[test]
+fn a_name_or_value_that_isnt_plain_is_refused() {
+    let (host, repo, _) = setup("plain");
+    let main = git(&host, &repo, &["rev-parse", "main"]);
+    let up = |name: &str, new: &str, old: &str| {
+        change(&host, &repo, &[Op::Update { name, new, old }], soon())
+    };
+    let line = format!("refs/heads/x {main}\ndelete refs/heads/main");
+    for name in [line.as_str(), "refs/heads/a b", "refs/heads/a\tb", "refs/heads/a\rb", "heads/x"] {
+        assert!(up(name, &main, &main).unwrap_err().contains("isn't a ref's name"), "{name:?}");
+        assert!(matches!(read(&host, &repo, &[name], soon()), Err(Unread::Failed(_))));
+    }
+    let bad = format!("{main}\ndelete refs/heads/main");
+    for value in [bad.as_str(), "main", &main[..39], &main.to_uppercase()] {
+        let e = up("refs/heads/x", value, &main).unwrap_err();
+        assert!(e.contains("isn't an object's id"), "{value:?}: {e}");
+        let e = up("refs/heads/x", &main, value).unwrap_err();
+        assert!(e.contains("isn't an object's id"), "{value:?}: {e}");
+    }
+    assert_eq!(git(&host, &repo, &["rev-parse", "refs/heads/main"]), main);
 }

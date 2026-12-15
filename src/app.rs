@@ -536,6 +536,8 @@ impl App {
         app.bin_dir = link_bin(exe);
         app.rebuild_clients();
         app.probe_keychain();
+        #[cfg(target_os = "linux")]
+        app.look_at_config();
         // The first frame draws from the saved answers; gh can take a second to give its own.
         app.check_github(app.projects.iter().map(|p| p.repo.clone()).collect());
         if resumed {

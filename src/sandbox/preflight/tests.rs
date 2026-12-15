@@ -134,7 +134,8 @@ fn each_folder_step_refuses_what_it_cant_tell_or_isnt_so() {
     }
     // Without a birth time, the identity alone can't tell: the token must be there too.
     let mut s = snapshot();
-    s.record.as_mut().unwrap().identity = Some(crate::clone::Identity { ino: 2, birth: None });
+    s.record.as_mut().unwrap().identity =
+        Some(crate::clone::Identity { ino: 2, birth: None, device: None });
     let mut l = folder_look();
     l.found = Some(Found::Ours { token: false, sealed: false });
     refused(&s, &l, "can't tell is its own");

@@ -151,6 +151,10 @@ pub(super) enum Msg {
     PrefixTip(String),
     /// The OS keychain to save tokens to, or None: there's none.
     Keychain(Option<crate::keychain::Keychain>),
+    /// What Claude Code's folder lacked at taskman's start, of what the offer makes
+    /// (`App::look_at_config`).
+    #[cfg(target_os = "linux")]
+    ConfigAbsent(Vec<String>),
     /// A session's process tree was looked at (`App::scan`): its ticket, the start it belongs to,
     /// why, and the pids under its CLI.
     Scanned(Id, String, super::sleep::Scan, Result<std::collections::HashSet<u32>, String>),
@@ -457,6 +461,8 @@ impl App {
                 Msg::Gh(repo, login, _) if login != self.github_login(&repo) => {}
                 Msg::Gh(repo, _, gh) => changed |= self.gh_checked(repo, gh),
                 Msg::Keychain(k) => self.keychain_probed(k),
+                #[cfg(target_os = "linux")]
+                Msg::ConfigAbsent(absent) => self.config_looked_at(&absent),
                 Msg::Machine(m) => self.machine_found(m),
                 Msg::Turns(id, turns) => self.turns_read(&id, turns),
                 Msg::LatestMessages(read) => self.latest_messages_read(read),

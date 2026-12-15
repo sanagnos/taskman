@@ -161,6 +161,27 @@ fn a_sandboxed_ticket_works_in_a_clone_of_its_own() {
     assert!(said.contains("ENG-5 works in its sandboxed clone"), "{said}");
 }
 
+/// A folder-only project open beside it (an agent's notes, no git in it) doesn't keep a clone
+/// from being made elsewhere: only its own folder is kept apart.
+#[test]
+fn a_clone_is_made_with_a_folder_only_project_open() {
+    if no_jail() {
+        return;
+    }
+    let mut app = offline(Saved::default());
+    let notes = store::scratch::dir().join("notes");
+    std::fs::create_dir_all(notes.join("drafts")).unwrap();
+    let plain = serde_json::json!({ "name": "notes", "repo": notes });
+    app.projects.push(serde_json::from_value(plain).unwrap());
+    let (p, _) = web(&mut app, "web");
+    let i = add(&mut app, p);
+    let save = held_save(&mut app);
+    apply(&mut app, save);
+    let r = made(&mut app, i);
+    assert_eq!(r.stage, Stage::Ready);
+    assert!(!r.path.starts_with(&notes));
+}
+
 /// A step that fails takes away what that attempt made, the folder and the branch with its refs:
 /// the record goes back to Reserved, with no identity or start, and the ticket says why. Enter
 /// tries again, with the same record and a fresh token.
@@ -567,7 +588,7 @@ fn a_preflights_reply_is_applied_only_to_its_own_run() {
 
 /// Sandbox turned off while a preflight runs refuses the start, its claim let go, rather than
 /// start it unsandboxed; a clone's ticket says to turn it back on or close it, at every start
-/// after (#34).
+/// after.
 #[test]
 fn sandbox_turned_off_refuses_a_clones_ticket_and_a_start_being_checked() {
     let (mut app, i, runs) = preflown_app(|| Err("its clone isn't ready".into()));

@@ -563,13 +563,17 @@ impl App {
         }
         let writable = crate::sandbox::WriteList::new(&self.clones);
         let report = self.reporter();
-        if !repos.is_empty() {
+        let ids: Vec<String> = self.clones.iter().map(|r| r.id.clone()).collect();
+        // And what lazy-fetch probes of records gone since left (`fetch::clear_probes`).
+        let clones = store::state_dir().join("clones");
+        if !repos.is_empty() || clones.is_dir() {
             std::thread::spawn(store::job(move || {
                 let _ = report.caught(|| {
                     let Ok(host) = Host::here(&writable.look()) else { return };
                     for (repo, ids) in &repos {
                         clone::fetch::sweep(&host, repo, ids);
                     }
+                    clone::fetch::clear_probes(&host, &host.state.join("clones"), &ids);
                 });
             }));
         }
@@ -938,6 +942,16 @@ fn build(
 /// Recovery's `step` for `record`, on a worker: Some with what to say of a branch its rule kept
 /// (moved, in use, the default), which the record goes without all the same.
 fn run_step(record: &Record, step: Step, writable: &[PathBuf]) -> Result<Option<String>, String> {
+    let ends = !matches!(step, Step::Seal(_));
+    let said = step_done(record, step, writable)?;
+    // The record goes: what its lazy-fetch probes left, a hook killed part-way, goes with it.
+    if ends && let Ok(host) = Host::here(writable) {
+        clone::fetch::clear_record_probes(&host, &record.id);
+    }
+    Ok(said)
+}
+
+fn step_done(record: &Record, step: Step, writable: &[PathBuf]) -> Result<Option<String>, String> {
     let undo = |host: &Host| make::undo_branch(host, &record.owner.repo, record);
     match step {
         Step::Clear { tidy, .. } => {

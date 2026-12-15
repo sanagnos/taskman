@@ -521,7 +521,7 @@ fn create_at(dir: &OwnedFd, name: &OsStr, flags: i32, mode: libc::c_uint) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clone::{Action, Found, Identity, Stage, observe, recover};
+    use crate::clone::{Action, Device, Found, Identity, Stage, observe, recover};
     use std::os::unix::fs::PermissionsExt;
 
     /// A Cloning record for a clone at `name` in a scratch folder of its own, with an id of its
@@ -689,6 +689,30 @@ mod tests {
         set(&r.path, 0o700);
         assert_eq!(seal(&wrong, At::Path), Err(not_ours(&r)));
         assert_eq!(seal(&r, At::Path), Ok(()));
+        assert_eq!(delete(&r, At::Path, false), Ok(Gone::Removed));
+        sentinel_kept(&r);
+    }
+
+    /// The folder made is seen with its device in this boot. Saved as on another device in this
+    /// boot (a mount over the path), it isn't the record's: neither seen as ours nor deleted. As
+    /// seen in another boot, the device isn't compared: the inode, birth time and token decide.
+    #[test]
+    fn a_folder_on_another_device_in_this_boot_isnt_the_records() {
+        let mut r = record("device");
+        let made = make(&r).unwrap();
+        let device = made.device.expect("this boot's id can't be read");
+        r.identity =
+            Some(Identity { device: Some(Device { dev: device.dev + 1, ..device }), ..made });
+        let found = observe(&r).at_path;
+        assert!(!matches!(found, Found::Ours { .. }), "{found:?}");
+        assert_eq!(delete(&r, At::Path, false), Err(not_ours(&r)));
+        let other_boot = [device.boot[0] ^ 1, device.boot[1]];
+        r.identity = Some(Identity {
+            device: Some(Device { dev: device.dev + 1, boot: other_boot }),
+            ..made
+        });
+        let found = observe(&r).at_path;
+        assert!(matches!(found, Found::Ours { token: true, .. }), "{found:?}");
         assert_eq!(delete(&r, At::Path, false), Ok(Gone::Removed));
         sentinel_kept(&r);
     }

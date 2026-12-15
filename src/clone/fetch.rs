@@ -140,7 +140,7 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
     if let Some(missing) = jail::missing_within(host, left()) {
         return Err(format!("taskman's jail doesn't run ({missing}), so its branch isn't fetched"));
     }
-    lazy_fetch_off(host, repo, left())?;
+    lazy_fetch_off(host, repo, &record.id, left())?;
     let counted = host.state.join("clones").join(format!("{}.bytes", record.id));
     let so_far = std::fs::read_to_string(&counted)
         .ok()
@@ -393,7 +393,12 @@ fn bounded(
 /// from anywhere: it isn't a partial clone, or its git honours `GIT_NO_LAZY_FETCH`
 /// (`probe_lazy_fetch`). A git that ignores the variable would ask the promisor remote for ids the
 /// clone chose. Within `limit`, the probe's calls included.
-pub(super) fn lazy_fetch_off(host: &Host, repo: &Path, limit: Duration) -> Result<(), String> {
+pub(super) fn lazy_fetch_off(
+    host: &Host,
+    repo: &Path,
+    id: &str,
+    limit: Duration,
+) -> Result<(), String> {
     let until = Instant::now() + limit;
     let mut cmd = user_git(host, repo)?;
     cmd.args(["config", "--get-regexp", r"^extensions\.partialclone$|^remote\..*\.promisor$"]);
@@ -401,7 +406,7 @@ pub(super) fn lazy_fetch_off(host: &Host, repo: &Path, limit: Duration) -> Resul
     let git = crate::untrusted::path(&host.programs.git);
     match o.status.code() {
         Some(1) => Ok(()),
-        Some(0) => match probe_lazy_fetch(host, until) {
+        Some(0) => match probe_lazy_fetch(host, id, until) {
             Lazy::Off => Ok(()),
             Lazy::Fetches(seen) => Err(format!(
                 "your repository is a partial clone, and its git ({git}) still tries to fetch a \
@@ -440,7 +445,7 @@ const LAZY_OFF_WARNING: &str = "lazy fetching disabled";
 /// the object is missing (and may warn that lazy fetching is off); one that doesn't tries the
 /// remote, which fails. A definite answer is kept for that git, as it's found (its path, size and
 /// time), in memory and in the state folder, as each turn's end's hook is a process of its own.
-fn probe_lazy_fetch(host: &Host, until: Instant) -> Lazy {
+fn probe_lazy_fetch(host: &Host, id: &str, until: Instant) -> Lazy {
     use std::sync::Mutex;
     static SEEN: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
     let git = &host.programs.git;
@@ -467,7 +472,7 @@ fn probe_lazy_fetch(host: &Host, until: Instant) -> Lazy {
             None => {}
         }
     }
-    let found = lazy_fetch_seen(host, until);
+    let found = lazy_fetch_seen(host, id, until);
     let yes = match &found {
         Lazy::Off => true,
         Lazy::Fetches(_) => false,
@@ -491,16 +496,15 @@ fn probe_lazy_fetch(host: &Host, until: Instant) -> Lazy {
     found
 }
 
-/// `probe_lazy_fetch`'s look, made each time it's asked.
-fn lazy_fetch_seen(host: &Host, until: Instant) -> Lazy {
+/// `probe_lazy_fetch`'s look, made each time it's asked, for record `id`'s fetch, which holds its
+/// lock.
+fn lazy_fetch_seen(host: &Host, id: &str, until: Instant) -> Lazy {
     let left = || until.saturating_duration_since(Instant::now());
-    let name = match crate::util::random_hex() {
-        Ok(name) => name,
-        Err(e) => return Lazy::Unknown(format!("couldn't name a folder to ask it in: {e}")),
+    let probe = match Probe::make(&host.state.join("clones"), id) {
+        Ok(probe) => probe,
+        Err(e) => return Lazy::Unknown(format!("couldn't make a folder to ask it in: {e}")),
     };
-    let clones = host.state.join("clones");
-    clear_probes(&clones);
-    let dir = clones.join(format!("{PROBE}{name}"));
+    let dir = probe.dir.clone();
     let run = |args: &[&str], input: Option<String>| -> Result<std::process::Output, String> {
         // Named, not found from a working folder: a git that finds bare repositories only when
         // named (`safe.bareRepository=explicit`) finds this one.
@@ -515,7 +519,6 @@ fn lazy_fetch_seen(host: &Host, until: Instant) -> Lazy {
         }
     };
     let found = (|| -> Result<Lazy, String> {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make a folder: {e}"))?;
         run(&["init", "-q", "--bare", "--template=", &dir.to_string_lossy()], None)?;
         let none = dir.join("none").to_string_lossy().into_owned();
         for (k, v) in [
@@ -533,30 +536,87 @@ fn lazy_fetch_seen(host: &Host, until: Instant) -> Lazy {
         }
         Ok(lazy_judged(&String::from_utf8_lossy(&o.stderr)))
     })();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(probe);
     found.unwrap_or_else(Lazy::Unknown)
 }
 
-/// The start of the name of a folder `lazy_fetch_seen` asks git in, in the state's `clones`.
+/// The start of the name of a folder `lazy_fetch_seen` asks git in, in the state's `clones`:
+/// `probe-<record's id>-<random>`.
 const PROBE: &str = "probe-";
 
-/// How old a probe's folder is when it's surely left by one that was ended (a hook killed): a
-/// probe takes no longer than a fetch.
-const PROBE_LEFT: Duration = Duration::from_secs(60 * 60);
+/// The file in a probe's folder that marks it as one, holding its random part: only a folder
+/// holding it is ever removed as a probe's.
+const PROBE_MARK: &str = "taskman-probe";
 
-/// Deletes the probes' folders in `clones` left by probes that were ended part-way, never one
-/// that may be running, nor anything else.
-fn clear_probes(clones: &Path) {
+/// A probe's folder, made by this process where nothing was, and removed when it's dropped
+/// (spec S4): never one that was there before, whatever its name.
+struct Probe {
+    dir: PathBuf,
+    mark: String,
+}
+
+impl Probe {
+    /// Makes record `id`'s probe folder in `clones`, marked; Err when one can't be made there,
+    /// something at its name included.
+    fn make(clones: &Path, id: &str) -> std::io::Result<Probe> {
+        let mark = crate::util::random_hex()?;
+        Probe::make_named(clones, id, &mark)
+    }
+
+    fn make_named(clones: &Path, id: &str, mark: &str) -> std::io::Result<Probe> {
+        let dir = clones.join(format!("{PROBE}{id}-{mark}"));
+        std::fs::create_dir(&dir)?;
+        // Made: it's this process's, marked as it to be removed by that mark alone.
+        let probe = Probe { dir, mark: mark.to_string() };
+        std::fs::write(probe.dir.join(PROBE_MARK), mark)?;
+        Ok(probe)
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        remove_probe(&self.dir, &self.mark);
+    }
+}
+
+/// Removes the probe's folder `dir` when it's one marked `mark`, as made, and a folder, not a
+/// link to one.
+fn remove_probe(dir: &Path, mark: &str) {
+    let folder = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+    if folder && std::fs::read_to_string(dir.join(PROBE_MARK)).is_ok_and(|m| m == mark) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Removes what probes of records no longer in this state (`ids` are those that are) left in
+/// `clones`, ended part-way (a hook killed): each a folder by its name and mark, under its record's
+/// lock, so none that may still run is touched. A probe of a record that's there stays until its
+/// record goes. At taskman's start, on a worker.
+pub fn clear_probes(host: &Host, clones: &Path, ids: &[String]) {
+    remove_probes(host, clones, |id| !ids.iter().any(|i| i == id));
+}
+
+/// Removes what probes of record `id` left, as the record goes (`clear_probes`' rules).
+pub fn clear_record_probes(host: &Host, id: &str) {
+    remove_probes(host, &host.state.join("clones"), |of| of == id);
+}
+
+fn remove_probes(host: &Host, clones: &Path, of: impl Fn(&str) -> bool) {
     for e in std::fs::read_dir(clones).into_iter().flatten().flatten() {
         let name = e.file_name();
-        let probe = name.to_str().and_then(|n| n.strip_prefix(PROBE)).is_some_and(hex16);
-        // A folder, never what a link leads to.
-        let Ok(m) = e.metadata() else { continue };
-        let old = m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > PROBE_LEFT);
-        if probe && m.is_dir() && old {
-            let _ = std::fs::remove_dir_all(e.path());
+        let Some((id, mark)) = name.to_str().and_then(probe_name) else { continue };
+        if of(id)
+            && let Some(_held) = Lock::try_take(host, id)
+        {
+            remove_probe(&e.path(), mark);
         }
     }
+}
+
+/// A probe folder's name's record id and mark, if it's one's.
+fn probe_name(name: &str) -> Option<(&str, &str)> {
+    let (id, mark) = name.strip_prefix(PROBE)?.split_once('-')?;
+    (hex16(id) && hex16(mark)).then_some((id, mark))
 }
 
 /// What git's warnings for a missing object under `GIT_NO_LAZY_FETCH` say it did: nothing but the
@@ -1330,7 +1390,7 @@ pub(crate) mod tests {
         git(&host, &repo, &["remote", "add", "origin", "/nonexistent/acme"]);
         git(&host, &repo, &["config", "remote.origin.promisor", "true"]);
         let got = fetch(&host, &r, Why::Asked, FETCH_LIMIT);
-        let probed = probe_lazy_fetch(&host, Instant::now() + FETCH_LIMIT);
+        let probed = probe_lazy_fetch(&host, &r.id, Instant::now() + FETCH_LIMIT);
         // Judged by what git does: 2.44 and later honour the variable (as do some distributions'
         // earlier gits, which warn as they do), so there the fetch must go through.
         if git_at_least(&host, 2, 44) {
@@ -1363,23 +1423,60 @@ pub(crate) mod tests {
         assert!(matches!(lazy_judged(&stray), Lazy::Unknown(s) if s.contains("something new")));
     }
 
-    /// A probe's folder left by one that was ended is cleared by the next probe; one that may be
-    /// running, and anything else, is left.
+    /// A probe's folder is made only where nothing is, and removed by its mark alone: a folder
+    /// already at its name (with a sentinel in it) stays, as does one whose mark was changed.
+    /// What probes ended part-way left stays while its record is there, and goes at the next
+    /// start once the record is gone, never while a fetch holds its lock; nothing else does,
+    /// whatever its age.
     #[test]
-    fn probes_left_by_ended_ones_are_cleared() {
-        let clones = crate::store::scratch::dir().join("probes");
-        let old = clones.join(format!("{PROBE}0123456789abcdef"));
-        let running = clones.join(format!("{PROBE}fedcba9876543210"));
-        let other = clones.join(format!("{PROBE}kept"));
-        let past = std::time::SystemTime::now() - PROBE_LEFT - Duration::from_secs(60);
-        for d in [&old, &running, &other] {
-            std::fs::create_dir_all(d).unwrap();
+    fn a_probe_removes_only_the_folder_it_made_and_marked() {
+        let host = make::tests::host();
+        let clones = host.state.join("clones");
+        std::fs::create_dir_all(&clones).unwrap();
+        let (id, gone) = ("0123456789abcdef", "fedcba9876543210");
+        let taken = clones.join(format!("{PROBE}{id}-1111111111111111"));
+        std::fs::create_dir_all(&taken).unwrap();
+        std::fs::write(taken.join("sentinel"), "the user's").unwrap();
+        assert!(Probe::make_named(&clones, id, "1111111111111111").is_err());
+        assert!(taken.join("sentinel").exists(), "a folder it didn't make was touched");
+        let made = Probe::make_named(&clones, id, "2222222222222222").unwrap();
+        let dir = made.dir.clone();
+        assert!(dir.join(PROBE_MARK).exists());
+        drop(made);
+        assert!(!dir.exists());
+        // Its mark changed while it ran: not its own any more, left.
+        let made = Probe::make_named(&clones, id, "3333333333333333").unwrap();
+        std::fs::write(made.dir.join(PROBE_MARK), "4444444444444444").unwrap();
+        let dir = made.dir.clone();
+        drop(made);
+        assert!(dir.is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Left by ended probes, made long ago: a record's that's there stays, as does an unmarked
+        // one; a gone record's goes, unless a fetch of it holds its lock.
+        let mut left = Vec::new();
+        for (rec, mark) in [(id, "5555555555555555"), (gone, "6666666666666666")] {
+            let p = Probe::make_named(&clones, rec, mark).unwrap();
+            left.push(p.dir.clone());
+            std::mem::forget(p);
         }
-        for d in [&old, &other] {
+        let unmarked = clones.join(format!("{PROBE}{gone}-7777777777777777"));
+        std::fs::create_dir_all(&unmarked).unwrap();
+        let past = std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+        for d in left.iter().chain([&unmarked]) {
             std::fs::File::open(d).unwrap().set_modified(past).unwrap();
         }
-        clear_probes(&clones);
-        assert!(!old.exists() && running.is_dir() && other.is_dir());
+        let held = Lock::try_take(&host, gone).unwrap();
+        clear_probes(&host, &clones, &[id.to_string()]);
+        assert!(left[1].is_dir(), "removed under a running fetch's lock");
+        drop(held);
+        clear_probes(&host, &clones, &[id.to_string()]);
+        assert!(left[0].is_dir() && !left[1].exists() && unmarked.is_dir() && taken.is_dir());
+        // As its record goes: its own, and no other record's.
+        let other = Probe::make_named(&clones, gone, "8888888888888888").unwrap();
+        let other_dir = other.dir.clone();
+        std::mem::forget(other);
+        clear_record_probes(&host, id);
+        assert!(!left[0].exists() && other_dir.is_dir() && unmarked.is_dir());
     }
 
     /// Whether the host's git is at least `major.minor`.

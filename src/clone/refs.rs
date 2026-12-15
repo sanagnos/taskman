@@ -5,6 +5,13 @@
 //! - Every change is one `update-ref --no-deref --stdin` transaction, each ref at the value it was
 //!   read at (or absent, for one made), so one changed meanwhile fails the whole of it.
 //! - A ref that can't be read is an error, never taken for one that isn't there.
+//! - A name or value that could split a line of `update-ref --stdin` is refused before anything
+//!   runs (`plain_name`, `object`).
+//!
+//! One case the transaction can't close: a ref the user makes symbolic on the host between the
+//! read and the commit. `--no-deref` then writes or deletes the alias itself, never the branch it
+//! names; git has no check that a ref isn't symbolic (`symref-verify` asserts only what one
+//! names).
 
 use super::make::{ran, said, user_git};
 use crate::jail::Host;
@@ -63,6 +70,9 @@ pub fn read(
     names: &[&str],
     until: Instant,
 ) -> Result<Vec<Option<String>>, Unread> {
+    if let Some(name) = names.iter().find(|n| !plain_name(n)) {
+        return Err(Unread::Failed(format!("{} isn't a ref's name", crate::untrusted::line(name))));
+    }
     let left = until.saturating_duration_since(Instant::now());
     let mut cmd = user_git(host, repo).map_err(Unread::Failed)?;
     // A NUL between fields, as no ref's name holds one; a pattern matches the ref by that name
@@ -132,14 +142,40 @@ fn symbolic(name: &str, to: &str) -> String {
 /// ref is read first, and a symbolic one refuses the whole of it; git then checks each is still
 /// at the value its op names, without following a symbolic ref made meanwhile.
 pub fn change(host: &Host, repo: &Path, ops: &[Op], until: Instant) -> Result<(), String> {
+    for op in ops {
+        let (Op::Create { new: value, .. }
+        | Op::Update { new: value, .. }
+        | Op::Delete { old: value, .. }) = op;
+        let old = match op {
+            Op::Update { old, .. } => Some(*old),
+            _ => None,
+        };
+        if let Some(bad) = [Some(*value), old].into_iter().flatten().find(|v| !object(v)) {
+            return Err(format!("{} isn't an object's id", crate::untrusted::line(bad)));
+        }
+    }
     let names: Vec<&str> = ops.iter().map(Op::name).collect();
     read(host, repo, &names, until).map_err(String::from)?;
+    #[cfg(test)]
+    tests::BETWEEN.with_borrow_mut(|hook| hook.take().map(|f| f()));
     let lines: String = ops.iter().map(Op::line).collect();
     let mut cmd = user_git(host, repo)?;
     cmd.args(["update-ref", "--no-deref", "--stdin"]);
     let left = until.saturating_duration_since(Instant::now());
     let o = ran(&mut cmd, Some(format!("start\n{lines}prepare\ncommit\n")), left)?;
     if o.status.success() { Ok(()) } else { Err(said(&o)) }
+}
+
+/// Whether `name` is a ref's name that's one field of a line: under `refs/`, with no space, line
+/// end or other control character in it.
+fn plain_name(name: &str) -> bool {
+    name.starts_with("refs/") && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Whether `id` is an object's id as git writes one: 40 or 64 lowercase hex digits.
+fn object(id: &str) -> bool {
+    matches!(id.len(), 40 | 64)
+        && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// `Instant::now() + limit`, for callers that have a limit rather than an end.

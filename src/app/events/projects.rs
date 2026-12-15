@@ -764,6 +764,32 @@ fn the_sandbox_row_names_what_each_running_session_started_without() {
     assert!(!hint(&mut app).contains("Not in "));
 }
 
+/// At taskman's start, what Claude Code's folder lacks is looked at on a worker, so the Sandbox
+/// row of each sandboxed project names it before any session starts; a project without Sandbox
+/// gets nothing, and an answer to the offer since isn't replaced.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_row_names_what_claudes_folder_lacks_from_the_start() {
+    let mut app = acme_app();
+    let cfg = store::Cli::Claude.home();
+    std::fs::create_dir_all(&cfg).unwrap();
+    app.projects[0].sandboxed = true;
+    let repo = app.projects[0].repo.clone();
+    let others: Vec<_> = app.projects[1..].iter().map(|p| p.repo.clone()).collect();
+    app.look_at_config();
+    settle_until(&mut app, |app| app.offer_absent.contains_key(&repo));
+    let absent = app.config_absent(&repo);
+    assert!(absent.iter().any(|n| n == "CLAUDE.md") && absent.iter().any(|n| n == "ide"));
+    assert!(others.iter().all(|r| !app.offer_absent.contains_key(r)));
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
+    let said = hint_of(&app, "Sandbox");
+    assert!(said.contains("when taskman started or Sandbox was turned on"), "{said}");
+    // An answer meanwhile is newer than what the start found.
+    app.offer_absent.insert(repo.clone(), vec!["ide".into()]);
+    app.config_looked_at(&["CLAUDE.md".into()]);
+    assert_eq!(app.config_absent(&repo), ["ide"]);
+}
+
 /// A Claude Code folder that isn't there yet makes no offer, and says what to do.
 #[cfg(target_os = "linux")]
 #[test]

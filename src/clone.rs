@@ -81,11 +81,13 @@ pub struct Owner {
     pub extra: crate::store::Extra,
 }
 
-/// What tells a clone's folder from any other at the same path (`same`): its inode, and its birth
+/// What tells a clone's folder from any other at the same path (`same`): its inode, its birth
 /// time where the file system gives one (`statx`), which a new folder on a reused inode doesn't
-/// share. Never its device, which isn't kept across a reboot on every file system (btrfs,
-/// device-mapper, NFS) and isn't needed: the folder is only ever looked for at its record's path,
-/// through a parent taskman resolved. Without a birth time the inode alone could be a new
+/// share, and its device as seen in the boot it was made in (spec S4): a folder with the same
+/// inode on another device (a mount put over the path) isn't the record's. A device isn't kept
+/// across a reboot on every file system (btrfs, device-mapper, NFS), so after one it isn't
+/// compared, as for a record saved without it: the folder is only ever looked for at its record's
+/// path, through a parent taskman resolved. Without a birth time the inode alone could be a new
 /// folder's, so nothing is deleted or closed off there unless its token is in it too
 /// (`sealable`, `folder::delete`). Unknown fields are refused rather than dropped, so a new field
 /// needs a new `store::TICKETS_FORMAT`, or an older build reads it as broken.
@@ -95,6 +97,17 @@ pub struct Identity {
     pub ino: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub birth: Option<(i64, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<Device>,
+}
+
+/// A folder's device (`st_dev`), and the boot it was seen in (the kernel's `boot_id`, as two
+/// halves), within which the number stands for the same file system.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Device {
+    pub dev: u64,
+    pub boot: [u64; 2],
 }
 
 /// Where a record is in its life (docs/design.md, "Sandboxed sessions' clones"). A stage an older
@@ -269,14 +282,19 @@ fn check_path_with(
         let mut folders = with_real(repo);
         folders.extend(with_real(&repo.join(".git")));
         // A project whose git folders can't be found could have them anywhere: no clone goes
-        // anywhere until they can.
-        let gits = crate::git::project_git_folders(repo).map_err(|e| {
-            format!(
-                "couldn't find the git folders of the project at {}, which a clone mustn't be \
-                 near: {e}",
-                crate::untrusted::path(repo)
-            )
-        })?;
+        // anywhere until they can. A folder seen to hold no git at all (an agent's folder-only
+        // project) has none: only the folder itself is kept apart.
+        let gits = match crate::git::project_git_folders(repo) {
+            Ok(gits) => gits,
+            Err(_) if crate::git::plain_folder(repo) => Vec::new(),
+            Err(e) => {
+                return Err(format!(
+                    "couldn't find the git folders of the project at {}, which a clone mustn't \
+                     be near: {e}",
+                    crate::untrusted::path(repo)
+                ));
+            }
+        };
         for git in gits {
             folders.extend(with_real(&git));
         }
@@ -577,10 +595,14 @@ fn untrusted(p: &Path) -> String {
     crate::untrusted::path(p)
 }
 
-/// Whether `now` is the identity `saved` (`Identity`): the same inode, and the same birth time
-/// when one was saved.
+/// Whether `now` is the identity `saved` (`Identity`): the same inode, the same birth time when
+/// one was saved, and the same device when both were seen in the same boot.
 fn same(saved: &Identity, now: &Identity) -> bool {
-    saved.ino == now.ino && saved.birth.is_none_or(|birth| now.birth == Some(birth))
+    let device = match (saved.device, now.device) {
+        (Some(a), Some(b)) if a.boot == b.boot => a.dev == b.dev,
+        _ => true,
+    };
+    saved.ino == now.ino && saved.birth.is_none_or(|birth| now.birth == Some(birth)) && device
 }
 
 /// Whether the open folder `fd` is closed off: no permission at all.
@@ -617,14 +639,29 @@ pub fn open_dir(dir: Option<&OwnedFd>, name: &OsStr) -> io::Result<OwnedFd> {
     crate::jail::open_at(dir, name, flags)
 }
 
-/// The identity of the open folder `fd`: its inode, and its birth time where the system gives
-/// one.
+/// The identity of the open folder `fd`: its inode, its birth time where the system gives one,
+/// and its device in this boot, where the boot can be told.
 #[cfg(target_os = "linux")]
 pub fn identity(fd: &OwnedFd) -> io::Result<Identity> {
     use std::os::unix::fs::MetadataExt;
     let file = std::fs::File::from(fd.try_clone()?);
     let m = file.metadata()?;
-    Ok(Identity { ino: m.ino(), birth: birth(fd) })
+    let device = boot().map(|boot| Device { dev: m.dev(), boot });
+    Ok(Identity { ino: m.ino(), birth: birth(fd), device })
+}
+
+/// This boot's id (`/proc/sys/kernel/random/boot_id`, a UUID), as two halves; None where it can't
+/// be read, which leaves devices uncompared.
+#[cfg(target_os = "linux")]
+fn boot() -> Option<[u64; 2]> {
+    static BOOT: std::sync::OnceLock<Option<[u64; 2]>> = std::sync::OnceLock::new();
+    *BOOT.get_or_init(|| {
+        let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let hex: String = text.trim().chars().filter(|c| *c != '-').collect();
+        let half = |h: &str| u64::from_str_radix(h, 16).ok();
+        (hex.len() == 32 && hex.is_ascii()).then_some(())?;
+        Some([half(&hex[..16])?, half(&hex[16..])?])
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -950,7 +987,7 @@ pub(crate) mod tests {
             path: "/work/clones/ENG-52".into(),
             real: "/work/clones/ENG-52".into(),
             token: "fedcba9876543210".into(),
-            identity: Some(Identity { ino: 2, birth: Some((3, 4)) }),
+            identity: Some(Identity { ino: 2, birth: Some((3, 4)), device: None }),
             branch: "eng-52".into(),
             default: "main".into(),
             start: Some("abc".into()),
@@ -1026,7 +1063,7 @@ pub(crate) mod tests {
     #[test]
     fn seals_without_a_birth_time_only_by_token() {
         let mut kept = record(Stage::Kept);
-        kept.identity = Some(Identity { ino: 2, birth: None });
+        kept.identity = Some(Identity { ino: 2, birth: None, device: None });
         assert_eq!(recover(&kept, true, &seen(ours(true), Found::Absent)), Action::Seal(At::Path));
         assert_eq!(recover(&kept, true, &seen(ours(false), Found::Absent)), Action::Keep);
         let shut = seen(Found::Ours { token: false, sealed: true }, Found::Absent);
@@ -1061,8 +1098,11 @@ pub(crate) mod tests {
         for (token, sealed) in [(false, false), (false, true), (true, false), (true, true)] {
             finds.push(Ours { token, sealed });
         }
-        let identities =
-            [None, Some(Identity { ino: 2, birth: None }), record(Stage::Kept).identity];
+        let identities = [
+            None,
+            Some(Identity { ino: 2, birth: None, device: None }),
+            record(Stage::Kept).identity,
+        ];
         let stages = [
             Stage::Reserved,
             Stage::Cloning,
@@ -1182,23 +1222,37 @@ pub(crate) mod tests {
         assert!(matches!(observe(&r).at_path, Found::Unknown(why) if why.contains("mounted")));
     }
 
-    /// A folder's identity is its inode and birth time, never its device, which can change
-    /// across a reboot (NFS); without a birth time, its inode, and what acts on it also needs the
+    /// A folder's identity is its inode, birth time and device: within the boot it was seen in, a
+    /// folder with the same inode and birth time on another device (a mount over the path) isn't
+    /// the record's; after a reboot, when a device can be renumbered (btrfs, device-mapper,
+    /// NFS), or for a record saved without one, the device isn't compared, and the inode, birth
+    /// time and token decide. Without a birth time, its inode, and what acts on it also needs the
     /// token (`sealable`).
     #[test]
-    fn an_identity_needs_no_device() {
-        let saved = Identity { ino: 2, birth: Some((3, 4)) };
+    fn an_identity_is_its_inode_birth_and_device_within_a_boot() {
+        let device = Some(Device { dev: 7, boot: [1, 2] });
+        let saved = Identity { ino: 2, birth: Some((3, 4)), device };
         assert!(same(&saved, &saved));
         assert!(!same(&saved, &Identity { ino: 5, ..saved }));
         assert!(!same(&saved, &Identity { birth: Some((3, 5)), ..saved }));
         assert!(!same(&saved, &Identity { birth: None, ..saved }));
+        // The same inode and birth time on another device, in the same boot.
+        let other = Some(Device { dev: 8, boot: [1, 2] });
+        assert!(!same(&saved, &Identity { device: other, ..saved }));
+        // After a reboot: the device renumbered, the inode and birth time the folder's own.
+        let rebooted = Some(Device { dev: 8, boot: [1, 3] });
+        assert!(same(&saved, &Identity { device: rebooted, ..saved }));
+        assert!(!same(&saved, &Identity { device: rebooted, ino: 5, ..saved }));
+        // Saved without one, or looked at where the boot can't be told.
+        assert!(same(&Identity { device: None, ..saved }, &saved));
+        assert!(same(&saved, &Identity { device: None, ..saved }));
         let bare = Identity { birth: None, ..saved };
         assert!(same(&bare, &Identity { birth: Some((7, 8)), ..bare }));
         assert!(!same(&bare, &Identity { ino: 5, ..bare }));
-        // On NFS after a reboot: the device changed, the inode didn't; the identity is the
-        // record's, and the token decides.
+        // After a reboot on NFS, without a birth time: the identity is the record's, and the
+        // token decides.
         let mut kept = record(Stage::Kept);
-        kept.identity = Some(bare);
+        kept.identity = Some(Identity { device: rebooted, ..bare });
         assert!(!sealable(&kept, false, false));
         assert!(sealable(&kept, true, false));
     }
@@ -1281,10 +1335,32 @@ pub(crate) mod tests {
         let in_git = git_dir.join("clone");
         assert!(check(&in_git, &[], &separate, &[]).unwrap_err().contains("project"));
         assert_eq!(check(&path, &[], &separate, &[]), Ok(()));
-        // One whose git folders can't be found refuses every path, wherever they'd be.
+        // One whose git folders can't be found refuses every path, wherever they'd be: gone,
+        // a .git naming nothing, or part of a git folder in it.
         let gone = [root.join("gone")];
         let why = check(&path, &[], &gone, &[]).unwrap_err();
         assert!(why.contains("couldn't find the git folders"), "{why}");
+        // A folder-only project holds no git: only its own folder is kept apart.
+        let plain = root.join("plain");
+        std::fs::create_dir_all(plain.join("notes")).unwrap();
+        assert_eq!(check(&path, &[], std::slice::from_ref(&plain), &[]), Ok(()));
+        let why = check(&plain.join("clone"), &[], std::slice::from_ref(&plain), &[]).unwrap_err();
+        assert!(why.contains("in or around the project"), "{why}");
+        for (name, dir) in [(".git", false), ("HEAD", false), ("objects", true), ("refs", true)] {
+            let at = plain.join(name);
+            if dir {
+                std::fs::create_dir(&at).unwrap();
+            } else {
+                std::fs::write(&at, "gitdir: /nowhere\n").unwrap();
+            }
+            let why = check(&path, &[], std::slice::from_ref(&plain), &[]).unwrap_err();
+            assert!(why.contains("couldn't find the git folders"), "{name}: {why}");
+            if dir {
+                std::fs::remove_dir(&at).unwrap();
+            } else {
+                std::fs::remove_file(&at).unwrap();
+            }
+        }
         // A ticket's worktree, and the folders every session reads its settings from.
         let wt = [root.join("worktrees/ENG-1")];
         let near = Near { projects: &[], worktrees: &wt, private: &[] };

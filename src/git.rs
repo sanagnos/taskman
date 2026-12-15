@@ -206,6 +206,14 @@ pub fn project_git_folders(repo: &Path) -> io::Result<Vec<PathBuf>> {
     own_folders(repo).map(|f| vec![f.git_dir, f.common])
 }
 
+/// Whether `repo` is a folder seen to hold no repository: no `.git` in it, and none of a git
+/// folder's own entries (a bare repository's), each seen not to be there. One that can't be looked
+/// at, or holds any of them, isn't known to be plain. Looks at the disk, so not for the UI thread.
+pub fn plain_folder(repo: &Path) -> bool {
+    let absent = |name: &str| matches!(repo.join(name).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    repo.is_dir() && [".git", "HEAD", "objects", "refs"].into_iter().all(absent)
+}
+
 /// The common folder of the repository at `repo` (`own_folders`): where its branches are, and
 /// the state of each of its checkouts. Looks at the disk, so not for the UI thread.
 #[cfg(target_os = "linux")]
