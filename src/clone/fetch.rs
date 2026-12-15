@@ -6,6 +6,7 @@
 //! (`make::user_git`); none runs in the clone, which only the jail reads.
 
 use super::make::{checked_out_by, origin_default, ran, said, user_git};
+use super::refs::{self, Op};
 use super::{Found, Record};
 use crate::jail::{self, GitDir, Host};
 use std::os::fd::AsRawFd;
@@ -271,14 +272,17 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
     // them from git's clean-up. A turn's end's hook mustn't pass Claude Code's 5 s, though: the
     // next fetch sets it then.
     let import = record.reference("import");
-    let mut set = user_git(host, repo)?;
-    set.args(["update-ref", &import, &commit]);
-    let by = (until + IMPORT_GRACE).saturating_duration_since(Instant::now());
-    let o = ran(&mut set, None, Duration::from_secs(5).min(by))
-        .map_err(|e| format!("couldn't set {import}: {e}"))?;
-    if !o.status.success() {
-        return Err(format!("couldn't set {import}: {}", said(&o)));
-    }
+    let grace = (until + IMPORT_GRACE).saturating_duration_since(Instant::now());
+    let by = Instant::now() + Duration::from_secs(5).min(grace);
+    let set = || -> Result<(), String> {
+        let was = refs::read(host, repo, &[&import], by)?.remove(0);
+        let op = match was.as_deref() {
+            Some(old) => Op::Update { name: &import, new: &commit, old },
+            None => Op::Create { name: &import, new: &commit },
+        };
+        refs::change(host, repo, &[op], by)
+    };
+    set().map_err(|e| format!("couldn't set {import}: {e}"))?;
     if brought > 0 {
         let total = so_far.saturating_add(brought).to_string();
         // Not synced, in a hook's time: lost, it only lets the next fetches bring more.
@@ -773,21 +777,10 @@ pub fn follow(host: &Host, record: &Record, commit: &str, until: Instant) -> Opt
         return Some(format!("its commits are at {import}; {b} follows at the next fetch"));
     }
     let kept = |why: &str| Some(format!("its commits are at {import}, as {b} {why}"));
-    let rev = |name: &str| -> Result<Option<String>, String> {
-        let mut cmd = user_git(host, repo)?;
-        cmd.args(["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]);
-        let o = ran(&mut cmd, None, left())?;
-        Ok(o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()))
-    };
-    let (now, last) = match rev(&heads).and_then(|now| Ok((now, rev(&set)?))) {
-        Ok(both) => both,
-        Err(why) => return kept(&format!("couldn't be read ({why})")),
-    };
-    let transaction = |lines: &str| -> Result<(), String> {
-        let mut cmd = user_git(host, repo)?;
-        cmd.args(["update-ref", "--stdin"]);
-        let o = ran(&mut cmd, Some(format!("start\n{lines}prepare\ncommit\n")), left())?;
-        if o.status.success() { Ok(()) } else { Err(said(&o)) }
+    // A symbolic one is refused here, as it is by the transaction.
+    let (now, last) = match refs::read(host, repo, &[&heads, &set], until) {
+        Ok(found) => (found[0].clone(), found[1].clone()),
+        Err(why) => return kept(&format!("couldn't be read ({})", String::from(why))),
     };
     // Already there, whoever moved it: `set` stays where taskman last set it, so a branch the user
     // moved is still theirs at the next commit.
@@ -820,7 +813,11 @@ pub fn follow(host: &Host, record: &Record, commit: &str, until: Instant) -> Opt
     if left() < FOLLOW_FLOOR {
         return Some(format!("its commits are at {import}; {b} follows at the next fetch"));
     }
-    match transaction(&format!("update {heads} {commit} {now}\nupdate {set} {commit} {now}\n")) {
+    let moved = [
+        Op::Update { name: &heads, new: commit, old: &now },
+        Op::Update { name: &set, new: commit, old: &now },
+    ];
+    match refs::change(host, repo, &moved, until) {
         Ok(()) => None,
         Err(why) => kept(&format!("couldn't be moved ({why}); it's tried again at the next fetch")),
     }
@@ -1016,6 +1013,23 @@ pub(crate) mod tests {
         assert_eq!(rev(&host, &repo, "refs/heads/eng-52").as_ref(), Some(&work));
         assert_eq!(rev(&host, &repo, &user_s.reference("import")).as_ref(), Some(&next));
         assert_eq!(rev(&host, &repo, &r.reference("import")).as_ref(), Some(&work));
+    }
+
+    /// A branch made an alias of main (a symbolic ref) where taskman last set it isn't followed:
+    /// the commits come across to `import`, and main, the alias and `set` stay as they were.
+    #[test]
+    fn an_alias_of_main_is_never_followed() {
+        let Some((host, repo, r)) = ready("alias").map(|(h, p, r, _)| (h, p, r)) else { return };
+        let start = r.start.clone().unwrap();
+        git(&host, &repo, &["update-ref", "-d", "--no-deref", "refs/heads/eng-52"]);
+        git(&host, &repo, &["symbolic-ref", "refs/heads/eng-52", "refs/heads/main"]);
+        let got = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
+        let kept = got.kept.unwrap();
+        assert!(kept.contains("refs/heads/eng-52 is a symbolic ref, to refs/heads/main"), "{kept}");
+        assert_eq!(git(&host, &repo, &["symbolic-ref", "refs/heads/eng-52"]), "refs/heads/main");
+        assert_eq!(rev(&host, &repo, "refs/heads/main"), Some(start.clone()));
+        assert_eq!(rev(&host, &repo, &r.reference("set")), Some(start));
+        assert_eq!(rev(&host, &repo, &r.reference("import")), Some(got.commit));
     }
 
     /// A branch the user moved onto the session's commit themselves, while taskman couldn't, stays

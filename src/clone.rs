@@ -27,6 +27,8 @@ pub mod fetch;
 pub mod folder;
 #[cfg(target_os = "linux")]
 pub mod make;
+#[cfg(target_os = "linux")]
+pub mod refs;
 
 /// The file in a clone's `.git` that holds its record's token: made by taskman right after the
 /// folder, before anything is cloned into it.

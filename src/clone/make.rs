@@ -4,6 +4,7 @@
 //! as its working folder, git by its absolute path.
 
 use super::Record;
+use super::refs::{self, Op};
 use crate::jail::Host;
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -88,14 +89,6 @@ pub(super) fn said(o: &Output) -> String {
     crate::untrusted::line(String::from_utf8_lossy(&o.stderr).trim()).to_string()
 }
 
-/// The commit `rev` names in the user's repository, if any.
-pub(super) fn commit(host: &Host, repo: &Path, rev: &str) -> Result<Option<String>, String> {
-    let mut cmd = user_git(host, repo)?;
-    cmd.args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]);
-    let o = ran(&mut cmd, None, GIT_LIMIT)?;
-    Ok(o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()))
-}
-
 /// Makes the record's branch at its `start`, with its `set` ref beside it, in one transaction:
 /// both or neither. With `track` (it starts from origin's, `worktree::Starting::track`), it tracks
 /// origin's, as a worktree's would, though `branch.autoSetupRebase` isn't read: it's the user's
@@ -108,10 +101,12 @@ pub fn branch(host: &Host, repo: &Path, record: &Record, track: bool) -> Result<
     let b = &record.branch;
     let heads = format!("refs/heads/{b}");
     let set = record.reference("set");
-    let mut cmd = user_git(host, repo)?;
-    cmd.args(["update-ref", "--stdin"]);
-    let txn = format!("start\ncreate {heads} {start}\ncreate {set} {start}\nprepare\ncommit\n");
-    let o = ran(&mut cmd, Some(txn), GIT_LIMIT)?;
+    let made = refs::change(
+        host,
+        repo,
+        &[Op::Create { name: &heads, new: start }, Op::Create { name: &set, new: start }],
+        refs::by(GIT_LIMIT),
+    );
     // Written only for a branch this record made: never over the configuration of one that was
     // there.
     let tracked = |tip: String| {
@@ -124,10 +119,14 @@ pub fn branch(host: &Host, repo: &Path, record: &Record, track: bool) -> Result<
             Ok(Some(kept)) | Err(kept) => format!("{why}; {kept}"),
         })
     };
-    if o.status.success() {
-        return tracked(start.to_string());
-    }
-    match (commit(host, repo, &heads)?, commit(host, repo, &set)?) {
+    let made = match made {
+        Ok(()) => return tracked(start.to_string()),
+        Err(why) => why,
+    };
+    // Either symbolic refuses here, as it did the transaction.
+    let found =
+        refs::read(host, repo, &[&heads, &set], refs::by(GIT_LIMIT)).map_err(String::from)?;
+    match (found[0].clone(), found[1].clone()) {
         // This record's from an earlier try.
         (Some(tip), Some(_)) => tracked(tip),
         // The user's branch: as it is now.
@@ -137,7 +136,7 @@ pub fn branch(host: &Host, repo: &Path, record: &Record, track: bool) -> Result<
              start is at {set}",
             record.branch
         )),
-        (None, None) => Err(format!("couldn't make the branch {}: {}", record.branch, said(&o))),
+        (None, None) => Err(format!("couldn't make the branch {}: {made}", record.branch)),
     }
 }
 
@@ -210,37 +209,32 @@ fn no_such_remote(code: Option<i32>, stderr: &str) -> bool {
     }
 }
 
-/// Deletes the record's branch and its `set` ref together, in one transaction, with the branch's
-/// configuration (as `git branch -D` does), only when the `set` ref is there (this record made
-/// the branch), both are still at `start`, it isn't the default branch, as saved or as origin's
-/// `HEAD` says now (one that can't be read counts as it), and no checkout uses it
-/// (`checked_out`). No commit is lost with it: `start` came from a ref that's still there. Some
-/// when it's kept, saying why: a branch that's moved holds someone's work. A branch deleted
-/// already takes only its `set` ref with it. Checked as close to the deletion as can be; git has
-/// no such check inside a ref transaction.
+/// Deletes the record's branch and its `set` ref together, in one transaction, then the
+/// branch's configuration (as `git branch -D` does), only when the `set` ref is there (this record
+/// made the branch), both are still at `start`, neither is symbolic, it isn't the default branch,
+/// as saved or as origin's `HEAD` says now (one that can't be read counts as it), and no checkout
+/// uses it (`checked_out`). No commit is lost with it: `start` came from a ref that's still there.
+/// Some when it's kept, saying why: a branch that's moved holds someone's work. A branch deleted
+/// already keeps its `set` ref, which says this record made it and it was deleted, so a later try
+/// doesn't make it again (`branch`). Checked as close to the deletion as can be; git has no such
+/// check inside a ref transaction.
 pub fn undo_branch(host: &Host, repo: &Path, record: &Record) -> Result<Option<String>, String> {
     let Some(start) = record.start.as_deref() else { return Ok(None) };
     let b = &record.branch;
     let heads = format!("refs/heads/{b}");
     let set = record.reference("set");
-    if commit(host, repo, &set)?.as_deref() != Some(start) {
+    let kept = |why: &str| Ok(Some(format!("the branch {b} is kept: {why}")));
+    // A symbolic one is kept as it is; one that can't be read is tried again.
+    let (tip, made) = match refs::read(host, repo, &[&heads, &set], refs::by(GIT_LIMIT)) {
+        Ok(found) => (found[0].clone(), found[1].clone()),
+        Err(refs::Unread::Symbolic(why)) => return kept(&why),
+        Err(refs::Unread::Failed(why)) => return Err(why),
+    };
+    if made.as_deref() != Some(start) {
         return Ok(None);
     }
-    let kept = |why: &str| Ok(Some(format!("the branch {b} is kept: {why}")));
-    let delete = |txn: String| -> Result<(), String> {
-        let mut cmd = user_git(host, repo)?;
-        cmd.args(["update-ref", "--stdin"]);
-        let o = ran(&mut cmd, Some(txn), GIT_LIMIT)?;
-        if o.status.success() { Ok(()) } else { Err(said(&o)) }
-    };
-    // Gone already (the user deleted it): its `set` ref alone, which is no branch, so whichever
-    // the default is doesn't matter.
-    let Some(tip) = commit(host, repo, &heads)? else {
-        delete(format!("start\ndelete {set} {start}\nprepare\ncommit\n")).map_err(|e| {
-            format!("the branch {b} is gone, but taskman couldn't delete {set}: {e}")
-        })?;
-        return Ok(None);
-    };
+    // Gone already (the user deleted it): its `set` ref stays, as the deletion's evidence.
+    let Some(tip) = tip else { return Ok(None) };
     if *b == record.default {
         return kept("it's the default branch");
     }
@@ -255,14 +249,16 @@ pub fn undo_branch(host: &Host, repo: &Path, record: &Record) -> Result<Option<S
     if let Some(why) = checked_out(repo, b) {
         return kept(&why);
     }
-    // Its configuration first: a deletion that fails then loses only where it pulls from, and one
-    // cut short after can't leave a section a later branch of that name would take on. None
-    // there is fine.
+    let gone = [Op::Delete { name: &heads, old: start }, Op::Delete { name: &set, old: start }];
+    refs::change(host, repo, &gone, refs::by(GIT_LIMIT))
+        .map_err(|e| format!("couldn't delete the branch {b}: {e}"))?;
+    // Its configuration only once it's gone: a deletion that fails keeps where it pulls from and
+    // the user's options. None there is fine; one left by a removal cut short is the user's to
+    // see in their configuration, and a later branch of that name is made by taskman only with a
+    // fresh record, whose `branch` sets where it pulls from.
     let mut cmd = user_git(host, repo)?;
     cmd.args(["config", "--remove-section", &format!("branch.{b}")]);
     let _ = ran(&mut cmd, None, GIT_LIMIT);
-    delete(format!("start\ndelete {heads} {start}\ndelete {set} {start}\nprepare\ncommit\n"))
-        .map_err(|e| format!("couldn't delete the branch {b}: {e}"))?;
     Ok(None)
 }
 
@@ -747,17 +743,23 @@ pub(crate) mod tests {
         assert_eq!(refs(&host, &repo), "refs/heads/main");
     }
 
-    /// A branch the user deleted takes its `set` ref with it, and nothing else, whatever the
-    /// default branch is or whether it can be told.
+    /// A branch the user deleted keeps its `set` ref, whatever the default branch is or whether
+    /// it can be told: it says this record made the branch and it was deleted, so a later try
+    /// doesn't make it again.
     #[test]
-    fn a_deleted_branch_takes_only_its_set_ref() {
+    fn a_deleted_branch_keeps_its_set_ref_and_isnt_made_again() {
         let (host, repo, r) = setup("deleted");
         branch(&host, &repo, &r, false).unwrap();
         git(&host, &repo, &["branch", "-q", "-D", "eng-52"]);
         git(&host, &repo, &["remote", "add", "origin", &repo.to_string_lossy()]);
         let default = Record { default: "eng-52".into(), ..r.clone() };
         assert_eq!(undo_branch(&host, &repo, &default), Ok(None));
-        assert_eq!(refs(&host, &repo), "refs/heads/main");
+        let set = r.reference("set");
+        assert_eq!(refs(&host, &repo), format!("refs/heads/main\n{set}"));
+        // A retry, as after a restart.
+        let why = branch(&host, &repo, &r, false).unwrap_err();
+        assert!(why.contains("was made for this ticket and then deleted"), "{why}");
+        assert_eq!(refs(&host, &repo), format!("refs/heads/main\n{set}"));
     }
 
     /// A branch made from origin's tracks it, as a worktree's does; its configuration goes when
@@ -781,6 +783,55 @@ pub(crate) mod tests {
         branch(&host, &repo, &theirs, true).unwrap();
         let left = git(&host, &repo, &["config", "--list", "--local"]);
         assert!(!left.contains("branch.theirs"), "{left}");
+    }
+
+    /// A branch that's an alias of main (a symbolic ref) at the very commit taskman would
+    /// expect is never taken for the record's: not made over, not undone (as the retry's
+    /// clean-up and a failed attempt's rollback do), and main and the alias stay as they were.
+    #[test]
+    fn an_alias_of_main_is_never_made_or_undone() {
+        let (host, repo, r) = setup("alias");
+        let main = git(&host, &repo, &["rev-parse", "main"]);
+        let alias = |host: &Host, repo: &Path| {
+            assert_eq!(git(host, repo, &["symbolic-ref", "refs/heads/eng-52"]), "refs/heads/main");
+            assert_eq!(git(host, repo, &["rev-parse", "main"]), main);
+        };
+        git(&host, &repo, &["symbolic-ref", "refs/heads/eng-52", "refs/heads/main"]);
+        let why = branch(&host, &repo, &r, true).unwrap_err();
+        assert!(why.contains("refs/heads/eng-52 is a symbolic ref, to refs/heads/main"), "{why}");
+        alias(&host, &repo);
+        assert_eq!(refs(&host, &repo), "refs/heads/eng-52\nrefs/heads/main");
+        // Made by this record, then turned into an alias at the same commit.
+        git(&host, &repo, &["update-ref", "-d", "--no-deref", "refs/heads/eng-52"]);
+        branch(&host, &repo, &r, true).unwrap();
+        git(&host, &repo, &["update-ref", "-d", "--no-deref", "refs/heads/eng-52"]);
+        git(&host, &repo, &["symbolic-ref", "refs/heads/eng-52", "refs/heads/main"]);
+        let kept = undo_branch(&host, &repo, &r).unwrap().unwrap();
+        assert!(kept.contains("is kept: refs/heads/eng-52 is a symbolic ref"), "{kept}");
+        alias(&host, &repo);
+        assert_eq!(git(&host, &repo, &["rev-parse", &r.reference("set")]), main);
+        assert_eq!(git(&host, &repo, &["config", "branch.eng-52.remote"]), "origin");
+    }
+
+    /// A deletion that fails (here a ref lock left by another git) keeps the branch's
+    /// configuration, where it pulls from and the user's own options: it goes only with the
+    /// branch.
+    #[test]
+    fn a_branch_kept_by_a_failed_deletion_keeps_its_configuration() {
+        let (host, repo, r) = setup("lock");
+        branch(&host, &repo, &r, true).unwrap();
+        git(&host, &repo, &["config", "branch.eng-52.rebase", "true"]);
+        let lock = repo.join(".git/refs/heads/eng-52.lock");
+        std::fs::write(&lock, "").unwrap();
+        let why = undo_branch(&host, &repo, &r).unwrap_err();
+        assert!(why.starts_with("couldn't delete the branch eng-52"), "{why}");
+        assert_eq!(git(&host, &repo, &["config", "branch.eng-52.remote"]), "origin");
+        assert_eq!(git(&host, &repo, &["config", "branch.eng-52.rebase"]), "true");
+        assert_eq!(git(&host, &repo, &["rev-parse", "eng-52"]), r.start.clone().unwrap());
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(undo_branch(&host, &repo, &r), Ok(None));
+        let left = git(&host, &repo, &["config", "--list", "--local"]);
+        assert!(!left.contains("branch.eng-52"), "{left}");
     }
 
     /// A shallow repository gets no clone: it lacks commits a clone of it would need.
