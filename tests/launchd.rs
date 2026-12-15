@@ -9,8 +9,9 @@
 mod common;
 
 use common::{scratch_dir, script, taskman};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 
 const LABEL: &str = "io.github.sanagnos.taskman";
 
@@ -483,19 +484,25 @@ fn attach_without_the_agent_says_how_to_set_it_up() {
 fn inside_the_service_is_told_by_the_supervisors_variable() {
     let dir = scratch_dir("launchd-inside");
     installed(&dir);
-    // A process whose words are the supervisor's: `taskman service run`.
-    let mut supervisor = Command::new("sh")
-        .args(["-c", "sleep 30; :", "taskman", "service", "run"])
-        .spawn()
-        .unwrap();
-    let pid = supervisor.id().to_string();
+    // A process whose words are the supervisor's: `taskman service run`. In a group of its own,
+    // with no pipe of the test's, so its sleep goes with it.
+    let supervisor = Group(
+        Command::new("sh")
+            .args(["-c", "sleep 30; :", "taskman", "service", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let pid = supervisor.0.id().to_string();
     let out = launchd(&dir)
         .env("TASKMAN_SERVICE_SUPERVISOR", &pid)
         .args(["service", "uninstall"])
         .output()
         .unwrap();
-    let _ = supervisor.kill();
-    let _ = supervisor.wait();
+    drop(supervisor);
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     assert!(stderr(&out).contains("inside"), "{}", stderr(&out));
     assert!(agent_file(&dir).exists());
@@ -508,6 +515,19 @@ fn inside_the_service_is_told_by_the_supervisors_variable() {
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!agent_file(&dir).exists());
+}
+
+/// A child that leads a process group of its own: the group is killed and the child waited for
+/// as it's dropped, however the test ends, so nothing it started is left behind.
+struct Group(Child);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // SAFETY: kill sends a signal and touches no memory. The child isn't waited for yet, so
+        // its pid, and the group's, are still its own.
+        unsafe { libc::kill(-self.0.id().cast_signed(), libc::SIGKILL) };
+        let _ = self.0.wait();
+    }
 }
 
 #[test]
