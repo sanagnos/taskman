@@ -62,9 +62,6 @@ pub struct Record {
     /// The commit the branch is made at or found at, saved before the branch is made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
-    /// The name of the session's temporary folder, once it has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temp: Option<String>,
     pub stage: Stage,
     /// For a kept clone: whether its folder has been closed off (mode 000).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -149,7 +146,6 @@ impl Record {
             branch: branch.to_string(),
             default: default.to_string(),
             start: None,
-            temp: None,
             stage: Stage::Reserved,
             sealed: false,
             extra: crate::store::Extra::new(),
@@ -793,7 +789,12 @@ pub fn guard_off() {
 /// The folder of record `id`'s own beside its clone, in the state folder `state`: the jail's home,
 /// its config entries, caches and outbox (`sandbox::cage`), and nothing of the clone's.
 pub fn own_folder(state: &Path, id: &str) -> PathBuf {
-    state.join("clones").join(id)
+    own_folders(state).join(id)
+}
+
+/// The folder that holds every record's own folder (`own_folder`).
+pub fn own_folders(state: &Path) -> PathBuf {
+    state.join("clones")
 }
 
 /// Record `id`'s outbox (`outbox`), in its own folder (`own_folder`).
@@ -951,7 +952,6 @@ pub(crate) mod tests {
             branch: "eng-52".into(),
             default: "main".into(),
             start: Some("abc".into()),
-            temp: None,
             stage,
             sealed: false,
             extra: Default::default(),
@@ -1206,10 +1206,11 @@ pub(crate) mod tests {
     #[test]
     fn a_record_reads_back_whole() {
         let mut r = record(Stage::Kept);
-        r.temp = Some("tmp-1".into());
         r.sealed = true;
         let mut value = serde_json::to_value(&r).unwrap();
         value["later"] = serde_json::json!({"a": 1});
+        // A field an earlier build wrote and this one doesn't: its session's temporary folder.
+        value["temp"] = serde_json::json!("0123456789abcdef");
         value["owner"]["also"] = serde_json::json!(true);
         let back: Record = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(&back).unwrap(), value);

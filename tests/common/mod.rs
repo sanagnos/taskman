@@ -73,34 +73,11 @@ pub fn taskman(dir: &Path) -> Command {
         .env("TASKMAN_TEST_TMUX_TMP", dir.join("tmp"))
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
-        // The temporary folders the sessions it starts share, which a sandboxed start makes a
-        // `claude-UID` folder in (`sandbox::temp::shared`): not the developer's own.
+        // The temporary folders the sessions it starts share: not the developer's own.
         .env("TMPDIR", &tmp)
         .env("CLAUDE_CODE_TMPDIR", &tmp)
-        // Where a sandboxed start makes its temporary folders' root: not /tmp itself.
-        .env("TASKMAN_TEST_SANDBOX_TMP", sandbox_tmp(dir))
         .env("PATH", path);
     cmd
-}
-
-/// The folder a sandboxed start in the test at `dir` makes its temporary folders' root in
-/// (`sandbox::temp::parent`). Short, as the session's folder must be (`SESSION_PATH_MAX`), which
-/// a folder in the test's own is not, so in /tmp, named from `dir`. Not made here, and no test
-/// starts a sandboxed session that far yet: a sandboxed start makes it (`ready_root`), so a test
-/// that does must take it away as it ends, opening its root up first (mode 300).
-pub fn sandbox_tmp(dir: &Path) -> PathBuf {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    dir.hash(&mut hasher);
-    // `t` and five base-36 digits: 6 characters leave a session's folder 63 long with a 10-digit
-    // uid (SSSD's and AD's id mapping give those), and 60 million names.
-    let mut n = hasher.finish();
-    let mut name = String::from("t");
-    for _ in 0..5 {
-        name.push(char::from_digit((n % 36) as u32, 36).unwrap());
-        n /= 36;
-    }
-    PathBuf::from("/tmp").join(name)
 }
 
 /// `dir/bin`, where tests put the commands they stub, with gh, the keychain tools (`security`,

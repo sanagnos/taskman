@@ -11,8 +11,8 @@ pub struct Kept<'a> {
     /// The home folder: one that holds it holds everything the sandbox is there to hide.
     pub home: &'a Path,
     /// taskman's own folders and files (`hook::Guarded`), the CLIs' own (`Cli::home`), which hold
-    /// their logins, and the temporary folders (`temp::Places::folders`), which hold other
-    /// sessions' files.
+    /// their logins, and the temporary folders Claude sessions share (`shared_temps`), which hold
+    /// unsandboxed sessions' files.
     pub own: &'a [PathBuf],
     /// The project's checkout, its other tickets' worktrees and every clone's folder: a session
     /// works in a clone of its own and reads no other copy.
@@ -66,6 +66,23 @@ pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, S
         );
     }
     Ok(Some(real.to_path_buf()))
+}
+
+/// The temporary folders Claude sessions of user `uid` share, given the environment `env` the
+/// TUI's unsandboxed sessions inherit: `claude-<uid>` in `/tmp`, in `TMPDIR` and in
+/// `CLAUDE_CODE_TMPDIR`, each where it's absolute. Their background commands' output is there.
+pub fn shared_temps(env: &[(std::ffi::OsString, std::ffi::OsString)], uid: u32) -> Vec<PathBuf> {
+    let name = format!("claude-{uid}");
+    let mut out = vec![Path::new("/tmp").join(&name)];
+    for var in ["TMPDIR", "CLAUDE_CODE_TMPDIR"] {
+        let tmp = env.iter().find(|(k, _)| k == var).map(|(_, v)| PathBuf::from(v));
+        if let Some(t) = tmp.filter(|t| t.is_absolute()).map(|t| t.join(&name))
+            && !out.contains(&t)
+        {
+            out.push(t);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -134,5 +151,19 @@ mod tests {
             assert!(got.starts_with(&format!("Also readable: {path} ")), "{got}");
             assert!(got.contains(why), "{path}: {got}");
         }
+    }
+
+    /// The shared temporary folders: `/tmp`'s, and those `TMPDIR` and `CLAUDE_CODE_TMPDIR` name
+    /// when absolute, once each.
+    #[test]
+    fn the_shared_temporary_folders() {
+        let env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+            [("TMPDIR", "/var/tmp"), ("CLAUDE_CODE_TMPDIR", "relative"), ("HOME", "/home/u")]
+                .map(|(k, v)| (k.into(), v.into()))
+                .to_vec();
+        let want: Vec<PathBuf> = ["/tmp/claude-7", "/var/tmp/claude-7"].map(PathBuf::from).to_vec();
+        assert_eq!(shared_temps(&env, 7), want);
+        let env = [("TMPDIR".into(), "/tmp".into())];
+        assert_eq!(shared_temps(&env, 7), [PathBuf::from("/tmp/claude-7")]);
     }
 }

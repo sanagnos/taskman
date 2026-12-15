@@ -8,7 +8,7 @@ use super::launch::Given;
 use super::sync::Msg;
 use super::{AgentState, App, Id};
 use crate::clone::Record;
-use crate::sandbox::preflight::{Checked, Policy, Snapshot};
+use crate::sandbox::preflight::{Policy, Snapshot};
 use crate::session::End;
 use crate::{resume, store, untrusted};
 use std::path::{Path, PathBuf};
@@ -30,32 +30,31 @@ impl Pending {
     }
 }
 
-/// What a preflight answers (`Msg::Preflight`): its ticket and number, and what it found.
+/// What a preflight answers (`Msg::Preflight`): its ticket and number, and its verdict.
 pub(in crate::app) struct Reply {
     pub(in crate::app) id: Id,
     pub(in crate::app) n: u64,
-    pub(in crate::app) checked: Checked,
+    pub(in crate::app) checked: Result<Policy, String>,
 }
 
 /// What a test's preflight answers in place of the machine's (`App::preflight`).
-pub(in crate::app) type Preflighter = dyn Fn(&Snapshot) -> Checked + Send + Sync;
+pub(in crate::app) type Preflighter = dyn Fn(&Snapshot) -> Result<Policy, String> + Send + Sync;
 
 /// What a test's check at launch answers in place of the disk's (`App::at_launch`).
 pub(in crate::app) type AtLaunch = dyn Fn(&Record, &Policy) -> Result<(), String> + Send + Sync;
 
 /// What a run judged that the TUI can change while it runs, which must still be so when it
-/// answers, or it runs again: every clone's folder (the write list), whether the session starts a
-/// new conversation (which decides its temporary folder) and the accounts' variables it holds.
+/// answers, or it runs again: every clone's folder (the write list) and the accounts' variables
+/// it holds.
 #[derive(Debug, PartialEq)]
 pub(in crate::app) struct Basis {
     clones: Vec<PathBuf>,
-    fresh: bool,
     accounts: Vec<String>,
 }
 
 impl Basis {
     fn of(s: &Snapshot) -> Basis {
-        Basis { clones: s.clones.clone(), fresh: s.fresh, accounts: s.accounts.clone() }
+        Basis { clones: s.clones.clone(), accounts: s.accounts.clone() }
     }
 }
 
@@ -77,10 +76,7 @@ impl App {
         self.reporter().spawn(
             format!("checking {}'s sandbox", untrusted::line(&snapshot.name)),
             move || Msg::Preflight(Box::new(Reply { id, n, checked: run(&snapshot) })),
-            move |e| {
-                let checked = Checked { temp: None, verdict: Err(e) };
-                Msg::Preflight(Box::new(Reply { id: again, n, checked }))
-            },
+            move |e| Msg::Preflight(Box::new(Reply { id: again, n, checked: Err(e) })),
         );
     }
 
@@ -145,11 +141,9 @@ impl App {
             others,
             readable: project.sandbox_readable.clone(),
             hosts: project.sandbox_hosts.clone(),
-            fresh: self.resumes(t).is_none(),
             accounts,
             write: crate::sandbox::WriteList::new(&self.clones),
             env,
-            tmux: std::env::var_os("TMUX").filter(|_| !cfg!(test)),
             home: store::home(),
             claude_home,
             claude_json,
@@ -158,10 +152,8 @@ impl App {
         })
     }
 
-    /// Applies a preflight's reply: the session's temporary folder is saved on its record, then
-    /// the session starts from its policy, the claim kept, or its pane says why it didn't, the
-    /// claim let go. One that isn't its ticket's run is dropped, and a folder it made that no
-    /// record names is deleted.
+    /// Applies a preflight's reply: the session starts from its policy, the claim kept, or its
+    /// pane says why it didn't, the claim let go. One that isn't its ticket's run is dropped.
     pub(in crate::app) fn preflown(&mut self, reply: Reply) {
         let Reply { id, n, checked } = reply;
         let i = self.tickets.iter().position(|tv| tv.t.is(&id.0, &id.1));
@@ -170,15 +162,7 @@ impl App {
             let id = self.tickets[i].t.clone_id.as_deref()?;
             self.clones.iter().position(|r| r.id == id)
         });
-        let (Some(i), true) = (i, ours) else {
-            if let Some((_, name)) = checked.temp {
-                let named = |r: &crate::clone::Record| r.temp.as_deref() == Some(name.as_str());
-                if !self.clones.iter().any(named) {
-                    self.discard_temp(name);
-                }
-            }
-            return;
-        };
+        let (Some(i), true) = (i, ours) else { return };
         // The claim is kept to the end, and into the session: let go of first, `taskman resume`
         // could take the session before its folder is saved, or in place of this start.
         let Some(Pending { hold, woken, basis, .. }) = self.tickets[i].preflight.take() else {
@@ -186,24 +170,9 @@ impl App {
         };
         let now = self.snapshot(i).map(|s| Basis::of(&s));
         if now.as_ref() != Ok(&basis) {
-            if let Some((_, name)) = checked.temp {
-                let named = |r: &crate::clone::Record| r.temp.as_deref() == Some(name.as_str());
-                if !self.clones.iter().any(named) {
-                    self.discard_temp(name);
-                }
-            }
             return self.start_preflight(i, hold, woken);
         }
-        match (checked.temp, record) {
-            (Some((_, name)), Some(r)) => {
-                if let Err(why) = self.save_temp(r, name) {
-                    return self.refuse_start(i, &why);
-                }
-            }
-            (Some((_, name)), None) => self.discard_temp(name),
-            (None, _) => {}
-        }
-        let policy = match checked.verdict {
+        let policy = match checked {
             Ok(policy) => policy,
             Err(why) => return self.refuse_start(i, &why),
         };
@@ -234,30 +203,6 @@ fn told(t: &store::Ticket, policy: &crate::sandbox::Policy, exe: &Path) -> Optio
 }
 
 impl App {
-    /// Saves `name`, the session's temporary folder, on record `r`, and deletes the one
-    /// it replaces; Err, with the new one deleted, when that can't be saved.
-    fn save_temp(&mut self, r: usize, name: String) -> Result<(), String> {
-        if self.clones[r].temp.as_deref() == Some(name.as_str()) {
-            return Ok(());
-        }
-        let old = self.clones[r].temp.replace(name.clone());
-        if let Err(e) = self.try_save() {
-            self.clones[r].temp = old;
-            self.discard_temp(name);
-            return Err(format!("its temporary folder can't be saved: {e}"));
-        }
-        if let Some(old) = old {
-            self.discard_temp(old);
-        }
-        Ok(())
-    }
-
-    /// Deletes session folder `name`, in whichever noted root holds it (`temp::discard`).
-    fn discard_temp(&self, name: String) {
-        let places = crate::sandbox::temp::Places::here();
-        crate::sandbox::temp::discard(places.state, places.parent, name);
-    }
-
     /// Ticket `i`'s pane says its start was refused, and why; a toast points there from another
     /// ticket.
     pub(in crate::app) fn refuse_start(&mut self, i: usize, why: &str) {

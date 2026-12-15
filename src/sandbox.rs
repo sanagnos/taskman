@@ -7,7 +7,6 @@ pub mod launch;
 pub mod preflight;
 pub mod readable;
 pub mod settings;
-pub mod temp;
 
 use std::path::{Path, PathBuf};
 
@@ -15,38 +14,37 @@ use std::path::{Path, PathBuf};
 /// sandboxed sessions don't start, main.rs's stand-in has one that can't be made.
 pub use preflight::Policy;
 
-/// Every folder a sandboxed session can write (the write list), which no program taskman runs for
-/// one is found in (`jail::Programs::find_apart`, which resolves each) and no path its environment
-/// names leads into (`env`): each clone's folder, its working folder, as written and resolved; and
-/// the temporary folders (`temp::Places::folders`): the root that holds each session's own, its
-/// `TMPDIR`, and the folders Claude sessions share. Taken on the caller's thread and looked at
-/// (`look`) on a worker's, as the root is read from the state folder.
+/// Every folder of the host's a sandboxed session can write (the write list), which no program
+/// taskman runs for one is found in (`jail::Programs::find_apart`, which resolves each) and no path
+/// its environment names leads into (`env`): each clone's folder, its working folder, as written
+/// and resolved; and the folder that holds every clone's own folders (`clone::own_folder`: the
+/// home, config, cache and outbox its cage shows). Its `/tmp` is the cage's own. Taken on the
+/// caller's thread and looked at (`look`) on a worker's, as it resolves a folder.
 #[derive(Debug, Clone)]
 pub struct WriteList {
     clones: Vec<PathBuf>,
-    temp: temp::Places,
+    state: PathBuf,
 }
 
 impl WriteList {
-    /// The write list with clone records `records`, and this process's temporary folders.
+    /// The write list with clone records `records`, in this process's state folder.
     pub fn new(records: &[crate::clone::Record]) -> WriteList {
         let clones = records.iter().flat_map(|r| [r.path.clone(), r.real.clone()]).collect();
-        WriteList { clones, temp: temp::Places::here() }
+        WriteList { clones, state: crate::store::state_dir() }
     }
 
-    /// Where its temporary folders are.
-    pub fn places(&self) -> &temp::Places {
-        &self.temp
+    /// The state folder, which holds the clones' own folders.
+    pub fn state(&self) -> &Path {
+        &self.state
     }
 
-    /// Its folders, each as written and, for the temporary folders, also where it leads, as a
-    /// clone's record holds both forms of its own (`env::Writable` compares both).
+    /// Its folders: the clones' as their records hold them, written and resolved, and the clones'
+    /// own folders' as written and, where it's there, where it leads (`env::Writable` compares
+    /// both).
     pub fn look(&self) -> Vec<PathBuf> {
-        let temp = self.temp.folders().into_iter().flat_map(|t| {
-            let real = std::fs::canonicalize(&t).ok().filter(|r| *r != t);
-            std::iter::once(t).chain(real)
-        });
-        self.clones.iter().cloned().chain(temp).collect()
+        let own = crate::clone::own_folders(&self.state);
+        let real = std::fs::canonicalize(&own).ok().filter(|r| *r != own);
+        self.clones.iter().cloned().chain([own]).chain(real).collect()
     }
 }
 
@@ -684,46 +682,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every clone's folder, as written and resolved, and the clones' own folders, as written and
+    /// where they lead.
     #[test]
-    fn the_write_list_holds_every_clone_and_the_temporary_folders() {
+    fn the_write_list_holds_every_clone_and_their_own_folders() {
         use crate::clone::{Stage, tests::record};
+        let dir = crate::store::scratch::dir().join("write-list");
+        let (data, state) = (dir.join("data"), dir.join("state"));
+        std::fs::create_dir_all(data.join("clones")).unwrap();
+        std::os::unix::fs::symlink(&data, &state).unwrap();
         let mut r = record(Stage::Ready);
         r.real = "/real/clones/ENG-52".into();
-        let list = WriteList::new(&[r]);
-        // SAFETY: getuid reads no memory and can't fail.
-        let uid = unsafe { libc::getuid() };
-        let parent = temp::parent();
-        let shared = parent.join(format!("claude-{uid}"));
-        let folders = list.look();
+        let list = WriteList { state: state.clone(), ..WriteList::new(&[r]) };
+        let real = std::fs::canonicalize(data.join("clones")).unwrap();
         assert_eq!(
-            folders,
-            [PathBuf::from("/work/clones/ENG-52"), "/real/clones/ENG-52".into(), shared.clone()]
+            list.look(),
+            [
+                PathBuf::from("/work/clones/ENG-52"),
+                "/real/clones/ENG-52".into(),
+                state.join("clones"),
+                real
+            ]
         );
-        // Once made, the root is on it too, whatever the list was taken before.
-        let root = temp::ready_root(&crate::store::state_dir(), &parent).unwrap();
-        assert!(list.look().contains(&root), "{:?}", list.look());
-    }
-
-    #[test]
-    fn the_write_list_holds_a_temporary_folder_where_it_leads_too() {
-        let dir = crate::store::scratch::dir().join("write-list-linked");
-        let _ = std::fs::remove_dir_all(&dir);
-        // SAFETY: getuid reads no memory and can't fail.
-        let uid = unsafe { libc::getuid() };
-        let (data, linked) = (dir.join("data/tmp"), dir.join("home-tmp"));
-        std::fs::create_dir_all(data.join(format!("claude-{uid}"))).unwrap();
-        std::os::unix::fs::symlink(&data, &linked).unwrap();
-        let temp = temp::Places {
-            state: dir.join("state"),
-            parent: dir.join("parent"),
-            env: vec![("TMPDIR".into(), linked.clone().into())],
-        };
-        let list = WriteList { clones: Vec::new(), temp };
-        let folders = list.look();
-        let shared = format!("claude-{uid}");
-        assert!(folders.contains(&linked.join(&shared)), "{folders:?}");
-        let real = std::fs::canonicalize(data.join(&shared)).unwrap();
-        assert!(folders.contains(&real), "{folders:?}");
     }
 
     #[test]

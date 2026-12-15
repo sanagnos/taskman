@@ -50,10 +50,7 @@ pub(crate) fn offline(saved: Saved) -> App {
     // As though the machine had no sandbox: a test of a sandboxed start sets its own answer.
     #[cfg(target_os = "linux")]
     {
-        app.preflight = Arc::new(|_| crate::sandbox::preflight::Checked {
-            temp: None,
-            verdict: Err("no sandbox in tests".into()),
-        });
+        app.preflight = Arc::new(|_| Err("no sandbox in tests".into()));
         app.at_launch = Arc::new(|_, _| Err("no sandbox in tests".into()));
     }
     app.probe_fork =
