@@ -172,6 +172,8 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
         }
         Mode::ConfirmAgent(ask) if !ask.req.new_tickets().is_empty() => draw_new_ask(f, app),
         Mode::ConfirmAgent(_) => draw_agent_ask(f, app),
+        #[cfg(target_os = "linux")]
+        Mode::OfferConfig(offer) => draw_config_offer(f, offer),
         Mode::OfferTmux((repo, key)) => {
             let Some(i) = app.tickets.iter().position(|tv| tv.t.is(repo, key)) else { return };
             let line = app.resume_line(i);
@@ -189,6 +191,58 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 &[("Enter", "open window"), ("Esc", "not now")],
             );
         }
+    }
+}
+
+/// The offer made as Sandbox is turned on (`App::offer_config`): what Claude Code's folder lacks,
+/// which a yes makes, and the links it holds, recorded as the user's either way.
+#[cfg(target_os = "linux")]
+fn draw_config_offer(f: &mut Frame, offer: &crate::app::ConfigOffer) {
+    let folder = crate::store::tilde(&offer.cfg);
+    let mut body = Vec::new();
+    if !offer.absent.is_empty() {
+        body.push(Line::from(format!(
+            "Sandboxed sessions see {folder} as it is at each start. What isn't there, a session \
+             could make in your folder, under Claude Code's own rules alone, as could an IDE \
+             (ide/). Make each now, empty, so every start covers it:"
+        )));
+        let names: Vec<String> =
+            offer.absent.iter().map(|n| crate::sandbox::offer::shown(n)).collect();
+        body.push(Line::from(Span::styled(
+            format!("  {}", names.join(", ")),
+            Style::new().fg(accent()),
+        )));
+    }
+    if !offer.links.is_empty() {
+        if !body.is_empty() {
+            body.push(Line::default());
+        }
+        body.push(Line::from(
+            "Its links are kept as yours: each start shows what they lead to, and refuses at any \
+             other link there.",
+        ));
+        for (name, said) in &offer.links {
+            let name = crate::untrusted::path(std::path::Path::new(name));
+            body.push(Line::from(Span::styled(
+                format!("  {name} → {}", crate::untrusted::path(said)),
+                Style::new().fg(accent()),
+            )));
+        }
+    }
+    body.push(Line::default());
+    body.push(Line::from(Span::styled(
+        "Nothing there is changed or replaced. Turning Sandbox on again asks again.",
+        dim(),
+    )));
+    if offer.absent.is_empty() {
+        draw_confirm_lines(f, &format!("Links in {folder}"), body, &[("Enter", "OK")]);
+    } else {
+        draw_confirm_lines(
+            f,
+            &format!("Make what {folder} lacks?"),
+            body,
+            &[("Enter", "make them"), ("Esc", "not now")],
+        );
     }
 }
 

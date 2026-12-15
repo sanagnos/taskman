@@ -50,6 +50,9 @@ pub struct Snapshot {
     /// "Also readable" and "Also reachable", as saved.
     pub readable: Vec<String>,
     pub hosts: Vec<String>,
+    /// The links in Claude Code's folder recorded as the user's, by name and what each says
+    /// (`Project::sandbox_links`).
+    pub links: Vec<(OsString, PathBuf)>,
     /// The variables taskman's accounts read their tokens from (`env:NAME`), every project's,
     /// held from the session's commands.
     pub accounts: Vec<String>,
@@ -137,6 +140,9 @@ pub struct Policy {
     /// those left out, with why: the user didn't name them, so one that fails isn't a refusal.
     pub toolchains: Vec<PathBuf>,
     pub left_out: Vec<(PathBuf, String)>,
+    /// The known entries of Claude Code's folder absent at its start (`offer::absent`), which
+    /// the cage doesn't cover: what's made there meanwhile rests on the CLI's own rules.
+    pub absent: Vec<String>,
     pub hosts: Vec<String>,
     /// The variables its commands don't see (`credentials.envVars`).
     pub held: Vec<String>,
@@ -170,10 +176,11 @@ pub fn ready(s: &Snapshot, look: &MachineLook, mut policy: Policy) -> Result<Pol
     crate::outbox::clear_start(&c.places.outbox()).map_err(|e| {
         format!("couldn't clear {}: {e}", crate::untrusted::path(&c.places.outbox()))
     })?;
-    // No link of the user's is recorded until the offer, when Sandbox is turned on, notes them.
-    let links = [];
+    // The known entries absent at this start, which rest on Claude Code's own rules for this
+    // session (spec §1): looked at just before the mounts are decided.
+    policy.absent = super::offer::absent(&c.cfg)?.into_iter().map(String::from).collect();
     c.config =
-        super::cage::config_layout(&c.cfg, &c.places.config(), &c.places.claude_json(), &links)?;
+        super::cage::config_layout(&c.cfg, &c.places.config(), &c.places.claude_json(), &s.links)?;
     // The CLI where its link leads, as nothing else of the folder it's found in is shown; Claude
     // Code's `cli.js` (an npm install's) with its package's folder, whose files it loads, run by
     // the node the preflight judged (`cli_kind`), shown read-only where it leads.
@@ -721,6 +728,8 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         readable: reads,
         toolchains,
         left_out,
+        // Looked at as the cage is made ready (`ready`).
+        absent: Vec::new(),
         hosts,
         held,
         plugins,

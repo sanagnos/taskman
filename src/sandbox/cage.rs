@@ -172,9 +172,11 @@ pub fn config_layout(
             let said = std::fs::read_link(&at).unwrap_or_default();
             if !links.iter().any(|(n, t)| *n == name && *t == said) {
                 return Err(format!(
-                    "{} is a link, which a sandboxed session could have made to show another of \
-                     your folders to the next one, so taskman doesn't follow it: replace it with \
-                     what it leads to, or turn Sandbox off for this project",
+                    "{} is a link that wasn't there, or said something else, when Sandbox was \
+                     turned on, which a sandboxed session could have made to show another of your \
+                     folders to the next one, so taskman doesn't follow it: if it's yours, turn \
+                     Sandbox off and on again for this project to keep it, or replace it with what \
+                     it leads to",
                     shown(&at)
                 ));
             }

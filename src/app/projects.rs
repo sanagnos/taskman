@@ -346,6 +346,31 @@ const ALSO_READABLE: &str = "Also readable";
 const ALSO_REACHABLE: &str = "Also reachable";
 
 /// The Sandbox row's hint, off and on.
+/// The Sandbox row's hint, on, followed by the known entries Claude Code's folder lacked at the
+/// project's last sandboxed start, or when its offer was answered (`App::config_absent`): what a
+/// session or the host makes there meanwhile, an IDE's `ide/` included, rests on Claude Code's
+/// rules alone for that session.
+fn note_config_absent(form: &mut Form, absent: &[String]) {
+    if absent.is_empty() || form.value("Sandbox") != SANDBOX_ON {
+        return;
+    }
+    // Filled in only on Linux, where Sandbox can be on.
+    #[cfg(target_os = "linux")]
+    let names: Vec<String> = absent.iter().map(|n| crate::sandbox::offer::shown(n)).collect();
+    #[cfg(not(target_os = "linux"))]
+    let names = absent.to_vec();
+    let folder = store::tilde(&store::Cli::Claude.home());
+    if let Some(f) = form.fields.iter_mut().find(|f| f.label == "Sandbox") {
+        f.hint = format!(
+            "{} · Not in {folder} at its last start: {}. What's made there meanwhile, by a \
+             session or an IDE, its sessions can read and write under Claude Code's rules alone \
+             (Bash can't see the folder); turn Sandbox off and on to make them",
+            f.hint,
+            names.join(", ")
+        );
+    }
+}
+
 /// The Sandbox row's hint, on, followed by the toolchain folders the project's last sandboxed start
 /// left out of its cage, with why (`App::left_out`).
 fn note_left_out(form: &mut Form, left: &[(PathBuf, String)]) {
@@ -577,6 +602,8 @@ impl App {
         );
         worktree_hints(&mut form, &proj.repo);
         note_left_out(&mut form, self.left_out.get(&proj.repo).map_or(&[], Vec::as_slice));
+        let absent = self.config_absent.get(&proj.repo);
+        note_config_absent(&mut form, absent.map_or(&[], Vec::as_slice));
         let signs_in = self.sign_in(&form).is_some();
         choice_rows(&mut form, signs_in);
         Box::new(form)
@@ -633,6 +660,8 @@ impl App {
             worktree_hints(form, &self.projects[p].repo);
             let left = self.left_out.get(&self.projects[p].repo);
             note_left_out(form, left.map_or(&[], Vec::as_slice));
+            let absent = self.config_absent.get(&self.projects[p].repo);
+            note_config_absent(form, absent.map_or(&[], Vec::as_slice));
             // gh checks each account with GitHub to list them: only as focus comes to the row.
             if before != form.focus
                 && form.fields.get(form.focus).is_some_and(|f| f.label == GH_ACCOUNT)
@@ -1115,6 +1144,10 @@ impl App {
             sandboxed: sandbox.on,
             sandbox_readable: sandbox.readable,
             sandbox_hosts: sandbox.hosts,
+            // Kept as recorded: the offer, once the project's saved, records them anew.
+            sandbox_links: existing
+                .map(|p| self.projects[p].sandbox_links.clone())
+                .unwrap_or_default(),
             extra: existing.map(|p| self.projects[p].extra.clone()).unwrap_or_default(),
         };
         if let Some(board) = tracker.as_ref().and_then(|t| t.board(&project.repo)) {
@@ -1151,6 +1184,11 @@ impl App {
         if let Some(toast) = connected {
             let done = if existing.is_some() { "Saved" } else { "Added project" };
             self.toast(format!("{done} {name} · {toast}"));
+        }
+        // Each time it's turned on, and only then: what Claude Code's folder lacks, and its links.
+        #[cfg(target_os = "linux")]
+        if turned_on {
+            self.offer_config(&repo);
         }
         Ok(())
     }

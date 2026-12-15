@@ -502,6 +502,7 @@ pub(crate) mod tests {
             sandboxed: false,
             sandbox_readable: Vec::new(),
             sandbox_hosts: Vec::new(),
+            sandbox_links: Vec::new(),
             extra: Default::default(),
         }
     }

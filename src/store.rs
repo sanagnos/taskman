@@ -114,6 +114,11 @@ pub struct Project {
     /// given (`sandbox::host`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_hosts: Vec<String>,
+    /// The links in Claude Code's folder the user had when Sandbox was last turned on for it,
+    /// each by its name and what it says (`sandbox::offer`): its sandboxed starts mount those
+    /// where they lead, and refuse at any other (`cage::config_layout`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_links: Vec<(String, String)>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -2563,6 +2568,7 @@ pub(crate) mod tests {
             sandboxed: false,
             sandbox_readable: Vec::new(),
             sandbox_hosts: Vec::new(),
+            sandbox_links: Vec::new(),
             extra: Default::default(),
         };
         let reload = |p: Project| {

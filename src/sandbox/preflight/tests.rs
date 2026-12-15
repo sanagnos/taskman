@@ -16,6 +16,7 @@ fn snapshot() -> Snapshot {
         record: Some(r),
         readable: Vec::new(),
         hosts: Vec::new(),
+        links: Vec::new(),
         accounts: vec!["ACME_TOKEN_SOURCE".into()],
         write: WriteList::new(&[]),
         env: vec![("PATH".into(), "/usr/bin".into()), ("HOME".into(), "/home/tester".into())],

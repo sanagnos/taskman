@@ -788,6 +788,27 @@ fn tmux_offer() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
+/// Turning Sandbox on offers to make what Claude Code's folder lacks, and lists its links, which
+/// are kept as the user's; with nothing lacking, only the links, and only OK.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_config_offer() {
+    let mut app = acme_app();
+    let offer = |absent: Vec<&'static str>| {
+        Mode::OfferConfig(Box::new(crate::app::ConfigOffer {
+            repo: "/src/acme".into(),
+            cfg: "/home/tester/.claude".into(),
+            absent,
+            links: vec![("skills".into(), "../dotfiles/skills".into())],
+            shown: std::time::Instant::now(),
+        }))
+    };
+    app.mode = offer(vec!["CLAUDE.md", "agents", "keybindings.json", "ide"]);
+    assert_snapshot!("sandbox_config_offer", draw(&mut app, 100, 30));
+    app.mode = offer(Vec::new());
+    assert_snapshot!("sandbox_config_offer_links_only", draw(&mut app, 100, 30));
+}
+
 /// `prefix l`: the ticket's links from its panels, then the session's, newest first; a link
 /// that doesn't open in a browser is dimmed and says it can be copied.
 #[test]

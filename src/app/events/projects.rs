@@ -655,8 +655,10 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
         let owner = crate::resume::owner_file("/src/acme".as_ref(), "ENG-61");
         assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "still claimed");
     }
+    // Claude Code's folder, which the offer looks at once it's saved.
+    std::fs::create_dir_all(store::Cli::Claude.home()).unwrap();
     on(&mut app);
-    assert_eq!(form_error(&app), None);
+    assert!(matches!(app.mode, Mode::OfferConfig(_)), "no offer made");
     assert!(app.projects[0].sandboxed && saved().projects[0].sandboxed);
     // The sessions' claims, held while it was saved, are let go.
     let owner = crate::resume::owner_file("/src/acme".as_ref(), "ENG-61");
@@ -665,6 +667,75 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
     assert!(file.starts_with(r#"{"format":2"#) || file.contains(r#""format": 2"#), "{file}");
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains("2 agents in this project won't start while Sandbox is on"), "{said}");
+}
+
+/// Turning Sandbox on offers to make what Claude Code's folder lacks. Esc makes nothing, records
+/// its links all the same, and the Sandbox row says what the sessions' starts don't cover; a
+/// stray key answers nothing. It's asked again each time Sandbox is turned on, and Enter then
+/// makes exactly those, leaving what's there as it was, and the row lists nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
+    let mut app = acme_app();
+    let cfg = store::Cli::Claude.home();
+    std::fs::create_dir_all(cfg.join("agents")).unwrap();
+    std::fs::write(cfg.join("settings.json"), "{\"model\":\"opus\"}").unwrap();
+    std::os::unix::fs::symlink("../dotfiles/skills", cfg.join("skills")).unwrap();
+    let turn = |app: &mut App, to: &str| {
+        app.open_settings(crate::app::SettingsItem::Project(0), true);
+        answer_choices(app, Ok(&[("ENG", "Engineering")]));
+        choose(app, "Sandbox", to);
+        submit(app);
+    };
+    let absent = crate::sandbox::offer::absent(&cfg).unwrap();
+    assert!(absent.contains(&"CLAUDE.md") && absent.contains(&"ide"));
+    turn(&mut app, "On");
+    let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(&app)) };
+    assert_eq!(offer.absent, absent);
+    // An Enter held or typed ahead on the form, as it opens, answers nothing.
+    app.on_key(key(KeyCode::Enter));
+    let Mode::OfferConfig(offer) = &mut app.mode else { panic!("answered as it opened") };
+    offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    app.on_key(key(KeyCode::Char('y')));
+    assert!(matches!(app.mode, Mode::OfferConfig(_)), "a stray key answered it");
+    app.on_key(key(KeyCode::Esc));
+    assert_eq!(crate::sandbox::offer::absent(&cfg).unwrap(), absent, "something was made");
+    let links = vec![("skills".to_string(), "../dotfiles/skills".to_string())];
+    assert_eq!(app.projects[0].sandbox_links, links);
+    assert_eq!(saved().projects[0].sandbox_links, links);
+    assert!(matches!(app.mode, Mode::Settings(_)));
+    let hint = hint_of(&app, "Sandbox");
+    assert!(hint.contains("Not in ") && hint.contains("CLAUDE.md, "), "{hint}");
+    assert!(hint.contains("ide/") && hint.contains("under Claude Code's rules alone"), "{hint}");
+    assert!(toast(&app).unwrap_or_default().starts_with("Nothing made in "));
+    // Off: no offer. On again: asked again, and Enter makes them.
+    turn(&mut app, "Off");
+    assert!(matches!(app.mode, Mode::Settings(_)));
+    turn(&mut app, "On");
+    let Mode::OfferConfig(offer) = &mut app.mode else { panic!("not asked again") };
+    offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(crate::sandbox::offer::absent(&cfg).unwrap(), Vec::<&str>::new());
+    assert_eq!(std::fs::read_to_string(cfg.join("settings.json")).unwrap(), "{\"model\":\"opus\"}");
+    assert_eq!(std::fs::read_to_string(cfg.join("CLAUDE.md")).unwrap(), "");
+    assert!(cfg.join("ide").is_dir() && cfg.join("todos").is_dir());
+    let said = format!("Made {} empty entries in ", absent.len());
+    assert!(toast(&app).unwrap_or_default().starts_with(&said), "{:?}", toast(&app));
+    assert!(!hint_of(&app, "Sandbox").contains("Not in "));
+}
+
+/// A Claude Code folder that isn't there yet makes no offer, and says what to do.
+#[cfg(target_os = "linux")]
+#[test]
+fn turning_the_sandbox_on_before_claude_has_a_folder_says_so() {
+    let mut app = acme_app();
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
+    answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    choose(&mut app, "Sandbox", "On");
+    submit(&mut app);
+    assert!(app.projects[0].sandboxed && matches!(app.mode, Mode::Settings(_)));
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("isn't there yet: start Claude Code once"), "{said}");
 }
 
 /// Every ticket of the project with no live session is claimed while Sandbox is saved on, one

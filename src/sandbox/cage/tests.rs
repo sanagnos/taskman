@@ -75,6 +75,7 @@ fn a_link_in_the_config_folder_is_the_users_or_refuses() {
     link("../.ssh", "skills");
     let why = config_layout(&cfg, &own, &seeded, &[]).unwrap_err();
     assert!(why.contains("skills") && why.contains("is a link"), "{why}");
+    assert!(why.contains("turn Sandbox off and on again for this project to keep it"), "{why}");
     // Any name: a writable one, one of the others, the CLI's own file.
     for name in ["projects", "zzz", ".claude.json"] {
         std::fs::remove_file(cfg.join("skills")).ok();

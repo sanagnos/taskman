@@ -684,6 +684,8 @@ fn every_sandboxed_start_route_runs_the_preflight_and_the_one_builder() {
     // What starts is taskman's launcher (`sandbox-exec`), which runs the cage.
     policy.cage.taskman = "/bin/true".into();
     (policy.folder, policy.cage.clone) = (here.clone(), here);
+    // What Claude Code's folder lacked at the start, which the project's Sandbox row then says.
+    policy.absent = vec!["ide".into()];
     let answer = policy.clone();
     let (mut app, i, runs) = preflown_app(move || Ok(answer.clone()));
     app.at_launch = std::sync::Arc::new(|_, _| Ok(()));
@@ -717,6 +719,8 @@ fn every_sandboxed_start_route_runs_the_preflight_and_the_one_builder() {
     };
     let (start, resumed) = started(&mut app, &|app| app.ensure_selected_session());
     assert!(!resumed);
+    let repo = app.tickets[i].t.repo.clone();
+    assert_eq!(app.config_absent.get(&repo), Some(&vec!["ide".to_string()]), "not noted");
     app.tickets[i].t.session_id = Some("sid-52".into());
     crate::store::Cli::Claude.leave_transcript("sid-52");
     // A restart (Enter on a session that's down, ctrl+a R).

@@ -286,6 +286,22 @@ impl App {
                 self.move_key(key);
                 return;
             }
+            #[cfg(target_os = "linux")]
+            Mode::OfferConfig(offer)
+                if !matches!(key.code, KeyCode::Enter | KeyCode::Esc)
+                    || offer.shown.elapsed() < ASK_ARMS =>
+            {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            Mode::OfferConfig(_) => {
+                let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)
+                else {
+                    unreachable!()
+                };
+                self.answer_offer(*offer, key.code == KeyCode::Enter);
+                return;
+            }
             Mode::OfferTmux(_) if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) => return,
             Mode::OfferTmux(_) => {
                 let Mode::OfferTmux(id) = std::mem::replace(&mut self.mode, Mode::Normal) else {

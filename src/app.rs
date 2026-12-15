@@ -55,6 +55,8 @@ mod launch;
 mod limit;
 mod line_edit;
 mod mouse;
+#[cfg(target_os = "linux")]
+mod offer;
 mod poll;
 #[cfg(target_os = "linux")]
 mod preflight;
@@ -135,8 +137,26 @@ pub enum Mode {
     Move(Box<reorder::Moving>),
     /// Every toast shown (`prefix ~`), newest first.
     Log(Scroll),
+    /// Sandbox just turned on for a project: make the entries Claude Code's folder lacks, so each
+    /// sandboxed start covers them (`sandbox::offer`)?
+    #[cfg(target_os = "linux")]
+    OfferConfig(Box<ConfigOffer>),
     /// What a session's turns did (`prefix d`), newest first.
     Turns(Box<turns::Turns>),
+}
+
+/// The offer made as Sandbox is turned on for project `repo` (`App::offer_config`): the known
+/// entries absent from Claude Code's folder `cfg`, and the links it holds, by name and what each
+/// says, which are recorded as the user's whatever the answer.
+#[cfg(target_os = "linux")]
+pub struct ConfigOffer {
+    pub repo: PathBuf,
+    pub cfg: PathBuf,
+    pub absent: Vec<&'static str>,
+    pub links: Vec<(std::ffi::OsString, PathBuf)>,
+    /// When it opened: keys are ignored for `ASK_ARMS`, so an Enter held or typed ahead on the
+    /// form that opened it doesn't make anything unseen.
+    pub shown: Instant,
 }
 
 pub struct LinkList {
@@ -277,6 +297,10 @@ pub struct App {
     /// The toolchain folders each project's last sandboxed start left out of its cage, with why
     /// (`sandbox::Policy::left_out`), by the project's folder: its Sandbox row says them.
     pub left_out: std::collections::BTreeMap<PathBuf, Vec<(PathBuf, String)>>,
+    /// The known entries of Claude Code's folder that weren't there at each project's last
+    /// sandboxed start, or when its offer was answered (`sandbox::offer::absent`), by the
+    /// project's folder: its Sandbox row says them, as they rest on Claude Code's rules alone.
+    pub config_absent: std::collections::BTreeMap<PathBuf, Vec<String>>,
     /// What Claude sessions cost, from every session's record the poll has read and the ledger
     /// saved at earlier runs (`spend::Total`): the footer shows it against a cap, where one is
     /// set and the login reports no limits (`estimate`).
@@ -556,6 +580,7 @@ impl App {
             limits: Default::default(),
             sandboxed_limits: Default::default(),
             left_out: Default::default(),
+            config_absent: Default::default(),
             spend: Default::default(),
             cost_seen: false,
             limited: Vec::new(),

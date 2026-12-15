@@ -373,7 +373,8 @@ fn choose(app: &mut App, label: &str, value: &str) {
 /// read and then its verdict).
 fn submit(app: &mut App) {
     app.on_key(key(KeyCode::Enter));
-    while settings_form(app).checking.is_some() {
+    // What a save opens over Settings, such as Sandbox's offer, ends the wait.
+    while matches!(&app.mode, Mode::Settings(s) if s.form.checking.is_some()) {
         settle(app);
     }
 }
