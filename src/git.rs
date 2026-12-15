@@ -174,11 +174,14 @@ fn own_folders(repo: &Path) -> io::Result<Found> {
         return Ok(Found { git_dir: dot.clone(), common: dot, checkout: Some(repo) });
     }
     if let Some(named) = named_in(&dot, "gitdir: ") {
-        // As git takes it: beside the file when relative, then resolved, so a submodule's
-        // `../.git/modules/x` names its folder as a full path.
-        let git_dir = std::fs::canonicalize(repo.join(named)).map_err(|_| {
-            refusal(&repo, "its .git file names a folder that isn't there; check it")
-        })?;
+        // Beside the file when relative, as git takes it, and kept as written (a submodule's
+        // `../.git/modules/x`, a path through a link): git matches `includeIf "gitdir:"` against
+        // it as well as where it leads, as it does for the user. The guard compares where it
+        // leads (`apart_resolved`).
+        let git_dir = repo.join(named);
+        if !git_dir.is_dir() {
+            return Err(refusal(&repo, "its .git file names a folder that isn't there; check it"));
+        }
         let common = recorded_in(&git_dir).unwrap_or_else(|| git_dir.clone());
         return Ok(Found { git_dir, common, checkout: Some(repo) });
     }
@@ -370,11 +373,17 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
 }
 
 /// The guard (`clone::allowed_resolved`) on `folders`, each as given and as resolved: one that
-/// can't be resolved is one git can't open either, but is compared as given all the same.
+/// can't be resolved is one git can't open either, but is compared as given all the same. One
+/// written through `..` (a submodule's git folder) is compared where it leads only, as the guard
+/// takes no `..` as written; one that leads nowhere is still given, and refused.
 fn apart_resolved(folders: &[&Path]) -> io::Result<()> {
     let real: Vec<PathBuf> = folders.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
-    let all: Vec<&Path> =
-        folders.iter().copied().chain(real.iter().map(PathBuf::as_path)).collect();
+    let through = |p: &&Path| p.components().any(|c| c == std::path::Component::ParentDir);
+    let resolves = |p: &&Path| std::fs::canonicalize(p).is_ok();
+    let all: Vec<&Path> = (folders.iter().copied())
+        .filter(|p| !(through(p) && resolves(p)))
+        .chain(real.iter().map(PathBuf::as_path))
+        .collect();
     crate::clone::allowed_resolved(&all)
 }
 
@@ -749,7 +758,10 @@ mod tests {
         // `ended`'s `.git` file ends in more than one line end, `big`'s in 9 KiB of them and
         // `most`'s fills git's limit of 1 MiB; git reads each as it does one line end. `over`'s is
         // a byte longer, which git refuses. `super/sub` is a submodule, whose `.git` file names its
-        // git folder relative to itself, through `..`.
+        // git folder relative to itself, through `..`. `through-link` is `plain` reached through a
+        // link, `bare-side` a bare repository's linked worktree, `rel` a worktree whose `.git`
+        // file names its record relative to itself, and `dotbare` a bare repository kept in
+        // `.bare` beside a `.git` file naming it.
         let script = format!(
             "git init -q -b main plain && git -C plain {ID} commit -q --allow-empty -m one && \
              for n in apart ended big most over; do \
@@ -764,7 +776,13 @@ mod tests {
              git clone -q --bare plain bare.git && \
              git init -q -b main super && git -C super {ID} commit -q --allow-empty -m one && \
              git -C super -c protocol.file.allow=always submodule add -q \"$PWD/plain\" sub && \
-             git -C super/sub checkout -q -B main"
+             git -C super/sub checkout -q -B main && \
+             ln -s plain through-link && \
+             git -C bare.git worktree add -q -b bare-side \"$PWD/bare-side\" && \
+             git -C plain worktree add -q -b rel \"$PWD/rel\" && \
+             printf 'gitdir: ../plain/.git/worktrees/rel\\n' > rel/.git && \
+             mkdir dotbare && git clone -q --bare plain dotbare/.bare && \
+             printf 'gitdir: ./.bare\\n' > dotbare/.git"
         );
         sh(&root, &script);
         assert_eq!(std::fs::metadata(root.join("most/.git")).unwrap().len(), 1 << 20);
@@ -789,6 +807,9 @@ mod tests {
             ("most", "main"),
             ("linked", "side"),
             ("super/sub", "main"),
+            ("through-link", "main"),
+            ("bare-side", "bare-side"),
+            ("rel", "rel"),
         ];
         for (name, branch) in layouts {
             let repo = root.join(name);
@@ -810,6 +831,15 @@ mod tests {
             assert_eq!(out(run_in(&repo, &made, &BRANCH, LIMIT)), new, "{name}");
             assert_eq!(checkout_holding(&repo, &made), Some(made.clone()), "{name}");
         }
+        // A bare repository in `.bare`, named by the `.git` file beside it: no checkout, and
+        // worktrees are made from it.
+        let dotbare = root.join("dotbare");
+        assert_eq!(out(run(&dotbare, &["rev-parse", "--is-bare-repository"], LIMIT)), "true");
+        let new = format!("dotbare-{ticket}");
+        let made = root.join(&new);
+        let add = ["worktree", "add", "-q", "-b", &new, made.to_str().unwrap()];
+        out(run(&dotbare, &add, LIMIT));
+        assert_eq!(out(run_in(&dotbare, &made, &BRANCH, LIMIT)), new);
         // A `.git` file longer than git reads names nothing, for git and taskman alike.
         let over = root.join("over");
         let git = crate::clone::tests::isolated_git().arg("status").current_dir(&over).output();
@@ -832,6 +862,47 @@ mod tests {
         std::fs::create_dir_all(&none).unwrap();
         let e = run(&none, &["status"], LIMIT).unwrap_err();
         assert!(refused(&e) && e.to_string().ends_with("it isn't a git repository"), "{e}");
+    }
+
+    /// What the user's `includeIf "gitdir:"` on a path through a link sets applies to taskman's
+    /// git as it did on main, before and after a clone is recorded: for a project reached through
+    /// a link, as for git run there by hand (which goes by `$PWD`); and for a `.git` file naming
+    /// its git folder through a link, where main gave git the folder as the file names it (git run
+    /// by hand resolves it, and doesn't apply it).
+    #[test]
+    fn includes_by_the_git_folders_path_through_a_link_apply_as_on_main() {
+        let root = scratch("git-include-link");
+        let script = format!(
+            "git config -f inc.cfg remote.origin.url https://example.com/acme.git && \
+             mkdir real && ln -s real link && \
+             git init -q -b main --separate-git-dir=\"$PWD/real/via.git\" via && \
+             git -C via {ID} commit -q --allow-empty -m one && \
+             printf 'gitdir: %s\\n' \"$PWD/link/via.git\" > via/.git && \
+             git config -f real/via.git/config \"includeIf.gitdir:$PWD/link/via.git.path\" \
+               \"$PWD/inc.cfg\" && \
+             mkdir real2 && ln -s real2 link2 && git init -q -b main real2/acme && \
+             git -C real2/acme {ID} commit -q --allow-empty -m one && \
+             git config -f real2/acme/.git/config \"includeIf.gitdir:$PWD/link2/acme/.git.path\" \
+               \"$PWD/inc.cfg\" && \
+             cd link2/acme && test \"$(git config remote.origin.url)\" = \
+               https://example.com/acme.git"
+        );
+        sh(&root, &script);
+        let url = ["config", "remote.origin.url"];
+        let check = || {
+            for project in [root.join("via"), root.join("link2/acme")] {
+                let got = out(run(&project, &url, LIMIT));
+                assert_eq!(got, "https://example.com/acme.git", "{}", project.display());
+            }
+        };
+        check();
+        let clone = root.join("clones/c");
+        std::fs::create_dir_all(&clone).unwrap();
+        let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        (r.path, r.real) = (clone.clone(), clone);
+        crate::clone::hand_over(&[r]);
+        check();
+        crate::clone::forget_guard();
     }
 
     /// A ticket's worktree is found in its repository's records. Its own `.git` file, which its
