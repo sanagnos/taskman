@@ -142,6 +142,11 @@ fn sandbox_exec_pins_each_entry_by_its_descriptor() {
     let why = pin_entries(&args(&link)).unwrap_err();
     assert!(why.contains("became a link"), "{why}");
     assert!(pin_entries(&args(&root.join("missing"))).unwrap_err().contains("couldn't open"));
+    // Past bubblewrap's `--` is the CLI's command line: nothing there is opened.
+    let mut cli = args(&file);
+    cli.splice(3..3, ["--".into(), "/claude".into()]);
+    let (out, fds) = pin_entries(&cli).unwrap();
+    assert_eq!((out, fds.len()), (cli, 0));
 }
 
 /// Every name on the lists is covered by its list, never hidden or left live.
@@ -897,6 +902,7 @@ fn an_ides_lock_file_made_while_the_cage_runs_isnt_in_it() {
 /// A link of the user's in the config folder, recorded as theirs, shows what it leads to in the
 /// cage. An entry a session makes a link after the preflight looked (to the home's `.ssh`, here)
 /// refuses the start: `sandbox-exec` opens each entry without following a link, and nothing runs.
+/// The descriptors it pins them by don't reach the CLI.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_config_entry_shown_is_the_one_checked() {
@@ -909,9 +915,14 @@ fn a_config_entry_shown_is_the_one_checked() {
     std::fs::remove_file(&md).unwrap();
     std::os::unix::fs::symlink("../dotfiles/CLAUDE.md", &md).unwrap();
     let mine = [(OsString::from("CLAUDE.md"), PathBuf::from("../dotfiles/CLAUDE.md"))];
-    let cage = scene.cage_with(&host.programs.bwrap, &env, &[("read", &md)], &mine);
+    let fds = Path::new("/proc/self/fd");
+    let cage = scene.cage_with(&host.programs.bwrap, &env, &[("read", &md), ("ls", fds)], &mine);
+    assert!(cage.args.iter().any(|a| a == PIN), "nothing pinned");
     let found = run(&cage);
     assert_eq!(said(&found, "read", &md), r#"Ok("the user's dotfile")"#);
+    // The descriptors the entries were pinned by don't reach the CLI: the standard three and the
+    // listing's own are all it has.
+    assert_eq!(said(&found, "ls", fds), "0,1,2,3");
 
     // Checked as a file, then made a link before the start, with the folder it leads to in the
     // cage (the clone's home's) made by the last session, so bubblewrap could make the file.

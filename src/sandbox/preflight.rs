@@ -290,8 +290,9 @@ fn dot_git(record: &Record) -> bool {
 
 /// What the preflight checked by path, checked again as the session starts (`App::preflown`), as
 /// they can change meanwhile: the policy is the record's, and the clone is still its own
-/// (`judge_clone`). On the UI thread: a few calls on a local disk, as a clone on a Windows drive is refused. The
-/// folder is looked at once more just before the session's spawned (`App::spawn_session`).
+/// (`judge_clone`). On the UI thread: a few calls on a local disk, as a clone on a Windows drive
+/// is refused. The folder is looked at once more just before the session's spawned
+/// (`App::spawn_session`).
 pub fn at_launch(record: &Record, p: &Policy) -> Result<(), String> {
     if record.id != p.record || record.path != p.folder {
         return Err("its clone changed since it was checked; press Enter to try again".into());

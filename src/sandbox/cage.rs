@@ -702,6 +702,11 @@ pub fn pin_entries(
     let mut words = args.iter();
     while let Some(word) = words.next() {
         out.push(word.clone());
+        // What follows bubblewrap's own `--` is the CLI's command line, never opened here.
+        if word == "--" {
+            out.extend(words.cloned());
+            break;
+        }
         if word != PIN {
             continue;
         }

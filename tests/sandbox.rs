@@ -69,8 +69,8 @@ fn has_bwrap() -> bool {
 
 /// The CLI a sandboxed session runs: Claude Code's version when asked, else, in its cage, it notes
 /// what it sees of the host's (the home's `.ssh`, the project's checkout) in its clone, commits
-/// there, and runs its Stop hook, the command its settings name, as Claude Code would at a turn's
-/// end. Then it waits.
+/// there, and once the test writes `end-the-turn` in the clone, runs its Stop hook, the command its
+/// settings name, as Claude Code would at a turn's end. Then it waits.
 #[cfg(target_os = "linux")]
 fn caged_cli(dir: &Path, repo: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
@@ -86,6 +86,8 @@ stopped=$(named Stop "$@")
 } > seen.part && mv seen.part cage-seen
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
 git commit -q --allow-empty -m "made in the cage"
+echo "the caged stub committed"
+i=0; while [ ! -e end-the-turn ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
 printf '{"hook_event_name":"Stop","session_id":"s1"}' | sh -c "$stopped"
 echo "the caged stub ran"
 while :; do sleep 0.1; done
@@ -98,14 +100,17 @@ while :; do sleep 0.1; done
 /// A sandboxed ticket's session, started through the TUI, runs its CLI in its cage, in a clone of
 /// its own: the home's `.ssh` and the project's checkout aren't there. What its Stop hook writes,
 /// which is only its outbox, reaches the TUI as a turn's end, which fetches its branch into the
-/// project: the commit it made in the cage is there.
+/// project: the commit it made in the cage is there, and wasn't before. The test's folders are
+/// outside `/tmp` and `/dev`, which the cage covers with its own, so it's the cage's allow-list
+/// that keeps the home and checkout out of it.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sandboxed_session_runs_in_its_cage_and_its_turn_reaches_the_tui() {
-    let dir = scratch_dir("sandbox-start");
+    let dir = common::scratch_dir_in(Path::new("/var/tmp"), "sandbox-start");
     if !has_bwrap() {
         return;
     }
+    assert!(!dir.starts_with("/tmp") && !dir.starts_with("/dev"), "{}", dir.display());
     // In a folder of its own: the clone goes beside it, and no one else may change a folder on
     // the way to one (`clone::safe_path`), whatever the umask.
     let src = dir.join("src");
@@ -155,7 +160,7 @@ fn a_sandboxed_session_runs_in_its_cage_and_its_turn_reaches_the_tui() {
     assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
     tui.wait_text("ENG-1");
     tui.wait_until("the session didn't start in its cage", || {
-        tui.text().contains("the caged stub ran")
+        tui.text().contains("the caged stub committed")
     });
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(state.join("tickets.json")).unwrap())
@@ -165,7 +170,6 @@ fn a_sandboxed_session_runs_in_its_cage_and_its_turn_reaches_the_tui() {
     assert_ne!(clone, repo);
     let seen = std::fs::read_to_string(clone.join("cage-seen")).unwrap();
     assert_eq!(seen, "ssh hidden\ncheckout hidden\n");
-    // The turn's end, from the outbox: its branch fetched into the project.
     let log = || {
         let out = std::process::Command::new("git")
             .args(["-C", &repo.display().to_string(), "log", "--format=%s", &branch, "--"])
@@ -173,6 +177,12 @@ fn a_sandboxed_session_runs_in_its_cage_and_its_turn_reaches_the_tui() {
             .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
+    // Nothing fetches it before the turn ends: a few of the TUI's polls go by.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!log().contains("made in the cage"), "fetched before the turn ended");
+    // The turn's end, from the outbox: its branch fetched into the project.
+    std::fs::write(clone.join("end-the-turn"), "").unwrap();
+    tui.wait_text("the caged stub ran");
     tui.wait_until("the turn's commit wasn't fetched", || log().contains("made in the cage"));
     tui.quit();
 }
