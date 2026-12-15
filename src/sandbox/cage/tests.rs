@@ -12,7 +12,7 @@ fn write(path: &Path, text: &str) {
 }
 
 /// A config folder with an entry of each kind: the login, the CLI's state file, read-only ones,
-/// writable ones of the user's, and others, a folder, a file and a link that leads nowhere.
+/// writable ones of the user's, and others, a folder and a file.
 fn user_config(cfg: &Path) {
     write(&cfg.join(".credentials.json"), r#"{"token":"mock"}"#);
     write(&cfg.join(".claude.json"), "{}");
@@ -23,17 +23,16 @@ fn user_config(cfg: &Path) {
     write(&cfg.join("history.jsonl"), "the user's prompt\n");
     write(&cfg.join("ide/1234.lock"), "a lock");
     write(&cfg.join("stats.json"), "{}");
-    std::os::unix::fs::symlink(cfg.join("nowhere"), cfg.join("gone")).unwrap();
 }
 
 /// Each entry of the config folder is covered as its kind says, after the folder itself is bound;
-/// the login has no mount, nor has a link that leads nowhere, nor anything that isn't there.
+/// the login has no mount, nor has anything that isn't there.
 #[test]
 fn the_config_folder_is_covered_entry_by_entry() {
     let root = crate::store::scratch::dir();
     let (cfg, own, seeded) = (root.join("cfg"), root.join("own"), root.join("seeded.json"));
     user_config(&cfg);
-    let layout = config_layout(&cfg, &own, &seeded).unwrap();
+    let layout = config_layout(&cfg, &own, &seeded, &[]).unwrap();
     let at = |n: &str| cfg.join(n);
     let ro = |n: &str| Mount::ReadOnly { from: at(n), to: at(n) };
     assert_eq!(
@@ -52,15 +51,97 @@ fn the_config_folder_is_covered_entry_by_entry() {
     );
     let empty = root.join("empty");
     std::fs::create_dir(&empty).unwrap();
-    // Nothing there: only `ide/` is covered, which an IDE could make later.
+    // Nothing there, nothing made there: an `ide/` an IDE makes later rests on the CLI's rules.
     assert_eq!(
-        config_layout(&empty, &own, &seeded).unwrap(),
+        config_layout(&empty, &own, &seeded, &[]).unwrap(),
+        vec![Mount::Bind { from: empty.clone(), to: empty.clone() }]
+    );
+    assert!(config_layout(&root.join("missing"), &own, &seeded, &[]).is_err());
+}
+
+/// A link in the config folder is never followed: one a session made (here `skills`, to the
+/// home's `.ssh`) refuses the start, whatever its kind or where it leads. One the user had when
+/// Sandbox was turned on, as it said then, is mounted where it leads, from what it leads to on the
+/// host, unless that's in the folder itself; one that leads nowhere gets nothing.
+#[test]
+fn a_link_in_the_config_folder_is_the_users_or_refuses() {
+    let root = crate::store::scratch::dir();
+    let home = root.join("home");
+    let (cfg, own, seeded) = (home.join(".claude"), root.join("own"), root.join("seeded.json"));
+    write(&home.join(".ssh/id_ed25519"), "a key");
+    write(&home.join("dotfiles/CLAUDE.md"), "the user's");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, cfg.join(name)).unwrap();
+    link("../.ssh", "skills");
+    let why = config_layout(&cfg, &own, &seeded, &[]).unwrap_err();
+    assert!(why.contains("skills") && why.contains("is a link"), "{why}");
+    // Any name: a writable one, one of the others, the CLI's own file.
+    for name in ["projects", "zzz", ".claude.json"] {
+        std::fs::remove_file(cfg.join("skills")).ok();
+        let _ = std::fs::remove_file(cfg.join("projects"));
+        let _ = std::fs::remove_file(cfg.join("zzz"));
+        link("../.ssh", name);
+        let why = config_layout(&cfg, &own, &seeded, &[]).unwrap_err();
+        assert!(why.contains("is a link"), "{name}: {why}");
+        std::fs::remove_file(cfg.join(name)).unwrap();
+    }
+    // The user's, as recorded: shown from its target, where it leads in the cage.
+    link("../dotfiles/CLAUDE.md", "CLAUDE.md");
+    let mine = [(OsString::from("CLAUDE.md"), PathBuf::from("../dotfiles/CLAUDE.md"))];
+    let real = std::fs::canonicalize(home.join("dotfiles/CLAUDE.md")).unwrap();
+    assert_eq!(
+        config_layout(&cfg, &own, &seeded, &mine).unwrap(),
         vec![
-            Mount::Bind { from: empty.clone(), to: empty.clone() },
-            Mount::Empty { at: empty.join("ide") }
+            Mount::Bind { from: cfg.clone(), to: cfg.clone() },
+            Mount::ReadOnly { from: real, to: home.join("dotfiles/CLAUDE.md") },
         ]
     );
-    assert!(config_layout(&root.join("missing"), &own, &seeded).is_err());
+    // Recorded as saying something else: not the user's link.
+    let other = [(OsString::from("CLAUDE.md"), PathBuf::from("../elsewhere/CLAUDE.md"))];
+    assert!(config_layout(&cfg, &own, &seeded, &other).unwrap_err().contains("is a link"));
+    // Leading into the folder, which sessions write: refused.
+    write(&cfg.join("kept/CLAUDE.md"), "x");
+    std::fs::remove_file(cfg.join("CLAUDE.md")).unwrap();
+    link("kept/CLAUDE.md", "CLAUDE.md");
+    let inside = [(OsString::from("CLAUDE.md"), PathBuf::from("kept/CLAUDE.md"))];
+    let why = config_layout(&cfg, &own, &seeded, &inside).unwrap_err();
+    assert!(why.contains("leads into Claude Code's folder"), "{why}");
+    // Leading nowhere: nothing to cover.
+    std::fs::remove_dir_all(cfg.join("kept")).unwrap();
+    std::fs::remove_file(cfg.join("CLAUDE.md")).unwrap();
+    link("../nowhere", "CLAUDE.md");
+    let gone = [(OsString::from("CLAUDE.md"), PathBuf::from("../nowhere"))];
+    assert_eq!(
+        config_layout(&cfg, &own, &seeded, &gone).unwrap(),
+        vec![Mount::Bind { from: cfg.clone(), to: cfg.clone() }]
+    );
+}
+
+/// `sandbox-exec` opens each path `build` gave `--ro-bind-fd` without following a link, and
+/// passes its descriptor: an entry made a link since the preflight refuses the start.
+#[test]
+fn sandbox_exec_pins_each_entry_by_its_descriptor() {
+    let root = crate::store::scratch::dir();
+    let (file, link) = (root.join("settings.json"), root.join("CLAUDE.md"));
+    write(&file, "{}");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let args = |from: &Path| -> Vec<OsString> {
+        ["--ro-bind", "/usr", "/usr", PIN, &from.to_string_lossy(), "/c/x", PIN, "7", "/c/y"]
+            .map(OsString::from)
+            .to_vec()
+    };
+    let (out, fds) = pin_entries(&args(&file)).unwrap();
+    assert_eq!(fds.len(), 1);
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&fds[0]).to_string();
+    let want: Vec<&str> = vec!["--ro-bind", "/usr", "/usr", PIN, &fd, "/c/x", PIN, "7", "/c/y"];
+    assert_eq!(strings(&out), want);
+    // Inherited by what it starts: not close-on-exec.
+    // SAFETY: F_GETFD reads the descriptor's flags and nothing else.
+    let flags = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&fds[0]), libc::F_GETFD) };
+    assert_eq!(flags & libc::FD_CLOEXEC, 0);
+    let why = pin_entries(&args(&link)).unwrap_err();
+    assert!(why.contains("became a link"), "{why}");
+    assert!(pin_entries(&args(&root.join("missing"))).unwrap_err().contains("couldn't open"));
 }
 
 /// Every name on the lists is covered by its list, never hidden or left live.
@@ -75,16 +156,14 @@ fn each_listed_entry_gets_its_lists_mount() {
             std::fs::create_dir_all(cfg.join(n)).unwrap();
         }
     }
-    let layout = config_layout(&cfg, &own, &seeded).unwrap();
+    let layout = config_layout(&cfg, &own, &seeded, &[]).unwrap();
     for n in READ_ONLY {
         assert!(layout.contains(&Mount::ReadOnly { from: cfg.join(n), to: cfg.join(n) }), "{n}");
     }
     for n in WRITABLE {
         assert!(layout.contains(&Mount::Bind { from: own.join(n), to: cfg.join(n) }), "{n}");
     }
-    // With `ide/`, which is covered whether it's there or not.
-    assert!(layout.contains(&Mount::Empty { at: cfg.join("ide") }));
-    assert_eq!(layout.len(), 1 + READ_ONLY.len() + WRITABLE.len() + 1);
+    assert_eq!(layout.len(), 1 + READ_ONLY.len() + WRITABLE.len());
 }
 
 fn mode(p: &Path) -> u32 {
@@ -274,7 +353,7 @@ fn mounts(args: &[String]) -> Vec<(String, String, String)> {
     while i < args.len() && args[i] != "--" {
         let a = args[i].as_str();
         match a {
-            "--bind" | "--ro-bind" | "--symlink" => {
+            "--bind" | "--ro-bind" | "--ro-bind-fd" | "--symlink" => {
                 out.push((a.to_string(), args[i + 1].clone(), args[i + 2].clone()));
                 i += 3;
             }
@@ -333,8 +412,9 @@ fn the_cage_mounts_in_order_over_what_it_must_cover() {
             s("--ro-bind", "/home/tester/.cargo/bin", "/home/tester/.cargo/bin"),
             s("--ro-bind", "/opt", "/opt"),
             s("--bind", "/home/tester/.claude", "/home/tester/.claude"),
+            // By its descriptor, which `sandbox-exec` opens (`pin_entries`).
             s(
-                "--ro-bind",
+                "--ro-bind-fd",
                 "/home/tester/.claude/settings.json",
                 "/home/tester/.claude/settings.json"
             ),
@@ -681,6 +761,17 @@ impl Scene {
     /// The cage with this test binary as its CLI, running the probe's `steps`, and `env` as the
     /// host's environment.
     fn cage(&self, bwrap: &Path, env: &[(&str, &str)], steps: &[(&str, &Path)]) -> Cage {
+        self.cage_with(bwrap, env, steps, &[])
+    }
+
+    /// `cage`, with `links` recorded as the user's (`config_layout`).
+    fn cage_with(
+        &self,
+        bwrap: &Path,
+        env: &[(&str, &str)],
+        steps: &[(&str, &Path)],
+        links: &[(OsString, PathBuf)],
+    ) -> Cage {
         let exe = std::env::current_exe().unwrap();
         let mut probe: Vec<OsString> = vec![PROBE.into()];
         for (step, path) in steps {
@@ -689,7 +780,8 @@ impl Scene {
         let mut cli = vec![exe.clone().into_os_string()];
         cli.extend(stand_in_args(probe));
         let config =
-            config_layout(&self.cfg, &self.places.config(), &self.places.claude_json()).unwrap();
+            config_layout(&self.cfg, &self.places.config(), &self.places.claude_json(), links)
+                .unwrap();
         let inputs = CageInputs {
             taskman: exe.clone(),
             bwrap: bwrap.to_path_buf(),
@@ -765,15 +857,15 @@ fn host_env(scene: &Scene) -> Vec<(String, String)> {
 }
 
 /// An IDE that starts while a session runs leaves its lock file, with the token to its server on
-/// the host, in the config folder's `ide/`: the cage never shows it, though `ide/` wasn't there
-/// when the cage started.
+/// the host, in the config folder's `ide/`: with `ide/` there at the start (an IDE's earlier, or
+/// the offer's), the cage never shows it.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_ides_lock_file_made_while_the_cage_runs_isnt_in_it() {
     let Some(host) = crate::jail::require() else { return };
     let scene = Scene::new();
     let ide = scene.cfg.join("ide");
-    let _ = std::fs::remove_dir_all(&ide);
+    assert!(ide.is_dir());
     let (ready, go) = (scene.clone.join("ready"), scene.clone.join("go"));
     let steps: [(&str, &Path); 3] = [("write", &ready), ("wait", &go), ("ls", &ide)];
     let env = host_env(&scene);
@@ -793,14 +885,52 @@ fn an_ides_lock_file_made_while_the_cage_runs_isnt_in_it() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(ready.exists(), "the cage didn't start");
-    // The host's IDE, meanwhile, making the folder as it would.
-    std::fs::create_dir_all(&ide).unwrap();
+    // The host's IDE, meanwhile.
     std::fs::write(ide.join("40123.lock"), r#"{"authToken":"secret"}"#).unwrap();
     std::fs::write(&go, "").unwrap();
     let o = child.wait_with_output().unwrap();
     let text = String::from_utf8_lossy(&o.stdout);
     let shown = format!("PROBE ls {} \n", ide.display());
     assert!(text.contains(&shown), "{text}\n{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// A link of the user's in the config folder, recorded as theirs, shows what it leads to in the
+/// cage. An entry a session makes a link after the preflight looked (to the home's `.ssh`, here)
+/// refuses the start: `sandbox-exec` opens each entry without following a link, and nothing runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_config_entry_shown_is_the_one_checked() {
+    let Some(host) = crate::jail::require() else { return };
+    let scene = Scene::new();
+    let env = host_env(&scene);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let md = scene.cfg.join("CLAUDE.md");
+    write(&scene.home.join("dotfiles/CLAUDE.md"), "the user's dotfile");
+    std::fs::remove_file(&md).unwrap();
+    std::os::unix::fs::symlink("../dotfiles/CLAUDE.md", &md).unwrap();
+    let mine = [(OsString::from("CLAUDE.md"), PathBuf::from("../dotfiles/CLAUDE.md"))];
+    let cage = scene.cage_with(&host.programs.bwrap, &env, &[("read", &md)], &mine);
+    let found = run(&cage);
+    assert_eq!(said(&found, "read", &md), r#"Ok("the user's dotfile")"#);
+
+    // Checked as a file, then made a link before the start, with the folder it leads to in the
+    // cage (the clone's home's) made by the last session, so bubblewrap could make the file.
+    std::fs::create_dir_all(scene.places.home().join(".ssh")).unwrap();
+    std::fs::remove_file(&md).unwrap();
+    write(&md, "be brief");
+    let cage = scene.cage(&host.programs.bwrap, &env, &[("read", &md)]);
+    std::fs::remove_file(&md).unwrap();
+    std::os::unix::fs::symlink("../.ssh/id_ed25519", &md).unwrap();
+    let o = std::process::Command::new(&cage.program)
+        .args(stand_in_args(cage.args.iter().cloned()))
+        .env_clear()
+        .envs(cage.env.iter().cloned())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(!o.status.success() && err.contains("became a link"), "{}\n{err}", o.status);
+    assert!(!out.contains("PROBE") && !out.contains("a key"), "{out}");
 }
 
 /// From inside, the cage holds only what S2 permits: no checkout, no other clone, no private file

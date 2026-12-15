@@ -299,6 +299,20 @@ impl App {
                 }
             }
         }
+        self.fetch_wanted_now();
+    }
+
+    /// Fetches each clone a turn's end wanted fetched that can be now: its fetch answered, it's
+    /// recovered, it's ready. Only a clone's reply changes those, so after each. A record whose
+    /// ticket is gone is wanted no more.
+    fn fetch_wanted_now(&mut self) {
+        let wanted: Vec<String> = self.fetch_wanted.iter().cloned().collect();
+        for id in wanted {
+            let i = self.tickets.iter().position(|tv| tv.t.clone_id.as_deref() == Some(&*id));
+            if i.is_none_or(|i| self.fetch_clone(i, false)) {
+                self.fetch_wanted.remove(&id);
+            }
+        }
     }
 
     /// The creation `n`'s ticket, while it's still creating that one.
@@ -620,10 +634,8 @@ impl App {
             Some(n) if asked || new => self.warn(super::poll::fetch_toast(&name, &n)),
             Some(_) => {}
         }
-        // A turn that ended meanwhile: its commits may be past what this fetch saw.
-        if self.fetch_wanted.remove(id) && !self.fetch_clone(i, false) {
-            self.fetch_wanted.insert(id.to_string());
-        }
+        // A turn that ended meanwhile, its commits maybe past what this fetch saw, is fetched
+        // once this reply is handled (`fetch_wanted_now`).
     }
 
     /// Looks at `record`'s folder on a worker, within a time limit, for recovery (`seen`): at

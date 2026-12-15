@@ -102,9 +102,6 @@ const SYSTEM_PATH: &str = "/usr/bin:/bin";
 /// The host's proxies, passed on when they hold no credentials.
 const PROXIES: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"];
 
-/// The config folder's entry where IDEs leave their lock files, which a cage never shows.
-const IDE: &str = "ide";
-
 /// A mount of the cage's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mount {
@@ -120,48 +117,94 @@ pub enum Mount {
 /// read-write, then over each entry
 /// - `.credentials.json`: nothing, so it's live;
 /// - `.claude.json`: the seeded copy at `seeded_claude_json`;
-/// - one of `READ_ONLY`: itself, read-only;
+/// - one of `READ_ONLY`: itself, read-only, by a descriptor `sandbox-exec` opens (`pin_entries`);
 /// - one of `WRITABLE`: the clone's own copy, in `per_clone_config`;
 /// - any other folder: an empty read-only one;
 /// - any other file: `/dev/null`, read-only.
 ///
-/// A link is judged by what it leads to; one that leads nowhere gets nothing, as it holds nothing.
-/// An entry that isn't there gets nothing either. This is the one place that decides the config
-/// folder's mounts: anything made in the folder before it's called is covered like the rest.
+/// An entry that isn't there gets nothing. Nor is a link followed: any session can write the
+/// folder, so one there may be a session's, made to have a later start show some other folder of
+/// the host's. One the user had when Sandbox was turned on (`links`, each name and what it says)
+/// is taken: the mount goes where it leads in the cage, and from what it leads to on the host,
+/// which mustn't be in the folder itself. Any other link refuses the start. This is the one place
+/// that decides the config folder's mounts: anything made in the folder before it's called is
+/// covered like the rest.
 pub fn config_layout(
     cfg: &Path,
     per_clone_config: &Path,
     seeded_claude_json: &Path,
-) -> io::Result<Vec<Mount>> {
-    let mut names = std::fs::read_dir(cfg)?
+    links: &[(OsString, PathBuf)],
+) -> Result<Vec<Mount>, String> {
+    let shown = crate::untrusted::path;
+    let listed = |e: io::Error| format!("couldn't list Claude Code's folder, {}: {e}", shown(cfg));
+    let mut names = std::fs::read_dir(cfg)
+        .map_err(listed)?
         .map(|e| e.map(|e| e.file_name()))
-        .collect::<io::Result<Vec<OsString>>>()?;
+        .collect::<io::Result<Vec<OsString>>>()
+        .map_err(listed)?;
     names.sort();
     let mut out = vec![Mount::Bind { from: cfg.to_path_buf(), to: cfg.to_path_buf() }];
-    // `ide/` hidden even when it isn't there yet (bubblewrap makes it, empty, in the real folder):
-    // an IDE's lock file written there later holds the token to its server on the host.
-    if !names.iter().any(|n| n == IDE) {
-        out.push(Mount::Empty { at: cfg.join(IDE) });
-    }
     for name in names {
+        if name == CREDENTIALS {
+            continue;
+        }
         let at = cfg.join(&name);
-        let mount = match name.to_str() {
-            Some(CREDENTIALS) => continue,
-            Some(CLAUDE_JSON) => Mount::Bind { from: seeded_claude_json.to_path_buf(), to: at },
-            Some(n) if READ_ONLY.contains(&n) => Mount::ReadOnly { from: at.clone(), to: at },
-            Some(n) if WRITABLE.contains(&n) => {
-                Mount::Bind { from: per_clone_config.join(n), to: at }
+        let meta = match std::fs::symlink_metadata(&at) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("couldn't look at {}: {e}", shown(&at))),
+        };
+        // Where the mount goes in the cage, and what it shows from the host.
+        let (to, from, is_dir) = if meta.file_type().is_symlink() {
+            let said = std::fs::read_link(&at).unwrap_or_default();
+            if !links.iter().any(|(n, t)| *n == name && *t == said) {
+                return Err(format!(
+                    "{} is a link, which a sandboxed session could have made to show another of \
+                     your folders to the next one, so taskman doesn't follow it: replace it with \
+                     what it leads to, or turn Sandbox off for this project",
+                    shown(&at)
+                ));
             }
-            _ => match std::fs::metadata(&at) {
-                Ok(m) if m.is_dir() => Mount::Empty { at },
-                Ok(_) => Mount::ReadOnly { from: "/dev/null".into(), to: at },
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            },
+            // The user's, which leads nowhere now: nothing to cover.
+            let Ok(real) = std::fs::canonicalize(&at) else { continue };
+            let real_cfg = std::fs::canonicalize(cfg).unwrap_or_else(|_| cfg.to_path_buf());
+            if real.starts_with(&real_cfg) || real.starts_with(cfg) {
+                return Err(format!(
+                    "{} leads into Claude Code's folder, which sandboxed sessions can write: \
+                     replace it with what it leads to, or turn Sandbox off for this project",
+                    shown(&at)
+                ));
+            }
+            (lexical(&cfg.join(&said)), real.clone(), real.is_dir())
+        } else {
+            (at.clone(), at, meta.is_dir())
+        };
+        let mount = match name.to_str() {
+            Some(CLAUDE_JSON) => Mount::Bind { from: seeded_claude_json.to_path_buf(), to },
+            Some(n) if READ_ONLY.contains(&n) => Mount::ReadOnly { from, to },
+            Some(n) if WRITABLE.contains(&n) => Mount::Bind { from: per_clone_config.join(n), to },
+            _ if is_dir => Mount::Empty { at: to },
+            _ => Mount::ReadOnly { from: "/dev/null".into(), to },
         };
         out.push(mount);
     }
     Ok(out)
+}
+
+/// `p` with each `.` left out and each `..` taking off the part before it, as written: where a
+/// link that says `p` leads in the cage, whose folders are the host's paths.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in p.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// A clone's own folders for its cage, under `<state>/clones/<id>`.
@@ -537,8 +580,10 @@ pub fn build(inputs: &CageInputs) -> Result<Cage, String> {
     for m in &i.config {
         match m {
             Mount::Bind { from, to } => add(&["--bind".as_ref(), from.as_os_str(), to.as_os_str()]),
+            // By a descriptor `sandbox-exec` opens as it starts the cage, never following a link
+            // (`pin_entries`): the folder's writable, by other cages too, until then.
             Mount::ReadOnly { from, to } => {
-                add(&["--ro-bind".as_ref(), from.as_os_str(), to.as_os_str()]);
+                add(&[PIN.as_ref(), from.as_os_str(), to.as_os_str()]);
             }
             Mount::Empty { at } => {
                 add(&["--tmpfs".as_ref(), at.as_os_str()]);
@@ -639,6 +684,51 @@ fn environment(i: &CageInputs) -> Result<Vec<(OsString, OsString)>, String> {
     Ok(env)
 }
 
+/// bubblewrap's option that binds a descriptor read-only, which `build` gives a path in place of
+/// the descriptor for `sandbox-exec` to open (`pin_entries`).
+const PIN: &str = "--ro-bind-fd";
+
+/// `args` with each path `build` gave `--ro-bind-fd` opened, without following a link and left
+/// open across the exec, and given by its descriptor, with the descriptors to keep until then.
+/// Err when one can't be opened or is a link: a config entry made a link since the preflight
+/// looked, by a session, which would have the cage show where it leads.
+pub fn pin_entries(
+    args: &[OsString],
+) -> Result<(Vec<OsString>, Vec<std::os::fd::OwnedFd>), String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = Vec::with_capacity(args.len());
+    let mut fds = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        out.push(word.clone());
+        if word != PIN {
+            continue;
+        }
+        let Some(from) = words.next() else { break };
+        if !from.is_empty() && from.as_bytes().iter().all(u8::is_ascii_digit) {
+            out.push(from.clone());
+            continue;
+        }
+        let shown = crate::untrusted::path(Path::new(from));
+        // Not close-on-exec: bubblewrap takes it.
+        let fd = crate::jail::open_at(None, from, libc::O_PATH | libc::O_NOFOLLOW)
+            .map_err(|e| format!("couldn't open {shown}: {e}"))?;
+        let meta = std::fs::File::from(fd.try_clone().map_err(|e| e.to_string())?)
+            .metadata()
+            .map_err(|e| format!("couldn't look at {shown}: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{shown} became a link since taskman checked it, which a sandboxed session could \
+                 have made: replace it with what it leads to, and start the session again"
+            ));
+        }
+        out.push(fd.as_raw_fd().to_string().into());
+        fds.push(fd);
+    }
+    Ok((out, fds))
+}
+
 /// `taskman sandbox-exec -- PROGRAM ARGS...`: starts PROGRAM (bubblewrap) with `--seccomp FD`
 /// before ARGS, FD a pipe holding the CLI's seccomp filter (`jail::cli_filter`), and nothing else
 /// open but the standard three. It reads nothing but its arguments: the environment is passed on
@@ -668,6 +758,13 @@ pub fn exec(args: &[OsString]) -> i32 {
         .and_then(|f| crate::jail::filter_pipe(&f, false));
     let fd = match filter {
         Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("taskman: {e}");
+            return 1;
+        }
+    };
+    let (rest, _pinned) = match pin_entries(rest) {
+        Ok(pinned) => pinned,
         Err(e) => {
             eprintln!("taskman: {e}");
             return 1;

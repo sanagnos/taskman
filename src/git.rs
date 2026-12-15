@@ -376,34 +376,35 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
 /// The guard (`clone::allowed_resolved`) on `folders`, each as given and as resolved: one that
 /// can't be resolved is one git can't open either, but is compared as given all the same. One
 /// written through `..` (a submodule's git folder), which the guard takes no `..` of as written,
-/// is compared where it leads and by the part before each `..`, resolved and as written: git
-/// walks each such part, so a folder there in a clone, which its session could make a link
-/// between this check and git's, is refused. One that leads nowhere is still given, and refused.
+/// is compared where it leads, by the part before each `..`, resolved and as written, and whole as
+/// written: git walks each such part and the rest after the last, so a folder there in a clone,
+/// which its session could make a link between this check and git's, is refused. One that leads
+/// nowhere is still given, and refused.
 fn apart_resolved(folders: &[&Path]) -> io::Result<()> {
     use std::path::Component;
     let real: Vec<PathBuf> = folders.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
     let through = |p: &&Path| p.components().any(|c| c == Component::ParentDir);
     let resolves = |p: &&Path| std::fs::canonicalize(p).is_ok();
     // The part before each `..`: where git's walk has got to when it meets it, resolved, and
-    // as written with the `..`s before it taken off a folder each.
+    // as written with the `..`s before it taken off a folder each; and the whole as written so,
+    // which is where the walk goes after the last.
     let mut before: Vec<PathBuf> = Vec::new();
     for p in folders.iter().filter(|p| through(p)) {
-        let parts: Vec<Component> = p.components().collect();
-        for (i, _) in parts.iter().enumerate().filter(|(_, c)| **c == Component::ParentDir) {
-            let prefix: PathBuf = parts[..i].iter().collect();
-            before.extend(std::fs::canonicalize(&prefix));
-            let mut written = PathBuf::new();
-            for c in &parts[..i] {
-                match c {
-                    Component::ParentDir => {
-                        written.pop();
-                    }
-                    Component::CurDir => {}
-                    c => written.push(c),
+        let mut written = PathBuf::new();
+        let mut walked = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::ParentDir => {
+                    before.extend(std::fs::canonicalize(&walked));
+                    before.push(written.clone());
+                    written.pop();
                 }
+                Component::CurDir => {}
+                c => written.push(c),
             }
-            before.push(written);
+            walked.push(c);
         }
+        before.push(written);
     }
     let all: Vec<&Path> = (folders.iter().copied())
         .filter(|p| !(through(p) && resolves(p)))
@@ -958,6 +959,13 @@ mod tests {
         let twice = format!("gitdir: {}/x/../clones/c/x/../../../apart.git\n", root.display());
         std::fs::create_dir_all(root.join("x")).unwrap();
         std::fs::write(apart.join(".git"), twice).unwrap();
+        let e = run(&apart, &BRANCH, LIMIT).unwrap_err();
+        assert!(refused(&e) && e.to_string().contains("own clone"), "{e}");
+        // Out of a folder of the user's, then into the clone through a link the session made
+        // there, which leads out again: the part after the last `..` counts as written too.
+        std::os::unix::fs::symlink(&root, root.join("clones/c/sub")).unwrap();
+        let after = format!("gitdir: {}/x/../clones/c/sub/apart.git\n", root.display());
+        std::fs::write(apart.join(".git"), after).unwrap();
         let e = run(&apart, &BRANCH, LIMIT).unwrap_err();
         assert!(refused(&e) && e.to_string().contains("own clone"), "{e}");
         crate::clone::forget_guard();

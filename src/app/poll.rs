@@ -571,7 +571,9 @@ impl App {
             // (`App::limit_unit`).
             let spend_file = spend::file(&path);
             // A sandboxed session's status line notes them in its outbox, as numbers: kept in a
-            // ledger of the ticket's own, as the status line keeps its file, and merged the same.
+            // ledger of the ticket's own, as the status line keeps its file. Shown only, never
+            // merged: the session writes them, so they count towards no cap and say nothing of
+            // the login's unit (`App::sandboxed_spent`).
             if let Some(outbox) = &outbox {
                 let stamp = outbox_numbers_stamp(outbox);
                 if stamp != tv.spend_stamp {
@@ -581,10 +583,7 @@ impl App {
                             tv.outbox_spend.note(&spend::key(launch, &conversation), now, cost);
                         }
                     }
-                    self.cost_seen |= tv.outbox_spend.rose();
-                    self.spend_unsaved |= self.spend.fold(&tv.outbox_spend);
-                    // Shown only: the session writes them, so they hold no session at a limit
-                    // (`App::usage_line`).
+                    // Its limits too: they hold no session at a limit (`App::usage_line`).
                     if let (Some(id), Some(reading)) =
                         (&tv.t.clone_id, crate::outbox::limits(outbox, now))
                     {

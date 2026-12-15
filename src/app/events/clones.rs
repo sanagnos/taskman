@@ -1158,8 +1158,23 @@ fn a_sandboxed_sessions_outbox_is_its_status() {
     crate::outbox::note_cost(&outbox, conversation, 13_340).unwrap();
     stamped(&outbox, "", 3);
     app.poll_status();
-    assert_eq!(app.spend.spent(&all), 12_340);
-    assert!(app.cost_seen);
+    // Shown only, never counted: the session wrote them. No cap counts them, and they say
+    // nothing of the login's unit.
+    assert_eq!(app.spend.spent(&all), 0, "counted");
+    assert!(!app.cost_seen, "taken as a cost seen");
+    assert_eq!(app.sandboxed_spent(&all), 12_340);
+    assert_eq!(app.estimate(now), None);
+    // With a cap and the user's own sessions' costs: beside the count, marked.
+    cap(&mut app, 50.0);
+    app.open_settings(crate::app::SettingsItem::General, false);
+    let Mode::Settings(settings) = &app.mode else { panic!("no settings") };
+    let spent = settings.form.fields.iter().find(|f| f.label == "Spent so far").unwrap();
+    assert!(
+        spent.hint.contains("sandboxed sessions said $0.01 more, not counted"),
+        "{}",
+        spent.hint
+    );
+    app.on_key(key(KeyCode::Esc));
     // The limits it noted are shown, but no session is held by them: the session wrote them.
     assert_eq!(app.limits.week(crate::store::Cli::Claude, now), None, "gone by");
     let shown = app.sandboxed_limits.get(&id).map(|r| r.windows.clone());
@@ -1227,4 +1242,18 @@ fn every_change_of_the_stop_counter_fetches_once_more() {
     settle_until(&mut app, |app| app.fetching.is_empty());
     // And no third.
     assert!(app.fetch_wanted.is_empty());
+    // A turn's end while its clone is looked at, as at taskman's start: wanted, and fetched once
+    // the clone is recovered.
+    app.recovering.insert(id.clone(), None);
+    turn(&mut app, &|| std::fs::write(outbox.join("stop"), "2").unwrap());
+    assert!(app.fetch_wanted.contains(&id) && !app.fetching.contains(&id));
+    let found = crate::clone::Found::Ours { token: true, sealed: false };
+    let seen = crate::clone::Seen { at_path: found, removing: crate::clone::Found::Absent };
+    app.on_clone(Reply::Seen { record: id.clone(), seen, start: true });
+    assert!(!app.recovering.contains_key(&id), "not recovered");
+    assert!(
+        app.fetching.contains(&id) && app.fetch_wanted.is_empty(),
+        "not fetched once recovered"
+    );
+    settle_until(&mut app, |app| app.fetching.is_empty());
 }

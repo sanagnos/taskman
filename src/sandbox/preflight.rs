@@ -186,10 +186,10 @@ pub fn ready(s: &Snapshot, look: &MachineLook, mut policy: Policy) -> Result<Pol
     crate::outbox::clear_start(&c.places.outbox()).map_err(|e| {
         format!("couldn't clear {}: {e}", crate::untrusted::path(&c.places.outbox()))
     })?;
-    c.config = super::cage::config_layout(&c.cfg, &c.places.config(), &c.places.claude_json())
-        .map_err(|e| {
-            format!("couldn't list Claude Code's folder, {}: {e}", crate::untrusted::path(&c.cfg))
-        })?;
+    // No link of the user's is recorded until the offer, when Sandbox is turned on, notes them.
+    let links = [];
+    c.config =
+        super::cage::config_layout(&c.cfg, &c.places.config(), &c.places.claude_json(), &links)?;
     // The CLI where its link leads, as nothing else of the folder it's found in is shown; a script
     // (an npm install's) with its package's folder, whose files it loads.
     let cli = std::fs::canonicalize(&policy.claude).map_err(|e| {

@@ -783,6 +783,16 @@ impl App {
         poll::remove_status_files(t);
     }
 
+    /// What sandboxed sessions said they spent in `period`, which no cap counts, as they wrote
+    /// it themselves: shown beside the count, marked (`general_form`).
+    pub fn sandboxed_spent(&self, period: &spend::Period) -> u64 {
+        let mut all = spend::Ledger::default();
+        for tv in &self.tickets {
+            all.merge(&tv.outbox_spend);
+        }
+        all.since(period.start)
+    }
+
     /// The month's spend as a share of the cap the user set, at `now`: None with no cap, which
     /// is how it starts, and where the limit isn't in dollars (`limit_unit`), so a cap set on
     /// a login that reports limits shows nothing and stops nothing. For the one CLI that says
