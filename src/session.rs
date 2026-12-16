@@ -800,6 +800,14 @@ impl Reaper {
     pub fn wait(self) {
         let _ = self.0.join();
     }
+
+    /// One whose CLI is gone once `gone` hears, or its sender is dropped.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn until(gone: std::sync::mpsc::Receiver<()>) -> Reaper {
+        Reaper(std::thread::spawn(move || {
+            let _ = gone.recv();
+        }))
+    }
 }
 
 /// Stops `sessions` together and waits until each has ended, and for `reapers`, from sessions

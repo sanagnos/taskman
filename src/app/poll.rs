@@ -703,6 +703,9 @@ impl App {
                 }
                 self.import_wanted(i);
             }
+            // A closed ticket's clone, once its session's CLI is gone or its last try's wait is
+            // up.
+            self.advance_closes();
         }
         // No ticket has a clone where sessions aren't sandboxed.
         #[cfg(not(target_os = "linux"))]

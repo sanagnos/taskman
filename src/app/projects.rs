@@ -13,7 +13,7 @@ use super::{App, Field, Form, FormKind, Mode, Remote, SettingsItem};
 use crate::keychain::{self, Keychain};
 use crate::store::{self, Account, Config, Project, Provider, Tracker, WorktreePrefs};
 use crate::tracker::{self, Choice, Client};
-use crate::{gh_auth, github, local, ticket_key, untrusted, util, worktree};
+use crate::{clone, gh_auth, github, local, ticket_key, untrusted, util, worktree};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -406,6 +406,17 @@ fn note_left_out(form: &mut Form, left: &[(PathBuf, String)]) {
     }
 }
 
+/// The Sandbox row's hint, followed by what its closed tickets' clones are (`App::closed_clones`),
+/// with Sandbox on or off.
+#[cfg(target_os = "linux")]
+fn note_closed_clones(form: &mut Form, said: Option<String>) {
+    if let Some(said) = said
+        && let Some(f) = form.fields.iter_mut().find(|f| f.label == "Sandbox")
+    {
+        f.hint = format!("{} · {said}", f.hint);
+    }
+}
+
 fn sandbox_hint(on: bool) -> &'static str {
     if on {
         "each ticket's session works in a clone of its own, in taskman's sandbox and Claude Code's; \
@@ -625,6 +636,8 @@ impl App {
         worktree_hints(&mut form, &proj.repo);
         note_left_out(&mut form, self.left_out.get(&proj.repo).map_or(&[], Vec::as_slice));
         note_config_absent(&mut form, &self.config_absent(&proj.repo));
+        #[cfg(target_os = "linux")]
+        note_closed_clones(&mut form, self.closed_clones(&proj.repo));
         let signs_in = self.sign_in(&form).is_some();
         choice_rows(&mut form, signs_in);
         Box::new(form)
@@ -683,6 +696,8 @@ impl App {
             note_left_out(form, left.map_or(&[], Vec::as_slice));
             let absent = self.config_absent(&self.projects[p].repo);
             note_config_absent(form, &absent);
+            #[cfg(target_os = "linux")]
+            note_closed_clones(form, self.closed_clones(&self.projects[p].repo));
             // gh checks each account with GitHub to list them: only as focus comes to the row.
             if before != form.focus
                 && form.fields.get(form.focus).is_some_and(|f| f.label == GH_ACCOUNT)
@@ -1466,17 +1481,36 @@ impl App {
     /// resume` finds them. Nothing changes when it can't be saved, and the toast says so.
     pub(super) fn delete_project(&mut self, p: usize) {
         let repo = self.projects[p].repo.clone();
-        // A clone's record goes only through its ticket's close, which takes the clone away; with
-        // its project gone nothing would.
-        let records = self.clones.iter().filter(|r| r.owner.repo == repo).count();
-        if records > 0 {
+        let name = untrusted::line(&self.projects[p].name);
+        // Its closed tickets' clones are let go with it, their folders kept: those Kept, and those
+        // whose close keeps failing (its repository gone, say), which may never finish. A close
+        // still trying waits, as does a clone whose ticket is open: its close keeps its work.
+        let ours = |r: &&clone::Record| r.owner.repo == repo;
+        let let_go = |r: &clone::Record| match r.stage {
+            clone::Stage::Kept => true,
+            #[cfg(target_os = "linux")]
+            clone::Stage::Closing => self.close_why(&r.id).is_some(),
+            _ => false,
+        };
+        if let Some(r) =
+            self.clones.iter().filter(ours).find(|r| r.stage == clone::Stage::Closing && !let_go(r))
+        {
             return self.error(format!(
-                "Kept project {}: it has {records} sandboxed clone{}; close its tickets first, \
-                 and once they're gone, delete it",
-                untrusted::line(&self.projects[p].name),
-                if records == 1 { "" } else { "s" }
+                "Kept project {name}: {}'s clone is still closing; once it's kept, delete it",
+                r.owner.key
             ));
         }
+        let open = self.clones.iter().filter(ours).filter(|r| !let_go(r)).count();
+        if open > 0 {
+            return self.error(format!(
+                "Kept project {name}: it has {open} sandboxed clone{}; close its tickets first, \
+                 and once they're kept, delete it",
+                if open == 1 { "" } else { "s" }
+            ));
+        }
+        let clones = self.clones.clone();
+        let forgotten: Vec<clone::Record> =
+            self.clones.extract_if(.., |r| r.owner.repo == repo).collect();
         let sel = self.sel;
         let selected = self.tickets.get(self.sel).map(|tv| (tv.t.repo.clone(), tv.t.key.clone()));
         // Numbered, so a failed save can put them back in order.
@@ -1490,6 +1524,7 @@ impl App {
             .min(self.tickets.len().saturating_sub(1));
         let project = self.projects.remove(p);
         if let Err(e) = self.try_save() {
+            self.clones = clones;
             self.projects.insert(p, project);
             let mut all: Vec<_> =
                 places.into_iter().zip(self.tickets.drain(..)).chain(gone).collect();
@@ -1512,6 +1547,13 @@ impl App {
             self.save();
         }
         self.rebuild_clients();
+        #[cfg(target_os = "linux")]
+        if !forgotten.is_empty() {
+            let kept = self.let_go(forgotten);
+            return self.warn(format!("Deleted project {}; {kept}", project.name));
+        }
+        #[cfg(not(target_os = "linux"))]
+        drop(forgotten);
         self.toast(format!("Deleted project {}", project.name));
     }
 }

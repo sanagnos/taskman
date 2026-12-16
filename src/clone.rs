@@ -125,10 +125,10 @@ pub enum Stage {
     Cloning,
     /// The clone is finished: its session may start.
     Ready,
-    /// Its ticket is closing: its work is fetched and checked, and the folder removed or kept.
+    /// Its ticket closed: once its session has stopped, its work is fetched a last time, and it's
+    /// Kept. A restart goes on with it.
     Closing,
-    /// Its folder was kept, holding work that isn't in the user's repository, or a program still
-    /// using it.
+    /// Its folder is kept, closed off, for the user to look at or delete: nothing removes it.
     Kept,
     /// Its ticket closed while it was being cloned.
     Abandoned,
@@ -549,9 +549,12 @@ pub fn recover(record: &Record, owned: bool, seen: &Seen) -> Action {
             }
             match (&seen.removing, &seen.at_path) {
                 (Found::Ours { .. }, _) => Action::FinishRemoving,
-                (_, Found::Ours { token, sealed }) => Action::Kept {
-                    seal: sealable(record, *token, *sealed),
-                    why: "taskman stopped while closing it; check it again or delete it".into(),
+                // The close goes on: its final import runs again, for a generation of its own.
+                (_, Found::Ours { sealed: false, .. }) => Action::Keep,
+                (_, Found::Ours { token, sealed: true }) => Action::Kept {
+                    seal: sealable(record, *token, true),
+                    why: "its folder was closed off, so nothing more could be fetched from it"
+                        .into(),
                 },
                 (_, Found::Other) => Action::Kept {
                     seal: false,
@@ -1112,12 +1115,15 @@ pub(crate) mod tests {
         // Ready: stays, or closes with no ticket.
         assert_eq!(recover(&record(Stage::Ready), true, &theirs), Action::Keep);
         assert_eq!(recover(&record(Stage::Ready), false, &theirs), Action::Close);
-        // Closing: a removal under way is finished; a folder there is kept, closed off; nothing
-        // there is kept, open.
+        // Closing: a removal under way is finished; its own folder closes on; one closed off is
+        // kept as it is; another or nothing there is kept, open.
         let closing = record(Stage::Closing);
         let removing = seen(Absent, ours(false));
         assert_eq!(recover(&closing, true, &removing), Action::FinishRemoving);
-        assert!(matches!(recover(&closing, true, &theirs), Action::Kept { seal: true, .. }));
+        assert_eq!(recover(&closing, true, &theirs), Action::Keep);
+        assert_eq!(recover(&closing, false, &theirs), Action::Keep);
+        let shut = seen(Found::Ours { token: false, sealed: true }, Absent);
+        assert!(matches!(recover(&closing, true, &shut), Action::Kept { seal: true, .. }));
         assert!(matches!(recover(&closing, true, &other), Action::Kept { seal: false, .. }));
         assert!(matches!(recover(&closing, true, &none), Action::Kept { seal: false, .. }));
         // Kept: closed off when it isn't, by identity, at its path or where a removal left it.
@@ -1142,7 +1148,7 @@ pub(crate) mod tests {
         let mut closing = kept.clone();
         closing.stage = Stage::Closing;
         let found = seen(ours(false), Found::Absent);
-        assert!(matches!(recover(&closing, true, &found), Action::Kept { seal: false, .. }));
+        assert_eq!(recover(&closing, true, &found), Action::Keep);
         assert!(matches!(recover(&closing, true, &shut), Action::Kept { seal: true, .. }));
     }
 
@@ -1230,6 +1236,12 @@ pub(crate) mod tests {
                                         assert!(owned && stage == Stage::Cloning, "{case}");
                                     }
                                     Action::Drop if looked => assert!(*at_path == Absent, "{case}"),
+                                    // A close goes on only in its own folder, open.
+                                    Action::Keep if stage == Stage::Closing => assert!(
+                                        matches!(at_path, Ours { sealed: false, .. })
+                                            && !matches!(removing, Ours { .. }),
+                                        "{case}"
+                                    ),
                                     _ => {}
                                 }
                                 let blind = *at_path == unknown

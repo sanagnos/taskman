@@ -469,7 +469,7 @@ fn closing_a_made_clone_marks_it_closing() {
 }
 
 /// At start, a made clone whose ticket is open is kept as it is; one whose ticket closed is
-/// marked Closing.
+/// marked Closing, and its close goes on to keep it.
 #[test]
 fn at_start_a_made_clone_is_kept_or_marked_closing() {
     if no_jail() {
@@ -483,6 +483,7 @@ fn at_start_a_made_clone_is_kept_or_marked_closing() {
     recover(&mut app);
     assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Closing);
     assert_eq!(saved().clones[0].stage, Stage::Closing);
+    kept(&mut app, &r.id);
 }
 
 /// At start, a clone that was being made, its folder ours: deleted with its branch, then made
@@ -550,7 +551,7 @@ fn at_start_a_clone_with_no_folder_is_made_again_or_dropped() {
 }
 
 /// At start, a clone cut short at its removal name is deleted there and its record dropped; one
-/// still at its path is kept and closed off.
+/// still at its path goes on closing: its work is fetched, and it's kept and closed off.
 #[test]
 fn at_start_a_closing_clone_is_removed_or_kept() {
     if no_jail() {
@@ -568,9 +569,11 @@ fn at_start_a_closing_clone_is_removed_or_kept() {
     let (mut app, i, _, r) = ready("web2");
     app.tickets.remove(i);
     stage(&mut app, &r.id, Stage::Closing);
+    app.save();
     recover(&mut app);
-    let kept = record(&app, &r.id).unwrap();
-    assert!(kept.stage == Stage::Kept && kept.sealed, "{kept:?}");
+    kept(&mut app, &r.id);
+    let p = crate::clone::import::published(&store::state_dir(), &r.id).expect("not fetched");
+    assert_eq!((p.g, p.state), (1, crate::clone::import::State::Fetched));
     assert_eq!(saved().clones[0].stage, Stage::Kept);
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::symlink_metadata(&r.path).unwrap().permissions().mode();
@@ -1810,4 +1813,278 @@ fn an_imports_tries_wait_longer_up_to_a_bound() {
     assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
     assert_eq!(retry_wait(RETRY_FIRST, u32::MAX), RETRY_MOST);
     assert_eq!(retry_wait(Duration::ZERO, 3), Duration::ZERO);
+}
+
+/// Waits for Closing record `id` to be kept and closed off: a bounded wait, as a close tried again
+/// at each answer would never end.
+fn kept(app: &mut App, id: &str) {
+    for _ in 0..20 {
+        if record(app, id).is_some_and(|r| r.stage == Stage::Kept && r.sealed) {
+            return;
+        }
+        settle(app);
+    }
+    panic!("not kept: {:?}", record(app, id));
+}
+
+/// The mode of the folder at `path`.
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// The commit `rev` is at in `repo`.
+fn at(repo: &Path, rev: &str) -> String {
+    let o = crate::clone::tests::isolated_git()
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", rev])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).trim().into()
+}
+
+/// Closing a ticket mid-turn: once its session's CLI is gone, and not before, its work is fetched
+/// a last time, for a generation of the close's own, then its clone is Kept, closed off, with
+/// what wasn't committed in it as it was (changed, staged and untracked files). Said with its
+/// path, and listed in its project's settings.
+#[test]
+fn a_close_mid_turn_brings_its_commits_and_keeps_its_files() {
+    use crate::clone::fetch::tests::commit_in;
+    use crate::clone::import::{self, State};
+    use crate::clone::make::tests::git;
+    let Some((mut app, i, host, repo, r, _)) = real_clone("close-mid-turn") else { return };
+    let id = r.id.clone();
+    // Mid-turn: a commit no turn's end saw, and files that aren't committed.
+    std::fs::write(r.path.join("late"), "late").unwrap();
+    git(&host, &r.path, &["add", "late"]);
+    let late = commit_in(&host, &r.path, "late");
+    std::fs::write(r.path.join("work"), "changed").unwrap();
+    std::fs::write(r.path.join("staged"), "staged").unwrap();
+    git(&host, &r.path, &["add", "staged"]);
+    std::fs::write(r.path.join("untracked"), "untracked").unwrap();
+    app.close_at(i).unwrap();
+    assert_eq!(saved().clones[0].stage, Stage::Closing);
+    // Its CLI on its way out.
+    let (gone, reaped) = std::sync::mpsc::channel::<()>();
+    let owner = (r.owner.repo.clone(), r.owner.key.clone());
+    app.keep_reaper(owner, Some(crate::session::Reaper::until(reaped)));
+    app.advance_closes();
+    assert!(app.fetching.is_empty(), "imported before its session's CLI was gone");
+    drop(gone);
+    let (_, reaper) = app.reapers.pop().unwrap();
+    reaper.wait();
+    app.advance_closes();
+    assert!(app.fetching.contains(&id), "the close imported nothing");
+    kept(&mut app, &id);
+    assert_eq!(saved().clones[0].stage, Stage::Kept);
+    let p = import::published(&store::state_dir(), &id).unwrap();
+    assert_eq!((p.g, p.state, p.commit.as_deref()), (1, State::Fetched, Some(&*late)));
+    assert_eq!(at(&repo, &r.branch), late);
+    let path = crate::untrusted::path(&r.path);
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains(&format!("kept at {path}")) && said.contains("chmod"), "{said}");
+    let listed = app.closed_clones(&r.owner.repo).unwrap_or_default();
+    assert!(listed.contains("Kept clones, closed off") && listed.contains(&path), "{listed}");
+    assert_eq!(mode_of(&r.path), 0, "not closed off");
+    mode(&r.path, 0o700);
+    let file = |name: &str| std::fs::read_to_string(r.path.join(name)).unwrap();
+    assert_eq!(
+        [file("work"), file("staged"), file("untracked")],
+        ["changed", "staged", "untracked"]
+    );
+    // Nothing more is fetched for it.
+    app.poll_status();
+    assert!(app.fetching.is_empty());
+}
+
+/// An import under way as the ticket closes publishes its own generation, fetched, and the close
+/// doesn't count it: its own, for a generation begun after, is what keeps the clone.
+#[test]
+fn a_close_counts_only_its_own_import() {
+    use crate::clone::import::{self, Ran, State};
+    let Some((mut app, i, _, _, r, work)) = real_clone("close-in-flight") else { return };
+    let id = r.id.clone();
+    turn_ends(&mut app, &r, 1);
+    assert!(app.fetching.contains(&id), "the turn's end imported nothing");
+    // Its answer, not yet applied as the ticket closes.
+    let answer = loop {
+        match next(&mut app) {
+            m @ Msg::Clone(Reply::Imported { .. }) => break m,
+            m => apply(&mut app, m),
+        }
+    };
+    let Msg::Clone(Reply::Imported { g: 1, ran: Ran::Published(p), .. }) = &answer else {
+        panic!("not the turn's import");
+    };
+    assert_eq!(p.state, State::Fetched);
+    app.close_at(i).unwrap();
+    apply(&mut app, answer);
+    assert_eq!(app.imports[&id].close.as_ref().map(|c| c.g), Some(2), "the close didn't begin");
+    assert_eq!(record(&app, &id).unwrap().stage, Stage::Closing, "counted another's import");
+    kept(&mut app, &id);
+    let p = import::published(&store::state_dir(), &id).unwrap();
+    assert_eq!((p.g, p.state, p.commit.as_deref()), (2, State::Fetched, Some(&*work)));
+}
+
+/// A close after a turn's import failed: the turn's retry goes, and the close imports for its
+/// own generation. A close whose import brings nothing stays Closing, says why, and is tried
+/// again once its wait is up, not before: for another generation when nothing came across, the
+/// same one when its lock wasn't taken.
+#[test]
+fn a_close_after_a_failed_fetch_is_tried_again() {
+    use crate::clone::import::{self, State};
+    let Some((mut app, i, host, _, r, work)) = real_clone("close-retry") else { return };
+    let id = r.id.clone();
+    crate::clone::fetch::tests::fail_lock(&host, &id);
+    turn_ends(&mut app, &r, 1);
+    imported(&mut app);
+    assert_eq!(app.imports[&id].retry.as_ref().map(|r| r.g), Some(1));
+    // The clone's branch at a commit git's check refuses: nothing comes across.
+    let branch = format!("refs/heads/{}", r.branch);
+    sh(
+        &r.path,
+        &format!(
+            "c=$(printf 'tree %s\\nauthor t <t@e> 1 +99999999\\ncommitter t <t@e> 1 +0000\\n\\nx\\n' \
+             $(git rev-parse 'HEAD^{{tree}}') | git hash-object -t commit --literally -w --stdin) \
+             && git update-ref {branch} $c"
+        ),
+    );
+    app.close_at(i).unwrap();
+    app.advance_closes();
+    assert!(app.imports[&id].retry.is_none(), "the turn's retry is still there");
+    imported(&mut app);
+    let close = app.imports[&id].close.as_ref().unwrap();
+    assert_eq!(close.g, 2);
+    let why = close.why.clone().expect("no why");
+    assert_eq!(record(&app, &id).unwrap().stage, Stage::Closing);
+    let p = import::published(&store::state_dir(), &id).unwrap();
+    assert_eq!((p.g, p.state), (2, State::None));
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("still closing") && said.ends_with("it's tried again"), "{said}");
+    let listed = app.closed_clones(&r.owner.repo).unwrap_or_default();
+    assert!(listed.contains("still closing") && listed.contains(&why), "{listed}");
+    // Not before its wait is up.
+    app.poll_status();
+    assert!(app.fetching.is_empty(), "tried again at once");
+    // Its wait up, its branch put back, and its lock failing: another generation, which brings
+    // nothing.
+    sh(&r.path, &format!("git update-ref {branch} {work}"));
+    crate::clone::fetch::tests::fail_lock(&host, &id);
+    app.imports.get_mut(&id).unwrap().close.as_mut().unwrap().next = None;
+    app.poll_status();
+    assert!(app.fetching.contains(&id), "not tried again");
+    imported(&mut app);
+    assert_eq!(app.imports[&id].close.as_ref().map(|c| c.g), Some(3));
+    assert_eq!(record(&app, &id).unwrap().stage, Stage::Closing);
+    // Then the same generation, which does.
+    app.imports.get_mut(&id).unwrap().close.as_mut().unwrap().next = None;
+    app.poll_status();
+    kept(&mut app, &id);
+    let p = import::published(&store::state_dir(), &id).unwrap();
+    assert_eq!((p.g, p.state, p.commit.as_deref()), (3, State::Fetched, Some(&*work)));
+}
+
+/// taskman stopped part-way through a close's import, at each durable step: the next start goes
+/// on with the close, for a generation above the one cut short, and the clone is kept, its work
+/// fetched once.
+#[test]
+fn a_close_cut_short_goes_on_after_a_restart() {
+    use crate::clone::fetch::tests::{DIE_AT, counter, ready};
+    use crate::clone::fetch::{FETCH_LIMIT, Step, Why, size};
+    use crate::clone::import::{self, State};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for (k, stop) in [Step::Moved, Step::Imported, Step::Published].into_iter().enumerate() {
+        let Some((host, repo, mut r, _)) = ready(&format!("close-restart-{k}")) else { return };
+        r.stage = Stage::Closing;
+        let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
+        let (before, counted) = (size(&objects).unwrap().0, counter(&host, &r));
+        let work = crate::clone::fetch::tests::commit_in(&host, &r.path, "work");
+        let saved = serde_json::json!({ "clones": [&r] });
+        std::fs::write(host.state.join("tickets.json"), saved.to_string()).unwrap();
+        let g = 1 + k as u64;
+        import::want(&host.state, &r.id, g).unwrap();
+        DIE_AT.set(Some(stop));
+        let ended =
+            catch_unwind(AssertUnwindSafe(|| import::run(&host, &r, g, Why::Closing, FETCH_LIMIT)));
+        assert!(ended.is_err() && DIE_AT.get().is_none(), "{stop:?}: not stopped");
+        // taskman again, on the same state, with no ticket for it.
+        let mut app = acme_app();
+        app.clones.push(r.clone());
+        app.save();
+        recover(&mut app);
+        kept(&mut app, &r.id);
+        let p = import::published(&host.state, &r.id).unwrap();
+        let got = (p.g, p.state, p.commit.as_deref());
+        assert_eq!(got, (g + 1, State::Fetched, Some(&*work)), "{stop:?}");
+        assert_eq!(saved_clones_stage(&r.id), Some(Stage::Kept), "{stop:?}");
+        assert_eq!(counter(&host, &r) - counted, size(&objects).unwrap().0 - before, "{stop:?}");
+        mode(&r.path, 0o700);
+    }
+}
+
+/// Record `id`'s stage as saved.
+fn saved_clones_stage(id: &str) -> Option<Stage> {
+    saved().clones.iter().find(|r| r.id == id).map(|r| r.stage)
+}
+
+/// ctrl+a F opens the folder the kept clones are in, naming them; with none kept, it says so.
+/// Deleting the project lets its kept clones go, their folders left as they are, and says where.
+#[test]
+fn a_kept_clone_is_opened_and_let_go_with_its_project() {
+    if no_jail() {
+        return;
+    }
+    let (mut app, i, _, r) = ready("web");
+    let opened = browser(&mut app);
+    prefix(&mut app, KeyCode::Char('F'));
+    assert_eq!(toast(&app), Some("No clones are kept"));
+    app.close_at(i).unwrap();
+    app.advance_closes();
+    kept(&mut app, &r.id);
+    prefix(&mut app, KeyCode::Char('F'));
+    let folder = r.path.parent().unwrap().to_string_lossy().into_owned();
+    assert_eq!(*opened.lock().unwrap(), [folder]);
+    let path = crate::untrusted::path(&r.path);
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains(&path) && said.contains("chmod"), "{said}");
+    let p = app.projects.len() - 1;
+    app.delete_project(p);
+    assert_eq!(app.projects.len(), p, "not deleted");
+    assert!(app.clones.is_empty() && saved().clones.is_empty());
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains(&format!("kept at {path}")), "{said}");
+    assert_eq!(mode_of(&r.path), 0, "not closed off");
+}
+
+/// A project whose ticket's clone is still closing isn't deleted, saying why; once its close has
+/// failed, which may never stop (its repository gone, say), the project is, and the clone is let
+/// go, closed off.
+#[test]
+fn a_project_waits_for_a_close_unless_it_fails() {
+    if no_jail() {
+        return;
+    }
+    let (mut app, i, _, r) = ready("web");
+    app.close_at(i).unwrap();
+    let p = app.projects.len() - 1;
+    app.delete_project(p);
+    assert_eq!(app.projects.len(), p + 1);
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("ENG-5's clone is still closing"), "{said}");
+    let lock = store::state_dir().join("clones").join(format!("{}.lock", r.id));
+    crate::clone::fetch::tests::LOCK_FAILS.lock().unwrap().push(lock);
+    app.advance_closes();
+    imported(&mut app);
+    assert!(app.close_why(&r.id).is_some(), "its close didn't fail");
+    app.delete_project(p);
+    assert_eq!(app.projects.len(), p, "not deleted");
+    assert!(app.clones.is_empty() && saved().clones.is_empty());
+    for _ in 0..200 {
+        if mode_of(&r.path) == 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("not closed off");
 }
