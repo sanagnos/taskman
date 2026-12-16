@@ -953,10 +953,15 @@ fn build(
 /// (moved, in use, the default), which the record goes without all the same.
 fn run_step(record: &Record, step: Step, writable: &[PathBuf]) -> Result<Option<String>, String> {
     let ends = !matches!(step, Step::Seal(_));
+    let drops = matches!(step, Step::Drop | Step::Finish | Step::Clear { then_drop: true, .. });
     let said = step_done(record, step, writable)?;
     // The record goes: what its lazy-fetch probes left, a hook killed part-way, goes with it.
     if ends && let Ok(host) = Host::here(writable) {
         clone::fetch::clear_record_probes(&host, &record.id);
+        // And once it's dropped, what its fetches counted: a clone made again keeps its count.
+        if drops {
+            clone::fetch::clear_record_counts(&host, &record.id);
+        }
     }
     Ok(said)
 }

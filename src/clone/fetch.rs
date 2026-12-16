@@ -123,7 +123,6 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
     clear_quarantines(&objects, &record.id);
     let counted = host.state.join("clones").join(format!("{}.bytes", record.id));
     let reserved = host.state.join("clones").join(format!("{}.reserved", record.id));
-    settle(&counted, &reserved, &objects)?;
     let git_dir = clone_git_dir(record)?;
     // A shallow clone's server says which of its commits have no parents here, which git takes
     // without checking what they lead to; and objects in another folder of its own `.git` aren't
@@ -144,10 +143,19 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
         return Err(format!("taskman's jail doesn't run ({missing}), so its branch isn't fetched"));
     }
     lazy_fetch_off(host, repo, &record.id, left())?;
-    let so_far = std::fs::read_to_string(&counted)
-        .ok()
-        .and_then(|t| t.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    // No git asks for an object from elsewhere from here on, `present`'s included.
+    let present = |commit: &str| commit_present(host, repo, commit, left());
+    settle(&counted, &reserved, &objects, &present)?;
+    let so_far = match std::fs::read_to_string(&counted).map(|t| t.trim().parse::<u64>()) {
+        Ok(Ok(n)) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        // Never read as none: as much as the clone holds, which its fetches can't have passed.
+        _ => {
+            let n = objects_in_clone(host, &git_dir, left())?;
+            set_count(&counted, n)?;
+            n
+        }
+    };
     if why != Why::Closing && so_far > MAX_OBJECTS {
         return Err(format!(
             "its fetches have brought {} MiB, over the {} MiB taskman fetches for a ticket; \
@@ -262,13 +270,13 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
         }
         whole(host, repo, &commit, &incoming, &objects, left())?;
         let moves = moves(&incoming);
-        let added = reserve(&reserved, &incoming, &objects, &moves, so_far)?;
+        let added = reserve(&reserved, &incoming, &objects, &moves, so_far, &commit)?;
         let total = so_far.saturating_add(added);
         #[cfg(test)]
         tests::dies_at(Step::Reserved);
         if let Err(e) = move_in(&incoming, &objects, &moves) {
             // Some may be in: counted if any is, or the next fetch does it.
-            let _ = settle(&counted, &reserved, &objects);
+            let _ = settle(&counted, &reserved, &objects, &present);
             return Err(e);
         }
         #[cfg(test)]
@@ -312,45 +320,65 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
 const RESERVED_FILES: usize = 64;
 
 /// What a fetch is about to move in, written durably before it does: the bytes of the files it
-/// adds (not those already there, which it leaves), the files as named under the objects folder,
-/// and the counter's total once they're in. The record's lock
-/// is held from before it's written to after it's gone, and its next holder settles one a fetch
-/// stopped part-way left before anything else (`settle`), so wherever a fetch is stopped, the
-/// counter comes to match what it put in the repository (design.md's S5).
+/// adds (not those already there, which it leaves), the commit they bring, each file as named
+/// under the objects folder with its size, and the counter's total once they're in. The record's
+/// lock is held from before it's written to after it's gone, and its next holder settles one a
+/// fetch stopped part-way left before anything else (`settle`), so wherever a fetch is stopped,
+/// the counter comes to match what it put in the repository (design.md's S5).
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct Reservation {
     bytes: u64,
     total: u64,
-    files: Option<Vec<String>>,
+    commit: String,
+    files: Option<Vec<(String, u64)>>,
 }
 
-/// Writes the reservation for the files of `moves` not yet among `objects`, the counter now at
-/// `so_far`, and says how many bytes they take: none, and nothing's written.
+/// Writes the reservation for the files of `moves` not yet among `objects`, which bring `commit`,
+/// the counter now at `so_far`, and says how many bytes they take: none, and nothing's written.
+/// A file whose size can't be read refuses it: it's never counted as none.
 fn reserve(
     reserved: &Path,
     incoming: &Path,
     objects: &Path,
     moves: &[PathBuf],
     so_far: u64,
+    commit: &str,
 ) -> Result<u64, String> {
     let (mut files, mut bytes) = (Vec::new(), 0u64);
     for name in moves {
         if std::fs::symlink_metadata(objects.join(name)).is_ok() {
             continue;
         }
-        let size = std::fs::symlink_metadata(incoming.join(name)).map_or(0, |m| m.len());
+        let size = std::fs::symlink_metadata(incoming.join(name))
+            .map_err(|e| format!("couldn't measure what the fetch brought: {e}"))?
+            .len();
         bytes = bytes.saturating_add(size);
-        files.push(name.to_string_lossy().into_owned());
+        files.push((name.to_string_lossy().into_owned(), size));
     }
     if bytes == 0 {
         return Ok(0);
     }
     let files = (files.len() <= RESERVED_FILES).then_some(files);
     let total = so_far.saturating_add(bytes);
-    let text = serde_json::to_vec(&Reservation { bytes, total, files }).map_err(|e| e.to_string());
+    let r = Reservation { bytes, total, commit: commit.to_string(), files };
+    let text = serde_json::to_vec(&r).map_err(|e| e.to_string());
     text.and_then(|t| crate::store::write_atomic(reserved, &t).map_err(|e| e.to_string()))
         .map_err(|e| format!("couldn't reserve the fetch's bytes: {e}"))?;
     Ok(bytes)
+}
+
+/// Whether `commit` is in the user's repository at `repo`: None when that can't be told.
+fn commit_present(host: &Host, repo: &Path, commit: &str, limit: Duration) -> Option<bool> {
+    let mut cmd = user_git(host, repo).ok()?;
+    cmd.args(["cat-file", "-e", commit]);
+    limited(&mut cmd, None);
+    let o = bounded(&mut cmd, limit).ok()?;
+    // Not there: 1, and nothing said; anything else can't be told.
+    match o.status.code() {
+        Some(0) => Some(true),
+        Some(1) if o.stderr.is_empty() => Some(false),
+        _ => None,
+    }
 }
 
 /// Sets the record's byte counter, durably.
@@ -368,10 +396,18 @@ fn unreserve(reserved: &Path) -> Result<(), String> {
     }
 }
 
-/// Settles the reservation a fetch stopped part-way left, if there is one: the counter set to
-/// its total if any of its files is among `objects`, else to what it was before. Values, not
-/// additions, so settling again, after a stop part-way through this, comes to the same.
-fn settle(counted: &Path, reserved: &Path, objects: &Path) -> Result<(), String> {
+/// Settles the reservation a fetch stopped part-way left, if there is one. The counter is set to
+/// its total when its commit is in the repository, as `present` says, or that can't be told:
+/// whatever's become of its files since (the user's git may have repacked them). Else to its
+/// total less the sizes of its files not among `objects`, so a move stopped part-way counts
+/// only what got in. Values, not additions, so settling again, after a stop part-way through
+/// this, comes to the same.
+fn settle(
+    counted: &Path,
+    reserved: &Path,
+    objects: &Path,
+    present: &dyn Fn(&str) -> Option<bool>,
+) -> Result<(), String> {
     let text = match std::fs::read(reserved) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -380,11 +416,16 @@ fn settle(counted: &Path, reserved: &Path, objects: &Path) -> Result<(), String>
     let r: Reservation = serde_json::from_slice(&text).map_err(|e| {
         format!("{} isn't one taskman wrote ({e}); remove it to fetch again", reserved.display())
     })?;
-    let any_in = |files: &Vec<String>| {
-        files.iter().any(|f| std::fs::symlink_metadata(objects.join(f)).is_ok())
+    let out = |files: &Vec<(String, u64)>| -> u64 {
+        let gone =
+            files.iter().filter(|(f, _)| std::fs::symlink_metadata(objects.join(f)).is_err());
+        gone.map(|(_, size)| size).sum()
     };
-    let kept = r.files.as_ref().is_none_or(any_in);
-    set_count(counted, if kept { r.total } else { r.total.saturating_sub(r.bytes) })?;
+    let total = match (present(&r.commit), &r.files) {
+        (Some(false), Some(files)) => r.total.saturating_sub(out(files)),
+        _ => r.total,
+    };
+    set_count(counted, total)?;
     #[cfg(test)]
     tests::dies_at(Step::Settled);
     unreserve(reserved)
@@ -395,6 +436,7 @@ fn settle(counted: &Path, reserved: &Path, objects: &Path) -> Result<(), String>
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Step {
     Reserved,
+    Partly,
     Moved,
     Counted,
     Unreserved,
@@ -710,6 +752,23 @@ pub fn clear_record_probes(host: &Host, id: &str) {
     remove_probes(host, &host.state.join("clones"), |of| of == id);
 }
 
+/// Removes record `id`'s byte counter, its reservation and what a write of either cut short left
+/// (`store::write_atomic`'s `<id>.<pid>.<n>.tmp`), once the record is gone, under its lock: none
+/// if a fetch holds it.
+pub fn clear_record_counts(host: &Host, id: &str) {
+    let clones = host.state.join("clones");
+    let Some(_held) = Lock::try_take(host, id) else { return };
+    for e in std::fs::read_dir(&clones).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(id)?.strip_prefix('.')) else {
+            continue;
+        };
+        if rest == "bytes" || rest == "reserved" || rest.ends_with(".tmp") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 fn remove_probes(host: &Host, clones: &Path, of: impl Fn(&str) -> bool) {
     for e in std::fs::read_dir(clones).into_iter().flatten().flatten() {
         let name = e.file_name();
@@ -852,8 +911,8 @@ fn size(dir: &Path) -> (u64, u64) {
 }
 
 /// What a fetch brought into `incoming` moves to among the repository's objects at `objects`, in
-/// order: each pack's index last, so git never sees a pack before it's whole, and loose objects as
-/// they are. Each as named under both folders.
+/// order: each pack's index last, so git never sees a pack before it's whole (its data, then its
+/// reverse index), and loose objects as they are. Each as named under both folders.
 fn moves(incoming: &Path) -> Vec<PathBuf> {
     let mut packs: Vec<PathBuf> = std::fs::read_dir(incoming.join("pack"))
         .into_iter()
@@ -862,7 +921,10 @@ fn moves(incoming: &Path) -> Vec<PathBuf> {
         .map(|e| Path::new("pack").join(e.file_name()))
         .filter(|p| p.extension().is_some_and(|x| ["pack", "rev", "idx"].iter().any(|k| x == *k)))
         .collect();
-    packs.sort_by_key(|p| p.extension().is_some_and(|x| x == "idx"));
+    let rank = |p: &PathBuf| {
+        ["pack", "rev", "idx"].iter().position(|k| p.extension().is_some_and(|x| x == *k))
+    };
+    packs.sort_by_key(rank);
     for d in std::fs::read_dir(incoming).into_iter().flatten().flatten() {
         let name = d.file_name().to_string_lossy().to_string();
         if name.len() != 2 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -885,6 +947,8 @@ fn move_in(incoming: &Path, objects: &Path, moves: &[PathBuf]) -> Result<(), Str
         }
         put(&incoming.join(name), &to)
             .map_err(|e| format!("couldn't move the fetched objects in: {e}"))?;
+        #[cfg(test)]
+        tests::dies_at(Step::Partly);
     }
     Ok(())
 }
@@ -1126,37 +1190,54 @@ pub(crate) mod tests {
         std::fs::read_to_string(counted).map_or(0, |t| t.trim().parse().unwrap())
     }
 
-    /// S5's crash test: a fetch stopped at each durable write, as a kill would, and then one run
-    /// to its end, leave the counter matching the bytes fetches put in the repository; a stop
-    /// while the next one settles what the first left too.
+    /// A commit in `r`'s clone that brings some bytes.
+    fn noise(host: &Host, r: &Record, name: &str) -> String {
+        use std::io::Read;
+        let mut noise = vec![0u8; 64 << 10];
+        std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut noise).unwrap();
+        std::fs::write(r.path.join(name), noise).unwrap();
+        git(host, &r.path, &["add", name]);
+        commit_in(host, &r.path, name)
+    }
+
+    /// S5's crash test: a fetch stopped at each durable write, and part-way through its move, as
+    /// a kill would, and then one run to its end, leave the counter matching the bytes fetches put
+    /// in the repository; a stop while the next one settles what the first left too. Each starts
+    /// from a counter a fetch has set.
     #[test]
     fn the_counter_matches_the_disk_wherever_a_fetch_is_stopped() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         let stops = [
             vec![Step::Reserved],
+            vec![Step::Partly],
             vec![Step::Moved],
             vec![Step::Counted],
             vec![Step::Unreserved],
             vec![Step::Reserved, Step::Settled],
+            vec![Step::Partly, Step::Settled],
             vec![Step::Moved, Step::Settled],
             vec![Step::Counted, Step::Settled],
         ];
         for (i, stops) in stops.iter().enumerate() {
             let Some((host, repo, r, _)) = ready(&format!("stop-{i}")) else { return };
             let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
-            // The record's id, and so its counter, is each case's.
+            // Each case's record has the same id, and so the same counter: a new one's, then the
+            // first fetch's.
+            let _ = std::fs::remove_file(host.state.join("clones").join(format!("{}.bytes", r.id)));
+            noise(&host, &r, "first");
+            fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
             let (before, counted) = (size(&objects).0, counter(&host, &r));
-            let mut noise = vec![0u8; 64 << 10];
-            use std::io::Read;
-            std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut noise).unwrap();
-            std::fs::write(r.path.join("noise"), noise).unwrap();
-            git(&host, &r.path, &["add", "noise"]);
-            let work = commit_in(&host, &r.path, "noise");
+            assert!(counted > 0);
+            let work = noise(&host, &r, "second");
             for &stop in stops {
                 DIE_AT.set(Some(stop));
                 let ended =
                     catch_unwind(AssertUnwindSafe(|| fetch(&host, &r, Why::Asked, FETCH_LIMIT)));
-                assert!(ended.is_err(), "{stops:?}: it wasn't stopped at {stop:?}");
+                assert!(
+                    ended.is_err(),
+                    "{stops:?}: it wasn't stopped at {stop:?}: {:?}",
+                    ended.ok()
+                );
                 assert_eq!(DIE_AT.get(), None);
             }
             assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, work);
@@ -1166,6 +1247,45 @@ pub(crate) mod tests {
             assert!(brought > 60 << 10, "{stops:?}: {brought}");
             assert_eq!(counter(&host, &r) - counted, brought, "{stops:?}");
         }
+    }
+
+    /// Objects moved in, and the fetch stopped before it counted them: the user's git repacks them
+    /// meanwhile, its files gone, their objects kept. The next fetch still counts them, by the
+    /// commit they bring, and brings nothing more.
+    #[test]
+    fn objects_repacked_after_a_stop_are_still_counted() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let Some((host, repo, r, _)) = ready("repacked") else { return };
+        let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
+        let packs = || -> Vec<std::ffi::OsString> {
+            let listed = std::fs::read_dir(objects.join("pack")).unwrap().flatten();
+            listed.map(|e| e.file_name()).collect()
+        };
+        let (before, counted, had) = (size(&objects).0, counter(&host, &r), packs());
+        let work = noise(&host, &r, "work");
+        DIE_AT.set(Some(Step::Moved));
+        let ended = catch_unwind(AssertUnwindSafe(|| fetch(&host, &r, Why::Asked, FETCH_LIMIT)));
+        assert!(ended.is_err());
+        let brought = size(&objects).0 - before;
+        let moved: Vec<_> = packs().into_iter().filter(|p| !had.contains(p)).collect();
+        assert!(!moved.is_empty());
+        // As a repack leaves them: the pack's files gone, its objects loose.
+        let aside = crate::store::scratch::dir().join("aside");
+        std::fs::create_dir_all(&aside).unwrap();
+        for p in &moved {
+            std::fs::rename(objects.join("pack").join(p), aside.join(p)).unwrap();
+        }
+        let pack = moved.iter().find(|p| p.to_string_lossy().ends_with(".pack")).unwrap();
+        let unpacked = std::process::Command::new("git")
+            .arg("unpack-objects")
+            .arg("-q")
+            .current_dir(&repo)
+            .stdin(std::fs::File::open(aside.join(pack)).unwrap())
+            .status()
+            .unwrap();
+        assert!(unpacked.success());
+        assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, work);
+        assert_eq!(counter(&host, &r) - counted, brought);
     }
 
     /// A reservation counts only the files a move adds: one already there is left, as its name is
@@ -1183,48 +1303,103 @@ pub(crate) mod tests {
         std::fs::write(objects.join("pack/pack-a.pack"), "12345").unwrap();
         let reserved = dir.join("r.reserved");
         let moves = moves(&incoming);
-        assert_eq!(reserve(&reserved, &incoming, &objects, &moves, 100), Ok(5));
+        let commit = "a".repeat(40);
+        assert_eq!(reserve(&reserved, &incoming, &objects, &moves, 100, &commit), Ok(5));
         let r: Reservation = serde_json::from_slice(&std::fs::read(&reserved).unwrap()).unwrap();
         let mut files = r.files.clone().unwrap();
         files.sort();
         assert_eq!(
-            (r.bytes, r.total, files),
-            (5, 105, vec!["ab/cdef".into(), "pack/pack-a.idx".into()])
+            (r.bytes, r.total, r.commit.as_str(), files),
+            (5, 105, &*commit, vec![("ab/cdef".into(), 2), ("pack/pack-a.idx".into(), 3)])
         );
         std::fs::remove_file(&reserved).unwrap();
+        // A file it can't measure: refused, never counted as none.
+        let gone = [PathBuf::from("pack/pack-b.pack")];
+        let said = reserve(&reserved, &incoming, &objects, &gone, 100, &commit).unwrap_err();
+        assert!(said.contains("couldn't measure"), "{said}");
+        assert!(!reserved.exists());
         move_in(&incoming, &objects, &moves).unwrap();
-        assert_eq!(reserve(&reserved, &incoming, &objects, &moves, 105), Ok(0));
+        assert_eq!(reserve(&reserved, &incoming, &objects, &moves, 105, &commit), Ok(0));
         assert!(!reserved.exists());
     }
 
-    /// A reservation is kept in the counter if any of its files is in, or it names none, and
-    /// dropped if none is; one taskman didn't write stops fetches, saying what to do.
+    /// A reservation is kept in full when its commit is in, or that can't be told, whatever's
+    /// become of its files; else it counts only its files that are in, or all of them when it
+    /// names none. Settled twice, the same. One taskman didn't write stops fetches, saying what
+    /// to do.
     #[test]
-    fn a_reservation_is_settled_by_its_files() {
+    fn a_reservation_is_settled_by_its_commit_and_files() {
         let dir = crate::store::scratch::dir().join("settle");
         let objects = dir.join("objects");
         std::fs::create_dir_all(objects.join("pack")).unwrap();
         std::fs::write(objects.join("pack/pack-a.pack"), "x").unwrap();
         let (counted, reserved) = (dir.join("r.bytes"), dir.join("r.reserved"));
-        let files = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect());
-        for (names, want) in [
-            (files(&["pack/pack-b.idx", "pack/pack-a.pack"]), 30),
-            (files(&["pack/pack-b.pack", "pack/pack-b.idx"]), 20),
-            (None, 30),
+        let files = |f: &[(&str, u64)]| Some(f.iter().map(|(n, s)| (n.to_string(), *s)).collect());
+        let partly = files(&[("pack/pack-a.pack", 25), ("pack/pack-a.idx", 5)]);
+        let none_in = files(&[("pack/pack-b.pack", 25), ("pack/pack-b.idx", 5)]);
+        for (present, names, want) in [
+            (Some(true), none_in.clone(), 130),
+            (None, none_in.clone(), 130),
+            (Some(false), partly, 125),
+            (Some(false), none_in, 100),
+            (Some(false), None, 130),
         ] {
-            std::fs::write(&counted, "5").unwrap();
-            let r = Reservation { bytes: 10, total: 30, files: names };
+            std::fs::write(&counted, "100").unwrap();
+            let commit = "a".repeat(40);
+            let r = Reservation { bytes: 30, total: 130, commit, files: names };
             std::fs::write(&reserved, serde_json::to_vec(&r).unwrap()).unwrap();
-            settle(&counted, &reserved, &objects).unwrap();
+            let present = |_: &str| present;
+            settle(&counted, &reserved, &objects, &present).unwrap();
             assert_eq!(std::fs::read_to_string(&counted).unwrap(), want.to_string(), "{r:?}");
             assert!(!reserved.exists());
-            settle(&counted, &reserved, &objects).unwrap();
+            settle(&counted, &reserved, &objects, &present).unwrap();
             assert_eq!(std::fs::read_to_string(&counted).unwrap(), want.to_string());
         }
         std::fs::write(&reserved, "{").unwrap();
-        let said = settle(&counted, &reserved, &objects).unwrap_err();
+        let said = settle(&counted, &reserved, &objects, &|_| Some(false)).unwrap_err();
         assert!(said.contains("remove it to fetch again"), "{said}");
     }
+
+    /// A dropped record's counter, reservation and cut-short writes go, and nothing of another
+    /// record's; not while a fetch of it holds its lock.
+    #[test]
+    fn a_dropped_records_counts_go_with_it() {
+        let Some(host) = jail::require() else { return };
+        let clones = host.state.join("clones");
+        std::fs::create_dir_all(&clones).unwrap();
+        let id = "00112233445566778899";
+        let ours = [format!("{id}.bytes"), format!("{id}.reserved"), format!("{id}.42.0.tmp")];
+        let kept = [format!("{id}.lock"), "aabbccddeeff.bytes".into(), format!("{id}0.bytes")];
+        for f in ours.iter().chain(&kept) {
+            std::fs::write(clones.join(f), "1").unwrap();
+        }
+        let held = Lock::try_take(&host, id).unwrap();
+        clear_record_counts(&host, id);
+        assert!(ours.iter().all(|f| clones.join(f).exists()), "removed under a fetch's lock");
+        drop(held);
+        clear_record_counts(&host, id);
+        assert!(ours.iter().all(|f| !clones.join(f).exists()));
+        assert!(kept.iter().all(|f| clones.join(f).exists()));
+    }
+
+    /// A counter that can't be read is never read as none: it's counted again from the clone,
+    /// which holds at least what its fetches brought.
+    #[test]
+    fn a_damaged_counter_is_counted_again() {
+        let Some((host, repo, r, _)) = ready("damaged-counter") else { return };
+        let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
+        let counted = host.state.join("clones").join(format!("{}.bytes", r.id));
+        std::fs::create_dir_all(counted.parent().unwrap()).unwrap();
+        std::fs::write(&counted, "damaged").unwrap();
+        let before = size(&objects).0;
+        noise(&host, &r, "work");
+        fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
+        let brought = size(&objects).0 - before;
+        // The clone's own history too, which a counter read as none leaves out.
+        assert!(brought > 60 << 10);
+        assert!(counter(&host, &r) > brought, "{} for {brought}", counter(&host, &r));
+    }
+
     use crate::clone::make::tests::{git, setup};
     use crate::clone::{At, Stage, folder, make};
 

@@ -1291,12 +1291,6 @@ pub(crate) mod tests {
         assert!(matches!(observe(&r).at_path, Found::Unknown(why) if why.contains("mounted")));
     }
 
-    /// A folder's identity is its inode, birth time and device: within the boot it was seen in, a
-    /// folder with the same inode and birth time on another device (a mount over the path) isn't
-    /// the record's; after a reboot, when a device can be renumbered (btrfs, device-mapper,
-    /// NFS), or for a record saved without one, the device isn't compared, and the inode, birth
-    /// time and token decide. Without a birth time, its inode, and what acts on it also needs the
-    /// token (`sealable`).
     /// `owner_of` looks at nothing on the drive with no records, and counts a record's own folder
     /// of taskman's as its clone.
     #[test]
@@ -1316,6 +1310,12 @@ pub(crate) mod tests {
         assert_eq!(owner_of(&other, std::slice::from_ref(&r)), Ok(None));
     }
 
+    /// A folder's identity is its inode, birth time and device: within the boot it was seen in, a
+    /// folder with the same inode and birth time on another device (a mount over the path) isn't
+    /// the record's; after a reboot, when a device can be renumbered (btrfs, device-mapper,
+    /// NFS), or for a record saved without one, the device isn't compared, and the inode, birth
+    /// time and token decide. Without a birth time, its inode, and what acts on it also needs the
+    /// token (`sealable`).
     #[test]
     fn an_identity_is_its_inode_birth_and_device_within_a_boot() {
         let device = Some(Device { dev: 7, boot: [1, 2] });
