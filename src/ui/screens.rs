@@ -811,6 +811,7 @@ fn close_dialog_offering_to_remove_the_worktree() {
         path: "/src/acme-ENG-52".into(),
         problems: Vec::new(),
         branch: Some("eng-52-login".into()),
+        kept_branch: None,
         head: "0123456".into(),
         ignored: Vec::new(),
     });
@@ -825,6 +826,7 @@ fn close_dialog_offering_to_delete_ignored_files() {
         path: "/src/acme-ENG-52".into(),
         problems: Vec::new(),
         branch: Some("eng-52-login".into()),
+        kept_branch: None,
         head: "0123456".into(),
         ignored: [".env", "data.db", "notes/", "uploads/"].map(String::from).to_vec(),
     });
@@ -849,6 +851,7 @@ fn close_dialog_keeping_the_worktree() {
         path: "/src/acme-ENG-52".into(),
         problems: vec!["2 uncommitted files".into(), "1 commit not pushed".into()],
         branch: None,
+        kept_branch: None,
         head: "0123456".into(),
         ignored: vec![".env".into()],
     });
