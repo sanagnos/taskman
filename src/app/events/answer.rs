@@ -516,3 +516,47 @@ fn a_key_another_project_has_is_named_with_its_project() {
     assert!(footer.contains("go to acme/ENG-52"), "{footer}");
     assert!(screen.contains(" acme/ENG-52"), "{screen}");
 }
+
+/// A key that doesn't reach the session shown, which runs in another terminal, doesn't choose it:
+/// it still gives way to one that can be answered here.
+#[test]
+fn a_key_for_a_session_elsewhere_does_not_choose_it() {
+    let (mut app, _, at_53) = two_waiting();
+    prefix(&mut app, KeyCode::Char('W'));
+    let i = index(&app, "ENG-53");
+    app.tickets[i].status.state = AgentState::Idle;
+    let i = index(&app, "ENG-52");
+    app.tickets[i].session = None;
+    app.tickets[i].away = Some(Away::Outside);
+    prefix(&mut app, KeyCode::Char('W'));
+    assert_eq!(shown(&app), Some("ENG-52"));
+    armed(&mut app);
+    app.follow_answer();
+    type_text(&mut app, "1");
+    assert_eq!(toast(&app), Some("ENG-52 isn't running here: ctrl+a Enter goes to it"));
+    assert!(!app.answer_may_copy());
+    waits(&mut app, "ENG-53", 60, None);
+    app.follow_answer();
+    assert_eq!(shown(&app), Some("ENG-53"));
+    assert_eq!(sent(&at_53), "");
+}
+
+/// Agents by the same name in two projects by the same name are told apart as their sessions'
+/// names are, by the start of each folder's hash.
+#[test]
+fn agents_in_two_projects_by_the_same_name_are_told_apart() {
+    let (mut app, _, _) = two_waiting();
+    let writer = index(&app, "notes-writer");
+    let mut other = app.tickets[writer].t.clone();
+    other.repo = "/src/notes-copy".into();
+    other.cwd = "/src/notes-copy".into();
+    let mut project = app.projects.iter().find(|p| p.name == "notes").unwrap().clone();
+    project.repo = "/src/notes-copy".into();
+    app.projects.push(project);
+    app.tickets.push(crate::app::TicketView::new(other));
+    let names = [app.answer_name(writer), app.answer_name(app.tickets.len() - 1)];
+    assert_ne!(names[0], names[1]);
+    for name in &names {
+        assert!(name.starts_with("✦ notes-") && name.ends_with("/writer"), "{name}");
+    }
+}
