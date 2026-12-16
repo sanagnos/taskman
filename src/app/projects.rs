@@ -1156,6 +1156,12 @@ impl App {
     pub(super) fn delete_project(&mut self, p: usize) {
         let repo = self.projects[p].repo.clone();
         let sel = self.sel;
+        // In Tiles, deleting the project shown, a session of it or its cards, goes out to every
+        // project rather than into another's.
+        let shown_gone =
+            self.tickets.get(sel).is_some_and(|tv| tv.t.repo == repo && self.shown(sel))
+                || (self.zoom() == Some(super::tiles::Zoom::Project)
+                    && self.tile_project() == Some(p));
         let selected = self.tickets.get(self.sel).map(|tv| (tv.t.repo.clone(), tv.t.key.clone()));
         // Numbered, so a failed save can put them back in order.
         let (gone, kept): (Vec<_>, Vec<_>) =
@@ -1184,6 +1190,9 @@ impl App {
             self.remove_files(&tv.t);
             // Its CLI may still be stopping: a quit waits for it.
             self.keep_reaper((tv.t.repo.clone(), tv.t.key.clone()), tv.take_reaper());
+        }
+        if shown_gone && self.tiled() {
+            self.deleted_shown();
         }
         if self.mark_selected() {
             self.save();

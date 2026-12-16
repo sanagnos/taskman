@@ -1,0 +1,20 @@
+---
+source: src/ui/screens.rs
+expression: "draw(&mut app, 36, 16)"
+---
+" Tiles · All projects               "
+"                                    "
+" ┌ acme Linear ENG ───────────────┐ "
+" │ ▲ 1  ⠋ 1  ● 2  ☾ 0             │ "
+" │ 2 agents · 4 tickets · 3 PRs,… │ "
+" │ ▲ needs you ENG-53             │ "
+" └────────────────────────────────┘ "
+" ┌ notes no tracker ──────────────┐ "
+" │ ▲ 1  ⠋ 0  ● 0  ☾ 0             │ "
+" │ 1 agent · 0 tickets · no open… │ "
+" │ ▲ needs you ✦ writer           │ "
+" └────────────────────────────────┘ "
+"                                    "
+"                                    "
+"                                    "
+" ←↑↓→ move · Enter zoom in      ▲ 2 "
