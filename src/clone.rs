@@ -210,8 +210,13 @@ pub fn resolved(path: &Path) -> Result<PathBuf, String> {
 /// is a clone's, for everything that would put an ordinary session or a worktree there: adding a
 /// ticket, a PR lookup's worktree, an ordinary start in the TUI or through `taskman resume`. Err
 /// when where `folder` leads can't be told, other than its not being there, which callers refuse
-/// on: it could be a clone's.
+/// on: it could be a clone's. A record's own folder of taskman's (`own_folder`: its home, outbox
+/// and caches, which its session writes too) counts as its clone. With no records, nothing on the
+/// drive is looked at.
 pub fn owner_of<'a>(folder: &Path, records: &'a [Record]) -> Result<Option<&'a Record>, String> {
+    if records.is_empty() {
+        return Ok(None);
+    }
     let written = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
     let resolved = match std::fs::canonicalize(&written) {
         Ok(real) => Some(real),
@@ -224,8 +229,15 @@ pub fn owner_of<'a>(folder: &Path, records: &'a [Record]) -> Result<Option<&'a R
         }
     };
     let forms = std::iter::once(&written).chain(&resolved);
-    let found =
-        |r: &&Record| forms.clone().any(|f| f.starts_with(&r.path) || f.starts_with(&r.real));
+    // The state folder as written and resolved, as a folder in it is either.
+    let state = crate::store::state_dir();
+    let states: Vec<PathBuf> =
+        std::iter::once(state.clone()).chain(std::fs::canonicalize(&state).ok()).collect();
+    let found = |r: &&Record| {
+        let own = states.iter().map(|s| own_folder(s, &r.id));
+        let mut theirs = [r.path.clone(), r.real.clone()].into_iter().chain(own);
+        theirs.any(|t| forms.clone().any(|f| f.starts_with(&t)))
+    };
     Ok(records.iter().find(found))
 }
 
@@ -1285,6 +1297,25 @@ pub(crate) mod tests {
     /// NFS), or for a record saved without one, the device isn't compared, and the inode, birth
     /// time and token decide. Without a birth time, its inode, and what acts on it also needs the
     /// token (`sealable`).
+    /// `owner_of` looks at nothing on the drive with no records, and counts a record's own folder
+    /// of taskman's as its clone.
+    #[test]
+    fn a_folder_is_a_clones_by_its_path_or_its_own_folder() {
+        let file = crate::store::scratch::dir().join("a-file");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let under = file.join("web-ENG-5");
+        assert_eq!(owner_of(&under, &[]), Ok(None));
+        let r = record(Stage::Ready);
+        assert!(owner_of(&under, std::slice::from_ref(&r)).is_err());
+        let own = own_folder(&crate::store::state_dir(), &r.id).join("home");
+        for f in [r.path.join("src"), own] {
+            assert_eq!(owner_of(&f, std::slice::from_ref(&r)), Ok(Some(&r)), "{f:?}");
+        }
+        let other = crate::store::state_dir().join("clones/fedcba9876543210/home");
+        assert_eq!(owner_of(&other, std::slice::from_ref(&r)), Ok(None));
+    }
+
     #[test]
     fn an_identity_is_its_inode_birth_and_device_within_a_boot() {
         let device = Some(Device { dev: 7, boot: [1, 2] });

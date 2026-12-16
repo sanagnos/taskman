@@ -265,10 +265,11 @@ impl Reporter {
         login: Option<&str>,
         ids: Vec<(u64, String)>,
         wanted: Vec<github::Wanted>,
+        clones: &[crate::clone::Record],
     ) {
         let keys: Vec<&str> = ids.iter().map(|(_, k)| k.as_str()).collect();
         let what = format!("looking up the PRs of {}", keys.join(", "));
-        let found = match self.reported(&what, || pr_lookups(repo, login, wanted)) {
+        let found = match self.reported(&what, || pr_lookups(repo, login, wanted, clones)) {
             Ok(found) => found,
             Err(e) => ids.iter().map(|_| (Err(e.clone()), None)).collect(),
         };
@@ -293,17 +294,16 @@ pub(super) type LookedUp = (Result<github::Lookup, String>, Option<(PathBuf, Str
 /// Looks up the PRs of tickets in `repo`, in order: one that `closes` each one's issue, else on
 /// its worktree's branch, else on the branch it remembers; each with the worktree git found for
 /// it. git lists the worktrees once, and gh lists the PRs of them all in one query, as the
-/// project's own GitHub account (`login`) when it names one.
+/// project's own GitHub account (`login`) when it names one. No worktree is taken in a sandboxed
+/// ticket's clone (`clones`), nor where it can't be told.
 pub(super) fn pr_lookups(
     repo: &Path,
     login: Option<&str>,
     mut wanted: Vec<github::Wanted>,
+    clones: &[crate::clone::Record],
 ) -> Vec<LookedUp> {
     let list = github::worktrees(repo).unwrap_or_default();
-    // A clone ticket's branch is its own: no worktree found for its key is taken (spec S3).
-    let worktrees: Vec<_> = (wanted.iter())
-        .map(|w| if w.own_branch { None } else { github::pick_worktree(&list, &w.key) })
-        .collect();
+    let worktrees = picked(&list, &wanted, clones);
     for (w, wt) in wanted.iter_mut().zip(&worktrees) {
         if let Some((_, b)) = wt {
             w.branch = Some(b.clone());
@@ -312,6 +312,21 @@ pub(super) fn pr_lookups(
     let caller = github::Caller::new(repo, login);
     let found = github::fetch_all(repo, &wanted, |args| caller.run(args));
     found.into_iter().zip(worktrees).collect()
+}
+
+/// The worktree of git's `list` each of `wanted` takes. A clone ticket's branch is its own: no
+/// worktree found for its key is taken (spec S3). Nor is a worktree git still lists where a clone
+/// now is, or where it can't be told, for an ordinary ticket (spec S4).
+fn picked(
+    list: &[github::Worktree],
+    wanted: &[github::Wanted],
+    clones: &[crate::clone::Record],
+) -> Vec<Option<(PathBuf, String)>> {
+    let ordinary = |path: &PathBuf| matches!(crate::clone::owner_of(path, clones), Ok(None));
+    (wanted.iter())
+        .map(|w| if w.own_branch { None } else { github::pick_worktree(list, &w.key) })
+        .map(|wt| wt.filter(|(path, _)| ordinary(path)))
+        .collect()
 }
 
 impl App {
@@ -581,8 +596,9 @@ impl App {
             }
             let report = report.clone();
             let login = self.github_login(&repo);
+            let clones = self.clones.clone();
             std::thread::spawn(store::job(move || {
-                report.send_lookups(&repo, login.as_deref(), ids, wanted);
+                report.send_lookups(&repo, login.as_deref(), ids, wanted, &clones);
             }));
         }
     }
@@ -802,6 +818,33 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::test_support::ago;
+
+    /// A PR lookup takes no worktree for a clone ticket, nor one in a clone's folder for an
+    /// ordinary ticket, which would move its folder and branch there.
+    #[test]
+    fn a_lookup_takes_no_worktree_in_a_clone() {
+        let record = crate::clone::tests::record(crate::clone::Stage::Ready);
+        let worktree = |path: &str, branch: &str| github::Worktree {
+            path: path.into(),
+            branch: Some(branch.into()),
+            locked: None,
+        };
+        let list =
+            [worktree("/work/clones/ENG-52", "eng-7-spike"), worktree("/work/eng-8", "eng-8")];
+        let wanted = |key: &str, own_branch: bool| github::Wanted {
+            key: key.into(),
+            branch: None,
+            closes: None,
+            shown: None,
+            own_branch,
+        };
+        let wanted = [wanted("ENG-7", false), wanted("ENG-8", false), wanted("ENG-8", true)];
+        let eng8 = Some(("/work/eng-8".into(), "eng-8".to_string()));
+        assert_eq!(picked(&list, &wanted, &[record]), [None, eng8.clone(), None]);
+        let ordinary = picked(&list, &wanted, &[]);
+        assert_eq!(ordinary[0], Some(("/work/clones/ENG-52".into(), "eng-7-spike".to_string())));
+        assert_eq!(ordinary[1..], [eng8, None]);
+    }
 
     #[test]
     fn refreshes_remote_data_when_due_and_keeps_the_last_good_value() {

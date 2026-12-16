@@ -240,6 +240,29 @@ fn a_clones_folder_is_never_adopted_as_a_worktree() {
     assert!(app.tickets.is_empty());
 }
 
+/// With no clones anywhere, Add adopts a worktree git lists as it always has, even one whose
+/// folder can't be resolved (its parent replaced by a file); with any clone, where it leads can't
+/// be told, so it's refused.
+#[test]
+fn a_stale_worktree_is_adopted_as_ever_with_no_clones() {
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web");
+    app.projects[p].sandboxed = false;
+    let wts = repo.with_file_name("wts");
+    let wt = wts.join("web-ENG-5");
+    sh(&repo, &format!("git worktree add -q -b eng-5 {}", wt.display()));
+    std::fs::remove_dir_all(&wts).unwrap();
+    std::fs::write(&wts, "").unwrap();
+    app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, false).unwrap();
+    assert_eq!(app.tickets[index(&app, "ENG-5")].t.cwd, wt);
+    let i = index(&app, "ENG-5");
+    app.tickets.remove(i);
+    app.clones.push(crate::clone::tests::record(Stage::Ready));
+    let refused = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, false);
+    let Err(why) = refused else { panic!("adopted a folder that may be a clone's") };
+    assert!(why.contains("couldn't tell whether"), "{why}");
+}
+
 /// An ordinary session never starts in a sandboxed ticket's clone, or a folder in it, whatever
 /// led its folder there: its pane says why.
 #[test]
