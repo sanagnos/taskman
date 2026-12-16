@@ -28,6 +28,9 @@ pub struct Answer {
     pub at: usize,
     /// Until when keys are dropped: None once they reach the session.
     pub arming: Option<Instant>,
+    /// The user picked the session shown (`prefix ↑/↓`, a click), so it stays: one that showed by
+    /// itself, running in another terminal, gives way to one that can be answered.
+    pub picked: bool,
     /// The list's row at the top of the sidebar, and the shown row last scrolled into view: the
     /// list scrolls to the shown one only when that changes, so the wheel's scroll stays.
     pub top: usize,
@@ -38,7 +41,7 @@ impl Answer {
     /// The view showing `shown`, row `at`, taking keys `arms` from now.
     fn showing(shown: Option<Id>, at: usize, arms: Duration) -> Answer {
         let arming = shown.is_some().then(|| Instant::now() + arms);
-        Answer { shown, at, arming, top: 0, scrolled_to: None }
+        Answer { shown, at, arming, picked: false, top: 0, scrolled_to: None }
     }
 }
 
@@ -121,10 +124,20 @@ impl App {
         let shown = q.shown.as_ref().and_then(|(repo, key)| self.find_ticket(repo, key));
         let mut changed = false;
         let at = shown.and_then(|i| rows.iter().position(|&r| r == i));
-        let next = match at {
-            Some(at) => (at != q.at).then(|| Answer { at, ..(**q).clone() }),
+        // Running in another terminal, shown only as none here waited: one here that starts
+        // waiting takes its place, held as any that shows by itself.
+        let here = (at.is_some() && !q.picked && shown.is_some_and(|i| !self.runs_here(i)))
+            .then(|| self.row_from(&rows, 0))
+            .flatten()
+            .filter(|&r| self.runs_here(rows[r]));
+        let next = match (at, here) {
+            (Some(_), Some(row)) => {
+                self.to_live(rows[row]);
+                Some(Answer::showing(Some(self.id_of(rows[row])), row, ASK_ARMS))
+            }
+            (Some(at), None) => (at != q.at).then(|| Answer { at, ..(**q).clone() }),
             // Gone from the list: the next one shows, or none once none waits.
-            None if q.shown.is_some() || !rows.is_empty() => {
+            (None, _) if q.shown.is_some() || !rows.is_empty() => {
                 let row = self.row_from(&rows, q.at);
                 let id = row.map(|r| self.id_of(rows[r]));
                 if let Some(r) = row {
@@ -135,7 +148,7 @@ impl App {
                     ..Answer::showing(id, row.unwrap_or(0), ASK_ARMS)
                 })
             }
-            None => None,
+            (None, _) => None,
         };
         let Mode::Answer(q) = &mut self.mode else { return };
         if let Some(next) = next {
@@ -162,7 +175,7 @@ impl App {
         let id = self.id_of(i);
         if let Mode::Answer(q) = &mut self.mode {
             let top = q.top;
-            **q = Answer { top, ..Answer::showing(Some(id), row, PICK_ARMS) };
+            **q = Answer { top, picked: true, ..Answer::showing(Some(id), row, PICK_ARMS) };
         }
         self.to_live(i);
     }

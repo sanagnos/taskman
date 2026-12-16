@@ -143,10 +143,59 @@ fn only_the_session_shown_sets_the_clipboard() {
     super::sessions::print(&app, "ENG-61", b"\x1b]52;c;dHdv\x07");
     app.take_clipboards();
     assert_eq!(decoded(&app.clipboard_out), ["one"]);
+    // Selecting it takes leaving the view first, and the warning says how.
     assert_eq!(
         toast(&app),
-        Some("ENG-61 tried to copy while in the background; select it and copy again")
+        Some(
+            "ENG-61 tried to copy behind the needs-you view; ctrl+a W leaves it, then select it \
+             and copy again"
+        )
     );
+}
+
+/// What's on screen is seen, as each tick marks it: the session shown, not the selected one
+/// hidden behind the view.
+#[test]
+fn the_session_shown_is_seen_and_the_selected_one_behind_the_view_is_not() {
+    let (mut app, _, _) = two_waiting();
+    let (shown_i, sel) = (index(&app, "ENG-52"), app.sel);
+    for i in [shown_i, sel] {
+        app.tickets[i].status.seen = false;
+        app.tickets[i].new = true;
+    }
+    app.mark_in_view_seen();
+    assert!(app.tickets[shown_i].status.seen && !app.tickets[shown_i].new);
+    assert!(!app.tickets[sel].status.seen && app.tickets[sel].new);
+    // Back out of the view, the selected one is on screen again.
+    prefix(&mut app, KeyCode::Char('W'));
+    app.mark_in_view_seen();
+    assert!(app.tickets[sel].status.seen && !app.tickets[sel].new);
+}
+
+/// A session in another terminal, shown as no other waited, gives way to one that can be answered
+/// once it starts waiting, held as any that shows by itself; one the user picked stays.
+#[test]
+fn a_session_elsewhere_gives_way_to_one_that_can_be_answered() {
+    let (mut app, _, _) = two_waiting();
+    prefix(&mut app, KeyCode::Char('W'));
+    let i = index(&app, "ENG-53");
+    app.tickets[i].status.state = AgentState::Idle;
+    let i = index(&app, "ENG-52");
+    app.tickets[i].session = None;
+    app.tickets[i].away = Some(Away::Outside);
+    prefix(&mut app, KeyCode::Char('W'));
+    assert_eq!(shown(&app), Some("ENG-52"));
+    armed(&mut app);
+    app.follow_answer();
+    waits(&mut app, "ENG-53", 60, None);
+    app.follow_answer();
+    assert_eq!(shown(&app), Some("ENG-53"));
+    assert!(arming(&app));
+    // Picked by the user, the one elsewhere stays shown.
+    prefix(&mut app, KeyCode::Up);
+    assert_eq!(shown(&app), Some("ENG-52"));
+    app.follow_answer();
+    assert_eq!(shown(&app), Some("ENG-52"));
 }
 
 /// The selected session, hidden behind the view, isn't taken for watched: a turn of its that

@@ -1658,7 +1658,10 @@ fn waiting_queue_on_a_narrow_screen() {
 }
 
 /// A permission prompt, as Claude draws one.
-const PROMPT: &str = "⏺ I'll run the tests to check the redirect fix.\n\n Bash command\n   cargo test --all-features 2>&1 | tail -n 40\n   Run the tests\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for cargo test commands in this project\n   3. No, and tell Claude what to do differently (esc)\n";
+const PROMPT: &str = "⏺ I'll run the tests to check the redirect fix.\n\n Bash command\n   \
+     cargo test --all-features 2>&1 | tail -n 40\n   Run the tests\n\n Do you want to proceed?\n \
+     ❯ 1. Yes\n   2. Yes, and don't ask again for cargo test commands in this project\n   \
+     3. No, and tell Claude what to do differently (esc)\n";
 
 /// `waiting_app` with the needs-you view open on `w` by `h`, ENG-53 shown (`prefix ↓`), its
 /// session at its prompt; the selection stays on ENG-52. `armed`: the moment it takes no keys

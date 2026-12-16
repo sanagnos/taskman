@@ -31,8 +31,9 @@ const TMUX_ENV: [&str; 8] = [
 
 impl App {
     /// Marks the session on screen (`in_view`: the selected one, or the one the needs-you view
-    /// shows) as the one whose clipboard writes are kept, and the one marked before as not, dropping the write it had waiting. Only the session in view may set the
-    /// clipboard, as in tmux and foot: a program in one the user isn't looking at could otherwise
+    /// shows) as the one whose clipboard writes are kept, and the one marked before as not,
+    /// dropping the write it had waiting. Only the session in view may set the clipboard, as in
+    /// tmux and foot: a program in one the user isn't looking at could otherwise
     /// replace what they just copied, or put there what they'd paste into a shell. Called before
     /// writes are taken and again before they're forwarded, so whatever changed the selection
     /// meanwhile (a key, a click, the find box, a ticket closed) is caught either way.
@@ -89,7 +90,18 @@ impl App {
             let tv = &mut self.tickets[i];
             tv.clipboard_warned.retain(|(w, _)| !w.same(why));
             tv.clipboard_warned.push((why, now));
-            let msg = why.toast(tv.t.display());
+            let name = tv.t.display();
+            // Behind the needs-you view, selecting it takes leaving the view first.
+            let msg = match why {
+                session::Refused::Background if matches!(self.mode, super::Mode::Answer(_)) => {
+                    let p = crate::keys::prefix();
+                    format!(
+                        "{name} tried to copy behind the needs-you view; {p} W leaves it, then \
+                         select it and copy again"
+                    )
+                }
+                _ => why.toast(name),
+            };
             self.warn(msg);
         }
     }
