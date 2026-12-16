@@ -249,6 +249,9 @@ fn choice_rows(form: &mut Form, signs_in: bool) {
             let exact = all.iter().any(|c| c.key == typed);
             let found = tracker::choosing(all, if exact { "" } else { &typed });
             shown = found.iter().map(|c| c.key.clone()).collect();
+            // A window of them, and a line saying how many more when they don't all fit.
+            list.focused_lines =
+                found.len().min(CHOICES_SHOWN) + usize::from(found.len() > CHOICES_SHOWN);
             if focused && !found.is_empty() {
                 let key_w = found.iter().map(|c| util::width(&c.key)).max().unwrap_or(0);
                 list.picks = found.len();

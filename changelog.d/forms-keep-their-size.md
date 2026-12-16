@@ -1,0 +1,1 @@
+- Settings and the Add form keep their size as Tab moves through their fields: a field whose keys take another row, or that lists choices under it while it's focused, no longer makes the dialog grow and shrink.

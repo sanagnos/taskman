@@ -1,5 +1,6 @@
 ---
 source: src/ui/screens.rs
+assertion_line: 993
 expression: "draw(&mut app, 80, 24)"
 ---
 " taskman    │  ENG-52                           /src/acme-ENG-52 eng-52-login   "
@@ -18,8 +19,8 @@ expression: "draw(&mut app, 80, 24)"
 " │                              │              its address                    │ "
 " │ HELP                         │ Account      ‹ acme · env:ACME_L…EAR_TOKEN ›│ "
 " │  Help & feedback             │              ←/→ to pick, or + new account  │ "
-" │                              │ Team         ENG                            │ "
-" │                              │ ↓ 4 more                                    │ "
+" │                              │ ↓ 5 more                                    │ "
+" │                              │                                             │ "
 " │                              │                                             │ "
 " │                              │                                             │ "
 " │                              │ ↑/↓ choose   Enter edit   ctrl+d delete     │ "

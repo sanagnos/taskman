@@ -1,5 +1,6 @@
 ---
 source: src/ui/screens.rs
+assertion_line: 1063
 expression: "crate::app::test_support::draw_cursor(&mut app, 80, 24)"
 ---
 " taskman    │  ENG-52                           /src/acme-ENG-52 eng-52-login   "
@@ -19,10 +20,10 @@ expression: "crate::app::test_support::draw_cursor(&mut app, 80, 24)"
 " │           an agent's name, e.g. oss-planner; ←/→ on Type for a ticket      │ "
 " │                                                                            │ "
 " │                                                                            │ "
+" │                                                                            │ "
 " │  Enter save   Tab next field   ctrl+u clear   Esc cancel                   │ "
 " │                                                                            │ "
 " ╰────────────────────────────────────────────────────────────────────────────╯ "
-"            │                                                                   "
 "            │                                                                   "
 "            │                                                                   "
 " ^a menu · ^a ^a next waiting · ^a ? help           ▲ 2 need you · ● 2 finished "

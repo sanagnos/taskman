@@ -1,20 +1,21 @@
 ---
 source: src/ui/screens.rs
+assertion_line: 1303
 expression: screen
 ---
 " taskman    │                                               "
 " ╭ Settings ──────────────────────────────────────────────╮ "
 " │ GENERAL                  │ New project                 │ "
 " │  General                 │ ↑ 7 more                    │ "
-" │                          │   Get a token:              │ "
-" │ PROJECTS                 │   https://id.atlassian.com/m│ "
-" │▸ + new project           │   anage-profile/security/api│ "
-" │                          │   -tokens                   │ "
-" │ ACCOUNTS                 │ Project                     │ "
-" │  + new account           │   xyz                       │ "
-" │                          │   listed once taskman can   │ "
-" │ HELP                     │   sign in; or type its key  │ "
-" │  Help & feedback         │   (ENG for ENG-12)          │ "
+" │                          │   anage-profile/security/api│ "
+" │ PROJECTS                 │   -tokens                   │ "
+" │▸ + new project           │ Project                     │ "
+" │                          │   xyz                       │ "
+" │ ACCOUNTS                 │   listed once taskman can   │ "
+" │  + new account           │   sign in; or type its key  │ "
+" │                          │   (ENG for ENG-12)          │ "
+" │ HELP                     │                             │ "
+" │  Help & feedback         │                             │ "
 " │                          │                             │ "
 " │                          │ Enter the Jira Cloud site,  │ "
 " │                          │ like your-site.atlassian.net│ "
@@ -23,4 +24,4 @@ expression: screen
 " ╰────────────────────────────────────────────────────────╯ "
 " ^a menu · ^a ^a next waiting · ^a ? help                   "
 
-cursor at row 9, column 35, on " "
+cursor at row 7, column 35, on " "
