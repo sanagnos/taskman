@@ -11,15 +11,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// A CLI that reports a conversation of its own through the real hooks, as Claude does: a
-/// SessionStart as it starts, with the id it was told to resume or a new one, and a SessionEnd on
-/// the hangup. Each is the command its settings name for that event, run through a shell with
-/// none of the variables a hook once went by: where a record goes, and which start it's of, is
-/// what the command says. The SessionEnd hook is a process of its own, as Claude's is, so it
+/// SessionStart as it starts, with the id it was told to resume or a new one, and a SessionEnd
+/// once it has ended. Each is the command its settings name for that event, run through a shell
+/// with none of the variables a hook once went by: where a record goes, and which start it's of,
+/// is what the command says. The SessionEnd hook is a process of its own, as Claude's is, so it
 /// outlives the kill that follows the hangup a moment later when taskman drops a session; it
-/// writes once the test lets it (`<KEY>.<PID>.release`), or gives up. The release names the CLI's
-/// pid, so it lets only that CLI's hook write: one for the ticket would let the next CLI's hook
-/// write too, on the hangup when taskman quits, and so after the test had removed its folder. The
-/// CLI notes its arguments, then its pid, in `dir`.
+/// writes once the test lets it (`<KEY>.<PID>.release`, written once the CLI has ended), or gives
+/// up when the test has ended and its folder is gone. The release names the CLI's pid, so it lets
+/// only that CLI's hook write: one for the ticket would let the next CLI's hook write too, on the
+/// hangup when taskman quits, and so after the test had removed its folder. The CLI notes its
+/// arguments, then its pid, in `dir`.
 fn hooked_cli(dir: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
 d='DIR'; t="$TASKMAN_TICKET"
@@ -34,19 +35,18 @@ named() {
 started=$(named SessionStart "$@"); ending=$(named SessionEnd "$@")
 unset TASKMAN_STATUS_FILE TASKMAN_SESSION_NAME TASKMAN_LAUNCH TASKMAN_CWD TASKMAN_CLI
 printf '{"hook_event_name":"SessionStart","source":"startup","session_id":"%s"}' "$sid" | sh -c "$started"
-ended() {
-  # Ignored before the fork, so the hook inherits that: the shell exits at once, and the hangup
-  # that sends to its process group would end a child that hadn't set it yet.
-  trap '' HUP
-  (
-    r="$d/$t.$$.release"
-    i=0; while [ ! -e "$r" ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i + 1)); done
-    [ -e "$r" ] || exit 0
-    printf '{"hook_event_name":"SessionEnd","reason":"other","session_id":"%s"}' "$sid" | sh -c "$ending"
-  ) &
-  exit 0
-}
-trap ended HUP
+# What writes the end waits from the start, not from a trap on the hangup: taskman kills the CLI
+# 200 ms after hanging it up, which on a busy machine came before the trap had forked anything.
+# The hangup is ignored before the fork, so it never lacks that, and the double fork leaves it
+# out of the CLI's processes, as no work the CLI left running. `$$` is the CLI's pid in it too.
+r="$d/$t.$$.release"
+trap '' HUP
+( (
+  while [ ! -e "$r" ] && [ -d "$d" ]; do sleep 0.1; done
+  [ -e "$r" ] || exit 0
+  printf '{"hook_event_name":"SessionEnd","reason":"other","session_id":"%s"}' "$sid" | sh -c "$ending"
+) & )
+trap - HUP
 echo "stub ready for $t"
 while :; do sleep 0.1; done
 "#;
