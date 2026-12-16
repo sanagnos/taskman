@@ -107,8 +107,6 @@ pub struct Fetched {
 /// and a refresh don't race. Err says why nothing came across.
 pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<Fetched, String> {
     let until = Instant::now() + limit;
-    let left = || until.saturating_duration_since(Instant::now());
-    let repo = &record.owner.repo;
     // A turn's end doesn't wait: a refresh's fetch can take minutes. Its branch comes in at a
     // later turn's end, a refresh or the close; the start's sweep takes each lock a moment too.
     let _lock = match why {
@@ -116,13 +114,49 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
             .ok_or("another fetch of its branch is running; it fetches again later")?,
         _ => Lock::take(host, &record.id, until)?,
     };
+    settle_record(host, record, until)?;
+    bring(host, record, why, until, &|| Ok(()))
+}
+
+/// Settles what a fetch of `record`'s stopped part-way left (`settle`), by `until`. The caller
+/// holds the record's lock, before it does anything else under it.
+pub(super) fn settle_record(host: &Host, record: &Record, until: Instant) -> Result<(), String> {
+    let repo = &record.owner.repo;
+    let folders = crate::git::project_folders(repo).map_err(|e| e.to_string())?;
+    let (counted, reserved) = counter_files(host, &record.id);
+    let left = || until.saturating_duration_since(Instant::now());
+    // Asked only of a reservation a stop left, so the check that no git of the repository asks
+    // for an object from elsewhere is made then; one that fails can't tell, which keeps it.
+    let present = |commit: &str| {
+        lazy_fetch_off(host, repo, &record.id, left()).ok()?;
+        commit_present(host, repo, commit, left())
+    };
+    settle(&counted, &reserved, &folders.common.join("objects"), &present)
+}
+
+/// Record `id`'s byte counter and its reservation (`Reservation`).
+fn counter_files(host: &Host, id: &str) -> (PathBuf, PathBuf) {
+    let clones = host.state.join("clones");
+    (clones.join(format!("{id}.bytes")), clones.join(format!("{id}.reserved")))
+}
+
+/// `fetch`'s work, the record's lock held and settled by the caller, by `until`: `still` is asked
+/// before each ref is changed, and Err from it stops there, saying why.
+pub(super) fn bring(
+    host: &Host,
+    record: &Record,
+    why: Why,
+    until: Instant,
+    still: &dyn Fn() -> Result<(), String>,
+) -> Result<Fetched, String> {
+    let left = || until.saturating_duration_since(Instant::now());
+    let repo = &record.owner.repo;
     let folders = crate::git::project_folders(repo).map_err(|e| e.to_string())?;
     let objects = folders.common.join("objects");
-    // What a fetch of this record's that was stopped part-way left (a hook Claude Code ended):
-    // the lock says none is running.
+    // What a fetch of this record's that was stopped part-way left: the lock says none is
+    // running.
     clear_quarantines(&objects, &record.id);
-    let counted = host.state.join("clones").join(format!("{}.bytes", record.id));
-    let reserved = host.state.join("clones").join(format!("{}.reserved", record.id));
+    let (counted, reserved) = counter_files(host, &record.id);
     let git_dir = clone_git_dir(record)?;
     // A shallow clone's server says which of its commits have no parents here, which git takes
     // without checking what they lead to; and objects in another folder of its own `.git` aren't
@@ -145,7 +179,6 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
     lazy_fetch_off(host, repo, &record.id, left())?;
     // No git asks for an object from elsewhere from here on, `present`'s included.
     let present = |commit: &str| commit_present(host, repo, commit, left());
-    settle(&counted, &reserved, &objects, &present)?;
     let so_far = match std::fs::read_to_string(&counted).map(|t| t.trim().parse::<u64>()) {
         Ok(Ok(n)) => n,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
@@ -313,8 +346,15 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
         };
         refs::change(host, repo, &[op], by)
     };
+    still()?;
     set().map_err(|e| format!("couldn't set {import}: {e}"))?;
+    #[cfg(test)]
+    tests::dies_at(Step::Imported);
+    // In, at `import`; the branch isn't moved after it.
+    still().map_err(|e| format!("{e}; its commits are at {import}"))?;
     let kept = follow(host, record, &commit, until);
+    #[cfg(test)]
+    tests::dies_at(Step::Followed);
     Ok(Fetched { commit, kept })
 }
 
@@ -453,6 +493,9 @@ pub(crate) enum Step {
     Counted,
     Unreserved,
     Settled,
+    Imported,
+    Followed,
+    Published,
 }
 
 /// Has `cmd`, git on the user's repository, write the objects it gets into `into`, a quarantine
@@ -484,10 +527,12 @@ fn quote_c(path: &Path) -> std::ffi::OsString {
 /// Holds git on the user's repository, and what it runs, to `MAX_MEMORY`, and with `most` to
 /// writing no file bigger than that many bytes (a fetch's pack): past either, it's ended. git
 /// reads objects a clone chose, a tree of tens of millions of entries say, so each git that does
-/// runs so.
+/// runs so. Each limit is the stricter of taskman's and the one taskman was given: a process may
+/// lower its hard limit but never raise it, so taskman's alone would fail under a lower one.
 fn limited(cmd: &mut std::process::Command, most: Option<u64>) {
     use std::os::unix::process::CommandExt;
-    let size = most.map(|m| (libc::RLIMIT_FSIZE, m.max(1)));
+    let size = most.map(|m| (libc::RLIMIT_FSIZE, stricter(libc::RLIMIT_FSIZE, m.max(1))));
+    let memory = (libc::RLIMIT_AS, stricter(libc::RLIMIT_AS, MAX_MEMORY));
     let file_limited = most.is_some();
     // SAFETY: the closure runs in the child between fork and exec, and calls only signal, which
     // is async-signal-safe, and setrlimit, which glibc and musl make a bare prlimit64 system call,
@@ -499,7 +544,7 @@ fn limited(cmd: &mut std::process::Command, most: Option<u64>) {
             if file_limited && libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR {
                 return Err(std::io::Error::last_os_error());
             }
-            for (what, to) in size.into_iter().chain([(libc::RLIMIT_AS, MAX_MEMORY)]) {
+            for (what, to) in size.into_iter().chain([memory]) {
                 let lim = libc::rlimit { rlim_cur: to, rlim_max: to };
                 if libc::setrlimit(what, &lim) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -509,6 +554,23 @@ fn limited(cmd: &mut std::process::Command, most: Option<u64>) {
         });
     }
 }
+
+/// The smaller of `to` and this process's hard limit on `what`, which its children inherit;
+/// `to` when it can't be read.
+fn stricter(what: Resource, to: u64) -> u64 {
+    let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes only the struct it's given.
+    if unsafe { libc::getrlimit(what, &mut now) } != 0 {
+        return to;
+    }
+    to.min(now.rlim_max)
+}
+
+/// What setrlimit and getrlimit take for a resource: an enum on glibc, an int elsewhere.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type Resource = libc::__rlimit_resource_t;
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+type Resource = libc::c_int;
 
 /// Checks that what a fetch brought into `incoming` makes `commit` whole in the user's
 /// repository: a commit, every object it leads to there. git's own check after a fetch is
@@ -764,10 +826,11 @@ pub fn clear_record_probes(host: &Host, id: &str) {
     remove_probes(host, &host.state.join("clones"), |of| of == id);
 }
 
-/// Removes record `id`'s byte counter, its reservation and what a write of either cut short left
-/// (`store::write_atomic`'s `<id>.<pid>.<n>.tmp`), once the record is gone, under its lock: none
-/// if a fetch holds it.
-pub fn clear_record_counts(host: &Host, id: &str) {
+/// Removes record `id`'s files beside its folder once the record is gone: its byte counter and
+/// reservation, its import's generation wanted, outcome and marker (`import`), and what a write of
+/// any cut short left (`store::write_atomic`'s `<id>.<pid>.<n>.tmp`). Under its lock: none if a
+/// fetch holds it.
+pub fn clear_record_files(host: &Host, id: &str) {
     let clones = host.state.join("clones");
     let Some(_held) = Lock::try_take(host, id) else { return };
     for e in std::fs::read_dir(&clones).into_iter().flatten().flatten() {
@@ -775,7 +838,8 @@ pub fn clear_record_counts(host: &Host, id: &str) {
         let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(id)?.strip_prefix('.')) else {
             continue;
         };
-        if rest == "bytes" || rest == "reserved" || rest.ends_with(".tmp") {
+        let named = ["bytes", "reserved", "wanted", "result", "importing"].contains(&rest);
+        if named || rest.ends_with(".tmp") {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -905,7 +969,7 @@ fn count(out: &[u8]) -> Option<u64> {
 
 /// Bytes in the files under `dir`, a folder taskman made, links not followed: in all, and in the
 /// largest.
-fn size(dir: &Path) -> (u64, u64) {
+pub(super) fn size(dir: &Path) -> (u64, u64) {
     let (mut total, mut largest) = (0u64, 0u64);
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
@@ -1126,7 +1190,7 @@ fn hex16(s: &str) -> bool {
 
 /// One fetch of a clone at a time, across taskman and its hooks: a file lock in taskman's state,
 /// by the record's id. Held until it's dropped.
-struct Lock {
+pub(super) struct Lock {
     file: std::fs::File,
 }
 
@@ -1154,22 +1218,32 @@ impl Lock {
             .open(dir.join(format!("{id}.lock")))
     }
 
-    fn try_lock(file: &std::fs::File) -> bool {
+    /// Whether the lock was taken: false when another holds it, Err for any other failure.
+    fn try_lock(file: &std::fs::File) -> std::io::Result<bool> {
         // SAFETY: flock on a descriptor the caller owns; it reads or writes no memory.
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EWOULDBLOCK) => Ok(false),
+            _ => Err(e),
+        }
     }
 
     /// The lock on record `id`'s fetches, if no one holds it now.
     fn try_take(host: &Host, id: &str) -> Option<Lock> {
         let file = Self::open(host, id).ok()?;
-        Self::try_lock(&file).then_some(Lock { file })
+        Self::try_lock(&file).ok()?.then_some(Lock { file })
     }
 
-    /// The lock on record `id`'s fetches, waited for until `until`.
-    fn take(host: &Host, id: &str, until: Instant) -> Result<Lock, String> {
-        let file = Self::open(host, id).map_err(|e| format!("couldn't lock its fetches: {e}"))?;
+    /// The lock on record `id`'s fetches, waited for until `until` while another holds it; any
+    /// other failure is said at once, as no wait would end it.
+    pub(super) fn take(host: &Host, id: &str, until: Instant) -> Result<Lock, String> {
+        let failed = |e: std::io::Error| format!("couldn't lock its fetches: {e}");
+        let file = Self::open(host, id).map_err(failed)?;
         loop {
-            if Self::try_lock(&file) {
+            if Self::try_lock(&file).map_err(failed)? {
                 return Ok(Lock { file });
             }
             if Instant::now() >= until {
@@ -1207,8 +1281,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn counter(host: &Host, r: &Record) -> u64 {
-        let counted = host.state.join("clones").join(format!("{}.bytes", r.id));
+    pub(crate) fn counter(host: &Host, r: &Record) -> u64 {
+        let counted = counter_files(host, &r.id).0;
         std::fs::read_to_string(counted).map_or(0, |t| t.trim().parse().unwrap())
     }
 
@@ -1245,7 +1319,7 @@ pub(crate) mod tests {
             let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
             // Each case's record has the same id, and so the same counter: a new one's, then the
             // first fetch's.
-            let _ = std::fs::remove_file(host.state.join("clones").join(format!("{}.bytes", r.id)));
+            let _ = std::fs::remove_file(counter_files(&host, &r.id).0);
             noise(&host, &r, "first");
             fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
             let (before, counted) = (size(&objects).0, counter(&host, &r));
@@ -1308,6 +1382,51 @@ pub(crate) mod tests {
         assert!(unpacked.success());
         assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, work);
         assert_eq!(counter(&host, &r) - counted, brought);
+    }
+
+    /// Under hard limits lower than taskman's own, inherited, a fetch still works: each limit set
+    /// is the stricter of the two. Run again as a child of this test, its hard limits lowered.
+    #[test]
+    fn a_fetch_works_under_a_lower_inherited_limit() {
+        const CHILD: &str = "TASKMAN_TEST_LOWER_LIMITS";
+        let name = "clone::fetch::tests::a_fetch_works_under_a_lower_inherited_limit";
+        if std::env::var_os(CHILD).is_some() {
+            let Some((host, _, r, _)) = ready("lower-limits") else {
+                println!("no jail");
+                return;
+            };
+            let commit = commit_in(&host, &r.path, "small");
+            assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, commit);
+            println!("fetched under the lower limits");
+            return;
+        }
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", name, "--nocapture", "--test-threads", "1"]).env(CHILD, "1");
+        // SAFETY: setrlimit is a bare system call, safe between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                for (what, to) in [(libc::RLIMIT_AS, 3 << 30), (libc::RLIMIT_FSIZE, 900 << 10)] {
+                    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                    libc::getrlimit(what, &mut lim);
+                    let to = lim.rlim_max.min(to);
+                    if libc::setrlimit(what, &libc::rlimit { rlim_cur: to, rlim_max: to }) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout);
+        if printed.contains("no jail") {
+            return;
+        }
+        assert!(
+            out.status.success() && printed.contains("fetched under the lower limits"),
+            "{printed}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// A reservation counts only the files a move adds: one already there is left, as its name is
@@ -1382,25 +1501,27 @@ pub(crate) mod tests {
         assert!(said.contains("remove it to fetch again"), "{said}");
     }
 
-    /// A dropped record's counter, reservation and cut-short writes go, and nothing of another
-    /// record's; not while a fetch of it holds its lock.
+    /// A dropped record's files beside its folder go, and nothing of another record's; not while
+    /// a fetch of it holds its lock.
     #[test]
-    fn a_dropped_records_counts_go_with_it() {
+    fn a_dropped_records_files_go_with_it() {
         let Some(host) = jail::require() else { return };
         let clones = host.state.join("clones");
         std::fs::create_dir_all(&clones).unwrap();
         let id = "00112233445566778899";
-        let ours = [format!("{id}.bytes"), format!("{id}.reserved"), format!("{id}.42.0.tmp")];
+        let ours = ["bytes", "reserved", "wanted", "result", "importing", "42.0.tmp"]
+            .map(|end| format!("{id}.{end}"));
         let kept = [format!("{id}.lock"), "aabbccddeeff.bytes".into(), format!("{id}0.bytes")];
         for f in ours.iter().chain(&kept) {
             std::fs::write(clones.join(f), "1").unwrap();
         }
         let held = Lock::try_take(&host, id).unwrap();
-        clear_record_counts(&host, id);
+        clear_record_files(&host, id);
         assert!(ours.iter().all(|f| clones.join(f).exists()), "removed under a fetch's lock");
         drop(held);
-        clear_record_counts(&host, id);
-        assert!(ours.iter().all(|f| !clones.join(f).exists()));
+        clear_record_files(&host, id);
+        let left: Vec<_> = ours.iter().filter(|f| clones.join(f).exists()).collect();
+        assert!(left.is_empty(), "left: {left:?}");
         assert!(kept.iter().all(|f| clones.join(f).exists()));
     }
 
@@ -1452,7 +1573,7 @@ pub(crate) mod tests {
     fn a_damaged_counter_is_counted_again() {
         let Some((host, repo, r, _)) = ready("damaged-counter") else { return };
         let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
-        let counted = host.state.join("clones").join(format!("{}.bytes", r.id));
+        let counted = counter_files(&host, &r.id).0;
         std::fs::create_dir_all(counted.parent().unwrap()).unwrap();
         std::fs::write(&counted, "damaged").unwrap();
         let before = size(&objects).0;
@@ -1482,7 +1603,7 @@ pub(crate) mod tests {
     }
 
     /// A commit in `dir` with message `m`, as the session would make one.
-    fn commit_in(host: &Host, dir: &Path, m: &str) -> String {
+    pub(crate) fn commit_in(host: &Host, dir: &Path, m: &str) -> String {
         git(host, dir, &["commit", "-q", "--allow-empty", "-m", m]);
         git(host, dir, &["rev-parse", "HEAD"])
     }
@@ -1674,7 +1795,7 @@ pub(crate) mod tests {
         git(&host, &r.path, &["reflog", "expire", "--expire=now", "--all"]);
         git(&host, &r.path, &["gc", "-q", "--prune=now"]);
         let small = commit_in(&host, &r.path, "small");
-        let counted = host.state.join("clones").join(format!("{}.bytes", r.id));
+        let counted = counter_files(&host, &r.id).0;
         std::fs::create_dir_all(counted.parent().unwrap()).unwrap();
         std::fs::write(&counted, (MAX_OBJECTS + 1).to_string()).unwrap();
         let said = fetch(&host, &r, Why::Turn, FETCH_LIMIT).unwrap_err();
@@ -1807,7 +1928,7 @@ pub(crate) mod tests {
         std::fs::write(r.path.join("big"), noise).unwrap();
         git(&host, &r.path, &["add", "big"]);
         commit_in(&host, &r.path, "big");
-        let counted = host.state.join("clones").join(format!("{}.bytes", r.id));
+        let counted = counter_files(&host, &r.id).0;
         std::fs::create_dir_all(counted.parent().unwrap()).unwrap();
         std::fs::write(&counted, (MAX_OBJECTS - (100 << 10)).to_string()).unwrap();
         let why = fetch(&host, &r, Why::Turn, FETCH_LIMIT).unwrap_err();

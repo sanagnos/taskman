@@ -958,9 +958,10 @@ fn run_step(record: &Record, step: Step, writable: &[PathBuf]) -> Result<Option<
     // The record goes: what its lazy-fetch probes left, a hook killed part-way, goes with it.
     if ends && let Ok(host) = Host::here(writable) {
         clone::fetch::clear_record_probes(&host, &record.id);
-        // And once it's dropped, what its fetches counted: a clone made again keeps its count.
+        // And once it's dropped, what its fetches counted and its imports said: a clone made
+        // again keeps them.
         if drops {
-            clone::fetch::clear_record_counts(&host, &record.id);
+            clone::fetch::clear_record_files(&host, &record.id);
         }
     }
     Ok(said)

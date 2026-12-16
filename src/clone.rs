@@ -26,6 +26,8 @@ pub mod fetch;
 #[cfg(target_os = "linux")]
 pub mod folder;
 #[cfg(target_os = "linux")]
+pub mod import;
+#[cfg(target_os = "linux")]
 pub mod make;
 #[cfg(target_os = "linux")]
 pub mod refs;
