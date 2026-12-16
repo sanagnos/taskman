@@ -38,7 +38,12 @@ impl App {
     /// writes are taken and again before they're forwarded, so whatever changed the selection
     /// meanwhile (a key, a click, the find box, a ticket closed) is caught either way.
     pub(super) fn sync_clipboard_owner(&mut self) {
-        let owner = self.viewed().and_then(|tv| tv.session.as_ref()).map(Session::selected);
+        // In the needs-you view, a session its own prompt put on screen gets the clipboard only
+        // once the user has chosen it.
+        let chosen = !matches!(self.mode, super::Mode::Answer(_)) || self.answer_may_copy();
+        let owner = (self.viewed().filter(|_| chosen))
+            .and_then(|tv| tv.session.as_ref())
+            .map(Session::selected);
         let unchanged = match (&owner, &self.clipboard_owner) {
             (Some(new), Some(old)) => new.is(old),
             (new, old) => new.is_none() && old.is_none(),
@@ -87,12 +92,16 @@ impl App {
             }
         }
         if let Some((i, why)) = warning {
+            let shown = self.answer_shown() == Some(i);
             let tv = &mut self.tickets[i];
             tv.clipboard_warned.retain(|(w, _)| !w.same(why));
             tv.clipboard_warned.push((why, now));
             let name = tv.t.display();
             // Behind the needs-you view, selecting it takes leaving the view first.
             let msg = match why {
+                session::Refused::Background if shown => {
+                    format!("{name} tried to copy before you'd chosen it; copy again once you have")
+                }
                 session::Refused::Background if matches!(self.mode, super::Mode::Answer(_)) => {
                     let p = crate::keys::prefix();
                     format!(

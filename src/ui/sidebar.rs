@@ -263,10 +263,7 @@ fn draw_answer(f: &mut Frame, app: &mut App, inner: Rect) {
     let mut hits = Vec::new();
     for (n, &i) in rows.iter().enumerate().skip(top).take(fit) {
         let tv = &app.tickets[i];
-        let label = match tv.t.agent {
-            Some(_) => format!("✦ {}", tv.t.display()),
-            None => tv.t.key.clone(),
-        };
+        let label = app.answer_name(i);
         let age = tv.status.waiting_since.map_or_else(String::new, crate::util::ago);
         let room = w.saturating_sub(width(&age) + 3);
         let label = truncate(&untrusted::line(&label), room);

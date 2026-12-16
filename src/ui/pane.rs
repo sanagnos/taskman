@@ -736,8 +736,9 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         let first = match app.viewed() {
             None => None,
             Some(_) if q.arming.is_some() => Some(("keys", "held a moment")),
-            Some(tv) if app.answer_takes_keys() => {
-                to_shown = format!("go to {}", untrusted::line(tv.t.display()));
+            Some(_) if app.answer_takes_keys() => {
+                let name = app.in_view().map(|i| app.answer_name(i)).unwrap_or_default();
+                to_shown = format!("go to {}", untrusted::line(&name));
                 Some(("keys", to_shown.as_str()))
             }
             Some(_) => Some(("keys", "not sent: it isn't running here")),

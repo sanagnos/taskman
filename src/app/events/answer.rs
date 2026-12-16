@@ -139,6 +139,20 @@ fn only_the_session_shown_sets_the_clipboard() {
     let (mut app, _, _) = two_waiting();
     attach(&mut app, "ENG-61", SCREEN);
     app.sync_clipboard_owner();
+    // Put on screen by its own prompt, the session shown can't copy until the user chooses it.
+    super::sessions::print(&app, "ENG-52", b"\x1b]52;c;b25l\x07");
+    app.take_clipboards();
+    assert!(app.clipboard_out.is_empty());
+    assert_eq!(
+        toast(&app),
+        Some("ENG-52 tried to copy before you'd chosen it; copy again once you have")
+    );
+    // A key sent to it chooses it; the selected one behind the view still can't copy.
+    armed(&mut app);
+    let i = index(&app, "ENG-52");
+    app.tickets[i].status.permission = false;
+    app.on_key(key(KeyCode::Down));
+    app.sync_clipboard_owner();
     super::sessions::print(&app, "ENG-52", b"\x1b]52;c;b25l\x07");
     super::sessions::print(&app, "ENG-61", b"\x1b]52;c;dHdv\x07");
     app.take_clipboards();
@@ -421,4 +435,84 @@ fn with_nothing_waiting_the_view_says_so() {
     prefix(&mut app, KeyCode::Char('W'));
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(toast(&app), Some("Nothing needs you"));
+}
+
+/// How long the session shown takes no keys yet.
+fn held_for(app: &App) -> std::time::Duration {
+    let Mode::Answer(q) = &app.mode else { panic!("the view isn't open") };
+    q.arming.map_or(std::time::Duration::ZERO, |t| t.saturating_duration_since(Instant::now()))
+}
+
+/// Typing that goes on across a move to the next session reaches it only after a pause as long as
+/// the hold: each key dropped while held starts the hold again, so an Enter typed for the last
+/// one never approves the next one's prompt.
+#[test]
+fn typing_across_a_move_to_the_next_session_waits_for_a_pause() {
+    let (mut app, at_52, at_53) = two_waiting();
+    armed(&mut app);
+    let i = index(&app, "ENG-52");
+    app.tickets[i].status.permission = false;
+    type_text(&mut app, "use ");
+    assert_eq!(sent(&at_52), "use ");
+    // ENG-52 stops waiting while the user types; ENG-53 waits on a permission prompt.
+    app.tickets[i].status.state = AgentState::Working;
+    waits(&mut app, "ENG-53", 270, Some("rm -rf build"));
+    for c in "v2 then commit".chars() {
+        // Most of the hold has passed since the last key, but not all of it.
+        if let Mode::Answer(q) = &mut app.mode
+            && q.arming.is_some()
+        {
+            q.arming = Some(Instant::now() + std::time::Duration::from_millis(50));
+        }
+        app.on_key(key(KeyCode::Char(c)));
+        assert_eq!(shown(&app), Some("ENG-53"));
+        assert!(held_for(&app) > std::time::Duration::from_millis(1400), "{c}: not restarted");
+    }
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(sent(&at_53), "", "a key reached the next session in the middle of typing");
+    assert_eq!(app.tickets[index(&app, "ENG-53")].status.state, AgentState::Needs);
+    // A paste dropped while held starts it again too.
+    app.on_paste("y");
+    assert!(held_for(&app) > std::time::Duration::from_millis(1400));
+    // Once the keyboard has been quiet for the hold, the next key goes through.
+    armed(&mut app);
+    app.on_key(key(KeyCode::Esc));
+    assert_eq!(sent(&at_53), "\x1b");
+    assert_eq!(sent(&at_52), "use ");
+}
+
+/// While the session shown takes no keys, the wheel doesn't reach it either: a program that asked
+/// for the mouse gets nothing until the hold ends.
+#[test]
+fn the_wheel_reaches_the_session_shown_only_once_it_is_armed() {
+    let (mut app, at_52, _) = two_waiting();
+    super::sessions::print(&app, "ENG-52", b"\x1b[?1000h");
+    let area = app.areas.claude;
+    let (x, y) = (area.x + 2, area.y + 2);
+    mouse(&mut app, MouseEventKind::ScrollUp, x, y);
+    assert_eq!(sent(&at_52), "");
+    armed(&mut app);
+    app.follow_answer();
+    mouse(&mut app, MouseEventKind::ScrollUp, x, y);
+    assert!(!sent(&at_52).is_empty());
+}
+
+/// A key another project has too is named with its project, in the list and in the footer that
+/// says where keys go.
+#[test]
+fn a_key_another_project_has_is_named_with_its_project() {
+    let (mut app, _, _) = two_waiting();
+    let i = index(&app, "ENG-70");
+    app.tickets[i].t.key = "ENG-52".into();
+    app.tickets[i].t.repo = "/src/notes".into();
+    let shown_i = app.answer_shown().unwrap();
+    assert_eq!(app.answer_name(shown_i), "acme/ENG-52");
+    assert_eq!(app.answer_name(i), "notes/ENG-52");
+    assert_eq!(app.answer_name(index(&app, "ENG-53")), "ENG-53");
+    armed(&mut app);
+    app.follow_answer();
+    let screen = draw(&mut app, 120, 30);
+    let footer = screen.lines().last().unwrap_or_default();
+    assert!(footer.contains("go to acme/ENG-52"), "{footer}");
+    assert!(screen.contains(" acme/ENG-52"), "{screen}");
 }

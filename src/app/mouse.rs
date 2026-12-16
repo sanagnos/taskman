@@ -402,13 +402,25 @@ impl App {
     /// The needs-you view's mouse: a click on a session in the sidebar shows it, and the wheel
     /// scrolls the list or the session shown. No text is selected there.
     fn answer_mouse(&mut self, ev: MouseEvent) {
+        self.follow_answer();
         let pos = Position::new(ev.column, ev.row);
         let up = ev.kind == MouseEventKind::ScrollUp;
         match ev.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 if self.areas.claude.contains(pos) {
-                    if let Some(i) = self.answer_shown() {
-                        self.scroll_claude_at(i, pos, up);
+                    let held = matches!(&self.mode, Mode::Answer(q) if q.arming.is_some());
+                    let shown = self.answer_shown();
+                    let session = shown.and_then(|i| self.tickets[i].session.as_ref());
+                    match shown {
+                        // While keys are held, nothing reaches the session: a CLI that asked for
+                        // the mouse gets no wheel, though one that didn't scrolls here.
+                        Some(_) if held => {
+                            if let Some(s) = session.filter(|s| !s.wants_mouse()) {
+                                s.scroll(if up { 3 } else { -3 });
+                            }
+                        }
+                        Some(i) => self.scroll_claude_at(i, pos, up),
+                        None => {}
                     }
                 } else if self.areas.sidebar.contains(pos)
                     && let Mode::Answer(q) = &mut self.mode

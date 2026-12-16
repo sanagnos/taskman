@@ -3,10 +3,11 @@
 //! every key goes to that session and no other, so its prompt is answered there, by its CLI, with
 //! the choices it offers. The selection stays where it was, which is where `prefix W` returns to.
 //!
-//! A session that comes to be shown takes no keys for a moment (`ASK_ARMS`, or `PICK_ARMS` for
-//! one the user picked), so what was typed for the last one, or right after `prefix W`, can't land
-//! in a prompt not seen yet. Once the shown one stops waiting (answered here or in its own pane,
-//! moved on, ended or closed), the next one takes its place.
+//! A session that comes to be shown takes no keys until the keyboard has been quiet for a moment
+//! (`ASK_ARMS`, or `PICK_ARMS` for one the user picked): each key or paste dropped meanwhile starts
+//! the wait again. So what was typed for the last one, or right after `prefix W`, can't land in a
+//! prompt not seen yet, however long the typing goes on. Once the shown one stops waiting
+//! (answered here or in its own pane, moved on, ended or closed), the next one takes its place.
 
 use super::{ASK_ARMS, App, Id, Mode};
 use crate::keys;
@@ -28,9 +29,12 @@ pub struct Answer {
     pub at: usize,
     /// Until when keys are dropped: None once they reach the session.
     pub arming: Option<Instant>,
-    /// The user picked the session shown (`prefix ↑/↓`, a click), so it stays: one that showed by
-    /// itself, running in another terminal, gives way to one that can be answered.
-    pub picked: bool,
+    /// How long the keyboard must be quiet before they do: `ASK_ARMS`, or `PICK_ARMS`.
+    pub hold: Duration,
+    /// The user chose the session shown: picked it (`prefix ↑/↓`, a click) or sent it a key or a
+    /// paste. One that showed by itself may not set the clipboard (`sync_clipboard_owner`), and
+    /// one running in another terminal gives way to one that can be answered.
+    pub chosen: bool,
     /// The list's row at the top of the sidebar, and the shown row last scrolled into view: the
     /// list scrolls to the shown one only when that changes, so the wheel's scroll stays.
     pub top: usize,
@@ -41,7 +45,7 @@ impl Answer {
     /// The view showing `shown`, row `at`, taking keys `arms` from now.
     fn showing(shown: Option<Id>, at: usize, arms: Duration) -> Answer {
         let arming = shown.is_some().then(|| Instant::now() + arms);
-        Answer { shown, at, arming, picked: false, top: 0, scrolled_to: None }
+        Answer { shown, at, arming, hold: arms, chosen: false, top: 0, scrolled_to: None }
     }
 }
 
@@ -126,7 +130,7 @@ impl App {
         let at = shown.and_then(|i| rows.iter().position(|&r| r == i));
         // Running in another terminal, shown only as none here waited: one here that starts
         // waiting takes its place, held as any that shows by itself.
-        let here = (at.is_some() && !q.picked && shown.is_some_and(|i| !self.runs_here(i)))
+        let here = (at.is_some() && !q.chosen && shown.is_some_and(|i| !self.runs_here(i)))
             .then(|| self.row_from(&rows, 0))
             .flatten()
             .filter(|&r| self.runs_here(rows[r]));
@@ -175,7 +179,7 @@ impl App {
         let id = self.id_of(i);
         if let Mode::Answer(q) = &mut self.mode {
             let top = q.top;
-            **q = Answer { top, picked: true, ..Answer::showing(Some(id), row, PICK_ARMS) };
+            **q = Answer { top, chosen: true, ..Answer::showing(Some(id), row, PICK_ARMS) };
         }
         self.to_live(i);
     }
@@ -212,6 +216,9 @@ impl App {
                 KeyCode::Esc => {}
                 // `prefix a` types the prefix's own key, as in the pane.
                 KeyCode::Char('a') => {
+                    if self.keys_held() {
+                        return;
+                    }
                     if let Some(i) = self.answer_shown()
                         && self.answer_takes_keys()
                         && let Some(s) = self.tickets[i].session.as_ref()
@@ -237,12 +244,32 @@ impl App {
         self.answer_type(&key);
     }
 
+    /// Whether keys are being held, the session shown not armed yet; if so, the key or paste this
+    /// is asked for is dropped and the wait starts again, so the session takes keys only after a
+    /// pause, never in the middle of typing that began before it showed.
+    fn keys_held(&mut self) -> bool {
+        let Mode::Answer(q) = &mut self.mode else { return false };
+        if q.arming.is_none() {
+            return false;
+        }
+        q.arming = Some(Instant::now() + q.hold);
+        true
+    }
+
+    /// Notes that the user chose the session shown, by sending it something.
+    fn chose(&mut self) {
+        if let Mode::Answer(q) = &mut self.mode {
+            q.chosen = true;
+        }
+    }
+
     /// Types `key` into the session shown, once it's armed; dropped otherwise.
     fn answer_type(&mut self, key: &KeyEvent) {
         let Some(i) = self.answer_shown() else { return };
-        if matches!(&self.mode, Mode::Answer(q) if q.arming.is_some()) {
+        if self.keys_held() {
             return;
         }
+        self.chose();
         if !self.type_into(i, key) {
             let tv = &self.tickets[i];
             let name = tv.t.display().to_string();
@@ -257,10 +284,47 @@ impl App {
 
     pub(super) fn answer_paste(&mut self, text: &str) {
         self.follow_answer();
+        if self.answer_shown().is_none() || self.keys_held() {
+            return;
+        }
         if let Some(i) = self.answer_shown()
             && self.answer_takes_keys()
         {
+            self.chose();
             self.paste_into_session(i, text);
+        }
+    }
+
+    /// Whether the session shown may set the clipboard: once the user has chosen it, never one
+    /// that a prompt of its own put on screen.
+    pub(super) fn answer_may_copy(&self) -> bool {
+        matches!(&self.mode, Mode::Answer(q) if q.chosen)
+    }
+
+    /// How the view names session `i`: its key, or ✦ and an agent's name, with its project's in
+    /// front while another project has a ticket or agent by the same name (as session names are,
+    /// `store::session_name`), since the list runs across projects and says where keys go.
+    pub fn answer_name(&self, i: usize) -> String {
+        let t = &self.tickets[i].t;
+        let name = t.display();
+        let clash = self.tickets.iter().any(|o| {
+            o.t.repo != t.repo
+                && o.t.agent.is_some() == t.agent.is_some()
+                && o.t.display().eq_ignore_ascii_case(name)
+        });
+        match (&t.agent, clash) {
+            (None, false) => t.key.clone(),
+            (None, true) => crate::store::session_name(
+                t,
+                &self.projects,
+                self.tickets.iter().map(|o| &o.t),
+                &[],
+            ),
+            (Some(_), false) => format!("✦ {name}"),
+            (Some(_), true) => {
+                let project = self.project_of(t).map_or("", |p| self.projects[p].name.as_str());
+                format!("✦ {project}/{name}")
+            }
         }
     }
 }
