@@ -722,14 +722,14 @@ fn a_sandboxed_projects_ticket_from_the_inbox_gets_a_clone_only() {
     let t = &app.tickets[i].t;
     assert!(t.pending_worktree.is_some() && t.cwd == repo, "no clone asked for");
     assert!(app.tickets[i].creating, "no clone is being made");
+    // Anything else the App's threads send is set aside, not applied: applying a message drains
+    // the channel, which would take the worker's answer with it if it came meanwhile.
+    let mut aside = Vec::new();
     let (n, made) = loop {
         let msg = app.rx.recv_timeout(std::time::Duration::from_secs(30)).expect("no answer");
         match msg {
             Msg::Clone(crate::app::clones::Reply::Reserved { n, made, .. }) => break (n, made),
-            m => {
-                app.tx.send(m).unwrap();
-                app.drain_messages();
-            }
+            m => aside.push(m),
         }
     };
     assert_eq!(n, app.tickets[i].creation_id);
