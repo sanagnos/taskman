@@ -1,1 +1,0 @@
-- `ctrl+a W` opens the needs-you view: the sessions that need you in the sidebar and the one shown live in the pane, where your keys answer its prompt; `ctrl+a ↑`/`↓` shows another, and the next one shows once it's answered.
