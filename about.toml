@@ -27,3 +27,29 @@ targets = [
 # Only code that ends up in the binary: build scripts and tests don't ship with it.
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
+
+# aws-lc-rs and aws-lc-sys: cargo-about finds no licence files for most of their terms, and fills
+# those from SPDX's templates, which name no one or someone else (`<year> <owner>`, the Internet
+# Systems Consortium). Their LICENSE files hold the real notices: Amazon's in aws-lc-rs's, and all
+# of AWS-LC's in aws-lc-sys's (Amazon, Google, the OpenSSL Project, Eric Young, Stephan Mueller and
+# the rest), with fiat-crypto's MIT notice in a file of its own. The checksums pin them to these
+# versions, but a mismatch only warns: cargo-about drops the clarification, goes back to the
+# templates and still exits 0. A unit test in main.rs fails on the templates in LICENSE-THIRD-PARTY;
+# after a bump that fails it, check the files and update the checksums (sha256sum).
+[aws-lc-rs.clarify]
+license = "ISC AND (Apache-2.0 OR ISC)"
+[[aws-lc-rs.clarify.files]]
+path = "LICENSE"
+license = "ISC"
+checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"
+
+[aws-lc-sys.clarify]
+license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)"
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+license = "BSD-3-Clause AND ISC"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+[[aws-lc-sys.clarify.files]]
+path = "aws-lc/third_party/fiat/LICENSE"
+license = "MIT"
+checksum = "43e358d7b6eb109d0f51f7b3a090fd82607965767c25fadee39e922475de2061"

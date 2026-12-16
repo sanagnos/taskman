@@ -35,6 +35,7 @@ mod settings;
 mod sleep;
 mod sync;
 mod tickets;
+mod tiles;
 mod toasts;
 mod turns;
 mod wake;

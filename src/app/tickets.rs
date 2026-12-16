@@ -214,14 +214,22 @@ impl App {
         let i = self.tickets.len() - 1;
         self.projects[p].collapsed = false;
         if focus {
+            let was_shown = self.shown(self.sel);
             if let Some(prev) = self.tickets.get_mut(self.sel) {
-                prev.leave();
+                if was_shown {
+                    prev.leave();
+                } else {
+                    prev.clear_fresh();
+                }
             }
             self.sel = i;
         } else {
             self.tickets[i].new = true;
         }
         self.save();
+        if focus {
+            self.zoom_to_selected();
+        }
         i
     }
 
@@ -430,6 +438,7 @@ impl App {
         // Saved before anything that's hard to undo: until the state no longer lists it, `taskman
         // resume` finds it, so its session stays claimed while its CLI runs, and its worktree
         // stays.
+        let shown = self.shown(i);
         let tv = self.tickets.remove(i);
         let (sel, p) = (self.sel, self.projects.iter().position(|p| p.repo == tv.t.repo));
         let closed = p.map(|p| (p, self.projects[p].closed_agents.clone()));
@@ -475,6 +484,9 @@ impl App {
             self.closed_creating.insert(tv.creation_id, closed);
         }
         self.selection = None;
+        if shown {
+            self.closed_shown(p);
+        }
         if self.mark_selected() {
             self.save();
         }

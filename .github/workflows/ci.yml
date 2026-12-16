@@ -31,6 +31,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Build aws-lc-sys from its own sources, as a release does, never an AWS-LC the runner has.
+  AWS_LC_SYS_USE_SYSTEM: "0"
 
 jobs:
   test:

@@ -64,9 +64,10 @@ impl App {
     }
 
     /// Whether the find box is a picker over the screen rather than the sidebar's top row: a
-    /// folded sidebar, folded by the user or by a narrow window, has no titles to narrow.
+    /// folded sidebar, folded by the user or by a narrow window, has no titles to narrow, and the
+    /// Tiles layout has no sidebar.
     pub fn find_picker(&self) -> bool {
-        self.prefs.sidebar_collapsed || self.areas.sidebar_folded
+        self.tiled() || self.prefs.sidebar_collapsed || self.areas.sidebar_folded
     }
 
     pub(super) fn open_find(&mut self) {
