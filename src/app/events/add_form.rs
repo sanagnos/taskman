@@ -667,12 +667,10 @@ fn a_listing_of_open_issues_that_panics_says_so() {
     assert_eq!(listed(&app), [format!("Couldn't list the open issues: {BUG}")]);
 }
 
-/// A sandboxed project's ticket gets a clone of its own from the Add form and the inbox alike,
-/// whatever the project's default: the form offers nothing else, and the inbox refuses
-/// `--no-worktree` and makes a clone without it.
+/// A sandboxed project's Add form offers a clone only, whatever the project's default.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_sandboxed_projects_ticket_is_added_with_a_clone_only() {
+fn a_sandboxed_projects_add_form_offers_a_clone_only() {
     let mut app = acme_app();
     let p = app.projects.iter().position(|p| p.repo == std::path::Path::new("/src/acme")).unwrap();
     app.projects[p].sandboxed = true;
@@ -682,27 +680,58 @@ fn a_sandboxed_projects_ticket_is_added_with_a_clone_only() {
     let wt = f.field("Worktree").unwrap();
     assert_eq!((wt.choices.as_slice(), wt.value.as_str()), (&["Create".to_string()][..], "Create"));
     assert!(wt.hint.contains("sandboxed"), "{}", wt.hint);
-    app.mode = Mode::Normal;
+}
+
+/// A sandboxed project's ticket from the inbox gets a clone of its own: `--no-worktree` is
+/// refused, and without it the clone's worker reserves one. The project is a repository in the
+/// test's own folder, the only project there is, so the worker looks at nothing outside it; the
+/// test waits for its answer, and leaves the clone unmade (`events/clones.rs` makes them).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxed_projects_ticket_from_the_inbox_gets_a_clone_only() {
+    use std::os::unix::fs::PermissionsExt;
+    // No one else may change a folder on the way to a clone (`clone::safe_path`), whatever the
+    // umask the scratch folder was made with.
+    let scratch = store::scratch::dir();
+    let repo = scratch.join("src").join("plan");
+    std::fs::create_dir_all(&repo).unwrap();
+    for dir in [&scratch, &repo.parent().unwrap().to_path_buf()] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    sh(&repo, "git init -q -b main && git commit -q --allow-empty -m init");
+    let mut app = offline(Saved::default());
+    let plan = serde_json::json!({
+        "name": "plan", "repo": repo, "sandboxed": true,
+        "tracker": { "provider": "local", "site": "", "key": "WP" },
+    });
+    app.projects.push(serde_json::from_value(plan).unwrap());
     let by = crate::util::now() + 60;
     let ticket = |key: &str| serde_json::json!([{ "kind": "ticket", "key": key }]);
-    request(
-        "0021",
-        &serde_json::json!({ "repo": "/src/acme", "worktree": false, "reply_by": by, "items": ticket("ENG-90") }),
-    );
-    request(
-        "0022",
-        &serde_json::json!({ "repo": "/src/acme", "reply_by": by, "items": ticket("ENG-91") }),
-    );
+    let no_worktree = serde_json::json!({
+        "repo": repo, "worktree": false, "reply_by": by, "items": ticket("WP-1"),
+    });
+    request("0021", &no_worktree);
+    request("0022", &serde_json::json!({ "repo": repo, "reply_by": by, "items": ticket("WP-2") }));
     app.take_inbox();
     let refused = reply("0021");
-    assert!(refused.iter().any(|l| l.text.contains("acme is sandboxed")), "{refused:?}");
-    assert!(!open_in_acme(&app, "ENG-90"));
+    assert!(refused.iter().any(|l| l.text.contains("plan is sandboxed")), "{refused:?}");
+    assert!(!app.tickets.iter().any(|tv| tv.t.key == "WP-1"));
     let added = reply("0022");
     assert!(!added.iter().any(|l| l.text.contains("sandboxed")), "{added:?}");
-    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-91").expect("not added");
+    let i = app.tickets.iter().position(|tv| tv.t.key == "WP-2").expect("not added");
     let t = &app.tickets[i].t;
-    assert!(
-        t.pending_worktree.is_some() && t.cwd == std::path::Path::new("/src/acme"),
-        "no clone asked for"
-    );
+    assert!(t.pending_worktree.is_some() && t.cwd == repo, "no clone asked for");
+    assert!(app.tickets[i].creating, "no clone is being made");
+    let (n, made) = loop {
+        let msg = app.rx.recv_timeout(std::time::Duration::from_secs(30)).expect("no answer");
+        match msg {
+            Msg::Clone(crate::app::clones::Reply::Reserved { n, made, .. }) => break (n, made),
+            m => {
+                app.tx.send(m).unwrap();
+                app.drain_messages();
+            }
+        }
+    };
+    assert_eq!(n, app.tickets[i].creation_id);
+    assert!(made.is_ok(), "{:?}", made.err());
 }
