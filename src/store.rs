@@ -1256,13 +1256,16 @@ fn write_renamed(path: &Path, bytes: &[u8], sync: Sync) -> Result<(), Unlasting>
             }
         }
         Sync::Strict => {
+            let synced = std::fs::File::open(dir).and_then(|d| d.sync_all());
+            // In place of the real sync's answer, so a caller that drops it fails the test.
             #[cfg(test)]
-            if FAIL_DIR_SYNC.with_borrow_mut(|f| {
+            let synced = match FAIL_DIR_SYNC.with_borrow_mut(|f| {
                 f.take_if(|end| path.to_string_lossy().ends_with(*end)).is_some()
             }) {
-                return Err(Unlasting::Unsure(std::io::Error::other("injected")));
-            }
-            std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(Unlasting::Unsure)?;
+                true => Err(std::io::Error::other("injected")),
+                false => synced,
+            };
+            synced.map_err(Unlasting::Unsure)?;
         }
     }
     Ok(())

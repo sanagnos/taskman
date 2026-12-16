@@ -163,7 +163,7 @@ fn an_import_stopped_anywhere_is_done_once_after() {
         let Some((host, repo, r, _)) = ready(&format!("import-stop-{i}")) else { return };
         save(&host, std::slice::from_ref(&r));
         let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
-        let (before, counted) = (fetch::size(&objects).0, counter(&host, &r));
+        let (before, counted) = (fetch::size(&objects).unwrap().0, counter(&host, &r));
         let commit = work(&host, &r);
         // Each case's record has the same id, and so the same published outcome.
         let g = 1 + i as u64;
@@ -182,7 +182,7 @@ fn an_import_stopped_anywhere_is_done_once_after() {
         assert_eq!((p.g, p.state, p.commit.as_deref()), (g, State::Fetched, Some(&*commit)));
         assert_eq!(rev(&host, &repo, &r.reference("import")), Some(commit.clone()), "{stop:?}");
         assert!(!importing_path(&host.state, &r.id).exists(), "{stop:?}");
-        let brought = fetch::size(&objects).0 - before;
+        let brought = fetch::size(&objects).unwrap().0 - before;
         assert_eq!(counter(&host, &r) - counted, brought, "{stop:?}");
     }
 }

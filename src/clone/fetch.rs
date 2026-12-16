@@ -289,7 +289,8 @@ pub(super) fn bring(
                 cmd
             })
             .map_err(|e| failed("fetch", &e))?;
-        let (brought, largest) = size(&incoming);
+        let (brought, largest) =
+            size(&incoming).map_err(|e| format!("couldn't measure what the fetch brought: {e}"))?;
         if !got.status.success() {
             // Ended by the file size it may write (`limited`): git says so, and the file is left
             // at that size. The clone can have git print the words (a config value that's wrong
@@ -304,7 +305,8 @@ pub(super) fn bring(
             return Err(over(false));
         }
         whole(host, repo, &commit, &incoming, &objects, left())?;
-        let moves = moves(&incoming);
+        let moves =
+            moves(&incoming).map_err(|e| format!("couldn't list what the fetch brought: {e}"))?;
         let added = reserve(&reserved, &incoming, &objects, &moves, so_far, &commit)?;
         let total = so_far.saturating_add(added);
         #[cfg(test)]
@@ -388,7 +390,9 @@ fn reserve(
 ) -> Result<u64, String> {
     let (mut files, mut bytes) = (Vec::new(), 0u64);
     for name in moves {
-        if std::fs::symlink_metadata(objects.join(name)).is_ok() {
+        if there(&objects.join(name))
+            .map_err(|e| format!("couldn't see what the repository has: {e}"))?
+        {
             continue;
         }
         let size = std::fs::symlink_metadata(incoming.join(name))
@@ -468,19 +472,44 @@ fn settle(
     let r: Reservation = serde_json::from_slice(&text).map_err(|e| {
         format!("{} isn't one taskman wrote ({e}); remove it to fetch again", reserved.display())
     })?;
-    let out = |files: &Vec<(String, u64)>| -> u64 {
-        let gone =
-            files.iter().filter(|(f, _)| std::fs::symlink_metadata(objects.join(f)).is_err());
-        gone.map(|(_, size)| size).sum()
+    // A file that can't be looked at isn't gone: the reservation stays for a later settle.
+    let out = |files: &Vec<(String, u64)>| -> Result<u64, String> {
+        let mut gone = 0u64;
+        for (f, size) in files {
+            let path = objects.join(f);
+            if !there(&path).map_err(|e| format!("couldn't look at {}: {e}", path.display()))? {
+                gone = gone.saturating_add(*size);
+            }
+        }
+        Ok(gone)
     };
     let total = match (present(&r.commit), &r.files) {
-        (Some(false), Some(files)) => r.total.saturating_sub(out(files)),
+        (Some(false), Some(files)) => r.total.saturating_sub(out(files)?),
         _ => r.total,
     };
     set_count(counted, total)?;
     #[cfg(test)]
     tests::dies_at(Step::Settled);
     unreserve(reserved)
+}
+
+/// Whether there's a file at `path`: only its absence is no, and anything else that stops it
+/// being looked at is an error, never taken for either.
+fn there(path: &Path) -> std::io::Result<bool> {
+    let looked = std::fs::symlink_metadata(path);
+    #[cfg(test)]
+    let looked = match tests::STAT_FAILS.get() {
+        0 => looked,
+        n => {
+            tests::STAT_FAILS.set(n - 1);
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }
+    };
+    match looked {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The durable writes of a fetch's count, where a test can have it stop as a kill would.
@@ -970,49 +999,58 @@ fn count(out: &[u8]) -> Option<u64> {
 }
 
 /// Bytes in the files under `dir`, a folder taskman made, links not followed: in all, and in the
-/// largest.
-pub(super) fn size(dir: &Path) -> (u64, u64) {
+/// largest. None when there's no `dir`; a folder or file that can't be read is an error, never a
+/// part left out.
+pub(super) fn size(dir: &Path) -> std::io::Result<(u64, u64)> {
     let (mut total, mut largest) = (0u64, 0u64);
+    if !there(dir)? {
+        return Ok((0, 0));
+    }
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
+        for e in std::fs::read_dir(&d)? {
+            let path = e?.path();
+            let m = std::fs::symlink_metadata(&path)?;
             if m.is_dir() {
-                todo.push(e.path());
+                todo.push(path);
             } else {
                 total = total.saturating_add(m.len());
                 largest = largest.max(m.len());
             }
         }
     }
-    (total, largest)
+    Ok((total, largest))
 }
 
 /// What a fetch brought into `incoming` moves to among the repository's objects at `objects`, in
 /// order: each pack's index last, so git never sees a pack before it's whole (its data, then its
 /// reverse index), and loose objects as they are. Each as named under both folders.
-fn moves(incoming: &Path) -> Vec<PathBuf> {
-    let mut packs: Vec<PathBuf> = std::fs::read_dir(incoming.join("pack"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| Path::new("pack").join(e.file_name()))
-        .filter(|p| p.extension().is_some_and(|x| ["pack", "rev", "idx"].iter().any(|k| x == *k)))
-        .collect();
+fn moves(incoming: &Path) -> std::io::Result<Vec<PathBuf>> {
+    // No pack folder: no packs. One that can't be read entirely is an error, never a list short.
+    let mut packs = Vec::new();
+    if there(&incoming.join("pack"))? {
+        for e in std::fs::read_dir(incoming.join("pack"))? {
+            let p = Path::new("pack").join(e?.file_name());
+            if p.extension().is_some_and(|x| ["pack", "rev", "idx"].iter().any(|k| x == *k)) {
+                packs.push(p);
+            }
+        }
+    }
     let rank = |p: &PathBuf| {
         ["pack", "rev", "idx"].iter().position(|k| p.extension().is_some_and(|x| x == *k))
     };
     packs.sort_by_key(rank);
-    for d in std::fs::read_dir(incoming).into_iter().flatten().flatten() {
+    for d in std::fs::read_dir(incoming)? {
+        let d = d?;
         let name = d.file_name().to_string_lossy().to_string();
         if name.len() != 2 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
-            packs.push(Path::new(&name).join(f.file_name()));
+        for f in std::fs::read_dir(d.path())? {
+            packs.push(Path::new(&name).join(f?.file_name()));
         }
     }
-    packs
+    Ok(packs)
 }
 
 /// Moves `moves` from `incoming` to `objects`. One already there is left, as its name is its
@@ -1270,6 +1308,8 @@ pub(crate) mod tests {
         /// that slows them does, without the timing.
         pub(crate) static SLOW_CHECKS: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// Has this many of this thread's next looks at a file (`there`) fail, as an I/O error.
+        pub(crate) static STAT_FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         /// Has a fetch on this thread stop at this step, once, as a kill would: no clean-up but
         /// the locks, which the kernel lets go of.
         pub(crate) static DIE_AT: std::cell::Cell<Option<Step>> =
@@ -1324,7 +1364,7 @@ pub(crate) mod tests {
             let _ = std::fs::remove_file(counter_files(&host, &r.id).0);
             noise(&host, &r, "first");
             fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
-            let (before, counted) = (size(&objects).0, counter(&host, &r));
+            let (before, counted) = (size(&objects).unwrap().0, counter(&host, &r));
             assert!(counted > 0);
             let work = noise(&host, &r, "second");
             for &stop in stops {
@@ -1341,7 +1381,7 @@ pub(crate) mod tests {
             assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, work);
             let reserved = host.state.join("clones").join(format!("{}.reserved", r.id));
             assert!(!reserved.exists(), "{stops:?}");
-            let brought = size(&objects).0 - before;
+            let brought = size(&objects).unwrap().0 - before;
             assert!(brought > 60 << 10, "{stops:?}: {brought}");
             assert_eq!(counter(&host, &r) - counted, brought, "{stops:?}");
         }
@@ -1358,7 +1398,7 @@ pub(crate) mod tests {
             let _ = std::fs::remove_file(counter_files(&host, &r.id).0);
             noise(&host, &r, "first");
             fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
-            let (before, counted) = (size(&objects).0, counter(&host, &r));
+            let (before, counted) = (size(&objects).unwrap().0, counter(&host, &r));
             let work = noise(&host, &r, "second");
             crate::store::FAIL_DIR_SYNC.set(Some(end));
             let e = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap_err();
@@ -1367,15 +1407,81 @@ pub(crate) mod tests {
             let reserved = counter_files(&host, &r.id).1;
             assert!(reserved.exists(), "{end}: its reservation went");
             if end == ".reserved" {
-                assert_eq!(size(&objects).0, before, "moved in on a reservation that may not last");
+                assert_eq!(
+                    size(&objects).unwrap().0,
+                    before,
+                    "moved in on a reservation that may not last"
+                );
                 assert_eq!(counter(&host, &r), counted);
+                // Settling it, the count may not last either: the reservation stays for the next.
+                crate::store::FAIL_DIR_SYNC.set(Some(".bytes"));
+                let e = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap_err();
+                assert!(crate::store::FAIL_DIR_SYNC.with_borrow(|f| f.is_none()), "not settled");
+                assert!(e.contains("its folder couldn't be synced"), "settling: {e}");
+                assert!(reserved.exists(), "settled on a count that may not last");
             }
             assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, work);
             assert!(!reserved.exists(), "{end}");
-            let brought = size(&objects).0 - before;
+            let brought = size(&objects).unwrap().0 - before;
             assert!(brought > 60 << 10, "{end}: {brought}");
             assert_eq!(counter(&host, &r) - counted, brought, "{end}");
         }
+    }
+
+    /// A fetch stopped part-way through its move, and a file its reservation names that can't
+    /// be looked at as the next one settles it: not taken for gone. The reservation stays, and
+    /// once the file can be seen, what the first moved in is counted once.
+    #[test]
+    fn a_file_that_cant_be_looked_at_isnt_taken_for_gone() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let Some((host, repo, r, _)) = ready("stat-fails") else { return };
+        let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
+        noise(&host, &r, "first");
+        fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
+        let (before, counted) = (size(&objects).unwrap().0, counter(&host, &r));
+        let work = noise(&host, &r, "second");
+        DIE_AT.set(Some(Step::Partly));
+        let ended = catch_unwind(AssertUnwindSafe(|| fetch(&host, &r, Why::Asked, FETCH_LIMIT)));
+        assert!(ended.is_err() && DIE_AT.get().is_none(), "not stopped part-way");
+        assert!(size(&objects).unwrap().0 > before, "nothing moved in");
+        let reserved = counter_files(&host, &r.id).1;
+        STAT_FAILS.set(1);
+        let e = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap_err();
+        assert_eq!(STAT_FAILS.get(), 0, "never looked");
+        assert!(e.contains("couldn't look at"), "{e}");
+        assert!(reserved.exists(), "settled on what it couldn't see");
+        assert_eq!(counter(&host, &r), counted);
+        assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, work);
+        assert!(!reserved.exists());
+        assert_eq!(counter(&host, &r) - counted, size(&objects).unwrap().0 - before);
+    }
+
+    /// What a fetch brought is measured and listed whole, or not at all: a folder that can't be
+    /// read is an error, never a part left out.
+    #[test]
+    fn a_walk_that_cant_be_finished_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid only returns this process's effective user id.
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(std::env::var_os("CI").is_none(), "root reads any folder");
+            return;
+        }
+        let dir = crate::store::scratch::dir().join("incoming");
+        std::fs::create_dir_all(dir.join("pack")).unwrap();
+        std::fs::write(dir.join("pack/a.pack"), b"x").unwrap();
+        std::fs::write(dir.join("pack/a.keep"), b"").unwrap();
+        std::fs::create_dir_all(dir.join("ab")).unwrap();
+        std::fs::write(dir.join("ab/cdef"), b"yy").unwrap();
+        assert_eq!(size(&dir).unwrap(), (3, 2));
+        let listed = moves(&dir).unwrap();
+        assert_eq!(listed, [Path::new("pack/a.pack"), Path::new("ab/cdef")]);
+        assert_eq!(size(&dir.join("none")).unwrap(), (0, 0));
+        assert_eq!(moves(&dir.join("none")).ok(), None);
+        let mode = |m| std::fs::set_permissions(dir.join("ab"), PermissionsExt::from_mode(m));
+        mode(0).unwrap();
+        let (sized, moved) = (size(&dir), moves(&dir));
+        mode(0o700).unwrap();
+        assert!(sized.is_err() && moved.is_err(), "{sized:?} {moved:?}");
     }
 
     /// Objects moved in, and the fetch stopped before it counted them: the user's git repacks them
@@ -1390,12 +1496,12 @@ pub(crate) mod tests {
             let listed = std::fs::read_dir(objects.join("pack")).unwrap().flatten();
             listed.map(|e| e.file_name()).collect()
         };
-        let (before, counted, had) = (size(&objects).0, counter(&host, &r), packs());
+        let (before, counted, had) = (size(&objects).unwrap().0, counter(&host, &r), packs());
         let work = noise(&host, &r, "work");
         DIE_AT.set(Some(Step::Moved));
         let ended = catch_unwind(AssertUnwindSafe(|| fetch(&host, &r, Why::Asked, FETCH_LIMIT)));
         assert!(ended.is_err());
-        let brought = size(&objects).0 - before;
+        let brought = size(&objects).unwrap().0 - before;
         let moved: Vec<_> = packs().into_iter().filter(|p| !had.contains(p)).collect();
         assert!(!moved.is_empty());
         // As a repack leaves them: the pack's files gone, its objects loose.
@@ -1485,7 +1591,7 @@ pub(crate) mod tests {
         std::fs::write(incoming.join("ab/cdef"), "12").unwrap();
         std::fs::write(objects.join("pack/pack-a.pack"), "12345").unwrap();
         let reserved = dir.join("r.reserved");
-        let moves = moves(&incoming);
+        let moves = moves(&incoming).unwrap();
         let commit = "a".repeat(40);
         assert_eq!(reserve(&reserved, &incoming, &objects, &moves, 100, &commit), Ok(5));
         let r: Reservation = serde_json::from_slice(&std::fs::read(&reserved).unwrap()).unwrap();
@@ -1627,10 +1733,10 @@ pub(crate) mod tests {
         let counted = counter_files(&host, &r.id).0;
         std::fs::create_dir_all(counted.parent().unwrap()).unwrap();
         std::fs::write(&counted, "damaged").unwrap();
-        let before = size(&objects).0;
+        let before = size(&objects).unwrap().0;
         noise(&host, &r, "work");
         fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
-        let brought = size(&objects).0 - before;
+        let brought = size(&objects).unwrap().0 - before;
         // The clone's own history too, which a counter read as none leaves out.
         assert!(brought > 60 << 10);
         assert!(counter(&host, &r) > brought, "{} for {brought}", counter(&host, &r));
@@ -2083,13 +2189,13 @@ pub(crate) mod tests {
         git(&host, &repo, &["remote", "add", "origin", "/nonexistent/acme"]);
         git(&host, &repo, &["config", "remote.origin.promisor", "true"]);
         let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
-        let (before, counted) = (size(&objects).0, counter(&host, &r));
+        let (before, counted) = (size(&objects).unwrap().0, counter(&host, &r));
         let work = noise(&host, &r, "work");
         DIE_AT.set(Some(Step::Reserved));
         let ended = catch_unwind(AssertUnwindSafe(|| fetch(&host, &r, Why::Asked, FETCH_LIMIT)));
         assert!(ended.is_err());
         assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, work);
-        assert_eq!(counter(&host, &r) - counted, size(&objects).0 - before);
+        assert_eq!(counter(&host, &r) - counted, size(&objects).unwrap().0 - before);
     }
 
     /// git's words on a missing object: the warning a git honouring `GIT_NO_LAZY_FETCH` prints is
@@ -2301,7 +2407,7 @@ pub(crate) mod tests {
             std::fs::write(incoming.join("ab/cd"), "fetched").unwrap();
             std::fs::write(objects.join("ab/cd"), "there").unwrap();
             NO_LINKS.set(how);
-            let moved = move_in(&incoming, &objects, &moves(&incoming));
+            let moved = move_in(&incoming, &objects, &moves(&incoming).unwrap());
             NO_LINKS.set(0);
             if how == 2 {
                 let why = moved.unwrap_err();
