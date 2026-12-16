@@ -57,6 +57,14 @@ module smallPollOnce {
   import bugs.* from "./clone_import"
   import clone_import(BUG = PollOnce, SLOTS = 1, CRASHES = 1, TURNS = 2, ORPHANS = false).* from "./clone_import"
 }
+module noSettle {
+  import bugs.* from "./clone_import"
+  import clone_import(BUG = NoSettle, SLOTS = 2, CRASHES = 1, TURNS = 2, ORPHANS = false).* from "./clone_import"
+}
+module addOnSettle {
+  import bugs.* from "./clone_import"
+  import clone_import(BUG = AddOnSettle, SLOTS = 2, CRASHES = 1, TURNS = 2, ORPHANS = false).* from "./clone_import"
+}
 module forgetUnlocked {
   import bugs.* from "./clone_import"
   import clone_import(BUG = ForgetUnlocked, SLOTS = 2, CRASHES = 1, TURNS = 2, ORPHANS = false).* from "./clone_import"

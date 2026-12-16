@@ -18,6 +18,8 @@ module bugs {
     | FollowBlind      // the follow moves the branch without checking it's still taskman's (`set`)
     | LateG            // an import publishes under the g wanted at its end, not the one it began for
     | PollOnce         // the poll starts an import once for each g, and not again if it ends unpublished
+    | NoSettle         // the lock's next holder reserves over a reservation a crash left, unsettled
+    | AddOnSettle      // the counter has the reservation's bytes added, not set to the total it names
     // Not a rule broken but a reading of the spec, which doesn't say: forget doesn't wait for the
     // record lock.
     | ForgetUnlocked
@@ -57,6 +59,13 @@ module clone_import {
 
   type Pub = { g: int, out: Out, commit: Set[int], byClose: bool }
 
+  /// An import's reservation, a file of the record's beside the counter: the bytes its objects
+  /// take, the objects (`tip` stands for the files it names) and the counter's total once they
+  /// are in. Settled, it sets the counter to the total if the objects are in, or below it by the
+  /// bytes if not: a value either way, so settling twice comes to the same.
+  type Resv = { on: bool, bytes: int, tip: Set[int], total: int }
+  pure val noResv: Resv = { on: false, bytes: 0, tip: Base, total: 0 }
+
   /// The imports under way: R1 and R2 for the poll's, CW for the close's.
   type Slot = R1 | R2 | CW
   pure val Refreshers: Set[Slot] = if (SLOTS >= 2) Set(R1, R2) else Set(R1)
@@ -66,11 +75,15 @@ module clone_import {
     | Idle
     | WantOwner // the close: waiting for the owner lock
     | Waiting   // waiting for the record lock
-    | Read      // holds the record lock: re-reads the record and its stage
+    | Settle    // holds the record lock: settles a reservation left by a crash, setting the counter
+    | Cleared   // and then removes the reservation
+    | Read      // re-reads the record and its stage
     | Raise     // the close: begins its own generation, g_close
     | Fetch     // fetches the clone's branch tip into a quarantine
-    | Reserve   // reserves the bytes, durably
+    | Reserve   // names its reservation, durably: the bytes, the objects, the counter's total
     | Promote   // moves the objects in, durably
+    | Count     // sets the counter to the reservation's total
+    | Unreserve // removes the reservation
     | Reread1   // re-reads the record before setting `import`
     | SetImport // the transaction on `import`
     | Reread2   // re-reads the record before following
@@ -100,7 +113,8 @@ module clone_import {
     stage: Stage,
     imp: Set[int], set: Set[int], branch: Set[int],
     objs: Set[int],  // the commits in the user's repository
-    charged: int,    // the bytes reserved: one per commit
+    charged: int,    // the byte counter: one per commit
+    resv: Resv,      // the reservation, if there is one
     wanted: int,     // taskman's g, raised on each turn end it observes, a refresh and the close
     pub: Pub,
     tip: Set[int],   // the clone's branch
@@ -261,9 +275,44 @@ module clone_import {
       mem.up, w(s).phase == Waiting, mem.lock == Nobody,
       mem' = if (err and s == CW) closeEnds(mem, true)
         else if (err) { ...mem, ws: mem.ws.set(s, idle) }
-        else { ...mem, lock: By(s), ws: mem.ws.set(s, { ...w(s), phase: Read }) },
+        else { ...mem, lock: By(s), ws: mem.ws.set(s, { ...w(s), phase: Settle }) },
       budget' = { ...budget, fault: spent(err) },
       disk' = disk, alive' = alive, acct' = acct, broke' = broke,
+    }
+  }
+
+  /// What a reservation sets the counter to: its total if its objects are in, else the counter
+  /// it was made over. `AddOnSettle` adds to the counter instead.
+  def settled(r: Resv, kept: bool): int =
+    if (BUG == AddOnSettle) { if (kept) disk.charged + r.bytes else disk.charged }
+    else if (kept) r.total
+    else r.total - r.bytes
+
+  /// Before anything else under the lock, a reservation a crash left is settled: kept in the
+  /// counter if its objects are in, dropped if not.
+  action settle(s: Slot): bool = {
+    val x = w(s)
+    all {
+      mem.up, x.phase == Settle,
+      if (not(disk.resv.on) or BUG == NoSettle) move(s, { ...x, phase: Read })
+      else all {
+        disk' = { ...disk, charged: settled(disk.resv, disk.resv.tip.subseteq(disk.objs)) },
+        mem' = { ...mem, ws: mem.ws.set(s, { ...x, phase: Cleared }) },
+        alive' = alive, budget' = budget, acct' = acct, broke' = broke,
+      },
+    }
+  }
+
+  /// The reservation is removed, once the counter has it: after a settle, or the import's count.
+  action unreserve(s: Slot): bool = {
+    val x = w(s)
+    all {
+      mem.up, x.phase == Cleared or x.phase == Unreserve,
+      disk' = { ...disk, resv: noResv },
+      mem' = { ...mem, ws: mem.ws.set(s, {
+        ...x, phase: if (x.phase == Cleared) Read else Reread1,
+      }) },
+      alive' = alive, budget' = budget, acct' = acct, broke' = broke,
     }
   }
 
@@ -314,7 +363,13 @@ module clone_import {
     val x = w(s)
     all {
       mem.up, x.phase == Reserve,
-      disk' = { ...disk, charged: disk.charged + x.tip.exclude(disk.objs).size() },
+      disk' = {
+        ...disk,
+        resv: {
+          on: true, bytes: x.tip.exclude(disk.objs).size(), tip: x.tip,
+          total: disk.charged + x.tip.exclude(disk.objs).size(),
+        },
+      },
       mem' = { ...mem, ws: mem.ws.set(s, { ...x, phase: Promote }) },
       alive' = alive, budget' = budget, acct' = acct, broke' = broke,
     }
@@ -325,7 +380,18 @@ module clone_import {
     all {
       mem.up, x.phase == Promote,
       disk' = { ...disk, objs: disk.objs.union(x.tip) },
-      mem' = { ...mem, ws: mem.ws.set(s, { ...x, phase: Reread1 }) },
+      mem' = { ...mem, ws: mem.ws.set(s, { ...x, phase: Count }) },
+      alive' = alive, budget' = budget, acct' = acct, broke' = broke,
+    }
+  }
+
+  /// The objects in, the counter takes the reservation's total.
+  action count(s: Slot): bool = {
+    val x = w(s)
+    all {
+      mem.up, x.phase == Count,
+      disk' = { ...disk, charged: settled(disk.resv, true) },
+      mem' = { ...mem, ws: mem.ws.set(s, { ...x, phase: Unreserve }) },
       alive' = alive, budget' = budget, acct' = acct, broke' = broke,
     }
   }
@@ -557,7 +623,7 @@ module clone_import {
 
   action init: bool = all {
     disk' = {
-      stage: Ready, imp: Base, set: Base, branch: Base, objs: Base, charged: 0,
+      stage: Ready, imp: Base, set: Base, branch: Base, objs: Base, charged: 0, resv: noResv,
       wanted: 0, pub: { g: 0, out: Fetched, commit: Base, byClose: false },
       tip: Base, dirty: false, counter: 0,
     },
@@ -578,8 +644,8 @@ module clone_import {
 
   /// One of taskman's steps for worker `s`.
   action works(s: Slot): bool = any {
-    takeLock(s), read(s), fetch(s), reserve(s), promote(s), reread1(s), setImport(s),
-    reread2(s), follow(s), publish(s), unlock(s),
+    takeLock(s), settle(s), unreserve(s), read(s), fetch(s), reserve(s), promote(s), count(s),
+    reread1(s), setImport(s), reread2(s), follow(s), publish(s), unlock(s),
   }
   action taskmanActs: bool = any {
     observe, closeStarts, reap, takeOwner, raise, decide, check, remove, restart,
@@ -616,13 +682,12 @@ module clone_import {
   invariant turnEndsKept = acct.owed <= disk.wanted
   /// S5. A fetched or kept outcome for g holds a tip fetched after g was raised.
   invariant importHoldsTip = not(broke.staleTip)
-  /// S5. No commit is in the user's repository without its bytes reserved first.
-  invariant chargedCoversDisk = disk.objs.size() - 1 <= disk.charged
-  /// S5's crash test: the byte counter matches the disk, but while an import is between its
-  /// reservation and its move. The design doesn't hold this (clone_import.md): a crash in between
-  /// leaves bytes reserved for nothing, and nothing returns them.
-  invariant chargeMatchesDisk =
-    Slots.exists(s => w(s).phase == Promote) or disk.objs.size() - 1 == disk.charged
+  /// S5. No commit is in the user's repository without its bytes counted or reserved first.
+  invariant chargedCoversDisk =
+    disk.objs.size() - 1 <= disk.charged + (if (disk.resv.on) disk.resv.bytes else 0)
+  /// S5's crash test: with no reservation on disk, the byte counter matches the disk, whatever
+  /// step a crash came at.
+  invariant chargeMatchesDisk = disk.resv.on or disk.objs.size() - 1 == disk.charged
   /// S6. Removal only after g_close's own published outcome, begun with the record Closing and
   /// the session gone.
   invariant removalEarned = not(broke.removedEarly)
@@ -639,8 +704,9 @@ module clone_import {
     strongFair(takeOwner, vars), weakFair(raise, vars), weakFair(decide, vars),
     weakFair(check, vars), weakFair(remove, vars), weakFair(restart, vars),
     Slots.forall(s => and {
-      weakFair(poll(s), vars), strongFair(takeLock(s), vars), weakFair(read(s), vars),
-      weakFair(fetch(s), vars), weakFair(reserve(s), vars), weakFair(promote(s), vars),
+      weakFair(poll(s), vars), strongFair(takeLock(s), vars), weakFair(settle(s), vars),
+      weakFair(unreserve(s), vars), weakFair(read(s), vars), weakFair(fetch(s), vars),
+      weakFair(reserve(s), vars), weakFair(promote(s), vars), weakFair(count(s), vars),
       weakFair(reread1(s), vars), weakFair(setImport(s), vars), weakFair(reread2(s), vars),
       weakFair(follow(s), vars), weakFair(publish(s), vars), weakFair(unlock(s), vars),
     }),
@@ -677,6 +743,14 @@ module clone_import {
   observation closeSeesRefreshResult = and {
     disk.stage == Closing, w(CW).phase == Raise, not(disk.pub.byClose), disk.pub.out == Fetched,
     disk.pub.g > 0,
+  }
+  /// A crash left a reservation whose objects are in (kept when settled), and one whose objects
+  /// aren't (dropped).
+  observation crashLeftObjectsIn = and {
+    not(mem.up), disk.resv.on, disk.resv.bytes > 0, disk.resv.tip.subseteq(disk.objs),
+  }
+  observation crashLeftObjectsOut = and {
+    not(mem.up), disk.resv.on, disk.resv.bytes > 0, not(disk.resv.tip.subseteq(disk.objs)),
   }
   observation olderPublishRefused =
     Refreshers.exists(s => w(s).phase == Publish and w(s).g <= disk.pub.g and w(s).g > 0)

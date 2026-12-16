@@ -52,7 +52,7 @@ port=${SPECS_PORT:-8830}
 echo "{ \"maxHeap\": \"-Xmx${SPECS_HEAP:-5G}\" }" >heap.json
 
 safety=refsOwned,usersBranchStays,publishedRises,turnEndsKept,importHoldsTip,chargedCoversDisk
-safety=$safety,removalEarned,workKept
+safety=$safety,removalEarned,workKept,chargeMatchesDisk
 
 note() { printf '%-22s %-18s %s\n' "$1" "$2" "$3"; }
 
@@ -147,7 +147,6 @@ holds small close --no-invariant --temporal closeFinishes
 # What the design doesn't hold, or holds only as the model reads the spec, each with its
 # counterexample (clone_import.md says why).
 breaks ok             --invariant refsStopAtClosing
-breaks ok             --invariant chargeMatchesDisk
 breaks orphans        --invariant workKept
 breaks forgetUnlocked --invariant refsOwned
 
@@ -162,6 +161,8 @@ if [ "$all" -eq 1 ]; then
     breaks lateG                 --invariant importHoldsTip
     breaks smallCrashLosesWanted --temporal turnsPublished
     breaks smallPollOnce         --temporal wantedPublished
+    breaks noSettle              --invariant chargeMatchesDisk
+    breaks addOnSettle           --invariant chargeMatchesDisk
 fi
 
 if [ -e failed ]; then
