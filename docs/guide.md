@@ -529,18 +529,20 @@ Commits from a sandboxed session are the session's work: read them before you ru
 
 ### Closing a sandboxed ticket
 
-Closing the ticket (`ctrl+a x`) stops its session, waits for it to end, fetches the clone's branch one last time, as at a turn's end, and keeps the clone. A toast says where it is and where its work went (`ENG-52's clone is kept at /src/acme-ENG-52: its work is on eng-52-login`), and how to look inside or delete it. The clone is then closed off, its folder's permissions set to none, because its git configuration and hooks are the session's to write, and git run in it could run what the session wrote. When that last fetch brings nothing, the clone stays closing, the toast says why, and it's tried again after 5 seconds, then twice as long each time, up to 5 minutes; if taskman quits meanwhile, it carries on at the next start.
+Closing the ticket (`ctrl+a x`) stops its session, waits for it to end, fetches the clone's branch one last time, as at a turn's end, and keeps the clone. The clone is closed off, its folder's permissions set to none, because its git configuration and hooks are the session's to write, and git run in it could run what the session wrote. Then a toast says where it is and where its work went (`ENG-52's clone is kept at /src/acme-ENG-52: its work is on eng-52-login`), and how to look inside or delete it; if the folder couldn't be closed off, it says so and why. When that last fetch brings nothing, the clone stays closing, the toast says why, and it's tried again after 5 seconds, then twice as long each time, up to 5 minutes; if taskman quits meanwhile, it carries on at the next start.
 
 The project's Sandbox row in Settings lists its kept clones by path, and the ones still closing with why. `ctrl+a F` opens the folder that holds the selected ticket's project's kept clones (every project's, when it has none) and names them; over SSH, or where nothing can open it, it copies their paths instead.
 
 To look at a kept clone without running git there:
 
 - **Open it:** `chmod u+rwx /src/acme-ENG-52`. The files inside keep their own permissions.
-- **Copy out what you need** with `cp` or your file manager: uncommitted changes, and files the repository ignores, such as `.env`. Compare with `diff -r`, not git. Committed work is already in your repository.
-- **Don't run git in it,** nor anything that does on its own: a shell prompt that shows the branch, or an editor's git integration, runs git as soon as you're in the folder.
+- **Look from outside it,** with `ls`, `cp` or `diff -r`: copy out what you need, such as uncommitted changes and files the repository ignores (`.env`). Committed work is already in your repository.
+- **Don't run git in it,** nor anything that does on its own: a shell prompt that shows git, or an editor, runs git there, with the session's settings, just by entering or opening the folder.
 - **Delete it** when you're done: `chmod -R u+rwx /src/acme-ENG-52`, then `rm -rf /src/acme-ENG-52`.
 
-Deleting a project forgets its kept clones, and the toast lists their paths; the folders stay, for you to delete. So does a clone whose last fetch has failed at least once (its repository is gone, say): its folder is closed off as it's forgotten. A clone whose close is still trying holds the deletion, and so does one whose ticket is still open: close the ticket first. Removing a clone on its own, once nothing in it would be lost, comes in a later version.
+A kept clone you delete is forgotten at taskman's next start, or within a minute (`ENG-52's kept clone at /src/acme-ENG-52 is gone, so it's forgotten; ENG-52 can be added again`). Until then the ticket can't be added again, as the clone still holds its folder and branch.
+
+Deleting a project forgets its kept clones; the folders stay, for you to delete. So does a clone whose last fetch has failed at least once (its repository is gone, say), whose last work then stays only in the clone. The confirmation names each clone it forgets (`ENG-5's last work wasn't fetched; its clone stays at /src/web-ENG-5, closed off`), and once any folder not yet closed off is, the toast says the same. A clone whose close is still trying holds the deletion (`ENG-5's clone is still closing; once it's kept, delete it`), and so does one whose ticket is still open: close the ticket first. Removing a clone on its own, once nothing in it would be lost, comes in a later version.
 
 ### When a start is refused
 
