@@ -196,8 +196,9 @@ impl App {
             extra: Default::default(),
         };
         let source = fork.source.clone();
-        // The user's own fork is selected, unless they've moved on from the source meanwhile.
-        let focus = ask.from.is_none() && self.sel == i;
+        // The user's own fork is selected, unless they've moved on from the source meanwhile,
+        // to another session or out to the tiles.
+        let focus = ask.from.is_none() && self.shown(i);
         match self.add_agent(p, &name, cli, ask.role.clone(), focus) {
             Ok(Added::New(j)) => {
                 let tv = &mut self.tickets[j];

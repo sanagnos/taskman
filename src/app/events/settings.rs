@@ -797,7 +797,7 @@ fn settings_save_how_to_notify() {
     assert_eq!(app.config.notify, crate::notify::Setting::Auto);
     app.open_settings(SettingsItem::General, false);
     app.on_key(key(KeyCode::Enter));
-    for _ in 0..6 {
+    for _ in 0..7 {
         app.on_key(key(KeyCode::Down));
     }
     assert_eq!(field(&app, "Notify when you're away"), "Desktop or terminal");
@@ -817,7 +817,7 @@ fn the_focused_settings_field_and_its_keys_show_at_80x24() {
     let mut app = acme_app();
     app.open_settings(SettingsItem::General, false);
     app.on_key(key(KeyCode::Enter));
-    for _ in 0..6 {
+    for _ in 0..7 {
         app.on_key(key(KeyCode::Down));
     }
     let screen = draw(&mut app, 80, 24);

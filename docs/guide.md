@@ -213,7 +213,9 @@ Press `ctrl+a n` (just `n` while the list is empty) to add a ticket to the curre
 | `ctrl+a j` / `c` / `g` / `b` | toggle the tracker panel, its comments, the PR panel; collapse the sidebar. On a ticket whose tracker or PR panel can't show (no tracker, no GitHub remote, `gh` missing or logged out), `j` or `g` says why and leaves the panel on for the tickets that have one. On an agent, `j`, `c` and `g` change the panels tickets show, and say so; its board shows while the tracker or PR panel is on |
 | `ctrl+a r` / `m` | refresh now (and check GitHub again) / take the `●` off comments that were new |
 | `ctrl+a z` / `Z` | fold or unfold the current project / every project: `Z` folds them all while any is open, else unfolds them all |
-| `ctrl+a ,` | settings: prefix key, updates, sessions, theme, notifications, projects and accounts; help and feedback |
+| `ctrl+a L` | switch layouts: the sidebar, or tiles that zoom from every project into one session (see [Tiles](#tiles)) |
+| `ctrl+a Esc` | in Tiles, out of the session to its project's cards (elsewhere it cancels the prefix) |
+| `ctrl+a ,` | settings: prefix key, updates, sessions, theme, layout, notifications, projects and accounts; help and feedback |
 | `ctrl+a ~` | notices: the last 200 messages the footer showed, newest first, with how long ago; ↑/↓ and PgUp/PgDn scroll, any other key closes |
 | `ctrl+a ?` / `q` | help: every key and what the sidebar's states mean / quit, once you press Enter (in the background service, `d` detaches instead); sessions resume at the next start |
 | `ctrl+a a` | send the prefix itself to the session |
@@ -375,6 +377,18 @@ The order is yours to change. An agent moves among its project's agents, a ticke
 With the mouse, press on a card and drag it up or down. It becomes a drag only once the pointer leaves the card's rows, so a click selects as before. While you drag, the card stays where it is, dimmed, a line shows where it would land and the footer says where (`move ENG-52 below ENG-61 · Esc cancels`). The line snaps to the nearest place the card can go, wherever the pointer is. A long list scrolls while the pointer rests at its top or bottom edge. Release to drop; Esc cancels. Dragging a project's header moves the project, with every project drawn folded for the drag; a click on the header still folds it, on release. Clicking or dragging a project's header, an empty project's too, makes it the current project, which `ctrl+a n` and `ctrl+a ,` open on, until you select a card.
 
 The order is saved as it is: projects and cards in `tickets.json` keep the order they are listed in, so `ctrl+a [` / `]` follow it, and nothing else in the file changes.
+
+### Tiles
+
+Tiles is another layout, in place of the sidebar: the same projects, agents and tickets, seen from further out. Pick it in Settings → General → Layout, which is what taskman opens with, or switch either way at any time with `ctrl+a L`, which saves the choice too. It has three levels:
+
+1. **All projects**, where Tiles opens: a tile per project, with how many of its sessions need you (`▲`), are working, finished a turn or ended without you having looked (`●`) and are asleep (`☾`), its agents, tickets and open PRs (how many fail a check or are approved), and the one that most wants you: the one that has waited longest, with what it asks, else a finished turn, else one working. The counts are what the footer counts, by project.
+2. **One project:** its agents, then its tickets, as cards: the key or name and the state as the sidebar shows it, the title (an agent's role), and the PR or the branch.
+3. **One session:** the session and its panels as in the sidebar layout, at the full width, with where it is before its header (`All projects › acme ›`). The footer counts the other sessions that need you.
+
+On the tiles and the cards, ←↑↓→ (or h, j, k, l) move the cursor, Enter zooms in, Esc zooms out, and nothing you type reaches a session. Moving the cursor selects nothing: a card's session starts, and counts as seen, only once you open it. In a session every key goes to it, Esc included, as always; `ctrl+a Esc` zooms out to its project. When a session opens from the tiles, keys and pastes wait until it's on screen and you've paused typing for a moment (0.4 s), so an Enter typed or repeated ahead can't answer a prompt you haven't seen; the footer says `Keys held a moment` while they're held. With the mouse, a click moves the cursor to a tile or card and a second click opens it (the footer says so meanwhile, for as long as it takes), the wheel scrolls, and a click on a level before the session's header goes out to it. Anything that picks a session opens it: `ctrl+a ctrl+a`, `ctrl+a [` / `]`, the waiting queue, `ctrl+a /` (a picker over the screen here, as with a folded sidebar) and a ticket you add. Closing the session you're in goes back to its project. On the tiles, the commands for one session (`ctrl+a x`, `R`, `o`, `j`, …) say to open one first, and the sidebar's own (`ctrl+a b`, `z`, `{`) that Tiles has no sidebar. Settings, the Add form, Help and the other dialogs open over whichever level shows. The sidebar's folds stay as you left them: opening a session on the tiles doesn't unfold its project there. A session's turn that ends while you're on the tiles stays unread (`●`), and its bell rings, as for any session out of sight.
+
+The tiles go as many to a row as fit, at least 34 columns each (a card 30), so two at 80 columns, and one to a row on a narrower window, their text cut to fit; the last row says how many rows are hidden above and below. A session at the full width has the sidebar's columns too, so switching layouts resizes it once; zooming in and out within Tiles doesn't.
 
 ### Sleeping sessions
 

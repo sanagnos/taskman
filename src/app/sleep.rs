@@ -325,7 +325,9 @@ impl App {
     /// Called each tick: looks at which sessions have settled and which are due to sleep, and has
     /// their process trees looked at (`scan`). `now` is when the tick is.
     pub(super) fn sleep_tick(&mut self, now: Instant) {
-        if let Some(tv) = self.tickets.get_mut(self.sel) {
+        // Only while it's shown: zoomed out to the tiles, it may sleep as any other.
+        let shown = self.in_view();
+        if let Some(tv) = shown.and_then(|i| self.tickets.get_mut(i)) {
             tv.watch.selected = now;
         }
         let after = self.config.sleep_after.map(Duration::from_secs);
@@ -377,6 +379,7 @@ impl App {
             at.is_some_and(|at| now.saturating_duration_since(at) < time)
         };
         let recheck = recheck(self.config.sleep_after.map(Duration::from_secs));
+        let shown = self.in_view();
         self.tickets
             .iter()
             .enumerate()
@@ -384,7 +387,7 @@ impl App {
                 state: tv.status.state,
                 running: tv.session.as_ref().is_some_and(|s| !s.exited()),
                 agent: tv.t.agent.is_some(),
-                selected: i == self.sel,
+                selected: shown == Some(i),
                 away: tv.away.is_some(),
                 reaping: tv.reaping(),
                 settled: tv.watch.baseline.is_some(),

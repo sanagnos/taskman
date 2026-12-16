@@ -313,11 +313,7 @@ fn draw_queue(f: &mut Frame, app: &mut App) {
             Span::styled(format!("  {age:>3}  "), Style::new().fg(super::yellow()).bold()),
             Span::raw(why),
         ]));
-        let ask = match (&tv.status.tool, &tv.status.input) {
-            (Some(tool), Some(input)) => format!("{tool}: {input}"),
-            (None, Some(input)) => input.clone(),
-            _ => tv.status.message.clone(),
-        };
+        let ask = super::asks(tv);
         text.push(Line::from(vec![
             Span::raw("  "),
             Span::styled(truncate(&untrusted::line(&ask), room), dim()),
@@ -1768,6 +1764,7 @@ const HELP_W: usize = 78;
 fn draw_help(f: &mut Frame, app: &mut App) {
     // The quit dialog offers detach in the background service.
     let quit = if app.in_service { "quit, or detach (taskman keeps running)" } else { "quit" };
+    let tiled = app.tiled();
     let Mode::Help(view) = &mut app.mode else { return };
     let p = prefix();
     let (again, send) = (p.to_string(), format!("send {p} itself to the session"));
@@ -1827,6 +1824,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
             &[
                 ("j / c / g", "tracker / comments / GitHub: show or hide each"),
                 ("b", "sidebar: collapse / expand it"),
+                ("Esc", "in tiles: out of the session to its project"),
                 ("r", "refresh tracker and GitHub now"),
                 ("m", "mark read: take the ● off this ticket's new comments"),
                 ("z", "fold / unfold the current project"),
@@ -1838,8 +1836,10 @@ fn draw_help(f: &mut Frame, app: &mut App) {
             &[
                 (
                     ",",
-                    "settings: prefix, updates, sessions, theme, notifications, projects, accounts",
+                    "settings: prefix, layout, updates, sessions, theme, notifications, projects, \
+                     accounts",
                 ),
+                ("L", "layout: the sidebar, or tiles to zoom into"),
                 ("~", "notices: what the footer showed, newest first"),
                 ("q", quit),
                 ("a", &send),
@@ -1879,6 +1879,10 @@ fn draw_help(f: &mut Frame, app: &mut App) {
     let mut text = Vec::new();
     let heading = format!("Every key goes to the session, except after the {p} prefix:");
     text.extend(wrap_words(&heading, inner).into_iter().map(|l| Line::from(l.bold())));
+    if tiled {
+        let tiles = "On the tiles: the arrows move, Enter opens, Esc goes out.";
+        text.extend(wrap_words(tiles, inner).into_iter().map(|l| Line::from(l.bold())));
+    }
     text.push(Line::from(""));
     // Each key's description wraps under its own column, or under the key when that column
     // would be too narrow to read.
@@ -1913,6 +1917,12 @@ fn draw_help(f: &mut Frame, app: &mut App) {
                  it again, Esc clears it. Drag a card or a project header in the sidebar to reorder \
                  it; Esc cancels.";
     text.extend(wrap_words(mouse, inner).into_iter().map(|l| Line::from(l.bold())));
+    if tiled {
+        let tiles = "On the tiles: the wheel scrolls them; a click points at a tile or card, and a \
+                     second click (or Enter) opens it. Click the breadcrumb above a session to go \
+                     back out.";
+        text.extend(wrap_words(tiles, inner).into_iter().map(|l| Line::from(l.bold())));
+    }
     text.push(Line::from(""));
     // Two to a row where they fit, else one, its words wrapping beside the badge.
     if pairs_w <= inner {

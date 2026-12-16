@@ -139,7 +139,8 @@ impl App {
         let Some(tv) = self.tickets.get(self.sel) else { return };
         // Selecting a sleeping session starts it again, on the same conversation: but for one
         // held at its CLI's usage limit, which `start_session` leaves until the user asks.
-        if tv.dormant() && !tv.waiting() && area.width > 0 {
+        // Zoomed out of it on the tiles, it waits until it's opened.
+        if tv.dormant() && !tv.waiting() && area.width > 0 && !self.session_hidden() {
             self.start_session(self.sel);
         }
         // An agent can only message sessions that are running: once a project's agent that

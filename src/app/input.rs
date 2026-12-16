@@ -99,7 +99,7 @@ impl App {
     fn explain_narrow(&mut self, panels: bool) {
         let f = self.areas.footer;
         let squeezed = |a: &ui::Areas| if panels { a.panels_hidden } else { a.sidebar_folded };
-        let at = |w: u16| ui::layout(Rect::new(0, 0, w, f.bottom()), &self.prefs, self.panels());
+        let at = |w: u16| self.layout_at(Rect::new(0, 0, w, f.bottom()));
         if (!panels && self.prefs.sidebar_collapsed) || !squeezed(&at(f.width)) {
             return;
         }
@@ -127,6 +127,9 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        if self.tiled() {
+            self.follow_cursor();
+        }
         if self.selection_key(&key) {
             return;
         }
@@ -375,21 +378,19 @@ impl App {
             self.prefix = true;
             return;
         }
+        if self.session_hidden() {
+            self.tiles_key(key);
+            return;
+        }
         if self.tickets.is_empty() {
-            match key.code {
-                KeyCode::Char('n') => self.open_ticket_form(self.current_project()),
-                KeyCode::Char('P') => self.open_settings(SettingsItem::NewProject, true),
-                KeyCode::Char('A') => self.open_settings(SettingsItem::NewAccount, true),
-                KeyCode::Char(',') => {
-                    let p = self.current_project().unwrap_or(0);
-                    self.open_settings(SettingsItem::Project(p), false);
-                }
-                KeyCode::Char('q') => self.request_quit(),
-                _ => {}
-            }
+            self.empty_key(key.code);
             return;
         }
         if self.scroll_key(&key) {
+            return;
+        }
+        if self.tiles_arming() {
+            self.typed_ahead();
             return;
         }
         // Enter where it starts a session that's down or brings one back asks for it (`ask_for`)
@@ -490,8 +491,54 @@ impl App {
         }
     }
 
+    /// A key with nothing added yet: the keys that add something work without the prefix.
+    pub(super) fn empty_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('n') => self.open_ticket_form(self.current_project()),
+            KeyCode::Char('P') => self.open_settings(SettingsItem::NewProject, true),
+            KeyCode::Char('A') => self.open_settings(SettingsItem::NewAccount, true),
+            KeyCode::Char(',') => {
+                let p = self.current_project().unwrap_or(0);
+                self.open_settings(SettingsItem::Project(p), false);
+            }
+            KeyCode::Char('q') => self.request_quit(),
+            _ => {}
+        }
+    }
+
+    /// In the Tiles layout, what a command can't do there: true when it said why. The sidebar's
+    /// own commands have no sidebar; on the tiles, those for one session have none shown.
+    fn tiles_refuse(&mut self, key: &KeyEvent) -> bool {
+        let p = keys::prefix();
+        // The prefix's own letter may be a command too (ctrl+b's `b`): the prefix again isn't.
+        if !self.tiled() || p.matches(key) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('{' | '}' | 'z' | 'Z' | 'b') => {
+                self.warn(format!("That's for the sidebar, which Tiles hides: {p} L shows it"));
+                true
+            }
+            KeyCode::Char(
+                'a' | 'x' | 'R' | 't' | 'f' | 'e' | 'o' | 'p' | 'l' | 'd' | 'v' | 'm' | 'M' | 'j'
+                | 'c' | 'g' | 'r',
+            )
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+                if self.session_hidden() =>
+            {
+                self.warn("That's for one session: open one with Enter first");
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn command(&mut self, key: KeyEvent) {
         let prefix = keys::prefix();
+        if self.tiles_refuse(&key) {
+            return;
+        }
         match key.code {
             _ if prefix.matches(&key) => self.next_attention(),
             KeyCode::Tab => self.next_attention(),
@@ -575,6 +622,9 @@ impl App {
             KeyCode::PageDown => self.page_claude(false),
             KeyCode::Char('?' | 'h') => self.mode = Mode::Help(HelpView::default()),
             KeyCode::Char('q') => self.mode = Mode::ConfirmQuit,
+            KeyCode::Char('L') => self.switch_layout(),
+            // In a session in Tiles, out to its project; elsewhere it cancels, as before.
+            KeyCode::Esc if self.zoom() == Some(super::tiles::Zoom::Session) => self.zoom_out(),
             KeyCode::Esc => {}
             other => {
                 self.warn(format!("{prefix} {other} isn't a command · {prefix} ? lists them"));
@@ -747,12 +797,18 @@ impl App {
     }
 
     pub fn on_paste(&mut self, text: &str) {
+        let hidden = self.session_hidden();
+        let arming = self.tiles_arming();
         match &mut self.mode {
             Mode::Form(form) if matches!(form.kind, FormKind::Ticket) => {
                 self.paste_into_add_form(text);
             }
             Mode::Form(form) => paste_into(form, text),
             Mode::Settings(s) if s.editing => paste_into(&mut s.form, text),
+            // No session is shown on the tiles to take it.
+            Mode::Normal if hidden => {}
+            // Pasted at the tiles, before the session opened.
+            Mode::Normal if arming && !self.prefix => self.typed_ahead(),
             Mode::Normal if !self.prefix => {
                 // Like a key, a paste ends the selection.
                 self.selection = None;

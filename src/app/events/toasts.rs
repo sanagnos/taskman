@@ -174,14 +174,6 @@ fn prefix_tilde_with_shift_held_lists_the_notices_too() {
 }
 
 #[test]
-fn prefix_shift_l_no_longer_lists_the_notices() {
-    let mut app = acme_app();
-    prefix(&mut app, KeyCode::Char('L'));
-    assert!(matches!(app.mode, Mode::Normal));
-    assert!(toast(&app).is_some_and(|t| t.contains("L isn't a command")), "{:?}", toast(&app));
-}
-
-#[test]
 fn the_log_scrolls_when_it_does_not_fit() {
     let mut app = acme_app();
     for n in 0..60 {
