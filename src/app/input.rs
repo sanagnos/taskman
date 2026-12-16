@@ -550,6 +550,10 @@ impl App {
             KeyCode::Tab => self.next_attention(),
             // `a` whatever the prefix, as in screen: the prefix's own letter may be a command.
             KeyCode::Char('a') => {
+                // The prefix's own key is typed into the session, held as any other.
+                if self.tiles_holds_key() {
+                    return;
+                }
                 if let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) {
                     // Like any key typed, it returns the view to the bottom.
                     s.reset_scroll();

@@ -326,7 +326,7 @@ impl App {
     /// their process trees looked at (`scan`). `now` is when the tick is.
     pub(super) fn sleep_tick(&mut self, now: Instant) {
         // Only while it's shown: zoomed out to the tiles, it may sleep as any other.
-        let shown = self.in_view();
+        let shown = self.selection_in_sight();
         if let Some(tv) = shown.and_then(|i| self.tickets.get_mut(i)) {
             tv.watch.selected = now;
         }
@@ -379,7 +379,7 @@ impl App {
             at.is_some_and(|at| now.saturating_duration_since(at) < time)
         };
         let recheck = recheck(self.config.sleep_after.map(Duration::from_secs));
-        let shown = self.in_view();
+        let shown = self.selection_in_sight();
         self.tickets
             .iter()
             .enumerate()

@@ -353,3 +353,22 @@ fn past_the_cap_a_new_conversation_waits_for_its_first_turn() {
     app.sleep_tick(start + Duration::from_secs(31));
     assert!(asleep(&app, "ENG-53"));
 }
+
+/// The needs-you view shows another session and leaves the selection as it was: the selected
+/// one, which the user goes back to when it closes, stays awake behind it.
+#[test]
+fn the_selection_behind_the_needs_you_view_stays_awake() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    attach(&mut app, "ENG-52", SCREEN);
+    let i = index(&app, "ENG-52");
+    let tv = &mut app.tickets[i];
+    (tv.status.state, tv.status.seen) = (AgentState::Done, true);
+    tv.launch = Some("launch-1".into());
+    app.on_key(ctrl('a'));
+    app.on_key(key(KeyCode::Char('W')));
+    assert!(matches!(app.mode, crate::app::Mode::Answer(_)));
+    assert_ne!(app.in_view(), Some(i), "the view shows the selection");
+    app.sleep_tick(Instant::now() + minutes(600));
+    assert!(app.tickets[i].session.is_some() && !asleep(&app, "ENG-52"), "it slept");
+}

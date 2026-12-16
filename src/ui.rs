@@ -234,6 +234,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_sidebar(f, app, a.sidebar);
         draw_header(f, app, a.header);
     }
+    // The session the tiles hid is on screen, unless a dialog covers it: keys typed from here on
+    // are meant for it, once none has come for a moment (`App::tiles_holds_key`).
+    if matches!(app.mode, Mode::Normal) && !app.tiles.hold_drawn {
+        app.tiles.hold_drawn = true;
+        app.tiles.hold.restart();
+    }
     draw_claude(f, app, a.claude);
     if app.viewed().is_some_and(|tv| tv.t.agent.is_some()) {
         // An agent has no ticket or PR: the right column shows its project's board instead.

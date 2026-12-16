@@ -606,3 +606,53 @@ fn the_needs_you_view_stays_in_the_sidebar_layout() {
     assert!(matches!(app.mode, Mode::Normal), "the view stayed open over the tiles");
     assert_eq!((app.zoom(), app.in_view()), (Some(Zoom::All), None));
 }
+
+/// `ctrl+a L` from the tiles shows the selected session in the sidebar layout: keys typed on are
+/// held as when opening it from a card, until it's been drawn and the keyboard quiet. A hold
+/// under way when the layout switches goes on.
+#[test]
+fn switching_to_the_sidebar_holds_keys_for_the_session_it_shows() {
+    let mut app = tiled();
+    let to_session = attach(&mut app, "ENG-52", SCREEN);
+    let i = index(&app, "ENG-52");
+    app.tickets[i].status.state = AgentState::Needs;
+    prefix(&mut app, KeyCode::Char('L'));
+    assert_eq!(app.zoom(), None);
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(sent(&to_session), "", "typed on at the switch, it reached the prompt");
+    armed(&mut app);
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(sent(&to_session), "\r");
+
+    // Opened from a card and held, then switched: still held.
+    let mut app = tiled();
+    let to_session = attach(&mut app, "ENG-52", SCREEN);
+    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(app.zoom(), Some(Zoom::Session));
+    prefix(&mut app, KeyCode::Char('L'));
+    app.on_key(key(KeyCode::Char('y')));
+    assert_eq!(sent(&to_session), "", "the switch dropped the hold");
+}
+
+/// While keys are held, the wheel doesn't reach a session that asked for the mouse, whose CLI
+/// would read it as input, and `prefix a` doesn't type the prefix's key: as in the needs-you view.
+#[test]
+fn the_wheel_and_prefix_a_wait_for_the_hold_too() {
+    let mut app = tiled();
+    let to_session = attach(&mut app, "ENG-52", SCREEN);
+    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Enter));
+    super::sessions::print(&app, "ENG-52", b"\x1b[?1000h");
+    draw(&mut app, 160, 40);
+    let area = app.areas.claude;
+    let (x, y) = (area.x + 2, area.y + 2);
+    mouse(&mut app, MouseEventKind::ScrollUp, x, y);
+    prefix(&mut app, KeyCode::Char('a'));
+    assert_eq!(sent(&to_session), "");
+    armed(&mut app);
+    prefix(&mut app, KeyCode::Char('a'));
+    assert_eq!(sent(&to_session), "\u{1}");
+    mouse(&mut app, MouseEventKind::ScrollUp, x, y);
+    assert!(sent(&to_session).len() > 1, "the wheel didn't reach it once armed");
+}

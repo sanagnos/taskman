@@ -709,7 +709,7 @@ impl App {
             let Some(board) = self.access(&self.tickets[i].t).board().map(Path::to_path_buf) else {
                 continue;
             };
-            let shown = self.shown(i);
+            let shown = self.selection_in_sight() == Some(i);
             let files = self.trackers.board_listing(&board);
             let tv = &mut self.tickets[i];
             let forced = std::mem::take(&mut tv.jira.force);

@@ -187,19 +187,27 @@ impl App {
         Some(zoom)
     }
 
-    /// Whether a key or paste for the session just opened from the tiles is dropped: until a
-    /// frame has shown it and the keyboard has been quiet for `PICK_ARMS`, as for one picked in
-    /// the needs-you view, what's typed was typed ahead, at the tiles (an Enter above all, which
-    /// would answer the prompt of the session that needs you). Each one dropped starts the wait
-    /// again (`KeyHold`), and the footer says why, once.
-    pub(super) fn tiles_holds_key(&mut self) -> bool {
-        if self.zoom() != Some(Zoom::Session) {
+    /// Whether the session the tiles hid and that's now shown, by opening it or by switching to
+    /// the sidebar layout, still holds keys back (`tiles_holds_key`), without counting this as a
+    /// key: for the wheel, which a CLI that asked for the mouse would take as input.
+    pub(super) fn tiles_held(&mut self) -> bool {
+        if self.session_hidden() {
             return false;
         }
         if self.tiles.hold_drawn {
             self.tiles.hold.settle();
         }
-        if !self.tiles.hold.hold_key() {
+        self.tiles.hold.held()
+    }
+
+    /// Whether a key or paste for the session the tiles hid and that's now shown is dropped: until
+    /// a frame has shown it and the keyboard has been quiet for `PICK_ARMS`, as for one picked in
+    /// the needs-you view, what's typed was typed ahead, at the tiles (an Enter above all, which
+    /// would answer the prompt of the session that needs you). Each one dropped starts the wait
+    /// again (`KeyHold`), and the footer says why, once. In either layout: `prefix L` from the
+    /// tiles shows the session too, and keeps a hold under way.
+    pub(super) fn tiles_holds_key(&mut self) -> bool {
+        if !self.tiles_held() || !self.tiles.hold.hold_key() {
             return false;
         }
         const HELD: &str = "Keys held a moment: the session just opened";
@@ -207,6 +215,13 @@ impl App {
             self.warn(HELD);
         }
         true
+    }
+
+    /// The selected session comes into sight from behind the tiles: keys wait for it to be drawn
+    /// and the keyboard quiet (`tiles_holds_key`).
+    fn arm_hold(&mut self) {
+        self.tiles.hold = KeyHold::from_now(PICK_ARMS);
+        self.tiles.hold_drawn = false;
     }
 
     /// The view changed level or project: what was drawn for clicks is another view's, and a
@@ -331,7 +346,12 @@ impl App {
         if layout == self.config.layout {
             return;
         }
+        let was_hidden = self.session_hidden();
         self.config.layout = layout;
+        // The sidebar shows the session the tiles hid: keys typed on are held as when opening it.
+        if was_hidden && !self.session_hidden() {
+            self.arm_hold();
+        }
         self.view_changed();
         // Neither layout draws the other's click targets: a click must not find them.
         self.sidebar_hits.clear();
@@ -363,8 +383,7 @@ impl App {
             return;
         }
         if self.session_hidden() {
-            self.tiles.hold = KeyHold::from_now(PICK_ARMS);
-            self.tiles.hold_drawn = false;
+            self.arm_hold();
         }
         self.tiles.zoom = Zoom::Session;
         self.view_changed();

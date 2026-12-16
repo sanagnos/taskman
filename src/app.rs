@@ -834,7 +834,7 @@ impl App {
         if self.quit {
             return;
         }
-        if let Some(tv) = self.in_view().and_then(|i| self.tickets.get_mut(i)) {
+        if let Some(tv) = self.selection_in_sight().and_then(|i| self.tickets.get_mut(i)) {
             tv.mark_seen();
         }
         self.save();
@@ -947,14 +947,22 @@ impl App {
     /// selected one, unless the tiles are zoomed out of it, or the session the needs-you view
     /// shows (`answer::Answer::shown`), which leaves the selection as it was. None in a needs-you
     /// view with nothing left to show, and on the tiles. Whatever stands for "the session the
-    /// user is looking at" goes by it: what's seen, the bell and notifications, the clipboard,
-    /// sleep, and the frames its output calls for.
+    /// user is looking at" goes by it: what's seen, the bell and notifications, the clipboard and
+    /// the frames its output calls for. What stays with the selection behind the needs-you view
+    /// goes by `selection_in_sight`.
     pub fn in_view(&self) -> Option<usize> {
         match &self.mode {
             Mode::Answer(q) => q.shown.as_ref().and_then(|(repo, key)| self.find_ticket(repo, key)),
             _ if self.session_hidden() => None,
             _ => (self.sel < self.tickets.len()).then_some(self.sel),
         }
+    }
+
+    /// The selection, unless the tiles hide it: the session the user goes back to, which the
+    /// needs-you view leaves as it was. Sleep, the seen mark at quit and reading a refreshed
+    /// ticket's comments go by it, and stay on the selection behind the view, as `in_view` doesn't.
+    pub fn selection_in_sight(&self) -> Option<usize> {
+        (!self.session_hidden() && self.sel < self.tickets.len()).then_some(self.sel)
     }
 
     /// The ticket at `in_view`.
@@ -1135,10 +1143,10 @@ impl App {
 
     /// Marks the selected ticket's comments and reviews read, as `select` does: for a refresh that
     /// landed while it's selected, or a selection that moved without `select` (the ticket closed
-    /// or its project removed). Not while the tiles hide it (`shown`). Returns whether anything
+    /// or its project removed). Not while the tiles hide it (`selection_in_sight`). Returns whether anything
     /// changed, to save.
     pub(super) fn mark_selected(&mut self) -> bool {
-        let Some(i) = self.in_view() else { return false };
+        let Some(i) = self.selection_in_sight() else { return false };
         self.tickets.get_mut(i).is_some_and(TicketView::mark_seen)
     }
 

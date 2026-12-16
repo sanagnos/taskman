@@ -43,6 +43,13 @@ impl KeyHold {
         over
     }
 
+    /// The session has just come into sight: the wait, if keys are held, counts from now.
+    pub fn restart(&mut self) {
+        if self.until.is_some() {
+            self.until = Some(Instant::now() + self.quiet);
+        }
+    }
+
     /// A key or paste came: true when it's to be dropped, which starts the wait again.
     pub fn hold_key(&mut self) -> bool {
         if self.until.is_none() {
