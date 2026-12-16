@@ -456,6 +456,9 @@ pub struct App {
     /// try waits twice as long, up to `clones::RETRY_MOST`. A test's own.
     #[cfg(target_os = "linux")]
     import_retry: Duration,
+    /// When kept records' folders were last looked at again (`clones::KEPT_LOOK`).
+    #[cfg(target_os = "linux")]
+    kept_looked: Option<Instant>,
     /// Each sandboxed project's repository's common folder, resolved, as its clones' creations
     /// found it: a branch is one clone's across the checkouts of one repository. A hint, which
     /// only widens that check: one gone stale refuses a branch it needn't, never takes one.
@@ -648,6 +651,8 @@ impl App {
             imports: Default::default(),
             #[cfg(target_os = "linux")]
             import_retry: clones::RETRY_FIRST,
+            #[cfg(target_os = "linux")]
+            kept_looked: None,
             commons: Default::default(),
             creations: 0,
             #[cfg(target_os = "linux")]

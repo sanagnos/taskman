@@ -71,6 +71,8 @@ pub(in crate::app) struct Imports {
     interrupted: bool,
     /// Its close, once its record is Closing.
     pub(in crate::app) close: Option<Close>,
+    /// What's said of it once it's kept, when its folder has been closed off (or couldn't be).
+    kept_said: Option<String>,
 }
 
 /// A close's final import (spec S6, and its first version's close, which keeps the clone): for a
@@ -88,6 +90,8 @@ pub(in crate::app) struct Close {
     pub(in crate::app) next: Option<Instant>,
     /// Why its last try came to nothing.
     pub(in crate::app) why: Option<String>,
+    /// Its last try didn't bring its work: it's still only in the clone.
+    unfetched: bool,
 }
 
 /// An import for generation `g` that came to nothing lasting: tried again at `next`.
@@ -98,6 +102,9 @@ pub(in crate::app) struct Retry {
     /// What its note says: whether nothing came across, and why.
     note: (bool, String),
 }
+
+/// How often kept records' folders are looked at again (`look_at_kept`).
+pub(in crate::app) const KEPT_LOOK: Duration = Duration::from_secs(60);
 
 /// The first wait before an import that came to nothing lasting is tried again.
 pub(in crate::app) const RETRY_FIRST: Duration = Duration::from_secs(5);
@@ -130,10 +137,37 @@ fn fetch_toast(name: &str, (none, why): &(bool, String)) -> String {
     }
 }
 
-/// How to look inside a kept clone, or delete it, without running anything it holds.
-pub(in crate::app) const KEPT_HOW: &str = "It's closed off: to look inside, chmod u+rwx it, \
-    and don't run git there, as the session may have set git to run code; to delete it, \
-    chmod -R u+rwx it, then rm -rf it";
+/// How to look inside a kept clone, or delete it, without running what the session left in it:
+/// a shell prompt that shows git, or an editor, runs git there, with the session's settings for
+/// it, just by entering or opening it. `sealed` when it's closed off.
+pub(in crate::app) fn kept_how(sealed: bool) -> String {
+    let look = "use ls, cp or diff from outside it, as a prompt that shows git, or an editor, runs \
+                git there with the session's settings just by entering or opening it; to delete \
+                it, chmod -R u+rwx it, then rm -rf it";
+    match sealed {
+        true => format!("It's closed off: to look inside, chmod u+rwx it, then {look}"),
+        false => format!("To look inside, {look}"),
+    }
+}
+
+/// What's said of a close's try whose work didn't come across, for `why`.
+fn unfetched(why: &str) -> String {
+    format!("its last work wasn't fetched: {}", crate::untrusted::line(why))
+}
+
+/// What's said of ticket `key`'s clone at `path`, forgotten with its project: whether its last
+/// work wasn't fetched (`unfetched`), and whether it was closed off (`shut`).
+fn forgotten(key: &str, path: &str, unfetched: bool, shut: Result<(), String>) -> String {
+    let lost = if unfetched {
+        format!("{key}'s last work wasn't fetched; its")
+    } else {
+        format!("{key}'s")
+    };
+    match shut {
+        Ok(()) => format!("{lost} clone stays at {path}, closed off"),
+        Err(why) => format!("{lost} clone stays at {path}, open: {why}"),
+    }
+}
 
 /// The note while an import cut short runs again.
 const CUT_SHORT: &str = "an import was cut short; it runs again";
@@ -867,6 +901,7 @@ impl App {
     /// is under way and its last try's wait is up, its final import runs, for a generation above
     /// any wanted or published, saved first (`want`). What that comes to is `close_imported`'s.
     pub(in crate::app) fn advance_closes(&mut self) {
+        self.look_at_kept();
         let closing: Vec<usize> =
             (0..self.clones.len()).filter(|&r| self.clones[r].stage == Stage::Closing).collect();
         let now = Instant::now();
@@ -889,7 +924,7 @@ impl App {
             if close.g == 0 || close.fresh {
                 let g = imports.wanted.max(imports.published).max(close.g) + 1;
                 if let Err(e) = clone::import::want(&store::state_dir(), &id, g) {
-                    self.close_failed(&id, &e, false);
+                    self.close_failed(&id, &unfetched(&e), true, false);
                     continue;
                 }
                 let imports = self.imports(&id);
@@ -901,6 +936,23 @@ impl App {
             }
             let g = self.imports(&id).close.as_ref().map_or(0, |c| c.g);
             self.spawn_import(r, g, clone::fetch::Why::Closing);
+        }
+    }
+
+    /// Looks again at each kept record's folder, once a minute (`KEPT_LOOK`), on workers: one the
+    /// user deleted, as they were told they may, is forgotten (`Action::Forget`), so its ticket can
+    /// be added again.
+    fn look_at_kept(&mut self) {
+        if self.kept_looked.is_some_and(|t| t.elapsed() < KEPT_LOOK) {
+            return;
+        }
+        self.kept_looked = Some(Instant::now());
+        let kept: Vec<Record> = (self.clones.iter())
+            .filter(|r| r.stage == Stage::Kept && !self.recovering.contains_key(&r.id))
+            .cloned()
+            .collect();
+        for record in kept {
+            self.look_at(record, false);
         }
     }
 
@@ -919,16 +971,17 @@ impl App {
         let (why, fresh) = match ran {
             Ran::Published(p) if p.state != State::None => return self.closed(id, &p),
             // Nothing came across, and `g` is spent: another is taken.
-            Ran::Published(p) => (crate::untrusted::line(&p.why), true),
+            Ran::Published(p) => (p.why, true),
             Ran::Unpublished(_, None) => ("a newer outcome was published".to_string(), true),
             Ran::Unpublished(_, Some(why)) | Ran::NotRun(why) => (why, false),
         };
-        self.close_failed(id, &why, fresh);
+        self.close_failed(id, &unfetched(&why), true, fresh);
     }
 
-    /// Closing record `id`'s last try came to nothing (`why`): said when that's new, and tried
-    /// again after a wait that grows with each try; `fresh` when its generation is spent.
-    fn close_failed(&mut self, id: &str, why: &str, fresh: bool) {
+    /// Closing record `id`'s last try came to nothing lasting (`said`, `unfetched` when its work
+    /// didn't come across): said when that's new, and tried again after a wait that grows with
+    /// each try; `fresh` when its generation is spent.
+    fn close_failed(&mut self, id: &str, said: &str, unfetched: bool, fresh: bool) {
         let first = self.import_retry;
         let Some(r) = self.record(id) else { return };
         let key = self.clones[r].owner.key.clone();
@@ -936,13 +989,10 @@ impl App {
         close.tries += 1;
         close.next = Some(Instant::now() + retry_wait(first, close.tries));
         close.fresh |= fresh;
-        let why = crate::untrusted::line(why);
-        if close.why.as_ref() != Some(&why) {
-            close.why = Some(why.clone());
-            self.warn(format!(
-                "{key}'s clone is still closing: its last work wasn't fetched: {why}; it's tried \
-                 again"
-            ));
+        close.unfetched = unfetched;
+        if close.why.as_deref() != Some(said) {
+            close.why = Some(said.to_string());
+            self.warn(format!("{key}'s clone is still closing: {said}; it's tried again"));
         }
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -956,7 +1006,8 @@ impl App {
         if let Err(e) = self.try_save() {
             // Closing still, as saved: its close runs again, for another generation.
             self.clones[r].stage = Stage::Closing;
-            return self.close_failed(id, &format!("couldn't save that it's kept: {e}"), true);
+            let said = format!("its work was fetched, but couldn't save that it's kept: {e}");
+            return self.close_failed(id, &said, false, true);
         }
         self.imports(id).close = None;
         let record = &self.clones[r];
@@ -965,7 +1016,8 @@ impl App {
             clone::import::State::Kept => crate::untrusted::line(&p.why),
             _ => format!("its work is on {}", crate::untrusted::line(&record.branch)),
         };
-        self.warn(format!("{key}'s clone is kept at {path}: {brought}. {KEPT_HOW}"));
+        // Said once it's closed off, or couldn't be (`recovered`).
+        self.imports(id).kept_said = Some(format!("{key}'s clone is kept at {path}: {brought}"));
         self.recover_step(r, Step::Seal(At::Path));
     }
 
@@ -980,7 +1032,7 @@ impl App {
         let closing: Vec<String> = ours()
             .filter(|r| r.stage == Stage::Closing)
             .map(|r| match self.close_why(&r.id) {
-                Some(why) => format!("{}'s, as its last work wasn't fetched: {why}", r.owner.key),
+                Some(why) => format!("{}'s ({why})", r.owner.key),
                 None => format!("{}'s", r.owner.key),
             })
             .collect();
@@ -998,27 +1050,57 @@ impl App {
         (!said.is_empty()).then(|| said.join(" · "))
     }
 
-    /// Lets go of `records`, their project deleted: their folders stay where they are, those of
-    /// closes that kept failing closed off now, as Kept ones are. What's said of them.
-    pub(in crate::app) fn let_go(&mut self, records: Vec<Record>) -> String {
-        let mut paths = Vec::new();
-        for record in records {
-            self.imports.remove(&record.id);
-            paths.push(crate::untrusted::path(&record.path));
-            if record.stage != Stage::Closing {
-                continue;
-            }
-            let tx = self.tx.clone();
-            std::thread::spawn(store::job(move || {
-                if let Err(why) = folder::seal(&record, At::Path) {
-                    let said = format!("{}'s clone: {why}", record.owner.key);
-                    let _ = tx.send(Msg::Toast(Level::Warn, said));
-                }
-            }));
+    /// What deleting project `repo` forgets (`let_go`), for its dialog: each kept clone, and each
+    /// whose close keeps failing, by its ticket and path, and whether its last work was fetched.
+    pub(crate) fn forgotten_clones(&self, repo: &Path) -> Vec<String> {
+        (self.clones.iter())
+            .filter(|r| r.owner.repo == repo && self.let_go_with_project(r))
+            .map(|r| {
+                let close = self.imports.get(&r.id).and_then(|i| i.close.as_ref());
+                let unfetched = r.stage == Stage::Closing && close.is_none_or(|c| c.unfetched);
+                forgotten(&r.owner.key, &crate::untrusted::path(&r.path), unfetched, Ok(()))
+            })
+            .collect()
+    }
+
+    /// Whether `record` goes with its project when that's deleted: Kept, or Closing with a close
+    /// that has failed, which may never finish (its repository gone, say). Not one still trying.
+    pub(in crate::app) fn let_go_with_project(&self, record: &Record) -> bool {
+        match record.stage {
+            Stage::Kept => true,
+            Stage::Closing => self.close_why(&record.id).is_some(),
+            _ => false,
         }
-        let n = paths.len();
-        let (clones, are) = if n == 1 { ("clone", "is") } else { ("clones", "are") };
-        format!("its {clones} {are} kept at {}. {KEPT_HOW}", paths.join(", "))
+    }
+
+    /// Forgets `records`, their project deleted (S6's forget, which its dialog named): their
+    /// folders stay where they are, closed off on a worker if they aren't yet, which then says
+    /// project `name` is deleted, and where each clone is, and what of them wasn't fetched.
+    pub(in crate::app) fn let_go(&mut self, name: String, records: Vec<Record>) {
+        let said: Vec<(Record, bool)> = (records.into_iter())
+            .map(|r| {
+                let close = self.imports.remove(&r.id).and_then(|i| i.close);
+                let unfetched = r.stage == Stage::Closing && close.is_none_or(|c| c.unfetched);
+                (r, unfetched)
+            })
+            .collect();
+        let tx = self.tx.clone();
+        std::thread::spawn(store::job(move || {
+            let mut all_sealed = true;
+            let lines: Vec<String> = (said.into_iter())
+                .map(|(r, unfetched)| {
+                    let shut = match r.sealed {
+                        true => Ok(()),
+                        false => folder::seal(&r, At::Path),
+                    };
+                    all_sealed &= shut.is_ok();
+                    forgotten(&r.owner.key, &crate::untrusted::path(&r.path), unfetched, shut)
+                })
+                .collect();
+            let how = kept_how(all_sealed);
+            let said = format!("Deleted project {name}: {}. {how}", lines.join("; "));
+            let _ = tx.send(Msg::Toast(Level::Warn, said));
+        }));
     }
 
     /// Why Closing record `id`'s close hasn't finished, once a try of it came to nothing.
@@ -1052,10 +1134,12 @@ impl App {
         let opened = !ssh && folders.iter().all(|f| (self.open_url)(&f.to_string_lossy()));
         let n = paths.len();
         let clones = if n == 1 { "clone" } else { "clones" };
+        let sealed = (self.clones.iter()).all(|r| !paths.contains(&r.path) || r.sealed);
         if opened {
             self.toast(format!(
-                "Opened the folder of the kept {clones}: {}. {KEPT_HOW}",
-                shown.join(", ")
+                "Opened the folder of the kept {clones}: {}. {}",
+                shown.join(", "),
+                kept_how(sealed)
             ));
         } else {
             self.copy_as(shown.join("\n"), Some(format!("the kept {clones}' paths")));
@@ -1104,6 +1188,12 @@ impl App {
         }
         let action = clone::recover(&self.clones[r], owned.is_some(), seen);
         let key = self.clones[r].owner.key.clone();
+        // A kept record looked at again in this run (`look_at_kept`) is only forgotten, once its
+        // folder is gone: what else is seen waits for the next start, unsaid.
+        if !start && self.clones[r].stage == Stage::Kept && action != Action::Forget {
+            self.recovering.remove(id);
+            return;
+        }
         match action {
             Action::Keep => {
                 self.recovering.remove(id);
@@ -1172,6 +1262,20 @@ impl App {
                 }
             }
             Action::Seal(at) => self.recover_step(r, Step::Seal(at)),
+            Action::Forget => {
+                self.recovering.remove(id);
+                let record = self.clones.remove(r);
+                if let Err(e) = self.try_save() {
+                    self.clones.insert(r, record);
+                    return self.warn(format!("{key}'s clone: couldn't forget it: {e}"));
+                }
+                self.imports.remove(id);
+                let path = crate::untrusted::path(&record.path);
+                self.toast(format!(
+                    "{key}'s kept clone at {path} is gone, so it's forgotten; {key} can be added \
+                     again"
+                ));
+            }
         }
         if renewed.is_some() {
             self.save();
@@ -1257,7 +1361,22 @@ impl App {
             (Step::Clear { then_drop: false, .. }, Ok(_)) => {
                 return self.retry_clone(r, None, true, true);
             }
-            (Step::Seal(_), Ok(_)) => self.clones[r].sealed = true,
+            (Step::Seal(_), Ok(_)) => {
+                self.clones[r].sealed = true;
+                if let Some(said) = self.imports.get_mut(id).and_then(|i| i.kept_said.take()) {
+                    self.warn(format!("{said}. {}", kept_how(true)));
+                }
+            }
+            (Step::Seal(_), Err(why))
+                if self.imports.get(id).is_some_and(|i| i.kept_said.is_some()) =>
+            {
+                let said =
+                    self.imports.get_mut(id).and_then(|i| i.kept_said.take()).unwrap_or_default();
+                self.warn(format!(
+                    "{said}, but couldn't be closed off: {why}. {}",
+                    kept_how(false)
+                ));
+            }
             (Step::Finish, Err(why)) => {
                 self.clones[r].stage = Stage::Kept;
                 self.warn(format!("{key}'s clone is kept: {why}"));

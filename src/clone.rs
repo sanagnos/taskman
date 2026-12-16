@@ -508,6 +508,9 @@ pub enum Action {
     Kept { seal: bool, why: String },
     /// Close off a kept folder, at its path or its removal name, that isn't yet.
     Seal(At),
+    /// Forget a kept record whose folder is gone, the user's to delete: nothing is left of it to
+    /// lose. Its branch and refs stay as they are.
+    Forget,
     /// Leave it, and use it for nothing this run: what's at its path couldn't be told.
     Wait(String),
 }
@@ -567,6 +570,10 @@ pub fn recover(record: &Record, owned: bool, seen: &Seen) -> Action {
                     why: "its folder isn't there any more; nothing was closed off".into(),
                 },
             }
+        }
+        // Deleted, as the user was told they may: only a folder seen to be gone, its parent there.
+        Stage::Kept if seen.at_path == Found::Absent && seen.removing == Found::Absent => {
+            Action::Forget
         }
         Stage::Kept if record.sealed => Action::Keep,
         // Looked for at its removal name too: a removal that failed leaves it there.
@@ -1131,6 +1138,9 @@ pub(crate) mod tests {
         let sealed = Record { sealed: true, ..record(Stage::Kept) };
         assert_eq!(recover(&sealed, true, &theirs), Action::Keep);
         assert_eq!(recover(&record(Stage::Kept), true, &other), Action::Keep);
+        // Kept, its folder gone: forgotten, sealed or not; one that can't be seen is waited on.
+        assert_eq!(recover(&record(Stage::Kept), true, &none), Action::Forget);
+        assert_eq!(recover(&sealed, true, &none), Action::Forget);
         let left_removing = seen(Absent, ours(false));
         assert_eq!(recover(&record(Stage::Kept), true, &left_removing), Action::Seal(At::Removing));
     }
@@ -1236,6 +1246,13 @@ pub(crate) mod tests {
                                         assert!(owned && stage == Stage::Cloning, "{case}");
                                     }
                                     Action::Drop if looked => assert!(*at_path == Absent, "{case}"),
+                                    // Only a kept record, with nothing left of its folder.
+                                    Action::Forget => assert!(
+                                        stage == Stage::Kept
+                                            && *at_path == Absent
+                                            && *removing == Absent,
+                                        "{case}"
+                                    ),
                                     // A close goes on only in its own folder, open.
                                     Action::Keep if stage == Stage::Closing => assert!(
                                         matches!(at_path, Ours { sealed: false, .. })

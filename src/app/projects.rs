@@ -1486,12 +1486,10 @@ impl App {
         // whose close keeps failing (its repository gone, say), which may never finish. A close
         // still trying waits, as does a clone whose ticket is open: its close keeps its work.
         let ours = |r: &&clone::Record| r.owner.repo == repo;
-        let let_go = |r: &clone::Record| match r.stage {
-            clone::Stage::Kept => true,
-            #[cfg(target_os = "linux")]
-            clone::Stage::Closing => self.close_why(&r.id).is_some(),
-            _ => false,
-        };
+        #[cfg(target_os = "linux")]
+        let let_go = |r: &clone::Record| self.let_go_with_project(r);
+        #[cfg(not(target_os = "linux"))]
+        let let_go = |r: &clone::Record| r.stage == clone::Stage::Kept;
         if let Some(r) =
             self.clones.iter().filter(ours).find(|r| r.stage == clone::Stage::Closing && !let_go(r))
         {
@@ -1547,10 +1545,10 @@ impl App {
             self.save();
         }
         self.rebuild_clients();
+        // Said once their folders are closed off, with what of them wasn't fetched.
         #[cfg(target_os = "linux")]
         if !forgotten.is_empty() {
-            let kept = self.let_go(forgotten);
-            return self.warn(format!("Deleted project {}; {kept}", project.name));
+            return self.let_go(untrusted::line(&project.name), forgotten);
         }
         #[cfg(not(target_os = "linux"))]
         drop(forgotten);

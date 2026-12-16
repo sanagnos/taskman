@@ -121,11 +121,24 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                     (proj.name.clone(), agents, open.count() - agents)
                 })
                 .unwrap_or_default();
+            // Its clones forgotten with it (S6's forget), named with what of them is lost.
+            #[cfg(target_os = "linux")]
+            let forgotten = app
+                .projects
+                .get(*p)
+                .map(|proj| app.forgotten_clones(&proj.repo))
+                .unwrap_or_default();
+            #[cfg(not(target_os = "linux"))]
+            let forgotten: Vec<String> = Vec::new();
+            let clones = match forgotten.is_empty() {
+                true => String::new(),
+                false => format!(" {}.", forgotten.join("; ")),
+            };
             draw_confirm(
                 f,
                 &format!("Delete project {name}?"),
                 &format!(
-                    "{} The repo, worktrees, branches and accounts are kept.",
+                    "{} The repo, worktrees, branches and accounts are kept.{clones}",
                     closes_too(agents, tickets)
                 ),
             );

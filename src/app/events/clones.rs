@@ -131,10 +131,17 @@ fn ready(name: &str) -> (App, usize, PathBuf, Record) {
 }
 
 /// Looks at each record as a start does (`recover_clones`), and waits until what's done with each
-/// is done, or it's left alone this run.
+/// is done, or it's left alone this run: a bounded wait, as a look started again at each answer
+/// would never end.
 fn recover(app: &mut App) {
     app.recover_clones();
-    settle_until(app, |app| app.recovering.values().all(Option::is_some));
+    for _ in 0..50 {
+        if app.recovering.values().all(Option::is_some) {
+            return;
+        }
+        settle(app);
+    }
+    panic!("looked at again at each answer");
 }
 
 /// Sets record `id`'s stage, as an earlier run left it.
@@ -1945,9 +1952,9 @@ fn a_close_after_a_failed_fetch_is_tried_again() {
     sh(
         &r.path,
         &format!(
-            "c=$(printf 'tree %s\\nauthor t <t@e> 1 +99999999\\ncommitter t <t@e> 1 +0000\\n\\nx\\n' \
-             $(git rev-parse 'HEAD^{{tree}}') | git hash-object -t commit --literally -w --stdin) \
-             && git update-ref {branch} $c"
+            "c=$(printf 'tree %s\\nauthor t <t@e> 1 +99999999\\n\
+             committer t <t@e> 1 +0000\\n\\nx\\n' $(git rev-parse 'HEAD^{{tree}}') \
+             | git hash-object -t commit --literally -w --stdin) && git update-ref {branch} $c"
         ),
     );
     app.close_at(i).unwrap();
@@ -2049,11 +2056,15 @@ fn a_kept_clone_is_opened_and_let_go_with_its_project() {
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains(&path) && said.contains("chmod"), "{said}");
     let p = app.projects.len() - 1;
+    app.mode = Mode::ConfirmDeleteProject(p);
+    let asked = draw(&mut app, 200, 24);
+    assert!(asked.contains("ENG-5's clone stays at"), "{asked}");
     app.delete_project(p);
     assert_eq!(app.projects.len(), p, "not deleted");
     assert!(app.clones.is_empty() && saved().clones.is_empty());
-    let said = toast(&app).unwrap_or_default();
-    assert!(said.contains(&format!("kept at {path}")), "{said}");
+    let said = deleted(&mut app);
+    let stays = format!("Deleted project web: ENG-5's clone stays at {path}, closed off. It's");
+    assert!(said.starts_with(&stays), "{said}");
     assert_eq!(mode_of(&r.path), 0, "not closed off");
 }
 
@@ -2077,14 +2088,106 @@ fn a_project_waits_for_a_close_unless_it_fails() {
     app.advance_closes();
     imported(&mut app);
     assert!(app.close_why(&r.id).is_some(), "its close didn't fail");
+    // Its dialog names what's lost, and the toast says it again once the folder is closed off.
+    let path = crate::untrusted::path(&r.path);
+    let lost = format!("ENG-5's last work wasn't fetched; its clone stays at {path}, closed off");
+    assert_eq!(app.forgotten_clones(&app.projects[p].repo.clone()), std::slice::from_ref(&lost));
+    app.mode = Mode::ConfirmDeleteProject(p);
+    let asked = draw(&mut app, 200, 24);
+    assert!(asked.contains("ENG-5's last work wasn't fetched"), "{asked}");
     app.delete_project(p);
     assert_eq!(app.projects.len(), p, "not deleted");
     assert!(app.clones.is_empty() && saved().clones.is_empty());
-    for _ in 0..200 {
-        if mode_of(&r.path) == 0 {
+    let said = deleted(&mut app);
+    assert!(said.starts_with(&format!("Deleted project web: {lost}. It's")), "{said}");
+    assert_eq!(mode_of(&r.path), 0, "not closed off");
+}
+
+/// What's said once a project's clones are let go, on a worker (`let_go`): a bounded wait.
+fn deleted(app: &mut App) -> String {
+    for _ in 0..20 {
+        let said = app.toast_log.iter().map(|l| &l.msg).find(|m| m.starts_with("Deleted project"));
+        if let Some(said) = said {
+            return said.clone();
+        }
+        settle(app);
+    }
+    panic!("nothing said of the project's clones");
+}
+
+/// Waits for the looks under way to be done: a bounded wait, as a look started again at each
+/// answer would never end.
+fn looked(app: &mut App) {
+    for _ in 0..20 {
+        if app.recovering.is_empty() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        settle(app);
     }
-    panic!("not closed off");
+    panic!("looked at again at each answer");
+}
+
+/// A kept clone whose folder the user deleted, as they were told they may, is forgotten at the
+/// next look, so its ticket can be added again; one that can't be looked at is kept, unsaid.
+#[test]
+fn a_kept_clone_deleted_by_hand_is_forgotten() {
+    if no_jail() || skipped_as_root() {
+        return;
+    }
+    let (mut app, i, _, r) = ready("web");
+    app.close_at(i).unwrap();
+    app.advance_closes();
+    kept(&mut app, &r.id);
+    let said = toast(&app).map(str::to_string);
+    // Its parent can't be read: kept, and nothing said.
+    let parent = r.path.parent().unwrap().to_path_buf();
+    mode(&parent, 0);
+    app.kept_looked = None;
+    app.poll_status();
+    assert!(app.recovering.contains_key(&r.id), "not looked at");
+    looked(&mut app);
+    mode(&parent, 0o700);
+    assert!(record(&app, &r.id).is_some(), "forgotten when it couldn't be looked at");
+    assert_eq!(toast(&app).map(str::to_string), said);
+    // Not looked at again before a minute is up.
+    sh(&parent, &format!("chmod -R u+rwx {0} && rm -rf {0}", r.path.display()));
+    app.poll_status();
+    assert!(app.recovering.is_empty(), "looked at again at once");
+    app.kept_looked = None;
+    app.poll_status();
+    assert!(app.recovering.contains_key(&r.id), "not looked at");
+    looked(&mut app);
+    assert!(record(&app, &r.id).is_none() && saved().clones.is_empty(), "not forgotten");
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("is gone, so it's forgotten; ENG-5 can be added again"), "{said}");
+    assert_eq!(app.closed_clones(&r.owner.repo), None);
+}
+
+/// A ticket added again while its clone closes takes its old CLI's reaper over: the close waits
+/// for that one too before its final import.
+#[test]
+fn a_close_waits_for_a_reaper_its_ticket_took_back() {
+    if no_jail() {
+        return;
+    }
+    let (mut app, i, _, r) = ready("web");
+    let p = app.projects.len() - 1;
+    app.close_at(i).unwrap();
+    let (gone, reaped) = std::sync::mpsc::channel::<()>();
+    let owner = (r.owner.repo.clone(), r.owner.key.clone());
+    app.keep_reaper(owner, Some(crate::session::Reaper::until(reaped)));
+    let added = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, true);
+    assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
+    let again = app.sel;
+    assert!(app.reapers.is_empty() && app.tickets[again].reaping(), "not taken over");
+    // Its own clone is refused, as the closing one still holds the folder and branch.
+    settle_until(&mut app, |app| !app.tickets[again].creating);
+    app.advance_closes();
+    assert!(app.fetching.is_empty(), "imported before the old CLI was gone");
+    drop(gone);
+    let reaper = app.tickets[again].reaper.take().unwrap();
+    reaper.wait();
+    app.advance_closes();
+    assert!(app.fetching.contains(&r.id), "the close imported nothing");
+    kept(&mut app, &r.id);
 }
