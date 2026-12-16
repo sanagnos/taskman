@@ -1,6 +1,5 @@
 ---
 source: src/ui/screens.rs
-assertion_line: 1063
 expression: "crate::app::test_support::draw_cursor(&mut app, 80, 24)"
 ---
 " taskman    │  ENG-52                           /src/acme-ENG-52 eng-52-login   "

@@ -1,6 +1,5 @@
 ---
 source: src/ui/screens.rs
-assertion_line: 1303
 expression: screen
 ---
 " taskman    │                                               "

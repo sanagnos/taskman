@@ -1003,7 +1003,11 @@ fn tabbing_through_a_form_keeps_the_dialog_still() {
     use SettingsItem::*;
     let h = 80;
     for w in [80, 100, 160] {
-        for item in [General, Project(0), Account(0), NewProject, NewAccount] {
+        // A project twice: its team's name short, and long enough to wrap if its hint changed
+        // with the focus.
+        let long = "Platform Engineering and Developer Tools";
+        let items = [General, Project(0), Project(0), Account(0), NewProject, NewAccount];
+        for (n, item) in items.into_iter().enumerate() {
             let mut app = acme_app();
             app.open_settings(item, false);
             let listed = draw(&mut app, w, h);
@@ -1011,7 +1015,8 @@ fn tabbing_through_a_form_keeps_the_dialog_still() {
             // A project's form lists the tracker's teams and gh's accounts once it's edited, and
             // its hints change with what they find: from there on it keeps its size.
             if item == Project(0) {
-                answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+                let team = if n == 1 { "Engineering" } else { long };
+                answer_choices(&mut app, Ok(&[("ENG", team)]));
                 gh_lists(&mut app, "github.com", &["you", "you-work"]);
             }
             let first = draw(&mut app, w, h);
@@ -1031,7 +1036,8 @@ fn tabbing_through_a_form_keeps_the_dialog_still() {
                 app.on_key(key(KeyCode::Tab));
             }
         }
-        // The Add form, for an agent and for a ticket: Type changes the fields, so each has its own.
+        // The Add form, for an agent and for a ticket: Type changes the fields, so each has its
+        // own.
         for ticket in [false, true] {
             let mut app = acme_app();
             app.on_key(ctrl('a'));

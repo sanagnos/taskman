@@ -1185,7 +1185,9 @@ fn editing_keys(focused: &crate::app::Field) -> Vec<(&'static str, &'static str)
         ("Enter", "save")
     };
     let mut keys = vec![enter, ("Tab", "next field")];
-    if focused.list.picks > 0 {
+    // A list shown only while focused counts before it's shown, so the keys a field will take
+    // are known while another is focused (`keys_height`).
+    if focused.list.picks > 0 || focused.list.focused_lines > 0 {
         keys.insert(0, ("↑/↓", "choose"));
     } else if !focused.is_text() {
         keys.push(("←/→", "change choice"));
@@ -2133,6 +2135,11 @@ mod tests {
         form.focus = 0;
         form.fields[0].list.picks = 3;
         assert_eq!(keys(&form), [("↑/↓", "choose"), ("Enter", "save"), ("Tab", "next field")]);
+        // A list it shows only while focused has the same keys before it's shown, so another
+        // field's focus can keep their rows.
+        let mut unfocused = Field::text("Branch", "", "");
+        unfocused.list.focused_lines = 3;
+        assert_eq!(editing_keys(&unfocused), keys(&form));
         // At the bottom of the form, broken between hints at its width.
         let mut all = keys(&form);
         all.extend([("ctrl+u", "clear"), ("Esc", "cancel")]);

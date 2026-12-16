@@ -272,8 +272,9 @@ fn choice_rows(form: &mut Form, signs_in: bool) {
                     list.lines.push(format!("{}; type to narrow", more.join(" · ")));
                 }
             }
+            // The same focused or not, so a long name doesn't wrap onto another row as the focus
+            // comes; the keys say ↑/↓ picks another.
             match all.iter().find(|c| c.key == typed) {
-                Some(c) if focused => format!("{} · ↑/↓ for another", untrusted::line(&c.name)),
                 Some(c) => untrusted::line(&c.name),
                 None if typed.is_empty() => format!(
                     "↑/↓ to pick one of the {} {what} this account can see, or type to narrow",
