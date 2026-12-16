@@ -697,6 +697,8 @@ impl App {
         // One whose write may not have lasted counts once its import, tried again, makes it last.
         let published = published.filter(|p| imports.retry.as_ref().is_none_or(|r| r.g != p.g));
         imports.published = imports.published.max(published.as_ref().map_or(0, |p| p.g));
+        // The one place a retry goes: what an import's answer published is counted above, and
+        // read here after each.
         if imports.retry.as_ref().is_some_and(|r| r.g <= imports.published) {
             imports.retry = None;
         }
@@ -799,10 +801,8 @@ impl App {
             let next = Instant::now() + retry_wait(first, tries);
             imports.retry = Some(Retry { g, tries, next, note });
         }
-        if imports.retry.as_ref().is_some_and(|r| r.g <= imports.published) {
-            imports.retry = None;
-        }
-        // Its files changed: read again, which sets the note.
+        // Its files changed: read again, which sets the note, and lets the retry go once its
+        // generation or a later one is published.
         imports.stamps = None;
         let new = self.read_imports(i);
         let name = self.tickets[i].t.display().to_string();
