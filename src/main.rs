@@ -1092,6 +1092,25 @@ fn edit(terminal: &mut Term, path: &std::path::Path, enhanced: bool) -> Result<(
 mod tests {
     use super::*;
 
+    /// cargo-about fills a licence it finds no file for from SPDX's template, and a clarification
+    /// in about.toml whose checksum no longer matches only warns and goes back to the templates:
+    /// the notices `--licenses` prints and the archives carry would then name no one, or someone
+    /// else.
+    #[test]
+    fn the_notices_carry_real_copyright_lines() {
+        let notices = include_str!("../LICENSE-THIRD-PARTY");
+        for template in ["<year>", "<owner>", "Internet Systems Consortium"] {
+            assert!(
+                !notices.contains(template),
+                "LICENSE-THIRD-PARTY has {template:?} from a template: see about.toml"
+            );
+        }
+        // AWS-LC's own LICENSE, which about.toml points cargo-about at.
+        if notices.contains("  aws-lc-sys <") {
+            assert!(notices.contains("Eric Young"), "AWS-LC's notices are missing: see about.toml");
+        }
+    }
+
     #[test]
     fn the_tui_the_service_pane_and_resume_make_paths_full() {
         let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
