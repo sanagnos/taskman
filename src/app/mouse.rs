@@ -428,8 +428,6 @@ impl App {
         });
     }
 
-    /// Scrolls the Claude pane. Claude Code's full-screen mode has no scrollback for us to
-    /// walk through: it scrolls itself when it gets mouse-wheel events, so pass them on.
     /// The needs-you view's mouse: a click on a session in the sidebar shows it, and the wheel
     /// scrolls the list or the session shown. No text is selected there.
     fn answer_mouse(&mut self, ev: MouseEvent) {
@@ -476,8 +474,9 @@ impl App {
         }
     }
 
-    /// The wheel over session `i`'s pane, at `pos`: to the CLI when it asks for the mouse, else
-    /// its history scrolls.
+    /// Scrolls session `i`'s pane, for the wheel at `pos`. Claude Code's full-screen mode has no
+    /// scrollback for us to walk through: it scrolls itself when it gets mouse-wheel events, so
+    /// they go to a CLI that asks for the mouse; otherwise its history scrolls.
     fn scroll_claude_at(&mut self, i: usize, pos: Position, up: bool) {
         let area = self.areas.claude;
         let Some(s) = self.tickets.get(i).and_then(|tv| tv.session.as_ref()) else { return };

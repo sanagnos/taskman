@@ -263,8 +263,11 @@ impl App {
         if self.keys_held() {
             return;
         }
-        self.chose();
-        if !self.type_into(i, key) {
+        // Only a key that reached it chooses it: one running elsewhere stays unchosen, so it still
+        // gives way to one that can be answered here.
+        if self.type_into(i, key) {
+            self.chose();
+        } else {
             let tv = &self.tickets[i];
             let name = tv.t.display().to_string();
             let p = keys::prefix();
@@ -306,16 +309,17 @@ impl App {
                 && o.t.agent.is_some() == t.agent.is_some()
                 && o.t.display().eq_ignore_ascii_case(name)
         });
-        match (&t.agent, clash) {
-            (None, false) => t.key.clone(),
-            (None, true) => crate::store::session_name(
-                t,
-                &self.projects,
-                self.tickets.iter().map(|o| &o.t),
-                &[],
-            ),
-            (Some(_), false) => format!("✦ {name}"),
-            (Some(_), true) => {
+        if !clash {
+            return if t.agent.is_some() { format!("✦ {name}") } else { t.key.clone() };
+        }
+        let session =
+            crate::store::session_name(t, &self.projects, self.tickets.iter().map(|o| &o.t), &[]);
+        match (&t.agent, session.rsplit_once('/')) {
+            (None, _) => session,
+            // Two projects by the same name have the same agent keys, which the session's name
+            // tells apart (with the start of the folder's hash): its project part is used here.
+            (Some(_), Some((project, _))) => format!("✦ {project}/{name}"),
+            (Some(_), None) => {
                 let project = self.project_of(t).map_or("", |p| self.projects[p].name.as_str());
                 format!("✦ {project}/{name}")
             }
