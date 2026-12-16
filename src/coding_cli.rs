@@ -8,6 +8,7 @@ use crate::statusline;
 use crate::store::{self, Cli};
 use crossterm::event::KeyCode;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// A fork's first launch (`Cli::fork_args`): the conversation it copies, and what it starts with.
 pub struct ForkStart<'a> {
@@ -91,6 +92,18 @@ impl Cli {
         match self {
             Cli::Claude => true,
             Cli::Codex => false,
+        }
+    }
+
+    /// How long after its hook's process started a turn's end has its git calls over
+    /// (`hook::log_turn`): well inside what the CLI gives a hook, as taskman sets it (Claude Code
+    /// 5 s, Codex 3 s), since one it ends hasn't written the turn's line. What's left is for
+    /// writing the line, ending the hook, a git stopped later than asked and a pause of the whole
+    /// machine (see "`on origin` is what git recorded" in docs/design.md).
+    pub fn stop_git_deadline(self) -> Duration {
+        match self {
+            Cli::Claude => Duration::from_millis(2500),
+            Cli::Codex => Duration::from_millis(1500),
         }
     }
 

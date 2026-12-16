@@ -8,7 +8,7 @@ mod common;
 
 use common::{Tui, scratch_dir, script, taskman};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A CLI that reports a conversation of its own through the real hooks, as Claude does: a
 /// SessionStart as it starts, with the id it was told to resume or a new one, and a SessionEnd on
@@ -382,10 +382,27 @@ fn a_turns_end_records_the_tasks_its_cli_still_runs() {
     assert!(!noted(&record) && record.contains(r#""state":"done""#), "{record}");
 }
 
-/// The real command with its real limits, started and given a Stop in the session at `repo`, whose
-/// turn began at `head`, with `git` first on PATH. Returns it and its status file.
-fn start_stop(dir: &Path, repo: &Path, head: &str, git: &str) -> (std::process::Child, PathBuf) {
+/// How a test starts the hook: for which CLI, by its label as `--cli` gives it (none, as for a
+/// session a much older taskman started), and how long its process waits once forked, before
+/// taskman runs in it: a slow start, which the system has recorded by then.
+#[derive(Default, Clone, Copy)]
+struct Hook {
+    cli: Option<&'static str>,
+    slow_start: Duration,
+}
+
+/// The real command with its real limits, started as `hook` says and given a Stop in the session
+/// at `repo`, whose turn began at `head`, with `git` first on PATH. Returns it, its status file
+/// and when it was spawned.
+fn start_stop(
+    dir: &Path,
+    repo: &Path,
+    head: &str,
+    git: &str,
+    hook: Hook,
+) -> (std::process::Child, PathBuf, Instant) {
     use std::io::Write as _;
+    use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
     let bin = dir.join("git-stub");
     std::fs::create_dir_all(&bin).unwrap();
@@ -397,40 +414,53 @@ fn start_stop(dir: &Path, repo: &Path, head: &str, git: &str) -> (std::process::
     let begun = format!("{{\"head\":\"{head}\",\"ts\":1}}\n");
     std::fs::write(status.with_extension("turn.jsonl"), begun).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-    let mut child = taskman(dir)
-        .args(["hook", "done"])
+    let mut cmd = taskman(dir);
+    cmd.args(["hook", "done"])
         .env("TASKMAN_STATUS_FILE", &status)
         .env("TASKMAN_CWD", repo)
         .env("PATH", path)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stdout(Stdio::null());
+    if let Some(cli) = hook.cli {
+        cmd.env("TASKMAN_CLI", cli);
+    }
+    if !hook.slow_start.is_zero() {
+        let wait = hook.slow_start;
+        // SAFETY: the child only sleeps, which is async-signal-safe, before its exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                std::thread::sleep(wait);
+                Ok(())
+            });
+        }
+    }
+    let spawned = Instant::now();
+    let mut child = cmd.spawn().unwrap();
     let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"Done."}"#;
     child.stdin.take().unwrap().write_all(stop.as_bytes()).unwrap();
-    (child, status)
+    (child, status, spawned)
 }
 
-/// How long a hook took, from the test's start of it to its end, and how much of that went to
-/// starting it: the hook can count only what comes after it's started.
+/// How long a hook took, from just before it was spawned to its end, as a CLI times it, and how
+/// much of that went before spawn returned: the fork, which the hook can't count, its exec, which
+/// it can, and a slow start.
 struct Took {
     all: Duration,
-    starting: Duration,
+    spawning: Duration,
 }
 
 impl std::fmt::Debug for Took {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}, {:?} of it to start the hook", self.all, self.starting)
+        write!(f, "{:?}, {:?} of it spawning the hook", self.all, self.spawning)
     }
 }
 
 /// [`start_stop`], run to its end. Returns the log's text and how long the hook took.
-fn stop_with_git(dir: &Path, repo: &Path, head: &str, git: &str) -> (String, Took) {
-    let started = std::time::Instant::now();
-    let (mut child, status) = start_stop(dir, repo, head, git);
-    let starting = started.elapsed();
+fn stop_with_git(dir: &Path, repo: &Path, head: &str, git: &str, hook: Hook) -> (String, Took) {
+    let (mut child, status, spawned) = start_stop(dir, repo, head, git, hook);
+    let spawning = spawned.elapsed();
     assert!(child.wait().unwrap().success());
-    let took = Took { all: started.elapsed(), starting };
+    let took = Took { all: spawned.elapsed(), spawning };
     (std::fs::read_to_string(status.with_extension("events.jsonl")).unwrap(), took)
 }
 
@@ -442,7 +472,7 @@ fn a_hook_ended_by_sigterm_stops_its_git() {
     let dir = scratch_dir("hook-sigterm");
     let pids = dir.join("git.pids");
     let git = format!("#!/bin/sh\necho $$ >> '{}'\nexec sleep 60\n", pids.display());
-    let (mut child, _) = start_stop(&dir, &dir, "abc", &git);
+    let (mut child, _, _) = start_stop(&dir, &dir, "abc", &git, Hook::default());
     // Its pid written, not only the file made: the shell makes the file before `echo` writes to
     // it, and a git stopped in between (as the hook does on the signal) leaves it empty.
     let written = || std::fs::read_to_string(&pids).is_ok_and(|p| p.ends_with('\n'));
@@ -461,32 +491,67 @@ fn a_hook_ended_by_sigterm_stops_its_git() {
     assert!(common::wait_until(|| !started.iter().any(|&p| alive(p))), "git runs on: {started:?}");
 }
 
-/// What Codex gives a hook before it ends it (`CODEX_HOOK_TIMEOUT`); Claude gives 5 s.
+/// What Codex gives a hook before it ends it (`CODEX_HOOK_TIMEOUT`).
 const HOOK_LIMIT: Duration = Duration::from_secs(3);
 
+/// What Claude Code gives a hook before it ends it, as taskman sets it (`CLAUDE_HOOK_TIMEOUT`).
+const CLAUDE_HOOK_LIMIT: Duration = Duration::from_secs(5);
+
+/// A git that ignores being asked to end, as `sleep` inherits the ignored signal.
+const STUBBORN_GIT: &str = "#!/bin/sh\ntrap '' TERM\nsleep 60\n";
+
 /// A git that hangs must not cost the turn's line: the CLI ends a hook that takes too long, Codex's
-/// at 3 s, so the hook has to be over by then, and it has its git calls over 1.5 s from its own
-/// start. Sleeping, not working, so a busy machine doesn't change how long this takes by much.
+/// at 3 s, so the hook has to be over by then. A session that doesn't say which CLI it runs has its
+/// git calls over 1.5 s from the hook's start, as a Codex session does. Sleeping, not working, so a
+/// busy machine doesn't change how long this takes by much.
 #[test]
 fn a_hung_git_still_leaves_the_turns_line() {
     let dir = scratch_dir("hook-hung-git");
-    let (log, took) = stop_with_git(&dir, &dir, "abc", "#!/bin/sh\nexec sleep 60\n");
+    let hung = "#!/bin/sh\nexec sleep 60\n";
+    let (log, took) = stop_with_git(&dir, &dir, "abc", hung, Hook::default());
     assert!(log.contains(r#""message":"Done.""#), "{log}");
     assert!(!log.contains("commits") && !log.contains("on_origin"), "{log}");
     assert!(took.all < HOOK_LIMIT, "{took:?}");
 }
 
 /// Nor one that doesn't end when it's asked to at its limit, which is given a moment more before
-/// it's killed: that moment is within the hook's time too. The hook's calls take all of the 1.5 s
-/// from its start (`STOP_DEADLINE`), however long starting it took, which leaves 1.5 s of the 3
-/// for the test's starting it, writing the line, ending it and a busy machine. On a slow machine,
-/// the message says how much went to starting the hook, before it could count any.
+/// it's killed: that moment is within the hook's time too. In a Codex session the hook's calls
+/// take all of the 1.5 s from its start (`Cli::stop_git_deadline`), which leaves 1.5 s of the 3
+/// for spawning it, writing the line, ending it and a busy machine. On a slow machine, the message
+/// says how much went to spawning the hook.
 #[test]
 fn a_hung_git_that_ignores_being_stopped_still_leaves_the_turns_line() {
     let dir = scratch_dir("hook-stubborn-git");
-    let (log, took) = stop_with_git(&dir, &dir, "abc", "#!/bin/sh\ntrap '' TERM\nsleep 60\n");
+    let codex = Hook { cli: Some("Codex"), ..Hook::default() };
+    let (log, took) = stop_with_git(&dir, &dir, "abc", STUBBORN_GIT, codex);
     assert!(log.contains(r#""message":"Done.""#), "{log}");
     assert!(took.all < HOOK_LIMIT, "{took:?}");
+}
+
+/// A hook a busy machine was slow to start has less time for git, not more time in all: the
+/// deadline counts from its process's start, which the system recorded before taskman ran in it.
+/// Counted from when the hook read the Stop, as it was, this took 3.3 s.
+#[test]
+fn a_hook_slow_to_start_still_leaves_the_turns_line() {
+    let dir = scratch_dir("hook-slow-start");
+    let slow = Hook { cli: Some("Codex"), slow_start: Duration::from_millis(1200) };
+    let (log, took) = stop_with_git(&dir, &dir, "abc", STUBBORN_GIT, slow);
+    assert!(log.contains(r#""message":"Done.""#), "{log}");
+    assert!(took.all < HOOK_LIMIT, "{took:?}");
+}
+
+/// Claude Code gives a hook 5 s, so a Claude session's turn's end keeps more time for git than a
+/// Codex session's: two calls with the whole 800 ms and their grace each, as before the deadline
+/// counted from the hook's start, where a Codex session's are over by 1.5 s. A slow repository's
+/// later calls, its log among them, still get time.
+#[test]
+fn a_claude_sessions_turn_end_gives_git_more_time() {
+    let dir = scratch_dir("hook-claude-git");
+    let claude = Hook { cli: Some("Claude"), ..Hook::default() };
+    let (log, took) = stop_with_git(&dir, &dir, "abc", STUBBORN_GIT, claude);
+    assert!(log.contains(r#""message":"Done.""#), "{log}");
+    assert!(took.all >= Duration::from_millis(2100), "{took:?}");
+    assert!(took.all < CLAUDE_HOOK_LIMIT, "{took:?}");
 }
 
 /// A log too slow to answer isn't a default branch that's gone: asking again without leaving it out
@@ -515,7 +580,7 @@ fn a_slow_log_doesnt_claim_the_default_branchs_commits() {
          exec '{}' \"$@\"\n",
         path.display()
     );
-    let (log, _) = stop_with_git(&dir, &repo, start, &stub);
+    let (log, _) = stop_with_git(&dir, &repo, start, &stub, Hook::default());
     assert!(log.contains(r#""message":"Done.""#), "{log}");
     assert!(!log.contains("commits"), "the rebase's commit isn't the turn's: {log}");
 }

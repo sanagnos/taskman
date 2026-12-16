@@ -1,12 +1,12 @@
 //! What taskman learns of a process that isn't its child: whether it's there, whether it's still
 //! the same one, what it was started with and its environment; and of its own, how long ago it
-//! started. The one place that reads them
-//! differently by operating system: /proc on Linux, `proc_pidinfo` and sysctl's `KERN_PROCARGS2`
-//! on macOS. What can't be read is `Read::Unknown`, never taken for an answer: callers decide what
-//! unknown means where acting on a wrong guess would kill or abandon something. Another user's
-//! process is `Read::Foreign`, whatever can be read of it, as taskman's own processes are this
-//! user's; on macOS only its start time says so, and only root could read more of it. This file
-//! uses nothing of taskman's own, so its macOS half can be checked on its own.
+//! started. The one place that reads them differently by operating system: /proc on Linux,
+//! `proc_pidinfo` and sysctl's `KERN_PROCARGS2` on macOS. What can't be read is `Read::Unknown`,
+//! never taken for an answer: callers decide what unknown means where acting on a wrong guess
+//! would kill or abandon something. Another user's process is `Read::Foreign`, whatever can be
+//! read of it, as taskman's own processes are this user's; on macOS only its start time says so,
+//! and only root could read more of it. This file uses nothing of taskman's own, so its macOS half
+//! can be checked on its own.
 //!
 //! On macOS, the environment of a process the system restricts (a platform binary's, Apple's own,
 //! under System Integrity Protection) reads as empty: the kernel gives only its words.
@@ -264,8 +264,9 @@ mod imp {
     pub fn own_age() -> Option<Duration> {
         // SAFETY: getpid reads no memory and can't fail.
         let info = bsd_info(unsafe { libc::getpid() })?;
-        let usec = u32::try_from(info.pbi_start_tvusec).ok()?;
-        let start = UNIX_EPOCH + Duration::new(info.pbi_start_tvsec, usec * 1000);
+        let usec = Some(info.pbi_start_tvusec).filter(|&u| u < 1_000_000)?;
+        let since_epoch = Duration::from_secs(info.pbi_start_tvsec) + Duration::from_micros(usec);
+        let start = UNIX_EPOCH.checked_add(since_epoch)?;
         SystemTime::now().duration_since(start).ok()
     }
 
@@ -546,6 +547,28 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
+
+        /// Whatever /proc's field and the ticks a second, reading it never panics.
+        #[test]
+        fn age_since_boot_takes_anything(ticks in "[0-9]{0,22}|\\PC{0,24}", hz: libc::c_long, now: u64) {
+            let _ = age_since_boot(&ticks, hz, Duration::from_nanos(now));
+        }
+
+        /// A start `secs` whole seconds after boot, in ticks of any rate, is `extra` before a
+        /// `now` that much later; a tick later than `now` is no age.
+        #[test]
+        fn age_since_boot_counts_from_the_start(
+            secs in 0u64..10_000_000,
+            hz in 1u32..100_000,
+            extra in 0u64..10_000_000_000,
+        ) {
+            let ticks = secs * u64::from(hz);
+            let now = Duration::from_secs(secs) + Duration::from_nanos(extra);
+            let hz = libc::c_long::from(hz);
+            prop_assert_eq!(age_since_boot(&ticks.to_string(), hz, now), Some(Duration::from_nanos(extra)));
+            let later = (ticks + 1).to_string();
+            prop_assert_eq!(age_since_boot(&later, hz, Duration::from_secs(secs)), None);
+        }
 
         /// Any words and environment read back as they were written. Not an empty first word,
         /// which reads as the padding after the path, as it does for `ps`.
