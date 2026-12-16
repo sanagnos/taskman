@@ -60,7 +60,7 @@ module clone_import {
   type Pub = { g: int, out: Out, commit: Set[int], byClose: bool }
 
   /// An import's reservation, a file of the record's beside the counter: the bytes its objects
-  /// take, the objects (`tip` stands for the files it names) and the counter's total once they
+  /// take, the objects (`tip` stands for the commit it names) and the counter's total once they
   /// are in. Settled, it sets the counter to the total if the objects are in, or below it by the
   /// bytes if not: a value either way, so settling twice comes to the same.
   type Resv = { on: bool, bytes: int, tip: Set[int], total: int }

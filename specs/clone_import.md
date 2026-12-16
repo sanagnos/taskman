@@ -15,7 +15,7 @@ Three parts, kept apart:
   - The close's worker: the owner lock, then the record lock, re-read (Closing), begin a fresh `g_close` above every wanted `g`, the same import for it, go on only with `g_close`'s own published outcome (else it stays Closing and waits for retry or forget), the removal check (commits not in `import`, or files not committed; it can fail to tell, which keeps the clone), then removal or Kept.
 - **An account of what happened** (`acct`, `broke`), which taskman's rules never read: the highest `g` an observed turn end is owed, the highest `g` ever published, the close's `g_close` and whether it was begun with the record Closing and the session gone, and notes made as a ref moves, an outcome is published or the clone is removed, judged by the state as it really is then.
 
-**The reservation.** Before moving objects in, the import writes a reservation beside the byte counter, durably: the bytes, the commit they bring (`tip` here), each file it will move in with its size, and the counter's total once they're in. The first thing the record lock's next holder does is settle a reservation that's still there, as one is only after a crash: the counter is set to the total if the commit is in the repository (or that can't be told), and to the total less the bytes if it isn't, then the reservation is removed. Each is a value written, not an amount added, so a crash during a settle and the settle done again come to the same. The model moves the objects in at once. In the code a crash can leave some files in and not others; with the commit not yet whole, the counter is set to the total less the sizes of the files not in, so only those that got in are counted. Settling by the commit, not the files, keeps the count when the user's git has repacked the objects since.
+**The reservation.** Before moving objects in, the import writes a reservation beside the byte counter, durably: the bytes, the commit they bring (`tip` here), each file it will move in with its size, and the counter's total once they're in. Before it reads the counter, the record lock's next holder settles a reservation that's still there, as one is only after a crash: the counter is set to the total if the commit is in the repository (or that can't be told), and to the total less the bytes if it isn't, then the reservation is removed. Each is a value written, not an amount added, so a crash during a settle and the settle done again come to the same. The model moves the objects in at once. In the code a crash can leave some files in and not others; with the commit not yet whole, the counter is set to the total less the sizes of the files not in, so only those that got in are counted. Settling by the commit, not the files, keeps the count when the user's git has repacked the objects since.
 
 Commits are sets of commit ids (a commit and its history), so "in `import`" is a subset test, and a fork is representable.
 
@@ -83,17 +83,17 @@ Each of these is a counterexample the checker finds in the design as the spec st
 
 ## Size
 
-**Last checked** 2026-12-15, `clone_import_check.sh --all` on 8 arm64 cores with `SPECS_HEAP=24G`, in 1 hour 18 minutes: all good. The safety invariants hold over 26,694,273 states, and each liveness property over 7,838,337 in the small model; every observation is reached; the three known counterexamples, `forgetUnlocked` and each broken rule fail their property, as they should.
+**Last checked** 2026-12-16, `clone_import_check.sh --all` on 8 arm64 cores with `SPECS_HEAP=24G`, in 1 hour 30 minutes of checking: all good. The safety invariants hold over 27,031,069 states, and each liveness property over 8,190,214 in the small model; every observation is reached; the two known counterexamples, `forgetUnlocked` and each broken rule fail their property, as they should.
 
-Checked with Quint 0.34.0 and TLC, on 8 cores with a 5 GB heap, the script's default, which is enough for every run:
+Checked with Quint 0.34.0 and TLC; the times are that check's. The script's default heap is 5 GB.
 
 | Run | States | Time |
 |---|---|---|
-| `ok`, the safety invariants (two imports at once, a crash) | 26.7 million | 10 minutes |
+| `ok`, the safety invariants (two imports at once, a crash) | 27.0 million | 7 minutes |
 | each observation | stops at the first state reaching it | under 2 minutes each |
-| `small`, `wantedPublished` | 7.8 million | 18 minutes |
-| `small`, `turnsPublished` | 7.8 million | 29 minutes |
-| `small`, `closeFinishes` | 7.8 million | 44 minutes |
+| `small`, `wantedPublished` | 8.2 million | 15 minutes |
+| `small`, `turnsPublished` | 8.2 million | 15 minutes |
+| `small`, `closeFinishes` | 8.2 million | 36 minutes |
 | each counterexample and broken rule | stops at the first violation | under 2 minutes each |
 
 Two liveness properties at once ran far slower than one (a run of `turnsPublished` and `closeFinishes` together was stopped after 20 minutes, still exploring), so each has a run of its own. A second crash, or three turns, wasn't tried within the time box: the full model grows several times over with each. That's residual risk, covered by S5's and S6's tests that kill the worker at each durable write.

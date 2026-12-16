@@ -149,7 +149,9 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
     let so_far = match std::fs::read_to_string(&counted).map(|t| t.trim().parse::<u64>()) {
         Ok(Ok(n)) => n,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        // Never read as none: as much as the clone holds, which its fetches can't have passed.
+        // Never read as none: counted again from what the clone holds now. That's a floor, not
+        // what was brought (the session can have shrunk its clone since), and a recount that
+        // fails stops the fetch.
         _ => {
             let n = objects_in_clone(host, &git_dir, left())?;
             set_count(&counted, n)?;
@@ -217,7 +219,7 @@ pub fn fetch(host: &Host, record: &Record, why: Why, limit: Duration) -> Result<
         .filter_map(|l| l.split_once('\t'))
         .find(|(_, name)| *name == wanted)
         .map(|(id, _)| id.to_string())
-        .filter(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|id| object_id(id))
         .ok_or_else(|| format!("its clone has no branch {}", record.branch))?;
     let incoming = objects.join(format!("{INCOMING}{}-{}", record.id, random()?));
     let brought = (|| {
@@ -324,7 +326,7 @@ const RESERVED_FILES: usize = 64;
 /// under the objects folder with its size, and the counter's total once they're in. The record's
 /// lock is held from before it's written to after it's gone, and its next holder settles one a
 /// fetch stopped part-way left before anything else (`settle`), so wherever a fetch is stopped,
-/// the counter comes to match what it put in the repository (design.md's S5).
+/// the counter comes to match what it put in the repository (spec S5).
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct Reservation {
     bytes: u64,
@@ -367,16 +369,26 @@ fn reserve(
     Ok(bytes)
 }
 
+/// Whether `id` is an object's id as git writes one: 40 or 64 hex digits, so never an option, a
+/// revision's expression or a ref's name.
+fn object_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Whether `commit` is in the user's repository at `repo`: None when that can't be told.
 fn commit_present(host: &Host, repo: &Path, commit: &str, limit: Duration) -> Option<bool> {
+    if !object_id(commit) {
+        return None;
+    }
     let mut cmd = user_git(host, repo).ok()?;
     cmd.args(["cat-file", "-e", commit]);
     limited(&mut cmd, None);
     let o = bounded(&mut cmd, limit).ok()?;
-    // Not there: 1, and nothing said; anything else can't be told.
+    // Not there: 1, and nothing said but, in a partial clone, that lazy fetching is off; anything
+    // else can't be told.
     match o.status.code() {
         Some(0) => Some(true),
-        Some(1) if o.stderr.is_empty() => Some(false),
+        Some(1) if lazy_judged(&String::from_utf8_lossy(&o.stderr)) == Lazy::Off => Some(false),
         _ => None,
     }
 }
@@ -1113,9 +1125,19 @@ fn hex16(s: &str) -> bool {
 }
 
 /// One fetch of a clone at a time, across taskman and its hooks: a file lock in taskman's state,
-/// by the record's id. Held while the file is open.
+/// by the record's id. Held until it's dropped.
 struct Lock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for Lock {
+    /// Let go of at once: a child forked meanwhile on another thread holds a copy of the
+    /// descriptor until it runs its program, and a flock goes only when every copy is closed, or
+    /// one is unlocked.
+    fn drop(&mut self) {
+        // SAFETY: flock on the descriptor this lock owns; it reads or writes no memory.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl Lock {
@@ -1140,7 +1162,7 @@ impl Lock {
     /// The lock on record `id`'s fetches, if no one holds it now.
     fn try_take(host: &Host, id: &str) -> Option<Lock> {
         let file = Self::open(host, id).ok()?;
-        Self::try_lock(&file).then_some(Lock { _file: file })
+        Self::try_lock(&file).then_some(Lock { file })
     }
 
     /// The lock on record `id`'s fetches, waited for until `until`.
@@ -1148,7 +1170,7 @@ impl Lock {
         let file = Self::open(host, id).map_err(|e| format!("couldn't lock its fetches: {e}"))?;
         loop {
             if Self::try_lock(&file) {
-                return Ok(Lock { _file: file });
+                return Ok(Lock { file });
             }
             if Instant::now() >= until {
                 return Err("another fetch of its branch is running; it fetches again later".into());
@@ -1380,6 +1402,48 @@ pub(crate) mod tests {
         clear_record_counts(&host, id);
         assert!(ours.iter().all(|f| !clones.join(f).exists()));
         assert!(kept.iter().all(|f| clones.join(f).exists()));
+    }
+
+    /// A lock is let go of when it's dropped, while a child another thread forked meanwhile holds
+    /// a copy of its descriptor, not yet running its program.
+    #[test]
+    fn a_lock_is_let_go_of_while_a_forked_child_holds_it() {
+        use std::os::unix::process::CommandExt;
+        let Some(host) = jail::require() else { return };
+        let id = "0123456789abcdef";
+        let held = Lock::try_take(&host, id).unwrap();
+        // One pipe says the child is forked, the other lets it go on.
+        let (mut forked, mut go) = ([0; 2], [0; 2]);
+        // SAFETY: pipe fills the two-int arrays it's given.
+        assert!(unsafe {
+            libc::pipe(forked.as_mut_ptr()) == 0 && libc::pipe(go.as_mut_ptr()) == 0
+        });
+        let mut cmd = std::process::Command::new("true");
+        // SAFETY: write and read are bare system calls, safe between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut b = 0u8;
+                libc::write(forked[1], (&raw const b).cast(), 1);
+                libc::read(go[0], (&raw mut b).cast(), 1);
+                Ok(())
+            });
+        }
+        // `spawn` waits for the program to start, which waits for `go`.
+        let child = std::thread::spawn(move || cmd.status().unwrap());
+        let mut b = 0u8;
+        // SAFETY: reads one byte into `b`.
+        assert_eq!(unsafe { libc::read(forked[0], (&raw mut b).cast(), 1) }, 1);
+        drop(held);
+        let again = Lock::try_take(&host, id);
+        // SAFETY: writes one byte from `b`, then closes the descriptors this test made.
+        unsafe {
+            libc::write(go[1], (&raw const b).cast(), 1);
+            for fd in forked.into_iter().chain(go) {
+                libc::close(fd);
+            }
+        }
+        assert!(child.join().unwrap().success());
+        assert!(again.is_some(), "still held by the forked child");
     }
 
     /// A counter that can't be read is never read as none: it's counted again from the clone,
@@ -1826,6 +1890,34 @@ pub(crate) mod tests {
         let saved = std::fs::read_to_string(host.state.join("clones/lazy-fetch-probe")).unwrap();
         let yes = if probed == Lazy::Off { "yes\t" } else { "no\t" };
         assert!(saved.starts_with(yes), "{saved}");
+    }
+
+    /// In a partial clone, a fetch stopped after its reservation is counted once: git's warning
+    /// that lazy fetching is off, beside an absent commit, still says it's absent.
+    #[test]
+    fn a_partial_clones_stopped_fetch_is_counted_once() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let Some((host, repo, r, _)) = ready("partial-stop") else { return };
+        // Where the record's lock is, as a fetch has it before it asks.
+        std::fs::create_dir_all(host.state.join("clones")).unwrap();
+        match probe_lazy_fetch(&host, &r.id, Instant::now() + FETCH_LIMIT) {
+            Lazy::Off => {}
+            // A git that would fetch: a partial clone isn't fetched into at all.
+            Lazy::Fetches(_) => return,
+            Lazy::Unknown(why) => panic!("{why}"),
+        }
+        git(&host, &repo, &["config", "core.repositoryformatversion", "1"]);
+        git(&host, &repo, &["config", "extensions.partialClone", "origin"]);
+        git(&host, &repo, &["remote", "add", "origin", "/nonexistent/acme"]);
+        git(&host, &repo, &["config", "remote.origin.promisor", "true"]);
+        let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
+        let (before, counted) = (size(&objects).0, counter(&host, &r));
+        let work = noise(&host, &r, "work");
+        DIE_AT.set(Some(Step::Reserved));
+        let ended = catch_unwind(AssertUnwindSafe(|| fetch(&host, &r, Why::Asked, FETCH_LIMIT)));
+        assert!(ended.is_err());
+        assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, work);
+        assert_eq!(counter(&host, &r) - counted, size(&objects).0 - before);
     }
 
     /// git's words on a missing object: the warning a git honouring `GIT_NO_LAZY_FETCH` prints is
