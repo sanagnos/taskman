@@ -43,7 +43,8 @@ impl App {
     /// finished or that ended since you last looked at them (`TicketView::needs_attention`). In
     /// the needs-you view, every one, as its list counts them, the one shown among them.
     pub fn wanting(&self) -> (usize, usize) {
-        let on_screen = if matches!(self.mode, Mode::Answer(_)) { None } else { Some(self.sel) };
+        // On the tiles too: none is on screen there.
+        let on_screen = if matches!(self.mode, Mode::Answer(_)) { None } else { self.in_view() };
         let others = self.tickets.iter().enumerate();
         let wanting = others.filter(|&(i, tv)| Some(i) != on_screen && tv.needs_attention());
         let needs = wanting.clone().filter(|(_, tv)| tv.status.state == AgentState::Needs).count();

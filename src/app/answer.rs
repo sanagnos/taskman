@@ -9,11 +9,12 @@
 //! prompt not seen yet, however long the typing goes on. Once the shown one stops waiting
 //! (answered here or in its own pane, moved on, ended or closed), the next one takes its place.
 
+use super::hold::KeyHold;
 use super::{ASK_ARMS, App, Id, Mode};
 use crate::keys;
 use crossterm::event::{KeyCode, KeyEvent};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long a session the user picked (`prefix ↑/↓`, a click) takes no keys: shorter than
 /// `ASK_ARMS`, since the user chose it, but enough that a key typed with the pick lands nowhere.
@@ -27,10 +28,8 @@ pub struct Answer {
     pub shown: Option<Id>,
     /// Its row when last seen there, where the next one is taken from once it leaves.
     pub at: usize,
-    /// Until when keys are dropped: None once they reach the session.
-    pub arming: Option<Instant>,
-    /// How long the keyboard must be quiet before they do: `ASK_ARMS`, or `PICK_ARMS`.
-    pub hold: Duration,
+    /// Keys dropped until the keyboard has been quiet for `ASK_ARMS`, or `PICK_ARMS`.
+    pub arming: KeyHold,
     /// The user chose the session shown: picked it (`prefix ↑/↓`, a click) or sent it a key or a
     /// paste. One that showed by itself may not set the clipboard (`sync_clipboard_owner`), and
     /// one running in another terminal gives way to one that can be answered.
@@ -44,8 +43,8 @@ pub struct Answer {
 impl Answer {
     /// The view showing `shown`, row `at`, taking keys `arms` from now.
     fn showing(shown: Option<Id>, at: usize, arms: Duration) -> Answer {
-        let arming = shown.is_some().then(|| Instant::now() + arms);
-        Answer { shown, at, arming, hold: arms, chosen: false, top: 0, scrolled_to: None }
+        let arming = if shown.is_some() { KeyHold::from_now(arms) } else { KeyHold::off(arms) };
+        Answer { shown, at, arming, chosen: false, top: 0, scrolled_to: None }
     }
 }
 
@@ -105,7 +104,7 @@ impl App {
     /// armed.
     pub fn answer_takes_keys(&self) -> bool {
         let Mode::Answer(q) = &self.mode else { return false };
-        q.arming.is_none()
+        !q.arming.held()
             && self
                 .answer_shown()
                 .and_then(|i| self.tickets[i].session.as_ref())
@@ -116,7 +115,7 @@ impl App {
     /// footer says so then.
     pub(super) fn answer_arms_in(&self) -> Option<Duration> {
         let Mode::Answer(q) = &self.mode else { return None };
-        q.arming.map(|t| t.saturating_duration_since(Instant::now()))
+        q.arming.ends_in()
     }
 
     /// Keeps the view on the sessions as they are: once the one shown no longer waits, the next
@@ -160,8 +159,7 @@ impl App {
             **q = Answer { top, ..next };
             changed = true;
         }
-        if q.arming.is_some_and(|t| Instant::now() >= t) {
-            q.arming = None;
+        if q.arming.settle() {
             changed = true;
         }
         if changed {
@@ -249,11 +247,7 @@ impl App {
     /// pause, never in the middle of typing that began before it showed.
     fn keys_held(&mut self) -> bool {
         let Mode::Answer(q) = &mut self.mode else { return false };
-        if q.arming.is_none() {
-            return false;
-        }
-        q.arming = Some(Instant::now() + q.hold);
-        true
+        q.arming.hold_key()
     }
 
     /// Notes that the user chose the session shown, by sending it something.

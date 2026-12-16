@@ -1,0 +1,1 @@
+- A second layout, Tiles: every project as a tile with what needs you, then a project's agents and tickets as cards, then one session at the full width. Pick it in Settings → General → Layout, or switch either way with `ctrl+a L`; Enter zooms in, Esc (`ctrl+a Esc` in a session) zooms out. The sidebar stays the default.

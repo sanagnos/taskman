@@ -705,7 +705,7 @@ fn help() {
 fn help_on_a_wide_screen() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 120, 64);
+    let screen = draw(&mut app, 120, 65);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -1680,7 +1680,7 @@ fn answering(w: u16, h: u16, armed: bool) -> crate::app::App {
     app.on_key(ctrl('a'));
     app.on_key(key(KeyCode::Down));
     if armed && let Mode::Answer(q) = &mut app.mode {
-        q.arming = None;
+        q.arming.release();
     }
     app
 }
@@ -2237,4 +2237,91 @@ fn a_turn_opened() {
     let screen = draw(&mut app, 100, 30);
     assert!(!screen.contains("**") && !screen.contains('`'), "{screen}");
     assert_snapshot!(screen);
+}
+
+// ---- the Tiles layout (`app::tiles`) -----------------------------------------------------------
+
+/// `acme_app` in the Tiles layout, laid out at `w` by `h`, on every project.
+fn tiled(w: u16, h: u16) -> crate::app::App {
+    let mut app = acme_app();
+    app.set_layout(crate::store::Layout::Tiles);
+    draw(&mut app, w, h);
+    app
+}
+
+/// Every project as a tile: its sessions' counts, its PRs in short, and the one that most wants
+/// you, the cursor on acme.
+#[test]
+fn tiles_every_project() {
+    let mut app = tiled(160, 40);
+    assert_snapshot!(draw(&mut app, 160, 40));
+}
+
+/// At 80 by 24 the tiles go two to a row.
+#[test]
+fn tiles_every_project_small() {
+    let mut app = tiled(80, 24);
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// Narrower than two tiles, one to a row, their text cut to fit.
+#[test]
+fn tiles_every_project_narrow() {
+    let mut app = tiled(36, 16);
+    assert_snapshot!(draw(&mut app, 36, 16));
+}
+
+/// acme's agents and tickets as cards, the cursor on the selected session's, ENG-52.
+#[test]
+fn tiles_one_project() {
+    let mut app = tiled(160, 40);
+    app.on_key(key(KeyCode::Enter));
+    assert_snapshot!(draw(&mut app, 160, 40));
+}
+
+/// At 80 by 24 the cards go two to a row, wider than at 160 by 40, where they go four.
+#[test]
+fn tiles_one_project_small() {
+    let mut app = tiled(80, 24);
+    app.on_key(key(KeyCode::Enter));
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// ENG-52's session at the full width, its panels beside it, under where it is.
+#[test]
+fn tiles_session() {
+    let mut app = tiled(160, 40);
+    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Enter));
+    draw(&mut app, 160, 40);
+    attach(&mut app, "ENG-52", SESSION);
+    assert_snapshot!(draw(&mut app, 160, 40));
+}
+
+/// Help on the tiles says what keys and clicks do there, under its opening line and the mouse's.
+#[test]
+fn help_on_the_tiles() {
+    let mut app = tiled(120, 64);
+    app.mode = Mode::Help(Default::default());
+    let screen = draw(&mut app, 120, 64);
+    assert!(screen.contains("On the tiles: the arrows move"), "{screen}");
+    assert!(screen.contains("second click (or Enter) opens it"), "{screen}");
+    assert_snapshot!(screen);
+}
+
+/// The first click on a card only points at it, and the footer says how to open it.
+#[test]
+fn tiles_a_card_pointed_at() {
+    let mut app = tiled(160, 40);
+    app.on_key(key(KeyCode::Enter));
+    draw(&mut app, 160, 40);
+    let (r, _) =
+        *app.tiles.hits.iter().find(|(_, h)| matches!(h, crate::app::Hit::Ticket(_))).unwrap();
+    app.on_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: r.x + 2,
+        row: r.y + 1,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    assert_snapshot!(draw(&mut app, 160, 40));
 }

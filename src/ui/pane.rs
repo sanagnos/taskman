@@ -704,6 +704,8 @@ const LIMITS_GAP: usize = 3;
 pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     // The needs-you view's keys, made only while it's open, which the line borrows.
     let (to_shown, choose, go, back): (String, String, String, String);
+    // The tiles' keys that name the prefix, made only while they show.
+    let (next, layout, help): (String, String, String);
     let line = if app.prefix && matches!(app.mode, Mode::Answer(_)) {
         // The view's own commands; any other leaves it and runs.
         Line::from(vec![
@@ -714,12 +716,19 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Span::raw(" ↑/↓ choose · Enter go to it · W back · Esc cancels"),
         ])
     } else if app.prefix {
+        // In a session on the tiles, Esc after the prefix zooms out of it.
+        let hint = match app.zoom() {
+            Some(crate::app::tiles::Zoom::Session) => {
+                " press a command key · ? help · Esc zooms out"
+            }
+            _ => " press a command key · ? help · Esc cancels",
+        };
         Line::from(vec![
             Span::styled(
                 format!(" {} ", prefix()),
                 Style::new().fg(Color::Black).bg(Color::Yellow).bold(),
             ),
-            Span::raw(" press a command key · ? help · Esc cancels"),
+            Span::raw(hint),
         ])
     } else if let Some(hint) = app.reorder_hint() {
         Line::from(Span::styled(format!(" {hint}"), Style::new().fg(accent())))
@@ -735,7 +744,7 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         // Where the keys go, first: they reach a session only once it's armed.
         let first = match app.viewed() {
             None => None,
-            Some(_) if q.arming.is_some() => Some(("keys", "held a moment")),
+            Some(_) if q.arming.held() => Some(("keys", "held a moment")),
             Some(_) if app.answer_takes_keys() => {
                 let name = app.in_view().map(|i| app.answer_name(i)).unwrap_or_default();
                 to_shown = format!("go to {}", untrusted::line(&name));
@@ -750,6 +759,20 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             None => vec![back],
         };
         mode_keys(app, area.width, Some(" needs you "), &keys)
+    } else if app.session_hidden() && matches!(app.mode, Mode::Normal) {
+        // The tiles' own keys, by importance.
+        let p = prefix().short();
+        (next, layout, help) = (format!("{p} {p}"), format!("{p} L"), format!("{p} ?"));
+        let mut keys = vec![("←↑↓→", "move"), ("Enter", "zoom in")];
+        // A first click only points; the footer says how to open what it pointed at.
+        if app.pointed_at_cursor() {
+            keys.insert(0, ("Click again", "or Enter to open"));
+        }
+        if app.zoom() == Some(crate::app::tiles::Zoom::Project) {
+            keys.push(("Esc", "zoom out"));
+        }
+        keys.extend([(&*next, "next waiting"), (&*layout, "sidebar"), (&*help, "help")]);
+        mode_keys(app, area.width, None, &keys)
     } else if app.scrolling_back() && matches!(app.mode, Mode::Normal) {
         // By importance, each drawn only with those before it: the header's badge names Esc too.
         let keys = [("PgUp/PgDn ↑/↓ Home/End", "scroll"), ("other keys", "type"), ("Esc", "live")];
@@ -863,7 +886,10 @@ pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool) {
                 ("r", "refresh"),
             ],
         ),
-        ("General", &[(",", "settings"), ("~", "notices"), ("?", "help"), ("q", quit)]),
+        (
+            "General",
+            &[(",", "settings"), ("L", "layout"), ("~", "notices"), ("?", "help"), ("q", quit)],
+        ),
     ];
     // The commands start a space after the longest title, and a group that doesn't fit the
     // screen goes on in a row of its own, under its first command.
