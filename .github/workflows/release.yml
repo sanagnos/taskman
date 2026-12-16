@@ -294,6 +294,9 @@ jobs:
     env:
       TAG: ${{ needs.version.outputs.tag }}
       TARGET: ${{ matrix.target }}
+      # aws-lc-sys links an AWS-LC it finds installed on the runner instead of building its own
+      # sources; 0 keeps a release to the sources Cargo.lock pins.
+      AWS_LC_SYS_USE_SYSTEM: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -303,7 +306,7 @@ jobs:
       # The Rust in rust-toolchain.toml at the tag, which CI tested the commit with.
       - run: rustup toolchain install && rustup target add "$TARGET"
 
-      # ring compiles C, which for musl needs musl's headers and libc: musl-gcc.
+      # aws-lc-sys compiles C, which for musl needs musl's headers and libc: musl-gcc.
       - name: Install musl-gcc
         if: endsWith(matrix.target, '-musl')
         run: |
