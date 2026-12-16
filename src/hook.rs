@@ -493,12 +493,12 @@ fn session_dir(started: Option<PathBuf>, v: &Value) -> Option<PathBuf> {
 const RELEASE_GIT_WAIT: Duration = Duration::from_millis(800);
 
 /// How long after the hook's start ([`begun`]) a turn's end has all its git calls over, stopping
-/// those that hang included, for a session of the CLI labelled `cli` (`Cli::stop_git_deadline`): a hook its CLI
-/// ends hasn't written the turn's line, which matters more than what git says. From the start, so
-/// a hook that a busy machine was slow to start has less time for git rather than going past the
-/// limit. A session a much older taskman started doesn't say which CLI it runs, nor one whose
-/// label this taskman doesn't know (which `Cli::from_label` would take for Claude's), and either
-/// gets the shortest.
+/// those that hang included, for a session of the CLI labelled `cli` (`Cli::stop_git_deadline`):
+/// a hook its CLI ends hasn't written the turn's line, which matters more than what git says. From
+/// the start, so a hook that a busy machine was slow to start has less time for git rather than
+/// going past the limit. A session a much older taskman started doesn't say which CLI it runs, nor
+/// one whose label this taskman doesn't know (which `Cli::from_label` would take for Claude's),
+/// and either gets the shortest.
 fn release_stop_deadline(cli: Option<&str>) -> Duration {
     match cli.and_then(Cli::named) {
         Some(cli) => cli.stop_git_deadline(),
