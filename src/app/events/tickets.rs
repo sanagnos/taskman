@@ -78,6 +78,7 @@ fn closing_deletes_ignored_files_only_when_asked() {
     let (mut app, _) = at_eng_52();
     let tv = &mut app.tickets[app.sel];
     (tv.t.repo, tv.t.cwd, tv.t.created_worktree) = (repo.clone(), wt.clone(), true);
+    tv.t.branch = Some("eng-52".into());
 
     // The dialog lists it; `r`, which removes only what loses nothing, isn't offered.
     prefix(&mut app, KeyCode::Char('x'));
