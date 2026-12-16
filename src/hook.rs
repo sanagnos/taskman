@@ -419,7 +419,8 @@ pub fn run(state_arg: &str, args: &[String]) {
         log_message(path, &v);
     }
     let dir = session_dir(told.cwd.clone(), &v);
-    log_turn(path, &v, told.repo.as_deref(), dir.as_deref(), begun + stop_deadline(cli));
+    let stop_by = begun + stop_deadline(told.cli.as_deref());
+    log_turn(path, &v, told.repo.as_deref(), dir.as_deref(), stop_by);
 }
 
 /// When this hook started, by its process's record (`process::own_age`), so that what loading it
@@ -492,13 +493,14 @@ fn session_dir(started: Option<PathBuf>, v: &Value) -> Option<PathBuf> {
 const RELEASE_GIT_WAIT: Duration = Duration::from_millis(800);
 
 /// How long after the hook's start ([`begun`]) a turn's end has all its git calls over, stopping
-/// those that hang included, for a session of `cli` (`Cli::stop_git_deadline`): a hook its CLI
+/// those that hang included, for a session of the CLI labelled `cli` (`Cli::stop_git_deadline`): a hook its CLI
 /// ends hasn't written the turn's line, which matters more than what git says. From the start, so
 /// a hook that a busy machine was slow to start has less time for git rather than going past the
-/// limit. A session a much older taskman started doesn't say which CLI it runs, and gets the
-/// shortest.
-fn release_stop_deadline(cli: Option<Cli>) -> Duration {
-    match cli {
+/// limit. A session a much older taskman started doesn't say which CLI it runs, nor one whose
+/// label this taskman doesn't know (which `Cli::from_label` would take for Claude's), and either
+/// gets the shortest.
+fn release_stop_deadline(cli: Option<&str>) -> Duration {
+    match cli.and_then(Cli::named) {
         Some(cli) => cli.stop_git_deadline(),
         None => Cli::ALL.into_iter().map(Cli::stop_git_deadline).min().unwrap_or_default(),
     }
@@ -511,7 +513,7 @@ fn release_stop_deadline(cli: Option<Cli>) -> Duration {
 const GIT_WAIT: Duration = if cfg!(test) { Duration::from_secs(60) } else { RELEASE_GIT_WAIT };
 
 /// [`release_stop_deadline`], but for the unit tests.
-fn stop_deadline(cli: Option<Cli>) -> Duration {
+fn stop_deadline(cli: Option<&str>) -> Duration {
     if cfg!(test) { Duration::from_secs(300) } else { release_stop_deadline(cli) }
 }
 
@@ -2390,7 +2392,7 @@ mod tests {
     fn a_git_calls_limit_leaves_time_to_stop_it() {
         let grace = crate::proc::STOP_GRACE;
         let wait = RELEASE_GIT_WAIT;
-        let (claude, codex) = (Some(Cli::Claude), Some(Cli::Codex));
+        let (claude, codex) = (Some("Claude"), Some("Codex"));
         let ms = Duration::from_millis;
         // Writing the line, ending the hook and a busy machine need some of what the CLI gives
         // the hook after the deadline.
@@ -2398,8 +2400,14 @@ mod tests {
             let deadline = release_stop_deadline(cli);
             assert!(deadline * 2 <= Duration::from_secs(limit), "{cli:?}: {deadline:?}");
         }
-        // A session that doesn't say which CLI it runs gets the shortest.
+        // Each CLI's own, by its label.
+        assert_eq!(release_stop_deadline(claude), Cli::Claude.stop_git_deadline());
+        assert_eq!(release_stop_deadline(codex), Cli::Codex.stop_git_deadline());
+        // A session that doesn't say which CLI it runs gets the shortest, and so does one whose
+        // label this taskman doesn't know, which `Cli::from_label` would take for Claude.
         assert_eq!(release_stop_deadline(None), release_stop_deadline(codex));
+        assert_eq!(release_stop_deadline(Some("Gemini")), release_stop_deadline(codex));
+        assert_eq!(Cli::from_label("Gemini"), Cli::Claude);
         // The limits a turn's end of `cli` gives its first three calls (`log_turn`) when the hook
         // took `start` to get to them and each git hangs and takes `cost(limit)` before it's over;
         // one left too little isn't run.

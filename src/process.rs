@@ -550,7 +550,11 @@ mod tests {
 
         /// Whatever /proc's field and the ticks a second, reading it never panics.
         #[test]
-        fn age_since_boot_takes_anything(ticks in "[0-9]{0,22}|\\PC{0,24}", hz: libc::c_long, now: u64) {
+        fn age_since_boot_takes_anything(
+            ticks in "[0-9]{0,22}|\\PC{0,24}",
+            hz: libc::c_long,
+            now: u64,
+        ) {
             let _ = age_since_boot(&ticks, hz, Duration::from_nanos(now));
         }
 
@@ -565,7 +569,8 @@ mod tests {
             let ticks = secs * u64::from(hz);
             let now = Duration::from_secs(secs) + Duration::from_nanos(extra);
             let hz = libc::c_long::from(hz);
-            prop_assert_eq!(age_since_boot(&ticks.to_string(), hz, now), Some(Duration::from_nanos(extra)));
+            let age = age_since_boot(&ticks.to_string(), hz, now);
+            prop_assert_eq!(age, Some(Duration::from_nanos(extra)));
             let later = (ticks + 1).to_string();
             prop_assert_eq!(age_since_boot(&later, hz, Duration::from_secs(secs)), None);
         }

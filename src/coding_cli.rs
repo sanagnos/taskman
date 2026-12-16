@@ -52,7 +52,12 @@ impl Cli {
     }
 
     pub fn from_label(s: &str) -> Cli {
-        Cli::ALL.into_iter().find(|c| c.label() == s).unwrap_or_default()
+        Cli::named(s).unwrap_or_default()
+    }
+
+    /// The CLI labelled `s`, None for a label none has.
+    pub fn named(s: &str) -> Option<Cli> {
+        Cli::ALL.into_iter().find(|c| c.label() == s)
     }
 
     /// Whether it's the one a session runs unless told otherwise, which tickets.json leaves out

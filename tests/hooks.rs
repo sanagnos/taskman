@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 /// is what the command says. The SessionEnd hook is a process of its own, as Claude's is, so it
 /// outlives the kill that follows the hangup a moment later when taskman drops a session; it
 /// writes once the test lets it (`<KEY>.<PID>.release`, written once the CLI has ended), or gives
-/// up when the test has ended and its folder is gone. The release names the CLI's pid, so it lets
+/// up when the test has ended and its folder is gone, or after 2 minutes at the least, past any
+/// test's limit, as a test that fails keeps its folder. The release names the CLI's pid, so it lets
 /// only that CLI's hook write: one for the ticket would let the next CLI's hook write too, on the
 /// hangup when taskman quits, and so after the test had removed its folder. The CLI notes its
 /// arguments, then its pid, in `dir`.
@@ -42,7 +43,7 @@ printf '{"hook_event_name":"SessionStart","source":"startup","session_id":"%s"}'
 r="$d/$t.$$.release"
 trap '' HUP
 ( (
-  while [ ! -e "$r" ] && [ -d "$d" ]; do sleep 0.1; done
+  i=0; while [ ! -e "$r" ] && [ -d "$d" ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done
   [ -e "$r" ] || exit 0
   printf '{"hook_event_name":"SessionEnd","reason":"other","session_id":"%s"}' "$sid" | sh -c "$ending"
 ) & )
