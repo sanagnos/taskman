@@ -154,6 +154,22 @@ fn offers_post_quantum_key_exchange() {
     assert!(stdout(&out).contains("Fix login"), "{}", stdout(&out));
 }
 
+/// A server without post-quantum key exchange still answers. P-256 is one taskman offers but sends
+/// no key share for, so the server has to ask again for it.
+#[test]
+fn falls_back_to_classical_key_exchange() {
+    let dir = common::scratch_dir("tls-classical");
+    let (pem, issuer) = ca("Mock Private CA");
+    let ca_file = dir.join("ca.pem");
+    std::fs::write(&ca_file, pem).unwrap();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
+    jira_project(&dir, serve_with(&issuer, "127.0.0.1", provider));
+    let out = status(&dir, &[("SSL_CERT_FILE", &ca_file)]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert!(stdout(&out).contains("Fix login"), "{}", stdout(&out));
+}
+
 /// The system's own store, with no variable set: a CA made a moment ago can't be in it.
 #[test]
 fn says_what_to_do_about_a_ca_it_doesnt_trust() {
