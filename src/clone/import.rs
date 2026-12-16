@@ -46,7 +46,7 @@ pub fn wanted(state: &Path, id: &str) -> u64 {
 /// Saves `g` as the generation wanted for record `id`. Only the TUI's thread writes it, so a
 /// raise is never lost to another's.
 pub fn want(state: &Path, id: &str, g: u64) -> Result<(), String> {
-    crate::store::write_atomic(&wanted_path(state, id), g.to_string().as_bytes())
+    crate::store::write_durable(&wanted_path(state, id), g.to_string().as_bytes())
         .map_err(|e| format!("couldn't save that its work is wanted: {e}"))
 }
 
@@ -132,7 +132,7 @@ fn publish(
     };
     let p = Published { v: VERSION, g, at: crate::util::now(), state: state_now, why, commit };
     let bytes = serde_json::to_vec(&p).map_err(|e| e.to_string())?;
-    crate::store::write_atomic(&result_path(state, id), &bytes)
+    crate::store::write_durable(&result_path(state, id), &bytes)
         .map_err(|e| format!("couldn't publish what its import came to: {e}"))?;
     Ok(Some(p))
 }
@@ -170,7 +170,7 @@ pub fn run(host: &Host, given: &Record, g: u64, why: Why, limit: Duration) -> Ra
         let started = process_start(std::process::id()).unwrap_or(0);
         let marker = Importing { v: VERSION, g, pid: std::process::id(), started };
         let bytes = serde_json::to_vec(&marker).map_err(|e| e.to_string())?;
-        crate::store::write_atomic(&importing_path(&host.state, id), &bytes)
+        crate::store::write_durable(&importing_path(&host.state, id), &bytes)
             .map_err(|e| format!("couldn't note that its import began: {e}"))?;
         fetch::bring(host, &record, why, until, &|| current().map(|_| ()))
     })();

@@ -210,3 +210,30 @@ fn a_record_changed_mid_fetch_stops_it_before_the_next_ref() {
     assert!(said.contains("its commits are at"), "{said}");
     assert_eq!((rev(&host, &repo, &import), rev(&host, &repo, &branch)), (Some(commit), was));
 }
+
+/// What an import came to, or the generation wanted, written but whose folder couldn't be synced
+/// is said as not saved, never as done; one whose marker may not last fetches nothing.
+#[test]
+fn a_record_that_may_not_last_is_not_saved() {
+    use crate::store::FAIL_DIR_SYNC;
+    let state = crate::store::scratch::dir().join("unsynced");
+    let id = "0123456789abcdef";
+    FAIL_DIR_SYNC.set(Some(".wanted"));
+    let e = want(&state, id, 1).unwrap_err();
+    assert!(e.contains("couldn't be synced"), "{e}");
+    let Some((host, repo, r, _)) = ready("import-unsynced") else { return };
+    save(&host, std::slice::from_ref(&r));
+    work(&host, &r);
+    FAIL_DIR_SYNC.set(Some(".importing"));
+    let p = outcome(run(&host, &r, 1, Why::Asked, FETCH_LIMIT));
+    assert_eq!((p.g, p.state), (1, State::None));
+    assert!(p.why.contains("couldn't be synced"), "{}", p.why);
+    assert_eq!(rev(&host, &repo, &r.reference("import")), None);
+    assert!(!importing_path(&host.state, &r.id).exists());
+    FAIL_DIR_SYNC.set(Some(".result"));
+    let Ran::Unpublished(Ok(_), Some(why)) = run(&host, &r, 2, Why::Asked, FETCH_LIMIT) else {
+        panic!("published")
+    };
+    assert!(why.contains("couldn't be synced"), "{why}");
+    assert!(FAIL_DIR_SYNC.with_borrow(|f| f.is_none()));
+}

@@ -1147,17 +1147,66 @@ pub fn save(saved: &Saved) -> anyhow::Result<()> {
 /// over it; a crash leaves the old file or the new one, never an empty or a half-written one. The
 /// folder is synced after, where the system lets it be, so the rename itself lasts too.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    write_renamed(path, bytes, true)
+    Ok(write_renamed(path, bytes, Sync::Lenient)?)
 }
 
 /// `write_atomic` without the syncs, for a file rewritten all the time whose loss costs nothing:
 /// the inbox heartbeat, of which only the time is read. Syncing it would commit the disk's
 /// journal every second for as long as taskman runs.
 pub fn write_unsynced(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    write_renamed(path, bytes, false)
+    Ok(write_renamed(path, bytes, Sync::None)?)
 }
 
-fn write_renamed(path: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
+/// `write_atomic` for a record whose loss would be taken for something it isn't (a sandboxed
+/// clone's byte reservation and counter, its imports' generations): every sync must succeed, the
+/// file's and then its folder's, or it's an error, never success. Elsewhere a system that can't
+/// sync keeps working; these records are new, so no setup that works today is refused.
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(dead_code, reason = "only sandboxed sessions' clones use it, on Linux")
+)]
+pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), Unlasting> {
+    write_renamed(path, bytes, Sync::Strict)
+}
+
+/// A write that may not last, and whether the file was replaced.
+#[derive(Debug)]
+pub enum Unlasting {
+    /// The file is as it was.
+    NotWritten(std::io::Error),
+    /// The new file is in place, but a crash could still take it back: the caller can't count
+    /// on it, nor on its being gone.
+    Unsure(std::io::Error),
+}
+
+impl std::fmt::Display for Unlasting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unlasting::NotWritten(e) => write!(f, "{e}"),
+            Unlasting::Unsure(e) => write!(f, "written, but its folder couldn't be synced: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Unlasting {}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sync {
+    None,
+    /// What the system can't sync is kept unsynced.
+    Lenient,
+    Strict,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Has this thread's next strict write to a file whose name ends so fail its folder's sync,
+    /// once, after the rename.
+    pub(crate) static FAIL_DIR_SYNC: std::cell::RefCell<Option<&'static str>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn write_renamed(path: &Path, bytes: &[u8], sync: Sync) -> Result<(), Unlasting> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1165,7 +1214,7 @@ fn write_renamed(path: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
     // A link (stow, home-manager) stays one: the file it leads to is what's written.
     let path = &link_target(path);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).map_err(Unlasting::NotWritten)?;
     }
     // This process's and this write's own, so two taskmans or two threads saving the same file
     // never rename each other's half-written one.
@@ -1174,19 +1223,21 @@ fn write_renamed(path: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
     // The file's own mode carries over: a config.json kept at 0600 outside taskman's folder stays
     // so. A new file is the user's alone, whatever the umask.
     let mode = std::fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
-    let write = || -> anyhow::Result<()> {
+    let write = || -> std::io::Result<()> {
         let mut f =
             std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
         // `mode` above is masked by the umask; this isn't.
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.write_all(bytes)?;
-        // A system that can't sync a file (some network and virtual filesystems) still keeps it.
-        if sync
+        // A system that can't sync a file (some network and virtual filesystems) still keeps it,
+        // but for a strict write.
+        if sync != Sync::None
             && let Err(e) = f.sync_all()
-            && e.kind() != std::io::ErrorKind::Unsupported
-            && e.raw_os_error() != Some(libc::EINVAL)
+            && (sync == Sync::Strict
+                || e.kind() != std::io::ErrorKind::Unsupported
+                    && e.raw_os_error() != Some(libc::EINVAL))
         {
-            return Err(e.into());
+            return Err(e);
         }
         drop(f);
         std::fs::rename(&tmp, path)?;
@@ -1194,13 +1245,25 @@ fn write_renamed(path: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
     };
     if let Err(e) = write() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        return Err(Unlasting::NotWritten(e));
     }
-    if sync
-        && let Some(dir) = path.parent()
-        && let Ok(d) = std::fs::File::open(dir)
-    {
-        let _ = d.sync_all();
+    let Some(dir) = path.parent() else { return Ok(()) };
+    match sync {
+        Sync::None => {}
+        Sync::Lenient => {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Sync::Strict => {
+            #[cfg(test)]
+            if FAIL_DIR_SYNC.with_borrow_mut(|f| {
+                f.take_if(|end| path.to_string_lossy().ends_with(*end)).is_some()
+            }) {
+                return Err(Unlasting::Unsure(std::io::Error::other("injected")));
+            }
+            std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(Unlasting::Unsure)?;
+        }
     }
     Ok(())
 }
@@ -1739,6 +1802,32 @@ pub fn project_name(repo: &Path) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A strict write whose folder can't be synced says so: the file is replaced, but it's no
+    /// success. One that can't be made at all leaves the file as it was.
+    #[test]
+    fn a_durable_write_says_when_it_may_not_last() {
+        let dir = scratch::dir();
+        let file = dir.join("a.reserved");
+        write_durable(&file, b"one").unwrap();
+        FAIL_DIR_SYNC.set(Some(".reserved"));
+        let Err(Unlasting::Unsure(_)) = write_durable(&file, b"two") else { panic!("lasting") };
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        write_durable(&file, b"three").unwrap();
+        let blocked = dir.join("in-the-way");
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        let Err(Unlasting::NotWritten(_)) = write_durable(&blocked, b"four") else {
+            panic!("written")
+        };
+        assert!(blocked.join("x").is_dir());
+        assert!(
+            std::fs::read_dir(&dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp"))
+        );
+    }
     use serde_json::Value;
 
     fn scratch(name: &str) -> PathBuf {

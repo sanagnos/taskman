@@ -404,7 +404,7 @@ fn reserve(
     let total = so_far.saturating_add(bytes);
     let r = Reservation { bytes, total, commit: commit.to_string(), files };
     let text = serde_json::to_vec(&r).map_err(|e| e.to_string());
-    text.and_then(|t| crate::store::write_atomic(reserved, &t).map_err(|e| e.to_string()))
+    text.and_then(|t| crate::store::write_durable(reserved, &t).map_err(|e| e.to_string()))
         .map_err(|e| format!("couldn't reserve the fetch's bytes: {e}"))?;
     Ok(bytes)
 }
@@ -435,7 +435,7 @@ fn commit_present(host: &Host, repo: &Path, commit: &str, limit: Duration) -> Op
 
 /// Sets the record's byte counter, durably.
 fn set_count(counted: &Path, total: u64) -> Result<(), String> {
-    crate::store::write_atomic(counted, total.to_string().as_bytes())
+    crate::store::write_durable(counted, total.to_string().as_bytes())
         .map_err(|e| format!("couldn't count what the fetch brought: {e}"))
 }
 
@@ -1344,6 +1344,37 @@ pub(crate) mod tests {
             let brought = size(&objects).0 - before;
             assert!(brought > 60 << 10, "{stops:?}: {brought}");
             assert_eq!(counter(&host, &r) - counted, brought, "{stops:?}");
+        }
+    }
+
+    /// A reservation, or a count, written but whose folder couldn't be synced is no success: the
+    /// fetch stops there, before moving anything in for a reservation, and the next fetch counts
+    /// what came in once.
+    #[test]
+    fn a_write_that_may_not_last_stops_the_fetch() {
+        for (k, end) in [".reserved", ".bytes"].into_iter().enumerate() {
+            let Some((host, repo, r, _)) = ready(&format!("unsynced-{k}")) else { return };
+            let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
+            let _ = std::fs::remove_file(counter_files(&host, &r.id).0);
+            noise(&host, &r, "first");
+            fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
+            let (before, counted) = (size(&objects).0, counter(&host, &r));
+            let work = noise(&host, &r, "second");
+            crate::store::FAIL_DIR_SYNC.set(Some(end));
+            let e = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap_err();
+            assert!(crate::store::FAIL_DIR_SYNC.with_borrow(|f| f.is_none()), "{end}: not written");
+            assert!(e.contains("its folder couldn't be synced"), "{end}: {e}");
+            let reserved = counter_files(&host, &r.id).1;
+            assert!(reserved.exists(), "{end}: its reservation went");
+            if end == ".reserved" {
+                assert_eq!(size(&objects).0, before, "moved in on a reservation that may not last");
+                assert_eq!(counter(&host, &r), counted);
+            }
+            assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, work);
+            assert!(!reserved.exists(), "{end}");
+            let brought = size(&objects).0 - before;
+            assert!(brought > 60 << 10, "{end}: {brought}");
+            assert_eq!(counter(&host, &r) - counted, brought, "{end}");
         }
     }
 
