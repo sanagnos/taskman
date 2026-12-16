@@ -47,6 +47,7 @@ mod find;
 mod fork;
 mod forms;
 pub(crate) mod help;
+pub mod hold;
 mod inbox;
 mod input;
 mod launch;
@@ -65,6 +66,7 @@ mod sync;
 pub(crate) mod test_support;
 mod ticket;
 mod tickets;
+pub mod tiles;
 pub mod toasts;
 mod turns;
 mod wake;
@@ -255,6 +257,8 @@ pub struct App {
     pub sidebar_hits: Vec<(Rect, Hit)>,
     /// How far the sidebar's list is scrolled; see `ui::sidebar::draw_sidebar`.
     pub sidebar_scroll: ui::SidebarScroll,
+    /// Where the Tiles layout is zoomed, and its cursor (`tiles.rs`).
+    pub tiles: tiles::Tiles,
     /// The tracker and PR panels' lines, kept between frames.
     pub panel_lines: ui::PanelLines,
     /// A press in the sidebar that may become a drag to reorder it; see `reorder.rs`.
@@ -479,7 +483,7 @@ impl App {
         let tickets: Vec<TicketView> = saved.tickets.into_iter().map(TicketView::new).collect();
         let sel = saved.selected.min(tickets.len().saturating_sub(1));
         let theme = theme::Theme::new(config.theme, &theme::Probe::default());
-        Self {
+        let mut app = Self {
             tickets,
             sel,
             prefs: saved.ui,
@@ -494,6 +498,7 @@ impl App {
             areas: Areas::default(),
             sidebar_hits: Vec::new(),
             sidebar_scroll: ui::SidebarScroll::default(),
+            tiles: tiles::Tiles::default(),
             panel_lines: ui::PanelLines::default(),
             drag: None,
             header_project: None,
@@ -567,7 +572,10 @@ impl App {
             machine_asked: false,
             probe: theme::Probe::default(),
             theme,
-        }
+        };
+        // Tiles open on every project, the cursor on the selected session's.
+        app.tiles_at_start();
+        app
     }
 
     /// Saves the state; a failure is toasted, and toasted again until a save works. A change
@@ -820,13 +828,13 @@ impl App {
         agents.into_iter().chain(tickets).collect()
     }
 
-    /// Quits as Enter on the quit dialog does, and as a signal does: the selected ticket's news
+    /// Quits as Enter on the quit dialog does, and as a signal does: the news of the session shown
     /// counts as seen, the state is saved, and the loop ends once `may_quit` allows.
     pub fn request_quit(&mut self) {
         if self.quit {
             return;
         }
-        if let Some(tv) = self.tickets.get_mut(self.sel) {
+        if let Some(tv) = self.selection_in_sight().and_then(|i| self.tickets.get_mut(i)) {
             tv.mark_seen();
         }
         self.save();
@@ -936,13 +944,25 @@ impl App {
     }
 
     /// The ticket the screen shows, its session in the pane and its panels beside it: the
-    /// selected one, or the session the needs-you view shows (`answer::Answer::shown`), which
-    /// leaves the selection as it was. None in a needs-you view with nothing left to show.
+    /// selected one, unless the tiles are zoomed out of it, or the session the needs-you view
+    /// shows (`answer::Answer::shown`), which leaves the selection as it was. None in a needs-you
+    /// view with nothing left to show, and on the tiles. Whatever stands for "the session the
+    /// user is looking at" goes by it: what's seen, the bell and notifications, the clipboard and
+    /// the frames its output calls for. What stays with the selection behind the needs-you view
+    /// goes by `selection_in_sight`.
     pub fn in_view(&self) -> Option<usize> {
         match &self.mode {
             Mode::Answer(q) => q.shown.as_ref().and_then(|(repo, key)| self.find_ticket(repo, key)),
+            _ if self.session_hidden() => None,
             _ => (self.sel < self.tickets.len()).then_some(self.sel),
         }
+    }
+
+    /// The selection, unless the tiles hide it: the session the user goes back to, which the
+    /// needs-you view leaves as it was. Sleep, the seen mark at quit and reading a refreshed
+    /// ticket's comments go by it, and stay on the selection behind the view, as `in_view` doesn't.
+    pub fn selection_in_sight(&self) -> Option<usize> {
+        (!self.session_hidden() && self.sel < self.tickets.len()).then_some(self.sel)
     }
 
     /// The ticket at `in_view`.
@@ -1024,15 +1044,35 @@ impl App {
     /// shrink between the two, and the frame's buffer is then the new size while the session's
     /// pane and its links are written into it directly, past its end with the old layout.
     pub fn lay_out(&mut self, screen: Rect) {
-        let areas = ui::layout(screen, &self.prefs, self.panels());
+        let areas = self.layout_at(screen);
         if areas != self.areas {
             // A selection is held in screen cells, which now show something else.
             self.selection = None;
             self.areas = areas;
         }
-        let shown = self.in_view();
+        let shown = self.laid_out();
         if let Some(s) = shown.and_then(|i| self.tickets[i].session.as_mut()) {
             s.resize(areas.claude.height, areas.claude.width);
+        }
+    }
+
+    /// The session whose pane is laid out: the one on screen (`in_view`), or, while the tiles
+    /// hide the selection, the selection, unseen, at the size it shows at once opened: zooming in
+    /// and out never resizes it.
+    pub fn laid_out(&self) -> Option<usize> {
+        match self.in_view() {
+            None if self.session_hidden() => (self.sel < self.tickets.len()).then_some(self.sel),
+            shown => shown,
+        }
+    }
+
+    /// The screen `screen` laid out in the layout in use (`ui::layout`, `ui::tiles_layout`). Zoomed
+    /// out of a session, the Tiles layout still lays the session's pane out, unseen, so a session
+    /// that starts meanwhile starts at the size it's shown at.
+    pub fn layout_at(&self, screen: Rect) -> Areas {
+        match self.zoom() {
+            None => ui::layout(screen, &self.prefs, self.panels()),
+            Some(zoom) => ui::tiles_layout(screen, self.panels(), zoom != tiles::Zoom::Session),
         }
     }
 
@@ -1040,7 +1080,7 @@ impl App {
     /// project has connected, and only what `j` and `g` leave on. An agent's board takes the
     /// column once its project has a tracker or tickets.
     pub fn panels(&self) -> (bool, bool) {
-        let Some(tv) = self.viewed() else { return (false, false) };
+        let Some(tv) = self.laid_out().map(|i| &self.tickets[i]) else { return (false, false) };
         let tracker = self.project_of(&tv.t).is_some_and(|p| self.projects[p].tracker.is_some());
         if tv.t.agent.is_some() {
             let board = self.agent_board(tv);
@@ -1061,21 +1101,29 @@ impl App {
 
     /// Selects ticket `i`: by key, number or click, so the sidebar shows its card even when it's
     /// selected already and the wheel had scrolled it out of view, or its project folded. Every
-    /// caller is the user going to the ticket, so unfolding never undoes a fold they didn't see.
+    /// caller is the user going to the ticket, so unfolding never undoes a fold they didn't see;
+    /// on the tiles they see no folds, so the sidebar's stay as they were.
     pub fn select(&mut self, i: usize) {
         if i >= self.tickets.len() {
             return;
         }
         self.header_project = None;
         self.sidebar_scroll.asked = true;
-        let folded = self.project_of(&self.tickets[i].t).filter(|&p| self.projects[p].collapsed);
+        let folded = (self.project_of(&self.tickets[i].t))
+            .filter(|&p| self.projects[p].collapsed && !self.tiled());
         if let Some(p) = folded {
             self.projects[p].collapsed = false;
         }
         if i != self.sel {
             self.selection = None;
+            // What came while the tiles hid it is still news.
+            let was_shown = self.shown(self.sel);
             if let Some(prev) = self.tickets.get_mut(self.sel) {
-                prev.leave();
+                if was_shown {
+                    prev.leave();
+                } else {
+                    prev.clear_fresh();
+                }
             }
             self.sel = i;
             let tv = &mut self.tickets[i];
@@ -1090,18 +1138,22 @@ impl App {
         } else if folded.is_some() {
             self.save();
         }
+        self.zoom_to_selected();
     }
 
     /// Marks the selected ticket's comments and reviews read, as `select` does: for a refresh that
     /// landed while it's selected, or a selection that moved without `select` (the ticket closed
-    /// or its project removed). Returns whether anything changed, to save.
+    /// or its project removed). Not while the tiles hide it (`selection_in_sight`). Returns
+    /// whether anything changed, to save.
     pub(super) fn mark_selected(&mut self) -> bool {
-        self.tickets.get_mut(self.sel).is_some_and(TicketView::mark_seen)
+        let Some(i) = self.selection_in_sight() else { return false };
+        self.tickets.get_mut(i).is_some_and(TicketView::mark_seen)
     }
 
     /// Moves through visible tickets in sidebar order.
     fn step(&mut self, dir: isize) {
-        let order = self.ordered(true);
+        // Tiles shows every project, folded in the sidebar or not.
+        let order = self.ordered(!self.tiled());
         if order.is_empty() {
             if !self.tickets.is_empty() {
                 let prefix = crate::keys::prefix();
@@ -1120,6 +1172,9 @@ impl App {
     /// The project `ctrl+a n` and `ctrl+a ,` open on: the one whose header was last clicked or
     /// dragged, so an empty project can be picked too, else the selected card's.
     pub fn current_project(&self) -> Option<usize> {
+        if self.session_hidden() {
+            return self.tile_project();
+        }
         let header = self.header_project.as_ref();
         header
             .and_then(|repo| self.projects.iter().position(|p| &p.repo == repo))

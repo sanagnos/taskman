@@ -1,0 +1,1 @@
+- In the needs-you view (`ctrl+a W`), typing to a session that runs in another terminal no longer keeps it shown: it still gives way to one you can answer here. Agents by the same name in two projects by the same name are told apart, as their sessions' names are.

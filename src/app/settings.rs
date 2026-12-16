@@ -7,7 +7,7 @@ use super::limit::Unit;
 use super::sleep::{after_choices, after_label, cap_choices, cap_label};
 use super::sync::Msg;
 use super::{App, Field, Form, FormKind, Mode};
-use crate::store::Cli;
+use crate::store::{Cli, Layout};
 use crate::{keys, limits, notify, spend, store, theme};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use std::sync::atomic::Ordering;
@@ -464,6 +464,15 @@ impl App {
                 self.probe.describe(),
             ),
             Field::choice(
+                "Layout",
+                Layout::ALL.iter().map(|l| l.label().to_string()).collect(),
+                self.config.layout.label(),
+                format!(
+                    "tiles zoom from every project into one session; {} switches",
+                    keys::chord("L")
+                ),
+            ),
+            Field::choice(
                 "Notify when you're away",
                 notify::Setting::ALL.iter().map(|n| notify_label(*n).to_string()).collect(),
                 notify_label(self.config.notify),
@@ -628,6 +637,9 @@ impl App {
         {
             self.config.theme = t;
             self.apply_theme();
+        }
+        if let Some(l) = Layout::ALL.into_iter().find(|l| l.label() == pick("Layout")) {
+            self.set_layout(l);
         }
         if let Some(n) = notify::Setting::ALL
             .into_iter()

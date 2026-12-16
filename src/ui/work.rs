@@ -428,6 +428,22 @@ fn long_sidebar_selection() -> Work {
     run.done()
 }
 
+/// The Tiles layout through its three levels: every project, the cursor moved along them; into
+/// acme, its cards moved through, down a long list and back; into a session; out again.
+fn tiles() -> Work {
+    let mut app = long_sidebar(20);
+    app.set_layout(crate::store::Layout::Tiles);
+    lay_out(&mut app, 160, 40);
+    attach(&mut app, "ENG-52", SESSION);
+    let mut run = Run::new(app, 160, 40);
+    run.keys(&[key(KeyCode::Right), key(KeyCode::Left), key(KeyCode::Enter)]);
+    run.keys(&[key(KeyCode::Down); 8]);
+    run.keys(&[key(KeyCode::Up); 8]);
+    run.keys(&[key(KeyCode::Enter)]);
+    run.keys(&[ctrl('a'), key(KeyCode::Esc), key(KeyCode::Esc)]);
+    run.done()
+}
+
 /// A scenario's name, as the file has it, and the scenario.
 type Scenario = (&'static str, fn() -> Work);
 
@@ -440,6 +456,7 @@ const SCENARIOS: &[Scenario] = &[
     ("pane_scrollback", pane_scrollback),
     ("resize", resize),
     ("long_sidebar", long_sidebar_selection),
+    ("tiles", tiles),
 ];
 
 const FILE: &str = "src/ui/drawing_work.txt";
