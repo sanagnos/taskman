@@ -98,26 +98,110 @@ fn the_prefix_and_the_arrows_choose_a_row() {
     assert_eq!(sent(&at_52), "");
 }
 
-/// The session shown is drawn as it is when selected, with its ticket's panels: its terminal
-/// keeps its size, and the selected one's is left as it was.
+/// The session shown is drawn as it is when selected, with its own ticket's panels: an agent with
+/// none, shown while a ticket with both is selected, keeps the full-width pane it has when
+/// selected, and neither terminal changes size.
 #[test]
 fn the_session_shown_keeps_the_size_it_has_when_selected() {
+    let mut app = acme_app();
+    for tv in &mut app.tickets {
+        tv.status.state = AgentState::Idle;
+    }
+    let size = |app: &App, key: &str| app.tickets[index(app, key)].session.as_ref().unwrap().size();
+    // Each session made at the size its pane has when it's selected.
+    app.select(index(&app, "notes-writer"));
+    draw(&mut app, 120, 30);
+    attach(&mut app, "notes-writer", SCREEN);
+    app.select(index(&app, "ENG-52"));
+    draw(&mut app, 120, 30);
+    attach(&mut app, "ENG-52", SCREEN);
+    let (agent, ticket) = (size(&app, "notes-writer"), size(&app, "ENG-52"));
+    assert_ne!(agent, ticket, "the ticket's panels narrow its pane; the agent has none");
+    waits(&mut app, "notes-writer", 300, None);
+    prefix(&mut app, KeyCode::Char('W'));
+    assert_eq!(shown(&app), Some("notes-writer"));
+    draw(&mut app, 120, 30);
+    assert_eq!(size(&app, "notes-writer"), agent);
+    assert_eq!(size(&app, "ENG-52"), ticket);
+    assert_eq!((app.areas.claude.height, app.areas.claude.width), agent);
+    assert_eq!(selected(&app), "ENG-52");
+    // Back where you were, the selected one's pane is its own again.
+    prefix(&mut app, KeyCode::Char('W'));
+    draw(&mut app, 120, 30);
+    assert_eq!(size(&app, "ENG-52"), ticket);
+    assert_eq!(size(&app, "notes-writer"), agent);
+}
+
+/// The clipboard follows what's on screen: the session shown may set it, and the selected one,
+/// hidden behind the view, may not.
+#[test]
+fn only_the_session_shown_sets_the_clipboard() {
+    let (mut app, _, _) = two_waiting();
+    attach(&mut app, "ENG-61", SCREEN);
+    app.sync_clipboard_owner();
+    super::sessions::print(&app, "ENG-52", b"\x1b]52;c;b25l\x07");
+    super::sessions::print(&app, "ENG-61", b"\x1b]52;c;dHdv\x07");
+    app.take_clipboards();
+    assert_eq!(decoded(&app.clipboard_out), ["one"]);
+    assert_eq!(
+        toast(&app),
+        Some("ENG-61 tried to copy while in the background; select it and copy again")
+    );
+}
+
+/// The selected session, hidden behind the view, isn't taken for watched: a turn of its that
+/// ends gets its finished mark, and one that starts waiting rings the bell; the session shown is
+/// the one taken as seen.
+#[test]
+fn the_selected_session_behind_the_view_is_not_watched() {
+    let (mut app, _, _) = two_waiting();
+    attach(&mut app, "ENG-61", SCREEN);
+    let i = index(&app, "ENG-61");
+    app.tickets[i].launch = Some("1-7".into());
+    app.tickets[i].status.state = AgentState::Working;
+    super::sessions::write_status(
+        "ENG-61",
+        &super::sessions::record("done", "sid-61", Some("1-7")),
+    );
+    app.poll_status();
+    assert_eq!(app.tickets[i].status.state, AgentState::Done);
+    assert!(!app.tickets[i].status.seen, "finished while out of sight");
+    let footer = draw(&mut app, 120, 30).lines().last().unwrap_or_default().to_string();
+    assert!(footer.contains("● 1 finished"), "{footer}");
+    app.bell = false;
+    app.tickets[i].status.state = AgentState::Needs;
+    app.started_waiting(i);
+    assert!(app.bell);
+    // The one shown is on screen: no bell for it.
+    app.bell = false;
+    app.started_waiting(index(&app, "ENG-52"));
+    assert!(!app.bell);
+}
+
+/// The view opens on the longest-waiting session that can take keys, and lists one running in
+/// another terminal all the same.
+#[test]
+fn the_view_opens_on_a_session_that_can_take_keys() {
     let (mut app, _, _) = two_waiting();
     prefix(&mut app, KeyCode::Char('W'));
-    let size = |app: &App, key: &str| app.tickets[index(app, key)].session.as_ref().unwrap().size();
-    app.select(index(&app, "ENG-53"));
-    draw(&mut app, 120, 30);
-    let when_selected = size(&app, "ENG-53");
-    app.select(index(&app, "ENG-61"));
-    draw(&mut app, 120, 30);
+    let i = index(&app, "ENG-52");
+    app.tickets[i].session = None;
+    app.tickets[i].away = Some(Away::Outside);
     prefix(&mut app, KeyCode::Char('W'));
-    prefix(&mut app, KeyCode::Down);
+    assert_eq!(rows(&app), ["ENG-52", "ENG-53"]);
+    assert_eq!(shown(&app), Some("ENG-53"));
+}
+
+/// The sidebar's count and the footer's agree in the view: every session that needs you, the
+/// one shown and the selected one among them.
+#[test]
+fn the_view_and_its_footer_count_the_same() {
+    let (mut app, _, _) = two_waiting();
+    waits(&mut app, "ENG-61", 60, None);
     let screen = draw(&mut app, 120, 30);
-    assert_eq!(size(&app, "ENG-53"), when_selected);
-    assert_eq!(app.areas.claude.height, when_selected.0);
-    assert_eq!(app.areas.claude.width, when_selected.1);
-    assert!(screen.contains("Needs you · 2"), "{screen}");
-    assert_eq!(selected(&app), "ENG-61");
+    let footer = screen.lines().last().unwrap_or_default();
+    assert!(screen.contains("Needs you · 3"), "{screen}");
+    assert!(footer.contains("▲ 3 need you"), "{footer}");
 }
 
 /// `prefix Enter` goes to the session shown, live; `prefix W` goes back to where you were.

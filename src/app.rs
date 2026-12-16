@@ -1003,9 +1003,10 @@ impl App {
         self.ensure_selected_session();
         self.sleep_tick(Instant::now());
         self.ask_colours_again(Instant::now());
-        self.take_clipboards();
         self.follow_answer();
-        if let Some(tv) = self.tickets.get_mut(self.sel) {
+        self.take_clipboards();
+        // What's on screen is seen: in the needs-you view, the session shown, not the selected.
+        if let Some(tv) = self.in_view().map(|i| &mut self.tickets[i]) {
             tv.status.seen = true;
             tv.new = false;
         }
@@ -1013,9 +1014,9 @@ impl App {
     }
 
     /// Lays the screen out and fits the session on screen (`in_view`) to its pane, with the
-    /// panels its ticket has, so it's the size it has when selected wherever it's shown. From `tick`, with the
-    /// terminal's size, and from `ui::draw`, with the frame's: the terminal can shrink between the
-    /// two, and the frame's buffer is then the new size while the session's pane and its links
+    /// panels its ticket has, so it's the size it has when selected wherever it's shown. From
+    /// `tick`, with the terminal's size, and from `ui::draw`, with the frame's: the terminal can
+    /// shrink between the two, and the frame's buffer is then the new size while the session's pane and its links
     /// are written into it directly, past its end with the old layout.
     pub fn lay_out(&mut self, screen: Rect) {
         let areas = ui::layout(screen, &self.prefs, self.panels());

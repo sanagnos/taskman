@@ -742,10 +742,11 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             }
             Some(_) => Some(("keys", "not sent: it isn't running here")),
         };
-        // With none shown, only the way back does anything.
+        // The way back drops last when the row is short; with none shown, it's all that works.
+        let [choose, go, back] = queue_keys;
         let keys: Vec<_> = match first {
-            Some(first) => [first].into_iter().chain(queue_keys).collect(),
-            None => vec![queue_keys[2]],
+            Some(first) => vec![first, back, choose, go],
+            None => vec![back],
         };
         mode_keys(app, area.width, Some(" needs you "), &keys)
     } else if app.scrolling_back() && matches!(app.mode, Mode::Normal) {
@@ -841,13 +842,15 @@ pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool) {
                 ("[ ]", "prev/next"),
                 (&again, "next waiting"),
                 ("w", "who needs you"),
-                ("W", "answer them"),
                 ("/", "find"),
             ],
         ),
         ("This ticket", &[("{ }", "move"), ("e", "rename or title"), ("x", "close")]),
         ("Open", &[("o", "ticket"), ("p", "PR"), ("l", "links")]),
-        ("Session", &[("R", "restart"), ("t", "to a terminal"), ("f", "fork")]),
+        (
+            "Session",
+            &[("R", "restart"), ("t", "to a terminal"), ("f", "fork"), ("W", "answer waiting")],
+        ),
         ("Look back", &[("d", "what it did"), ("v", "history in $EDITOR"), ("PgUp", "scroll")]),
         (
             "Panels",

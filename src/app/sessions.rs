@@ -30,15 +30,14 @@ const TMUX_ENV: [&str; 8] = [
 ];
 
 impl App {
-    /// Marks the selected session as the one whose clipboard writes are kept, and the one marked
-    /// before as not, dropping the write it had waiting. Only the session in view may set the
+    /// Marks the session on screen (`in_view`: the selected one, or the one the needs-you view
+    /// shows) as the one whose clipboard writes are kept, and the one marked before as not, dropping the write it had waiting. Only the session in view may set the
     /// clipboard, as in tmux and foot: a program in one the user isn't looking at could otherwise
     /// replace what they just copied, or put there what they'd paste into a shell. Called before
     /// writes are taken and again before they're forwarded, so whatever changed the selection
     /// meanwhile (a key, a click, the find box, a ticket closed) is caught either way.
     pub(super) fn sync_clipboard_owner(&mut self) {
-        let owner =
-            self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()).map(Session::selected);
+        let owner = self.viewed().and_then(|tv| tv.session.as_ref()).map(Session::selected);
         let unchanged = match (&owner, &self.clipboard_owner) {
             (Some(new), Some(old)) => new.is(old),
             (new, old) => new.is_none() && old.is_none(),
@@ -239,9 +238,10 @@ impl App {
             // folder that can't be written, say) stops the session starting; the pane says why,
             // and Enter tries again (`restart_session`).
             Err(e) => {
+                let in_view = self.in_view() == Some(i);
                 let tv = &mut self.tickets[i];
                 tv.status.state = AgentState::Exited;
-                tv.status.seen = i == self.sel;
+                tv.status.seen = in_view;
                 tv.lock_error = Some(format!("{}: {e}", store::tilde(&path)));
                 let msg = format!(
                     "Couldn't take {}'s session lock: {e}; fix it, then press Enter to retry",
@@ -258,9 +258,10 @@ impl App {
         self.tickets[i].gone = Gone::of(&self.tickets[i].t);
         if let Some(gone) = self.tickets[i].gone {
             drop(hold);
+            let in_view = self.in_view() == Some(i);
             let tv = &mut self.tickets[i];
             tv.status.state = AgentState::Exited;
-            tv.status.seen = i == self.sel;
+            tv.status.seen = in_view;
             let msg = self.gone_toast(i, gone);
             self.error(msg);
             return;
@@ -301,12 +302,13 @@ impl App {
             }
             // The pane says why; the toast only points there from another ticket.
             Err(e) => {
+                let in_view = self.in_view() == Some(i);
                 let tv = &mut self.tickets[i];
                 let (install, var) = (tv.t.cli.product(), tv.t.cli.program_var());
                 tv.end = Some(End::StartFailed(session::start_error(&cmd, &e, install, var)));
                 tv.status.state = AgentState::Exited;
-                tv.status.seen = i == self.sel;
-                if i != self.sel {
+                tv.status.seen = in_view;
+                if !in_view {
                     let msg =
                         format!("{}'s {} session didn't start", tv.t.display(), tv.t.cli.label());
                     self.error(msg);

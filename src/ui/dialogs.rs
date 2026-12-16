@@ -1786,7 +1786,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
                 ("[ / ]", "prev/next ticket"),
                 (&again, "next waiting: one needing you, else one done (or tab)"),
                 ("w", "who needs you: oldest first, with what each asks"),
-                ("W", "answer them: the list in the sidebar, keys to the one shown"),
+                ("W", "answer them, one at a time, in the pane"),
                 ("/", "find a ticket, agent or project by typing"),
             ],
         ),

@@ -42,16 +42,30 @@ impl Answer {
     }
 }
 
-/// The row to show once the one at `at` has left a list now `len` long: the one that took its
-/// place, else the last.
-pub fn next_row(at: usize, len: usize) -> Option<usize> {
-    (len > 0).then(|| at.min(len - 1))
+/// The row to show from `at` on (the one that took the place of a row gone, or the first), given
+/// whether each row's session runs here and so can take keys: the first from there that can,
+/// else the first above it that can, else the row at `at` (or the last). A session running in
+/// another terminal shows only when no other can be answered.
+pub fn row_to_show(at: usize, live: &[bool]) -> Option<usize> {
+    let at = at.min(live.len().checked_sub(1)?);
+    (at..live.len()).chain(0..at).find(|&r| live[r]).or(Some(at))
 }
 
 impl App {
     fn id_of(&self, i: usize) -> Id {
         let t = &self.tickets[i].t;
         (t.repo.clone(), t.key.clone())
+    }
+
+    /// Whether session `i` runs here, so keys can reach it.
+    fn runs_here(&self, i: usize) -> bool {
+        self.tickets[i].session.as_ref().is_some_and(|s| !s.exited())
+    }
+
+    /// Which of `rows` to show from row `at` on (`row_to_show`).
+    fn row_from(&self, rows: &[usize], at: usize) -> Option<usize> {
+        let live: Vec<bool> = rows.iter().map(|&i| self.runs_here(i)).collect();
+        row_to_show(at, &live)
     }
 
     /// `prefix W`: opens the view, or closes it, back where you were.
@@ -61,15 +75,15 @@ impl App {
             return;
         }
         let rows = self.queue();
-        if rows.is_empty() {
+        let Some(row) = self.row_from(&rows, 0) else {
             self.say_nothing_waits();
             return;
-        }
+        };
         // Armed as one that shows by itself: `prefix W 1` typed in one go answers nothing unseen.
-        let shown = self.id_of(rows[0]);
-        self.mode = Mode::Answer(Box::new(Answer::showing(Some(shown), 0, ASK_ARMS)));
+        let shown = self.id_of(rows[row]);
+        self.mode = Mode::Answer(Box::new(Answer::showing(Some(shown), row, ASK_ARMS)));
         self.selection = None;
-        self.to_live(rows[0]);
+        self.to_live(rows[row]);
     }
 
     /// The index of the session the view shows, while it's open and shows one.
@@ -111,7 +125,7 @@ impl App {
             Some(at) => (at != q.at).then(|| Answer { at, ..(**q).clone() }),
             // Gone from the list: the next one shows, or none once none waits.
             None if q.shown.is_some() || !rows.is_empty() => {
-                let row = next_row(q.at, rows.len());
+                let row = self.row_from(&rows, q.at);
                 let id = row.map(|r| self.id_of(rows[r]));
                 if let Some(r) = row {
                     self.to_live(rows[r]);
@@ -217,9 +231,14 @@ impl App {
             return;
         }
         if !self.type_into(i, key) {
-            let name = self.tickets[i].t.display().to_string();
+            let tv = &self.tickets[i];
+            let name = tv.t.display().to_string();
             let p = keys::prefix();
-            self.warn(format!("{name} isn't running here: {p} Enter goes to it"));
+            // Ended a moment ago, it leaves the list at the next status poll.
+            self.warn(match tv.session {
+                Some(_) => format!("Not sent: {name}'s session has ended"),
+                None => format!("{name} isn't running here: {p} Enter goes to it"),
+            });
         }
     }
 
@@ -239,9 +258,19 @@ mod tests {
 
     #[test]
     fn the_next_row_is_the_one_that_took_the_place_of_the_one_gone() {
-        assert_eq!(next_row(0, 3), Some(0));
-        assert_eq!(next_row(2, 2), Some(1));
-        assert_eq!(next_row(5, 1), Some(0));
-        assert_eq!(next_row(0, 0), None);
+        assert_eq!(row_to_show(0, &[true, true, true]), Some(0));
+        assert_eq!(row_to_show(2, &[true, true]), Some(1));
+        assert_eq!(row_to_show(5, &[true]), Some(0));
+        assert_eq!(row_to_show(0, &[]), None);
+    }
+
+    #[test]
+    fn a_row_that_can_take_keys_shows_before_one_that_cant() {
+        // From the row on, then from the top; none that can: the row itself.
+        assert_eq!(row_to_show(0, &[false, true, true]), Some(1));
+        assert_eq!(row_to_show(1, &[true, false, false]), Some(0));
+        assert_eq!(row_to_show(1, &[false, false, true]), Some(2));
+        assert_eq!(row_to_show(1, &[false, false]), Some(1));
+        assert_eq!(row_to_show(3, &[false, false]), Some(1));
     }
 }

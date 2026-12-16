@@ -40,10 +40,12 @@ impl App {
     }
 
     /// What the footer counts: the other sessions that ask you something, and those whose turn
-    /// finished or that ended since you last looked at them (`TicketView::needs_attention`).
+    /// finished or that ended since you last looked at them (`TicketView::needs_attention`). In
+    /// the needs-you view, every one, as its list counts them, the one shown among them.
     pub fn wanting(&self) -> (usize, usize) {
+        let on_screen = if matches!(self.mode, Mode::Answer(_)) { None } else { Some(self.sel) };
         let others = self.tickets.iter().enumerate();
-        let wanting = others.filter(|&(i, tv)| i != self.sel && tv.needs_attention());
+        let wanting = others.filter(|&(i, tv)| Some(i) != on_screen && tv.needs_attention());
         let needs = wanting.clone().filter(|(_, tv)| tv.status.state == AgentState::Needs).count();
         (needs, wanting.count() - needs)
     }
