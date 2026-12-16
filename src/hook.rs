@@ -194,7 +194,7 @@ pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Li
         json!([{ "matcher": "*", "hooks": [{
             "type": "command",
             "command": format!("{} hook {state}{told}", shell_quote(exe)),
-            "timeout": 5
+            "timeout": CLAUDE_HOOK_TIMEOUT
         }]}])
     };
     let mut settings = json!({ "env": session.env(), "hooks": {
@@ -259,6 +259,9 @@ const CODEX_HOOKS: [(&str, &str, &str); 8] = [
 
 /// Codex clamps Interrupt and SessionEnd hooks to 3 s (with a warning above that), so all use 3.
 const CODEX_HOOK_TIMEOUT: u64 = 3;
+
+/// What Claude Code gives each hook taskman adds, in seconds: the longest a CLI gives one.
+const CLAUDE_HOOK_TIMEOUT: u64 = 5;
 
 /// `-c` overrides that add the status hooks to a Codex session, and mark them trusted.
 ///
@@ -369,6 +372,7 @@ impl Told {
 
 /// `taskman hook <state> <args>`, with the CLI's hook input on stdin.
 pub fn run(state_arg: &str, args: &[String]) {
+    let begun = begun();
     let Some(told) = Told::read(args, std::env::var_os) else { return };
     let mut input = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
@@ -415,7 +419,20 @@ pub fn run(state_arg: &str, args: &[String]) {
         log_message(path, &v);
     }
     let dir = session_dir(told.cwd.clone(), &v);
-    log_turn(path, &v, told.repo.as_deref(), dir.as_deref());
+    log_turn(path, &v, told.repo.as_deref(), dir.as_deref(), begun);
+}
+
+/// When this hook started, by its process's record (`process::own_age`), so that what loading it
+/// took on a busy machine comes off its git calls' time ([`STOP_DEADLINE`]) rather than taking it
+/// past the CLI's limit; now when that can't be read. A start further back than the longest a CLI
+/// gives a hook isn't believed, as the CLI would have ended the hook by then: macOS records it on
+/// the wall clock, which may have been stepped since.
+fn begun() -> Instant {
+    let now = Instant::now();
+    crate::process::own_age()
+        .filter(|age| *age <= Duration::from_secs(CLAUDE_HOOK_TIMEOUT))
+        .and_then(|age| now.checked_sub(age))
+        .unwrap_or(now)
 }
 
 /// How many tasks the CLI still runs in the background, for a hook's record
@@ -474,13 +491,14 @@ fn session_dir(started: Option<PathBuf>, v: &Value) -> Option<PathBuf> {
 /// ([`git_limit`]), which is plenty for `rev-parse HEAD`.
 const RELEASE_GIT_WAIT: Duration = Duration::from_millis(800);
 
-/// How long a turn's end waits for all its git calls together, stopping those that hang included:
-/// the CLIs give a hook 3 s (Codex, as taskman sets it) or 5 s, and a hook they end hasn't written
-/// the turn's line, which matters more than what git says. The 0.7 s left of Codex's 3 covers
-/// starting the hook and a busy machine: under heavy load, starting and ending the hook and
-/// stopping its git took up to about 0.3 s beyond the calls' own time. A pause of the whole
-/// machine, as a virtual machine's host can make, can still take the hook past it.
-const RELEASE_STOP_WAIT: Duration = Duration::from_millis(2300);
+/// By when a turn's end has all its git calls over, stopping those that hang included, counted from
+/// the hook's start ([`begun`]): the CLIs give a hook 3 s (Codex, as taskman sets it) or 5 s, and
+/// a hook they end hasn't written the turn's line, which matters more than what git says. From the
+/// start, so a hook that a busy machine was slow to start has less time for git rather than going
+/// past the limit. The 1.5 s left of Codex's 3 is for what comes after: writing the line, ending
+/// the hook, a git stopped later than asked on a busy machine, and a pause of the whole machine,
+/// as a virtual machine's host can make.
+const RELEASE_STOP_DEADLINE: Duration = Duration::from_millis(1500);
 
 // The unit tests run real git on machines that may be busy, and a hook's limit isn't what they're
 // about, so they get longer limits; a unit test checks the release values against the CLIs'.
@@ -488,8 +506,9 @@ const RELEASE_STOP_WAIT: Duration = Duration::from_millis(2300);
 /// [`RELEASE_GIT_WAIT`], but for the unit tests.
 const GIT_WAIT: Duration = if cfg!(test) { Duration::from_secs(60) } else { RELEASE_GIT_WAIT };
 
-/// [`RELEASE_STOP_WAIT`], but for the unit tests.
-const STOP_WAIT: Duration = if cfg!(test) { Duration::from_secs(300) } else { RELEASE_STOP_WAIT };
+/// [`RELEASE_STOP_DEADLINE`], but for the unit tests.
+const STOP_DEADLINE: Duration =
+    if cfg!(test) { Duration::from_secs(300) } else { RELEASE_STOP_DEADLINE };
 
 /// The least time a git call is started with: less starts git only to stop it.
 const GIT_FLOOR: Duration = Duration::from_millis(50);
@@ -575,9 +594,10 @@ fn log_message(status: &Path, v: &Value) {
 
 /// Adds to the session's log (`events_log`) for a hook event in the session working in `dir`, a
 /// checkout of the project at `repo`: a prompt notes the commit the turn starts on, an edit the
-/// files, and the turn's end writes its line from those and the CLI's last message. From the
-/// hooks' own input only, never the CLI's transcript, whose format is its own.
-fn log_turn(status: &Path, v: &Value, repo: Option<&Path>, dir: Option<&Path>) {
+/// files, and the turn's end, its git calls over by [`STOP_DEADLINE`] after the hook `begun`,
+/// writes its line from those and the CLI's last message. From the hooks' own input only, never
+/// the CLI's transcript, whose format is its own.
+fn log_turn(status: &Path, v: &Value, repo: Option<&Path>, dir: Option<&Path>, begun: Instant) {
     let pending = events_log::pending_path(status);
     let log = events_log::log_path(status);
     let now = crate::util::now();
@@ -594,7 +614,7 @@ fn log_turn(status: &Path, v: &Value, repo: Option<&Path>, dir: Option<&Path>) {
         }
         "Stop" => {
             let noted = events_log::read_pending(&pending);
-            let until = Instant::now() + STOP_WAIT;
+            let until = begun + STOP_DEADLINE;
             // First, as it's two quick calls where a big repository's log can take all the time.
             let on_origin = match (noted.since, dir) {
                 (Some(since), Some(dir)) => reached_origin_since(repo, dir, since, until),
@@ -1019,7 +1039,7 @@ mod tests {
     /// A hook event as `run` gives it to a Claude session: its message, then its turn.
     fn hook_in(status: &Path, v: &Value, dir: Option<&Path>) {
         log_message(status, v);
-        log_turn(status, v, None, dir);
+        log_turn(status, v, None, dir, Instant::now());
     }
 
     /// The turns in the log beside the status file `status`, newest first.
@@ -1255,7 +1275,7 @@ mod tests {
         std::fs::create_dir_all(other.join("objects")).unwrap();
         std::os::unix::fs::symlink(repo.join(".git/refs"), other.join("refs")).unwrap();
         std::fs::write(repo.join(".git/commondir"), format!("{}\n", other.display())).unwrap();
-        let turn = made_since(None, &repo, &from, Instant::now() + STOP_WAIT).unwrap();
+        let turn = made_since(None, &repo, &from, Instant::now() + STOP_DEADLINE).unwrap();
         assert_eq!(turn.commits, [made]);
         // The pointer was live: git left to follow it finds no commit there to list.
         let plain = std::process::Command::new("git")
@@ -1274,7 +1294,7 @@ mod tests {
         let start = crate::util::now() - 5;
         events_log::note_start(&pending, &head(None, repo).unwrap(), start).unwrap();
         run();
-        log_turn(status, &json!({ "hook_event_name": "Stop" }), None, Some(repo));
+        log_turn(status, &json!({ "hook_event_name": "Stop" }), None, Some(repo), Instant::now());
         turns(status)[0].on_origin
     }
 
@@ -1348,9 +1368,15 @@ mod tests {
         events_log::note_start(&pending, &head(None, &repo).unwrap(), long_ago).unwrap();
         // Interrupted; then a push; then the next prompt, which keeps the older start.
         git_in(&repo, &["push", "-q", "origin", "eng-52"]);
-        log_turn(&status, &json!({ "hook_event_name": "UserPromptSubmit" }), None, Some(&repo));
+        log_turn(
+            &status,
+            &json!({ "hook_event_name": "UserPromptSubmit" }),
+            None,
+            Some(&repo),
+            Instant::now(),
+        );
         assert_eq!(events_log::read_pending(&pending).since, Some(long_ago));
-        log_turn(&status, &json!({ "hook_event_name": "Stop" }), None, Some(&repo));
+        log_turn(&status, &json!({ "hook_event_name": "Stop" }), None, Some(&repo), Instant::now());
         assert!(turns(&status)[0].on_origin);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1375,7 +1401,7 @@ mod tests {
         let dir = crate::store::scratch::dir().join("hook-limit");
         let repo = cloned(&dir);
         let from = head(None, &repo).unwrap();
-        let later = Instant::now() + STOP_WAIT;
+        let later = Instant::now() + STOP_DEADLINE;
         git_in(&repo, &["push", "-q", "origin", "eng-52"]);
         assert!(reached_origin_since(None, &repo, 0, later));
         assert!(made_since(None, &repo, &from, later).is_some());
@@ -1409,7 +1435,7 @@ mod tests {
 
     #[test]
     fn a_turn_outside_a_branch_or_a_remote_reaches_no_origin() {
-        let later = || Instant::now() + STOP_WAIT;
+        let later = || Instant::now() + STOP_DEADLINE;
         let dir = crate::store::scratch::dir().join("hook-no-remote");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1432,7 +1458,9 @@ mod tests {
         git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "start"]);
         let status = dir.join("status/acme/ENG-52.json");
         let cwd = repo.display().to_string();
-        let hook = |v: Value| log_turn(&status, &v, None, v["cwd"].as_str().map(Path::new));
+        let hook = |v: Value| {
+            log_turn(&status, &v, None, v["cwd"].as_str().map(Path::new), Instant::now());
+        };
         let edit = |file: &str| {
             json!({ "hook_event_name": "PostToolUse", "cwd": cwd, "tool_name": "Edit",
                 "tool_input": { "file_path": repo.join(file).display().to_string() } })
@@ -1526,7 +1554,7 @@ mod tests {
         git_in(&repo, &["checkout", "-q", "eng-52"]);
         // The session works in its worktree; its shell's `cd` elsewhere doesn't move the range.
         let elsewhere = dir.join("elsewhere").display().to_string();
-        let hook = |v: Value| log_turn(&status, &v, None, Some(&repo));
+        let hook = |v: Value| log_turn(&status, &v, None, Some(&repo), Instant::now());
         let turn = |run: &dyn Fn()| {
             hook(json!({ "hook_event_name": "UserPromptSubmit", "cwd": elsewhere }));
             run();
@@ -2204,7 +2232,7 @@ mod tests {
         let made = git_in(&wt, &["rev-parse", "HEAD"]);
         git::trap::point(&wt, &dir);
         let repo = Some(main.as_path());
-        let until = Instant::now() + STOP_WAIT;
+        let until = Instant::now() + STOP_DEADLINE;
         assert_eq!(head(repo, &wt), Some(made.clone()));
         let turn = made_since(repo, &wt, &from, until).unwrap();
         assert_eq!(turn, Made { commits: vec![made.clone()], files: vec!["a.rs".into()] });
@@ -2344,20 +2372,22 @@ mod tests {
 
     /// With the limits a release keeps to: a git call is over within the time it has, the grace a
     /// hung git gets when it's stopped included; a turn's end with every git hung, even ones that
-    /// ignore the request to end, is over within its time, which is inside Codex's limit for a
-    /// hook; a slow git still answering gets all of the wait while there's room; and a prompt's
-    /// start runs its one call, over within its time.
+    /// ignore the request to end, is over by its deadline, however long the hook took to start,
+    /// which leaves half of Codex's limit for a hook; a slow git still answering gets all of the
+    /// wait while there's room; and a prompt's start runs its one call, over within its time.
     #[test]
     fn a_git_calls_limit_leaves_time_to_stop_it() {
         let grace = crate::proc::STOP_GRACE;
-        let (wait, total) = (RELEASE_GIT_WAIT, RELEASE_STOP_WAIT);
-        // Starting taskman, writing the line and a busy machine need some of what the CLI gives
-        // the hook (`RELEASE_STOP_WAIT`).
-        assert!(total + Duration::from_millis(700) <= Duration::from_secs(CODEX_HOOK_TIMEOUT));
-        // The limits a turn's end gives its three calls (`log_turn`) when each git hangs and takes
-        // `cost(limit)` before it's over; one left too little isn't run.
-        let calls = |cost: &dyn Fn(Duration) -> Duration| {
-            let mut left = total;
+        let (wait, total) = (RELEASE_GIT_WAIT, RELEASE_STOP_DEADLINE);
+        let ms = Duration::from_millis;
+        // Writing the line, ending the hook and a busy machine need some of what the CLI gives
+        // the hook after the deadline.
+        assert!(total + ms(1500) <= Duration::from_secs(CODEX_HOOK_TIMEOUT));
+        // The limits a turn's end gives its three calls (`log_turn`) when the hook took `start`
+        // to get to them and each git hangs and takes `cost(limit)` before it's over; one left too
+        // little isn't run.
+        let calls = |start: Duration, cost: &dyn Fn(Duration) -> Duration| {
+            let mut left = total.saturating_sub(start);
             let mut limits = Vec::new();
             for call in 0..3 {
                 let limit = git_limit(left, wait);
@@ -2370,12 +2400,17 @@ mod tests {
             }
             limits
         };
-        // Every git ignoring the request to end: two calls, each with the whole wait, and none
-        // for the third, the note of the commit the next turn starts from.
-        assert_eq!(calls(&|limit| limit + grace), [wait, wait]);
-        // Every git ending when asked: the third still runs, with what the first two left.
-        let ms = Duration::from_millis;
-        assert_eq!(calls(&|limit| limit), [wait, wait, ms(450)]);
+        let ignoring = |limit: Duration| limit + grace;
+        // Every git ignoring the request to end: the first call with the whole wait, the second
+        // with what's left after its grace, and none for the third, the note of the commit the
+        // next turn starts from.
+        assert_eq!(calls(Duration::ZERO, &ignoring), [wait, ms(200)]);
+        // Every git ending when asked: the second gets more, and the third still none.
+        assert_eq!(calls(Duration::ZERO, &|limit| limit), [wait, ms(450)]);
+        // A hook slow to start has less for git, never more time in all: 0.7 s to start leaves
+        // one call, and 1.3 s none.
+        assert_eq!(calls(ms(700), &ignoring), [ms(550)]);
+        assert!(calls(ms(1300), &ignoring).is_empty());
         // The first call gets all of the wait, as a slow git should.
         assert_eq!(git_limit(total, wait), wait);
         // A prompt's start: one call, run and over within `wait` itself.

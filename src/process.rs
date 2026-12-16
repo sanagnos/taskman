@@ -1,5 +1,6 @@
 //! What taskman learns of a process that isn't its child: whether it's there, whether it's still
-//! the same one, what it was started with and its environment. The one place that reads them
+//! the same one, what it was started with and its environment; and of its own, how long ago it
+//! started. The one place that reads them
 //! differently by operating system: /proc on Linux, `proc_pidinfo` and sysctl's `KERN_PROCARGS2`
 //! on macOS. What can't be read is `Read::Unknown`, never taken for an answer: callers decide what
 //! unknown means where acting on a wrong guess would kill or abandon something. Another user's
@@ -9,6 +10,8 @@
 //!
 //! On macOS, the environment of a process the system restricts (a platform binary's, Apple's own,
 //! under System Integrity Protection) reads as empty: the kernel gives only its words.
+
+use std::time::Duration;
 
 /// What reading a process gave.
 #[derive(Debug, PartialEq, Eq)]
@@ -79,6 +82,13 @@ pub fn started(pid: i32) -> Read<Started> {
     imp::started(pid)
 }
 
+/// How long ago this process started, by its system's record of the start: the time it took to
+/// load and reach `main` is in it, which a clock read from `main` misses. None when it can't be
+/// read.
+pub fn own_age() -> Option<Duration> {
+    imp::own_age()
+}
+
 /// The words process `pid` was started with.
 pub fn args(pid: i32) -> Read<Words> {
     if pid <= 0 {
@@ -122,6 +132,19 @@ pub fn stat_fields(text: &str) -> Option<(char, &str)> {
     Some((state, fields.nth(18)?))
 }
 
+/// How long before `now`, the time since boot, a process started whose /proc/PID/stat start time
+/// is `ticks`, in clock ticks since boot, `hz` to a second. None for a start after `now`.
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(dead_code, reason = "Linux reads /proc; tested everywhere")
+)]
+pub fn age_since_boot(ticks: &str, hz: libc::c_long, now: Duration) -> Option<Duration> {
+    let (ticks, hz) = (ticks.parse::<u64>().ok()?, u64::try_from(hz).ok().filter(|&hz| hz > 0)?);
+    let start = Duration::from_secs(ticks / hz)
+        + Duration::from_secs(ticks % hz) / u32::try_from(hz).ok()?;
+    now.checked_sub(start)
+}
+
 /// What sysctl's `KERN_PROCARGS2` gives for a process (`buf`, as much as it wrote): its words and
 /// its environment. The layout, from xnu's `sysctl_procargsx` and what `ps` reads: the number of
 /// words as a native int, the program's path, NULs up to the first word, the words, then the
@@ -163,8 +186,24 @@ pub fn procargs2(buf: &[u8]) -> Option<(Words, Words)> {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{Read, Started, Words, failed, mine, nul_words, stat_fields};
+    use super::{Read, Started, Words, age_since_boot, failed, mine, nul_words, stat_fields};
     use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+
+    /// /proc's start times count from boot, suspends included, as `CLOCK_BOOTTIME` does.
+    pub fn own_age() -> Option<Duration> {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let (_, start) = stat_fields(&stat)?;
+        // SAFETY: sysconf reads no memory of ours.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime writes only the timespec it's given, which is ours.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut now) } != 0 {
+            return None;
+        }
+        let now = Duration::new(u64::try_from(now.tv_sec).ok()?, u32::try_from(now.tv_nsec).ok()?);
+        age_since_boot(start, hz, now)
+    }
 
     /// /proc/PID/`name`, or what the failure to read it means: another user's process is
     /// `Foreign` whatever /proc shows of it.
@@ -206,22 +245,34 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{Read, Started, Words, failed, mine, procargs2};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    /// A non-zero `arg` has proc_pidinfo find a zombie too (xnu's `proc_pidinfo`: `findzomb`),
-    /// which then reads as `Gone`; with 0 it fails on one, which `kill` finds, and would read as
-    /// unknown.
-    pub fn started(pid: i32) -> Read<Started> {
+    /// What proc_pidinfo says of `pid`. A non-zero `arg` has it find a zombie too (xnu's
+    /// `proc_pidinfo`: `findzomb`); with 0 it fails on one.
+    fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
         // SAFETY: a struct of integers, which proc_pidinfo fills in.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>();
-        let Ok(size_int) = libc::c_int::try_from(size) else { return Read::Unknown };
+        let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
         // SAFETY: proc_pidinfo writes at most `size` bytes to `info`, which is that big.
         let wrote = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size_int)
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size)
         };
-        if wrote != size_int {
-            return failed(pid);
-        }
+        (wrote == size).then_some(info)
+    }
+
+    /// The start time is the wall clock's, so a step of the clock since moves it.
+    pub fn own_age() -> Option<Duration> {
+        // SAFETY: getpid reads no memory and can't fail.
+        let info = bsd_info(unsafe { libc::getpid() })?;
+        let usec = u32::try_from(info.pbi_start_tvusec).ok()?;
+        let start = UNIX_EPOCH + Duration::new(info.pbi_start_tvsec, usec * 1000);
+        SystemTime::now().duration_since(start).ok()
+    }
+
+    /// A zombie reads as `Gone`; with an `arg` of 0 proc_pidinfo would fail on one, which `kill`
+    /// finds, and it would read as unknown.
+    pub fn started(pid: i32) -> Read<Started> {
+        let Some(info) = bsd_info(pid) else { return failed(pid) };
         if info.pbi_status == libc::SZOMB {
             return Read::Gone;
         }
@@ -310,6 +361,10 @@ mod imp {
 mod imp {
     use super::{Read, Started, Words, failed};
 
+    pub fn own_age() -> Option<std::time::Duration> {
+        None
+    }
+
     pub fn started(pid: i32) -> Read<Started> {
         failed(pid)
     }
@@ -335,6 +390,17 @@ mod tests {
         assert_eq!(stat_fields(stat), Some(('S', "98765")));
         assert_eq!(stat_fields("4242 (x) Z"), None);
         assert_eq!(stat_fields("no parenthesis"), None);
+    }
+
+    #[test]
+    fn age_from_boot() {
+        let secs = Duration::from_secs;
+        assert_eq!(age_since_boot("12345", 100, secs(200)), Some(Duration::from_millis(76_550)));
+        assert_eq!(age_since_boot("250", 1000, Duration::from_millis(250)), Some(Duration::ZERO));
+        assert_eq!(age_since_boot("251", 1000, Duration::from_millis(250)), None);
+        assert_eq!(age_since_boot("x", 100, secs(1)), None);
+        assert_eq!(age_since_boot("1", 0, secs(1)), None);
+        assert_eq!(age_since_boot("1", -1, secs(1)), None);
     }
 
     #[test]
@@ -386,6 +452,9 @@ mod tests {
         let me = i32::try_from(std::process::id()).unwrap();
         assert!(alive(me));
         assert!(matches!(started(me), Read::Got(_)));
+        // This test binary has run for under an hour, if for more than nothing.
+        let age = own_age().expect("couldn't read this process's start");
+        assert!(age < Duration::from_secs(3600), "{age:?}");
         let Read::Got(words) = args(me) else { panic!("couldn't read this process's words") };
         let own: Vec<Vec<u8>> = std::env::args_os().map(|a| a.into_encoded_bytes()).collect();
         assert_eq!(words, own);

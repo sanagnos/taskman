@@ -411,12 +411,26 @@ fn start_stop(dir: &Path, repo: &Path, head: &str, git: &str) -> (std::process::
     (child, status)
 }
 
+/// How long a hook took, from the test's start of it to its end, and how much of that went to
+/// starting it: the hook can count only what comes after it's started.
+struct Took {
+    all: Duration,
+    starting: Duration,
+}
+
+impl std::fmt::Debug for Took {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}, {:?} of it to start the hook", self.all, self.starting)
+    }
+}
+
 /// [`start_stop`], run to its end. Returns the log's text and how long the hook took.
-fn stop_with_git(dir: &Path, repo: &Path, head: &str, git: &str) -> (String, Duration) {
+fn stop_with_git(dir: &Path, repo: &Path, head: &str, git: &str) -> (String, Took) {
     let started = std::time::Instant::now();
     let (mut child, status) = start_stop(dir, repo, head, git);
+    let starting = started.elapsed();
     assert!(child.wait().unwrap().success());
-    let took = started.elapsed();
+    let took = Took { all: started.elapsed(), starting };
     (std::fs::read_to_string(status.with_extension("events.jsonl")).unwrap(), took)
 }
 
@@ -451,28 +465,28 @@ fn a_hook_ended_by_sigterm_stops_its_git() {
 const HOOK_LIMIT: Duration = Duration::from_secs(3);
 
 /// A git that hangs must not cost the turn's line: the CLI ends a hook that takes too long, Codex's
-/// at 3 s, so the hook has to be over by then, and it gives its git calls 2.3 s between them.
-/// Sleeping, not working, so a busy machine doesn't change how long this takes by much.
+/// at 3 s, so the hook has to be over by then, and it has its git calls over 1.5 s from its own
+/// start. Sleeping, not working, so a busy machine doesn't change how long this takes by much.
 #[test]
 fn a_hung_git_still_leaves_the_turns_line() {
     let dir = scratch_dir("hook-hung-git");
     let (log, took) = stop_with_git(&dir, &dir, "abc", "#!/bin/sh\nexec sleep 60\n");
     assert!(log.contains(r#""message":"Done.""#), "{log}");
     assert!(!log.contains("commits") && !log.contains("on_origin"), "{log}");
-    assert!(took < HOOK_LIMIT, "{took:?}");
+    assert!(took.all < HOOK_LIMIT, "{took:?}");
 }
 
 /// Nor one that doesn't end when it's asked to at its limit, which is given a moment more before
-/// it's killed: that moment is within the hook's time too. The tightest margin in this file: the
-/// hook's two calls take 2.1 s of their 2.3 here (`STOP_WAIT`; the third has no time left to run
-/// in), which leaves about 0.9 s of the 3 for starting taskman and the stub git, writing the files
-/// and a busy machine. A flake here on a slow machine is that margin.
+/// it's killed: that moment is within the hook's time too. The hook's calls take all of the 1.5 s
+/// from its start (`STOP_DEADLINE`), however long starting it took, which leaves 1.5 s of the 3
+/// for the test's starting it, writing the line, ending it and a busy machine. On a slow machine,
+/// the message says how much went to starting the hook, before it could count any.
 #[test]
 fn a_hung_git_that_ignores_being_stopped_still_leaves_the_turns_line() {
     let dir = scratch_dir("hook-stubborn-git");
     let (log, took) = stop_with_git(&dir, &dir, "abc", "#!/bin/sh\ntrap '' TERM\nsleep 60\n");
     assert!(log.contains(r#""message":"Done.""#), "{log}");
-    assert!(took < HOOK_LIMIT, "{took:?}");
+    assert!(took.all < HOOK_LIMIT, "{took:?}");
 }
 
 /// A log too slow to answer isn't a default branch that's gone: asking again without leaving it out
