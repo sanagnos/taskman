@@ -1143,8 +1143,8 @@ impl App {
 
     /// Marks the selected ticket's comments and reviews read, as `select` does: for a refresh that
     /// landed while it's selected, or a selection that moved without `select` (the ticket closed
-    /// or its project removed). Not while the tiles hide it (`selection_in_sight`). Returns whether anything
-    /// changed, to save.
+    /// or its project removed). Not while the tiles hide it (`selection_in_sight`). Returns
+    /// whether anything changed, to save.
     pub(super) fn mark_selected(&mut self) -> bool {
         let Some(i) = self.selection_in_sight() else { return false };
         self.tickets.get_mut(i).is_some_and(TicketView::mark_seen)

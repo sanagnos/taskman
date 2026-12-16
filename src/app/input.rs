@@ -713,6 +713,13 @@ impl App {
     /// so it gets the key.
     fn page_claude(&mut self, up: bool) {
         let page = self.page();
+        let wants_mouse = (self.tickets.get(self.sel))
+            .and_then(|tv| tv.session.as_ref())
+            .is_some_and(Session::wants_mouse);
+        // The key goes to such a CLI as input: held as any other while keys are.
+        if wants_mouse && self.tiles_holds_key() {
+            return;
+        }
         let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) else { return };
         if s.wants_mouse() {
             if !s.write(if up { b"\x1b[5~" } else { b"\x1b[6~" }) {

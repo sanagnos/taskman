@@ -649,10 +649,53 @@ fn the_wheel_and_prefix_a_wait_for_the_hold_too() {
     let (x, y) = (area.x + 2, area.y + 2);
     mouse(&mut app, MouseEventKind::ScrollUp, x, y);
     prefix(&mut app, KeyCode::Char('a'));
+    // Such a CLI keeps its history itself, so `prefix PgUp` goes to it as a key: held too.
+    prefix(&mut app, KeyCode::PageUp);
     assert_eq!(sent(&to_session), "");
     armed(&mut app);
     prefix(&mut app, KeyCode::Char('a'));
     assert_eq!(sent(&to_session), "\u{1}");
     mouse(&mut app, MouseEventKind::ScrollUp, x, y);
     assert!(sent(&to_session).len() > 1, "the wheel didn't reach it once armed");
+    prefix(&mut app, KeyCode::PageUp);
+    assert!(sent(&to_session).ends_with("\x1b[5~"), "{:?}", sent(&to_session));
+}
+
+/// A frame drawn under a dialog or the prefix's menu doesn't count as the session shown: the
+/// menu sits over the pane's foot, where a prompt is. However long they stay up after a switch
+/// to the sidebar, keys wait for a frame with nothing over the session, then a quiet moment.
+#[test]
+fn the_hold_counts_from_a_frame_with_nothing_over_the_session() {
+    // The prefix's menu, Settings (which switches the layout too) and Help.
+    for over in ["menu", "settings", "help"] {
+        let mut app = tiled();
+        let to_session = attach(&mut app, "ENG-52", SCREEN);
+        let i = index(&app, "ENG-52");
+        app.tickets[i].status.state = AgentState::Needs;
+        match over {
+            "menu" => {
+                prefix(&mut app, KeyCode::Char('L'));
+                app.on_key(ctrl('a'));
+            }
+            "settings" => {
+                prefix(&mut app, KeyCode::Char(','));
+                assert!(matches!(app.mode, Mode::Settings(_)));
+                // As its Layout row does.
+                app.set_layout(Layout::Sidebar);
+            }
+            _ => {
+                prefix(&mut app, KeyCode::Char('L'));
+                prefix(&mut app, KeyCode::Char('?'));
+                assert!(matches!(app.mode, Mode::Help(_)));
+            }
+        }
+        draw(&mut app, 160, 40);
+        // Long enough over it that the quiet moment would be over.
+        app.tiles.hold.end_at(std::time::Instant::now());
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal) && !app.prefix, "{over} still up");
+        draw(&mut app, 160, 40);
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(sent(&to_session), "", "{over}: the Enter reached the prompt");
+    }
 }
