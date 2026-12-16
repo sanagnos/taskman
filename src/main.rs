@@ -1353,11 +1353,13 @@ mod tests {
         m.write_all(b"x\n").unwrap();
         wake.write_all(b"\0").unwrap();
         assert_eq!(tty.wait(wait), Input::Ready);
-        // Held, the input doesn't end the wait, but the output does.
+        // Held, the input doesn't end the wait, but the output does: a wait of an hour, on a
+        // thread so that one waited out fails the test rather than hang it.
         wake.write_all(b"\0").unwrap();
-        let start = Instant::now();
-        assert_eq!(tty.wait_held(Duration::from_secs(5)), Input::Woken);
-        assert!(start.elapsed() < Duration::from_secs(1), "returned after {:?}", start.elapsed());
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(tty.wait_held(Duration::from_secs(3600))));
+        let woke = waited.recv_timeout(Duration::from_secs(30));
+        assert_eq!(woke.expect("the output didn't end a held wait"), Input::Woken);
     }
 
     #[test]
