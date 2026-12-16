@@ -278,6 +278,10 @@ impl App {
                 self.queue_key(key);
                 return;
             }
+            Mode::Answer(_) => {
+                self.answer_key(key);
+                return;
+            }
             Mode::Turns(_) => {
                 self.turns_key(key);
                 return;
@@ -388,26 +392,14 @@ impl App {
         if self.scroll_key(&key) {
             return;
         }
-        // A key into the selected session while it runs is the user asking for it, which at its
-        // CLI's usage limit keeps it up (`ask_for`); so is Enter where it starts one that's down
-        // or brings one back, each of which asks as it does so. Enter that does nothing, as on a
-        // session running in another terminal, asks for nothing.
-        if self.tickets[self.sel].session.as_ref().is_some_and(|s| !s.exited()) {
-            self.ask_for(self.sel);
+        // Enter where it starts a session that's down or brings one back asks for it (`ask_for`)
+        // as each of those does so. Enter that does nothing, as on a session running in another
+        // terminal, asks for nothing.
+        if self.type_into(self.sel, &key) {
+            return;
         }
         let tv = &mut self.tickets[self.sel];
-        if let Some(s) = tv.session.as_ref().filter(|s| !s.exited()) {
-            tv.status.key(tv.t.cli, &key, || s.screen_count("Interrupted"));
-        }
         match &tv.session {
-            Some(s) if !s.exited() => {
-                s.reset_scroll();
-                if let Some(bytes) = keys::encode(&key, s.application_cursor())
-                    && !s.write(&bytes)
-                {
-                    self.warn(NOT_SENT);
-                }
-            }
             _ if key.code == KeyCode::Enter && tv.t.pending_worktree.is_some() => {
                 if let Some(p) = &mut tv.t.pending_worktree {
                     p.error = None;
@@ -428,6 +420,39 @@ impl App {
             _ if key.code == KeyCode::Enter && tv.gone.is_some() => self.remake_worktree(self.sel),
             _ if key.code == KeyCode::Enter => self.restart_session(self.sel),
             _ => {}
+        }
+    }
+
+    /// Types `key` into session `i`, when it runs here: the one place a key reaches a session, for
+    /// its pane and for the needs-you view. False, sending nothing, when it doesn't run here. A
+    /// key into a session is the user asking for it, which at its CLI's usage limit keeps it up
+    /// (`ask_for`).
+    pub(super) fn type_into(&mut self, i: usize, key: &KeyEvent) -> bool {
+        if !self.tickets.get(i).and_then(|tv| tv.session.as_ref()).is_some_and(|s| !s.exited()) {
+            return false;
+        }
+        self.ask_for(i);
+        let tv = &mut self.tickets[i];
+        let Some(s) = tv.session.as_ref() else { return false };
+        tv.status.key(tv.t.cli, key, || s.screen_count("Interrupted"));
+        s.reset_scroll();
+        let sent = keys::encode(key, s.application_cursor()).is_none_or(|bytes| s.write(&bytes));
+        if !sent {
+            self.warn(NOT_SENT);
+        }
+        true
+    }
+
+    /// Pastes `text` into session `i`: like a key, the user asking for it while it runs.
+    pub(super) fn paste_into_session(&mut self, i: usize, text: &str) {
+        let Some(s) = self.tickets.get(i).and_then(|tv| tv.session.as_ref()) else { return };
+        if !s.exited() {
+            self.ask_for(i);
+        }
+        let Some(s) = self.tickets[i].session.as_ref() else { return };
+        s.reset_scroll();
+        if !s.paste(text) {
+            self.warn(NOT_SENT);
         }
     }
 
@@ -465,7 +490,7 @@ impl App {
         }
     }
 
-    fn command(&mut self, key: KeyEvent) {
+    pub(super) fn command(&mut self, key: KeyEvent) {
         let prefix = keys::prefix();
         match key.code {
             _ if prefix.matches(&key) => self.next_attention(),
@@ -487,6 +512,7 @@ impl App {
             KeyCode::Char('n') => self.open_ticket_form(self.current_project()),
             KeyCode::Char('/') => self.open_find(),
             KeyCode::Char('w') => self.open_queue(),
+            KeyCode::Char('W') => self.toggle_answer(),
             KeyCode::Char('d') => self.open_turns(),
             KeyCode::Char('P') => self.open_settings(SettingsItem::NewProject, true),
             KeyCode::Char(',') => {
@@ -728,20 +754,11 @@ impl App {
             Mode::Form(form) => paste_into(form, text),
             Mode::Settings(s) if s.editing => paste_into(&mut s.form, text),
             Mode::Normal if !self.prefix => {
-                // Like a key, a paste ends the selection, and is the user asking for the
-                // running session it goes to (`ask_for`).
+                // Like a key, a paste ends the selection.
                 self.selection = None;
-                let session = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref());
-                if session.is_some_and(|s| !s.exited()) {
-                    self.ask_for(self.sel);
-                }
-                if let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) {
-                    s.reset_scroll();
-                    if !s.paste(text) {
-                        self.warn(NOT_SENT);
-                    }
-                }
+                self.paste_into_session(self.sel, text);
             }
+            Mode::Answer(_) if !self.prefix => self.answer_paste(text),
             _ => {}
         }
     }

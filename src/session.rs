@@ -635,6 +635,12 @@ impl Session {
         }
     }
 
+    /// The rows and columns its terminal was last given (`resize`).
+    #[cfg(test)]
+    pub fn size(&self) -> (u16, u16) {
+        self.size
+    }
+
     /// How many rows back into its history the view is scrolled.
     pub fn scrollback(&self) -> usize {
         lock(&self.parser).screen().scrollback()

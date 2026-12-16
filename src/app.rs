@@ -39,6 +39,7 @@ pub use toasts::{Level, Toast};
 
 mod accounts;
 mod add_form;
+mod answer;
 #[cfg(test)]
 mod events;
 mod feed;
@@ -126,6 +127,9 @@ pub enum Mode {
     Find(find::Find),
     /// The waiting-on-you queue (`prefix w`).
     Queue(queue::Queue),
+    /// The needs-you view (`prefix W`): the sessions waiting on the user in the sidebar, one of
+    /// them in the pane taking the keys.
+    Answer(Box<answer::Answer>),
     /// Moving the selected card, or its project, in the sidebar (`prefix {` and `}`).
     Move(Box<reorder::Moving>),
     /// Every toast shown (`prefix ~`), newest first.
@@ -931,18 +935,37 @@ impl App {
         self.tickets.get(self.sel)
     }
 
-    /// Whether the selected session has written anything since its pane was last drawn. The
-    /// others' output isn't drawn for: the sidebar learns of it from the status poll.
-    pub fn selected_fresh(&self) -> bool {
-        self.selected()
-            .and_then(|tv| tv.session.as_ref())
-            .is_some_and(crate::session::Session::fresh)
+    /// The ticket the screen shows, its session in the pane and its panels beside it: the
+    /// selected one, or the session the needs-you view shows (`answer::Answer::shown`), which
+    /// leaves the selection as it was. None in a needs-you view with nothing left to show.
+    pub fn in_view(&self) -> Option<usize> {
+        match &self.mode {
+            Mode::Answer(q) => q.shown.as_ref().and_then(|(repo, key)| self.find_ticket(repo, key)),
+            _ => (self.sel < self.tickets.len()).then_some(self.sel),
+        }
     }
 
-    /// Takes what calls for a frame (`dirty`, the selected session's output), as one is drawn.
+    /// The ticket at `in_view`.
+    pub fn viewed(&self) -> Option<&TicketView> {
+        self.in_view().map(|i| &self.tickets[i])
+    }
+
+    /// A ticket or agent's index, by its project's main checkout and its key.
+    pub fn find_ticket(&self, repo: &Path, key: &str) -> Option<usize> {
+        self.tickets.iter().position(|tv| tv.t.is(repo, key))
+    }
+
+    /// Whether the session on screen has written anything since its pane was last drawn. The
+    /// others' output isn't drawn for: the sidebar learns of it from the status poll.
+    pub fn selected_fresh(&self) -> bool {
+        self.viewed().and_then(|tv| tv.session.as_ref()).is_some_and(crate::session::Session::fresh)
+    }
+
+    /// Takes what calls for a frame (`dirty`, the output of the session on screen), as one is
+    /// drawn.
     pub fn take_redraw(&self) {
         self.dirty.store(false, Ordering::Relaxed);
-        if let Some(s) = self.selected().and_then(|tv| tv.session.as_ref()) {
+        if let Some(s) = self.viewed().and_then(|tv| tv.session.as_ref()) {
             s.drawn();
         }
     }
@@ -952,7 +975,7 @@ impl App {
     /// the threads' replies (`sync::Sender`) and the sessions' output do wake it.
     pub fn tick_in(&self) -> Duration {
         let again = self.asking_again.as_ref().and_then(|a| a.next_in(Instant::now()));
-        [self.selection_scrolls_in(), self.drag_scrolls_in(), again]
+        [self.selection_scrolls_in(), self.drag_scrolls_in(), again, self.answer_arms_in()]
             .into_iter()
             .flatten()
             .fold(due_in(Some(self.last_status_poll), STATUS_EVERY), Duration::min)
@@ -981,6 +1004,7 @@ impl App {
         self.sleep_tick(Instant::now());
         self.ask_colours_again(Instant::now());
         self.take_clipboards();
+        self.follow_answer();
         if let Some(tv) = self.tickets.get_mut(self.sel) {
             tv.status.seen = true;
             tv.new = false;
@@ -988,7 +1012,8 @@ impl App {
         self.expire_toast();
     }
 
-    /// Lays the screen out and fits the selected session to its pane. From `tick`, with the
+    /// Lays the screen out and fits the session on screen (`in_view`) to its pane, with the
+    /// panels its ticket has, so it's the size it has when selected wherever it's shown. From `tick`, with the
     /// terminal's size, and from `ui::draw`, with the frame's: the terminal can shrink between the
     /// two, and the frame's buffer is then the new size while the session's pane and its links
     /// are written into it directly, past its end with the old layout.
@@ -999,16 +1024,17 @@ impl App {
             self.selection = None;
             self.areas = areas;
         }
-        if let Some(s) = self.tickets.get_mut(self.sel).and_then(|tv| tv.session.as_mut()) {
+        let shown = self.in_view();
+        if let Some(s) = shown.and_then(|i| self.tickets[i].session.as_mut()) {
             s.resize(areas.claude.height, areas.claude.width);
         }
     }
 
-    /// Which of the tracker and PR panels show beside the selected session: only what its
+    /// Which of the tracker and PR panels show beside the session on screen: only what its
     /// project has connected, and only what `j` and `g` leave on. An agent's board takes the
     /// column once its project has a tracker or tickets.
     pub fn panels(&self) -> (bool, bool) {
-        let Some(tv) = self.selected() else { return (false, false) };
+        let Some(tv) = self.viewed() else { return (false, false) };
         let tracker = self.project_of(&tv.t).is_some_and(|p| self.projects[p].tracker.is_some());
         if tv.t.agent.is_some() {
             let board = self.agent_board(tv);

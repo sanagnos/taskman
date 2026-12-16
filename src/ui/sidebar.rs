@@ -89,6 +89,9 @@ pub(super) fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     app.sidebar_hits.clear();
+    if matches!(app.mode, Mode::Answer(_)) {
+        return draw_answer(f, app, inner);
+    }
     let collapsed = app.prefs.sidebar_collapsed || app.areas.sidebar_folded;
 
     // The find box takes the title's rows, unless it's the picker over the screen.
@@ -208,6 +211,94 @@ pub(super) fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
             f.render_widget(Paragraph::new(line).style(Style::new().fg(accent())), r);
         }
     }
+}
+
+/// The needs-you view's list in the sidebar's place (`app::answer`): each session waiting on you,
+/// longest first, on two rows (its key or agent name and how long; why and what it asks), the one
+/// the pane shows highlighted. What a session asks is its own text: through `untrusted`.
+fn draw_answer(f: &mut Frame, app: &mut App, inner: Rect) {
+    let rows = app.queue();
+    let shown = app.answer_shown().and_then(|i| rows.iter().position(|&r| r == i));
+    let w = usize::from(inner.width);
+    let title = Line::from(vec![
+        Span::styled(" Needs you", Style::new().fg(yellow()).bold()),
+        Span::styled(format!(" · {}", rows.len()), dim()),
+    ]);
+    f.render_widget(Paragraph::new(title), Rect { height: 1, ..inner });
+    let view = Rect { y: inner.y + 2, height: inner.height.saturating_sub(3), ..inner };
+    if rows.is_empty() {
+        let line = Line::from(Span::styled(truncate(" Nothing now", w), dim()));
+        f.render_widget(Paragraph::new(line), Rect { height: 1.min(view.height), ..view });
+        return;
+    }
+    let view_h = usize::from(view.height);
+    // Two rows a session; past the room, a row each edge says how many more there are.
+    let fit =
+        if rows.len() * 2 <= view_h { rows.len() } else { (view_h.saturating_sub(2) / 2).max(1) };
+    let Mode::Answer(q) = &mut app.mode else { return };
+    if let Some(at) = shown
+        && q.scrolled_to != Some(at)
+    {
+        q.scrolled_to = Some(at);
+        if at < q.top {
+            q.top = at;
+        } else if at >= q.top + fit {
+            q.top = at + 1 - fit;
+        }
+    }
+    q.top = q.top.min(rows.len() - fit);
+    let top = q.top;
+    let sel_bg = Style::new().bg(selection_bg());
+    let mut y = view.y;
+    // A row at `y`, moved on, while the view has room.
+    let row_at = |f: &mut Frame, y: &mut u16, line: Line<'static>, style: Style| {
+        if *y < view.bottom() {
+            f.render_widget(Paragraph::new(line).style(style), Rect { y: *y, height: 1, ..view });
+            *y += 1;
+        }
+    };
+    if top > 0 {
+        row_at(f, &mut y, more_line("↑", top, Some(Mark::Attention), w), Style::new());
+    }
+    let mut hits = Vec::new();
+    for (n, &i) in rows.iter().enumerate().skip(top).take(fit) {
+        let tv = &app.tickets[i];
+        let label = match tv.t.agent {
+            Some(_) => format!("✦ {}", tv.t.display()),
+            None => tv.t.key.clone(),
+        };
+        let age = tv.status.waiting_since.map_or_else(String::new, crate::util::ago);
+        let room = w.saturating_sub(width(&age) + 3);
+        let label = truncate(&untrusted::line(&label), room);
+        let pad = w.saturating_sub(1 + width(&label) + width(&age) + 1);
+        let first = Line::from(vec![
+            Span::styled(format!(" {label}"), Style::new().bold()),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(age, Style::new().fg(yellow()).bold()),
+        ]);
+        let why = if tv.status.permission { "permission" } else { "question" };
+        let project = app.project_of(&tv.t).map(|p| app.projects[p].name.as_str()).unwrap_or("");
+        let ask = match (&tv.status.tool, &tv.status.input) {
+            (Some(tool), Some(input)) => format!("{tool}: {input}"),
+            (None, Some(input)) => input.clone(),
+            _ => tv.status.message.clone(),
+        };
+        let second = untrusted::line(&format!("{why} · {project} · {ask}"));
+        let second =
+            Line::from(Span::styled(format!(" {}", truncate(&second, w.saturating_sub(1))), dim()));
+        let style = if Some(n) == shown { sel_bg } else { Style::new() };
+        let start = y;
+        row_at(f, &mut y, first, style);
+        row_at(f, &mut y, second, style);
+        if y > start {
+            hits.push((Rect { y: start, height: y - start, ..view }, Hit::Ticket(i)));
+        }
+    }
+    let below = rows.len() - top - fit;
+    if below > 0 {
+        row_at(f, &mut y, more_line("↓", below, Some(Mark::Attention), w), Style::new());
+    }
+    app.sidebar_hits = hits;
 }
 
 /// The version the title shows: 0.0.0 in the unit tests, so that a release changes neither a

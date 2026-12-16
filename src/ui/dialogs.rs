@@ -21,9 +21,9 @@ use unicode_segmentation::UnicodeSegmentation as _;
 pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Find(_) if app.find_picker() => draw_find_picker(f, app),
-        // The find box is otherwise the sidebar's own top row; move mode shows in the sidebar and
-        // footer.
-        Mode::Normal | Mode::Find(_) | Mode::Move(_) => {}
+        // The find box is otherwise the sidebar's own top row; move mode and the needs-you view
+        // show in the sidebar and footer.
+        Mode::Normal | Mode::Find(_) | Mode::Move(_) | Mode::Answer(_) => {}
         Mode::Help(_) => draw_help(f, app),
         Mode::Links(_) => draw_links(f, app),
         Mode::Queue(_) => draw_queue(f, app),
@@ -1786,6 +1786,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
                 ("[ / ]", "prev/next ticket"),
                 (&again, "next waiting: one needing you, else one done (or tab)"),
                 ("w", "who needs you: oldest first, with what each asks"),
+                ("W", "answer them: the list in the sidebar, keys to the one shown"),
                 ("/", "find a ticket, agent or project by typing"),
             ],
         ),

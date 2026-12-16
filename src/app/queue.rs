@@ -50,18 +50,24 @@ impl App {
 
     pub(super) fn open_queue(&mut self) {
         if self.queue().is_empty() {
-            let msg = match self.wanting().1 {
-                0 => "Nothing needs you".to_string(),
-                n => {
-                    let p = keys::prefix();
-                    let them = if n == 1 { "it" } else { "them" };
-                    format!("Nothing needs you; {n} finished: {p} {p} goes to {them}")
-                }
-            };
-            self.toast(msg);
+            self.say_nothing_waits();
         } else {
             self.mode = Mode::Queue(Queue::default());
         }
+    }
+
+    /// What `prefix w` and `prefix W` say when nothing waits on the user, and where the finished
+    /// turns are.
+    pub(super) fn say_nothing_waits(&mut self) {
+        let msg = match self.wanting().1 {
+            0 => "Nothing needs you".to_string(),
+            n => {
+                let p = keys::prefix();
+                let them = if n == 1 { "it" } else { "them" };
+                format!("Nothing needs you; {n} finished: {p} {p} goes to {them}")
+            }
+        };
+        self.toast(msg);
     }
 
     pub(super) fn queue_key(&mut self, key: KeyEvent) {
