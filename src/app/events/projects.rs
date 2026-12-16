@@ -247,7 +247,7 @@ fn a_new_linear_account_is_the_workspaces_and_lists_its_teams() {
     answer_choices(&mut app, Ok(&[("WEB", "Website")]));
     // The only team is picked.
     assert_eq!(field(&app, "Team"), "WEB");
-    assert_eq!(hint_of(&app, "Team"), "Website · ↑/↓ for another");
+    assert_eq!(hint_of(&app, "Team"), "Website");
     app.on_key(key(KeyCode::Enter));
     answer_check(&mut app, Ok(("Dana Reyes", "initech")));
     assert_eq!(

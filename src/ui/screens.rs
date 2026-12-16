@@ -1099,6 +1099,27 @@ fn project_settings_branch_presets() {
     assert_snapshot!(crate::app::test_support::draw_cursor(&mut app, 120, 40));
 }
 
+/// A project's form on a choice, New tickets, and on a text field, Workspace: the dialog is as
+/// big and the keys in the same place, though a choice's keys take a row more at this width.
+#[test]
+fn project_settings_on_a_choice_and_on_a_text_field() {
+    let mut app = acme_app();
+    app.open_settings(SettingsItem::Project(0), true);
+    crate::app::test_support::answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    crate::app::test_support::gh_lists(&mut app, "github.com", &["you", "you-work"]);
+    for label in ["New tickets", "Workspace"] {
+        for _ in 0..20 {
+            let Mode::Settings(s) = &app.mode else { panic!("Settings closed") };
+            if s.form.fields[s.form.focus].label == label {
+                break;
+            }
+            app.on_key(key(KeyCode::Tab));
+        }
+        let name = format!("project_settings_on_{}", label.to_lowercase().replace(' ', "_"));
+        assert_snapshot!(name, draw(&mut app, 100, 50));
+    }
+}
+
 /// A project's own gh account, picked among the accounts gh listed on its host.
 #[test]
 fn project_settings_gh_account() {
