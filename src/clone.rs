@@ -1491,19 +1491,41 @@ pub(crate) mod tests {
         assert_eq!(check(&path, &[], std::slice::from_ref(&plain), &[]), Ok(()));
         let why = check(&plain.join("clone"), &[], std::slice::from_ref(&plain), &[]).unwrap_err();
         assert!(why.contains("in or around the project"), "{why}");
-        for (name, dir) in [(".git", false), ("HEAD", false), ("objects", true), ("refs", true)] {
-            let at = plain.join(name);
-            if dir {
-                std::fs::create_dir(&at).unwrap();
-            } else {
-                std::fs::write(&at, "gitdir: /nowhere\n").unwrap();
+        // What git could take for a repository refuses: a `.git`, or a `HEAD` with `refs` or a
+        // `commondir`, which names where its objects and refs are. Any one of a git folder's
+        // entries alone doesn't.
+        let entries: [(&[&str], bool); 6] = [
+            (&[".git"], true),
+            (&["HEAD", "refs"], true),
+            (&["HEAD", "commondir"], true),
+            (&["HEAD"], false),
+            (&["objects"], false),
+            (&["refs"], false),
+        ];
+        for (names, refused) in entries {
+            let folder = |name: &&str| matches!(*name, "objects" | "refs");
+            for name in names {
+                let at = plain.join(name);
+                if folder(name) {
+                    std::fs::create_dir(&at).unwrap();
+                } else {
+                    std::fs::write(&at, "gitdir: /nowhere\n").unwrap();
+                }
             }
-            let why = check(&path, &[], std::slice::from_ref(&plain), &[]).unwrap_err();
-            assert!(why.contains("couldn't find the git folders"), "{name}: {why}");
-            if dir {
-                std::fs::remove_dir(&at).unwrap();
-            } else {
-                std::fs::remove_file(&at).unwrap();
+            let got = check(&path, &[], std::slice::from_ref(&plain), &[]);
+            match got {
+                Err(why) if refused => {
+                    assert!(why.contains("couldn't find the git folders"), "{names:?}: {why}");
+                }
+                got => assert_eq!(got.is_err(), refused, "{names:?}: {got:?}"),
+            }
+            for name in names {
+                let at = plain.join(name);
+                if folder(name) {
+                    std::fs::remove_dir(&at).unwrap();
+                } else {
+                    std::fs::remove_file(&at).unwrap();
+                }
             }
         }
         // A ticket's worktree, and the folders every session reads its settings from.

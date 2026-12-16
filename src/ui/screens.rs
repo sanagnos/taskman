@@ -807,12 +807,53 @@ fn sandbox_config_offer() {
                 ("agents".into(), odd.into()),
             ],
             shown: std::time::Instant::now(),
+            view: Default::default(),
         }))
     };
     app.mode = offer(vec!["CLAUDE.md", "agents", "keybindings.json", "ide"]);
     assert_snapshot!("sandbox_config_offer", draw(&mut app, 100, 30));
     app.mode = offer(Vec::new());
     assert_snapshot!("sandbox_config_offer_links_only", draw(&mut app, 100, 30));
+}
+
+/// On an 80x24 terminal, and on a shorter one with more links than fit, the offer's question,
+/// note and keys stay on screen, and the list between them scrolls, saying what's below.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_config_offer_on_small_terminals() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut app = acme_app();
+    let offer = |links: Vec<(std::ffi::OsString, std::path::PathBuf)>| {
+        Mode::OfferConfig(Box::new(crate::app::ConfigOffer {
+            repo: "/src/acme".into(),
+            cfg: "/home/tester/.claude".into(),
+            absent: vec!["CLAUDE.md", "agents", "keybindings.json", "ide"],
+            links,
+            shown: std::time::Instant::now(),
+            view: Default::default(),
+        }))
+    };
+    let shows_all_but_the_list = |screen: &str| {
+        assert!(screen.contains("Make what ~/.claude lacks?"), "{screen}");
+        assert!(screen.contains("CLAUDE.md, agents/, keybindings.json, ide/"), "{screen}");
+        assert!(screen.contains("Enter make them   Esc not now"), "{screen}");
+        assert!(screen.contains("Nothing there is changed or replaced."), "{screen}");
+    };
+    // `sandbox_config_offer`'s, which takes more rows than 80x24 has.
+    let odd = std::ffi::OsStr::from_bytes(b"../dotfiles/ag\xffents");
+    app.mode =
+        offer(vec![("skills".into(), "../dotfiles/skills".into()), ("agents".into(), odd.into())]);
+    let screen = draw(&mut app, 80, 24);
+    shows_all_but_the_list(&screen);
+    assert!(screen.contains("more lines"), "{screen}");
+    assert_snapshot!("sandbox_config_offer_80x24", screen);
+    let many =
+        (0..12).map(|n| (format!("link{n}").into(), format!("../dotfiles/{n}").into())).collect();
+    app.mode = offer(many);
+    let screen = draw(&mut app, 80, 18);
+    shows_all_but_the_list(&screen);
+    assert!(screen.contains("more lines"), "{screen}");
+    assert_snapshot!("sandbox_config_offer_short", screen);
 }
 
 /// `prefix l`: the ticket's links from its panels, then the session's, newest first; a link

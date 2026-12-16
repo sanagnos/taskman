@@ -287,14 +287,14 @@ impl App {
                 return;
             }
             #[cfg(target_os = "linux")]
-            Mode::OfferConfig(offer)
-                if !matches!(key.code, KeyCode::Enter | KeyCode::Esc)
-                    || offer.shown.elapsed() < ASK_ARMS =>
-            {
-                return;
-            }
-            #[cfg(target_os = "linux")]
-            Mode::OfferConfig(_) => {
+            Mode::OfferConfig(offer) => {
+                // A list that doesn't fit scrolls at once, as scrolling answers nothing.
+                if offer.view.key(key.code)
+                    || !matches!(key.code, KeyCode::Enter | KeyCode::Esc)
+                    || offer.shown.elapsed() < ASK_ARMS
+                {
+                    return;
+                }
                 let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)
                 else {
                     unreachable!()

@@ -206,15 +206,21 @@ pub fn project_git_folders(repo: &Path) -> io::Result<Vec<PathBuf>> {
     own_folders(repo).map(|f| vec![f.git_dir, f.common])
 }
 
-/// Whether `repo` is a folder seen to hold no repository: no `.git` in it, and none of a git
-/// folder's own entries (a bare repository's), each seen not to be there. One that can't be looked
-/// at, or holds any of them, isn't known to be plain. Looks at the disk, so not for the UI thread.
+/// Whether `repo` is a folder seen to hold no repository: no `.git` in it, and seen to lack what
+/// git needs to take it for a git folder itself (a bare repository, or a worktree's record): its
+/// `HEAD`, or its `refs` and a `commondir`. git looks for `HEAD` in the folder, and for `objects`
+/// and `refs` in its common folder, which a `commondir` file can put elsewhere; so `objects`
+/// alone decides nothing. This goes by the folder's own files, not by the environment of a git
+/// run later, which no look at a folder can see (`GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`). So an
+/// agent's notes with a `refs/` folder in them are plain, as are ones with `HEAD` and `objects`.
+/// A folder whose entries can't be looked at isn't known to be plain. Looks at the disk, so not
+/// for the UI thread.
 pub fn plain_folder(repo: &Path) -> bool {
     let absent = |name: &str| {
         let seen = repo.join(name).symlink_metadata();
         matches!(seen, Err(e) if e.kind() == io::ErrorKind::NotFound)
     };
-    repo.is_dir() && [".git", "HEAD", "objects", "refs"].into_iter().all(absent)
+    repo.is_dir() && absent(".git") && (absent("HEAD") || (absent("refs") && absent("commondir")))
 }
 
 /// The common folder of the repository at `repo` (`own_folders`): where its branches are, and
@@ -941,6 +947,52 @@ mod tests {
         crate::clone::hand_over(&[r]);
         check();
         crate::clone::forget_guard();
+    }
+
+    /// A folder git couldn't take for a repository is plain: no `.git`, and no `HEAD`, or no
+    /// `refs` and no `commondir`. One with `HEAD` and either, or a `.git`, isn't, nor is one
+    /// whose entries can't be looked at.
+    #[test]
+    fn a_folder_git_cant_take_for_a_repository_is_plain() {
+        let root = scratch("plain-folders");
+        let at = |name: &str, entries: &[&str]| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for e in entries {
+                match e.strip_suffix('/') {
+                    Some(folder) => std::fs::create_dir(dir.join(folder)).unwrap(),
+                    None => std::fs::write(dir.join(e), "ref: refs/heads/main\n").unwrap(),
+                }
+            }
+            dir
+        };
+        assert!(plain_folder(&at("empty", &[])));
+        assert!(plain_folder(&at("notes", &["drafts/", "refs/"])));
+        assert!(plain_folder(&at("no-head", &["objects/", "refs/"])));
+        assert!(plain_folder(&at("no-refs", &["HEAD", "objects/"])));
+        assert!(!plain_folder(&at("objects-elsewhere", &["HEAD", "refs/"])));
+        assert!(!plain_folder(&at("bare", &["HEAD", "objects/", "refs/"])));
+        // A worktree's record: git takes its objects and refs from the folder `commondir` names.
+        let record = at("record", &["HEAD"]);
+        std::fs::write(record.join("commondir"), "../bare\n").unwrap();
+        assert!(!plain_folder(&record), "HEAD and commondir, which git takes for a git folder");
+        // With no HEAD, a commondir decides nothing.
+        let headless = at("headless-record", &["refs/"]);
+        std::fs::write(headless.join("commondir"), "../bare\n").unwrap();
+        assert!(plain_folder(&headless));
+        assert!(!plain_folder(&at("checkout", &[".git/", "drafts/"])));
+        assert!(!plain_folder(&at("git-file", &[".git"])));
+        assert!(!plain_folder(&root.join("missing")));
+        // Root looks into any folder, so only someone else is kept out of one.
+        // SAFETY: takes nothing and can't fail.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let shut = at("shut", &["refs/"]);
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let plain = plain_folder(&shut);
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(!plain, "a folder that can't be looked into was taken as plain");
+        }
     }
 
     /// A `.git` file whose path goes into a sandboxed session's clone and out again through `..`

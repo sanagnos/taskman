@@ -27,7 +27,8 @@ impl App {
             Err(why) => return self.warn(format!("Sandbox is on, but {why}")),
         };
         let shown = std::time::Instant::now();
-        let offer = ConfigOffer { repo: repo.to_path_buf(), cfg, absent, links, shown };
+        let view = super::Scroll::default();
+        let offer = ConfigOffer { repo: repo.to_path_buf(), cfg, absent, links, shown, view };
         if offer.absent.is_empty() && offer.links.is_empty() {
             return self.answer_offer(offer, false);
         }
