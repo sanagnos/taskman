@@ -250,10 +250,17 @@ pub enum Worktree {
 }
 
 /// Removes a closed ticket's worktree at `path` if the removal check, run now, finds nothing
-/// removing it would lose (the close dialog's `r`). `merged` is the head of the ticket's merged PR;
+/// removing it would lose (the close dialog's `r`). `merged` is the head of the ticket's merged PR,
+/// `branch` the ticket's branch, the only one that may go with it (`RemoveCheck::for_ticket`);
 /// `hold` its owner lock, as `remove` takes it.
-pub fn remove_worktree(repo: &Path, path: &Path, merged: Option<&str>, hold: &Hold) -> Worktree {
-    match worktree::removal_check(repo, path, merged) {
+pub fn remove_worktree(
+    repo: &Path,
+    path: &Path,
+    merged: Option<&str>,
+    branch: Option<&str>,
+    hold: &Hold,
+) -> Worktree {
+    match worktree::removal_check(repo, path, merged).map(|c| c.map(|c| c.for_ticket(branch))) {
         // git did run: a folder it doesn't list isn't taskman's to delete.
         Ok(None) if path.exists() => {
             Worktree::Kept(path.into(), "git doesn't list it as a worktree".into())
@@ -465,7 +472,7 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         let hold = crate::resume::take(&dir.join("ENG-52.owner")).unwrap().unwrap();
         // No repository to run git in: why not, not "doesn't list it".
-        let kept = remove_worktree(&dir.join("missing"), &stray, None, &hold);
+        let kept = remove_worktree(&dir.join("missing"), &stray, None, None, &hold);
         let Worktree::Kept(path, why) = &kept else { panic!("{kept:?}") };
         assert_eq!(path, &stray);
         assert!(
@@ -480,12 +487,12 @@ mod tests {
             .status()
             .unwrap();
         assert!(init.success());
-        let kept = remove_worktree(&repo, &stray, None, &hold);
+        let kept = remove_worktree(&repo, &stray, None, None, &hold);
         assert_eq!(kept, Worktree::Kept(stray.clone(), "git doesn't list it as a worktree".into()));
         // A folder that isn't there has nothing to keep, whatever git says.
         let gone = dir.join("gone");
-        assert_eq!(remove_worktree(&dir.join("missing"), &gone, None, &hold), Worktree::None);
-        assert_eq!(remove_worktree(&repo, &gone, None, &hold), Worktree::None);
+        assert_eq!(remove_worktree(&dir.join("missing"), &gone, None, None, &hold), Worktree::None);
+        assert_eq!(remove_worktree(&repo, &gone, None, None, &hold), Worktree::None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

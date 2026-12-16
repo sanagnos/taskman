@@ -148,6 +148,7 @@ fn closing_removes_the_worktree_only_once_its_cli_is_gone() {
     let (_sent, release) = attach_slow(&mut app, "ENG-52");
     let tv = &mut app.tickets[app.sel];
     (tv.t.repo, tv.t.cwd, tv.t.created_worktree) = (repo.clone(), wt.clone(), true);
+    tv.t.branch = Some("eng-52".into());
     prefix(&mut app, KeyCode::Char('x'));
     assert!(app.close_check.as_ref().is_some_and(|c| c.safe()));
     app.on_key(key(KeyCode::Char('r')));

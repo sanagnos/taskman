@@ -846,6 +846,11 @@ pub mod fake {
             }
             super::lock(&self.bytes).clone()
         }
+
+        /// The bytes sent and not yet written to the fake pty.
+        pub fn queued(&self) -> usize {
+            self.queued.load(Ordering::Acquire)
+        }
     }
 
     /// The fake pty's writer: given a gate, each write waits until the test drops its `Release`,
@@ -1034,21 +1039,37 @@ mod tests {
     }
 
     /// A CLI that reads nothing doesn't hold up whoever writes to it: a long paste and the keys
-    /// after it return at once, and past `QUEUE` the rest is dropped instead.
+    /// after it return while the CLI has read none of them, and past `QUEUE` the rest is dropped
+    /// instead.
     #[test]
     fn writing_to_a_cli_that_doesnt_read_returns_at_once() {
         let (session, sent, release) = Session::fake_stuck(24, 80);
-        let start = std::time::Instant::now();
         let paste = "x".repeat(100_000);
-        assert!(session.paste(&paste));
-        assert!(session.write(b"\r"));
-        let big = vec![b'y'; QUEUE];
-        assert!(!session.write(&big), "more than the queue holds was taken");
-        assert!(session.write(b"z"), "a key that still fits was dropped");
-        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+        let (done, writes) = mpsc::channel();
+        let p = paste.clone();
+        // On a thread of its own, so a write that waited for the CLI fails the test instead of
+        // hanging it. The time is only that guard: the writes return before the CLI reads, which
+        // the queue shows below.
+        std::thread::spawn(move || {
+            let taken = [
+                session.paste(&p),
+                session.write(b"\r"),
+                session.write(&vec![b'y'; QUEUE]),
+                session.write(b"z"),
+            ];
+            let _ = done.send((session, taken));
+        });
+        let (session, taken) = writes
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a write waited for the CLI to read");
+        assert_eq!(sent.queued(), paste.len() + 2, "the CLI read some of it");
+        assert!(lock(&sent.bytes).is_empty(), "the CLI read some of it");
+        // Past the queue's room only, the write is dropped.
+        assert_eq!(taken, [true, true, false, true]);
 
         drop(release);
         assert_eq!(sent.bytes(), [paste.as_bytes(), b"\r", b"z"].concat());
+        drop(session);
     }
 
     /// The writer thread ends with its session, even one whose CLI never read what it was sent.

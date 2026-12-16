@@ -792,14 +792,18 @@ mod tests {
 
     #[test]
     fn trims_a_url_followed_by_many_brackets_quickly() {
-        let text = format!("https://example.com/a(b){}", ")".repeat(64 * 1024));
-        let started = std::time::Instant::now();
-        let found: Vec<_> = find_urls(&text).into_iter().map(|r| &text[r]).collect();
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "took {:?}",
-            started.elapsed()
-        );
+        // Enough brackets that counting them again for each one trimmed (n²/2 characters read)
+        // runs for many minutes: the time is only a guard against that, with room for a busy
+        // machine, where once (n) takes a fraction of a second.
+        let text = format!("https://example.com/a(b){}", ")".repeat(1 << 20));
+        let (done, trimmed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found: Vec<_> = find_urls(&text).into_iter().map(|r| text[r].to_string()).collect();
+            let _ = done.send(found);
+        });
+        let found = trimmed
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the brackets were counted again for each one trimmed");
         assert_eq!(found, ["https://example.com/a(b)"]);
         let long = format!("https://example.com/{}", "a".repeat(MAX_URL));
         let text = format!("{long} https://example.com/b");
