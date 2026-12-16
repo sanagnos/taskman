@@ -560,6 +560,9 @@ impl App {
             KeyCode::Char('f') if !self.tickets.is_empty() => self.open_fork_form(),
             #[cfg(target_os = "linux")]
             KeyCode::Char('F') => self.open_kept(),
+            // Sandboxed tickets are Linux only, so none has a clone to keep elsewhere.
+            #[cfg(not(target_os = "linux"))]
+            KeyCode::Char('F') => self.toast("No clones are kept"),
             KeyCode::Char('v') => self.open_history(),
             KeyCode::Char('l') => self.open_links(),
             KeyCode::Char('~') => self.open_log(),

@@ -1872,6 +1872,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
             &[
                 ("o / p", "ticket / PR in your browser"),
                 ("l", "links (ticket, PR, session) to open or copy"),
+                ("F", "folders of kept clones: closed sandboxed tickets' copies"),
             ],
         ),
         (
