@@ -32,7 +32,7 @@ fn away_label(tv: &TicketView) -> Option<String> {
 }
 
 pub(super) fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let Some(tv) = app.selected() else {
+    let Some(tv) = app.viewed() else {
         return;
     };
     let label =
@@ -118,7 +118,23 @@ fn cut_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
 }
 
 pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
-    let Some(tv) = app.selected() else {
+    if matches!(app.mode, Mode::Answer(_)) && app.viewed().is_none() {
+        let text = vec![
+            Line::from(""),
+            Line::from("Nothing needs you now".bold()),
+            Line::from(""),
+            Line::from(Span::styled(
+                format!("A session that asks you something shows here. {} W goes back.", prefix()),
+                dim(),
+            )),
+        ];
+        f.render_widget(
+            Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+            margins(area),
+        );
+        return;
+    }
+    let Some(tv) = app.viewed() else {
         let text = vec![
             Line::from(""),
             Line::from("Welcome to taskman".bold()),
@@ -142,7 +158,7 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
     };
     if tv.session.is_none() || matches!(tv.away, Some(Away::Leaving(_))) {
         let line = |i| app.resume_line(i);
-        let i = app.sel;
+        let i = app.in_view().unwrap_or(app.sel);
         let (name, cli) = (tv.t.display(), tv.t.cli.label());
         let command = || Line::from(Span::styled(line(i), Style::new().fg(accent()).bold()));
         let text = match tv.away {
@@ -461,7 +477,8 @@ fn draw_session(
         let parser = crate::session::lock(parser);
         let screen = parser.screen();
         let scrolled = screen.scrollback();
-        let show_cursor = live && scrolled == 0 && matches!(app.mode, Mode::Normal) && !app.prefix;
+        let typing = matches!(app.mode, Mode::Normal) || app.answer_takes_keys();
+        let show_cursor = live && scrolled == 0 && typing && !app.prefix;
         let term = crate::term::Screen(screen);
         let term = PseudoTerminal::new(&term).cursor(Cursor::default().visibility(show_cursor));
         f.render_widget(term, area);
@@ -685,7 +702,18 @@ fn draw_toast(f: &mut Frame, app: &App, toast: &Toast, area: Rect) {
 const LIMITS_GAP: usize = 3;
 
 pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
-    let line = if app.prefix {
+    // The needs-you view's keys, made only while it's open, which the line borrows.
+    let (to_shown, choose, go, back): (String, String, String, String);
+    let line = if app.prefix && matches!(app.mode, Mode::Answer(_)) {
+        // The view's own commands; any other leaves it and runs.
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", prefix()),
+                Style::new().fg(Color::Black).bg(Color::Yellow).bold(),
+            ),
+            Span::raw(" ↑/↓ choose · Enter go to it · W back · Esc cancels"),
+        ])
+    } else if app.prefix {
         Line::from(vec![
             Span::styled(
                 format!(" {} ", prefix()),
@@ -700,6 +728,28 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     } else if matches!(app.mode, Mode::Find(_)) && !app.find_picker() {
         // The box in the sidebar has no room for its keys; the picker lists its own.
         mode_keys(app, area.width, None, &FIND_FOOTER_KEYS)
+    } else if let Mode::Answer(q) = &app.mode {
+        let p = prefix().short();
+        (choose, go, back) = (format!("{p} ↑/↓"), format!("{p} Enter"), format!("{p} W"));
+        let queue_keys = [(&*choose, "choose"), (&*go, "go to it"), (&*back, "back")];
+        // Where the keys go, first: they reach a session only once it's armed.
+        let first = match app.viewed() {
+            None => None,
+            Some(_) if q.arming.is_some() => Some(("keys", "held a moment")),
+            Some(_) if app.answer_takes_keys() => {
+                let name = app.in_view().map(|i| app.answer_name(i)).unwrap_or_default();
+                to_shown = format!("go to {}", untrusted::line(&name));
+                Some(("keys", to_shown.as_str()))
+            }
+            Some(_) => Some(("keys", "not sent: it isn't running here")),
+        };
+        // The way back drops last when the row is short; with none shown, it's all that works.
+        let [choose, go, back] = queue_keys;
+        let keys: Vec<_> = match first {
+            Some(first) => vec![first, back, choose, go],
+            None => vec![back],
+        };
+        mode_keys(app, area.width, Some(" needs you "), &keys)
     } else if app.scrolling_back() && matches!(app.mode, Mode::Normal) {
         // By importance, each drawn only with those before it: the header's badge names Esc too.
         let keys = [("PgUp/PgDn ↑/↓ Home/End", "scroll"), ("other keys", "type"), ("Esc", "live")];
@@ -747,12 +797,12 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 /// The footer in a mode with keys of its own, such as keyboard scrollback (`App::scroll_key`):
 /// its label, its keys, and the waiting count on the right. Short of room, the label goes first,
 /// then the keys from the end.
-fn mode_keys(
+fn mode_keys<'a>(
     app: &App,
     cols: u16,
-    label: Option<&'static str>,
-    keys: &[(&'static str, &'static str)],
-) -> Line<'static> {
+    label: Option<&'a str>,
+    keys: &[(&'a str, &'a str)],
+) -> Line<'a> {
     let cols = usize::from(cols);
     let right = waiting_on_you(app, cols.saturating_sub(30));
     let room = cols - right.as_ref().map_or(0, |r| width(r) + 1);
@@ -798,7 +848,10 @@ pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool) {
         ),
         ("This ticket", &[("{ }", "move"), ("e", "rename or title"), ("x", "close")]),
         ("Open", &[("o", "ticket"), ("p", "PR"), ("l", "links")]),
-        ("Session", &[("R", "restart"), ("t", "to a terminal"), ("f", "fork")]),
+        (
+            "Session",
+            &[("R", "restart"), ("t", "to a terminal"), ("f", "fork"), ("W", "answer waiting")],
+        ),
         ("Look back", &[("d", "what it did"), ("v", "history in $EDITOR"), ("PgUp", "scroll")]),
         (
             "Panels",

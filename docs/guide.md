@@ -197,6 +197,7 @@ Press `ctrl+a n` (just `n` while the list is empty) to add a ticket to the curre
 | `ctrl+a [` / `]` | switch ticket |
 | `ctrl+a ctrl+a` | jump to the next ticket that needs you, else the next whose turn finished (`ctrl+a Tab` too) |
 | `ctrl+a w` | list every session that needs you, oldest first, with how long, why and what it asks (see below) |
+| `ctrl+a W` | answer them one by one: the sessions that need you in the sidebar, the one shown in the pane taking your keys; `W` again goes back (see below) |
 | `ctrl+a /` | find a ticket, agent or project by typing (see below) |
 | `ctrl+a {` / `}` | move the selected agent or ticket up / down, then keep going (see [Sidebar](#sidebar)) |
 | `ctrl+a e` / `M` | rename the selected agent (see [Agents](#agents)), or set the selected ticket's title (see [Sidebar](#sidebar)) / run the session in the main checkout when its worktree couldn't be made (see [Worktrees](#worktrees)) |
@@ -222,6 +223,14 @@ The Add form opens on Type, set to Agent; ←/→ switches it to Ticket. What yo
 ### The waiting queue
 
 `ctrl+a w` lists every session that asks you something, the one that has waited longest first. A row shows the key (or the agent's name) and project, how long it has waited, why (`permission` for a permission prompt, `question` for questions and plans) and what it asks for: for a permission prompt the tool and its command, path or input (`Bash: cargo test`), cut to fit, otherwise the session's message. ↑/↓ choose a row, Enter selects that session and closes the list, Esc closes it. The list follows the sessions while it's open, and with nothing that needs you `ctrl+a w` says so instead of opening, with how many finished a turn, or ended, since you looked. It doesn't answer prompts: Claude's prompts have more choices than yes and no, and one key approving across sessions would widen what a key approves. A session that has waited a minute shows its time in the sidebar in place of "needs you" (`▲ 4m`). `ctrl+a ctrl+a` still goes to the next one in the sidebar's order.
+
+### Answering from the needs-you view
+
+`ctrl+a W` answers the sessions that need you without going to each one. The sidebar lists them as `ctrl+a w` does, longest first, under `Needs you · N`: the key (or the agent's name) and how long on one row, why, the project and what it asks on the next. The pane shows the highlighted one live, with its panels, the same size as when you select it, and every key you type goes to that session and no other: digits, Enter, Esc, ↑/↓ and Tab answer its prompt as they would in its own pane. `ctrl+a ↑` / `↓`, or a click on a row, shows another one; `ctrl+a Enter` selects the one shown and closes the view; `ctrl+a W` closes it and goes back to where you were; any other command closes it and runs. The mouse wheel scrolls the list, or the session's history over the pane.
+
+It opens on the longest waiting that runs here: one running in another terminal is listed, but shows by itself only when no other can be answered, and takes no keys (answer it there). Once the session shown no longer needs you (you answered it, here or in its own pane, or it ended), the next one shows, by the same rule. One in another terminal that showed by itself gives way, held the same, as soon as one you can answer here starts waiting; one you picked stays. A session that has just shown takes no keys until you've stopped typing for a moment, 1.5 s (half a second for one you picked), and the footer says `keys held a moment` until it does: each key or paste in that time is dropped and starts the wait again, so what you typed for the last one, or right after `ctrl+a W`, can't answer a prompt you haven't read, however long you go on typing. The wheel waits too, over the pane. Until you've picked the session shown or typed to it, it can't set your clipboard. A key that another project has too is shown as `project/KEY`. The list follows the sessions while it's open, and once none is left it says so and stays open, so the next to ask shows there. With nothing that needs you, `ctrl+a W` says so instead of opening, as `ctrl+a w` does.
+
+`ctrl+a w` and `ctrl+a W` differ in where your keys go. The list from `ctrl+a w` answers nothing: its keys move through the list and Enter goes to the session. In the view from `ctrl+a W`, your keys go to the one session you can see, and taskman never answers for you: one key answers one prompt, in the session shown, with whatever that prompt offers.
 
 ### What a session did
 

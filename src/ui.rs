@@ -206,7 +206,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_sidebar(f, app, a.sidebar);
     draw_header(f, app, a.header);
     draw_claude(f, app, a.claude);
-    if app.selected().is_some_and(|tv| tv.t.agent.is_some()) {
+    if app.viewed().is_some_and(|tv| tv.t.agent.is_some()) {
         // An agent has no ticket or PR: the right column shows its project's board instead.
         if let Some(r) = match (a.jira, a.gh) {
             (Some(j), Some(g)) => Some(j.union(g)),

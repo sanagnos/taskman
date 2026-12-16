@@ -1660,6 +1660,72 @@ fn waiting_queue_on_a_narrow_screen() {
     assert_snapshot!(draw(&mut app, 60, 24));
 }
 
+/// A permission prompt, as Claude draws one.
+const PROMPT: &str = "⏺ I'll run the tests to check the redirect fix.\n\n Bash command\n   \
+     cargo test --all-features 2>&1 | tail -n 40\n   Run the tests\n\n Do you want to proceed?\n \
+     ❯ 1. Yes\n   2. Yes, and don't ask again for cargo test commands in this project\n   \
+     3. No, and tell Claude what to do differently (esc)\n";
+
+/// `waiting_app` with the needs-you view open on `w` by `h`, ENG-53 shown (`prefix ↓`), its
+/// session at its prompt; the selection stays on ENG-52. `armed`: the moment it takes no keys
+/// has passed.
+fn answering(w: u16, h: u16, armed: bool) -> crate::app::App {
+    use crate::app::test_support::{attach, ctrl, key};
+    let mut app = waiting_app();
+    draw(&mut app, w, h);
+    attach(&mut app, "ENG-53", PROMPT);
+    attach(&mut app, "notes-writer", "Which release should this go in?");
+    app.on_key(ctrl('a'));
+    app.on_key(key(KeyCode::Char('W')));
+    app.on_key(ctrl('a'));
+    app.on_key(key(KeyCode::Down));
+    if armed && let Mode::Answer(q) = &mut app.mode {
+        q.arming = None;
+    }
+    app
+}
+
+#[test]
+fn needs_you_view() {
+    let mut app = answering(120, 30, true);
+    assert_snapshot!(draw(&mut app, 120, 30));
+}
+
+/// Just shown, it takes no keys for a moment, and the footer says so.
+#[test]
+fn needs_you_view_while_it_arms() {
+    let mut app = answering(120, 30, false);
+    assert_snapshot!(draw(&mut app, 120, 30));
+}
+
+/// The folded sidebar cuts the list to its width; the pane keeps its size.
+#[test]
+fn needs_you_view_on_a_narrow_screen() {
+    let mut app = answering(70, 24, true);
+    assert_snapshot!(draw(&mut app, 70, 24));
+}
+
+/// The prefix pressed in the view lists the view's own commands.
+#[test]
+fn needs_you_view_after_the_prefix() {
+    let mut app = answering(120, 30, true);
+    app.on_key(crate::app::test_support::ctrl('a'));
+    assert_snapshot!(draw(&mut app, 120, 30));
+}
+
+/// Every session answered, the view stays open and says so.
+#[test]
+fn needs_you_view_with_nothing_left() {
+    let mut app = answering(120, 30, true);
+    for tv in &mut app.tickets {
+        tv.status.state = AgentState::Idle;
+    }
+    // `prefix Esc` does nothing but look at the sessions again, as a tick would.
+    app.on_key(crate::app::test_support::ctrl('a'));
+    app.on_key(crate::app::test_support::key(KeyCode::Esc));
+    assert_snapshot!(draw(&mut app, 120, 30));
+}
+
 #[test]
 fn sidebar_badge_with_the_waiting_age() {
     let mut app = waiting_app();

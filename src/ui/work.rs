@@ -333,6 +333,23 @@ fn streaming() -> Work {
     run.done()
 }
 
+/// The needs-you view (`prefix W`) opened on ENG-53, waiting on the user, whose session writes
+/// step by step: it's drawn as the selected one would be, the list in the sidebar's place.
+fn needs_you_view() -> Work {
+    let mut run = eng_52();
+    attach(&mut run.app, "ENG-53", SESSION);
+    let tv = run.app.tickets.iter_mut().find(|tv| tv.t.key == "ENG-53").unwrap();
+    tv.status.state = crate::app::AgentState::Needs;
+    tv.status.waiting_since = Some(crate::util::now() - 30 * 60 - 30);
+    run.keys(&[ctrl('a'), key(KeyCode::Char('W'))]);
+    let shown = run.app.answer_shown().map(|i| run.app.tickets[i].t.key.clone());
+    assert_eq!(shown.as_deref(), Some("ENG-53"), "the longest waiting shows first");
+    for i in 0..20 {
+        run.output("ENG-53", &step(i));
+    }
+    run.done()
+}
+
 /// Another ticket's session writes: no frame is due for it.
 fn background_output() -> Work {
     let mut run = eng_52();
@@ -418,6 +435,7 @@ const SCENARIOS: &[Scenario] = &[
     ("idle", idle),
     ("streaming", streaming),
     ("background_output", background_output),
+    ("needs_you_view", needs_you_view),
     ("long_panel", long_panel),
     ("pane_scrollback", pane_scrollback),
     ("resize", resize),
