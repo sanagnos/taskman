@@ -207,17 +207,20 @@ pub fn project_git_folders(repo: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Whether `repo` is a folder seen to hold no repository: no `.git` in it, and seen to lack what
-/// git needs to take it for a git folder itself (a bare repository): its `HEAD` or its `refs`.
-/// Not `objects`, which git can be told is elsewhere (`GIT_OBJECT_DIRECTORY`). So an agent's
-/// notes with a `refs/` folder in them are plain, as are ones with `HEAD` and `objects`. A folder
-/// whose entries can't be looked at isn't known to be plain. Looks at the disk, so not for the UI
-/// thread.
+/// git needs to take it for a git folder itself (a bare repository, or a worktree's record): its
+/// `HEAD`, or its `refs` and a `commondir`. git looks for `HEAD` in the folder, and for `objects`
+/// and `refs` in its common folder, which a `commondir` file can put elsewhere; so `objects`
+/// alone decides nothing. This goes by the folder's own files, not by the environment of a git
+/// run later, which no look at a folder can see (`GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`). So an
+/// agent's notes with a `refs/` folder in them are plain, as are ones with `HEAD` and `objects`.
+/// A folder whose entries can't be looked at isn't known to be plain. Looks at the disk, so not
+/// for the UI thread.
 pub fn plain_folder(repo: &Path) -> bool {
     let absent = |name: &str| {
         let seen = repo.join(name).symlink_metadata();
         matches!(seen, Err(e) if e.kind() == io::ErrorKind::NotFound)
     };
-    repo.is_dir() && absent(".git") && (absent("HEAD") || absent("refs"))
+    repo.is_dir() && absent(".git") && (absent("HEAD") || (absent("refs") && absent("commondir")))
 }
 
 /// The common folder of the repository at `repo` (`own_folders`): where its branches are, and
@@ -946,8 +949,9 @@ mod tests {
         crate::clone::forget_guard();
     }
 
-    /// A folder git couldn't take for a repository is plain: no `.git`, and no `HEAD` or no
-    /// `refs`. One with both, or a `.git`, isn't, nor is one whose entries can't be looked at.
+    /// A folder git couldn't take for a repository is plain: no `.git`, and no `HEAD`, or no
+    /// `refs` and no `commondir`. One with `HEAD` and either, or a `.git`, isn't, nor is one
+    /// whose entries can't be looked at.
     #[test]
     fn a_folder_git_cant_take_for_a_repository_is_plain() {
         let root = scratch("plain-folders");
@@ -968,6 +972,14 @@ mod tests {
         assert!(plain_folder(&at("no-refs", &["HEAD", "objects/"])));
         assert!(!plain_folder(&at("objects-elsewhere", &["HEAD", "refs/"])));
         assert!(!plain_folder(&at("bare", &["HEAD", "objects/", "refs/"])));
+        // A worktree's record: git takes its objects and refs from the folder `commondir` names.
+        let record = at("record", &["HEAD"]);
+        std::fs::write(record.join("commondir"), "../bare\n").unwrap();
+        assert!(!plain_folder(&record), "HEAD and commondir, which git takes for a git folder");
+        // With no HEAD, a commondir decides nothing.
+        let headless = at("headless-record", &["refs/"]);
+        std::fs::write(headless.join("commondir"), "../bare\n").unwrap();
+        assert!(plain_folder(&headless));
         assert!(!plain_folder(&at("checkout", &[".git/", "drafts/"])));
         assert!(!plain_folder(&at("git-file", &[".git"])));
         assert!(!plain_folder(&root.join("missing")));

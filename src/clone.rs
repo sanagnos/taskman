@@ -1462,11 +1462,13 @@ pub(crate) mod tests {
         assert_eq!(check(&path, &[], std::slice::from_ref(&plain), &[]), Ok(()));
         let why = check(&plain.join("clone"), &[], std::slice::from_ref(&plain), &[]).unwrap_err();
         assert!(why.contains("in or around the project"), "{why}");
-        // What git could take for a repository refuses: a `.git`, or a `HEAD` and `refs` (its
-        // `objects` can be elsewhere). Any one of a git folder's entries alone doesn't.
-        let entries: [(&[&str], bool); 5] = [
+        // What git could take for a repository refuses: a `.git`, or a `HEAD` with `refs` or a
+        // `commondir`, which names where its objects and refs are. Any one of a git folder's
+        // entries alone doesn't.
+        let entries: [(&[&str], bool); 6] = [
             (&[".git"], true),
             (&["HEAD", "refs"], true),
+            (&["HEAD", "commondir"], true),
             (&["HEAD"], false),
             (&["objects"], false),
             (&["refs"], false),
