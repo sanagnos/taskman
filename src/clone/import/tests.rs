@@ -26,16 +26,19 @@ fn outcome(ran: Ran) -> Published {
     }
 }
 
-/// The generation wanted is read as saved, 0 before any.
+/// The generation wanted is read as saved, 0 before any, and unknown when it can't be read.
 #[test]
 fn the_generation_wanted_is_kept() {
     let state = crate::store::scratch::dir().join("wanted");
     let id = "0123456789abcdef";
-    assert_eq!(wanted(&state, id), 0);
+    assert_eq!(wanted(&state, id), Some(0));
     want(&state, id, 7).unwrap();
-    assert_eq!(wanted(&state, id), 7);
+    assert_eq!(wanted(&state, id), Some(7));
     std::fs::write(wanted_path(&state, id), "damaged").unwrap();
-    assert_eq!(wanted(&state, id), 0);
+    assert_eq!(wanted(&state, id), None);
+    std::fs::remove_file(wanted_path(&state, id)).unwrap();
+    std::fs::create_dir(wanted_path(&state, id)).unwrap();
+    assert_eq!(wanted(&state, id), None);
 }
 
 /// An outcome is published only for a generation above the one there; the file is otherwise
@@ -47,10 +50,15 @@ fn only_a_newer_generation_is_published() {
     let fetched = |c: &str| Ok(Fetched { commit: c.repeat(40), kept: None });
     assert!(publish(&state, id, 2, &fetched("b")).unwrap().is_some());
     let two = std::fs::read(result_path(&state, id)).unwrap();
-    for g in [1, 2] {
-        assert_eq!(publish(&state, id, g, &fetched("a")), Ok(None));
-        assert_eq!(std::fs::read(result_path(&state, id)).unwrap(), two);
-    }
+    assert_eq!(publish(&state, id, 1, &fetched("a")), Ok(None));
+    assert_eq!(std::fs::read(result_path(&state, id)).unwrap(), two);
+    // The same generation again: what it came to before, made to last, the file as it was.
+    let again = publish(&state, id, 2, &fetched("a")).unwrap().unwrap();
+    assert_eq!((again.g, again.commit), (2, Some("b".repeat(40))));
+    assert_eq!(std::fs::read(result_path(&state, id)).unwrap(), two);
+    crate::store::FAIL_DIR_SYNC.set(Some(".result"));
+    let e = publish(&state, id, 2, &fetched("a")).unwrap_err();
+    assert!(e.contains("couldn't publish") && e.contains("injected"), "{e}");
     assert!(publish(&state, id, 3, &Err("timed out".into())).unwrap().is_some());
     let p = published(&state, id).unwrap();
     assert_eq!((p.g, p.state, p.why.as_str(), p.commit), (3, State::None, "timed out", None));
@@ -174,10 +182,8 @@ fn an_import_stopped_anywhere_is_done_once_after() {
         let marker = importing(&host.state, &r.id).unwrap();
         assert_eq!((marker.g, interrupted(&marker)), (g, false), "{stop:?}");
         let again = run(&host, &r, g, Why::Asked, FETCH_LIMIT);
-        match stop {
-            Step::Published => assert!(matches!(again, Ran::Unpublished(Ok(_), None)), "{again:?}"),
-            _ => assert_eq!(outcome(again).g, g, "{stop:?}"),
-        }
+        // Stopped after it published, it's made to last, and said as what this generation came to.
+        assert_eq!(outcome(again).g, g, "{stop:?}");
         let p = published(&host.state, &r.id).unwrap();
         assert_eq!((p.g, p.state, p.commit.as_deref()), (g, State::Fetched, Some(&*commit)));
         assert_eq!(rev(&host, &repo, &r.reference("import")), Some(commit.clone()), "{stop:?}");
@@ -236,4 +242,40 @@ fn a_record_that_may_not_last_is_not_saved() {
     };
     assert!(why.contains("couldn't be synced"), "{why}");
     assert!(FAIL_DIR_SYNC.with_borrow(|f| f.is_none()));
+    // Its file is in place, so the same generation run again makes it last, and is published.
+    let p = outcome(run(&host, &r, 2, Why::Asked, FETCH_LIMIT));
+    assert_eq!((p.g, p.state), (2, State::Fetched));
+}
+
+/// An import that runs out of time publishes nothing brought, with why; the next generation
+/// imports again.
+#[test]
+fn an_import_out_of_time_says_so_and_the_next_imports() {
+    let Some((host, repo, r, _)) = ready("import-timeout") else { return };
+    save(&host, std::slice::from_ref(&r));
+    let commit = work(&host, &r);
+    let p = outcome(run(&host, &r, 1, Why::Asked, Duration::ZERO));
+    assert_eq!((p.g, p.state, p.commit), (1, State::None, None));
+    assert!(!p.why.is_empty());
+    assert_eq!(rev(&host, &repo, &r.reference("import")), None);
+    let p = outcome(run(&host, &r, 2, Why::Asked, FETCH_LIMIT));
+    assert_eq!((p.g, p.state, p.commit.as_deref()), (2, State::Fetched, Some(&*commit)));
+}
+
+/// An outcome that can't be written is said, and what was published stays as it was: the
+/// generation stays wanted.
+#[test]
+fn an_outcome_that_cant_be_published_is_said() {
+    let Some((host, _, r, _)) = ready("import-unwritable") else { return };
+    save(&host, std::slice::from_ref(&r));
+    work(&host, &r);
+    // A folder where the file goes: written over by no rename.
+    let result = result_path(&host.state, &r.id);
+    std::fs::create_dir_all(result.join("in-the-way")).unwrap();
+    let Ran::Unpublished(Ok(_), Some(why)) = run(&host, &r, 1, Why::Asked, FETCH_LIMIT) else {
+        panic!("published")
+    };
+    assert!(why.contains("couldn't publish"), "{why}");
+    assert!(result.join("in-the-way").is_dir() && published(&host.state, &r.id).is_none());
+    assert!(!importing_path(&host.state, &r.id).exists());
 }

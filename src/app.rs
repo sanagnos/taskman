@@ -446,14 +446,16 @@ pub struct App {
     /// close.
     #[cfg(target_os = "linux")]
     recovering: std::collections::HashMap<String, Option<String>>,
-    /// Records whose branch a refresh is fetching (`fetch_clone`), by id: one fetch each at a time.
+    /// Records whose branch is being imported (`import_wanted`), by id: one import each at a time.
     #[cfg(target_os = "linux")]
     fetching: std::collections::HashSet<String>,
-    /// Records whose session's turn ended while their branch couldn't be fetched (a fetch was
-    /// under way, or the clone wasn't ready), by id: fetched once more when the fetch answers, so
-    /// that turn's commits aren't left for the next one (`App::fetched`).
+    /// Where each sandboxed ticket's record's imports stand, by id (`clones::Imports`).
     #[cfg(target_os = "linux")]
-    fetch_wanted: std::collections::HashSet<String>,
+    imports: std::collections::HashMap<String, clones::Imports>,
+    /// The first wait before an import that came to nothing lasting is tried again; each next
+    /// try waits twice as long, up to `clones::RETRY_MOST`. A test's own.
+    #[cfg(target_os = "linux")]
+    import_retry: Duration,
     /// Each sandboxed project's repository's common folder, resolved, as its clones' creations
     /// found it: a branch is one clone's across the checkouts of one repository. A hint, which
     /// only widens that check: one gone stale refuses a branch it needn't, never takes one.
@@ -643,7 +645,9 @@ impl App {
             #[cfg(target_os = "linux")]
             fetching: Default::default(),
             #[cfg(target_os = "linux")]
-            fetch_wanted: Default::default(),
+            imports: Default::default(),
+            #[cfg(target_os = "linux")]
+            import_retry: clones::RETRY_FIRST,
             commons: Default::default(),
             creations: 0,
             #[cfg(target_os = "linux")]

@@ -53,11 +53,10 @@ pub struct TicketView {
     /// When its session's reading of the account's usage limits was last written, as last read
     /// (`limits::file`).
     pub(super) limits_stamp: Option<SystemTime>,
-    /// A sandboxed session's note that its branch wasn't brought in at its last fetch, or didn't
-    /// follow (`hook::fetched_path`): whether nothing came across, and why, as shown; and when
-    /// the note was last written, as last read.
+    /// A sandboxed session's note that its branch wasn't brought in at its last import, or
+    /// didn't follow, or that an import was cut short (`App::read_imports`): whether nothing came
+    /// across, and why, as shown.
     pub fetch_note: Option<(bool, String)>,
-    pub(super) fetch_stamp: Option<SystemTime>,
     /// The known entries of Claude Code's folder that weren't there at its sandboxed session's
     /// start (`sandbox::Policy::absent`): while that session runs, they rest on Claude Code's
     /// rules alone for it, and its project's Sandbox row says so (`App::config_absent`).
@@ -203,7 +202,6 @@ impl TicketView {
             gh_signal: None,
             limits_stamp: None,
             fetch_note: None,
-            fetch_stamp: None,
             config_absent: Vec::new(),
             spend_stamp: None,
             outbox_spend: Default::default(),

@@ -1107,3 +1107,24 @@ fn a_gh_answer_no_start_took_goes() {
     app.ensure_selected_session();
     assert!(app.tickets[i].gh_read.is_none(), "kept for a later start");
 }
+
+/// Off Linux, a sandboxed project's ticket never starts, and no clone or worktree is made for it:
+/// each says sandboxed sessions are Linux only.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_sandboxed_project_starts_nothing_off_linux() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    let i = index(&app, "ENG-52");
+    let p = app.project_of(&app.tickets[i].t).unwrap();
+    app.projects[p].sandboxed = true;
+    app.select(i);
+    app.ensure_selected_session();
+    let said = "Sandboxed sessions are Linux only for now: turn Sandbox off for this project";
+    let end = &app.tickets[i].end;
+    assert!(matches!(end, Some(crate::session::End::StartFailed(w)) if w == said), "{end:?}");
+    assert!(app.tickets[i].session.is_none() && app.spawned.is_empty());
+    app.create_worktree(p, i);
+    let pending = app.tickets[i].t.pending_worktree.as_ref().and_then(|w| w.error.as_deref());
+    assert_eq!(pending, Some(&*said.replacen('S', "s", 1)));
+}

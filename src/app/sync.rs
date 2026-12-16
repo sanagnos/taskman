@@ -638,7 +638,7 @@ impl App {
         }
         // A sandboxed ticket's branch, brought in from its clone.
         #[cfg(target_os = "linux")]
-        let _ = self.fetch_clone(self.sel, true);
+        self.want_import(self.sel, true);
         let repos = self.selected().map(|tv| vec![tv.t.repo.clone()]).unwrap_or_default();
         self.check_github(repos);
     }

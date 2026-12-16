@@ -1271,10 +1271,17 @@ fn sandboxed_eng_52() -> (App, usize) {
     let mut app = acme_app();
     lay_out(&mut app, 80, 24);
     app.projects[0].sandboxed = true;
+    // The project, its tickets' and the record's, a folder in the test's own that's no
+    // repository: a worker started for it never reaches a real project or clone, and fails there.
+    let (was, scratch) = (app.projects[0].repo.clone(), store::state_dir().join("acme"));
+    std::fs::create_dir_all(&scratch).unwrap();
+    app.projects[0].repo = scratch.clone();
+    for tv in app.tickets.iter_mut().filter(|tv| tv.t.repo == was) {
+        tv.t.repo = scratch.clone();
+    }
     let i = index(&app, "ENG-52");
     let mut r = crate::clone::tests::record(Stage::Ready);
-    r.owner.repo = app.tickets[i].t.repo.clone();
-    // Never made: a path in the test's own folder.
+    r.owner.repo = scratch;
     r.path = store::state_dir().join("clones-of-tests/ENG-52");
     r.real = r.path.clone();
     app.tickets[i].t.clone_id = Some(r.id.clone());
@@ -1282,85 +1289,146 @@ fn sandboxed_eng_52() -> (App, usize) {
     (app, i)
 }
 
-/// Gives the fetch note beside `status` a time of its own, `n` seconds from now, as a later write
-/// gets on any file system, however coarse its times.
-fn written_at(status: &Path, n: u64) {
-    let note = std::fs::File::options().write(true).open(crate::hook::fetched_path(status));
-    let at = std::time::SystemTime::now() + Duration::from_secs(n);
-    note.unwrap().set_modified(at).unwrap();
+/// Publishes `state` and `why` for record `id`'s generation `g`, as an import would, at a time of
+/// its own `g` seconds from now, as a later write gets on any file system, however coarse its
+/// times.
+fn published(id: &str, g: u64, state: crate::clone::import::State, why: &str) {
+    use crate::clone::import::{Published, VERSION, result_path};
+    let p = Published { v: VERSION, g, at: 0, state, why: why.into(), commit: None };
+    let path = result_path(&store::state_dir(), id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&p).unwrap()).unwrap();
+    let at = std::time::SystemTime::now() + Duration::from_secs(g);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
 }
 
-/// A sandboxed session's turn's end leaves a note when its branch wasn't fetched, or didn't
-/// follow (`hook::write_fetched`): the poll says it once, keeps it in the pane's header while it's
-/// there, and drops it when it goes.
+/// What a sandboxed session's imports came to shows (`clone::import::Published`): the poll says
+/// it once when it's new, keeps it in the pane's header while it holds, and drops it when its
+/// branch is brought in and follows. An import cut short says so while it's wanted again.
 #[test]
-fn a_note_that_a_branch_was_not_fetched_shows_once_and_clears() {
+fn a_note_of_an_import_shows_once_and_clears() {
+    use crate::clone::import::State;
     let (mut app, i) = sandboxed_eng_52();
-    let status = store::status_file(&app.tickets[i].t.repo, &app.tickets[i].t.key);
-    std::fs::create_dir_all(status.parent().unwrap()).unwrap();
-    crate::hook::write_fetched(&status, Some((true, "taskman's jail doesn't run (bwrap)")));
+    let id = app.tickets[i].t.clone_id.clone().unwrap();
+    // Nothing is imported here: it's being looked at.
+    app.recovering.insert(id.clone(), None);
+    published(&id, 1, State::None, "taskman's jail doesn't run (bwrap)");
     app.poll_status();
     let said = "ENG-52's branch wasn't fetched: taskman's jail doesn't run (bwrap)";
     assert_eq!(toast(&app), Some(said));
     assert_eq!(app.tickets[i].fetch_note.as_ref().map(|n| n.0), Some(true));
-    // Unchanged, it isn't said again; nor when the next turn's end writes it again.
+    // Unchanged, it isn't said again; nor when the next import publishes the same.
     app.toast = None;
     app.poll_status();
     assert_eq!(toast(&app), None);
-    crate::hook::write_fetched(&status, Some((true, "taskman's jail doesn't run (bwrap)")));
-    written_at(&status, 1);
+    published(&id, 2, State::None, "taskman's jail doesn't run (bwrap)");
     app.poll_status();
     assert_eq!(toast(&app), None);
     // Kept, which says so differently.
-    crate::hook::write_fetched(
-        &status,
-        Some((false, "its commits are at refs/x, as eng-52 moved")),
-    );
-    written_at(&status, 2);
+    published(&id, 3, State::Kept, "its commits are at refs/x, as eng-52 moved");
     app.poll_status();
     assert_eq!(toast(&app), Some("ENG-52: its commits are at refs/x, as eng-52 moved"));
-    crate::hook::write_fetched(&status, None);
+    published(&id, 4, State::Fetched, "");
     app.poll_status();
     assert_eq!(app.tickets[i].fetch_note, None);
-    // A ticket that isn't sandboxed has no note read.
-    crate::hook::write_fetched(&status, Some((true, "stale")));
+    // An import cut short (its process gone), for a generation wanted and not yet published.
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let gone = child.id();
+    child.wait().unwrap();
+    let marker = crate::clone::import::Importing { v: 1, g: 5, pid: gone, started: 1 };
+    let path = crate::clone::import::importing_path(&store::state_dir(), &id);
+    std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+    crate::clone::import::want(&store::state_dir(), &id, 5).unwrap();
+    app.imports.clear();
+    app.toast = None;
+    app.poll_status();
+    let said = "ENG-52's branch wasn't fetched: an import was cut short; it runs again";
+    assert_eq!(toast(&app), Some(said));
+    // Once a generation at or past it is published, the marker it left says nothing, even with
+    // a later one wanted.
+    published(&id, 5, State::Fetched, "");
+    app.poll_status();
+    assert_eq!(app.tickets[i].fetch_note, None);
+    crate::clone::import::want(&store::state_dir(), &id, 6).unwrap();
+    app.imports.clear();
+    app.poll_status();
+    assert_eq!(app.tickets[i].fetch_note, None, "a stale marker read as cut short");
+    // A ticket that isn't sandboxed has nothing read.
+    published(&id, 6, State::None, "stale");
     app.tickets[i].t.clone_id = None;
     app.toast = None;
     app.poll_status();
     assert_eq!((toast(&app), &app.tickets[i].fetch_note), (None, &None));
 }
 
-/// A refresh's fetch answers once: what it says is the note the turn's end would leave, taken as
-/// read, so the poll doesn't say it twice; and a second refresh meanwhile starts no second fetch.
+/// A refresh's import answers once: what it says is the note the poll would read, taken as read,
+/// so it isn't said twice; and a refresh while one runs starts no second import.
 #[test]
-fn a_refreshs_fetch_says_what_came_across() {
+fn a_refreshs_import_says_what_came_across() {
+    use crate::clone::import::{Published, Ran, State, VERSION};
     let (mut app, i) = sandboxed_eng_52();
     let id = app.tickets[i].t.clone_id.clone().unwrap();
     app.select(i);
-    // A refresh fetches on a worker (`refresh_selected`), whose answer is said: here, that its
-    // clone isn't there.
-    assert!(app.fetch_clone(i, true));
+    // A refresh imports on a worker (`refresh_selected`), whose answer is said, as published:
+    // here, that its project, the test's own folder, is no repository.
+    app.want_import(i, true);
     assert!(app.fetching.contains(&id));
     settle_until(&mut app, |app| app.fetching.is_empty());
-    let said = toast(&app).unwrap_or_default();
-    assert!(said.starts_with("ENG-52's branch wasn't fetched: "), "{said}");
+    let project = store::state_dir().join("acme");
+    let said = format!(
+        "ENG-52's branch wasn't fetched: git isn't run in {}: it isn't a git repository",
+        project.display()
+    );
+    assert_eq!(toast(&app), Some(&*said));
+    assert_eq!(crate::clone::import::wanted(&store::state_dir(), &id), Some(1));
     // While one runs, another refresh starts none.
     app.fetching.insert(id.clone());
-    assert!(!app.fetch_clone(i, true), "a second fetch started");
-    let res = Err("its clone is gone".to_string());
-    app.on_clone(Reply::Fetched { record: id.clone(), res, asked: true });
-    assert!(app.fetching.is_empty());
+    app.want_import(i, true);
+    assert_eq!(app.imports[&id].wanted, 2);
+    let outcome = |g, state, why: &str| {
+        published(&id, g, state, why);
+        let p = Published { v: VERSION, g, at: 0, state, why: why.into(), commit: None };
+        Reply::Imported { record: id.clone(), g, ran: Ran::Published(p) }
+    };
+    app.on_clone(outcome(2, State::None, "its clone is gone"));
+    assert!(app.fetching.is_empty(), "another import started");
     assert_eq!(toast(&app), Some("ENG-52's branch wasn't fetched: its clone is gone"));
     app.toast = None;
     app.poll_status();
     assert_eq!(toast(&app), None, "said twice");
-    let commit = "a".repeat(40);
-    let res = Ok(crate::clone::fetch::Fetched { commit, kept: None });
-    app.on_clone(Reply::Fetched { record: id, res, asked: true });
+    app.fetching.insert(id.clone());
+    app.want_import(i, true);
+    app.on_clone(outcome(3, State::Fetched, ""));
     assert_eq!(toast(&app), Some("Fetched ENG-52's branch"));
     assert_eq!(app.tickets[i].fetch_note, None);
-    let status = store::status_file(&app.tickets[i].t.repo, &app.tickets[i].t.key);
-    assert!(!crate::hook::fetched_path(&status).exists());
+    // An outcome that couldn't be saved is said, a turn's as a refresh's.
+    app.fetching.insert(id.clone());
+    app.want_import(i, false);
+    let fetched = crate::clone::fetch::Fetched { commit: "a".repeat(40), kept: None };
+    let why = "couldn't publish what its import came to: Permission denied".to_string();
+    let ran = Ran::Unpublished(Ok(fetched), Some(why));
+    app.on_clone(Reply::Imported { record: id.clone(), g: 4, ran });
+    assert_eq!(
+        toast(&app),
+        Some(
+            "ENG-52: couldn't publish what its import came to: Permission denied; it's tried again"
+        )
+    );
+    // That answer came with no try of its own here, so 4 is tried now: no thread outlives the test.
+    settle_until(&mut app, |app| app.fetching.is_empty());
+    assert_eq!(crate::clone::import::published(&store::state_dir(), &id).map(|p| p.g), Some(4));
+    // Its wanted file lost: the next is above what was published all the same.
+    std::fs::remove_file(crate::clone::import::wanted_path(&store::state_dir(), &id)).unwrap();
+    app.imports.clear();
+    app.fetching.insert(id.clone());
+    app.want_import(i, false);
+    assert_eq!(app.imports[&id].wanted, 5);
+    // Damaged, what was wanted can't be told: one more than published is, never none.
+    let wanted = crate::clone::import::wanted_path(&store::state_dir(), &id);
+    std::fs::write(wanted, "damaged").unwrap();
+    app.imports.clear();
+    app.read_imports(i);
+    assert_eq!((app.imports[&id].wanted, app.imports[&id].published), (5, 4));
 }
 
 /// With no project sandboxed and no clone, the mock app's state and config are saved byte for
@@ -1475,11 +1543,13 @@ fn stamped(outbox: &Path, name: &str, n: u64) {
     file.set_modified(std::time::SystemTime::now() + Duration::from_secs(n)).unwrap();
 }
 
-/// Any change of a sandboxed session's Stop counter is a turn's end, whatever it changes to: one
-/// lowered or taken away fetches its branch as one raised does. One that comes while a fetch is
-/// under way fetches once more when that one answers, so its turn's commits aren't left behind.
+/// Any change of a sandboxed session's Stop counter is a turn's end, whatever it changes to, as
+/// is a stop no hook said (an interrupt): each wants one more import. Turns that end while one
+/// runs, or while the clone is looked at, are imported together once it can be: a burst of them
+/// costs one import more, never one each.
 #[test]
-fn every_change_of_the_stop_counter_fetches_once_more() {
+fn every_turns_end_imports_once_more() {
+    use crate::clone::import::Ran;
     use crate::status_file::{HookState, Record};
     let (mut app, i) = sandboxed_eng_52();
     let id = app.tickets[i].t.clone_id.clone().unwrap();
@@ -1490,11 +1560,13 @@ fn every_change_of_the_stop_counter_fetches_once_more() {
     let done = Record { state: HookState::Done, ..Default::default() };
     crate::outbox::publish(&outbox, &done, false).unwrap();
     std::fs::write(outbox.join("stop"), "5").unwrap();
-    // The TUI's first look at a counter is a turn's end too: a fetch wanted before it started
-    // isn't lost with the TUI that wanted it.
+    // The TUI's first look at a counter is a turn's end too: one wanted before it started isn't
+    // lost with the TUI that wanted it.
     app.poll_status();
-    assert!(app.fetching.contains(&id), "the first look fetched nothing");
+    assert!(app.fetching.contains(&id), "the first look imported nothing");
     settle_until(&mut app, |app| app.fetching.is_empty());
+    let wanted = |app: &App| app.imports[&id].wanted;
+    assert_eq!(wanted(&app), 1);
     let mut n = 1;
     let mut turn = |app: &mut App, change: &dyn Fn()| {
         change();
@@ -1509,29 +1581,233 @@ fn every_change_of_the_stop_counter_fetches_once_more() {
     turn(&mut app, &|| std::fs::remove_file(outbox.join("stop")).unwrap());
     assert!(app.fetching.contains(&id), "a counter taken away wasn't a turn's end");
     settle_until(&mut app, |app| app.fetching.is_empty());
-    // A turn's end while a fetch is under way: wanted, and fetched once its answer comes.
+    assert_eq!(wanted(&app), 3);
+    // Unchanged, it's no turn's end.
+    turn(&mut app, &|| {});
+    assert_eq!((wanted(&app), app.fetching.is_empty()), (3, true));
+    // Fifty turns' ends while an import is under way: wanted, and imported by one more once its
+    // answer comes, for the latest.
     app.fetching.insert(id.clone());
-    turn(&mut app, &|| std::fs::write(outbox.join("stop"), "1").unwrap());
-    assert!(app.fetch_wanted.contains(&id));
-    let res = Err("its clone is gone".to_string());
-    app.on_clone(Reply::Fetched { record: id.clone(), res, asked: true });
-    assert!(app.fetching.contains(&id) && !app.fetch_wanted.contains(&id), "no second fetch");
-    settle_until(&mut app, |app| app.fetching.is_empty());
-    // And no third.
-    assert!(app.fetch_wanted.is_empty());
-    // A turn's end while its clone is looked at, as at taskman's start: wanted, and fetched once
+    for k in 0..50 {
+        turn(&mut app, &|| std::fs::write(outbox.join("stop"), (10 + k).to_string()).unwrap());
+    }
+    assert_eq!(wanted(&app), 53);
+    assert_eq!(crate::clone::import::wanted(&store::state_dir(), &id), Some(53));
+    // Its outcome can't be published: tried, it isn't tried again at each poll.
+    let result = crate::clone::import::result_path(&store::state_dir(), &id);
+    let before = crate::clone::import::published(&store::state_dir(), &id).map(|p| p.g);
+    std::fs::remove_file(&result).unwrap();
+    std::fs::create_dir_all(result.join("in-the-way")).unwrap();
+    app.on_clone(Reply::Imported { record: id.clone(), g: 3, ran: Ran::NotRun("gone".into()) });
+    assert!(app.fetching.contains(&id), "no import after the burst");
+    assert_eq!(app.imports[&id].tried, 53);
+    // A bounded wait: one tried again at each answer would never end.
+    for _ in 0..20 {
+        if app.fetching.is_empty() {
+            break;
+        }
+        settle(&mut app);
+    }
+    assert!(app.fetching.is_empty(), "tried again at once");
+    app.poll_status();
+    assert!(app.fetching.is_empty(), "a third import");
+    assert!(result.join("in-the-way").is_dir(), "published over");
+    std::fs::remove_dir_all(&result).unwrap();
+    assert!(before.is_some_and(|g| g < 53), "{before:?}");
+    // A turn's end while its clone is looked at, as at taskman's start: wanted, and imported once
     // the clone is recovered.
     app.recovering.insert(id.clone(), None);
     turn(&mut app, &|| std::fs::write(outbox.join("stop"), "2").unwrap());
-    assert!(app.fetch_wanted.contains(&id) && !app.fetching.contains(&id));
+    assert!(!app.fetching.contains(&id));
     let found = crate::clone::Found::Ours { token: true, sealed: false };
     let seen =
         crate::clone::Seen { at_path: found, removing: crate::clone::Found::Absent, device: None };
     app.on_clone(Reply::Seen { record: id.clone(), seen, start: true });
     assert!(!app.recovering.contains_key(&id), "not recovered");
-    assert!(
-        app.fetching.contains(&id) && app.fetch_wanted.is_empty(),
-        "not fetched once recovered"
-    );
+    assert!(app.fetching.contains(&id), "not imported once recovered");
     settle_until(&mut app, |app| app.fetching.is_empty());
+    // An interrupt no hook says: Esc, then Claude's "Interrupted" line.
+    app.tickets[i].status.state = crate::app::AgentState::Working;
+    let cli = app.tickets[i].t.cli;
+    app.tickets[i].status.key(cli, &key(KeyCode::Esc), || 0);
+    app.tickets[i].session.as_ref().unwrap().output(b"Interrupted by user\r\n");
+    let before = wanted(&app);
+    app.poll_status();
+    assert_eq!(wanted(&app), before + 1, "an interrupt wasn't a turn's end");
+    settle_until(&mut app, |app| app.fetching.is_empty());
+}
+
+/// An import stopped at each durable write, as a kill would, and taskman started again on the
+/// same state: the generation wanted is imported once, and the counter matches what came in.
+#[test]
+fn an_import_cut_short_is_done_once_after_a_restart() {
+    use crate::clone::fetch::tests::{DIE_AT, commit_in, counter, ready};
+    use crate::clone::fetch::{FETCH_LIMIT, Step, Why, size};
+    use crate::clone::import::{self, State};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let stops = [
+        Step::Reserved,
+        Step::Partly,
+        Step::Moved,
+        Step::Counted,
+        Step::Unreserved,
+        Step::Imported,
+        Step::Followed,
+        Step::Published,
+    ];
+    for (k, stop) in stops.into_iter().enumerate() {
+        let Some((host, repo, r, _)) = ready(&format!("restart-{k}")) else { return };
+        let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
+        let (before, counted) = (size(&objects).unwrap().0, counter(&host, &r));
+        std::fs::write(r.path.join("more"), format!("turn {k}")).unwrap();
+        crate::clone::make::tests::git(&host, &r.path, &["add", "more"]);
+        let work = commit_in(&host, &r.path, "more");
+        let saved = serde_json::json!({ "clones": [&r] });
+        std::fs::write(host.state.join("tickets.json"), saved.to_string()).unwrap();
+        // A turn's end wanted it, and its import was killed. Each case's record has the same id,
+        // and so the same files: a generation of its own.
+        let g = 1 + k as u64;
+        import::want(&host.state, &r.id, g).unwrap();
+        DIE_AT.set(Some(stop));
+        let ended =
+            catch_unwind(AssertUnwindSafe(|| import::run(&host, &r, g, Why::Turn, FETCH_LIMIT)));
+        assert!(ended.is_err() && DIE_AT.get().is_none(), "{stop:?}: not stopped");
+        // taskman again, on the same state.
+        let mut app = acme_app();
+        let i = index(&app, "ENG-52");
+        app.projects[0].sandboxed = true;
+        app.tickets[i].t.clone_id = Some(r.id.clone());
+        app.clones.push(r.clone());
+        app.poll_status();
+        settle_until(&mut app, |app| app.fetching.is_empty());
+        app.poll_status();
+        assert!(app.fetching.is_empty(), "{stop:?}: imported again");
+        let p = import::published(&host.state, &r.id).unwrap();
+        let got = (p.g, p.state, p.commit.as_deref());
+        assert_eq!(got, (g, State::Fetched, Some(&*work)), "{stop:?}");
+        let tried = app.imports[&r.id].tried;
+        assert_eq!(tried, if stop == Step::Published { 0 } else { g }, "{stop:?}");
+        assert_eq!(counter(&host, &r) - counted, size(&objects).unwrap().0 - before, "{stop:?}");
+    }
+}
+
+/// Waits for the import under way to answer: a bounded wait, as one started again at each
+/// answer would never end.
+fn imported(app: &mut App) {
+    for _ in 0..20 {
+        if app.fetching.is_empty() {
+            return;
+        }
+        settle(app);
+    }
+    panic!("an import ran again at each answer");
+}
+
+/// A real clone of a scratch project for ENG-52, with a commit of its session's to import, its
+/// record saved and the App's. The poll's turns' ends come from its outbox's Stop counter.
+fn real_clone(name: &str) -> Option<(App, usize, crate::jail::Host, PathBuf, Record, String)> {
+    let (host, repo, r, _) = crate::clone::fetch::tests::ready(name)?;
+    std::fs::write(r.path.join("work"), name).unwrap();
+    crate::clone::make::tests::git(&host, &r.path, &["add", "work"]);
+    let work = crate::clone::fetch::tests::commit_in(&host, &r.path, "work");
+    let saved = serde_json::json!({ "clones": [&r] });
+    std::fs::write(host.state.join("tickets.json"), saved.to_string()).unwrap();
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    let i = index(&app, "ENG-52");
+    app.projects[0].sandboxed = true;
+    app.tickets[i].t.clone_id = Some(r.id.clone());
+    app.clones.push(r.clone());
+    let _ = attach(&mut app, "ENG-52", "");
+    app.tickets[i].launch = Some("41-7".into());
+    let outbox = crate::clone::outbox(&store::state_dir(), &r.id);
+    std::fs::create_dir_all(&outbox).unwrap();
+    let done = crate::status_file::Record {
+        state: crate::status_file::HookState::Done,
+        ..Default::default()
+    };
+    crate::outbox::publish(&outbox, &done, false).unwrap();
+    Some((app, i, host, repo, r, work))
+}
+
+/// Ends a turn of ticket `i`'s session, as its hook would: its Stop counter at `stop`, and a poll.
+fn turn_ends(app: &mut App, r: &Record, stop: u64) {
+    let outbox = crate::clone::outbox(&store::state_dir(), &r.id);
+    std::fs::write(outbox.join("stop"), stop.to_string()).unwrap();
+    stamped(&outbox, "state", stop);
+    app.poll_status();
+}
+
+/// One turn's end, whose import fails once (its lock not taken): tried again once its wait is up,
+/// not at each poll, and imported with no other turn. The failure shows meanwhile.
+#[test]
+fn an_import_that_fails_is_tried_again() {
+    use crate::clone::import::{self, State};
+    let Some((mut app, i, host, _, r, work)) = real_clone("retry-lock") else { return };
+    let id = r.id.clone();
+    import::want(&store::state_dir(), &id, 6).unwrap();
+    crate::clone::fetch::tests::fail_lock(&host, &id);
+    turn_ends(&mut app, &r, 1);
+    assert!(app.fetching.contains(&id), "the turn's end imported nothing");
+    imported(&mut app);
+    assert_eq!(app.imports[&id].wanted, 7);
+    assert_eq!(app.imports[&id].retry.as_ref().map(|r| r.g), Some(7));
+    let note = app.tickets[i].fetch_note.clone().unwrap_or_default().1;
+    assert!(note.contains("couldn't lock") && note.ends_with("it's tried again"), "{note}");
+    assert!(toast(&app).is_some_and(|t| t.contains("it's tried again")), "{:?}", toast(&app));
+    assert_eq!(import::published(&store::state_dir(), &id), None);
+    // Not before its wait is up.
+    app.poll_status();
+    assert!(app.fetching.is_empty(), "tried again at once");
+    // Its wait up, with no other turn's end.
+    app.imports.get_mut(&id).unwrap().retry.as_mut().unwrap().next = std::time::Instant::now();
+    app.poll_status();
+    assert!(app.fetching.contains(&id), "not tried again");
+    imported(&mut app);
+    let p = import::published(&store::state_dir(), &id).unwrap();
+    assert_eq!((p.g, p.state, p.commit.as_deref()), (7, State::Fetched, Some(&*work)));
+    assert_eq!(app.imports[&id].wanted, 7);
+    assert!(app.imports[&id].retry.is_none() && app.tickets[i].fetch_note.is_none());
+}
+
+/// An outcome written but whose folder couldn't be synced isn't counted as published, though
+/// its file is there: tried again for the same generation, which makes it last.
+#[test]
+fn an_outcome_that_may_not_last_is_published_by_its_next_try() {
+    use crate::clone::import::{self, State};
+    let Some((mut app, i, _, _, r, work)) = real_clone("retry-unsure") else { return };
+    let id = r.id.clone();
+    import::want(&store::state_dir(), &id, 6).unwrap();
+    let result = import::result_path(&store::state_dir(), &id);
+    crate::store::FAIL_DIR_SYNC_AT.lock().unwrap().push(result.clone());
+    turn_ends(&mut app, &r, 1);
+    imported(&mut app);
+    assert!(!crate::store::FAIL_DIR_SYNC_AT.lock().unwrap().contains(&result), "not written");
+    assert_eq!(import::published(&store::state_dir(), &id).map(|p| p.g), Some(7));
+    assert_eq!(app.imports[&id].published, 0, "counted a result that may not last");
+    assert_eq!(app.imports[&id].retry.as_ref().map(|r| r.g), Some(7));
+    // A poll that reads its file again counts it no more.
+    app.imports.get_mut(&id).unwrap().stamps = None;
+    app.poll_status();
+    assert_eq!(app.imports[&id].published, 0, "counted a result that may not last");
+    let note = app.tickets[i].fetch_note.clone().unwrap_or_default().1;
+    assert!(note.contains("couldn't be synced"), "{note}");
+    app.imports.get_mut(&id).unwrap().retry.as_mut().unwrap().next = std::time::Instant::now();
+    app.poll_status();
+    assert!(app.fetching.contains(&id), "not tried again");
+    imported(&mut app);
+    assert_eq!(app.imports[&id].published, 7);
+    assert!(app.imports[&id].retry.is_none() && app.tickets[i].fetch_note.is_none());
+    let p = import::published(&store::state_dir(), &id).unwrap();
+    assert_eq!((p.g, p.state, p.commit.as_deref()), (7, State::Fetched, Some(&*work)));
+}
+
+/// Each try of an import waits twice as long as the last, from the first wait, up to a bound.
+#[test]
+fn an_imports_tries_wait_longer_up_to_a_bound() {
+    use crate::app::clones::{RETRY_FIRST, RETRY_MOST, retry_wait};
+    let waits: Vec<u64> = (1..=9).map(|n| retry_wait(RETRY_FIRST, n).as_secs()).collect();
+    assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+    assert_eq!(retry_wait(RETRY_FIRST, u32::MAX), RETRY_MOST);
+    assert_eq!(retry_wait(Duration::ZERO, 3), Duration::ZERO);
 }

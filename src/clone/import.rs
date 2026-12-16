@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The format of the files here; a reader takes no other.
-const VERSION: u32 = 1;
+pub const VERSION: u32 = 1;
 
 /// Where the generation the TUI wants imported for record `id` is kept, in the state folder.
 pub fn wanted_path(state: &Path, id: &str) -> PathBuf {
@@ -35,12 +35,14 @@ pub fn importing_path(state: &Path, id: &str) -> PathBuf {
     state.join("clones").join(format!("{id}.importing"))
 }
 
-/// The generation wanted for record `id`: 0 when none has been, or the file can't be read.
-pub fn wanted(state: &Path, id: &str) -> u64 {
-    std::fs::read_to_string(wanted_path(state, id))
-        .ok()
-        .and_then(|t| t.trim().parse().ok())
-        .unwrap_or(0)
+/// The generation wanted for record `id`: 0 when none has been, None when its file can't be read
+/// or isn't one taskman wrote, which no caller may take for none wanted.
+pub fn wanted(state: &Path, id: &str) -> Option<u64> {
+    match std::fs::read_to_string(wanted_path(state, id)) {
+        Ok(t) => t.trim().parse().ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(0),
+        Err(_) => None,
+    }
 }
 
 /// Saves `g` as the generation wanted for record `id`. Only the TUI's thread writes it, so a
@@ -115,15 +117,24 @@ pub fn interrupted(i: &Importing) -> bool {
 }
 
 /// Publishes `outcome` for `g`, if `g` is above the generation published: None if it isn't, else
-/// what was published. The caller holds the record's lock.
+/// what was published. The caller holds the record's lock. One already published for `g` itself
+/// (a write before that may not have lasted, which its import tries again) is made to last, and
+/// is what `g` came to: the file is left as it is.
 fn publish(
     state: &Path,
     id: &str,
     g: u64,
     outcome: &Result<Fetched, String>,
 ) -> Result<Option<Published>, String> {
-    if published(state, id).is_some_and(|p| p.g >= g) {
-        return Ok(None);
+    let failed =
+        |e: &dyn std::fmt::Display| format!("couldn't publish what its import came to: {e}");
+    match published(state, id) {
+        Some(p) if p.g > g => return Ok(None),
+        Some(p) if p.g == g => {
+            crate::store::make_last(&result_path(state, id)).map_err(|e| failed(&e))?;
+            return Ok(Some(p));
+        }
+        _ => {}
     }
     let (state_now, why, commit) = match outcome {
         Ok(Fetched { commit, kept: None }) => (State::Fetched, String::new(), Some(commit.clone())),
@@ -132,8 +143,7 @@ fn publish(
     };
     let p = Published { v: VERSION, g, at: crate::util::now(), state: state_now, why, commit };
     let bytes = serde_json::to_vec(&p).map_err(|e| e.to_string())?;
-    crate::store::write_durable(&result_path(state, id), &bytes)
-        .map_err(|e| format!("couldn't publish what its import came to: {e}"))?;
+    crate::store::write_durable(&result_path(state, id), &bytes).map_err(|e| failed(&e))?;
     Ok(Some(p))
 }
 
@@ -177,7 +187,9 @@ pub fn run(host: &Host, given: &Record, g: u64, why: Why, limit: Duration) -> Ra
     if let Err(e) = &outcome
         && e.starts_with(GONE)
     {
-        // Under the lock, so no running import's: its own, or one cut short of the record gone.
+        // Under the lock, so never a running import's: its own, or one cut short, perhaps of the
+        // record as it's saved now when `given` was an older copy. Only its note goes with it: the
+        // generation is still wanted, so the poll imports again.
         let _ = std::fs::remove_file(importing_path(&host.state, id));
         return Ran::NotRun(e.clone());
     }

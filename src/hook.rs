@@ -489,40 +489,6 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
 /// the next hook reads to tell its state (`entry_for`). The TUI never reads it.
 pub const OUTBOX_RECORD: &str = "hook.json";
 
-/// The note beside a sandboxed session's status file `status` that says its branch wasn't brought
-/// in at its last turn's end, or didn't follow: its first line `not fetched` or `kept`, the rest
-/// why. None there when it was.
-pub fn fetched_path(status: &Path) -> PathBuf {
-    status.with_extension("fetched")
-}
-
-/// Writes the fetched note beside status file `status` (`fetched_path`): `none` when nothing came
-/// across, and why; or clears it when the branch was brought in and followed.
-#[cfg(target_os = "linux")]
-pub fn write_fetched(status: &Path, note: Option<(bool, &str)>) {
-    let path = fetched_path(status);
-    // Whole or not at all: the TUI may read it as it's written.
-    let _ = match note {
-        None => std::fs::remove_file(&path).map_err(anyhow::Error::from),
-        Some((true, why)) => {
-            crate::store::write_unsynced(&path, format!("not fetched\n{why}\n").as_bytes())
-        }
-        Some((false, why)) => {
-            crate::store::write_unsynced(&path, format!("kept\n{why}\n").as_bytes())
-        }
-    };
-}
-
-/// What a fetched note (`fetched_path`) says: whether nothing came across, and why.
-pub fn read_fetched(text: &str) -> Option<(bool, &str)> {
-    let (kind, why) = text.split_once('\n')?;
-    match kind {
-        "not fetched" => Some((true, why.trim_end())),
-        "kept" => Some((false, why.trim_end())),
-        _ => None,
-    }
-}
-
 /// How many tasks the CLI still runs in the background, for a hook's record
 /// (`Record::background`). Only a turn's end says: what its Stop hook's input lists
 /// (`Cli::background_tasks`), none written for none. Every other hook's record keeps what the
@@ -1137,22 +1103,6 @@ mod tests {
             line,
             ["statusline", "--outbox", &dir.display().to_string(), "--launch", "41-7"]
         );
-    }
-
-    /// A note of a fetch that didn't bring the branch in, or that it didn't follow, reads back as
-    /// it was written; anything else isn't one.
-    #[test]
-    fn a_fetched_note_says_what_happened() {
-        assert_eq!(
-            read_fetched("kept\nits commits are at x\n"),
-            Some((false, "its commits are at x"))
-        );
-        assert_eq!(
-            read_fetched("not fetched\nits clone is gone\n"),
-            Some((true, "its clone is gone"))
-        );
-        assert_eq!(read_fetched("fetched\n"), None);
-        assert_eq!(read_fetched(""), None);
     }
 
     /// A sandboxed session's hook that fails fails as a plain error, never as exit 2, which

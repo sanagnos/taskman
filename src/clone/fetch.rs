@@ -1001,7 +1001,7 @@ fn count(out: &[u8]) -> Option<u64> {
 /// Bytes in the files under `dir`, a folder taskman made, links not followed: in all, and in the
 /// largest. None when there's no `dir`; a folder or file that can't be read is an error, never a
 /// part left out.
-pub(super) fn size(dir: &Path) -> std::io::Result<(u64, u64)> {
+pub(crate) fn size(dir: &Path) -> std::io::Result<(u64, u64)> {
     let (mut total, mut largest) = (0u64, 0u64);
     if !there(dir)? {
         return Ok((0, 0));
@@ -1281,7 +1281,10 @@ impl Lock {
     /// other failure is said at once, as no wait would end it.
     pub(super) fn take(host: &Host, id: &str, until: Instant) -> Result<Lock, String> {
         let failed = |e: std::io::Error| format!("couldn't lock its fetches: {e}");
-        let file = Self::open(host, id).map_err(failed)?;
+        let file = Self::open(host, id);
+        #[cfg(test)]
+        let file = file.and_then(|f| tests::lock_fails(host, id).map(|()| f));
+        let file = file.map_err(failed)?;
         loop {
             if Self::try_lock(&file).map_err(failed)? {
                 return Ok(Lock { file });
@@ -1314,6 +1317,29 @@ pub(crate) mod tests {
         /// the locks, which the kernel lets go of.
         pub(crate) static DIE_AT: std::cell::Cell<Option<Step>> =
             const { std::cell::Cell::new(None) };
+    }
+
+    /// Records whose next lock fails once, by their lock file's path: unique to a test's state
+    /// folder, so other tests' records are never touched.
+    pub(crate) static LOCK_FAILS: std::sync::Mutex<Vec<PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Has record `id`'s next lock, in `host`'s state folder, fail once.
+    pub(crate) fn fail_lock(host: &Host, id: &str) {
+        let lock = host.state.join("clones").join(format!("{id}.lock"));
+        LOCK_FAILS.lock().unwrap().push(lock);
+    }
+
+    pub(super) fn lock_fails(host: &Host, id: &str) -> std::io::Result<()> {
+        let lock = host.state.join("clones").join(format!("{id}.lock"));
+        let mut fails = LOCK_FAILS.lock().unwrap();
+        match fails.iter().position(|l| *l == lock) {
+            Some(at) => {
+                fails.remove(at);
+                Err(std::io::Error::other("injected"))
+            }
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn dies_at(step: Step) {
@@ -1693,7 +1719,8 @@ pub(crate) mod tests {
         // SAFETY: close, write and read are bare system calls, safe between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
-                // Only the test's own `go`, so a test that dies ends the wait.
+                // Only the test's own `go`: once the test's process ends, the wait does. A test
+                // that fails meanwhile under `cargo test` leaves it waiting until then.
                 libc::close(go[1]);
                 libc::close(forked[0]);
                 let mut b = 0u8;

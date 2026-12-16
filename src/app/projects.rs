@@ -1520,6 +1520,19 @@ impl App {
 mod tests {
     use super::*;
 
+    /// Off Linux, Sandbox can't be turned on: Settings says why.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn sandbox_is_refused_off_linux() {
+        let app = super::super::test_support::offline(store::Saved::default());
+        let form = Form::new(FormKind::ProjectSettings(0), "Project", Vec::new());
+        let Err(said) = app.sandbox_on(&form, 0) else { panic!("turned on") };
+        assert_eq!(
+            said,
+            "sandboxed sessions are Linux only for now: turn Sandbox off for this project"
+        );
+    }
+
     #[test]
     fn shows_tracker_account_and_worktree_rows_only_when_they_apply() {
         let app = super::super::test_support::offline(store::Saved::default());

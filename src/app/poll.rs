@@ -474,7 +474,6 @@ impl App {
         // once-a-second frame, which comes with the status poll after it: up to 1.3 s late.
         let now = crate::util::now();
         let limits_before = self.usage_line(now, usize::MAX);
-        let mut fetch_notes = Vec::new();
         let mut turn_ends = Vec::new();
         for (i, tv) in self.tickets.iter_mut().enumerate() {
             if let Some(Away::Leaving(at)) = tv.away {
@@ -611,24 +610,6 @@ impl App {
                     self.limits.fold(&reading, now);
                 }
             }
-            // A sandboxed session's last fetch says when its branch wasn't brought in, or didn't
-            // follow (`hook::fetched_path`): a toast when that's new, the pane's header while it
-            // holds.
-            if tv.t.clone_id.is_some() {
-                let note = crate::hook::fetched_path(&path);
-                let stamp = std::fs::metadata(&note).and_then(|m| m.modified()).ok();
-                if stamp != tv.fetch_stamp {
-                    tv.fetch_stamp = stamp;
-                    let text = stamp.and_then(|_| std::fs::read_to_string(&note).ok());
-                    let read = text.as_deref().and_then(crate::hook::read_fetched);
-                    let now = read.map(|(none, why)| (none, crate::untrusted::line(why)));
-                    if let Some(n) = now.as_ref().filter(|n| tv.fetch_note.as_ref() != Some(n)) {
-                        fetch_notes.push(fetch_toast(tv.t.display(), n));
-                    }
-                    tv.fetch_note = now;
-                    self.dirty.store(true, Ordering::Relaxed);
-                }
-            }
             // Whether Codex's reviewer or the user answers an approval request, from the screen.
             // Read only while one is held. A session running outside has no screen here, so no
             // reviewer shows: the request is the user's once `REVIEW_WAIT` is up.
@@ -660,6 +641,11 @@ impl App {
             {
                 if state == AgentState::Needs {
                     waiting.push(i);
+                }
+                // Stopped with no hook (gone quiet, interrupted): a turn's end too, whose work
+                // a sandboxed session's hooks can't bring in from its jail.
+                if state == AgentState::Done && tv.t.clone_id.is_some() {
+                    turn_ends.push(i);
                 }
                 self.dirty.store(true, Ordering::Relaxed);
             }
@@ -699,21 +685,28 @@ impl App {
                 }
             }
         }
-        // A sandboxed session's turns brought in from its clone, as its hooks can't from its jail.
+        // A sandboxed session's turns brought in from its clone, as its hooks can't from its jail:
+        // each a generation more wanted. Then, for each, what its imports came to (a toast when
+        // that's new, the pane's header while it holds), read when its files change, and an
+        // import started for what's wanted and not yet brought.
         #[cfg(target_os = "linux")]
-        for i in turn_ends {
-            if !self.fetch_clone(i, false)
-                && let Some(id) = self.tickets[i].t.clone_id.clone()
-            {
-                self.fetch_wanted.insert(id);
+        {
+            for i in turn_ends {
+                self.want_import(i, false);
+            }
+            for i in 0..self.tickets.len() {
+                if self.tickets[i].t.clone_id.is_none() {
+                    continue;
+                }
+                if let Some(note) = self.read_imports(i) {
+                    self.warn(note);
+                }
+                self.import_wanted(i);
             }
         }
         // No ticket has a clone where sessions aren't sandboxed.
         #[cfg(not(target_os = "linux"))]
         drop(turn_ends);
-        for note in fetch_notes {
-            self.warn(note);
-        }
         for i in handed_off {
             self.handed_off(i);
         }
@@ -819,14 +812,6 @@ impl App {
             self.dirty.store(true, Ordering::Relaxed);
         }
         changed
-    }
-}
-
-/// What a toast says of ticket `name`'s fetch `note` (`TicketView::fetch_note`).
-pub(super) fn fetch_toast(name: &str, (none, why): &(bool, String)) -> String {
-    match none {
-        true => format!("{name}'s branch wasn't fetched: {why}"),
-        false => format!("{name}: {why}"),
     }
 }
 

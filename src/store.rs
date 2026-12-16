@@ -1169,6 +1169,40 @@ pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), Unlasting> {
     write_renamed(path, bytes, Sync::Strict)
 }
 
+/// Makes a file a strict write left in place but `Unsure` last, or one already lasting stay so:
+/// its folder synced, any failure an error.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "only sandboxed sessions' clones use it, on Linux")
+)]
+pub fn make_last(path: &Path) -> std::io::Result<()> {
+    let path = &link_target(path);
+    match path.parent() {
+        Some(dir) => sync_folder(path, dir),
+        None => Ok(()),
+    }
+}
+
+/// Syncs folder `dir`, where `path` was just renamed in.
+fn sync_folder(path: &Path, dir: &Path) -> std::io::Result<()> {
+    let synced = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    // In place of the real sync's answer, so a caller that drops it fails the test.
+    #[cfg(test)]
+    let synced = {
+        let ending = FAIL_DIR_SYNC
+            .with_borrow_mut(|f| f.take_if(|end| path.to_string_lossy().ends_with(*end)).is_some());
+        let mut at = FAIL_DIR_SYNC_AT.lock().unwrap();
+        let exact = at.iter().position(|p| p == path).map(|k| at.remove(k)).is_some();
+        match ending || exact {
+            true => Err(std::io::Error::other("injected")),
+            false => synced,
+        }
+    };
+    #[cfg(not(test))]
+    let _ = path;
+    synced
+}
+
 /// A write that may not last, and whether the file was replaced.
 #[derive(Debug)]
 pub enum Unlasting {
@@ -1205,6 +1239,12 @@ thread_local! {
     pub(crate) static FAIL_DIR_SYNC: std::cell::RefCell<Option<&'static str>> =
         const { std::cell::RefCell::new(None) };
 }
+
+/// Files whose next strict write, on any thread (a worker's), fails its folder's sync once, by
+/// their whole path: a test's own state folder, so no other test's.
+#[cfg(test)]
+pub(crate) static FAIL_DIR_SYNC_AT: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 
 fn write_renamed(path: &Path, bytes: &[u8], sync: Sync) -> Result<(), Unlasting> {
     use std::io::Write;
@@ -1255,18 +1295,7 @@ fn write_renamed(path: &Path, bytes: &[u8], sync: Sync) -> Result<(), Unlasting>
                 let _ = d.sync_all();
             }
         }
-        Sync::Strict => {
-            let synced = std::fs::File::open(dir).and_then(|d| d.sync_all());
-            // In place of the real sync's answer, so a caller that drops it fails the test.
-            #[cfg(test)]
-            let synced = match FAIL_DIR_SYNC.with_borrow_mut(|f| {
-                f.take_if(|end| path.to_string_lossy().ends_with(*end)).is_some()
-            }) {
-                true => Err(std::io::Error::other("injected")),
-                false => synced,
-            };
-            synced.map_err(Unlasting::Unsure)?;
-        }
+        Sync::Strict => sync_folder(path, dir).map_err(Unlasting::Unsure)?,
     }
     Ok(())
 }

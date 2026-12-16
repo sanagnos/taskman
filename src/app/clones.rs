@@ -13,7 +13,7 @@ use crate::tracker::{Access, FetchError, Text};
 use crate::worktree;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long looking at one record's folder at start may take (`clone::observe`).
 const OBSERVE_LIMIT: Duration = Duration::from_secs(10);
@@ -40,9 +40,78 @@ pub(in crate::app) enum Reply {
     /// A step recovery asked for hasn't finished in `STEP_LIMIT`: the record is said to be left
     /// alone until it does, when `Recovered` follows.
     Stalled { record: String, why: String },
-    /// A fetch answered (`fetch_clone`): one a refresh asked for, or one a turn's end started.
-    Fetched { record: String, res: Result<clone::fetch::Fetched, String>, asked: bool },
+    /// An import for generation `g` ended (`import_wanted`).
+    Imported { record: String, g: u64, ran: clone::import::Ran },
 }
+
+/// Where a record's imports stand, as the TUI sees them (`clone::import`).
+#[derive(Default)]
+pub(in crate::app) struct Imports {
+    /// The generation wanted, as saved: the TUI's thread is its one writer, so what's here is the
+    /// file's, read once.
+    pub(in crate::app) wanted: u64,
+    /// The generation published, as last read.
+    pub(in crate::app) published: u64,
+    /// The highest generation an import of this process's was started for: one isn't started
+    /// again for it but as `retry` says.
+    pub(in crate::app) tried: u64,
+    /// An import that came to nothing lasting (its lock not taken, the record changed, its
+    /// outcome not written or not synced), tried again for the same generation once its wait is
+    /// up, while it's wanted and none is under way. Until then a result on disk for it isn't
+    /// counted as published: its write may not last.
+    pub(in crate::app) retry: Option<Retry>,
+    /// The generation a refresh asked for, until an import for it or a later one ends: that one's
+    /// outcome is said whatever it is.
+    asked: u64,
+    /// The outcome's and the marker's files' times and sizes as last read: read again only when
+    /// one changes, or a turn ends.
+    pub(in crate::app) stamps: Option<[Option<(std::time::SystemTime, u64)>; 2]>,
+    /// An import of this record's was cut short (its marker's process gone) and runs again.
+    interrupted: bool,
+}
+
+/// An import for generation `g` that came to nothing lasting: tried again at `next`.
+pub(in crate::app) struct Retry {
+    pub(in crate::app) g: u64,
+    tries: u32,
+    pub(in crate::app) next: Instant,
+    /// What its note says: whether nothing came across, and why.
+    note: (bool, String),
+}
+
+/// The first wait before an import that came to nothing lasting is tried again.
+pub(in crate::app) const RETRY_FIRST: Duration = Duration::from_secs(5);
+/// The longest wait between tries: a fault that lasts is tried no more often than this.
+pub(in crate::app) const RETRY_MOST: Duration = Duration::from_secs(300);
+
+/// The wait before try `tries` + 1 of an import, the first after `first`: twice the last's,
+/// up to `RETRY_MOST`.
+pub(in crate::app) fn retry_wait(first: Duration, tries: u32) -> Duration {
+    first.saturating_mul(1 << tries.saturating_sub(1).min(16)).min(RETRY_MOST)
+}
+
+/// What a ticket's note says of an import's outcome `p` (`TicketView::fetch_note`): none when its
+/// branch came across and followed.
+fn note_of(p: &clone::import::Published) -> Option<(bool, String)> {
+    use clone::import::State;
+    let why = crate::untrusted::line(&p.why);
+    match p.state {
+        State::Fetched => None,
+        State::Kept => Some((false, why)),
+        State::None => Some((true, why)),
+    }
+}
+
+/// What a toast says of ticket `name`'s import's `note` (`TicketView::fetch_note`).
+fn fetch_toast(name: &str, (none, why): &(bool, String)) -> String {
+    match none {
+        true => format!("{name}'s branch wasn't fetched: {why}"),
+        false => format!("{name}: {why}"),
+    }
+}
+
+/// The note while an import cut short runs again.
+const CUT_SHORT: &str = "an import was cut short; it runs again";
 
 pub(in crate::app) struct Reserved {
     record: Record,
@@ -289,7 +358,7 @@ impl App {
             Reply::Built { n, record, res } => self.built(n, &record, res),
             Reply::Seen { record, seen, start } => self.seen(&record, &seen, start),
             Reply::Recovered { record, step, res } => self.recovered(&record, step, res),
-            Reply::Fetched { record, res, asked } => self.fetched(&record, res, asked),
+            Reply::Imported { record, g, ran } => self.imported(&record, g, ran),
             Reply::Stalled { record, why } => {
                 if let Some(r) = self.record(&record) {
                     let key = self.clones[r].owner.key.clone();
@@ -299,19 +368,9 @@ impl App {
                 }
             }
         }
-        self.fetch_wanted_now();
-    }
-
-    /// Fetches each clone a turn's end wanted fetched that can be now: its fetch answered, it's
-    /// recovered, it's ready. Only a clone's reply changes those, so after each. A record whose
-    /// ticket is gone is wanted no more.
-    fn fetch_wanted_now(&mut self) {
-        let wanted: Vec<String> = self.fetch_wanted.iter().cloned().collect();
-        for id in wanted {
-            let i = self.tickets.iter().position(|tv| tv.t.clone_id.as_deref() == Some(&*id));
-            if i.is_none_or(|i| self.fetch_clone(i, false)) {
-                self.fetch_wanted.remove(&id);
-            }
+        // An import ended, a clone was recovered or became ready: what's wanted may start now.
+        for i in 0..self.tickets.len() {
+            self.import_wanted(i);
         }
     }
 
@@ -579,67 +638,193 @@ impl App {
         }
     }
 
-    /// Fetches ticket `i`'s branch from its clone on a worker (`clone::fetch`), as a refresh asks
-    /// (`asked`) or at a turn's end its outbox shows (`app::poll`): only a clone that's ready and
-    /// not being recovered, and one fetch of it at a time.
-    pub(in crate::app) fn fetch_clone(&mut self, i: usize, asked: bool) -> bool {
+    /// Ticket `i`'s record's imports, its wanted and published generations read the first time.
+    fn imports(&mut self, id: &str) -> &mut Imports {
+        let state = store::state_dir();
+        self.imports.entry(id.to_string()).or_insert_with(|| {
+            let published = clone::import::published(&state, id).map_or(0, |p| p.g);
+            // What was wanted can't be told: one more is, so none wanted is lost, at the cost of
+            // an import that may bring nothing.
+            let wanted = clone::import::wanted(&state, id).unwrap_or(published + 1);
+            Imports { wanted, published, ..Default::default() }
+        })
+    }
+
+    /// Ticket `i`'s session's turn ended, or a refresh (`asked`) wants its branch: one more
+    /// generation of its clone's work is wanted, saved, and imported once none is under way.
+    pub(in crate::app) fn want_import(&mut self, i: usize, asked: bool) {
+        let Some(id) = self.tickets.get(i).and_then(|tv| tv.t.clone_id.clone()) else { return };
+        let imports = self.imports(&id);
+        // Above any published too: a wanted file lost or damaged reads as 0, and a generation at
+        // or below the published one would never be imported.
+        let g = imports.wanted.max(imports.published) + 1;
+        imports.wanted = g;
+        if asked {
+            imports.asked = g;
+        }
+        // What came of the last one is read again, whatever its files' times say.
+        imports.stamps = None;
+        // On the TUI's thread, as `tickets.json`'s saves are: one small file, written and synced
+        // once per turn's end, never in a loop. A slow disk's sync holds the frame up as a save
+        // does; a session can end turns no faster than it works.
+        if let Err(e) = clone::import::want(&store::state_dir(), &id, g) {
+            // Still wanted by this process; a restart before it's imported doesn't know.
+            self.warn(format!("{}: {e}", self.tickets[i].t.display()));
+        }
+        self.import_wanted(i);
+    }
+
+    /// Reads what ticket `i`'s record's imports came to, if its files changed since they were
+    /// last read: the note it shows, and the generation published. Some with a toast to show
+    /// when the note is new.
+    pub(in crate::app) fn read_imports(&mut self, i: usize) -> Option<String> {
+        let id = self.tickets.get(i)?.t.clone_id.clone()?;
+        let state = store::state_dir();
+        let stamp = |path: PathBuf| {
+            let m = std::fs::metadata(path).ok()?;
+            Some((m.modified().ok()?, m.len()))
+        };
+        let stamps = [
+            stamp(clone::import::result_path(&state, &id)),
+            stamp(clone::import::importing_path(&state, &id)),
+        ];
+        let imports = self.imports(&id);
+        if imports.stamps == Some(stamps) {
+            return None;
+        }
+        imports.stamps = Some(stamps);
+        let published = clone::import::published(&state, &id);
+        // One whose write may not have lasted counts once its import, tried again, makes it last.
+        let published = published.filter(|p| imports.retry.as_ref().is_none_or(|r| r.g != p.g));
+        imports.published = imports.published.max(published.as_ref().map_or(0, |p| p.g));
+        if imports.retry.as_ref().is_some_and(|r| r.g <= imports.published) {
+            imports.retry = None;
+        }
+        // Cut short, and not yet done again: taken up again by the poll, as it's still wanted.
+        let marker = clone::import::importing(&state, &id);
+        imports.interrupted = marker.as_ref().is_some_and(|m| {
+            m.g > imports.published
+                && imports.wanted > imports.published
+                && clone::import::interrupted(m)
+        });
+        let note = match (imports.interrupted, &imports.retry) {
+            (true, _) => Some((true, CUT_SHORT.to_string())),
+            (false, Some(r)) => Some(r.note.clone()),
+            (false, None) => published.as_ref().and_then(note_of),
+        };
+        let tv = &mut self.tickets[i];
+        let new = note != tv.fetch_note;
+        tv.fetch_note = note;
+        if new {
+            self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let shown = tv.fetch_note.as_ref().filter(|_| new);
+        shown.map(|n| fetch_toast(tv.t.display(), n))
+    }
+
+    /// Starts an import of ticket `i`'s branch from its clone on a worker (`clone::import`) for
+    /// the generation wanted, if it's above the one published and the last tried, the clone is
+    /// ready and not being recovered, and none of it is under way: so turns that end while one
+    /// runs are imported together, by one more, at the latest generation.
+    pub(in crate::app) fn import_wanted(&mut self, i: usize) -> bool {
         let Some(id) = self.tickets.get(i).and_then(|tv| tv.t.clone_id.clone()) else {
             return false;
         };
         let Some(r) = self.record(&id) else { return false };
-        if self.clones[r].stage != Stage::Ready || self.recovering.contains_key(&id) {
+        if self.clones[r].stage != Stage::Ready
+            || self.recovering.contains_key(&id)
+            || self.fetching.contains(&id)
+        {
             return false;
         }
-        if !self.fetching.insert(id.clone()) {
+        let imports = self.imports(&id);
+        let g = imports.wanted;
+        let due = imports.retry.as_ref().is_some_and(|r| r.g == g && Instant::now() >= r.next);
+        if g <= imports.published || g <= imports.tried && !due {
             return false;
         }
+        imports.tried = g;
+        let why = match imports.asked > imports.published {
+            true => clone::fetch::Why::Asked,
+            false => clone::fetch::Why::Turn,
+        };
+        self.fetching.insert(id.clone());
         let record = self.clones[r].clone();
         let writable = crate::sandbox::WriteList::new(&self.clones);
         let tx = self.tx.clone();
         let report = self.reporter();
         std::thread::spawn(store::job(move || {
-            let res = report
+            let ran = report
                 .caught(|| {
                     let host = Host::here(&writable.look())?;
-                    clone::fetch::fetch(&host, &record, clone::fetch::Why::Asked, FETCH_LIMIT)
+                    Ok(clone::import::run(&host, &record, g, why, FETCH_LIMIT))
                 })
-                .and_then(|r| r);
-            let _ = tx.send(Msg::Clone(Reply::Fetched { record: record.id, res, asked }));
+                .and_then(|ran| ran)
+                .unwrap_or_else(clone::import::Ran::NotRun);
+            let _ = tx.send(Msg::Clone(Reply::Imported { record: record.id, g, ran }));
         }));
         true
     }
 
-    /// A fetch of record `id` answered: its note goes beside the ticket's status file
-    /// (`hook::write_fetched`), and is taken as read, as a toast says it now: always for one a
-    /// refresh asked for, and for a turn's only when its note is new.
-    fn fetched(&mut self, id: &str, res: Result<clone::fetch::Fetched, String>, asked: bool) {
+    /// An import of record `id` for generation `g` ended: what it came to is the ticket's note,
+    /// and said: always for one a refresh asked for, and for a turn's only when the note is new.
+    fn imported(&mut self, id: &str, g: u64, ran: clone::import::Ran) {
+        use clone::import::Ran;
         self.fetching.remove(id);
         let Some(i) = self.tickets.iter().position(|tv| tv.t.clone_id.as_deref() == Some(id))
         else {
             return;
         };
-        let note = match res {
-            Ok(f) => f.kept.map(|why| (false, why)),
-            Err(why) => Some((true, why)),
-        };
-        let tv = &mut self.tickets[i];
-        let status = store::status_file(&tv.t.repo, &tv.t.key);
-        crate::hook::write_fetched(&status, note.as_ref().map(|(n, w)| (*n, w.as_str())));
-        let path = crate::hook::fetched_path(&status);
-        tv.fetch_stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let shown = note.map(|(none, why)| (none, crate::untrusted::line(&why)));
-        let new = shown != tv.fetch_note;
-        tv.fetch_note = shown.clone();
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        let name = tv.t.display().to_string();
-        match shown {
-            None if asked => self.toast(format!("Fetched {name}'s branch")),
-            None => {}
-            Some(n) if asked || new => self.warn(super::poll::fetch_toast(&name, &n)),
-            Some(_) => {}
+        let first = self.import_retry;
+        let imports = self.imports(id);
+        let asked = imports.asked != 0 && g >= imports.asked;
+        if asked {
+            imports.asked = 0;
         }
-        // A turn that ended meanwhile, its commits maybe past what this fetch saw, is fetched
-        // once this reply is handled (`fetch_wanted_now`).
+        // Came to nothing lasting: tried again, after a wait that grows with each try.
+        let failed = match &ran {
+            Ran::Published(p) => {
+                imports.published = imports.published.max(p.g);
+                None
+            }
+            // A newer one's outcome stands.
+            Ran::Unpublished(_, None) => None,
+            Ran::Unpublished(Ok(_), Some(why)) => Some((false, why)),
+            Ran::Unpublished(Err(_), Some(why)) | Ran::NotRun(why) => Some((true, why)),
+        };
+        let failing = failed.is_some();
+        if let Some((none, why)) = failed {
+            let tries = imports.retry.as_ref().filter(|r| r.g == g).map_or(0, |r| r.tries) + 1;
+            let note = (none, format!("{}; it's tried again", crate::untrusted::line(why)));
+            let next = Instant::now() + retry_wait(first, tries);
+            imports.retry = Some(Retry { g, tries, next, note });
+        }
+        if imports.retry.as_ref().is_some_and(|r| r.g <= imports.published) {
+            imports.retry = None;
+        }
+        // Its files changed: read again, which sets the note.
+        imports.stamps = None;
+        let new = self.read_imports(i);
+        let name = self.tickets[i].t.display().to_string();
+        match ran {
+            Ran::Published(p) if asked => match note_of(&p) {
+                None => self.toast(format!("Fetched {name}'s branch")),
+                Some(n) => self.warn(fetch_toast(&name, &n)),
+            },
+            Ran::Unpublished(_, None) => {}
+            // A failure a refresh asked about is said whatever it is; a turn's, when it's new.
+            _ if asked && failing => {
+                if let Some(n) = &self.tickets[i].fetch_note {
+                    self.warn(fetch_toast(&name, n));
+                }
+            }
+            _ => {
+                if let Some(said) = new {
+                    self.warn(said);
+                }
+            }
+        }
+        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Looks at `record`'s folder on a worker, within a time limit, for recovery (`seen`): at
