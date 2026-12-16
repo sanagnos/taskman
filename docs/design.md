@@ -556,9 +556,11 @@ Tested in `clone/import/tests.rs` and `app/events/clones.rs`, and against a mode
 
 ### Closing or crashing never silently discards work
 
-In this version, closing a sandboxed ticket never removes its clone: it's kept, and taskman says where. A close that taskman doesn't finish (it quit or crashed meanwhile) leaves the clone kept at the next start, closed off (mode 000) so no later session or tool of the host's runs in it.
+In this version, closing a sandboxed ticket never removes its clone. Once its CLI is reaped and no import of it is under way, the close imports for a generation of its own, above any wanted or published, and only that import's outcome counts: one still in flight for a turn publishes under its own, lower generation, and the close goes on past it. When the outcome brought the work (fetched, or kept at `import`), the clone is kept and closed off (mode 000): its git configuration can set an fsmonitor, hooks and aliases, so git run in it, by taskman or by a tool of the user's, could run what the session wrote, and leaving it closed off makes looking a deliberate step. A toast names its path and how to look inside or delete it without git, the project's Sandbox row lists the kept clones and those still closing with why, and `ctrl+a F` opens the folder that holds them. A close that brings nothing stays Closing and is tried again, its wait doubling from 5 seconds up to 5 minutes, with a new generation when the last one's outcome was published. A restart carries on with a Closing clone whose folder is its own and still open; one closed off, someone else's or gone is kept. Deleting the project forgets its kept clones, and those whose close has failed at least once, closing their folders off and listing their paths; a close still trying, or a clone whose ticket is open, holds the deletion.
 
 Limits: work you delete from a kept clone yourself, files the repository ignores and `/tmp` aren't kept by anything. Removing a clone on its own once a final import and a check find nothing unique in it (no commits outside `import`, no changed, staged or untracked files, no stash, other refs, worktrees or submodules) comes in a later version.
+
+Tested in `app/events/clones.rs` (a close with a turn's import in flight, a close that fails and is tried again, a restart mid-close, and deleting a project with kept and closing clones) and `clone.rs` (what recovery does with each stage).
 
 ### Projects with Sandbox off are as they were
 

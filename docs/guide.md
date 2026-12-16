@@ -202,6 +202,7 @@ Press `ctrl+a n` (just `n` while the list is empty) to add a ticket to the curre
 | `ctrl+a {` / `}` | move the selected agent or ticket up / down, then keep going (see [Sidebar](#sidebar)) |
 | `ctrl+a e` / `M` | rename the selected agent (see [Agents](#agents)), or set the selected ticket's title (see [Sidebar](#sidebar)) / run the session in the main checkout when its worktree couldn't be made (see [Worktrees](#worktrees)) |
 | `ctrl+a x` | close the selected ticket or agent |
+| `ctrl+a F` | open the folder that holds the project's kept sandboxed clones (see [Closing a sandboxed ticket](#closing-a-sandboxed-ticket)) |
 | `ctrl+a o` / `p` | open the ticket / PR in your browser (a Local files ticket opens in `$EDITOR`) |
 | `ctrl+a l` | the ticket's links (issue, PR, checks), then the session's, newest first: Enter opens one, `c` copies it |
 | `ctrl+a R` | restart the session on the same conversation; while it's working or needs you, it asks first, as that turn or question would be cut short |
@@ -528,7 +529,18 @@ Commits from a sandboxed session are the session's work: read them before you ru
 
 ### Closing a sandboxed ticket
 
-Closing the ticket stops its session and keeps its clone, and taskman says where it is. Take what you need from it (uncommitted changes, files the repository ignores, such as `.env`), then delete the folder yourself. Removing it safely on its own comes in a later version. A clone whose close taskman didn't finish, as when it quit meanwhile, is kept at its next start and closed off, with no permissions, so nothing runs in it by accident: `chmod u+rwx` the folder to look inside.
+Closing the ticket (`ctrl+a x`) stops its session, waits for it to end, fetches the clone's branch one last time, as at a turn's end, and keeps the clone. A toast says where it is and where its work went (`ENG-52's clone is kept at /src/acme-ENG-52: its work is on eng-52-login`), and how to look inside or delete it. The clone is then closed off, its folder's permissions set to none, because its git configuration and hooks are the session's to write, and git run in it could run what the session wrote. When that last fetch brings nothing, the clone stays closing, the toast says why, and it's tried again after 5 seconds, then twice as long each time, up to 5 minutes; if taskman quits meanwhile, it carries on at the next start.
+
+The project's Sandbox row in Settings lists its kept clones by path, and the ones still closing with why. `ctrl+a F` opens the folder that holds the selected ticket's project's kept clones (every project's, when it has none) and names them; over SSH, or where nothing can open it, it copies their paths instead.
+
+To look at a kept clone without running git there:
+
+- **Open it:** `chmod u+rwx /src/acme-ENG-52`. The files inside keep their own permissions.
+- **Copy out what you need** with `cp` or your file manager: uncommitted changes, and files the repository ignores, such as `.env`. Compare with `diff -r`, not git. Committed work is already in your repository.
+- **Don't run git in it,** nor anything that does on its own: a shell prompt that shows the branch, or an editor's git integration, runs git as soon as you're in the folder.
+- **Delete it** when you're done: `chmod -R u+rwx /src/acme-ENG-52`, then `rm -rf /src/acme-ENG-52`.
+
+Deleting a project forgets its kept clones, and the toast lists their paths; the folders stay, for you to delete. So does a clone whose last fetch has failed at least once (its repository is gone, say): its folder is closed off as it's forgotten. A clone whose close is still trying holds the deletion, and so does one whose ticket is still open: close the ticket first. Removing a clone on its own, once nothing in it would be lost, comes in a later version.
 
 ### When a start is refused
 
