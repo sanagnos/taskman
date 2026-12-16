@@ -734,6 +734,39 @@ fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
     assert_eq!(app.projects[0].sandbox_links, links);
 }
 
+/// An offer whose list doesn't fit the screen scrolls with the arrow and paging keys, which
+/// answer nothing, even once it's armed; Enter still answers it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_offer_scrolls_a_list_that_doesnt_fit() {
+    let mut app = acme_app();
+    let links: Vec<_> =
+        (0..20).map(|n| (format!("link{n}").into(), format!("../dotfiles/{n}").into())).collect();
+    app.mode = Mode::OfferConfig(Box::new(crate::app::ConfigOffer {
+        repo: "/src/acme".into(),
+        cfg: store::Cli::Claude.home(),
+        absent: Vec::new(),
+        links,
+        shown: ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap(),
+        view: crate::app::Scroll::default(),
+    }));
+    draw(&mut app, 80, 16);
+    let view = |app: &App| match &app.mode {
+        Mode::OfferConfig(offer) => offer.view,
+        _ => panic!("answered by a key that scrolls"),
+    };
+    assert!(view(&app).max > 0, "the list fits");
+    app.on_key(key(KeyCode::Down));
+    assert_eq!(view(&app).top, 1);
+    app.on_key(key(KeyCode::End));
+    assert_eq!(view(&app).top, view(&app).max);
+    app.on_key(key(KeyCode::PageUp));
+    assert!(view(&app).top < view(&app).max);
+    app.on_key(key(KeyCode::Enter));
+    assert!(!matches!(app.mode, Mode::OfferConfig(_)), "Enter didn't answer it");
+    assert_eq!(app.projects[0].sandbox_links.len(), 20);
+}
+
 /// The Sandbox row names what Claude Code's folder lacked when the offer was answered and at the
 /// start of each of the project's sessions still running, each once: an entry an earlier session
 /// started without still shows after a later one started with it, until that session ends.

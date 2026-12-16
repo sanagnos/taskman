@@ -173,7 +173,7 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
         Mode::ConfirmAgent(ask) if !ask.req.new_tickets().is_empty() => draw_new_ask(f, app),
         Mode::ConfirmAgent(_) => draw_agent_ask(f, app),
         #[cfg(target_os = "linux")]
-        Mode::OfferConfig(offer) => draw_config_offer(f, offer),
+        Mode::OfferConfig(_) => draw_config_offer(f, app),
         Mode::OfferTmux((repo, key)) => {
             let Some(i) = app.tickets.iter().position(|tv| tv.t.is(repo, key)) else { return };
             let line = app.resume_line(i);
@@ -195,23 +195,43 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
 }
 
 /// The offer made as Sandbox is turned on (`App::offer_config`): what Claude Code's folder lacks,
-/// which a yes makes, and the links it holds, recorded as the user's either way.
+/// which a yes makes, and the links it holds, recorded as the user's either way. The question,
+/// the note and the keys stay on screen, and the list between them scrolls (`draw_ask`), so a
+/// short terminal or many links never hides what Enter does or anything it covers.
 #[cfg(target_os = "linux")]
-fn draw_config_offer(f: &mut Frame, offer: &crate::app::ConfigOffer) {
+fn draw_config_offer(f: &mut Frame, app: &mut App) {
+    let Mode::OfferConfig(offer) = &mut app.mode else { return };
     let folder = crate::store::tilde(&offer.cfg);
+    let keys: &[(&str, &str)] = if offer.absent.is_empty() {
+        &[("Enter", "OK")]
+    } else {
+        &[("Enter", "make them"), ("Esc", "not now")]
+    };
+    let width = usize::from(ask_width(f, keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
+    let prose = |text: &str, body: &mut Vec<Line<'static>>| {
+        body.extend(wrap_words(text, width).into_iter().map(Line::from));
+    };
+    // An entry wraps under its own indent, every character kept, so a name reads as written.
+    let entry = |text: &str, body: &mut Vec<Line<'static>>| {
+        for row in wrap_prose(text, width.saturating_sub(2)) {
+            body.push(Line::from(Span::styled(format!("  {row}"), Style::new().fg(accent()))));
+        }
+    };
     let mut body = Vec::new();
     if !offer.absent.is_empty() {
-        body.push(Line::from(format!(
-            "Sandboxed sessions see {folder} as it is at each start. What isn't there, a session \
-             could make in your folder, under Claude Code's own rules alone, as could an IDE \
-             (ide/). Make each now, empty, so every start covers it:"
-        )));
+        // What Enter makes comes first, so it's in view however short the screen.
         let names: Vec<String> =
             offer.absent.iter().map(|n| crate::sandbox::offer::shown(n)).collect();
-        body.push(Line::from(Span::styled(
-            format!("  {}", names.join(", ")),
-            Style::new().fg(accent()),
-        )));
+        entry(&names.join(", "), &mut body);
+        body.push(Line::default());
+        prose(
+            &format!(
+                "Sandboxed sessions see {folder} as it is at each start. What isn't there, a \
+                 session could make in your folder, under Claude Code's own rules alone, as could \
+                 an IDE (ide/). Make each now, empty, so every start covers it."
+            ),
+            &mut body,
+        );
     }
     if !offer.links.is_empty() {
         if !body.is_empty() {
@@ -224,41 +244,32 @@ fn draw_config_offer(f: &mut Frame, offer: &crate::app::ConfigOffer) {
         let (kept, odd): (Vec<_>, Vec<_>) = offer.links.iter().partition(text);
         let link = |(name, said): &(std::ffi::OsString, std::path::PathBuf)| {
             let name = crate::untrusted::path(std::path::Path::new(name));
-            Line::from(Span::styled(
-                format!("  {name} → {}", crate::untrusted::path(said)),
-                Style::new().fg(accent()),
-            ))
+            format!("{name} → {}", crate::untrusted::path(said))
         };
         if !kept.is_empty() {
-            body.push(Line::from(
+            prose(
                 "Its links are kept as yours: each start shows what they lead to, and refuses at \
                  any other link there, or one that leads nowhere.",
-            ));
-            body.extend(kept.into_iter().map(link));
+                &mut body,
+            );
+            kept.into_iter().for_each(|l| entry(&link(l), &mut body));
         }
         if !odd.is_empty() {
-            body.push(Line::from(
+            prose(
                 "These can't be kept, as a name or target isn't text, and each start refuses at \
                  them: rename them, or replace them with what they lead to.",
-            ));
-            body.extend(odd.into_iter().map(link));
+                &mut body,
+            );
+            odd.into_iter().for_each(|l| entry(&link(l), &mut body));
         }
     }
-    body.push(Line::default());
-    body.push(Line::from(Span::styled(
-        "Nothing there is changed or replaced. Turning Sandbox on again asks again.",
-        dim(),
-    )));
-    if offer.absent.is_empty() {
-        draw_confirm_lines(f, &format!("Links in {folder}"), body, &[("Enter", "OK")]);
+    let question = if offer.absent.is_empty() {
+        format!("Links in {folder}")
     } else {
-        draw_confirm_lines(
-            f,
-            &format!("Make what {folder} lacks?"),
-            body,
-            &[("Enter", "make them"), ("Esc", "not now")],
-        );
-    }
+        format!("Make what {folder} lacks?")
+    };
+    let note = "Nothing there is changed or replaced. Turning Sandbox on again asks again.";
+    draw_ask(f, &question, body, note, keys, &mut offer.view);
 }
 
 /// The ticket's links, then the session's newest first (`prefix l`): the text each showed, its URL

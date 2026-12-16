@@ -157,6 +157,8 @@ pub struct ConfigOffer {
     /// When it opened: keys are ignored for `ASK_ARMS`, so an Enter held or typed ahead on the
     /// form that opened it doesn't make anything unseen.
     pub shown: Instant,
+    /// The list, scrolled when it doesn't fit between the question and the keys.
+    pub view: Scroll,
 }
 
 pub struct LinkList {

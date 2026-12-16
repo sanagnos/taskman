@@ -1,0 +1,22 @@
+---
+source: src/ui/screens.rs
+expression: screen
+---
+" taskman    │  ENG-52                           /src/acme-ENG-52 eng-52-login   "
+"      ╭ Confirm ─────────────────────────────────────────────────────────╮      "
+"▾ acme│                                                                  │      "
+" ✦lead│  Make what ~/.claude lacks?                                      │      "
+" ✦rele│                                                                  │t.    "
+"┃ENG-5│    CLAUDE.md, agents/, keybindings.json, ide/                    │      "
+" ENG-5│                                                                  │      "
+" ENG-6│  Sandboxed sessions see ~/.claude as it is at each start. What   │      "
+" ENG-7│  isn't there, a session could make in your folder, under Claude  │      "
+"      │  ↓ 18 more lines                                                 │      "
+"▸ no… │                                                                  │      "
+"      │  Nothing there is changed or replaced. Turning Sandbox on again  │      "
+"      │  asks again.                                                     │      "
+"      │                                                                  │      "
+"      │  ↑/↓ scroll   Enter make them   Esc not now                      │      "
+"      │                                                                  │      "
+"      ╰──────────────────────────────────────────────────────────────────╯      "
+" ^a menu · ^a ^a next waiting · ^a ? help           ▲ 2 need you · ● 2 finished "
