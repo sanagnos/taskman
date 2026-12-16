@@ -303,7 +303,7 @@ jobs:
       # The Rust in rust-toolchain.toml at the tag, which CI tested the commit with.
       - run: rustup toolchain install && rustup target add "$TARGET"
 
-      # ring compiles C, which for musl needs musl's headers and libc: musl-gcc.
+      # aws-lc-sys compiles C, which for musl needs musl's headers and libc: musl-gcc.
       - name: Install musl-gcc
         if: endsWith(matrix.target, '-musl')
         run: |

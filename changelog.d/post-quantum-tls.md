@@ -1,0 +1,1 @@
+- Connections to Jira, Linear and GitHub releases now use hybrid post-quantum key exchange (X25519MLKEM768) with servers that offer it, which protects what they carry today from decryption by a future quantum computer. taskman's TLS now runs on aws-lc-rs instead of ring.

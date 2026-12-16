@@ -4,6 +4,7 @@
 mod common;
 
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::io::{BufRead, BufReader, Write};
@@ -30,13 +31,17 @@ fn ca(name: &str) -> (String, Issuer<'static, KeyPair>) {
 /// A server on 127.0.0.1 presenting a certificate for `name` from `issuer`; its port. It answers
 /// every request with `ISSUE`, for as long as the test runs.
 fn serve(issuer: &Issuer<'_, KeyPair>, name: &str) -> u16 {
+    serve_with(issuer, name, rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// `serve`, with the cryptography `provider` offers.
+fn serve_with(issuer: &Issuer<'_, KeyPair>, name: &str, provider: CryptoProvider) -> u16 {
     let key = KeyPair::generate().unwrap();
     let params = CertificateParams::new(vec![name.to_string()]).unwrap();
     let cert = params.signed_by(&key, issuer).unwrap();
     let chain = vec![CertificateDer::from(cert.der().to_vec())];
     let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -129,6 +134,22 @@ fn trusts_the_ca_ssl_cert_dir_holds() {
     std::fs::create_dir(&folder).unwrap();
     std::fs::copy(&ca_file, folder.join("ca.pem")).unwrap();
     let out = status(&dir, &[("SSL_CERT_DIR", &folder)]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert!(stdout(&out).contains("Fix login"), "{}", stdout(&out));
+}
+
+/// A server that takes only the hybrid post-quantum key exchange still answers, so taskman's
+/// connections offer it.
+#[test]
+fn offers_post_quantum_key_exchange() {
+    let dir = common::scratch_dir("tls-post-quantum");
+    let (pem, issuer) = ca("Mock Private CA");
+    let ca_file = dir.join("ca.pem");
+    std::fs::write(&ca_file, pem).unwrap();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    jira_project(&dir, serve_with(&issuer, "127.0.0.1", provider));
+    let out = status(&dir, &[("SSL_CERT_FILE", &ca_file)]);
     assert!(out.status.success(), "{}", stdout(&out));
     assert!(stdout(&out).contains("Fix login"), "{}", stdout(&out));
 }
