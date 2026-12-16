@@ -102,12 +102,17 @@ fn an_import_publishes_for_its_generation_only() {
     };
     assert_eq!(published(&host.state, &r.id).unwrap().g, 2);
     assert!(!importing_path(&host.state, &r.id).exists());
-    // The record made again meanwhile: nothing is done or published.
+    // The record made again meanwhile: nothing is done or published, and the marker an import
+    // of it cut short left goes.
     let mut other = r.clone();
     other.token = "0000000000000000".into();
     save(&host, std::slice::from_ref(&other));
+    let marker = Importing { v: VERSION, g: 3, pid: u32::MAX, started: 1 };
+    std::fs::write(importing_path(&host.state, &r.id), serde_json::to_vec(&marker).unwrap())
+        .unwrap();
     let Ran::NotRun(why) = run(&host, &r, 3, Why::Asked, FETCH_LIMIT) else { panic!() };
     assert!(why.contains("changed meanwhile"), "{why}");
+    assert!(!importing_path(&host.state, &r.id).exists());
     assert_eq!(published(&host.state, &r.id).unwrap().g, 2);
     // Closing: a refresh's import publishes none, with why.
     let closing = Record { stage: Stage::Closing, ..r.clone() };

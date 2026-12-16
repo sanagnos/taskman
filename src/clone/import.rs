@@ -3,7 +3,7 @@
 //! or the close. Under the record's lock (`fetch::Lock`) it settles what a stopped fetch left,
 //! re-reads the record as saved, fetches (`fetch::bring`, which re-reads it again before each ref
 //! it changes), and publishes what came of it in one file per record (`Published`), only if its
-//! `g` is above the one published: an older import never replaces a newer one (design.md's S5).
+//! `g` is above the one published: an older import never replaces a newer one (spec S5).
 //! While it runs, a file says so (`Importing`); one left by a process that's gone was cut short.
 #![cfg_attr(
     not(test),
@@ -114,8 +114,8 @@ pub fn interrupted(i: &Importing) -> bool {
     process_start(i.pid) != Some(i.started)
 }
 
-/// Publishes `outcome` for `g`, if `g` is above the generation published: None if it isn't, else what was published.
-/// The caller holds the record's lock.
+/// Publishes `outcome` for `g`, if `g` is above the generation published: None if it isn't, else
+/// what was published. The caller holds the record's lock.
 fn publish(
     state: &Path,
     id: &str,
@@ -177,6 +177,8 @@ pub fn run(host: &Host, given: &Record, g: u64, why: Why, limit: Duration) -> Ra
     if let Err(e) = &outcome
         && e.starts_with(GONE)
     {
+        // Under the lock, so no running import's: its own, or one cut short of the record gone.
+        let _ = std::fs::remove_file(importing_path(&host.state, id));
         return Ran::NotRun(e.clone());
     }
     let ran = match publish(&host.state, id, g, &outcome) {

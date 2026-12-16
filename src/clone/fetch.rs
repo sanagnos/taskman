@@ -527,8 +527,9 @@ fn quote_c(path: &Path) -> std::ffi::OsString {
 /// Holds git on the user's repository, and what it runs, to `MAX_MEMORY`, and with `most` to
 /// writing no file bigger than that many bytes (a fetch's pack): past either, it's ended. git
 /// reads objects a clone chose, a tree of tens of millions of entries say, so each git that does
-/// runs so. Each limit is the stricter of taskman's and the one taskman was given: a process may
-/// lower its hard limit but never raise it, so taskman's alone would fail under a lower one.
+/// runs so. Each limit, soft and hard, is the stricter of taskman's and the one taskman was given:
+/// a process may lower its hard limit but never raise it, so taskman's alone would fail under a
+/// lower one, and a soft limit set lower than taskman's is kept.
 fn limited(cmd: &mut std::process::Command, most: Option<u64>) {
     use std::os::unix::process::CommandExt;
     let size = most.map(|m| (libc::RLIMIT_FSIZE, stricter(libc::RLIMIT_FSIZE, m.max(1))));
@@ -544,8 +545,7 @@ fn limited(cmd: &mut std::process::Command, most: Option<u64>) {
             if file_limited && libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR {
                 return Err(std::io::Error::last_os_error());
             }
-            for (what, to) in size.into_iter().chain([memory]) {
-                let lim = libc::rlimit { rlim_cur: to, rlim_max: to };
+            for (what, lim) in size.into_iter().chain([memory]) {
                 if libc::setrlimit(what, &lim) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -555,15 +555,15 @@ fn limited(cmd: &mut std::process::Command, most: Option<u64>) {
     }
 }
 
-/// The smaller of `to` and this process's hard limit on `what`, which its children inherit;
-/// `to` when it can't be read.
-fn stricter(what: Resource, to: u64) -> u64 {
-    let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+/// The limit on `what` at `to`, its soft and hard limits each no higher than this process's,
+/// which its children inherit; `to` for both when they can't be read.
+fn stricter(what: Resource, to: u64) -> libc::rlimit {
+    let mut now = libc::rlimit { rlim_cur: to, rlim_max: to };
     // SAFETY: getrlimit writes only the struct it's given.
     if unsafe { libc::getrlimit(what, &mut now) } != 0 {
-        return to;
+        return libc::rlimit { rlim_cur: to, rlim_max: to };
     }
-    to.min(now.rlim_max)
+    libc::rlimit { rlim_cur: to.min(now.rlim_cur), rlim_max: to.min(now.rlim_max) }
 }
 
 /// What setrlimit and getrlimit take for a resource: an enum on glibc, an int elsewhere.
@@ -669,10 +669,11 @@ const LAZY_OFF_WARNING: &str = "lazy fetching disabled";
 /// refused. Judged by what it does, not its version: one that honours the variable says only that
 /// the object is missing (and may warn that lazy fetching is off); one that doesn't tries the
 /// remote, which fails. A definite answer is kept for that git, as it's found (its path, size and
-/// time), in memory and in the state folder, as each turn's end's hook is a process of its own.
+/// time), in the state folder and in memory, by that folder too: a process with another state
+/// folder (a test's) has the answer written in its own.
 fn probe_lazy_fetch(host: &Host, id: &str, until: Instant) -> Lazy {
     use std::sync::Mutex;
-    static SEEN: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    static SEEN: Mutex<Vec<(PathBuf, String, bool)>> = Mutex::new(Vec::new());
     let git = &host.programs.git;
     let key = std::fs::metadata(git).ok().map(|m| {
         use std::os::unix::fs::MetadataExt;
@@ -680,7 +681,8 @@ fn probe_lazy_fetch(host: &Host, id: &str, until: Instant) -> Lazy {
     });
     let saved = host.state.join("clones").join("lazy-fetch-probe");
     if let Some(key) = &key {
-        let known = SEEN.lock().ok().and_then(|s| s.iter().find(|(k, _)| k == key).map(|e| e.1));
+        let mine = |(state, k, _): &&(PathBuf, String, bool)| *state == host.state && k == key;
+        let known = SEEN.lock().ok().and_then(|s| s.iter().find(mine).map(|e| e.2));
         let known = known.or_else(|| {
             let text = std::fs::read_to_string(&saved).ok()?;
             text.lines().find_map(|l| match l.split_once('\t') {
@@ -705,7 +707,7 @@ fn probe_lazy_fetch(host: &Host, id: &str, until: Instant) -> Lazy {
     };
     if let Some(key) = key {
         if let Ok(mut s) = SEEN.lock() {
-            s.push((key.clone(), yes));
+            s.push((host.state.clone(), key.clone(), yes));
         }
         // One line per git, the last found first; a damaged file is only asked again.
         let old = std::fs::read_to_string(&saved).unwrap_or_default();
@@ -1384,8 +1386,9 @@ pub(crate) mod tests {
         assert_eq!(counter(&host, &r) - counted, brought);
     }
 
-    /// Under hard limits lower than taskman's own, inherited, a fetch still works: each limit set
-    /// is the stricter of the two. Run again as a child of this test, its hard limits lowered.
+    /// Under limits lower than taskman's own, inherited, a fetch still works: each limit set, soft
+    /// and hard, is the stricter of the two, so a lower soft limit isn't raised either. Run again
+    /// as a child of this test, its limits lowered.
     #[test]
     fn a_fetch_works_under_a_lower_inherited_limit() {
         const CHILD: &str = "TASKMAN_TEST_LOWER_LIMITS";
@@ -1397,6 +1400,8 @@ pub(crate) mod tests {
             };
             let commit = commit_in(&host, &r.path, "small");
             assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, commit);
+            let set = stricter(libc::RLIMIT_FSIZE, 1 << 30);
+            assert_eq!((set.rlim_cur, set.rlim_max), (900 << 10, 1800 << 10));
             println!("fetched under the lower limits");
             return;
         }
@@ -1406,11 +1411,17 @@ pub(crate) mod tests {
         // SAFETY: setrlimit is a bare system call, safe between fork and exec.
         unsafe {
             cmd.pre_exec(|| {
+                // A coverage run's profile, written at exit, may pass the lowered size: it
+                // fails, rather than end the child.
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
                 for (what, to) in [(libc::RLIMIT_AS, 3 << 30), (libc::RLIMIT_FSIZE, 900 << 10)] {
                     let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
                     libc::getrlimit(what, &mut lim);
-                    let to = lim.rlim_max.min(to);
-                    if libc::setrlimit(what, &libc::rlimit { rlim_cur: to, rlim_max: to }) != 0 {
+                    // The file size's soft limit below its hard one.
+                    let hard =
+                        lim.rlim_max.min(if what == libc::RLIMIT_FSIZE { 2 * to } else { to });
+                    let to = libc::rlimit { rlim_cur: hard.min(to), rlim_max: hard };
+                    if libc::setrlimit(what, &to) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
@@ -1533,16 +1544,21 @@ pub(crate) mod tests {
         let Some(host) = jail::require() else { return };
         let id = "0123456789abcdef";
         let held = Lock::try_take(&host, id).unwrap();
-        // One pipe says the child is forked, the other lets it go on.
+        // One pipe says the child is forked, the other lets it go on. Closed on exec, so no other
+        // thread's child takes them.
         let (mut forked, mut go) = ([0; 2], [0; 2]);
-        // SAFETY: pipe fills the two-int arrays it's given.
+        // SAFETY: pipe2 fills the two-int arrays it's given.
         assert!(unsafe {
-            libc::pipe(forked.as_mut_ptr()) == 0 && libc::pipe(go.as_mut_ptr()) == 0
+            libc::pipe2(forked.as_mut_ptr(), libc::O_CLOEXEC) == 0
+                && libc::pipe2(go.as_mut_ptr(), libc::O_CLOEXEC) == 0
         });
         let mut cmd = std::process::Command::new("true");
-        // SAFETY: write and read are bare system calls, safe between fork and exec.
+        // SAFETY: close, write and read are bare system calls, safe between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
+                // Only the test's own `go`, so a test that dies ends the wait.
+                libc::close(go[1]);
+                libc::close(forked[0]);
                 let mut b = 0u8;
                 libc::write(forked[1], (&raw const b).cast(), 1);
                 libc::read(go[0], (&raw mut b).cast(), 1);
@@ -1551,6 +1567,10 @@ pub(crate) mod tests {
         }
         // `spawn` waits for the program to start, which waits for `go`.
         let child = std::thread::spawn(move || cmd.status().unwrap());
+        // Forked within a bound: a fork that fails never says so here.
+        let mut ready = libc::pollfd { fd: forked[0], events: libc::POLLIN, revents: 0 };
+        // SAFETY: polls the one descriptor it's given.
+        assert_eq!(unsafe { libc::poll(&raw mut ready, 1, 30_000) }, 1, "no child forked");
         let mut b = 0u8;
         // SAFETY: reads one byte into `b`.
         assert_eq!(unsafe { libc::read(forked[0], (&raw mut b).cast(), 1) }, 1);
@@ -2106,15 +2126,7 @@ pub(crate) mod tests {
         clear_probes(&host, &clones, &[id.to_string()]);
         assert!(left[1].is_dir() && empty.is_dir(), "removed under a running fetch's lock");
         drop(held);
-        // A child another thread forks holds a copy of the lock's descriptor until it execs, so a
-        // lock can still be taken a moment after it's dropped (under a millisecond, as seen), which
-        // a clear only skips: asked again until it's free.
-        let until = Instant::now() + Duration::from_secs(10);
         clear_probes(&host, &clones, &[id.to_string()]);
-        while (left[1].exists() || empty.exists()) && Instant::now() < until {
-            std::thread::yield_now();
-            clear_probes(&host, &clones, &[id.to_string()]);
-        }
         assert!(left[0].is_dir() && !left[1].exists() && !empty.exists());
         assert!(unmarked.join("sentinel").is_file() && taken.join("sentinel").is_file());
         // As its record goes: its own, and no other record's.
