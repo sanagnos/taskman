@@ -498,12 +498,11 @@ fn settle(
 fn there(path: &Path) -> std::io::Result<bool> {
     let looked = std::fs::symlink_metadata(path);
     #[cfg(test)]
-    let looked = match tests::STAT_FAILS.get() {
-        0 => looked,
-        n => {
-            tests::STAT_FAILS.set(n - 1);
-            Err(std::io::Error::from_raw_os_error(libc::EIO))
-        }
+    let looked = match tests::STAT_FAILS
+        .with_borrow_mut(|f| f.take_if(|end| path.to_string_lossy().ends_with(*end)).is_some())
+    {
+        true => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        false => looked,
     };
     match looked {
         Ok(_) => Ok(true),
@@ -999,8 +998,8 @@ fn count(out: &[u8]) -> Option<u64> {
 }
 
 /// Bytes in the files under `dir`, a folder taskman made, links not followed: in all, and in the
-/// largest. None when there's no `dir`; a folder or file that can't be read is an error, never a
-/// part left out.
+/// largest. Nothing when there's no `dir`; a folder or file that can't be read or looked at is an
+/// error, never a part left out.
 pub(crate) fn size(dir: &Path) -> std::io::Result<(u64, u64)> {
     let (mut total, mut largest) = (0u64, 0u64);
     if !there(dir)? {
@@ -1311,8 +1310,10 @@ pub(crate) mod tests {
         /// that slows them does, without the timing.
         pub(crate) static SLOW_CHECKS: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
-        /// Has this many of this thread's next looks at a file (`there`) fail, as an I/O error.
-        pub(crate) static STAT_FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// Has this thread's next look (`there`) at a path that ends so fail, once, as an I/O
+        /// error: whatever looks came before it.
+        pub(crate) static STAT_FAILS: std::cell::RefCell<Option<&'static str>> =
+            const { std::cell::RefCell::new(None) };
         /// Has a fetch on this thread stop at this step, once, as a kill would: no clean-up but
         /// the locks, which the kernel lets go of.
         pub(crate) static DIE_AT: std::cell::Cell<Option<Step>> =
@@ -1471,9 +1472,10 @@ pub(crate) mod tests {
         assert!(ended.is_err() && DIE_AT.get().is_none(), "not stopped part-way");
         assert!(size(&objects).unwrap().0 > before, "nothing moved in");
         let reserved = counter_files(&host, &r.id).1;
-        STAT_FAILS.set(1);
+        // The reservation names the pack first, which the move put in.
+        STAT_FAILS.set(Some(".pack"));
         let e = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap_err();
-        assert_eq!(STAT_FAILS.get(), 0, "never looked");
+        assert!(STAT_FAILS.with_borrow(|f| f.is_none()), "never looked");
         assert!(e.contains("couldn't look at"), "{e}");
         assert!(reserved.exists(), "settled on what it couldn't see");
         assert_eq!(counter(&host, &r), counted);
@@ -1487,11 +1489,6 @@ pub(crate) mod tests {
     #[test]
     fn a_walk_that_cant_be_finished_is_an_error() {
         use std::os::unix::fs::PermissionsExt;
-        // SAFETY: geteuid only returns this process's effective user id.
-        if unsafe { libc::geteuid() } == 0 {
-            assert!(std::env::var_os("CI").is_none(), "root reads any folder");
-            return;
-        }
         let dir = crate::store::scratch::dir().join("incoming");
         std::fs::create_dir_all(dir.join("pack")).unwrap();
         std::fs::write(dir.join("pack/a.pack"), b"x").unwrap();
@@ -1503,11 +1500,46 @@ pub(crate) mod tests {
         assert_eq!(listed, [Path::new("pack/a.pack"), Path::new("ab/cdef")]);
         assert_eq!(size(&dir.join("none")).unwrap(), (0, 0));
         assert_eq!(moves(&dir.join("none")).ok(), None);
+        // A folder that can't be looked at is no folder missing.
+        STAT_FAILS.set(Some("/incoming"));
+        let sized = size(&dir);
+        assert!(STAT_FAILS.with_borrow(|f| f.is_none()) && sized.is_err(), "{sized:?}");
+        // SAFETY: geteuid only returns this process's effective user id.
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(std::env::var_os("CI").is_none(), "root reads any folder");
+            return;
+        }
         let mode = |m| std::fs::set_permissions(dir.join("ab"), PermissionsExt::from_mode(m));
         mode(0).unwrap();
         let (sized, moved) = (size(&dir), moves(&dir));
+        // Its names can be read, but not what they are.
+        mode(0o400).unwrap();
+        let unsearchable = size(&dir);
         mode(0o700).unwrap();
         assert!(sized.is_err() && moved.is_err(), "{sized:?} {moved:?}");
+        assert!(unsearchable.is_err(), "{unsearchable:?}");
+    }
+
+    /// A file the repository may have that can't be looked at stops the fetch before its bytes
+    /// are reserved, never taken for one there, whose bytes would go uncounted: the next fetch
+    /// counts them once.
+    #[test]
+    fn a_file_that_cant_be_looked_at_isnt_taken_for_one_there() {
+        let Some((host, repo, r, _)) = ready("stat-fails-reserve") else { return };
+        let objects = crate::git::project_folders(&repo).unwrap().common.join("objects");
+        noise(&host, &r, "first");
+        fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
+        let (before, counted) = (size(&objects).unwrap().0, counter(&host, &r));
+        let work = noise(&host, &r, "second");
+        // The pack's index, which only the reservation looks for among the objects.
+        STAT_FAILS.set(Some(".idx"));
+        let e = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap_err();
+        assert!(STAT_FAILS.with_borrow(|f| f.is_none()), "never looked");
+        assert!(e.contains("couldn't see what the repository has"), "{e}");
+        assert!(!counter_files(&host, &r.id).1.exists(), "reserved");
+        assert_eq!((size(&objects).unwrap().0, counter(&host, &r)), (before, counted));
+        assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().commit, work);
+        assert_eq!(counter(&host, &r) - counted, size(&objects).unwrap().0 - before);
     }
 
     /// Objects moved in, and the fetch stopped before it counted them: the user's git repacks them
