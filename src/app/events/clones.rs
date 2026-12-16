@@ -177,8 +177,8 @@ fn a_sandboxed_ticket_works_in_a_clone_of_its_own() {
     assert!(said.contains("ENG-5 works in its sandboxed clone"), "{said}");
 }
 
-/// A folder-only project open beside it (an agent's notes, no git in it) doesn't keep a clone
-/// from being made elsewhere: only its own folder is kept apart.
+/// A folder-only project open beside it (an agent's notes, no git in it, though it has a `refs/`
+/// folder) doesn't keep a clone from being made elsewhere: only its own folder is kept apart.
 #[test]
 fn a_clone_is_made_with_a_folder_only_project_open() {
     if no_jail() {
@@ -187,6 +187,7 @@ fn a_clone_is_made_with_a_folder_only_project_open() {
     let mut app = offline(Saved::default());
     let notes = store::scratch::dir().join("notes");
     std::fs::create_dir_all(notes.join("drafts")).unwrap();
+    std::fs::create_dir_all(notes.join("refs")).unwrap();
     let plain = serde_json::json!({ "name": "notes", "repo": notes });
     app.projects.push(serde_json::from_value(plain).unwrap());
     let (p, _) = web(&mut app, "web");
