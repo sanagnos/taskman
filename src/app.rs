@@ -47,6 +47,7 @@ mod find;
 mod fork;
 mod forms;
 pub(crate) mod help;
+pub mod hold;
 mod inbox;
 mod input;
 mod launch;

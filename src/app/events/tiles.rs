@@ -25,11 +25,11 @@ fn cursor_to(app: &mut App, i: usize) {
     panic!("the cursor never reached card {i}: at {:?}", app.tile_card());
 }
 
-/// The session just opened is past its arming (`App::tiles_arming`): drawn, and quiet long
+/// The session just opened is past its hold (`App::tiles_holds_key`): drawn, and quiet long
 /// enough, so keys go to it.
 fn armed(app: &mut App) {
     draw(app, 160, 40);
-    app.tiles.arming = Some(std::time::Instant::now());
+    app.tiles.hold.end_at(std::time::Instant::now());
 }
 
 /// The middle of the tile or card drawn for `hit`.
@@ -506,7 +506,7 @@ fn a_session_hidden_by_the_tiles_is_not_in_view() {
 /// Keys typed ahead at the tiles don't reach the session they open: Enter, Enter, Enter on the
 /// one that needs you would answer its prompt unseen. Each one held starts the quiet period
 /// again, so repeat can't outlast it; once the session's been drawn and no key has come for
-/// `TYPED_AHEAD_QUIET`, keys and pastes go to it. The prefix's commands work meanwhile.
+/// `PICK_ARMS`, keys and pastes go to it. The prefix's commands work meanwhile.
 #[test]
 fn keys_typed_ahead_wait_for_the_session_to_show() {
     let mut app = tiled();
@@ -520,16 +520,17 @@ fn keys_typed_ahead_wait_for_the_session_to_show() {
     assert!(toast(&app).is_some_and(|t| t.contains("held a moment")), "{:?}", toast(&app));
     // Drawn, but keys keep coming: each starts the quiet period again.
     draw(&mut app, 160, 40);
-    let before = app.tiles.arming;
+    app.tiles.hold.end_at(std::time::Instant::now() + std::time::Duration::from_millis(10));
     app.on_key(key(KeyCode::Char('y')));
     assert_eq!(sent(&to_session), "");
-    assert!(app.tiles.arming > before, "a key held didn't start the quiet period again");
+    let restarted = app.tiles.hold.ends_in().unwrap() > std::time::Duration::from_millis(400);
+    assert!(restarted, "a key held didn't start the quiet period again");
     // The prefix's commands don't wait.
     prefix(&mut app, KeyCode::Esc);
     assert_eq!(app.zoom(), Some(Zoom::Project));
     app.on_key(key(KeyCode::Enter));
     // Quiet long enough, but not drawn since: still waiting.
-    app.tiles.arming = Some(std::time::Instant::now());
+    app.tiles.hold.end_at(std::time::Instant::now());
     app.on_key(key(KeyCode::Char('y')));
     assert_eq!(sent(&to_session), "");
     armed(&mut app);
@@ -585,4 +586,23 @@ fn output_hidden_by_the_tiles_calls_for_no_frame() {
     app.on_key(key(KeyCode::Enter));
     app.on_key(key(KeyCode::Enter));
     assert!(app.selected_fresh());
+}
+
+/// The needs-you view is in the sidebar layout: on the tiles `ctrl+a W` says so and changes
+/// nothing; `ctrl+a L` from the view leaves it for the tiles, which then show nothing of it.
+#[test]
+fn the_needs_you_view_stays_in_the_sidebar_layout() {
+    let mut app = tiled();
+    prefix(&mut app, KeyCode::Char('W'));
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(app.zoom(), Some(Zoom::All));
+    assert!(toast(&app).is_some_and(|t| t.contains("in the sidebar layout")), "{:?}", toast(&app));
+    assert_eq!(app.in_view(), None, "on the tiles no session is on screen");
+
+    let mut app = acme_app();
+    prefix(&mut app, KeyCode::Char('W'));
+    assert!(matches!(app.mode, Mode::Answer(_)));
+    prefix(&mut app, KeyCode::Char('L'));
+    assert!(matches!(app.mode, Mode::Normal), "the view stayed open over the tiles");
+    assert_eq!((app.zoom(), app.in_view()), (Some(Zoom::All), None));
 }

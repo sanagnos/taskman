@@ -389,8 +389,7 @@ impl App {
         if self.scroll_key(&key) {
             return;
         }
-        if self.tiles_arming() {
-            self.typed_ahead();
+        if self.tiles_holds_key() {
             return;
         }
         // Enter where it starts a session that's down or brings one back asks for it (`ask_for`)
@@ -517,6 +516,13 @@ impl App {
         match key.code {
             KeyCode::Char('{' | '}' | 'z' | 'Z' | 'b') => {
                 self.warn(format!("That's for the sidebar, which Tiles hides: {p} L shows it"));
+                true
+            }
+            // The needs-you view lists the sessions in the sidebar's place.
+            KeyCode::Char('W') => {
+                self.warn(format!(
+                    "The needs-you filter is in the sidebar layout; {p} {p} goes to the next one"
+                ));
                 true
             }
             KeyCode::Char(
@@ -798,7 +804,9 @@ impl App {
 
     pub fn on_paste(&mut self, text: &str) {
         let hidden = self.session_hidden();
-        let arming = self.tiles_arming();
+        // Asked only for a paste that would go to the session.
+        let held =
+            matches!(self.mode, Mode::Normal) && !hidden && !self.prefix && self.tiles_holds_key();
         match &mut self.mode {
             Mode::Form(form) if matches!(form.kind, FormKind::Ticket) => {
                 self.paste_into_add_form(text);
@@ -808,7 +816,7 @@ impl App {
             // No session is shown on the tiles to take it.
             Mode::Normal if hidden => {}
             // Pasted at the tiles, before the session opened.
-            Mode::Normal if arming && !self.prefix => self.typed_ahead(),
+            Mode::Normal if held => {}
             Mode::Normal if !self.prefix => {
                 // Like a key, a paste ends the selection.
                 self.selection = None;

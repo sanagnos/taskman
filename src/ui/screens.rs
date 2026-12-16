@@ -705,7 +705,7 @@ fn help() {
 fn help_on_a_wide_screen() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 120, 64);
+    let screen = draw(&mut app, 120, 65);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -1680,7 +1680,7 @@ fn answering(w: u16, h: u16, armed: bool) -> crate::app::App {
     app.on_key(ctrl('a'));
     app.on_key(key(KeyCode::Down));
     if armed && let Mode::Answer(q) = &mut app.mode {
-        q.arming = None;
+        q.arming.release();
     }
     app
 }

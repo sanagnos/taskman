@@ -7,18 +7,14 @@
 //! session and marks nothing seen. A session is in front of the user only at the session level
 //! (`App::shown`), so one that finishes while the user looks at the tiles stays news.
 
+use super::answer::PICK_ARMS;
+use super::hold::KeyHold;
 use super::{AgentState, App, Hit, TicketView};
 use crate::keys;
 use crate::store::Layout;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Position, Rect};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
-
-/// How long a session opened from the tiles must go without a key or paste before it takes them,
-/// once a frame has shown it (`App::tiles_arming`): each one held restarts it, so key repeat, or
-/// typing that started at the tiles, can't outlast it.
-pub const TYPED_AHEAD_QUIET: Duration = Duration::from_millis(400);
 
 /// How far in the Tiles layout is zoomed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -56,10 +52,11 @@ pub struct Tiles {
     pinned: Option<(PathBuf, Option<(PathBuf, String)>)>,
     /// The tile or card the last click pointed at: a second click on it opens it.
     pointed: Option<Hit>,
-    /// Until when a session opened from the tiles holds keys and pastes back, and whether a frame
-    /// has shown it since: they go to it once both are past (`App::tiles_arming`).
-    pub arming: Option<Instant>,
-    pub arming_drawn: bool,
+    /// The keys and pastes a session opened from the tiles holds back, and whether a frame has
+    /// shown it since: they go to it once it's been drawn and the keyboard quiet
+    /// (`App::tiles_holds_key`).
+    pub hold: KeyHold,
+    pub hold_drawn: bool,
     /// The tiles and cards drawn, where they're drawn, for clicks.
     pub hits: Vec<(Rect, Hit)>,
     /// The breadcrumb's levels drawn above a project or a session, for clicks.
@@ -190,23 +187,26 @@ impl App {
         Some(zoom)
     }
 
-    /// A session just opened from the tiles, not yet drawn, or not yet quiet for
-    /// `TYPED_AHEAD_QUIET`: what's typed meanwhile was typed ahead, at the tiles (an Enter above
-    /// all, which would answer the prompt of the session that needs you), and isn't sent to it.
-    pub(super) fn tiles_arming(&self) -> bool {
-        let until = self.tiles.arming;
-        self.zoom() == Some(Zoom::Session)
-            && until.is_some_and(|t| !self.tiles.arming_drawn || Instant::now() < t)
-    }
-
-    /// A key or paste held back by `tiles_arming`: dropped, the quiet period started again, and
-    /// the footer says why, once.
-    pub(super) fn typed_ahead(&mut self) {
+    /// Whether a key or paste for the session just opened from the tiles is dropped: until a
+    /// frame has shown it and the keyboard has been quiet for `PICK_ARMS`, as for one picked in
+    /// the needs-you view, what's typed was typed ahead, at the tiles (an Enter above all, which
+    /// would answer the prompt of the session that needs you). Each one dropped starts the wait
+    /// again (`KeyHold`), and the footer says why, once.
+    pub(super) fn tiles_holds_key(&mut self) -> bool {
+        if self.zoom() != Some(Zoom::Session) {
+            return false;
+        }
+        if self.tiles.hold_drawn {
+            self.tiles.hold.settle();
+        }
+        if !self.tiles.hold.hold_key() {
+            return false;
+        }
         const HELD: &str = "Keys held a moment: the session just opened";
-        self.tiles.arming = Some(Instant::now() + TYPED_AHEAD_QUIET);
         if self.toast.as_ref().is_none_or(|t| t.msg != HELD) {
             self.warn(HELD);
         }
+        true
     }
 
     /// The view changed level or project: what was drawn for clicks is another view's, and a
@@ -363,8 +363,8 @@ impl App {
             return;
         }
         if self.session_hidden() {
-            self.tiles.arming = Some(Instant::now() + TYPED_AHEAD_QUIET);
-            self.tiles.arming_drawn = false;
+            self.tiles.hold = KeyHold::from_now(PICK_ARMS);
+            self.tiles.hold_drawn = false;
         }
         self.tiles.zoom = Zoom::Session;
         self.view_changed();

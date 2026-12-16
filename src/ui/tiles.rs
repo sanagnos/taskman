@@ -408,8 +408,8 @@ fn draw_card(f: &mut Frame, app: &App, i: usize, r: Rect, cursor: bool) {
 /// level a click away. Returns the header's room after it.
 pub(super) fn draw_crumbs(f: &mut Frame, app: &mut App, area: Rect) -> Rect {
     // The session opened is on screen: keys typed from here on are meant for it, once none has
-    // come for a moment (`App::tiles_arming`).
-    app.tiles.arming_drawn = true;
+    // come for a moment (`App::tiles_holds_key`).
+    app.tiles.hold_drawn = true;
     app.tiles.crumbs.clear();
     app.tiles.hits.clear();
     // The session's own header comes first where there's no room for both.

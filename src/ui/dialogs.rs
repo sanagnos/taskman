@@ -1836,10 +1836,9 @@ fn draw_help(f: &mut Frame, app: &mut App) {
             &[
                 (
                     ",",
-                    "settings: prefix, layout, updates, sessions, theme, notifications, projects, \
-                     accounts",
+                    "settings: prefix, updates, sessions, theme, notifications, projects, accounts",
                 ),
-                ("L", "layout: the sidebar, or tiles to zoom into"),
+                ("L", "layout: sidebar or tiles (Settings › General)"),
                 ("~", "notices: what the footer showed, newest first"),
                 ("q", quit),
                 ("a", &send),

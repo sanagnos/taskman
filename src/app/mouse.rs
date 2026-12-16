@@ -432,7 +432,7 @@ impl App {
         match ev.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 if self.areas.claude.contains(pos) {
-                    let held = matches!(&self.mode, Mode::Answer(q) if q.arming.is_some());
+                    let held = matches!(&self.mode, Mode::Answer(q) if q.arming.held());
                     let shown = self.answer_shown();
                     let session = shown.and_then(|i| self.tickets[i].session.as_ref());
                     match shown {

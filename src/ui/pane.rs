@@ -744,7 +744,7 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         // Where the keys go, first: they reach a session only once it's armed.
         let first = match app.viewed() {
             None => None,
-            Some(_) if q.arming.is_some() => Some(("keys", "held a moment")),
+            Some(_) if q.arming.held() => Some(("keys", "held a moment")),
             Some(_) if app.answer_takes_keys() => {
                 let name = app.in_view().map(|i| app.answer_name(i)).unwrap_or_default();
                 to_shown = format!("go to {}", untrusted::line(&name));
