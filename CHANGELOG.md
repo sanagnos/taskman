@@ -2,6 +2,10 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.59 - 2026-12-16
+
+- On a busy machine, a session's turn is less likely to be missing from its log: the hook that writes it keeps its git calls within a deadline from its own start, however slow it was to start: 1.5 s of the 3 s Codex gives a hook, 2.5 s of Claude Code's 5 s.
+
 ## 0.1.58 - 2026-12-16
 
 - A second layout, Tiles: every project as a tile with what needs you, then a project's agents and tickets as cards, then one session at the full width. Pick it in Settings → General → Layout, or switch either way with `ctrl+a L`; Enter zooms in, Esc (`ctrl+a Esc` in a session) zooms out. The sidebar stays the default.

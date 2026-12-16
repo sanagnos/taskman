@@ -1,1 +1,0 @@
-- On a busy machine, a session's turn is less likely to be missing from its log: the hook that writes it keeps its git calls within a deadline from its own start, however slow it was to start: 1.5 s of the 3 s Codex gives a hook, 2.5 s of Claude Code's 5 s.
