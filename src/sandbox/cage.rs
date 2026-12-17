@@ -710,12 +710,10 @@ fn environment(i: &CageInputs) -> Result<Vec<(OsString, OsString)>, String> {
         ("GOCACHE".into(), cache.join("go").into()),
         ("PIP_CACHE_DIR".into(), cache.join("pip").into()),
         ("DISABLE_AUTOUPDATER".into(), "1".into()),
-        ("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()),
-        // No IDE: its extension's server is on the host, its token in a lock file in `ide/`,
-        // and its tools run code there. Over `autoConnectIde`, which the seeded file sets too.
-        ("CLAUDE_CODE_AUTO_CONNECT_IDE".into(), "false".into()),
-        ("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL".into(), "1".into()),
     ];
+    // claude.ai's MCP servers and the IDE off, and the rest of the pinned variables, from the
+    // table `--settings` gets them from too.
+    env.extend(super::settings::ENV_PINNED.iter().map(|(k, v)| ((*k).into(), (*v).into())));
     // git's configuration that runs a program on a read-only command, pinned for every git in
     // the cage: the CLI's own and the user's hooks' run outside Claude Code's sandbox, and read the
     // clone's git configuration, which the session writes. A settings file whose `env` would put

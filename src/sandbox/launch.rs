@@ -98,7 +98,12 @@ fn kept_from_tools(p: &Policy) -> (Vec<PathBuf>, Vec<PathBuf>) {
 /// that bypasses them; and every plugin the user's settings name turned off.
 pub fn apply(settings: &mut Value, p: &Policy) -> Result<(), String> {
     for (path, value) in PINNED {
-        set(settings, path, json!(value));
+        set(settings, path, value.json());
+    }
+    // Over any of the user's settings' `env` that sets one otherwise; the environment's alone
+    // loses to those.
+    for (name, value) in super::settings::ENV_PINNED {
+        set(settings, &["env", name], json!(value));
     }
     let (folders, files) = kept_from_tools(p);
     let hidden = paths(folders.iter().chain(&files))?;
@@ -112,17 +117,12 @@ pub fn apply(settings: &mut Value, p: &Policy) -> Result<(), String> {
     let deny: Vec<String> =
         (folders.chain(files)).flat_map(|r| [format!("Read({r})"), format!("Edit({r})")]).collect();
     set(settings, &["permissions", "deny"], json!(deny));
-    set(settings, &["permissions", "disableBypassPermissionsMode"], json!("disable"));
     let off: serde_json::Map<String, Value> =
         p.plugins.iter().map(|name| (name.clone(), json!(false))).collect();
     set(settings, &["enabledPlugins"], Value::Object(off));
     let held: Vec<Value> =
         p.held.iter().map(|name| json!({ "name": name, "mode": "deny" })).collect();
     set(settings, &["sandbox", "credentials", "envVars"], json!(held));
-    // Over any settings' `env` that sets it otherwise; the environment's alone loses to those.
-    set(settings, &["env", NO_GIT_STATUS.0], json!(NO_GIT_STATUS.1));
-    // Edits in its clone go through; what would ask is refused (`PINNED`), and it carries on.
-    set(settings, &["permissions", "defaultMode"], json!("acceptEdits"));
     Ok(())
 }
 
@@ -225,7 +225,10 @@ pub(crate) mod tests {
         apply(&mut settings, &policy()).unwrap();
         for (path, value) in PINNED {
             let at = path.iter().fold(&settings, |v, k| &v[*k]);
-            assert_eq!(at, &json!(value), "{}", path.join("."));
+            assert_eq!(at, &value.json(), "{}", path.join("."));
+        }
+        for (name, value) in crate::sandbox::settings::ENV_PINNED {
+            assert_eq!(settings["env"][name], json!(value), "env.{name}");
         }
     }
 

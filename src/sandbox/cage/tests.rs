@@ -549,6 +549,7 @@ fn the_cages_environment_is_the_allow_list() {
         ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
         ("CLAUDE_CODE_AUTO_CONNECT_IDE", "false"),
         ("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1"),
+        ("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1"),
         ("HTTPS_PROXY", "http://proxy.example.com:3128"),
         ("NO_PROXY", "localhost"),
     ]
@@ -1250,6 +1251,7 @@ fn the_cage_holds_only_what_it_permits() {
         "ENABLE_CLAUDEAI_MCP_SERVERS",
         "CLAUDE_CODE_AUTO_CONNECT_IDE",
         "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL",
+        "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
     ]
     .into();
     let pins = pins();

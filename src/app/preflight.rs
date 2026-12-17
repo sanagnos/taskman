@@ -54,17 +54,18 @@ pub(in crate::app) type Preflighter = dyn Fn(&Snapshot) -> Result<Policy, String
 pub(in crate::app) type AtLaunch = dyn Fn(&Record, &Policy) -> Result<(), String> + Send + Sync;
 
 /// What a run judged that the TUI can change while it runs, which must still be so when it
-/// answers, or it runs again: every clone's folder (the write list) and the accounts' variables
-/// it holds.
+/// answers, or it runs again: every clone's folder (the write list), the other checkouts and
+/// worktrees no mount may show, and the accounts' variables it holds.
 #[derive(Debug, PartialEq)]
 pub(in crate::app) struct Basis {
     clones: Vec<PathBuf>,
+    others: Vec<PathBuf>,
     accounts: Vec<String>,
 }
 
 impl Basis {
     fn of(s: &Snapshot) -> Basis {
-        Basis { clones: s.clones.clone(), accounts: s.accounts.clone() }
+        Basis { clones: s.clones.clone(), others: s.others.clone(), accounts: s.accounts.clone() }
     }
 }
 
@@ -123,12 +124,7 @@ impl App {
             clones.extend([r.path.clone(), r.real.clone()]);
         }
         clones.dedup();
-        // Its project's other tickets' worktrees; clones are among `clones`, the checkout apart.
-        let others = (self.tickets.iter())
-            .filter(|o| o.t.repo == t.repo && o.t.cwd != t.repo && !o.t.is(&t.repo, &t.key))
-            .filter(|o| o.t.clone_id.is_none())
-            .map(|o| o.t.cwd.clone())
-            .collect();
+        let others = self.not_shown(i);
         // Every account's, whatever its project: the TUI's environment holds them all, and the
         // session inherits it.
         let accounts: Vec<String> = (self.config.accounts.iter())
@@ -171,6 +167,10 @@ impl App {
             record: record.cloned(),
             clones,
             others,
+            projects: (self.projects.iter())
+                .filter(|o| o.repo != project.repo)
+                .map(|o| (o.name.clone(), o.repo.clone()))
+                .collect(),
             readable: project.sandbox_readable.clone(),
             hosts: project.sandbox_hosts.clone(),
             links: (project.sandbox_links.iter())
@@ -185,6 +185,35 @@ impl App {
             own,
             exe: std::env::current_exe().map_err(|e| format!("taskman can't find itself: {e}"))?,
         })
+    }
+
+    /// The folders other than its clone that ticket `i`'s session is never shown, by a toolchain
+    /// folder or "Also readable": every project's checkout, its own included, and every ticket's
+    /// worktree, whatever its project, made or being made (where it's made, or will be).
+    /// Clones are among the snapshot's `clones`. Sorted, so a change is told from the order.
+    fn not_shown(&self, i: usize) -> Vec<PathBuf> {
+        let own = &self.tickets[i].t;
+        let mut out: Vec<PathBuf> = self.projects.iter().map(|p| p.repo.clone()).collect();
+        for tv in &self.tickets {
+            let t = &tv.t;
+            if t.is(&own.repo, &own.key) || t.clone_id.is_some() {
+                continue;
+            }
+            if t.cwd != t.repo {
+                out.push(t.cwd.clone());
+            }
+            let Some(pending) = &t.pending_worktree else { continue };
+            out.extend(pending.making.iter().chain(&pending.folder).cloned());
+            if pending.folder.is_none()
+                && let Some(p) = self.project_of(t)
+            {
+                let format = self.projects[p].worktrees.folder_format();
+                out.push(crate::worktree::folder_path(format, &t.repo, &t.key));
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Applies a preflight's reply: the session starts from its policy, the claim kept, or its
@@ -286,9 +315,9 @@ mod tests {
     use crate::app::test_support::acme_app;
     use std::os::unix::ffi::OsStrExt;
 
-    /// What a sandboxed ticket's preflight is told to hide: its project's other tickets'
-    /// worktrees, but not its own, a clone's ticket's (its clone is among the clones), the
-    /// checkout or another project's; and every login's file of the CLI's.
+    /// What a sandboxed ticket's preflight is told to hide: every project's checkout and the
+    /// other tickets' worktrees, but not its own or a clone's ticket's (its clone is among the
+    /// clones); and every login's file of the CLI's.
     #[test]
     fn a_snapshot_names_the_other_worktrees_and_every_login_file() {
         let mut app = acme_app();
@@ -299,13 +328,89 @@ mod tests {
         assert!(!s.others.is_empty());
         assert!(!s.others.contains(&app.tickets[i].t.cwd), "its own");
         assert!(!s.others.contains(&app.tickets[j].t.cwd), "a clone's ticket's");
-        for o in &s.others {
-            assert!(o.starts_with("/src") && o.to_string_lossy().starts_with("/src/acme-ENG-"));
+        assert!(s.others.iter().all(|o| o.starts_with("/src")), "{:?}", s.others);
+        for checkout in ["/src/acme", "/src/notes"] {
+            assert!(s.others.contains(&PathBuf::from(checkout)), "{checkout}");
         }
         for login in ["custom", "staging", "local"] {
             let name = format!(".claude-{login}-oauth.json");
             assert!(s.claude_json.iter().any(|f| f.ends_with(&name)), "{name}");
         }
+    }
+
+    /// `acme_app` with project ops under /opt, whose tickets are ordinary: OPS-1's worktree made
+    /// beside its checkout, OPS-2's being made in a folder of its own, and OPS-3's not begun,
+    /// which goes beside the checkout. Returns the App and sandboxed ENG-52.
+    fn with_ops() -> (App, usize) {
+        let mut app = acme_app();
+        app.projects[0].sandboxed = true;
+        let ops = serde_json::json!({ "name": "ops", "repo": "/opt/ops" });
+        app.projects.push(serde_json::from_value(ops).unwrap());
+        for (key, cwd, folder) in [
+            ("OPS-1", "/opt/ops-OPS-1", None),
+            ("OPS-2", "/opt/ops", Some("/srv/wt/OPS-2")),
+            ("OPS-3", "/opt/ops", None),
+        ] {
+            let t = serde_json::json!({ "key": key, "repo": "/opt/ops", "cwd": cwd });
+            let mut tv = crate::app::TicketView::new(serde_json::from_value(t).unwrap());
+            if cwd == "/opt/ops" {
+                let pending = store::PendingWorktree {
+                    folder: folder.map(PathBuf::from),
+                    ..Default::default()
+                };
+                tv.t.pending_worktree = Some(pending);
+            }
+            app.tickets.push(tv);
+        }
+        let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+        (app, i)
+    }
+
+    /// Another project's checkout and its tickets' worktrees, made or being made, are never
+    /// shown to a sandboxed session (S2): with that project under /opt, the default /opt
+    /// toolchain folder is left out, and an "Also readable" folder in its checkout refuses.
+    #[test]
+    fn another_projects_checkout_and_worktrees_are_never_shown() {
+        let (app, i) = with_ops();
+        let others = app.snapshot(i).unwrap().others;
+        for want in ["/opt/ops", "/opt/ops-OPS-1", "/srv/wt/OPS-2", "/opt/ops-OPS-3"] {
+            assert!(others.contains(&PathBuf::from(want)), "{want}: {others:?}");
+        }
+        assert!(!others.contains(&app.tickets[i].t.cwd), "its own");
+        let p = PathBuf::from;
+        let snapshot = app.snapshot(i).unwrap();
+        assert!(snapshot.projects.contains(&("ops".into(), p("/opt/ops"))));
+        let mut s = crate::sandbox::preflight::tests::snapshot();
+        (s.others, s.projects) = (others, snapshot.projects);
+        let mut look = crate::sandbox::preflight::tests::machine_look();
+        for path in ["/opt", "/opt/ops/docs"] {
+            look.seen.insert(p(path), Some(p(path)));
+        }
+        let policy = crate::sandbox::preflight::judge_machine(&s, &look).unwrap();
+        assert!(!policy.toolchains.contains(&p("/opt")), "{:?}", policy.toolchains);
+        // Named, with what to do.
+        let why = "it holds or is inside project ops's checkout (/opt/ops): move that project \
+                   elsewhere to have it shown, or turn Sandbox off";
+        assert!(policy.left_out.contains(&(p("/opt"), why.into())), "{:?}", policy.left_out);
+        s.readable = vec!["/opt/ops/docs".into()];
+        let refused = crate::sandbox::preflight::judge_machine(&s, &look).unwrap_err();
+        let said = "Also readable: /opt/ops/docs is, holds or is inside project ops's checkout \
+                    (/opt/ops), which a sandboxed session doesn't read: remove it from Also \
+                    readable, or move that project elsewhere";
+        assert_eq!(refused, said);
+    }
+
+    /// A worktree another project starts making while a preflight runs is a change to what it
+    /// judged, so the preflight runs again rather than start on its answer.
+    #[test]
+    fn another_projects_new_worktree_makes_a_preflight_run_again() {
+        let (mut app, i) = with_ops();
+        let before = Basis::of(&app.snapshot(i).unwrap());
+        assert_eq!(Basis::of(&app.snapshot(i).unwrap()), before);
+        let ops3 = app.tickets.iter().position(|tv| tv.t.key == "OPS-3").unwrap();
+        let pending = app.tickets[ops3].t.pending_worktree.as_mut().unwrap();
+        pending.folder = Some("/srv/wt/OPS-3".into());
+        assert_ne!(Basis::of(&app.snapshot(i).unwrap()), before);
     }
 
     /// An agent of a sandboxed project is refused before anything runs, saying what to do.

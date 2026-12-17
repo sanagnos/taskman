@@ -32,44 +32,95 @@ pub const DROP_INS: &str = "managed-settings.d";
 /// device profile holds … Claude Code settings").
 pub const DESKTOP_MANAGED: &str = "/etc/claude-desktop/managed-settings.json";
 
+/// A pinned setting's value (`PINNED`): a text one with the values besides it a managed file may
+/// set, as they only narrow what the session does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pin {
+    Bool(bool),
+    Text(&'static str, &'static [&'static str]),
+}
+
+impl Pin {
+    /// The value taskman sets, as the settings hold it.
+    pub fn json(self) -> Value {
+        match self {
+            Pin::Bool(b) => Value::Bool(b),
+            Pin::Text(t, _) => Value::String(t.into()),
+        }
+    }
+
+    /// Whether a managed file's `value` holds the session in as the pin does.
+    fn holds(self, value: &Value) -> bool {
+        match self {
+            Pin::Bool(b) => value.as_bool() == Some(b),
+            Pin::Text(t, also) => value.as_str().is_some_and(|v| v == t || also.contains(&v)),
+        }
+    }
+}
+
+use Pin::{Bool, Text};
+
 /// Settings taskman gives a sandboxed session (`--settings`) whose value holds it in, each by its
-/// path and value. The user's own settings can't change them, as `--settings` wins over theirs;
-/// managed settings win over `--settings`, so a managed file that sets one otherwise refuses the
-/// start. Every other key under `sandbox` refuses it in either (`SANDBOX_NARROWING`).
-pub const PINNED: [(&[&str], bool); 14] = [
-    (&["sandbox", "enabled"], true),
+/// path and value: the one table the launch is built from (`launch::apply`) and managed files are
+/// judged by (`widening`). The user's own settings can't change them, as `--settings` wins over
+/// theirs; managed settings win over `--settings`, so a managed file that sets one otherwise
+/// refuses the start. Every other key under `sandbox` refuses it in either (`SANDBOX_NARROWING`).
+pub const PINNED: [(&[&str], Pin); 16] = [
+    (&["sandbox", "enabled"], Bool(true)),
     // The CLI refuses to start rather than run its commands unsandboxed.
-    (&["sandbox", "failIfUnavailable"], true),
+    (&["sandbox", "failIfUnavailable"], Bool(true)),
     // No retry of a refused command outside the sandbox.
-    (&["sandbox", "allowUnsandboxedCommands"], false),
-    (&["sandbox", "autoAllowBashIfSandboxed"], true),
+    (&["sandbox", "allowUnsandboxedCommands"], Bool(false)),
+    (&["sandbox", "autoAllowBashIfSandboxed"], Bool(true)),
     // Every filesystem rule, the CLI's own protections of `.git/hooks` and the like included.
-    (&["sandbox", "filesystem", "disabled"], false),
+    (&["sandbox", "filesystem", "disabled"], Bool(false)),
     // Lets commands get around the file deny rules (the CLI's own words).
-    (&["sandbox", "allowNestedUserNamespaces"], false),
+    (&["sandbox", "allowNestedUserNamespaces"], Bool(false)),
     // The weaker sandboxes are for running inside a container, and drop what keeps commands
     // apart.
-    (&["sandbox", "enableWeakerNestedSandbox"], false),
-    (&["sandbox", "enableWeakerNetworkIsolation"], false),
+    (&["sandbox", "enableWeakerNestedSandbox"], Bool(false)),
+    (&["sandbox", "enableWeakerNetworkIsolation"], Bool(false)),
     // A unix socket runs commands outside the sandbox (a tmux server, the user bus).
-    (&["sandbox", "network", "allowAllUnixSockets"], false),
-    (&["sandbox", "network", "allowLocalBinding"], false),
+    (&["sandbox", "network", "allowAllUnixSockets"], Bool(false)),
+    (&["sandbox", "network", "allowLocalBinding"], Bool(false)),
     // The hosts a command may reach are the sandbox's list and nothing else: without it, a call
     // can ask for hosts of its own (`allowed_domains`), which in auto mode a classifier approves,
     // not a check (the CLI's description of `allowed_domains` and `network.strictAllowlist`).
     // Refused set otherwise in the user's own file too (`PINNED_IN_USER`).
-    (&["sandbox", "network", "strictAllowlist"], true),
+    (&["sandbox", "network", "strictAllowlist"], Bool(true)),
     // What would ask is refused, and the session carries on.
-    (&["permissions", "denyInsteadOfPrompting"], true),
+    (&["permissions", "denyInsteadOfPrompting"], Bool(true)),
     // The clone's own `.mcp.json` is the session's to write, and its servers would run on the
     // host. `--setting-sources user` doesn't load it at all (code.claude.com/docs/en/mcp, "To keep
     // a server out anyway"); this is a second guard. Not one that holds alone: in a folder the
     // user hasn't trusted, a `true` in any file it honours is enough (settings-reference,
     // `enableAllProjectMcpServers`), so a `true` in theirs refuses the start (`widening`).
-    (&["enableAllProjectMcpServers"], false),
+    (&["enableAllProjectMcpServers"], Bool(false)),
     // claude.ai's connectors, MCP servers of the account's that would run in the session; the
     // environment turns them off too (`cage`).
-    (&["disableClaudeAiConnectors"], true),
+    (&["disableClaudeAiConnectors"], Bool(true)),
+    // `bypassPermissions` can't be turned on from the session (/permissions, a mode flag).
+    (&["permissions", "disableBypassPermissionsMode"], Text("disable", &[])),
+    // Edits in its clone go through; what would ask is refused (`denyInsteadOfPrompting`). A
+    // managed file may ask first (`default`, refused as any ask is) or refuse what isn't allowed
+    // (`dontAsk`); not plan mode, which a sandboxed session has no way out of, nor one that asks
+    // less (`bypassPermissions`, `auto`).
+    (&["permissions", "defaultMode"], Text("acceptEdits", &["default", "dontAsk"])),
+];
+
+/// Variables taskman sets for a sandboxed session that hold it in, each by name and value: the one
+/// table the launch puts in the cage's environment and its `--settings` `env` from, which wins
+/// over the user's own settings' `env` (`launch::apply`). A managed file's `env` wins over both,
+/// so one that sets one of these otherwise refuses the start (`env_refusal`).
+pub const ENV_PINNED: [(&str, &str); 4] = [
+    // claude.ai's connectors, with `disableClaudeAiConnectors`.
+    ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
+    // No IDE: its extension's server is on the host, its token in a lock file in `ide/`, and its
+    // tools run code there. Over `autoConnectIde`, which the seeded file sets too.
+    ("CLAUDE_CODE_AUTO_CONNECT_IDE", "false"),
+    ("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1"),
+    // No git status read on the host (`launch::NO_GIT_STATUS`), refused in any file's `env`.
+    super::launch::NO_GIT_STATUS,
 ];
 
 /// Pins a user's own file may not set the other way either: the CLI says it honours this one from
@@ -492,7 +543,7 @@ pub fn refusal(files: &[File], seen: &Seen, writable: &Writable, given: &Given) 
         }
         let why = (widening(&v, f.managed, given))
             .or_else(|| plugin_refusal(&v, f.managed))
-            .or_else(|| env_refusal(&v, seen, writable))?;
+            .or_else(|| env_refusal(&v, f.managed, seen, writable))?;
         Some(if f.managed {
             format!(
                 "{shown} {why}. It's managed settings, so sandboxed sessions can't start while \
@@ -579,7 +630,7 @@ fn widening(v: &Value, managed: bool, given: &Given) -> Option<String> {
         let (_, pin) = PINNED.iter().find(|(p, _)| p.join(".") == path)?;
         let checked = managed || PINNED_IN_USER.contains(&path);
         // In a managed file even null, which the merge may keep over taskman's value.
-        Some(!checked || value.as_bool() == Some(*pin) || (!managed && value.is_null()))
+        Some(!checked || pin.holds(value) || (!managed && value.is_null()))
     };
     let wins = "which wins over what taskman sets to hold the session in";
     // A value that isn't an object where a pin's path goes would replace taskman's under it.
@@ -612,10 +663,17 @@ fn widening(v: &Value, managed: bool, given: &Given) -> Option<String> {
             why.map_or("which taskman can't tell doesn't widen the sandbox", |(_, w)| *w),
         );
     }
-    for path in ["permissions.denyInsteadOfPrompting", "enableAllProjectMcpServers"] {
-        let Some(value) = path.split('.').try_fold(v, |v, k| v.get(k)) else { continue };
-        if pinned(path, value) == Some(false) {
-            return said(path, wins);
+    // Every pin, from the table the launch is built from, not only those under `sandbox`.
+    for (path, pin) in PINNED {
+        let Some(value) = path.iter().try_fold(v, |v, k| v.get(*k)) else { continue };
+        let path = path.join(".");
+        if pinned(&path, value) == Some(false) {
+            return match (pin, value.as_str()) {
+                (Text(..), Some(text)) => {
+                    said(&format!("{path} to {}", crate::untrusted::line(text)), wins)
+                }
+                _ => said(&path, wins),
+            };
         }
     }
     let perms = &v["permissions"];
@@ -649,9 +707,10 @@ fn widening(v: &Value, managed: bool, given: &Given) -> Option<String> {
 
 /// A settings `env` value that the environment rules would drop from or refuse, that would set
 /// git's configuration over the pins, or that moves the folders taskman gives a session
-/// (`ENV_MOVES`), as "sets env.NAME …". The CLI applies these after taskman's
-/// environment, and taskman can't change the file.
-fn env_refusal(v: &Value, seen: &Seen, writable: &Writable) -> Option<String> {
+/// (`ENV_MOVES`), as "sets env.NAME …"; and in a `managed` file, one that sets a pinned
+/// variable otherwise (`ENV_PINNED`). The CLI applies these after taskman's environment, and
+/// taskman can't change the file.
+fn env_refusal(v: &Value, managed: bool, seen: &Seen, writable: &Writable) -> Option<String> {
     for (name, value) in env_of(v) {
         let text = name.to_string_lossy();
         let shown = crate::untrusted::line(&text).to_string();
@@ -677,6 +736,15 @@ fn env_refusal(v: &Value, seen: &Seen, writable: &Writable) -> Option<String> {
                 "sets env.{shown}, which would have the CLI's own git read the clone's files on \
                  the host, where its programs run (taskman turns that off)"
             ));
+        }
+        if managed && let Some((_, pin)) = ENV_PINNED.iter().find(|(n, _)| text == *n) {
+            if value != *pin {
+                return Some(format!(
+                    "sets env.{shown} otherwise than taskman's {pin}, which wins over what \
+                     taskman sets to hold the session in"
+                ));
+            }
+            continue;
         }
         match env::judge(&name, &value, seen, writable) {
             Ok(None) => {}
@@ -1067,6 +1135,45 @@ mod tests {
         // A user's file may set strictAllowlist only as taskman pins it.
         assert_eq!(refused(r#"{"sandbox":{"network":{"strictAllowlist":true}}}"#, false), None);
         assert_eq!(refused(r#"{"sandbox":{"network":{"strictAllowlist":true}}}"#, true), None);
+    }
+
+    /// Every pin the launch is built from (`PINNED`, `ENV_PINNED`), set otherwise in a managed
+    /// file, refuses the start, naming the file and the key; set as taskman pins it, it doesn't.
+    /// A pinned variable in the user's own `env` loses to `--settings`, which sets it too.
+    #[test]
+    fn every_pin_set_otherwise_in_managed_settings_refuses_naming_it() {
+        for (path, pin) in PINNED {
+            let other = match pin {
+                Pin::Bool(b) => Value::Bool(!b),
+                Pin::Text(t, _) => Value::String(format!("not-{t}")),
+            };
+            let nest = |value: Value| {
+                let one = |k: &str, v| Value::Object(serde_json::Map::from_iter([(k.into(), v)]));
+                path.iter().rev().fold(value, |v, k| one(k, v)).to_string()
+            };
+            let key = path.join(".");
+            let why = refused(&nest(other), true).unwrap_or_else(|| panic!("taken: {key}"));
+            assert!(why.starts_with(MANAGED_FILE), "{why}");
+            assert!(why.contains(&format!("sets {key}")), "{why}");
+            assert_eq!(refused(&nest(pin.json()), true), None, "{key}");
+            if let Pin::Text(_, also) = pin {
+                for v in also {
+                    assert_eq!(refused(&nest(Value::String((*v).into())), true), None, "{key}");
+                }
+            }
+        }
+        for (name, value) in ENV_PINNED {
+            let env = |v: &str| serde_json::json!({ "env": { name: v } }).to_string();
+            let other = env(if value == "1" { "0" } else { "true" });
+            let why = refused(&other, true).unwrap_or_else(|| panic!("taken: env.{name}"));
+            assert!(why.starts_with(MANAGED_FILE), "{why}");
+            assert!(why.contains(&format!("sets env.{name}")), "{why}");
+            // The git one refuses in any file, whatever its value.
+            if name != super::super::launch::NO_GIT_STATUS.0 {
+                assert_eq!(refused(&env(value), true), None, "env.{name}");
+                assert_eq!(refused(&other, false), None, "the user's env.{name}");
+            }
+        }
     }
 
     #[test]

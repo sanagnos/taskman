@@ -45,8 +45,11 @@ pub struct Snapshot {
     pub record: Option<Record>,
     /// Every record's folder, as written and resolved: no session reads another's clone.
     pub clones: Vec<PathBuf>,
-    /// The project's other tickets' folders (its worktrees), which it doesn't read either.
+    /// Every project's checkout and every other ticket's worktree, whatever its project, made
+    /// or being made (`App::not_shown`), which it doesn't read either.
     pub others: Vec<PathBuf>,
+    /// The other projects, by name and checkout (among `others`), for what a refusal names.
+    pub projects: Vec<(String, PathBuf)>,
     /// "Also readable" and "Also reachable", as saved.
     pub readable: Vec<String>,
     pub hosts: Vec<String>,
@@ -690,6 +693,7 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         home: &s.home,
         own: &own,
         repos: &[&[s.repo.clone()][..], &s.others[..], &s.clones[..]].concat(),
+        projects: &s.projects,
         drives: &drives,
         sockets: &readable::socket_places(&s.env, uid()),
     };
@@ -869,4 +873,4 @@ fn uid() -> u32 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

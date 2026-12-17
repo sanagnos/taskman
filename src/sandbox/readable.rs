@@ -15,9 +15,11 @@ pub struct Kept<'a> {
     /// their logins, and the temporary folders Claude sessions share (`shared_temps`), which hold
     /// unsandboxed sessions' files.
     pub own: &'a [PathBuf],
-    /// The project's checkout, its other tickets' worktrees and every clone's folder: a session
-    /// works in a clone of its own and reads no other copy.
+    /// Every project's checkout, every other ticket's worktree and every clone's folder: a
+    /// session works in a clone of its own and reads no other copy, nor another project's.
     pub repos: &'a [PathBuf],
+    /// The other projects, by name and checkout, among `repos`: named when a folder meets one.
+    pub projects: &'a [(String, PathBuf)],
     /// The folders Windows drives are mounted on (`sandbox::drives`).
     pub drives: &'a [PathBuf],
     /// Where the user's unix sockets are (`socket_places`): a program that can connect to one
@@ -35,6 +37,8 @@ enum Why {
     Home,
     /// It holds or is inside taskman's or a CLI's own files, or the shared temporary folders.
     Own,
+    /// It is, holds or is inside another project's checkout (`Kept::projects`, by index).
+    Project(usize),
     /// It is, holds or is inside a checkout, worktree or clone.
     Repos,
     /// It holds or is inside a place the user's unix sockets are.
@@ -66,6 +70,9 @@ fn judged(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, Why>
     if meets(kept.own) {
         return Err(Why::Own);
     }
+    if let Some(n) = kept.projects.iter().position(|(_, p)| meets(std::slice::from_ref(p))) {
+        return Err(Why::Project(n));
+    }
     if meets(kept.repos) {
         return Err(Why::Repos);
     }
@@ -84,7 +91,15 @@ fn judged(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, Why>
 pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, String> {
     let shown = crate::untrusted::path(path);
     judged(path, seen, kept).map_err(|why| {
+        if let Why::Project(n) = why {
+            return format!(
+                "Also readable: {shown} is, holds or is inside {}, which a sandboxed session \
+                 doesn't read: remove it from Also readable, or move that project elsewhere",
+                project(&kept.projects[n])
+            );
+        }
         let why = match why {
+            Why::Project(_) => unreachable!(),
             Why::Pattern => {
                 "leads to a path with a character the sandbox can't be given (* ? [ ] { } \\ or a \
                  line break): name another folder"
@@ -95,7 +110,7 @@ pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, S
                  folders, which no session is given: remove it from Also readable"
             }
             Why::Repos => {
-                "is, holds or is inside the project's checkout, another ticket's worktree or a \
+                "is, holds or is inside a project's checkout, another ticket's worktree or a \
                  session's clone, as a sandboxed session reads only its own clone: remove it from \
                  Also readable"
             }
@@ -118,16 +133,30 @@ pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, S
 /// left out. Never a refusal: the user didn't name it, so it's left out, and said.
 pub fn toolchain(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, String> {
     judged(path, seen, kept).map_err(|why| {
+        if let Why::Project(n) = why {
+            return format!(
+                "it holds or is inside {}: move that project elsewhere to have it shown, or turn \
+                 Sandbox off",
+                project(&kept.projects[n])
+            );
+        }
         match why {
+            Why::Project(_) => unreachable!(),
             Why::Pattern => "its path has a character the sandbox can't be given",
             Why::Home => "it holds your home folder",
             Why::Own => "it holds taskman's or a CLI's own files",
-            Why::Repos => "it holds the project's checkout, a worktree or a clone",
+            Why::Repos => "it holds a project's checkout, a worktree or a clone",
             Why::Sockets => "it holds a folder of your unix sockets",
             Why::Drive => "it leads out of the Windows drives' folder",
         }
         .to_string()
     })
+}
+
+/// Another project, as a refusal names it: `project acme's checkout (~/src/acme)`.
+fn project((name, checkout): &(String, PathBuf)) -> String {
+    let name = crate::untrusted::line(name);
+    format!("project {name}'s checkout ({})", crate::untrusted::path(checkout))
 }
 
 /// The top folders a socket place never is: one of these holds far more than its sockets.
@@ -228,6 +257,7 @@ mod tests {
             home: Path::new("/home/u"),
             own: &own,
             repos: &repos,
+            projects: &[],
             drives: &drives,
             sockets: &sockets,
         };

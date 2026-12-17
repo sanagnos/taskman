@@ -946,7 +946,7 @@ pub(in crate::app) mod tests {
         assert!(cli.iter().any(|a| a == "--strict-mcp-config"));
         let settings: Value = serde_json::from_str(&after("--settings")).unwrap();
         for (path, value) in crate::sandbox::settings::PINNED {
-            assert_eq!(path.iter().fold(&settings, |v, k| &v[*k]), &json!(value), "{path:?}");
+            assert_eq!(path.iter().fold(&settings, |v, k| &v[*k]), &value.json(), "{path:?}");
         }
         let hook = settings["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
         // Told its outbox, the one folder of taskman's in its cage, and run as the cage's taskman.
@@ -956,7 +956,11 @@ pub(in crate::app) mod tests {
         assert!(hook.starts_with(&start) && hook.ends_with(" || exit 1"), "{hook}");
         assert!(hook.contains(" --cwd '/work/clones/ENG-52' --repo "), "{hook}");
         assert!(settings["permissions"]["allow"].is_null(), "{settings}");
-        assert_eq!(settings["env"], json!({ "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1" }));
+        // The pinned variables, over the user's settings' own, and nothing else.
+        let pinned = crate::sandbox::settings::ENV_PINNED;
+        let env: serde_json::Map<String, Value> =
+            pinned.iter().map(|(k, v)| ((*k).into(), json!(v))).collect();
+        assert_eq!(settings["env"], Value::Object(env));
         let line = settings["statusLine"]["command"].as_str().unwrap();
         assert!(line.contains(&format!(" statusline --outbox {outbox} ")), "{line}");
         assert!(!line.contains("--user") && !line.contains("--status"), "{line}");
