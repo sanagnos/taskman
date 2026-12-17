@@ -870,6 +870,7 @@ fn a_preflight_that_passes_starts_the_session_with_its_claim() {
 /// skipped the preflight, or built its command another way, fails it.
 #[test]
 fn every_sandboxed_start_route_runs_the_preflight_and_the_one_builder() {
+    const SID: &str = "0b6c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3";
     let here = crate::store::scratch::dir();
     let mut policy = crate::sandbox::launch::tests::policy();
     // What starts is taskman's launcher (`sandbox-exec`), which runs the cage.
@@ -896,7 +897,7 @@ fn every_sandboxed_start_route_runs_the_preflight_and_the_one_builder() {
         let resumed = args.iter().position(|a| a == "--resume");
         let mut without = args.clone();
         if let Some(at) = resumed {
-            assert_eq!(args[at + 1], "sid-52");
+            assert_eq!(args[at + 1], SID);
             without.drain(at..at + 2);
         }
         (without, resumed.is_some())
@@ -911,14 +912,25 @@ fn every_sandboxed_start_route_runs_the_preflight_and_the_one_builder() {
     let (start, resumed) = started(&mut app, &|app| app.ensure_selected_session());
     assert!(!resumed);
     assert_eq!(app.tickets[i].config_absent, vec!["ide".to_string()], "not noted");
-    app.tickets[i].t.session_id = Some("sid-52".into());
-    crate::store::Cli::Claude.leave_transcript("sid-52");
+    // Its conversation, as the outbox's poll records it.
+    app.tickets[i].t.session_id = Some(SID.into());
     // A restart (Enter on a session that's down, ctrl+a R).
     ended(&mut app);
     let restart = |app: &mut App| {
         app.restart_session(i);
         app.ensure_selected_session();
     };
+    // A transcript in the user's own Claude folder isn't the cage's: nothing to resume there.
+    crate::store::Cli::Claude.leave_transcript(SID);
+    let (args, resumed) = started(&mut app, &restart);
+    assert!(!resumed, "resumed a conversation the cage's CLI can't see");
+    assert_eq!(args, start, "a restart's start");
+    // Where the cage's CLI writes it: the clone's own copy of its config folder's `projects`.
+    let id = app.tickets[i].t.clone_id.clone().unwrap();
+    let folder = crate::clone::transcripts(&crate::store::state_dir(), &id).join("-work-clone");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(format!("{SID}.jsonl")), "{}\n").unwrap();
+    ended(&mut app);
     let (args, resumed) = started(&mut app, &restart);
     assert!(resumed);
     assert_eq!(args, start, "a restart's start");
@@ -1477,7 +1489,7 @@ fn a_sandboxed_sessions_outbox_is_its_status() {
     std::fs::create_dir_all(&outbox).unwrap();
     // Its CLI's transcripts, in its own config folder: their names are its conversation.
     let conversation = "0d7f3c2e-6f0b-4a39-9c51-1f2e3d4c5b6a";
-    let projects = outbox.with_file_name("config").join("projects/-work-clones-ENG-52");
+    let projects = crate::clone::transcripts(&store::state_dir(), &id).join("-work-clones-ENG-52");
     std::fs::create_dir_all(&projects).unwrap();
     std::fs::write(projects.join(format!("{conversation}.jsonl")), "{}").unwrap();
     let working = Record { state: HookState::Working, ..Default::default() };

@@ -531,7 +531,8 @@ impl App {
                             }
                             tv.outbox_stop = said.stop;
                         }
-                        let projects = outbox.with_file_name("config").join("projects");
+                        let id = tv.t.clone_id.as_deref().unwrap_or_default();
+                        let projects = crate::clone::transcripts(&store::state_dir(), id);
                         outbox_record(&said, tv.launch.as_deref(), &projects)
                     }
                     None => status_file::read(&path),

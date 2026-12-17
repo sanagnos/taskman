@@ -205,6 +205,25 @@ pub fn latest_conversation(projects: &Path) -> Option<String> {
     best.map(|(_, id)| id)
 }
 
+/// Where a sandboxed session's transcript of conversation `sid` is, in its own config folder
+/// (`projects`, `clone::transcripts`), so a restart resumes it: found by name alone, as
+/// `latest_conversation` looks, a regular file in one of so many folders, never read.
+pub fn transcript(projects: &Path, sid: &str) -> Option<PathBuf> {
+    if !conversation(sid) {
+        return None;
+    }
+    let top = open_folder(projects)?;
+    let name = format!("{sid}.jsonl");
+    for folder in names_in(&top, MOST_FOLDERS * 4).into_iter().take(MOST_FOLDERS) {
+        let Some(opened) = open_folder(&through(&top).join(&folder)) else { continue };
+        let found = std::fs::symlink_metadata(through(&opened).join(&name));
+        if found.is_ok_and(|m| m.is_file()) {
+            return Some(projects.join(folder).join(name));
+        }
+    }
+    None
+}
+
 /// Clears what a start leaves for the TUI to take as its own: everything in the outbox at `dir`
 /// but the Stop counter, which the TUI compares with what it last saw. Before the session starts,
 /// so nothing writes meanwhile, and on a worker, as a session can leave any number of names.
@@ -456,6 +475,34 @@ mod tests {
         std::fs::rename(d.join("limits.at"), d.join("at-real")).unwrap();
         std::os::unix::fs::symlink(d.join("at-real"), d.join("limits.at")).unwrap();
         assert_eq!(limits(&d, now), None);
+    }
+
+    /// A restart finds the transcript of the conversation it resumes by its name, as a regular
+    /// file in a folder of `projects`: not through a link, and never for a name that isn't a
+    /// conversation's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_conversations_transcript_is_found_by_its_name_alone() {
+        let d = dir("outbox-transcript").join("projects");
+        let one = "0d7f3c2e-6f0b-4a39-9c51-1f2e3d4c5b6a";
+        assert_eq!(transcript(&d, one), None, "no folder");
+        let folder = d.join("-work-clones-ENG-52");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(transcript(&d, one), None);
+        std::fs::write(folder.join(format!("{one}.jsonl")), "{}").unwrap();
+        assert_eq!(transcript(&d, one), Some(folder.join(format!("{one}.jsonl"))));
+        // A name that isn't a conversation's, which could lead out of the folder.
+        std::fs::write(d.join("x.jsonl"), "{}").unwrap();
+        assert_eq!(transcript(&d, "../x"), None);
+        // A link isn't one, nor a folder that's a link.
+        let two = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+        std::os::unix::fs::symlink("/etc/passwd", folder.join(format!("{two}.jsonl"))).unwrap();
+        assert_eq!(transcript(&d, two), None);
+        let elsewhere = dir("outbox-transcript-elsewhere");
+        let three = "c0ffee00-0000-4000-8000-000000000000";
+        std::fs::write(elsewhere.join(format!("{three}.jsonl")), "{}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, d.join("-linked")).unwrap();
+        assert_eq!(transcript(&d, three), None);
     }
 
     #[test]

@@ -943,6 +943,12 @@ pub fn own_folders(state: &Path) -> PathBuf {
     state.join("clones")
 }
 
+/// Where record `id`'s session keeps its transcripts: its own copy of the CLI's `projects` folder,
+/// which the cage shows at the CLI's (`sandbox::cage::Places::config`), never the user's.
+pub fn transcripts(state: &Path, id: &str) -> PathBuf {
+    own_folder(state, id).join("config").join("projects")
+}
+
 /// Record `id`'s outbox (`outbox`), in its own folder (`own_folder`).
 pub fn outbox(state: &Path, id: &str) -> PathBuf {
     own_folder(state, id).join("outbox")
