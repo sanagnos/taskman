@@ -505,6 +505,8 @@ mod tests {
         assert_eq!(transcript(&d, three), None);
     }
 
+    // Folders are read through their descriptors (`through`), as on Linux, the feature's platform.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_latest_conversation_is_the_last_written_transcript_by_its_name() {
         let d = dir("outbox-transcripts").join("projects");
@@ -522,7 +524,8 @@ mod tests {
         at(&format!("{two}.jsonl"), 2_000);
         // Newer, but not a conversation's name.
         at("notes.jsonl", 3_000);
-        at(&format!("{}.jsonl", one.to_uppercase()), 3_000);
+        // Uppercase, and not another's name: a disk that ignores case would take it for that one.
+        at("ABCDEF01-2345-4678-9ABC-DEF012345678.jsonl", 3_000);
         assert_eq!(latest_conversation(&d).as_deref(), Some(two));
         // A link isn't one, however new.
         std::os::unix::fs::symlink(
