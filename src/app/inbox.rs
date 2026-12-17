@@ -191,7 +191,7 @@ impl App {
         }
         let report = self.reporter();
         let login = self.github_login(&req.repo);
-        let clones = self.clones.clone();
+        let clones = self.guards();
         std::thread::spawn(store::job(move || {
             report.send_lookups(&req.repo, login.as_deref(), ids, wanted, &clones);
             // After the lookups' messages, so the panels hold what they found.

@@ -516,7 +516,7 @@ Closing a ticket (`ctrl+a x`) offers to remove the worktree taskman created for 
 
 A sandboxed session works in a clone of the repository that taskman makes for its ticket, inside a jail that taskman builds with bubblewrap, and Claude Code's own sandbox runs inside that jail around the commands Bash runs. It can't see your checkout, the other tickets' folders or most of your home folder (below, what it can), and its commands reach only the hosts you list. taskman brings its commits back into your repository itself, at the end of each turn. It's for letting a session work on its own without watching each command it runs.
 
-It's experimental, off by default, and on Linux only (WSL included, for a project on WSL's own disk). It runs Claude Code only, 2.1.346 or newer; this version was tested with Claude Code 2.1.347. It needs bubblewrap, and a kernel that lets users make namespaces.
+It's experimental, off by default, and on Linux only (WSL included, for a project on WSL's own disk). It runs Claude Code only, 2.1.346 or newer; this version was tested with Claude Code 2.1.347. It needs bubblewrap and socat, and a kernel that lets users make namespaces.
 
 ### Turning it on
 
@@ -603,6 +603,10 @@ It doesn't cover: Claude Code's own network access; settings your organisation m
 ### Known limits in this version
 
 - **A drive that's missing when taskman starts in the middle of a close.** If taskman stops while a sandboxed ticket is closing, and the drive that holds the repository or the clone isn't mounted when it starts again, the close ends without its last fetch. The clone is kept with everything in it, but its last work isn't brought into your repository, not even once the drive is back, and deleting the project doesn't warn about it. Copy what you need from the kept clone, as above.
+- **socat must be installed** (Claude Code's sandbox runs it): without it a start is refused with `socat isn't installed`. Install it from your distribution.
+- **A project added under `/opt`, `/nix/store` or `/snap` while a sandboxed session runs** is readable by that session, as part of those toolchain folders, until the session restarts: what a session can see is decided as it starts.
+- **Windows drives** (`/mnt/c` and the like, on WSL) aren't there in a session. A folder on one that you list under Also readable is, read-only.
+- **The close's last fetch has an allowance of its own.** A ticket's fetches bring at most 2 GiB in all, but the one a close makes isn't held to that, so the work can always come across: it can bring as much as the clone may hold, 2 GiB or ten times your repository's size, whichever is more.
 - **What a fetch reports when taskman's state folder can't be written to disk** (a full or failing disk). The warning that a fetch may not have lasted can disappear, and that fetch isn't tried again until the session's next turn or a refresh (`ctrl+a r`). A fetch that's tried again can also move the branch to later commits than the ones its message names, or say nothing arrived when it did. Nothing is lost, as the clone keeps all of it: check the branch itself (`git log`) rather than the message.
 
 ## Agents

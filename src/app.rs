@@ -547,7 +547,7 @@ impl App {
         );
         let mut app = Self::from_saved(exe, saved, config, update::Updater::new(exe), wake);
         // From here the guard goes by the records in memory, not the file.
-        crate::clone::hand_over(&app.clones);
+        crate::clone::hand_over(&app.guards());
         #[cfg(target_os = "linux")]
         app.recover_clones();
         app.load_spend();
