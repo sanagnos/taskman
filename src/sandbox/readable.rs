@@ -15,8 +15,8 @@ pub struct Kept<'a> {
     /// their logins, and the temporary folders Claude sessions share (`shared_temps`), which hold
     /// unsandboxed sessions' files.
     pub own: &'a [PathBuf],
-    /// The project's checkout, its other tickets' worktrees and every clone's folder: a session
-    /// works in a clone of its own and reads no other copy.
+    /// Every project's checkout, every other ticket's worktree and every clone's folder: a
+    /// session works in a clone of its own and reads no other copy, nor another project's.
     pub repos: &'a [PathBuf],
     /// The folders Windows drives are mounted on (`sandbox::drives`).
     pub drives: &'a [PathBuf],
@@ -95,7 +95,7 @@ pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, S
                  folders, which no session is given: remove it from Also readable"
             }
             Why::Repos => {
-                "is, holds or is inside the project's checkout, another ticket's worktree or a \
+                "is, holds or is inside a project's checkout, another ticket's worktree or a \
                  session's clone, as a sandboxed session reads only its own clone: remove it from \
                  Also readable"
             }
@@ -122,7 +122,7 @@ pub fn toolchain(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf
             Why::Pattern => "its path has a character the sandbox can't be given",
             Why::Home => "it holds your home folder",
             Why::Own => "it holds taskman's or a CLI's own files",
-            Why::Repos => "it holds the project's checkout, a worktree or a clone",
+            Why::Repos => "it holds a project's checkout, a worktree or a clone",
             Why::Sockets => "it holds a folder of your unix sockets",
             Why::Drive => "it leads out of the Windows drives' folder",
         }

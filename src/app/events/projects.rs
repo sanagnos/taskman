@@ -577,7 +577,7 @@ fn a_project_through_a_link_into_a_clone_is_refused() {
 #[test]
 fn the_sandbox_row_shows_with_git_and_a_tracker() {
     let mut app = acme_app();
-    let why = "it holds the project's checkout, a worktree or a clone";
+    let why = "it holds a project's checkout, a worktree or a clone";
     app.left_out.insert(app.projects[0].repo.clone(), vec![("/opt".into(), why.into())]);
     app.open_settings(crate::app::SettingsItem::Project(0), true);
     let rows = shown(&app);

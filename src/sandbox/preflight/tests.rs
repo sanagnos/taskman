@@ -1,7 +1,7 @@
 use super::*;
 use crate::clone::tests::record;
 
-fn snapshot() -> Snapshot {
+pub(crate) fn snapshot() -> Snapshot {
     let r = record(Stage::Ready);
     Snapshot {
         name: "ENG-52".into(),
@@ -37,7 +37,7 @@ fn folder_look() -> FolderLook {
     }
 }
 
-fn machine_look() -> MachineLook {
+pub(crate) fn machine_look() -> MachineLook {
     let there = |p: &str| (PathBuf::from(p), Some(PathBuf::from(p)));
     MachineLook {
         claude: Ok("/usr/bin/claude".into()),
@@ -210,7 +210,7 @@ fn a_toolchain_folder_that_holds_what_no_session_is_given_is_left_out() {
     assert_eq!(
         policy.left_out,
         [
-            (p("/opt"), why("it holds the project's checkout, a worktree or a clone")),
+            (p("/opt"), why("it holds a project's checkout, a worktree or a clone")),
             (p("/snap"), why("it holds taskman's or a CLI's own files")),
         ]
     );
