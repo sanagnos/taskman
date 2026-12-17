@@ -1611,11 +1611,17 @@ pub(crate) mod tests {
         use std::os::unix::process::CommandExt;
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", name, "--nocapture", "--test-threads", "1"]).env(CHILD, "1");
+        // A coverage run's profile, written at exit, passes the lowered size and is cut short,
+        // which fails the merge of every profile: the child's goes in this test's own folder,
+        // removed with it, never merged.
+        if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+            let own = crate::store::scratch::dir().join("lower-limits-child-%p.profraw");
+            cmd.env("LLVM_PROFILE_FILE", own);
+        }
         // SAFETY: setrlimit is a bare system call, safe between fork and exec.
         unsafe {
             cmd.pre_exec(|| {
-                // A coverage run's profile, written at exit, may pass the lowered size: it
-                // fails, rather than end the child.
+                // So a write past it fails, rather than end the child.
                 libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
                 for (what, to) in [(libc::RLIMIT_AS, 3 << 30), (libc::RLIMIT_FSIZE, 900 << 10)] {
                     let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
