@@ -425,7 +425,12 @@ mod tests {
         note_cost(&d, two, 20).unwrap();
         note_cost(&d, "../../escape", 9).unwrap();
         std::fs::write(d.join("cost.not-an-id"), "7").unwrap();
-        std::fs::write(d.join(format!("cost.{}", one.to_uppercase())), "7").unwrap();
+        // Not an id either, where the file system tells the case apart: on macOS's it names the same
+        // file as `one`'s.
+        let upper = d.join(format!("cost.{}", one.to_uppercase()));
+        if !upper.exists() {
+            std::fs::write(&upper, "7").unwrap();
+        }
         assert_eq!(costs(&d), [(one.to_string(), 1500), (two.to_string(), 20)]);
         assert!(!d.join("escape").exists() && !d.parent().unwrap().join("escape").exists());
         // A forged amount counts for no more than one reading may.

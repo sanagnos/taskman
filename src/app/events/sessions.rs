@@ -1163,6 +1163,11 @@ fn a_sandboxed_project_starts_nothing_off_linux() {
     let i = index(&app, "ENG-52");
     let p = app.project_of(&app.tickets[i].t).unwrap();
     app.projects[p].sandboxed = true;
+    // Never started, in a folder that's there: what's left to stop its start is the sandbox.
+    let folder = crate::store::scratch::dir().join("ENG-52");
+    std::fs::create_dir_all(&folder).unwrap();
+    let tv = &mut app.tickets[i];
+    (tv.t.cwd, tv.status.state, tv.end) = (folder, AgentState::NotStarted, None);
     app.select(i);
     app.ensure_selected_session();
     let said = "Sandboxed sessions are Linux only for now: turn Sandbox off for this project";

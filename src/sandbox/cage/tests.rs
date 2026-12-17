@@ -761,7 +761,10 @@ fn probe(steps: &[OsString]) -> String {
                 out += &format!("PROBE wait {shown} {}\n", path.exists());
             }
             "env" => {
-                for (k, v) in std::env::vars_os() {
+                // But the one a coverage build's profiling runtime sets in this very process as it
+                // starts: the probe's own, not what it was given.
+                let own = |k: &std::ffi::OsStr| k == "__LLVM_PROFILE_RT_INIT_ONCE";
+                for (k, v) in std::env::vars_os().filter(|(k, _)| !own(k)) {
                     out +=
                         &format!("PROBE env - {}={}\n", k.to_string_lossy(), v.to_string_lossy());
                 }

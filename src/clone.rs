@@ -1690,7 +1690,10 @@ pub(crate) mod tests {
         let project = [root.join("project")];
         let check = |path: &Path, records: &[Record], projects: &[PathBuf], drives: &[PathBuf]| {
             let near = Near { projects, worktrees: &[], private: &[] };
-            check_path_with(path, path, records, &near, drives, |_| Ok(()))
+            // Resolved as `check` does: the temporary folder is reached through a link on macOS
+            // (/var), and git writes a git folder's path resolved.
+            let real = resolved(path).unwrap_or_else(|_| path.to_path_buf());
+            check_path_with(path, &real, records, &near, drives, |_| Ok(()))
         };
         let path = root.join("clones/ENG-52");
         assert_eq!(check(&path, &[], &project, &[]), Ok(()));

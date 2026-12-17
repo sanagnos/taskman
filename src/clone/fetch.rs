@@ -2184,14 +2184,20 @@ pub(crate) mod tests {
     }
 
     /// Only a fetch its limit stopped says so: git's words for it aren't enough, as the clone can
-    /// have git print them (a config value that's wrong is said as it is).
+    /// have git print them (a config value that's wrong is said as it is). Which step fails depends
+    /// on git's version: 2.56's upload-pack reads that value as it lists the branches, 2.43's only
+    /// as it sends.
     #[test]
     fn a_clone_saying_its_fetch_was_too_large_isnt_taken_at_its_word() {
         let Some((host, _, r, _)) = ready("says-too-large") else { return };
         git(&host, &r.path, &["config", "uploadpack.keepAlive", "File too large"]);
         commit_in(&host, &r.path, "more");
         let why = fetch(&host, &r, Why::Turn, FETCH_LIMIT).unwrap_err();
-        assert!(why.contains("git fetch failed") && why.contains("File too large"), "{why}");
+        let step = ["git fetch failed", "git ls-remote failed"].iter().any(|s| why.starts_with(s));
+        assert!(step && why.contains("File too large"), "{why}");
+        for limit in ["was stopped as it passed", "brought more than", "lists more than"] {
+            assert!(!why.contains(limit), "{why}");
+        }
     }
 
     /// What a fetch of the record's that was stopped part-way left is cleared as the next starts,
