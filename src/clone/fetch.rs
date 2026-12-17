@@ -162,13 +162,15 @@ pub(super) fn bring(
     // without checking what they lead to; and objects in another folder of its own `.git` aren't
     // counted below. The connectivity check after the fetch is what holds, whatever's put here
     // meanwhile.
+    // Empty lists of other folders name none: Claude Code's sandbox leaves an empty `alternates`
+    // where it mounts over the path (`GitDir::holds_any`).
     let other = "takes objects from another folder, or its .git/objects can't be looked in";
-    for (name, what) in [
-        ("shallow", "is shallow"),
-        ("objects/info/alternates", other),
-        ("objects/info/http-alternates", other),
+    for (name, what, there) in [
+        ("shallow", "is shallow", GitDir::holds as fn(&GitDir, &str) -> bool),
+        ("objects/info/alternates", other, GitDir::holds_any),
+        ("objects/info/http-alternates", other, GitDir::holds_any),
     ] {
-        if git_dir.holds(name) {
+        if there(&git_dir, name) {
             return Err(format!("its clone {what} (.git/{name}), so its branch isn't fetched"));
         }
     }
@@ -1969,6 +1971,28 @@ pub(crate) mod tests {
         cmd.arg("refs/heads/eng-52:refs/control");
         assert!(crate::proc::run(&mut cmd, Duration::from_secs(20)).unwrap().status.success());
         assert_eq!(rev(&host, &repo, "refs/control"), Some(secret));
+    }
+
+    /// An empty `alternates`, as Claude Code's sandbox leaves in the clone at a session's start,
+    /// names no other folder: the fetch brings the clone's branch. One that's a link, or not a
+    /// plain file, is refused as one with content is.
+    #[test]
+    fn an_empty_alternates_doesnt_stop_the_fetch() {
+        let Some((host, repo, r, work)) = ready("empty-alternates") else { return };
+        let info = r.path.join(".git/objects/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::create_dir(info.join("alternates")).unwrap();
+        let why = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap_err();
+        assert!(why.contains("(.git/objects/info/alternates)"), "{why}");
+        std::fs::remove_dir(info.join("alternates")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", info.join("alternates")).unwrap();
+        let why = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap_err();
+        assert!(why.contains("(.git/objects/info/alternates)"), "{why}");
+        std::fs::remove_file(info.join("alternates")).unwrap();
+        std::fs::write(info.join("alternates"), "").unwrap();
+        std::fs::write(info.join("http-alternates"), "").unwrap();
+        fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
+        assert_eq!(rev(&host, &repo, &r.reference("import")), Some(work));
     }
 
     /// A folder at the clone's path that isn't the record's is never read.

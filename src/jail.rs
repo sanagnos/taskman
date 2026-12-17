@@ -1187,6 +1187,24 @@ impl GitDir {
         r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
     }
 
+    /// Whether `name` is there and could say something: as [`GitDir::holds`], but an empty
+    /// plain file counts as not there. Claude Code's sandbox leaves empty files where it mounts
+    /// over git's paths (`objects/info/alternates`, seen with 2.1.351), and git reads an empty
+    /// list as none.
+    pub fn holds_any(&self, name: &str) -> bool {
+        let Ok(c) = std::ffi::CString::new(name) else { return true };
+        // SAFETY: an all-zero `stat` is a valid value for fstatat to fill in.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `c` is NUL-terminated and `st` a `stat` of our own; both outlive the call.
+        let r = unsafe {
+            libc::fstatat(self.fd.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+        };
+        if r != 0 {
+            return std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT);
+        }
+        !(st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_size == 0)
+    }
+
     /// A bare repository of taskman's own at `path`, opened as `open` opens a `.git`.
     fn open_bare(path: &Path) -> std::io::Result<GitDir> {
         let (fd, root) = open_folder(None, path.as_os_str())?;
