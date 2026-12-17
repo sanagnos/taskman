@@ -171,9 +171,9 @@ fn closing_before_the_check_answers_keeps_the_worktree() {
     assert!(app.removing.is_empty() && wt.exists());
 }
 
-/// A sandboxed ticket's close has no worktree to check, whatever its record says: its clone is kept,
-/// or taken away when it was never ready, so no check starts, the dialog says that, and `r` removes
-/// nothing.
+/// A sandboxed ticket's close has no worktree to check, whatever its record says: its clone is
+/// kept, or taken away when it was never ready, so no check starts, the dialog says that, and `r`
+/// removes nothing.
 #[test]
 fn closing_a_sandboxed_ticket_checks_no_worktree() {
     let (repo, wt) = merged_worktree();

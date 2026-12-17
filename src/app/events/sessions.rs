@@ -706,7 +706,8 @@ fn a_sandboxed_session_is_never_offered_a_background_stop() {
             stopping: false,
             error: None,
         });
-        // Asking sets `stopping` before the thread starts: seen at once, with no thread to wait for.
+        // Asking sets `stopping` before the thread starts: seen at once, with no thread to wait
+        // for.
         let stopping = |app: &App| app.tickets[i].background.as_ref().is_some_and(|b| b.stopping);
         app.stop_background_copy();
         assert_eq!(stopping(&app), !sandboxed, "sandboxed: {sandboxed}");
