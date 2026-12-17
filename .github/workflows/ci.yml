@@ -257,6 +257,33 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --all-targets --locked
 
+  # The static Linux build, linked as a release links it. Every other job builds against glibc,
+  # and a function glibc has but musl's C library hasn't (renameat2, once) fails only at link
+  # time: it failed a release's musl builds. One target is enough for a missing symbol; the arm64
+  # musl build and the dist profile are left to the release dry run.
+  musl:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      # A warning only musl gives (a libc type deprecated there, say) fails it too: clippy runs on
+      # glibc only.
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install && rustup target add "$TARGET"
+      # aws-lc-sys compiles C, which for musl needs musl's headers and libc: musl-gcc, as
+      # release.yml installs it.
+      - name: Install musl-gcc
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked --target "$TARGET"
+
   # Advisories, bans (no wildcard versions; duplicates only warn), licenses and sources
   # (deny.toml), and the third-party notices (about.toml). The prebuilt binaries rather than
   # cargo-deny-action: that one pulls a Docker Hub image, and anonymous pulls from shared runner
