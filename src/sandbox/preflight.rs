@@ -95,8 +95,9 @@ pub struct MachineLook {
     pub socat: Result<PathBuf, String>,
     /// The running taskman, resolved.
     pub exe: Option<PathBuf>,
-    /// Whether the git found honours `GIT_CONFIG_COUNT` (`env::honours`).
-    pub probe: bool,
+    /// Whether the git found honours `GIT_CONFIG_COUNT` (`env::honours`); Err with why it couldn't
+    /// be asked.
+    pub probe: Result<bool, String>,
     /// Why taskman's jail doesn't run here with the programs found, if so (`jail::missing`):
     /// the cage takes the same bubblewrap, options and seccomp filter.
     pub jail: Option<String>,
@@ -366,7 +367,7 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
     let socat = super::resolve_apart("socat", &path, &writable)
         .and_then(|p| p.ok_or_else(|| "socat isn't installed".to_string()));
     let exe = std::fs::canonicalize(&s.exe).ok();
-    let probe = programs.as_ref().is_ok_and(|p| probe(&p.git, state));
+    let probe = programs.as_ref().map_or(Ok(false), |p| probe(&p.git, state));
     let host = programs.as_ref().ok().map(|p| crate::jail::Host {
         programs: p.clone(),
         state: state.to_path_buf(),
@@ -400,6 +401,7 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
     let readable: Vec<PathBuf> =
         s.readable.iter().filter_map(|t| super::readable(t, &s.home, &s.repo).ok()).collect();
     let mut paths: Vec<PathBuf> = env::named(&s.env);
+    paths.extend(HOMES.iter().filter_map(|n| var(&s.env, n)).map(PathBuf::from));
     paths.extend(settings::named(&files));
     paths.extend(readable);
     paths.extend(super::cage::toolchains(&s.home));
@@ -554,14 +556,22 @@ fn version(
 }
 
 /// Asks `git` whether it honours `GIT_CONFIG_COUNT` (`env::PROBE`), in folder `dir`, with nothing
-/// of the environment but the probe's.
-fn probe(git: &Path, dir: &Path) -> bool {
+/// of the environment but the probe's: Err with why when git couldn't be asked (it didn't start,
+/// took too long or was stopped by a signal), which says nothing of its version.
+fn probe(git: &Path, dir: &Path) -> Result<bool, String> {
     let mut cmd = std::process::Command::new(git);
     cmd.env_clear().envs(env::probe_env()).env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").current_dir(dir);
     cmd.args(["config", "--get", env::PROBE.0]);
-    crate::proc::run(&mut cmd, GIT_LIMIT).is_ok_and(|out| env::honours(&out.stdout))
+    let out = crate::proc::run(&mut cmd, GIT_LIMIT).map_err(|e| e.to_string())?;
+    if out.status.code().is_none() {
+        return Err(format!("it was stopped: {}", out.status));
+    }
+    Ok(env::honours(&out.stdout))
 }
+
+/// Where the CLI finds the user's settings and its own file (`judge_machine`).
+const HOMES: [&str; 2] = ["HOME", "CLAUDE_CONFIG_DIR"];
 
 /// Steps 4 to 8, in order: the machine, the user's and managed settings, "Also readable", then
 /// the policy. There's no step 3 now: the cage has a `/tmp` of its own, so taskman makes the
@@ -597,15 +607,20 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         }
     }
     // Where the CLI finds the user's settings and its own file: a value taskman can't compare, or
-    // one the session can write, would have it read other files than the ones checked here.
-    for name in ["HOME", "CLAUDE_CONFIG_DIR"] {
+    // one the session can write, as written or where its links lead, would have it read other
+    // files than the ones checked here.
+    for name in HOMES {
         let Some(value) = var(&s.env, name) else { continue };
         let at = Path::new(&value);
+        let real = look.seen.real(at);
         let why = if !at.is_absolute() {
             "isn't a full path, so taskman can't tell which settings Claude Code would read"
-        } else if inside(at) {
-            "is in a folder a sandboxed session can write, so the session could change the \
-             settings Claude Code reads"
+        } else if writable.holds(at, real) {
+            "is in a folder a sandboxed session can write, as written or where its links lead, \
+             so the session could change the settings Claude Code reads"
+        } else if real.is_none() {
+            "isn't a folder taskman can follow to its end, so it can't tell which settings Claude \
+             Code would read"
         } else {
             continue;
         };
@@ -631,11 +646,18 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
             changes.push((name.clone(), Some(f.value)));
         }
     }
-    if !look.probe {
+    let git = crate::untrusted::path(&programs.git);
+    if let Err(why) = &look.probe {
+        return Err(format!(
+            "taskman couldn't ask {git} whether it takes settings from its environment ({why}): \
+             try again"
+        ));
+    }
+    if look.probe == Ok(false) {
         return Err(format!(
             "{} doesn't take settings from its environment (GIT_CONFIG_COUNT, git 2.31 or later), \
              which keeps the CLI's own git from running the clone's programs: install a newer git",
-            crate::untrusted::path(&programs.git)
+            git
         ));
     }
     changes.extend(env::git_pins(&s.env)?);

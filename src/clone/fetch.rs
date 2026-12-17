@@ -1136,6 +1136,12 @@ fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
 /// didn't: the commits are at the record's `import` ref all the same. One already at `commit` is
 /// left as it is, its `set` ref too: only the transaction that moves the branch moves `set`.
 pub fn follow(host: &Host, record: &Record, commit: &str, until: Instant) -> Option<String> {
+    // Whether it may move isn't known yet, so this says nothing of whether it will.
+    let late = |import: &str, b: &str| {
+        format!(
+            "its commits are at {import}; there wasn't time to move {b}, so the next fetch tries"
+        )
+    };
     let left = || until.saturating_duration_since(Instant::now());
     let repo = &record.owner.repo;
     let b = &record.branch;
@@ -1144,7 +1150,7 @@ pub fn follow(host: &Host, record: &Record, commit: &str, until: Instant) -> Opt
     let import = record.reference("import");
     // Too late to read the branch, check and move it: a turn's end's hook would pass its time.
     if left() < FOLLOW_FLOOR {
-        return Some(format!("its commits are at {import}; {b} follows at the next fetch"));
+        return Some(late(&import, b));
     }
     let kept = |why: &str| Some(format!("its commits are at {import}, as {b} {why}"));
     // A symbolic one is refused here, as it is by the transaction.
@@ -1181,7 +1187,7 @@ pub fn follow(host: &Host, record: &Record, commit: &str, until: Instant) -> Opt
     // Again, as the checks took some: a transaction stopped part-way can move the branch and not
     // `set`, which then reads as the user's move.
     if left() < FOLLOW_FLOOR {
-        return Some(format!("its commits are at {import}; {b} follows at the next fetch"));
+        return Some(late(&import, b));
     }
     let moved = [
         Op::Update { name: &heads, new: commit, old: &now },
@@ -2203,12 +2209,12 @@ pub(crate) mod tests {
         assert!(!own.exists() && other.is_dir());
     }
 
-    /// With too little time left, the branch isn't read or moved: it follows at the next fetch.
+    /// With too little time left, the branch isn't read or moved, and the next fetch tries.
     #[test]
     fn a_late_fetch_leaves_the_branch_for_the_next() {
         let Some((host, repo, r, work)) = ready("late") else { return };
         let said = follow(&host, &r, &work, Instant::now()).unwrap();
-        assert!(said.ends_with("eng-52 follows at the next fetch"), "{said}");
+        assert!(said.ends_with("time to move eng-52, so the next fetch tries"), "{said}");
         assert_eq!(rev(&host, &repo, "refs/heads/eng-52"), r.start);
     }
 
@@ -2461,7 +2467,7 @@ pub(crate) mod tests {
         SLOW_CHECKS.set(true);
         let kept = follow(&host, &r, &work, Instant::now() + Duration::from_secs(3));
         SLOW_CHECKS.set(false);
-        assert!(kept.as_deref().unwrap_or("").ends_with("follows at the next fetch"), "{kept:?}");
+        assert!(kept.as_deref().unwrap_or("").ends_with("the next fetch tries"), "{kept:?}");
         assert_eq!(rev(&host, &repo, "refs/heads/eng-52"), r.start);
         assert_eq!(follow(&host, &r, &work, Instant::now() + FETCH_LIMIT), None);
         assert_eq!(rev(&host, &repo, "refs/heads/eng-52"), Some(work));

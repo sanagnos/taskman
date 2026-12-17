@@ -64,9 +64,13 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
             }
         }
         Mode::ConfirmClose => {
-            let (name, agent) = app
+            let (name, agent, clone) = app
                 .selected()
-                .map(|tv| (tv.t.display().to_string(), tv.t.agent.is_some()))
+                .map(|tv| {
+                    let id = tv.t.clone_id.as_deref();
+                    let r = id.and_then(|id| app.clones.iter().find(|r| r.id == id));
+                    (tv.t.display().to_string(), tv.t.agent.is_some(), r.map(|r| r.stage))
+                })
                 .unwrap_or_default();
             let question = format!("Close {name}?");
             match &app.close_check {
@@ -74,6 +78,16 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                     f,
                     &question,
                     "Stops its session. Its conversation is kept: add an agent with the same name to resume it.",
+                ),
+                _ if clone == Some(crate::clone::Stage::Ready) => draw_confirm(
+                    f,
+                    &question,
+                    "Stops its session and fetches its work to its branch. Its sandboxed clone is kept, closed off.",
+                ),
+                _ if clone.is_some() => draw_confirm(
+                    f,
+                    &question,
+                    "Its sandboxed clone isn't ready, so it holds no work yet: what was made of it is taken away.",
                 ),
                 Some(c) if c.safe() || c.safe_but_ignored() => {
                     // Deleting ignored files has a key of its own, which says so, as Enter

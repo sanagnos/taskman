@@ -395,8 +395,9 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
 /// written through `..` (a submodule's git folder), which the guard takes no `..` of as written,
 /// is compared where it leads, by the part before each `..`, resolved and as written, and whole as
 /// written: git walks each such part and the rest after the last, so a folder there in a clone,
-/// which its session could make a link between this check and git's, is refused. One that leads
-/// nowhere is still given, and refused.
+/// which its session could make a link between this check and git's, is refused. So is each folder
+/// the walk passes through following links (`walked`), as a link of the user's can lead through a
+/// clone and out of it with `..`. One that leads nowhere is still given, and refused.
 fn apart_resolved(folders: &[&Path]) -> io::Result<()> {
     use std::path::Component;
     let real: Vec<PathBuf> = folders.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
@@ -423,12 +424,52 @@ fn apart_resolved(folders: &[&Path]) -> io::Result<()> {
         }
         before.push(written);
     }
+    before.extend(folders.iter().flat_map(|p| walked(p)));
     let all: Vec<&Path> = (folders.iter().copied())
         .filter(|p| !(through(p) && resolves(p)))
         .chain(real.iter().map(PathBuf::as_path))
         .chain(before.iter().map(PathBuf::as_path))
         .collect();
     crate::clone::allowed_resolved(&all)
+}
+
+/// Each folder the kernel passes through on the way to `p`, as it follows links (each a full path
+/// with no link or `..` in it): up to the first part that isn't there, or 40 links, where the
+/// kernel stops too. A link through a folder that isn't the user's, say a clone's, is one its
+/// session can change between a look at the end and git's open.
+fn walked(p: &Path) -> Vec<PathBuf> {
+    use std::path::Component;
+    let mut left: Vec<std::ffi::OsString> = Vec::new();
+    let push = |left: &mut Vec<_>, p: &Path| {
+        left.extend(p.components().rev().map(|c| c.as_os_str().to_os_string()));
+    };
+    push(&mut left, p);
+    let (mut at, mut out, mut links) = (PathBuf::from("/"), Vec::new(), 0);
+    while let Some(part) = left.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) => at = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                at.pop();
+            }
+            Some(Component::Normal(name)) => {
+                let next = at.join(name);
+                let Ok(meta) = std::fs::symlink_metadata(&next) else { break };
+                if meta.file_type().is_symlink() {
+                    links += 1;
+                    let Ok(to) = std::fs::read_link(&next) else { break };
+                    if links > 40 {
+                        break;
+                    }
+                    push(&mut left, &to);
+                    continue;
+                }
+                at = next;
+            }
+            _ => continue,
+        }
+        out.push(at.clone());
+    }
+    out
 }
 
 /// The git folders host git is given for the project at `repo` where nothing else names them,
@@ -995,8 +1036,8 @@ mod tests {
         }
     }
 
-    /// A `.git` file whose path goes into a sandboxed session's clone and out again through `..`
-    /// gets no git: git walks the part in the clone as written, which the session could make a
+    /// A `.git` file whose path goes into a sandboxed session's clone and out again through `..`,
+    /// written or through a link, gets no git: git walks the part in the clone as written, which the session could make a
     /// link between taskman's check and git's open, though the whole leads outside it.
     #[test]
     fn a_git_folder_written_through_a_clone_gets_no_git() {
@@ -1031,6 +1072,25 @@ mod tests {
         std::fs::write(apart.join(".git"), after).unwrap();
         let e = run(&apart, &BRANCH, LIMIT).unwrap_err();
         assert!(refused(&e) && e.to_string().contains("own clone"), "{e}");
+        // A link of the user's whose target goes through the clone and out with `..`: for the
+        // git folder the `.git` file names, and for the project's folder itself.
+        std::fs::write(apart.join(".git"), format!("gitdir: {}/apart.git\n", root.display()))
+            .unwrap();
+        assert_eq!(out(run(&apart, &BRANCH, LIMIT)), "main", "nothing through the clone");
+        std::os::unix::fs::symlink("clones/c/x/../../../apart.git", root.join("via.git")).unwrap();
+        std::fs::write(apart.join(".git"), format!("gitdir: {}/via.git\n", root.display()))
+            .unwrap();
+        let e = run(&apart, &BRANCH, LIMIT).unwrap_err();
+        assert!(refused(&e) && e.to_string().contains("own clone"), "{e}");
+        std::fs::write(apart.join(".git"), format!("gitdir: {}/apart.git\n", root.display()))
+            .unwrap();
+        std::os::unix::fs::symlink(root.join("clones/c/x/../../../apart"), root.join("via"))
+            .unwrap();
+        let e = run(&root.join("via"), &BRANCH, LIMIT).unwrap_err();
+        assert!(refused(&e) && e.to_string().contains("own clone"), "{e}");
+        // A link that goes around it is fine.
+        std::os::unix::fs::symlink("x/../apart", root.join("around")).unwrap();
+        assert_eq!(out(run(&root.join("around"), &BRANCH, LIMIT)), "main");
         crate::clone::forget_guard();
         assert_eq!(out(run(&apart, &BRANCH, LIMIT)), "main", "with no clone recorded");
     }

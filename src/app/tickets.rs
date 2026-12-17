@@ -40,7 +40,9 @@ fn closed_while_created(key: &str, w: &close::Worktree) -> String {
         close::Worktree::Kept(path, why) => {
             format!("{what}. Kept {}: {why}", untrusted::path(path))
         }
-        close::Worktree::Asked(path) | close::Worktree::NotOurs(path) => {
+        close::Worktree::Asked(path)
+        | close::Worktree::NotOurs(path)
+        | close::Worktree::Clone(path, _) => {
             format!("{what}. Kept {}", untrusted::path(path))
         }
         close::Worktree::None => what,

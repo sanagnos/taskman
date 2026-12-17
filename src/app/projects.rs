@@ -424,7 +424,8 @@ fn note_closed_clones(form: &mut Form, said: Option<String>) {
 fn sandbox_hint(on: bool) -> &'static str {
     if on {
         "each ticket's session works in a clone of its own, in taskman's sandbox and Claude Code's; \
-         its commands write only there and reach only the hosts below. Agents don't start; \
+         its commands write only there and in its own /tmp and caches, see only parts of your home \
+         folder, and reach only the hosts below. Agents don't start; \
          plugins and MCP servers are off. Your own hooks run outside Claude Code's sandbox, though \
          in taskman's, and can read and run the clone's files"
     } else {

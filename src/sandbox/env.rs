@@ -135,7 +135,7 @@ pub struct Writable<'a>(pub &'a [PathBuf]);
 
 impl Writable<'_> {
     /// Whether `p`, as written or where it leads (`real`), is inside a folder of the list.
-    fn holds(&self, p: &Path, real: Option<&Path>) -> bool {
+    pub(super) fn holds(&self, p: &Path, real: Option<&Path>) -> bool {
         self.0.iter().any(|w| p.starts_with(w) || real.is_some_and(|r| r.starts_with(w)))
     }
 }

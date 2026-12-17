@@ -705,7 +705,7 @@ fn a_sandboxed_ticket_starts_no_session() {
 
 /// A ticket of a sandboxed project's with its clone, `ENG-52`, whose preflight answers with
 /// `answer`, and how many times it has run.
-fn preflown_app(
+pub(super) fn preflown_app(
     answer: impl Fn() -> Result<crate::sandbox::Policy, String> + Send + Sync + 'static,
 ) -> (App, usize, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let mut app = acme_app();

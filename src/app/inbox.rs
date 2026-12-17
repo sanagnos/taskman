@@ -293,6 +293,12 @@ impl App {
             let keep_new = (close.keep_worktree && tv.creating).then_some(tv.creation_id);
             let plan = if tv.t.agent.is_some() || path == repo {
                 Plan::Done(close::Outcome::Closed(close::Worktree::None))
+            } else if let Some(id) = &tv.t.clone_id {
+                let ready = self
+                    .clones
+                    .iter()
+                    .any(|r| &r.id == id && r.stage == crate::clone::Stage::Ready);
+                Plan::Done(close::Outcome::Closed(close::Worktree::Clone(path, ready)))
             } else if !own_worktree(tv) {
                 Plan::Done(close::Outcome::Closed(close::Worktree::NotOurs(path)))
             } else if close.keep_worktree {
@@ -708,7 +714,14 @@ impl App {
         } else {
             format!(" \"{}\"", util::truncate(&untrusted::line(title), 60))
         };
-        let place = if tv.creating {
+        let folder = || {
+            let pending = tv.t.pending_worktree.as_ref().and_then(|p| p.folder.clone());
+            pending
+                .unwrap_or_else(|| worktree::folder_path(worktree::BESIDE, &proj.repo, &tv.t.key))
+        };
+        let place = if tv.creating && proj.sandboxed {
+            format!("making its sandboxed clone {}", untrusted::path(&folder()))
+        } else if tv.creating {
             format!(
                 "creating worktree {}",
                 untrusted::path(&worktree::folder_path(

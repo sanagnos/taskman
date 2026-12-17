@@ -717,7 +717,10 @@ fn a_sandboxed_projects_ticket_from_the_inbox_gets_a_clone_only() {
     assert!(refused.iter().any(|l| l.text.contains("plan is sandboxed")), "{refused:?}");
     assert!(!app.tickets.iter().any(|tv| tv.t.key == "WP-1"));
     let added = reply("0022");
-    assert!(!added.iter().any(|l| l.text.contains("sandboxed")), "{added:?}");
+    assert!(
+        added.iter().any(|l| l.ok && l.text.contains("making its sandboxed clone")),
+        "{added:?}"
+    );
     let i = app.tickets.iter().position(|tv| tv.t.key == "WP-2").expect("not added");
     let t = &app.tickets[i].t;
     assert!(t.pending_worktree.is_some() && t.cwd == repo, "no clone asked for");

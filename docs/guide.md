@@ -542,6 +542,7 @@ When you turn it on, taskman offers to make what Claude Code's folder (`~/.claud
 - **The repository's own Claude settings** (`.claude/settings.json`, its skills, agents and `.mcp.json`) aren't loaded, as the session can write them: only your own settings are. Its `CLAUDE.md` isn't loaded either; the brief asks the session to read it.
 - **Your own hooks** run inside taskman's jail, though outside Claude Code's sandbox, so they can read and run the clone's files, and one that needs a file outside the jail fails. Your status line doesn't show in a sandboxed session: taskman's notes the usage limits and cost, and runs nothing of yours.
 - **Its usage limits and cost are shown, never acted on,** as the session writes them: they don't hold a session at a limit or count towards a spend cap (Settings shows them beside the count, marked as not counted), and an account seen only through sandboxed sessions gets no automatic hold.
+- **Its turns aren't listed in `ctrl+a d`:** its hook keeps no turn history, so read the session's pane, or the branch, for what it did.
 - **Commands you type after `!`** in the session run in taskman's jail but outside Claude Code's sandbox, so they reach any host and your login file: use them as you would your own shell, not for what the session suggests.
 - **Keep git out of your hooks** for sandboxed projects. A hook that runs git in the clone runs it with the clone's git configuration, which the session writes, outside Claude Code's sandbox, where your login file and the network are reachable. taskman pins what runs a program on git's read-only commands (`core.fsmonitor`, signature checks, the pager), for your hooks and for Claude Code's own git, but the session can still name filters and diff programs, or point the repository at configuration of its own.
 
@@ -581,6 +582,7 @@ Before each start, taskman checks the machine, your settings and the repository,
 - **A settings file that can't be read:** fix or remove the file named.
 - **The repository:** a `.git` naming a separate git folder (add the checkout that holds it as the project), a submodule (add the outer repository), or a SHA-256, partial or shallow repository (sandboxed sessions need a full SHA-1 one). A repository or state folder on a drive that can't move files in without replacing one (some network and FUSE drives, and FAT or exFAT ones) is refused too: move the project, or point `XDG_STATE_HOME` at a local Linux drive. Under WSL, Sandbox can't be turned on for a project on a Windows drive: move it into WSL's own disk.
 - **A link in Claude Code's folder** that wasn't there when Sandbox was turned on: turn Sandbox off and on to keep it as yours.
+- **`HOME` or `CLAUDE_CONFIG_DIR` in a clone,** as written or through a link, or leading to nothing: set it where taskman starts to a folder of yours. Likewise a project folder or git folder reached through a link that passes through a clone.
 
 ### What it rests on
 

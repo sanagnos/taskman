@@ -241,6 +241,9 @@ pub enum Worktree {
     None,
     /// Made outside taskman, so taskman leaves it.
     NotOurs(PathBuf),
+    /// A sandboxed session's clone, which a close keeps once its work is fetched when it was
+    /// ready (true), and otherwise takes away, as it holds no work.
+    Clone(PathBuf, bool),
     /// `--keep-worktree`.
     Asked(PathBuf),
     /// Kept, and why: the removal check found work in it, or it changed meanwhile.
@@ -343,6 +346,16 @@ pub fn line(name: &str, project: &str, o: &Outcome) -> Line {
         Outcome::Closed(w) => Line::ok(match w {
             Worktree::None => format!("Closed {name}"),
             Worktree::NotOurs(p) => kept(p, ": taskman didn't create it"),
+            Worktree::Clone(p, true) => format!(
+                "Closed {name}. Its sandboxed clone at {} is kept; its work is being fetched to its \
+                 branch, and taskman shows the user how that went",
+                untrusted::path(p)
+            ),
+            Worktree::Clone(p, false) => format!(
+                "Closed {name}. Its sandboxed clone at {} wasn't ready, so it held no work: what \
+                 was made of it is taken away",
+                untrusted::path(p)
+            ),
             Worktree::Asked(p) => kept(p, " (--keep-worktree)"),
             Worktree::Kept(p, why) => kept(p, &format!(": {why}")),
             Worktree::Removed(done) => format!("Closed {name}. {done}"),

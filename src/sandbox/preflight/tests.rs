@@ -50,7 +50,7 @@ fn machine_look() -> MachineLook {
         programs: Ok(Programs { git: "/usr/bin/git".into(), bwrap: "/usr/bin/bwrap".into() }),
         socat: Ok("/usr/bin/socat".into()),
         exe: Some("/usr/bin/taskman".into()),
-        probe: true,
+        probe: Ok(true),
         jail: None,
         layout: None,
         drives: Ok(Vec::new()),
@@ -511,8 +511,14 @@ fn each_machine_step_refuses_in_order() {
     refused(&e, &machine_look(), "LD_PRELOAD names ./x.so");
     refused(&e, &machine_look(), "; change it where taskman starts, or turn Sandbox off");
     let mut l = machine_look();
-    l.probe = false;
+    l.probe = Ok(false);
     refused(&s, &l, "GIT_CONFIG_COUNT");
+    refused(&s, &l, "install a newer git");
+    // One that couldn't be asked says so, and nothing of its version.
+    l.probe = Err("timed out".into());
+    refused(&s, &l, "couldn't ask /usr/bin/git whether it takes settings from its environment");
+    refused(&s, &l, "(timed out): try again");
+    assert!(!judge_machine(&s, &l).unwrap_err().contains("newer"));
     let mut l = machine_look();
     l.drives = Err("the mounts aren't in the format taskman knows".into());
     refused(&s, &l, "mounts");
@@ -540,12 +546,28 @@ fn each_machine_step_refuses_in_order() {
         ("HOME", "home", "HOME isn't a full path"),
         ("CLAUDE_CONFIG_DIR", "", "CLAUDE_CONFIG_DIR isn't a full path"),
         ("CLAUDE_CONFIG_DIR", "/work/clones/ENG-52/c", "CLAUDE_CONFIG_DIR is in a folder"),
+        ("CLAUDE_CONFIG_DIR", "/home/tester/gone", "CLAUDE_CONFIG_DIR isn't a folder taskman can"),
+        ("HOME", "/home/tester/link-to-clone", "HOME is in a folder"),
+        ("CLAUDE_CONFIG_DIR", "/home/tester/link-to-clone/c", "CLAUDE_CONFIG_DIR is in a folder"),
+        ("CLAUDE_CONFIG_DIR", "/home/tester/to-state", "CLAUDE_CONFIG_DIR is in a folder"),
     ] {
         let mut e = snapshot();
         e.env.retain(|(k, _)| k != name);
         e.env.push((name.into(), value.into()));
-        refused(&e, &machine_look(), said);
+        // Links that lead into a clone and into its own folders, as the look follows them.
+        let mut l = machine_look();
+        l.seen.insert("/home/tester/link-to-clone", Some("/work/clones/ENG-52".into()));
+        l.seen.insert("/home/tester/link-to-clone/c", Some("/work/clones/ENG-52/c".into()));
+        let own = "/home/tester/.local/state/taskman/clones/x/config";
+        l.seen.insert("/home/tester/to-state", Some(own.into()));
+        refused(&e, &l, said);
     }
+    // One of the user's own that leads outside them is fine.
+    let mut e = snapshot();
+    e.env.push(("CLAUDE_CONFIG_DIR".into(), "/home/tester/cfg".into()));
+    let mut l = machine_look();
+    l.seen.insert("/home/tester/cfg", Some("/data/tester/claude".into()));
+    assert!(judge_machine(&e, &l).is_ok());
     let mut r = snapshot();
     r.readable = vec!["/work/acme/docs".into()];
     refused(&r, &machine_look(), "Also readable");
@@ -694,9 +716,15 @@ fn a_real_git_answers_the_probe() {
     let git = crate::sandbox::resolve("git", &std::env::var_os("PATH").unwrap()).unwrap();
     let dir = crate::store::scratch::dir();
     std::fs::create_dir_all(&dir).unwrap();
-    assert!(probe(&git, &dir));
-    assert!(!probe(Path::new("/bin/false"), &dir));
-    assert!(!probe(Path::new("/bin/echo"), &dir), "an answer that isn't the probe's");
+    assert_eq!(probe(&git, &dir), Ok(true));
+    assert_eq!(probe(Path::new("/bin/false"), &dir), Ok(false));
+    assert_eq!(probe(Path::new("/bin/echo"), &dir), Ok(false), "an answer that isn't the probe's");
+    // One that doesn't start, or is stopped by a signal, isn't an old git.
+    assert!(probe(&dir.join("no-git"), &dir).is_err());
+    let killed = dir.join("killed");
+    std::fs::write(&killed, "#!/bin/sh\nkill -9 $$\n").unwrap();
+    std::fs::set_permissions(&killed, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert!(probe(&killed, &dir).unwrap_err().contains("stopped"));
 }
 
 /// A bare shell name passes (`env::SHELLS`) because it's found through `PATH`: the policy hands the
@@ -713,6 +741,7 @@ fn a_bare_shell_is_found_on_the_filtered_path() {
         (PathBuf::from("/usr/bin"), Some(PathBuf::from("/usr/bin"))),
         (PathBuf::from("/work/clones/ENG-52/bin"), Some(PathBuf::from("/work/clones/ENG-52/bin"))),
         (PathBuf::from("/work/acme"), Some(PathBuf::from("/work/acme"))),
+        (PathBuf::from("/home/tester"), Some(PathBuf::from("/home/tester"))),
     ]);
     let p = judge_machine(&s, &l).unwrap();
     let set = |k: &str| p.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
