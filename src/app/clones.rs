@@ -1161,7 +1161,7 @@ impl App {
             let seen = seen_rx.recv_timeout(OBSERVE_LIMIT).unwrap_or_else(|_| {
                 let why = no_answer(&record);
                 let unknown = Found::Unknown(why);
-                Seen { at_path: unknown.clone(), removing: unknown, device: None }
+                Seen { at_path: unknown.clone(), removing: unknown, device: None, unmounted: None }
             });
             let _ = tx.send(Msg::Clone(Reply::Seen { record: id, seen, start }));
         }));

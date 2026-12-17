@@ -636,7 +636,57 @@ fn the_repository_check_says_what_it_found() {
     let mut git = crate::clone::tests::isolated_git();
     assert!(git.args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
     assert_eq!(git_dir(&dir), Ok(()));
-    assert!(git_dir(&dir.join("gone")).unwrap_err().contains("couldn't tell"));
+    assert!(git_dir(&dir.join("gone")).unwrap_err().ends_with("the folder is gone"));
+    // A repository that isn't one as git and taskman read it alike says what to check.
+    std::fs::remove_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".git"), "gitdir: elsewhere\n").unwrap();
+    assert!(git_dir(&dir).unwrap_err().contains("names a folder that isn't there"));
+}
+
+/// Where `the_repository_check_runs_no_program` runs the folder step again, in a process of its
+/// own: the repository and the marker its stub git writes.
+const FOLDER_STEP_ALONE: &str = "TASKMAN_PREFLIGHT_FOLDER_STEP";
+
+/// The preflight's folder step runs nothing from the TUI's environment, which can name what a
+/// session wrote: its `PATH` naming a clone's `bin`, whose `git` leaves a marker, and an
+/// `LD_PRELOAD` naming a library there. Run again in a process of its own with that environment,
+/// as a test can't change its own process's.
+#[test]
+fn the_repository_check_runs_no_program() {
+    if let Some(dir) = std::env::var_os(FOLDER_STEP_ALONE).map(PathBuf::from) {
+        let repo = dir.join("acme");
+        let snapshot = Snapshot { repo: repo.clone(), ..snapshot() };
+        let look = look_folder(&snapshot);
+        println!("looked: {:?}", look.git_dir);
+        return;
+    }
+    let dir = crate::store::scratch::dir().join("preflight-runs-nothing");
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("clones/acme-ENG-52/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let marker = dir.join("ran");
+    let stub = format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", marker.display());
+    std::fs::write(bin.join("git"), stub).unwrap();
+    std::fs::set_permissions(bin.join("git"), std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .unwrap();
+    let repo = dir.join("acme");
+    std::fs::create_dir_all(&repo).unwrap();
+    let mut git = crate::clone::tests::isolated_git();
+    assert!(git.args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "sandbox::preflight::tests::the_repository_check_runs_no_program"])
+        .args(["--nocapture", "--test-threads=1"])
+        .env(FOLDER_STEP_ALONE, &dir)
+        .env("PATH", path)
+        .env("LD_PRELOAD", bin.join("x.so"))
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && printed.contains("looked: Ok(())"), "{printed}");
+    let ran = std::fs::read_to_string(&marker).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(ran, "", "the clone's git ran");
 }
 
 #[test]

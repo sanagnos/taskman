@@ -554,8 +554,10 @@ fn the_cages_environment_is_the_allow_list() {
     ]
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
+    .chain(pins())
     .collect();
     assert_eq!(env, want);
+    assert_eq!(env["GIT_CONFIG_KEY_0"], "core.fsmonitor");
 
     // The config folder the user names, by the path the cage shows; defaults for what's unset.
     i.env.retain(|(k, _)| !["TERM", "LANG", "PATH"].contains(&k.to_str().unwrap()));
@@ -566,6 +568,51 @@ fn the_cages_environment_is_the_allow_list() {
     assert_eq!(get("TERM").as_deref(), Some("xterm-256color"));
     assert_eq!(get("LANG").as_deref(), Some("C.UTF-8"));
     assert_eq!(get("PATH").as_deref(), Some("/usr/bin:/bin"));
+}
+
+/// The variables that pin git's configuration in the cage (`env::GIT_PINS`).
+fn pins() -> Vec<(String, String)> {
+    let pins = crate::sandbox::env::GIT_PINS;
+    let mut out = vec![("GIT_CONFIG_COUNT".to_string(), pins.len().to_string())];
+    for (n, (k, v)) in pins.iter().enumerate() {
+        out.push((format!("GIT_CONFIG_KEY_{n}"), k.to_string()));
+        out.push((format!("GIT_CONFIG_VALUE_{n}"), v.to_string()));
+    }
+    out
+}
+
+/// git given the cage's pins runs no fsmonitor a clone's configuration names, as the CLI's own
+/// git and the user's hooks' would be told to, through `commondir` or `.git/config`: without them
+/// it does.
+#[test]
+fn the_cages_git_runs_no_fsmonitor_the_clone_names() {
+    let dir = crate::store::scratch::dir().join("cage-fsmonitor");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("ran");
+    let hook = dir.join("monitor");
+    std::fs::write(&hook, format!("#!/bin/sh\necho x >> '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let git = || {
+        let mut git = crate::clone::tests::isolated_git();
+        git.current_dir(&dir);
+        git
+    };
+    assert!(git().args(["init", "-q"]).status().unwrap().success());
+    let set = git().args(["config", "core.fsmonitor"]).arg(&hook).status().unwrap();
+    assert!(set.success());
+    let status = |pinned: bool| {
+        let _ = std::fs::remove_file(&marker);
+        let mut cmd = git();
+        if pinned {
+            cmd.envs(pins());
+        }
+        assert!(cmd.args(["status", "--porcelain"]).output().unwrap().status.success());
+        marker.exists()
+    };
+    assert!(status(false), "git ran no fsmonitor even unpinned: the test sees nothing");
+    assert!(!status(true), "the clone's fsmonitor ran with the cage's pins");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The cage isn't built from a relative path or one with `..`, a clone that overlaps its own
@@ -1183,6 +1230,9 @@ fn the_cage_holds_only_what_it_permits() {
         "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL",
     ]
     .into();
+    let pins = pins();
+    let allowed: BTreeSet<&str> =
+        allowed.into_iter().chain(pins.iter().map(|(k, _)| &k[..])).collect();
     assert_eq!(names, allowed);
     let path = format!("PATH={}:/usr/bin:/bin", home.join(".cargo/bin").display());
     assert!(inside.contains(&path), "{inside:?}");

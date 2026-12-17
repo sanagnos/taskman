@@ -245,22 +245,21 @@ pub fn look_folder(s: &Snapshot) -> FolderLook {
     FolderLook { git_dir, resolved, found, dot_git }
 }
 
-/// Whether `repo` is definitely a repository: `git rev-parse --git-dir` answered, in time.
+/// Whether `repo` is a repository taskman makes clones of, read from its files as git reads them
+/// (`git::project_folders`). No git runs here: this step comes before the preflight has found a
+/// git apart from the folders sessions write (`Programs::find_apart`) or cleared the environment,
+/// and a `git` on the TUI's `PATH`, or a library `LD_PRELOAD` names, could be a session's.
 fn git_dir(repo: &Path) -> Result<(), String> {
-    let shown = crate::untrusted::path(repo);
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["rev-parse", "--git-dir"]).current_dir(repo);
-    match crate::proc::run(&mut cmd, GIT_LIMIT) {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(_) => Err(format!(
+    let Err(e) = crate::git::project_folders(repo) else { return Ok(()) };
+    let any = |name: &str| repo.join(name).symlink_metadata().is_ok();
+    if repo.is_dir() && !any(".git") && !any("HEAD") {
+        let shown = crate::untrusted::path(repo);
+        return Err(format!(
             "{shown} isn't a git repository: turn Sandbox off for this project; it needs a git \
              repository"
-        )),
-        Err(e) => Err(format!(
-            "taskman couldn't tell whether {shown} is a git repository ({e}); press Enter to try \
-             again"
-        )),
+        ));
     }
+    Err(e.to_string())
 }
 
 /// Steps 1 and 2: the repository, and the folder the session starts in.

@@ -540,7 +540,8 @@ When you turn it on, taskman offers to make what Claude Code's folder (`~/.claud
 - **The network:** Bash's commands reach only Also reachable. WebFetch is off. Claude Code itself reaches Anthropic's API, and its own process isn't held to the list.
 - **Off:** MCP servers (yours, the repository's `.mcp.json` and claude.ai connectors; a `managed-mcp.json` refuses the start) and plugins, with their hooks. So are plan mode, the question dialog and the `taskman` commands. Edits in the clone go through without asking, and anything that would ask is refused; the session is told so in its brief.
 - **The repository's own Claude settings** (`.claude/settings.json`, its skills, agents and `.mcp.json`) aren't loaded, as the session can write them: only your own settings are. Its `CLAUDE.md` isn't loaded either; the brief asks the session to read it.
-- **Your own hooks and status line** run inside taskman's jail, though outside Claude Code's sandbox, so they can read and run the clone's files, and one that needs a file outside the jail fails.
+- **Your own hooks** run inside taskman's jail, though outside Claude Code's sandbox, so they can read and run the clone's files, and one that needs a file outside the jail fails. Your status line doesn't show in a sandboxed session: taskman's notes the usage limits and cost, and runs nothing of yours.
+- **Keep git out of your hooks** for sandboxed projects. A hook that runs git in the clone runs it with the clone's git configuration, which the session writes, outside Claude Code's sandbox, where your login file and the network are reachable. taskman pins what runs a program on git's read-only commands (`core.fsmonitor`, signature checks, the pager), for your hooks and for Claude Code's own git, but the session can still name filters and diff programs, or point the repository at configuration of its own.
 
 ### How its work comes back
 
@@ -563,7 +564,7 @@ To look at a kept clone without running git there:
 - **Don't run git in it,** nor anything that does on its own: a shell prompt that shows git, or an editor, runs git there, with the session's settings, just by entering or opening the folder.
 - **Delete it** when you're done: `chmod -R u+rwx /src/acme-ENG-52`, then `rm -rf /src/acme-ENG-52`.
 
-A kept clone you delete is forgotten at taskman's next start, or within a minute (`ENG-52's kept clone at /src/acme-ENG-52 is gone, so it's forgotten; ENG-52 can be added again`). Until then the ticket can't be added again, as the clone still holds its folder and branch.
+A kept clone you delete is forgotten at taskman's next start, or within a minute (`ENG-52's kept clone at /src/acme-ENG-52 is gone, so it's forgotten; ENG-52 can be added again`). Until then the ticket can't be added again, as the clone still holds its folder and branch. One that's missing while its project's repository is missing too, or whose folder's drive has changed, is kept instead, as a drive that isn't mounted looks the same.
 
 Deleting a project forgets its kept clones; the folders stay, for you to delete. So does a clone whose last fetch has failed at least once (its repository is gone, say), whose last work then stays only in the clone. The confirmation names each clone it forgets (`ENG-5's last work wasn't fetched; its clone stays at /src/web-ENG-5, closed off`), and once any folder not yet closed off is, the toast says the same. A clone whose close is still trying holds the deletion (`ENG-5's clone is still closing; once it's kept, delete it`), and so does one whose ticket is still open: close the ticket first. Removing a clone on its own, once nothing in it would be lost, comes in a later version.
 
@@ -590,7 +591,7 @@ The jail is the boundary: what isn't put in it doesn't exist for the session. In
 
 With the entries the offer makes, everything of Claude Code's usual layout is covered at every start, and only a name a later Claude Code adds rests on its own rules. Without them, the entries the Sandbox row names do: what a session or an IDE makes there can be read and written by later sessions under Claude Code's rules alone, though Bash still can't see the folder. IDE auto-connect is off in sandboxed sessions either way.
 
-It doesn't cover: Claude Code's own network access; settings your organisation manages from Anthropic's servers, which taskman can't see and which can loosen the policy; secrets in files every user can read; disk use, which only the state folder's drive bounds; sockets in the abstract namespace, which your hooks, status line and MCP servers outside Claude Code's sandbox share with the host; and work left only in `/tmp`, which goes with the session.
+It doesn't cover: Claude Code's own network access; settings your organisation manages from Anthropic's servers, which taskman can't see and which can loosen the policy; secrets in files every user can read; disk use, which only the state folder's drive bounds; sockets in the abstract namespace, which your hooks and MCP servers outside Claude Code's sandbox share with the host; what git run in the clone by your hooks or Claude Code's own git runs of the clone's git configuration, beyond the settings taskman pins; and work left only in `/tmp`, which goes with the session.
 
 ## Agents
 

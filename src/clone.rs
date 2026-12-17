@@ -468,6 +468,11 @@ pub struct Seen {
     /// The device of the folder at the path, as seen in this boot, when it's the record's: saved
     /// in the record once its token matched in a boot other than its device's (`renewed`).
     pub device: Option<Device>,
+    /// Why a folder absent at its path may still be there, on a drive that isn't mounted, its
+    /// mount point left empty: its project's repository is gone too, or the folder it was in is
+    /// on another device than the record's, as seen in this boot. None when its absence can be
+    /// taken as deleted, and when it isn't absent.
+    pub unmounted: Option<String>,
 }
 
 /// `record`'s identity with its device as `seen` in this boot, when that's new and the folder at
@@ -571,8 +576,13 @@ pub fn recover(record: &Record, owned: bool, seen: &Seen) -> Action {
                 },
             }
         }
-        // Deleted, as the user was told they may: only a folder seen to be gone, its parent there.
-        Stage::Kept if seen.at_path == Found::Absent && seen.removing == Found::Absent => {
+        // Deleted, as the user was told they may: only a folder seen to be gone, its parent there,
+        // and not as a drive that isn't mounted leaves it.
+        Stage::Kept
+            if seen.at_path == Found::Absent
+                && seen.removing == Found::Absent
+                && seen.unmounted.is_none() =>
+        {
             Action::Forget
         }
         Stage::Kept if record.sealed => Action::Keep,
@@ -624,7 +634,7 @@ pub fn has_birth(r: &Record) -> bool {
 pub fn observe(record: &Record) -> Seen {
     let Some(parent) = record.real.parent() else {
         let none = Found::Unknown("its path has no parent".into());
-        return Seen { at_path: none.clone(), removing: none, device: None };
+        return Seen { at_path: none.clone(), removing: none, device: None, unmounted: None };
     };
     let dir = match open_dir(None, parent.as_os_str()) {
         Ok(d) => d,
@@ -632,11 +642,11 @@ pub fn observe(record: &Record) -> Seen {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let why =
                 Found::Unknown(format!("{} isn't there; is its drive mounted?", untrusted(parent)));
-            return Seen { at_path: why.clone(), removing: why, device: None };
+            return Seen { at_path: why.clone(), removing: why, device: None, unmounted: None };
         }
         Err(e) => {
             let why = Found::Unknown(format!("couldn't look in {}: {e}", untrusted(parent)));
-            return Seen { at_path: why.clone(), removing: why, device: None };
+            return Seen { at_path: why.clone(), removing: why, device: None, unmounted: None };
         }
     };
     let name = record.real.file_name().unwrap_or_default();
@@ -663,7 +673,22 @@ pub fn observe(record: &Record) -> Seen {
         },
     };
     let (at_path, device) = look(name);
-    Seen { at_path, removing: look(OsStr::new(&record.removing_name())).0, device }
+    let unmounted = (at_path == Found::Absent).then(|| unmounted(record, &dir, parent)).flatten();
+    Seen { at_path, removing: look(OsStr::new(&record.removing_name())).0, device, unmounted }
+}
+
+/// Why `record`'s folder, absent from `parent` (open as `dir`), may be on a drive that isn't
+/// mounted rather than deleted (`Seen::unmounted`).
+fn unmounted(record: &Record, dir: &OwnedFd, parent: &Path) -> Option<String> {
+    let repo = &record.owner.repo;
+    if !repo.is_dir() {
+        return Some(format!("{} isn't there either; is its drive mounted?", untrusted(repo)));
+    }
+    let saved = record.identity.and_then(|i| i.device)?;
+    let now = identity(dir).ok()?.device?;
+    (saved.boot == now.boot && saved.dev != now.dev).then(|| {
+        format!("{} is on another drive than it was; is its drive mounted?", untrusted(parent))
+    })
 }
 
 fn untrusted(p: &Path) -> String {
@@ -1079,7 +1104,7 @@ pub(crate) mod tests {
     }
 
     fn seen(at_path: Found, removing: Found) -> Seen {
-        Seen { at_path, removing, device: None }
+        Seen { at_path, removing, device: None, unmounted: None }
     }
 
     fn ours(token: bool) -> Found {
@@ -1141,6 +1166,10 @@ pub(crate) mod tests {
         // Kept, its folder gone: forgotten, sealed or not; one that can't be seen is waited on.
         assert_eq!(recover(&record(Stage::Kept), true, &none), Action::Forget);
         assert_eq!(recover(&sealed, true, &none), Action::Forget);
+        // Unless it may be on a drive that isn't mounted: kept, unsaid.
+        let unmounted = Seen { unmounted: Some("is its drive mounted?".into()), ..none.clone() };
+        assert_eq!(recover(&record(Stage::Kept), true, &unmounted), Action::Keep);
+        assert_eq!(recover(&sealed, true, &unmounted), Action::Keep);
         let left_removing = seen(Absent, ours(false));
         assert_eq!(recover(&record(Stage::Kept), true, &left_removing), Action::Seal(At::Removing));
     }
@@ -1285,6 +1314,8 @@ pub(crate) mod tests {
         let root = crate::store::state_dir().join("clone-observe");
         std::fs::create_dir_all(&root).unwrap();
         let mut r = record(Stage::Cloning);
+        r.owner.repo = root.join("acme");
+        std::fs::create_dir_all(&r.owner.repo).unwrap();
         r.path = root.join("c");
         r.real = std::fs::canonicalize(&root).unwrap().join("c");
         assert_eq!(observe(&r), seen(Found::Absent, Found::Absent));
@@ -1317,6 +1348,26 @@ pub(crate) mod tests {
         std::fs::remove_file(&r.path).unwrap();
         std::fs::create_dir(&r.path).unwrap();
         assert_eq!(observe(&r).at_path, Found::Other);
+        // Absent, with its repository gone too: maybe a drive that isn't mounted, its mount
+        // point left empty.
+        std::fs::remove_dir(&r.path).unwrap();
+        assert_eq!(observe(&r).unmounted, None);
+        let repo = std::mem::replace(&mut r.owner.repo, root.join("gone"));
+        let why = observe(&r).unmounted.unwrap();
+        assert!(why.ends_with("gone isn't there either; is its drive mounted?"), "{why}");
+        r.owner.repo = repo;
+        // Or its parent on another device than the record's, in this boot; in another boot the
+        // number says nothing.
+        let mut id = r.identity.unwrap();
+        let device = id.device.unwrap();
+        id.device = Some(Device { dev: device.dev + 1, ..device });
+        r.identity = Some(id);
+        let why = observe(&r).unmounted.unwrap();
+        assert!(why.ends_with("is on another drive than it was; is its drive mounted?"), "{why}");
+        id.device =
+            Some(Device { dev: device.dev + 1, boot: [device.boot[0] ^ 1, device.boot[1]] });
+        r.identity = Some(id);
+        assert_eq!(observe(&r).unmounted, None);
         // Its parent gone, as a drive that isn't mounted: nothing can be told.
         r.real = root.join("unmounted/c");
         assert!(matches!(observe(&r).at_path, Found::Unknown(why) if why.contains("mounted")));
@@ -1389,6 +1440,7 @@ pub(crate) mod tests {
             at_path,
             removing: Found::Absent,
             device,
+            unmounted: None,
         };
         let ours = |token| Found::Ours { token, sealed: false };
         let renewed = renewed(&r, &seen(ours(true), Some(now)));

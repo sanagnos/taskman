@@ -342,6 +342,7 @@ fn a_clone_found_after_a_reboot_has_its_device_saved_again() {
         at_path: crate::clone::Found::Ours { token: true, sealed: false },
         removing: crate::clone::Found::Absent,
         device: Some(now),
+        unmounted: None,
     };
     app.on_clone(Reply::Seen { record: r.id.clone(), seen, start: true });
     let saved = saved().clones.into_iter().find(|s| s.id == r.id).expect("dropped");
@@ -633,7 +634,7 @@ fn a_record_not_yet_recovered_holds_its_ticket() {
 
     stage(&mut app, &r.id, Stage::Cloning);
     let unknown = Found::Unknown("its drive isn't mounted".into());
-    let seen = Seen { at_path: unknown.clone(), removing: unknown, device: None };
+    let seen = Seen { at_path: unknown.clone(), removing: unknown, device: None, unmounted: None };
     apply(&mut app, Msg::Clone(Reply::Seen { record: r.id.clone(), seen, start: true }));
     let Err(crate::close::Outcome::Unsaved(why)) = app.close_at(i) else { panic!("closed") };
     assert!(why.contains("left alone this run: its drive isn't mounted"), "{why}");
@@ -1631,8 +1632,12 @@ fn every_turns_end_imports_once_more() {
     turn(&mut app, &|| std::fs::write(outbox.join("stop"), "2").unwrap());
     assert!(!app.fetching.contains(&id));
     let found = crate::clone::Found::Ours { token: true, sealed: false };
-    let seen =
-        crate::clone::Seen { at_path: found, removing: crate::clone::Found::Absent, device: None };
+    let seen = crate::clone::Seen {
+        at_path: found,
+        removing: crate::clone::Found::Absent,
+        device: None,
+        unmounted: None,
+    };
     app.on_clone(Reply::Seen { record: id.clone(), seen, start: true });
     assert!(!app.recovering.contains_key(&id), "not recovered");
     assert!(app.fetching.contains(&id), "not imported once recovered");
@@ -2129,7 +2134,8 @@ fn looked(app: &mut App) {
 }
 
 /// A kept clone whose folder the user deleted, as they were told they may, is forgotten at the
-/// next look, so its ticket can be added again; one that can't be looked at is kept, unsaid.
+/// next look, so its ticket can be added again; one that can't be looked at, or whose repository
+/// is gone too, as on a drive that isn't mounted, is kept, unsaid.
 #[test]
 fn a_kept_clone_deleted_by_hand_is_forgotten() {
     if no_jail() || skipped_as_root() {
@@ -2154,6 +2160,16 @@ fn a_kept_clone_deleted_by_hand_is_forgotten() {
     sh(&parent, &format!("chmod -R u+rwx {0} && rm -rf {0}", r.path.display()));
     app.poll_status();
     assert!(app.recovering.is_empty(), "looked at again at once");
+    // Its repository gone too, as when the drive they're both on isn't mounted: kept, unsaid.
+    let repo = r.owner.repo.clone();
+    let aside = repo.with_extension("aside");
+    std::fs::rename(&repo, &aside).unwrap();
+    app.kept_looked = None;
+    app.poll_status();
+    looked(&mut app);
+    std::fs::rename(&aside, &repo).unwrap();
+    assert!(record(&app, &r.id).is_some(), "forgotten with its repository gone");
+    assert_eq!(toast(&app).map(str::to_string), said);
     app.kept_looked = None;
     app.poll_status();
     assert!(app.recovering.contains_key(&r.id), "not looked at");

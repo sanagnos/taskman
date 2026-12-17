@@ -678,8 +678,8 @@ fn plain_absolute(p: &Path) -> bool {
 /// The cage's environment, an allow-list: `PATH`, the host's toolchain folders on it in its own
 /// order (those under a folder shown) and then the system's; who the user is and the terminal and
 /// locale's settings, as the host has them; `/tmp`; the config folder, when the user names one;
-/// the caches, the clone's own; updates and claude.ai's MCP servers off; and the proxies, unless
-/// one holds credentials, which is Err.
+/// the caches, the clone's own; updates and claude.ai's MCP servers off; git's pins
+/// (`env::GIT_PINS`); and the proxies, unless one holds credentials, which is Err.
 fn environment(i: &CageInputs) -> Result<Vec<(OsString, OsString)>, String> {
     let host = |k: &str| i.env.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let mut path: Vec<PathBuf> = Vec::new();
@@ -715,6 +715,15 @@ fn environment(i: &CageInputs) -> Result<Vec<(OsString, OsString)>, String> {
         ("CLAUDE_CODE_AUTO_CONNECT_IDE".into(), "false".into()),
         ("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL".into(), "1".into()),
     ];
+    // git's configuration that runs a program on a read-only command, pinned for every git in
+    // the cage: the CLI's own and the user's hooks' run outside Claude Code's sandbox, and read the
+    // clone's git configuration, which the session writes. A settings file whose `env` would put
+    // its own over them refuses the start (`env::overrides_pins`).
+    env.push(("GIT_CONFIG_COUNT".into(), super::env::GIT_PINS.len().to_string().into()));
+    for (n, (k, v)) in super::env::GIT_PINS.iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{n}").into(), (*k).into()));
+        env.push((format!("GIT_CONFIG_VALUE_{n}").into(), (*v).into()));
+    }
     for k in ["USER", "LOGNAME", "COLORTERM", "TZ"] {
         if let Some(v) = host(k) {
             env.push((k.into(), v));
