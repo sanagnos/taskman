@@ -245,6 +245,14 @@ impl App {
                 self.detach();
                 return;
             }
+            // Pressed from habit before the check answers: said, rather than seeming to do nothing.
+            Mode::ConfirmClose
+                if self.close_checking.is_some()
+                    && matches!(key.code, KeyCode::Char('r' | 'd')) =>
+            {
+                self.toast("Still checking the worktree: removing it is offered once that's done");
+                return;
+            }
             // A dialog waits for Enter (yes) or Esc (cancel), so a stray key can't answer it.
             Mode::ConfirmClose
             | Mode::ConfirmDeleteProject(_)

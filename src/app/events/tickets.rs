@@ -1,4 +1,5 @@
 use super::*;
+use crate::worktree::RemoveCheck;
 
 // ---- closing a ticket ----------------------------------------------------------------------
 
@@ -49,7 +50,10 @@ fn closing_says_when_the_worktree_could_not_be_checked() {
         "{why}"
     );
     let screen = draw(&mut app, 80, 24);
-    assert!(screen.contains("couldn't be checked (git isn't run in"), "{screen}");
+    assert!(
+        screen.contains("they couldn't be") && screen.contains("checked (git isn't run in"),
+        "{screen}"
+    );
     // Nothing is offered: `r` does nothing, Enter closes and keeps the folder.
     app.on_key(key(KeyCode::Char('r')));
     assert!(matches!(app.mode, Mode::ConfirmClose));
@@ -131,12 +135,19 @@ fn the_close_dialog_opens_while_the_worktree_is_checked() {
     let screen = draw(&mut app, 80, 24);
     assert!(screen.contains("Checking the worktree…"), "{screen}");
     assert!(!screen.contains("close and remove"), "{screen}");
-    // Not offered yet: `r` does nothing.
-    app.on_key(key(KeyCode::Char('r')));
-    assert!(matches!(app.mode, Mode::ConfirmClose));
-    assert!(app.tickets.iter().any(|tv| tv.t.key == "ENG-52"));
+    // Not offered yet: `r` and `d` say so, and close nothing.
+    for c in ['r', 'd'] {
+        app.toast = None;
+        app.on_key(key(KeyCode::Char(c)));
+        assert!(matches!(app.mode, Mode::ConfirmClose));
+        assert!(app.tickets.iter().any(|tv| tv.t.key == "ENG-52"));
+        assert_eq!(
+            toast(&app),
+            Some("Still checking the worktree: removing it is offered once that's done")
+        );
+    }
 
-    settle_until(&mut app, |app| app.close_checking.is_none());
+    take_close_check(&mut app);
     assert!(app.close_check.as_ref().is_some_and(|c| c.safe()));
     let screen = draw(&mut app, 80, 24);
     assert!(screen.contains("r close and remove"), "{screen}");
@@ -155,7 +166,7 @@ fn closing_before_the_check_answers_keeps_the_worktree() {
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::Normal));
     assert!(!app.tickets.iter().any(|tv| tv.t.key == "ENG-52"));
-    settle(&mut app);
+    take_close_check(&mut app);
     assert!(app.close_check.is_none() && app.close_checking.is_none());
     assert!(app.removing.is_empty() && wt.exists());
 }
@@ -171,7 +182,7 @@ fn a_late_worktree_check_is_dropped() {
     prefix(&mut app, KeyCode::Char('x'));
     app.on_key(key(KeyCode::Esc));
     assert!(app.close_checking.is_none());
-    settle(&mut app);
+    take_close_check(&mut app);
     assert!(matches!(app.mode, Mode::Normal));
     assert!(app.close_check.is_none());
 
@@ -182,12 +193,52 @@ fn a_late_worktree_check_is_dropped() {
     prefix(&mut app, KeyCode::Char('x'));
     assert!(matches!(app.mode, Mode::ConfirmClose));
     assert!(app.close_checking.is_none());
-    settle(&mut app);
+    take_close_check(&mut app);
     assert!(app.close_check.is_none(), "ENG-52's check offered in acme-lead's dialog");
     assert_eq!(selected(&app), "acme-lead");
     // So Enter closes the agent alone, and ENG-52's worktree stays.
     app.on_key(key(KeyCode::Enter));
     assert!(app.removing.is_empty() && wt.exists());
+}
+
+/// The dialog stays where it is and as big from the check to its answer, whichever it is, so it
+/// doesn't jump as the answer lands.
+#[test]
+fn the_close_dialog_keeps_its_place_when_the_check_answers() {
+    let (mut app, _) = at_eng_52();
+    prefix(&mut app, KeyCode::Char('x'));
+    app.close_checking = Some((u64::MAX, ("/src/acme".into(), "ENG-52".into())));
+    let checking = dialog_at(&draw(&mut app, 80, 24), "Confirm");
+    let check = |problems: &[&str], ignored: &[&str]| RemoveCheck {
+        path: "/src/acme-ENG-52".into(),
+        problems: problems.iter().map(|s| s.to_string()).collect(),
+        branch: Some("eng-52-login".into()),
+        kept_branch: None,
+        head: "0123456".into(),
+        ignored: ignored.iter().map(|s| s.to_string()).collect(),
+    };
+    let answers = [
+        (Some(check(&[], &[])), None, "r close and remove"),
+        (Some(check(&[], &[".env", "data.db"])), None, "d close and delete them"),
+        (Some(check(&["2 uncommitted files"], &[".env"])), None, "uncommitted files and ignored"),
+        (None, Some("git worktree failed: not a git repository".into()), "couldn't be"),
+    ];
+    for (found, unchecked, shows) in answers {
+        app.close_checking = None;
+        (app.close_check, app.close_unchecked) = (found, unchecked);
+        let screen = draw(&mut app, 80, 24);
+        assert!(screen.contains(shows), "{screen}");
+        assert_eq!(dialog_at(&screen, "Confirm"), checking, "{screen}");
+    }
+}
+
+/// Takes the next message the App's threads send, which must be the close dialog's worktree
+/// check, and applies it: so a test that it's dropped knows it came.
+fn take_close_check(app: &mut App) {
+    let msg = app.rx.recv_timeout(std::time::Duration::from_secs(10)).expect("no check came");
+    assert!(matches!(msg, Msg::CloseChecked(..)), "another message came first");
+    app.tx.send(msg).unwrap();
+    app.drain_messages();
 }
 
 /// A check that panicked offers nothing and says so, as one git failed.
@@ -201,7 +252,7 @@ fn a_worktree_check_that_panicked_offers_nothing() {
     open_close_dialog(&mut app);
     assert!(app.close_check.is_none() && app.close_unchecked.is_some());
     let screen = draw(&mut app, 80, 24);
-    assert!(screen.contains("couldn't be checked"), "{screen}");
+    assert!(screen.contains("checked (taskman hit a bug"), "{screen}");
 }
 
 /// Removal holds the ticket's owner lock, which keeps a new session out of the folder while git

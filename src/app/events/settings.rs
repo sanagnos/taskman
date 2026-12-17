@@ -971,25 +971,6 @@ fn an_answer_read_after_a_focus_in_or_a_resize_is_not_typed() {
     assert!(!app.theme.light);
 }
 
-/// Where the dialog titled `title` is on `screen`, as `draw` gives it: the rows of its top and
-/// bottom borders and the column of its left one.
-fn dialog_at(screen: &str, title: &str) -> (usize, usize, usize) {
-    let rows: Vec<Vec<char>> = screen.lines().map(|l| l.chars().collect()).collect();
-    let top = format!("╭ {title} ");
-    let (y, col) = rows
-        .iter()
-        .enumerate()
-        .find_map(|(y, row)| {
-            let line: String = row.iter().collect();
-            line.find(&top).map(|at| (y, line[..at].chars().count()))
-        })
-        .unwrap_or_else(|| panic!("no {title} dialog:\n{screen}"));
-    let bottom = (y + 1..rows.len())
-        .find(|&b| rows[b].get(col) == Some(&'╰'))
-        .unwrap_or_else(|| panic!("{title} dialog has no bottom:\n{screen}"));
-    (y, col, bottom)
-}
-
 /// The fields a form shows.
 fn shown_fields(form: &crate::app::Form) -> usize {
     form.fields.iter().filter(|f| !f.hidden).count()

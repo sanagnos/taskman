@@ -76,6 +76,25 @@ fn prefix(app: &mut App, code: KeyCode) {
     app.on_key(key(code));
 }
 
+/// Where the dialog titled `title` is on `screen`, as `draw` gives it: the rows of its top and
+/// bottom borders and the column of its left one.
+fn dialog_at(screen: &str, title: &str) -> (usize, usize, usize) {
+    let rows: Vec<Vec<char>> = screen.lines().map(|l| l.chars().collect()).collect();
+    let top = format!("╭ {title} ");
+    let (y, col) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(y, row)| {
+            let line: String = row.iter().collect();
+            line.find(&top).map(|at| (y, line[..at].chars().count()))
+        })
+        .unwrap_or_else(|| panic!("no {title} dialog:\n{screen}"));
+    let bottom = (y + 1..rows.len())
+        .find(|&b| rows[b].get(col) == Some(&'╰'))
+        .unwrap_or_else(|| panic!("{title} dialog has no bottom:\n{screen}"));
+    (y, col, bottom)
+}
+
 /// Opens the close dialog on the selected ticket, waiting for its worktree check if one runs.
 fn open_close_dialog(app: &mut App) {
     prefix(app, KeyCode::Char('x'));
