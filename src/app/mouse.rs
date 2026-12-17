@@ -34,7 +34,7 @@ impl App {
         };
         let (jira, gh) = (self.areas.jira, self.areas.gh);
         // An agent's board fills the right column, as one panel.
-        if self.selected().is_some_and(|tv| tv.t.agent.is_some()) {
+        if self.viewed().is_some_and(|tv| tv.t.agent.is_some()) {
             let board = match (jira, gh) {
                 (Some(j), Some(g)) => Some(j.union(g)),
                 (j, g) => j.or(g),
@@ -53,6 +53,9 @@ impl App {
     }
 
     pub fn on_mouse(&mut self, ev: MouseEvent) {
+        if self.tiled() {
+            self.follow_cursor();
+        }
         if let Mode::Help(h) = &mut self.mode {
             match ev.kind {
                 MouseEventKind::ScrollUp => h.top = h.top.saturating_sub(3),
@@ -77,10 +80,17 @@ impl App {
             }
             return;
         }
+        if matches!(self.mode, Mode::Answer(_)) {
+            self.answer_mouse(ev);
+            return;
+        }
         if !matches!(self.mode, Mode::Normal) {
             return;
         }
         let pos = Position::new(ev.column, ev.row);
+        if self.tiled() && self.tiles_mouse(ev, pos) {
+            return;
+        }
         let a = self.areas;
         match ev.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -100,8 +110,15 @@ impl App {
                     self.scroll_selection(if up { -step } else { step });
                     return;
                 }
-                if a.claude.contains(pos) {
-                    self.scroll_claude_at(pos, up);
+                if a.claude.contains(pos) && self.tiles_held() {
+                    // While keys are held, as in the needs-you view: a CLI that asked for the
+                    // mouse gets no wheel, though one that didn't scrolls here.
+                    let session = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref());
+                    if let Some(s) = session.filter(|s| !s.wants_mouse()) {
+                        s.scroll(if up { 3 } else { -3 });
+                    }
+                } else if a.claude.contains(pos) {
+                    self.scroll_claude_at(self.sel, pos, up);
                 } else if a.sidebar.contains(pos) {
                     // The selection stays put, even once it's scrolled out of view; the list
                     // clamps the position as it's drawn.
@@ -126,7 +143,9 @@ impl App {
                 self.selection = None;
                 self.drag = None;
                 let clicks = self.click_count(pos);
-                match self.sidebar_hits.iter().find(|(r, _)| r.contains(pos)) {
+                // Tiles draws no sidebar, so none of its cards are under the pointer.
+                let sidebar = if self.tiled() { None } else { Some(&self.sidebar_hits) };
+                match sidebar.and_then(|h| h.iter().find(|(r, _)| r.contains(pos))) {
                     // A press may turn into a drag (see `reorder.rs`); a project's header folds
                     // on release, once it's known not to have. Either way it makes the project
                     // the current one.
@@ -199,6 +218,22 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The mouse in the Tiles layout: a click on the breadcrumb, a tile or a card, and on the
+    /// tiles anything at all, as no session or panel is shown. True when it used the event.
+    fn tiles_mouse(&mut self, ev: MouseEvent, pos: Position) -> bool {
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) if self.tiles_click(pos) => {
+                self.selection = None;
+                true
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if self.session_hidden() => {
+                self.tiles_wheel(ev.kind == MouseEventKind::ScrollUp);
+                true
+            }
+            _ => self.session_hidden(),
         }
     }
 
@@ -393,11 +428,58 @@ impl App {
         });
     }
 
-    /// Scrolls the Claude pane. Claude Code's full-screen mode has no scrollback for us to
-    /// walk through: it scrolls itself when it gets mouse-wheel events, so pass them on.
-    fn scroll_claude_at(&mut self, pos: Position, up: bool) {
+    /// The needs-you view's mouse: a click on a session in the sidebar shows it, and the wheel
+    /// scrolls the list or the session shown. No text is selected there.
+    fn answer_mouse(&mut self, ev: MouseEvent) {
+        self.follow_answer();
+        let pos = Position::new(ev.column, ev.row);
+        let up = ev.kind == MouseEventKind::ScrollUp;
+        match ev.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if self.areas.claude.contains(pos) {
+                    let held = matches!(&self.mode, Mode::Answer(q) if q.arming.held());
+                    let shown = self.answer_shown();
+                    let session = shown.and_then(|i| self.tickets[i].session.as_ref());
+                    match shown {
+                        // While keys are held, nothing reaches the session: a CLI that asked for
+                        // the mouse gets no wheel, though one that didn't scrolls here.
+                        Some(_) if held => {
+                            if let Some(s) = session.filter(|s| !s.wants_mouse()) {
+                                s.scroll(if up { 3 } else { -3 });
+                            }
+                        }
+                        Some(i) => self.scroll_claude_at(i, pos, up),
+                        None => {}
+                    }
+                } else if self.areas.sidebar.contains(pos)
+                    && let Mode::Answer(q) = &mut self.mode
+                {
+                    // Clamped to the list as it's drawn.
+                    q.top = if up {
+                        q.top.saturating_sub(SIDEBAR_STEP)
+                    } else {
+                        q.top.saturating_add(SIDEBAR_STEP)
+                    };
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = self.sidebar_hits.iter().find(|(r, _)| r.contains(pos));
+                if let Some(&(_, Hit::Ticket(i))) = hit
+                    && let Some(row) = self.queue().iter().position(|&r| r == i)
+                {
+                    self.answer_pick(row);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrolls session `i`'s pane, for the wheel at `pos`. Claude Code's full-screen mode has no
+    /// scrollback for us to walk through: it scrolls itself when it gets mouse-wheel events, so
+    /// they go to a CLI that asks for the mouse; otherwise its history scrolls.
+    fn scroll_claude_at(&mut self, i: usize, pos: Position, up: bool) {
         let area = self.areas.claude;
-        let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) else { return };
+        let Some(s) = self.tickets.get(i).and_then(|tv| tv.session.as_ref()) else { return };
         if s.wants_mouse() {
             if !s.send_wheel(pos.x.saturating_sub(area.x), pos.y.saturating_sub(area.y), up) {
                 self.warn(super::input::NOT_SENT);

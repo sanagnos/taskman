@@ -148,6 +148,7 @@ fn closing_removes_the_worktree_only_once_its_cli_is_gone() {
     let (_sent, release) = attach_slow(&mut app, "ENG-52");
     let tv = &mut app.tickets[app.sel];
     (tv.t.repo, tv.t.cwd, tv.t.created_worktree) = (repo.clone(), wt.clone(), true);
+    tv.t.branch = Some("eng-52".into());
     prefix(&mut app, KeyCode::Char('x'));
     assert!(app.close_check.as_ref().is_some_and(|c| c.safe()));
     app.on_key(key(KeyCode::Char('r')));
@@ -393,14 +394,14 @@ fn a_session_whose_project_folder_is_gone_does_not_start() {
 }
 
 /// A status file record as `taskman hook` writes it, from start `launch` of the session.
-fn record(state: &str, sid: &str, launch: Option<&str>) -> String {
+pub(super) fn record(state: &str, sid: &str, launch: Option<&str>) -> String {
     let state = crate::status_file::HookState::from_word(state);
     let mut r = crate::hook::status_record(state, Some(sid), None, "", 1);
     r.launch = launch.map(str::to_string);
     r.to_string()
 }
 
-fn write_status(key: &str, text: &str) -> std::path::PathBuf {
+pub(super) fn write_status(key: &str, text: &str) -> std::path::PathBuf {
     let path = store::status_file("/src/acme".as_ref(), key);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, text).unwrap();
@@ -797,7 +798,7 @@ fn only_the_selected_sessions_output_calls_for_a_frame() {
 // ---- what a session sends the clipboard ------------------------------------------------------
 
 /// Feeds `output` to `key`'s session as if its CLI printed it.
-fn print(app: &App, key: &str, output: &[u8]) {
+pub(super) fn print(app: &App, key: &str, output: &[u8]) {
     let tv = app.tickets.iter().find(|tv| tv.t.key == key).unwrap();
     tv.session.as_ref().unwrap().output(output);
 }

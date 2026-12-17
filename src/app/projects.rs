@@ -268,6 +268,9 @@ fn choice_rows(form: &mut Form, signs_in: bool) {
             let exact = all.iter().any(|c| c.key == typed);
             let found = tracker::choosing(all, if exact { "" } else { &typed });
             shown = found.iter().map(|c| c.key.clone()).collect();
+            // A window of them, and a line saying how many more when they don't all fit.
+            list.focused_lines =
+                found.len().min(CHOICES_SHOWN) + usize::from(found.len() > CHOICES_SHOWN);
             if focused && !found.is_empty() {
                 let key_w = found.iter().map(|c| util::width(&c.key)).max().unwrap_or(0);
                 list.picks = found.len();
@@ -288,8 +291,9 @@ fn choice_rows(form: &mut Form, signs_in: bool) {
                     list.lines.push(format!("{}; type to narrow", more.join(" · ")));
                 }
             }
+            // The same focused or not, so a long name doesn't wrap onto another row as the focus
+            // comes; the keys say ↑/↓ picks another.
             match all.iter().find(|c| c.key == typed) {
-                Some(c) if focused => format!("{} · ↑/↓ for another", untrusted::line(&c.name)),
                 Some(c) => untrusted::line(&c.name),
                 None if typed.is_empty() => format!(
                     "↑/↓ to pick one of the {} {what} this account can see, or type to narrow",
@@ -1510,6 +1514,12 @@ impl App {
         let forgotten: Vec<clone::Record> =
             self.clones.extract_if(.., |r| r.owner.repo == repo).collect();
         let sel = self.sel;
+        // In Tiles, deleting the project shown, a session of it or its cards, goes out to every
+        // project rather than into another's.
+        let shown_gone =
+            self.tickets.get(sel).is_some_and(|tv| tv.t.repo == repo && self.shown(sel))
+                || (self.zoom() == Some(super::tiles::Zoom::Project)
+                    && self.tile_project() == Some(p));
         let selected = self.tickets.get(self.sel).map(|tv| (tv.t.repo.clone(), tv.t.key.clone()));
         // Numbered, so a failed save can put them back in order.
         let (gone, kept): (Vec<_>, Vec<_>) =
@@ -1540,6 +1550,9 @@ impl App {
             self.remove_files(&tv.t);
             // Its CLI may still be stopping: a quit waits for it.
             self.keep_reaper((tv.t.repo.clone(), tv.t.key.clone()), tv.take_reaper());
+        }
+        if shown_gone && self.tiled() {
+            self.deleted_shown();
         }
         if self.mark_selected() {
             self.save();

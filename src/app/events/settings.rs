@@ -797,7 +797,7 @@ fn settings_save_how_to_notify() {
     assert_eq!(app.config.notify, crate::notify::Setting::Auto);
     app.open_settings(SettingsItem::General, false);
     app.on_key(key(KeyCode::Enter));
-    for _ in 0..6 {
+    for _ in 0..7 {
         app.on_key(key(KeyCode::Down));
     }
     assert_eq!(field(&app, "Notify when you're away"), "Desktop or terminal");
@@ -817,7 +817,7 @@ fn the_focused_settings_field_and_its_keys_show_at_80x24() {
     let mut app = acme_app();
     app.open_settings(SettingsItem::General, false);
     app.on_key(key(KeyCode::Enter));
-    for _ in 0..6 {
+    for _ in 0..7 {
         app.on_key(key(KeyCode::Down));
     }
     let screen = draw(&mut app, 80, 24);
@@ -969,4 +969,92 @@ fn an_answer_read_after_a_focus_in_or_a_resize_is_not_typed() {
     let reached = read_as_the_loop_does(&mut app, as_crossterm_reads("\x1b]11;rgb:0/0/0\x07"));
     assert_eq!(reached, vec![]);
     assert!(!app.theme.light);
+}
+
+/// Where the dialog titled `title` is on `screen`, as `draw` gives it: the rows of its top and
+/// bottom borders and the column of its left one.
+fn dialog_at(screen: &str, title: &str) -> (usize, usize, usize) {
+    let rows: Vec<Vec<char>> = screen.lines().map(|l| l.chars().collect()).collect();
+    let top = format!("╭ {title} ");
+    let (y, col) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(y, row)| {
+            let line: String = row.iter().collect();
+            line.find(&top).map(|at| (y, line[..at].chars().count()))
+        })
+        .unwrap_or_else(|| panic!("no {title} dialog:\n{screen}"));
+    let bottom = (y + 1..rows.len())
+        .find(|&b| rows[b].get(col) == Some(&'╰'))
+        .unwrap_or_else(|| panic!("{title} dialog has no bottom:\n{screen}"));
+    (y, col, bottom)
+}
+
+/// The fields a form shows.
+fn shown_fields(form: &crate::app::Form) -> usize {
+    form.fields.iter().filter(|f| !f.hidden).count()
+}
+
+/// Tabbing through a form, or going from Settings' list into its form, keeps the dialog where it
+/// is and as big, though one field's keys (a choice's ←/→) wrap onto a row more than another's
+/// and another lists presets or choices under it while it's focused.
+#[test]
+fn tabbing_through_a_form_keeps_the_dialog_still() {
+    use SettingsItem::*;
+    let h = 80;
+    for w in [80, 100, 160] {
+        // A project twice: its team's name short, and long enough to wrap if its hint changed
+        // with the focus.
+        let long = "Platform Engineering and Developer Tools";
+        let items = [General, Project(0), Project(0), Account(0), NewProject, NewAccount];
+        for (n, item) in items.into_iter().enumerate() {
+            let mut app = acme_app();
+            app.open_settings(item, false);
+            let listed = draw(&mut app, w, h);
+            app.on_key(key(KeyCode::Enter));
+            // A project's form lists the tracker's teams and gh's accounts once it's edited, and
+            // its hints change with what they find: from there on it keeps its size.
+            if item == Project(0) {
+                let team = if n == 1 { "Engineering" } else { long };
+                answer_choices(&mut app, Ok(&[("ENG", team)]));
+                gh_lists(&mut app, "github.com", &["you", "you-work"]);
+            }
+            let first = draw(&mut app, w, h);
+            let at = dialog_at(&first, "Settings");
+            if item != Project(0) {
+                let both = format!("{listed}{first}");
+                let from = dialog_at(&listed, "Settings");
+                assert_eq!(at, from, "{item:?} at {w} columns, from the list:\n{both}");
+            }
+            for _ in 0..=shown_fields(settings_form(&app)) {
+                let screen = draw(&mut app, w, h);
+                let form = settings_form(&app);
+                let on = form.fields[form.focus].label;
+                let both = format!("{first}{screen}");
+                let now = dialog_at(&screen, "Settings");
+                assert_eq!(now, at, "{item:?} at {w} columns, on {on}:\n{both}");
+                app.on_key(key(KeyCode::Tab));
+            }
+        }
+        // The Add form, for an agent and for a ticket: Type changes the fields, so each has its
+        // own.
+        for ticket in [false, true] {
+            let mut app = acme_app();
+            app.on_key(ctrl('a'));
+            app.on_key(key(KeyCode::Char('n')));
+            if ticket {
+                switch_to_ticket(&mut app);
+            }
+            let Mode::Form(form) = &app.mode else { panic!("no form open") };
+            let fields = shown_fields(form);
+            let first = dialog_at(&draw(&mut app, w, h), "Add");
+            for _ in 0..=fields {
+                let screen = draw(&mut app, w, h);
+                let Mode::Form(form) = &app.mode else { panic!("no form open") };
+                let on = form.fields[form.focus].label;
+                assert_eq!(dialog_at(&screen, "Add"), first, "at {w} columns, on {on}:\n{screen}");
+                app.on_key(key(KeyCode::Tab));
+            }
+        }
+    }
 }

@@ -259,13 +259,14 @@ impl App {
                 repo: PathBuf,
                 path: PathBuf,
                 merged: Option<String>,
+                branch: Option<String>,
                 hold: resume::Hold,
                 reaper: Option<Reaper>,
             },
         }
         enum Plan {
             Done(close::Outcome),
-            Remove { repo: PathBuf, path: PathBuf, merged: Option<String> },
+            Remove { repo: PathBuf, path: PathBuf, merged: Option<String>, branch: Option<String> },
         }
         let mut steps = Vec::new();
         for (name, key) in targets {
@@ -297,7 +298,7 @@ impl App {
             } else if close.keep_worktree {
                 Plan::Done(close::Outcome::Closed(close::Worktree::Asked(path)))
             } else {
-                Plan::Remove { repo, path, merged: merged_head(tv) }
+                Plan::Remove { repo, path, merged: merged_head(tv), branch: tv.t.branch.clone() }
             };
             let id = (req.repo.clone(), self.tickets[i].t.key.clone());
             match self.close_at(i) {
@@ -306,8 +307,8 @@ impl App {
                         c.keep = true;
                     }
                     let step = match (plan, hold) {
-                        (Plan::Remove { repo, path, merged }, Ok(hold)) => {
-                            Step::Remove { repo, path, merged, hold, reaper }
+                        (Plan::Remove { repo, path, merged, branch }, Ok(hold)) => {
+                            Step::Remove { repo, path, merged, branch, hold, reaper }
                         }
                         (Plan::Done(o), _) => {
                             self.keep_reaper(id, reaper);
@@ -333,12 +334,13 @@ impl App {
                 .into_iter()
                 .map(|(name, step)| match step {
                     Step::Done(o) => (name, o),
-                    Step::Remove { repo, path, merged, hold, reaper } => {
+                    Step::Remove { repo, path, merged, branch, hold, reaper } => {
                         // The CLI ran in the folder: gone first, then git deletes it.
                         if let Some(reaper) = reaper {
                             reaper.wait();
                         }
-                        let w = close::remove_worktree(&repo, &path, merged.as_deref(), &hold);
+                        let (merged, branch) = (merged.as_deref(), branch.as_deref());
+                        let w = close::remove_worktree(&repo, &path, merged, branch, &hold);
                         drop(hold);
                         (name, close::Outcome::Closed(w))
                     }

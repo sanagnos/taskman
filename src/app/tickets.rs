@@ -242,14 +242,22 @@ impl App {
         let i = self.tickets.len() - 1;
         self.projects[p].collapsed = false;
         if focus {
+            let was_shown = self.shown(self.sel);
             if let Some(prev) = self.tickets.get_mut(self.sel) {
-                prev.leave();
+                if was_shown {
+                    prev.leave();
+                } else {
+                    prev.clear_fresh();
+                }
             }
             self.sel = i;
         } else {
             self.tickets[i].new = true;
         }
         self.save();
+        if focus {
+            self.zoom_to_selected();
+        }
         i
     }
 
@@ -403,9 +411,9 @@ impl App {
                 return Some(closed_while_created(&key, &w));
             }
         };
-        let (tx, name, path) = (self.tx.clone(), key.clone(), c.path);
+        let (tx, name, path, branch) = (self.tx.clone(), key.clone(), c.path, c.branch);
         let removal = std::thread::spawn(store::job(move || {
-            let w = close::remove_worktree(&repo, &path, None, &hold);
+            let w = close::remove_worktree(&repo, &path, None, Some(&branch), &hold);
             drop(hold);
             let _ = tx.send(Msg::Toast(Level::Warn, closed_while_created(&key, &w)));
         }));
@@ -421,10 +429,10 @@ impl App {
         }
         // Not a worktree of taskman's, or one git couldn't check: the dialog offers nothing,
         // and says why when it's the latter, as `taskman close` does.
-        let checked =
-            self.tickets.get(self.sel).filter(|tv| own_worktree(tv)).map(|tv| {
-                worktree::removal_check(&tv.t.repo, &tv.t.cwd, merged_head(tv).as_deref())
-            });
+        let checked = self.tickets.get(self.sel).filter(|tv| own_worktree(tv)).map(|tv| {
+            let check = worktree::removal_check(&tv.t.repo, &tv.t.cwd, merged_head(tv).as_deref());
+            check.map(|c| c.map(|c| c.for_ticket(tv.t.branch.as_deref())))
+        });
         (self.close_check, self.close_unchecked) = match checked {
             Some(Ok(check)) => (check, None),
             Some(Err(e)) => (None, Some(e)),
@@ -480,6 +488,7 @@ impl App {
         // Saved before anything that's hard to undo: until the state no longer lists it, `taskman
         // resume` finds it, so its session stays claimed while its CLI runs, and its worktree
         // stays.
+        let shown = self.shown(i);
         let tv = self.tickets.remove(i);
         let clones = self.clones.clone();
         #[cfg(target_os = "linux")]
@@ -529,6 +538,9 @@ impl App {
             self.closed_creating.insert(tv.creation_id, closed);
         }
         self.selection = None;
+        if shown {
+            self.closed_shown(p);
+        }
         if self.mark_selected() {
             self.save();
         }

@@ -275,7 +275,8 @@ impl TrackerView<'_> {
 }
 
 pub(super) fn draw_jira(f: &mut Frame, app: &mut App, area: Rect) {
-    let Some(sel) = app.tickets.get(app.sel) else { return };
+    let Some(at) = app.in_view() else { return };
+    let sel = &app.tickets[at];
     let access = app.access(&sel.t);
     let provider = app
         .project_of(&sel.t)
@@ -323,7 +324,7 @@ pub(super) fn draw_jira(f: &mut Frame, app: &mut App, area: Rect) {
     let show_comments = view.show_comments;
     let built = app.panel_lines.get(Which::Tracker, &view, inner_width(area), tracker_lines);
 
-    let tv = &mut app.tickets[app.sel];
+    let tv = &mut app.tickets[at];
     tv.jira_scroll = tv.jira_scroll.min(built.max_scroll());
     let p = prefix().short();
     let hint = match (local, show_comments) {
@@ -528,7 +529,8 @@ const BOARD_MESSAGE_SECS: i64 = 3600;
 /// needs you, its branch, failing and running checks, the latest review and comment, its latest
 /// message while recent).
 pub(super) fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
-    let Some(sel) = app.selected() else { return };
+    let Some(at) = app.in_view() else { return };
+    let sel = &app.tickets[at];
     let Some(p) = app.project_of(&sel.t) else { return };
     let sel_cli = sel.t.cli;
     let name = app.projects[p].name.clone();
@@ -707,7 +709,7 @@ pub(super) fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
     lines.push(Line::from(Span::styled(reach, dim())));
     // Built afresh each frame, as it reads every ticket in the project.
     let built = Built::new(lines, inner_width(area));
-    let tv = &mut app.tickets[app.sel];
+    let tv = &mut app.tickets[at];
     tv.jira_scroll = tv.jira_scroll.min(built.max_scroll());
     let mut title = Linked::default();
     title.push(vec![Span::styled(" Project ", Style::new().bold()), Span::raw(format!("{name} "))]);
@@ -930,7 +932,8 @@ struct GhView<'a> {
 }
 
 pub(super) fn draw_gh(f: &mut Frame, app: &mut App, area: Rect) {
-    let Some(tv) = app.tickets.get(app.sel) else { return };
+    let Some(at) = app.in_view() else { return };
+    let tv = &app.tickets[at];
     // A stacked ticket's standing, above the PR: yellow once the base merged, as there's
     // something to do.
     let stack = app.stack_of(&tv.t).and_then(|(base, state)| {
@@ -961,7 +964,7 @@ pub(super) fn draw_gh(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let built = app.panel_lines.get(Which::Gh, &view, inner_width(area), gh_lines);
 
-    let tv = &mut app.tickets[app.sel];
+    let tv = &mut app.tickets[at];
     tv.gh_scroll = tv.gh_scroll.min(built.max_scroll());
     // A PR always comes with its title line.
     let head = Head {

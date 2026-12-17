@@ -695,7 +695,7 @@ fn prefix_menu_on_a_short_screen() {
 fn help() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 80, 72);
+    let screen = draw(&mut app, 80, 74);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -705,7 +705,7 @@ fn help() {
 fn help_on_a_wide_screen() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 120, 64);
+    let screen = draw(&mut app, 120, 66);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -879,6 +879,7 @@ fn close_dialog_offering_to_remove_the_worktree() {
         path: "/src/acme-ENG-52".into(),
         problems: Vec::new(),
         branch: Some("eng-52-login".into()),
+        kept_branch: None,
         head: "0123456".into(),
         ignored: Vec::new(),
     });
@@ -893,6 +894,7 @@ fn close_dialog_offering_to_delete_ignored_files() {
         path: "/src/acme-ENG-52".into(),
         problems: Vec::new(),
         branch: Some("eng-52-login".into()),
+        kept_branch: None,
         head: "0123456".into(),
         ignored: [".env", "data.db", "notes/", "uploads/"].map(String::from).to_vec(),
     });
@@ -917,6 +919,7 @@ fn close_dialog_keeping_the_worktree() {
         path: "/src/acme-ENG-52".into(),
         problems: vec!["2 uncommitted files".into(), "1 commit not pushed".into()],
         branch: None,
+        kept_branch: None,
         head: "0123456".into(),
         ignored: vec![".env".into()],
     });
@@ -1162,6 +1165,27 @@ fn project_settings_branch_presets() {
     app.on_key(key(KeyCode::Down));
     app.on_key(key(KeyCode::Down));
     assert_snapshot!(crate::app::test_support::draw_cursor(&mut app, 120, 40));
+}
+
+/// A project's form on a choice, New tickets, and on a text field, Workspace: the dialog is as
+/// big and the keys in the same place, though a choice's keys take a row more at this width.
+#[test]
+fn project_settings_on_a_choice_and_on_a_text_field() {
+    let mut app = acme_app();
+    app.open_settings(SettingsItem::Project(0), true);
+    crate::app::test_support::answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    crate::app::test_support::gh_lists(&mut app, "github.com", &["you", "you-work"]);
+    for label in ["New tickets", "Workspace"] {
+        for _ in 0..20 {
+            let Mode::Settings(s) = &app.mode else { panic!("Settings closed") };
+            if s.form.fields[s.form.focus].label == label {
+                break;
+            }
+            app.on_key(key(KeyCode::Tab));
+        }
+        let name = format!("project_settings_on_{}", label.to_lowercase().replace(' ', "_"));
+        assert_snapshot!(name, draw(&mut app, 100, 50));
+    }
 }
 
 /// A project's own gh account, picked among the accounts gh listed on its host.
@@ -1748,6 +1772,72 @@ fn waiting_queue_on_a_narrow_screen() {
     assert_snapshot!(draw(&mut app, 60, 24));
 }
 
+/// A permission prompt, as Claude draws one.
+const PROMPT: &str = "⏺ I'll run the tests to check the redirect fix.\n\n Bash command\n   \
+     cargo test --all-features 2>&1 | tail -n 40\n   Run the tests\n\n Do you want to proceed?\n \
+     ❯ 1. Yes\n   2. Yes, and don't ask again for cargo test commands in this project\n   \
+     3. No, and tell Claude what to do differently (esc)\n";
+
+/// `waiting_app` with the needs-you view open on `w` by `h`, ENG-53 shown (`prefix ↓`), its
+/// session at its prompt; the selection stays on ENG-52. `armed`: the moment it takes no keys
+/// has passed.
+fn answering(w: u16, h: u16, armed: bool) -> crate::app::App {
+    use crate::app::test_support::{attach, ctrl, key};
+    let mut app = waiting_app();
+    draw(&mut app, w, h);
+    attach(&mut app, "ENG-53", PROMPT);
+    attach(&mut app, "notes-writer", "Which release should this go in?");
+    app.on_key(ctrl('a'));
+    app.on_key(key(KeyCode::Char('W')));
+    app.on_key(ctrl('a'));
+    app.on_key(key(KeyCode::Down));
+    if armed && let Mode::Answer(q) = &mut app.mode {
+        q.arming.release();
+    }
+    app
+}
+
+#[test]
+fn needs_you_view() {
+    let mut app = answering(120, 30, true);
+    assert_snapshot!(draw(&mut app, 120, 30));
+}
+
+/// Just shown, it takes no keys for a moment, and the footer says so.
+#[test]
+fn needs_you_view_while_it_arms() {
+    let mut app = answering(120, 30, false);
+    assert_snapshot!(draw(&mut app, 120, 30));
+}
+
+/// The folded sidebar cuts the list to its width; the pane keeps its size.
+#[test]
+fn needs_you_view_on_a_narrow_screen() {
+    let mut app = answering(70, 24, true);
+    assert_snapshot!(draw(&mut app, 70, 24));
+}
+
+/// The prefix pressed in the view lists the view's own commands.
+#[test]
+fn needs_you_view_after_the_prefix() {
+    let mut app = answering(120, 30, true);
+    app.on_key(crate::app::test_support::ctrl('a'));
+    assert_snapshot!(draw(&mut app, 120, 30));
+}
+
+/// Every session answered, the view stays open and says so.
+#[test]
+fn needs_you_view_with_nothing_left() {
+    let mut app = answering(120, 30, true);
+    for tv in &mut app.tickets {
+        tv.status.state = AgentState::Idle;
+    }
+    // `prefix Esc` does nothing but look at the sessions again, as a tick would.
+    app.on_key(crate::app::test_support::ctrl('a'));
+    app.on_key(crate::app::test_support::key(KeyCode::Esc));
+    assert_snapshot!(draw(&mut app, 120, 30));
+}
+
 #[test]
 fn sidebar_badge_with_the_waiting_age() {
     let mut app = waiting_app();
@@ -2283,4 +2373,109 @@ fn a_branch_not_fetched() {
     let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
     app.tickets[i].fetch_note = Some((true, "its clone at /work/clones/ENG-52 is gone".into()));
     assert_snapshot!(draw(&mut app, 100, 24));
+}
+
+// ---- the Tiles layout (`app::tiles`) -----------------------------------------------------------
+
+/// `acme_app` in the Tiles layout, laid out at `w` by `h`, on every project.
+fn tiled(w: u16, h: u16) -> crate::app::App {
+    let mut app = acme_app();
+    app.set_layout(crate::store::Layout::Tiles);
+    draw(&mut app, w, h);
+    app
+}
+
+/// Every project as a tile: its sessions' counts, its PRs in short, and the one that most wants
+/// you, the cursor on acme.
+#[test]
+fn tiles_every_project() {
+    let mut app = tiled(160, 40);
+    assert_snapshot!(draw(&mut app, 160, 40));
+}
+
+/// At 80 by 24 the tiles go two to a row.
+#[test]
+fn tiles_every_project_small() {
+    let mut app = tiled(80, 24);
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// Narrower than two tiles, one to a row, their text cut to fit.
+#[test]
+fn tiles_every_project_narrow() {
+    let mut app = tiled(36, 16);
+    assert_snapshot!(draw(&mut app, 36, 16));
+}
+
+/// acme's agents and tickets as cards, the cursor on the selected session's, ENG-52.
+#[test]
+fn tiles_one_project() {
+    let mut app = tiled(160, 40);
+    app.on_key(key(KeyCode::Enter));
+    assert_snapshot!(draw(&mut app, 160, 40));
+}
+
+/// At 80 by 24 the cards go two to a row, wider than at 160 by 40, where they go four.
+#[test]
+fn tiles_one_project_small() {
+    let mut app = tiled(80, 24);
+    app.on_key(key(KeyCode::Enter));
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// ENG-52's session at the full width, its panels beside it, under where it is.
+#[test]
+fn tiles_session() {
+    let mut app = tiled(160, 40);
+    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Enter));
+    draw(&mut app, 160, 40);
+    attach(&mut app, "ENG-52", SESSION);
+    assert_snapshot!(draw(&mut app, 160, 40));
+}
+
+/// Help on the tiles says what keys and clicks do there, under its opening line and the mouse's.
+#[test]
+fn help_on_the_tiles() {
+    let mut app = tiled(120, 64);
+    app.mode = Mode::Help(Default::default());
+    let screen = draw(&mut app, 120, 64);
+    assert!(screen.contains("On the tiles: the arrows move"), "{screen}");
+    assert!(screen.contains("second click (or Enter) opens it"), "{screen}");
+    assert_snapshot!(screen);
+}
+
+/// A sandboxed ticket's session in the tiles has the same header as in the sidebar's layout,
+/// its notes on its last fetch included.
+#[test]
+fn tiles_session_says_its_branch_wasnt_fetched() {
+    let mut app = tiled(160, 40);
+    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Enter));
+    draw(&mut app, 160, 40);
+    attach(&mut app, "ENG-52", SESSION);
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+    for (none, badge) in [(true, " not fetched"), (false, " branch kept")] {
+        app.tickets[i].fetch_note = Some((none, "its clone at /work/clones/ENG-52 is gone".into()));
+        let screen = draw(&mut app, 160, 40);
+        let header = screen.lines().find(|l| l.contains("All projects")).unwrap();
+        assert!(header.contains(badge), "{screen}");
+    }
+}
+
+/// The first click on a card only points at it, and the footer says how to open it.
+#[test]
+fn tiles_a_card_pointed_at() {
+    let mut app = tiled(160, 40);
+    app.on_key(key(KeyCode::Enter));
+    draw(&mut app, 160, 40);
+    let (r, _) =
+        *app.tiles.hits.iter().find(|(_, h)| matches!(h, crate::app::Hit::Ticket(_))).unwrap();
+    app.on_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: r.x + 2,
+        row: r.y + 1,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    assert_snapshot!(draw(&mut app, 160, 40));
 }

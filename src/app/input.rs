@@ -99,7 +99,7 @@ impl App {
     fn explain_narrow(&mut self, panels: bool) {
         let f = self.areas.footer;
         let squeezed = |a: &ui::Areas| if panels { a.panels_hidden } else { a.sidebar_folded };
-        let at = |w: u16| ui::layout(Rect::new(0, 0, w, f.bottom()), &self.prefs, self.panels());
+        let at = |w: u16| self.layout_at(Rect::new(0, 0, w, f.bottom()));
         if (!panels && self.prefs.sidebar_collapsed) || !squeezed(&at(f.width)) {
             return;
         }
@@ -127,6 +127,9 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        if self.tiled() {
+            self.follow_cursor();
+        }
         if self.selection_key(&key) {
             return;
         }
@@ -278,6 +281,10 @@ impl App {
                 self.queue_key(key);
                 return;
             }
+            Mode::Answer(_) => {
+                self.answer_key(key);
+                return;
+            }
             Mode::Turns(_) => {
                 self.turns_key(key);
                 return;
@@ -387,43 +394,28 @@ impl App {
             self.prefix = true;
             return;
         }
+        if self.session_hidden() {
+            self.tiles_key(key);
+            return;
+        }
         if self.tickets.is_empty() {
-            match key.code {
-                KeyCode::Char('n') => self.open_ticket_form(self.current_project()),
-                KeyCode::Char('P') => self.open_settings(SettingsItem::NewProject, true),
-                KeyCode::Char('A') => self.open_settings(SettingsItem::NewAccount, true),
-                KeyCode::Char(',') => {
-                    let p = self.current_project().unwrap_or(0);
-                    self.open_settings(SettingsItem::Project(p), false);
-                }
-                KeyCode::Char('q') => self.request_quit(),
-                _ => {}
-            }
+            self.empty_key(key.code);
             return;
         }
         if self.scroll_key(&key) {
             return;
         }
-        // A key into the selected session while it runs is the user asking for it, which at its
-        // CLI's usage limit keeps it up (`ask_for`); so is Enter where it starts one that's down
-        // or brings one back, each of which asks as it does so. Enter that does nothing, as on a
-        // session running in another terminal, asks for nothing.
-        if self.tickets[self.sel].session.as_ref().is_some_and(|s| !s.exited()) {
-            self.ask_for(self.sel);
+        if self.tiles_holds_key() {
+            return;
+        }
+        // Enter where it starts a session that's down or brings one back asks for it (`ask_for`)
+        // as each of those does so. Enter that does nothing, as on a session running in another
+        // terminal, asks for nothing.
+        if self.type_into(self.sel, &key) {
+            return;
         }
         let tv = &mut self.tickets[self.sel];
-        if let Some(s) = tv.session.as_ref().filter(|s| !s.exited()) {
-            tv.status.key(tv.t.cli, &key, || s.screen_count("Interrupted"));
-        }
         match &tv.session {
-            Some(s) if !s.exited() => {
-                s.reset_scroll();
-                if let Some(bytes) = keys::encode(&key, s.application_cursor())
-                    && !s.write(&bytes)
-                {
-                    self.warn(NOT_SENT);
-                }
-            }
             _ if key.code == KeyCode::Enter && tv.t.pending_worktree.is_some() => {
                 if let Some(p) = &mut tv.t.pending_worktree {
                     p.error = None;
@@ -444,6 +436,39 @@ impl App {
             _ if key.code == KeyCode::Enter && tv.gone.is_some() => self.remake_worktree(self.sel),
             _ if key.code == KeyCode::Enter => self.restart_session(self.sel),
             _ => {}
+        }
+    }
+
+    /// Types `key` into session `i`, when it runs here: the one place a key reaches a session, for
+    /// its pane and for the needs-you view. False, sending nothing, when it doesn't run here. A
+    /// key into a session is the user asking for it, which at its CLI's usage limit keeps it up
+    /// (`ask_for`).
+    pub(super) fn type_into(&mut self, i: usize, key: &KeyEvent) -> bool {
+        if !self.tickets.get(i).and_then(|tv| tv.session.as_ref()).is_some_and(|s| !s.exited()) {
+            return false;
+        }
+        self.ask_for(i);
+        let tv = &mut self.tickets[i];
+        let Some(s) = tv.session.as_ref() else { return false };
+        tv.status.key(tv.t.cli, key, || s.screen_count("Interrupted"));
+        s.reset_scroll();
+        let sent = keys::encode(key, s.application_cursor()).is_none_or(|bytes| s.write(&bytes));
+        if !sent {
+            self.warn(NOT_SENT);
+        }
+        true
+    }
+
+    /// Pastes `text` into session `i`: like a key, the user asking for it while it runs.
+    pub(super) fn paste_into_session(&mut self, i: usize, text: &str) {
+        let Some(s) = self.tickets.get(i).and_then(|tv| tv.session.as_ref()) else { return };
+        if !s.exited() {
+            self.ask_for(i);
+        }
+        let Some(s) = self.tickets[i].session.as_ref() else { return };
+        s.reset_scroll();
+        if !s.paste(text) {
+            self.warn(NOT_SENT);
         }
     }
 
@@ -481,13 +506,70 @@ impl App {
         }
     }
 
-    fn command(&mut self, key: KeyEvent) {
+    /// A key with nothing added yet: the keys that add something work without the prefix.
+    pub(super) fn empty_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('n') => self.open_ticket_form(self.current_project()),
+            KeyCode::Char('P') => self.open_settings(SettingsItem::NewProject, true),
+            KeyCode::Char('A') => self.open_settings(SettingsItem::NewAccount, true),
+            KeyCode::Char(',') => {
+                let p = self.current_project().unwrap_or(0);
+                self.open_settings(SettingsItem::Project(p), false);
+            }
+            KeyCode::Char('q') => self.request_quit(),
+            _ => {}
+        }
+    }
+
+    /// In the Tiles layout, what a command can't do there: true when it said why. The sidebar's
+    /// own commands have no sidebar; on the tiles, those for one session have none shown.
+    fn tiles_refuse(&mut self, key: &KeyEvent) -> bool {
+        let p = keys::prefix();
+        // The prefix's own letter may be a command too (ctrl+b's `b`): the prefix again isn't.
+        if !self.tiled() || p.matches(key) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('{' | '}' | 'z' | 'Z' | 'b') => {
+                self.warn(format!("That's for the sidebar, which Tiles hides: {p} L shows it"));
+                true
+            }
+            // The needs-you view lists the sessions in the sidebar's place.
+            KeyCode::Char('W') => {
+                self.warn(format!(
+                    "The needs-you filter is in the sidebar layout; {p} {p} goes to the next one"
+                ));
+                true
+            }
+            KeyCode::Char(
+                'a' | 'x' | 'R' | 't' | 'f' | 'e' | 'o' | 'p' | 'l' | 'd' | 'v' | 'm' | 'M' | 'j'
+                | 'c' | 'g' | 'r',
+            )
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+                if self.session_hidden() =>
+            {
+                self.warn("That's for one session: open one with Enter first");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn command(&mut self, key: KeyEvent) {
         let prefix = keys::prefix();
+        if self.tiles_refuse(&key) {
+            return;
+        }
         match key.code {
             _ if prefix.matches(&key) => self.next_attention(),
             KeyCode::Tab => self.next_attention(),
             // `a` whatever the prefix, as in screen: the prefix's own letter may be a command.
             KeyCode::Char('a') => {
+                // The prefix's own key is typed into the session, held as any other.
+                if self.tiles_holds_key() {
+                    return;
+                }
                 if let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) {
                     // Like any key typed, it returns the view to the bottom.
                     s.reset_scroll();
@@ -503,6 +585,7 @@ impl App {
             KeyCode::Char('n') => self.open_ticket_form(self.current_project()),
             KeyCode::Char('/') => self.open_find(),
             KeyCode::Char('w') => self.open_queue(),
+            KeyCode::Char('W') => self.toggle_answer(),
             KeyCode::Char('d') => self.open_turns(),
             KeyCode::Char('P') => self.open_settings(SettingsItem::NewProject, true),
             KeyCode::Char(',') => {
@@ -570,6 +653,9 @@ impl App {
             KeyCode::PageDown => self.page_claude(false),
             KeyCode::Char('?' | 'h') => self.mode = Mode::Help(HelpView::default()),
             KeyCode::Char('q') => self.mode = Mode::ConfirmQuit,
+            KeyCode::Char('L') => self.switch_layout(),
+            // In a session in Tiles, out to its project; elsewhere it cancels, as before.
+            KeyCode::Esc if self.zoom() == Some(super::tiles::Zoom::Session) => self.zoom_out(),
             KeyCode::Esc => {}
             other => {
                 self.warn(format!("{prefix} {other} isn't a command · {prefix} ? lists them"));
@@ -648,6 +734,13 @@ impl App {
     /// so it gets the key.
     fn page_claude(&mut self, up: bool) {
         let page = self.page();
+        let wants_mouse = (self.tickets.get(self.sel))
+            .and_then(|tv| tv.session.as_ref())
+            .is_some_and(Session::wants_mouse);
+        // The key goes to such a CLI as input: held as any other while keys are.
+        if wants_mouse && self.tiles_holds_key() {
+            return;
+        }
         let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) else { return };
         if s.wants_mouse() {
             if !s.write(if up { b"\x1b[5~" } else { b"\x1b[6~" }) {
@@ -742,27 +835,26 @@ impl App {
     }
 
     pub fn on_paste(&mut self, text: &str) {
+        let hidden = self.session_hidden();
+        // Asked only for a paste that would go to the session.
+        let held =
+            matches!(self.mode, Mode::Normal) && !hidden && !self.prefix && self.tiles_holds_key();
         match &mut self.mode {
             Mode::Form(form) if matches!(form.kind, FormKind::Ticket) => {
                 self.paste_into_add_form(text);
             }
             Mode::Form(form) => paste_into(form, text),
             Mode::Settings(s) if s.editing => paste_into(&mut s.form, text),
+            // No session is shown on the tiles to take it.
+            Mode::Normal if hidden => {}
+            // Pasted at the tiles, before the session opened.
+            Mode::Normal if held => {}
             Mode::Normal if !self.prefix => {
-                // Like a key, a paste ends the selection, and is the user asking for the
-                // running session it goes to (`ask_for`).
+                // Like a key, a paste ends the selection.
                 self.selection = None;
-                let session = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref());
-                if session.is_some_and(|s| !s.exited()) {
-                    self.ask_for(self.sel);
-                }
-                if let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) {
-                    s.reset_scroll();
-                    if !s.paste(text) {
-                        self.warn(NOT_SENT);
-                    }
-                }
+                self.paste_into_session(self.sel, text);
             }
+            Mode::Answer(_) if !self.prefix => self.answer_paste(text),
             _ => {}
         }
     }

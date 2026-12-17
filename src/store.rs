@@ -1582,6 +1582,54 @@ pub fn account_labels(accounts: &[&Account]) -> Vec<String> {
         .collect()
 }
 
+/// The `layout` setting: the sidebar beside the session, or tiles that zoom from every project
+/// to one project's cards to one session (`app::tiles`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Layout {
+    #[default]
+    Sidebar,
+    Tiles,
+}
+
+impl Layout {
+    pub const ALL: [Layout; 2] = [Layout::Sidebar, Layout::Tiles];
+
+    /// As config.json spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Layout::Sidebar => "sidebar",
+            Layout::Tiles => "tiles",
+        }
+    }
+
+    /// As Settings shows it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Layout::Sidebar => "Sidebar",
+            Layout::Tiles => "Tiles",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Layout> {
+        Layout::ALL.into_iter().find(|l| l.name().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+impl Serialize for Layout {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.name())
+    }
+}
+
+/// A value this build doesn't know, from a newer taskman or a hand edit, opens the sidebar rather
+/// than failing the whole config, which would stop taskman starting.
+impl<'de> Deserialize<'de> for Layout {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(v.as_str().and_then(Layout::parse).unwrap_or_default())
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Config {
     #[serde(default)]
@@ -1608,6 +1656,9 @@ pub struct Config {
     /// Light or dark, or `auto` to ask the terminal.
     #[serde(default)]
     pub theme: crate::theme::Setting,
+    /// What taskman opens with: the sidebar beside the session, or tiles to zoom through.
+    #[serde(default)]
+    pub layout: Layout,
     /// How to notify a session waiting on you while you're away from taskman (`notify`).
     #[serde(default)]
     pub notify: crate::notify::Setting,
@@ -1667,6 +1718,7 @@ impl Default for Config {
             max_awake: None,
             scrollback: SCROLLBACK,
             theme: crate::theme::Setting::Auto,
+            layout: Layout::Sidebar,
             notify: crate::notify::Setting::Auto,
             claude_limit_percent: None,
             codex_limit_percent: None,
@@ -2847,6 +2899,28 @@ pub(crate) mod tests {
             config.drop_odd_limits();
             assert_eq!(cli.limit(&config), Some(80), "a limit that is one stays");
         }
+    }
+
+    /// A config from before the layout setting opens the sidebar, and so does a value this build
+    /// doesn't know: neither stops the config from loading. What's saved is read back.
+    #[test]
+    fn the_layout_is_read_leniently_and_saved_by_name() {
+        let load = |json: &str| -> Config {
+            serde_json::from_str(json)
+                .unwrap_or_else(|e| panic!("{json} stopped the config from loading: {e}"))
+        };
+        assert_eq!(load(r#"{"theme":"dark"}"#).layout, Layout::Sidebar);
+        assert_eq!(load(r#"{"layout":"tiles"}"#).layout, Layout::Tiles);
+        assert_eq!(load(r#"{"layout":" Tiles "}"#).layout, Layout::Tiles);
+        for odd in [r#""grid""#, "1", "null", "[]", "{}"] {
+            let config = load(&format!(r#"{{"layout":{odd},"theme":"dark"}}"#));
+            assert_eq!(config.layout, Layout::Sidebar, "{odd}");
+            assert_eq!(config.theme, crate::theme::Setting::Dark, "{odd}");
+        }
+        let config = Config { layout: Layout::Tiles, ..Config::default() };
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains(r#""layout":"tiles""#), "{saved}");
+        assert_eq!(load(&saved).layout, Layout::Tiles);
     }
 
     /// The cap's amount and its reset day are read as leniently as the percent: a value that

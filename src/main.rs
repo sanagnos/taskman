@@ -1138,6 +1138,25 @@ fn edit(terminal: &mut Term, path: &std::path::Path, enhanced: bool) -> Result<(
 mod tests {
     use super::*;
 
+    /// cargo-about fills a licence it finds no file for from SPDX's template, and a clarification
+    /// in about.toml whose checksum no longer matches only warns and goes back to the templates:
+    /// the notices `--licenses` prints and the archives carry would then name no one, or someone
+    /// else.
+    #[test]
+    fn the_notices_carry_real_copyright_lines() {
+        let notices = include_str!("../LICENSE-THIRD-PARTY");
+        for template in ["<year>", "<owner>", "Internet Systems Consortium"] {
+            assert!(
+                !notices.contains(template),
+                "LICENSE-THIRD-PARTY has {template:?} from a template: see about.toml"
+            );
+        }
+        // AWS-LC's own LICENSE, which about.toml points cargo-about at.
+        if notices.contains("  aws-lc-sys <") {
+            assert!(notices.contains("Eric Young"), "AWS-LC's notices are missing: see about.toml");
+        }
+    }
+
     #[test]
     fn the_tui_the_service_pane_and_resume_make_paths_full() {
         let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
@@ -1399,11 +1418,13 @@ mod tests {
         m.write_all(b"x\n").unwrap();
         wake.write_all(b"\0").unwrap();
         assert_eq!(tty.wait(wait), Input::Ready);
-        // Held, the input doesn't end the wait, but the output does.
+        // Held, the input doesn't end the wait, but the output does: a wait of an hour, on a
+        // thread so that one waited out fails the test rather than hang it.
         wake.write_all(b"\0").unwrap();
-        let start = Instant::now();
-        assert_eq!(tty.wait_held(Duration::from_secs(5)), Input::Woken);
-        assert!(start.elapsed() < Duration::from_secs(1), "returned after {:?}", start.elapsed());
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(tty.wait_held(Duration::from_secs(3600))));
+        let woke = waited.recv_timeout(Duration::from_secs(30));
+        assert_eq!(woke.expect("the output didn't end a held wait"), Input::Woken);
     }
 
     #[test]

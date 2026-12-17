@@ -65,6 +65,9 @@ pub struct List {
     pub at: Option<usize>,
     /// The first issue in the window.
     pub top: usize,
+    /// How many of the lines it lists only while its field is focused, focused now or not: forms
+    /// keep room for the most any field lists, so they don't grow as the focus moves.
+    pub focused_lines: usize,
 }
 
 impl List {
@@ -137,10 +140,12 @@ impl Field {
     }
 
     pub(super) fn presets(label: &'static str, presets: &[&str], value: impl Into<String>) -> Self {
-        Self {
+        let mut field = Self {
             presets: presets.iter().map(|p| p.to_string()).collect(),
             ..Self::text(label, value, "")
-        }
+        };
+        field.list_presets(false);
+        field
     }
 
     pub(super) fn under(self, section: &'static str) -> Self {
@@ -179,9 +184,10 @@ impl Field {
     /// Lists the presets under the field while it's `focused`, keeping the highlight.
     fn list_presets(&mut self, focused: bool) {
         let at = self.list.at.filter(|_| focused);
+        let n = self.presets.len();
         self.list = match focused {
-            true => List { lines: self.presets.clone(), picks: self.presets.len(), at, top: 0 },
-            false => List::default(),
+            true => List { lines: self.presets.clone(), picks: n, at, top: 0, focused_lines: n },
+            false => List { focused_lines: n, ..List::default() },
         };
     }
 

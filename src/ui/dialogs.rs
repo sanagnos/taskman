@@ -2,7 +2,9 @@
 
 use super::sidebar::{Mark, more_line, scroll_to_show, shown_rows};
 use super::{accent, asleep, badge, dim, selection_bg, spinner};
-use crate::app::{AgentAsk, AgentState, App, Form, Level, Mode, Scroll, SettingsItem, toasts};
+use crate::app::{
+    AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, toasts,
+};
 use crate::events_log::{Entry, Message, Turn};
 use crate::keys::prefix;
 use crate::markdown;
@@ -21,9 +23,9 @@ use unicode_segmentation::UnicodeSegmentation as _;
 pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Find(_) if app.find_picker() => draw_find_picker(f, app),
-        // The find box is otherwise the sidebar's own top row; move mode shows in the sidebar and
-        // footer.
-        Mode::Normal | Mode::Find(_) | Mode::Move(_) => {}
+        // The find box is otherwise the sidebar's own top row; move mode and the needs-you view
+        // show in the sidebar and footer.
+        Mode::Normal | Mode::Find(_) | Mode::Move(_) | Mode::Answer(_) => {}
         Mode::Help(_) => draw_help(f, app),
         Mode::Links(_) => draw_links(f, app),
         Mode::Queue(_) => draw_queue(f, app),
@@ -406,11 +408,7 @@ fn draw_queue(f: &mut Frame, app: &mut App) {
             Span::styled(format!("  {age:>3}  "), Style::new().fg(super::yellow()).bold()),
             Span::raw(why),
         ]));
-        let ask = match (&tv.status.tool, &tv.status.input) {
-            (Some(tool), Some(input)) => format!("{tool}: {input}"),
-            (None, Some(input)) => input.clone(),
-            _ => tv.status.message.clone(),
-        };
+        let ask = super::asks(tv);
         text.push(Line::from(vec![
             Span::raw("  "),
             Span::styled(truncate(&untrusted::line(&ask), room), dim()),
@@ -1280,7 +1278,9 @@ fn editing_keys(focused: &crate::app::Field) -> Vec<(&'static str, &'static str)
         ("Enter", "save")
     };
     let mut keys = vec![enter, ("Tab", "next field")];
-    if focused.list.picks > 0 {
+    // A list shown only while focused counts before it's shown, so the keys a field will take
+    // are known while another is focused (`keys_height`).
+    if focused.list.picks > 0 || focused.list.focused_lines > 0 {
         keys.insert(0, ("↑/↓", "choose"));
     } else if !focused.is_text() {
         keys.push(("←/→", "change choice"));
@@ -1288,9 +1288,10 @@ fn editing_keys(focused: &crate::app::Field) -> Vec<(&'static str, &'static str)
     keys
 }
 
-/// The keys under a form. With one field there's nowhere for Tab to go.
-fn form_keys(form: &Form) -> Vec<(&'static str, &'static str)> {
-    let mut keys = editing_keys(&form.fields[form.focus]);
+/// The keys under a form while its field `focus` is focused. With one field there's nowhere for
+/// Tab to go.
+fn form_keys(form: &Form, focus: usize) -> Vec<(&'static str, &'static str)> {
+    let mut keys = editing_keys(&form.fields[focus]);
     if form.fields.iter().filter(|f| !f.hidden).count() < 2 {
         keys.retain(|(key, _)| *key != "Tab");
     }
@@ -1300,24 +1301,45 @@ fn form_keys(form: &Form) -> Vec<(&'static str, &'static str)> {
 
 fn draw_form(f: &mut Frame, app: &App) {
     let Mode::Form(form) = &app.mode else { return };
-    let keys = form_keys(form);
+    let keys = form_keys(form, form.focus);
     let w = (78 + DIALOG_PAD_W).min(f.area().width.saturating_sub(2));
     // Sized to the wrapped text, notes and hints included; on a shorter screen the form scrolls.
     let inner_w = w.saturating_sub(2 + DIALOG_PAD_W);
-    let rows = form_lines(form, true, &keys, inner_w).rows(inner_w);
+    let key_h = keys_height(shown(form).map(|i| form_keys(form, i)), inner_w);
+    let rows = form_lines(form, true, &keys, key_h, inner_w).rows(inner_w);
     let r = centered(f, w, rows + 2 + DIALOG_PAD_H);
     f.render_widget(Clear, r);
     let block = dialog(form.title).padding(DIALOG_PAD);
     let inner = block.inner(r);
     f.render_widget(block, r);
-    render_form(f, form, inner, true, &keys);
+    render_form(f, form, inner, true, &keys, key_h);
+}
+
+/// The fields of `form` that are shown, by index.
+fn shown(form: &Form) -> impl Iterator<Item = usize> + '_ {
+    form.fields.iter().enumerate().filter(|(_, f)| !f.hidden).map(|(i, _)| i)
+}
+
+/// The rows the tallest of `sets` of keys takes at `width`. A form keeps that many rows for its
+/// keys whichever field is focused, so it doesn't grow and shrink as Tab moves through it when
+/// one field's keys wrap onto another row.
+fn keys_height<'a>(sets: impl IntoIterator<Item = Vec<(&'a str, &'a str)>>, width: u16) -> usize {
+    sets.into_iter().map(|keys| key_rows(&keys, usize::from(width)).len()).max().unwrap_or(0)
 }
 
 /// Draws a form's note, fields with hints, error and key line into `area`, scrolled to show the
-/// focused field when it's taller. `active` shows the focused field and the text cursor.
-fn render_form(f: &mut Frame, form: &Form, area: Rect, active: bool, keys: &[(&str, &str)]) {
+/// focused field when it's taller. `active` shows the focused field and the text cursor; the
+/// keys take at least `key_h` rows.
+fn render_form(
+    f: &mut Frame,
+    form: &Form,
+    area: Rect,
+    active: bool,
+    keys: &[(&str, &str)],
+    key_h: usize,
+) {
     let mut view = form.view.get();
-    draw_scrolled(f, area, &form_lines(form, active, keys, area.width), &mut view);
+    draw_scrolled(f, area, &form_lines(form, active, keys, key_h, area.width), &mut view);
     form.view.set(view);
 }
 
@@ -1341,12 +1363,15 @@ struct Scrolled {
     /// The lines in `body` that start an entry, a form's fields: the edge rows count the entries
     /// scrolled past, or with none the lines.
     starts: Option<Vec<usize>>,
+    /// Blank rows between `body` and `foot` while there's room for them: what another focused
+    /// field would add to `body`, so the foot stays where it is as the focus moves.
+    slack: u16,
 }
 
 impl Scrolled {
     /// Rows it takes unscrolled, wrapped at `width`.
     fn rows(&self, width: u16) -> u16 {
-        form_rows(self.body.lines.clone(), width) + form_rows(self.foot.clone(), width)
+        form_rows(self.body.lines.clone(), width) + self.slack + form_rows(self.foot.clone(), width)
     }
 }
 
@@ -1423,7 +1448,8 @@ fn draw_scrolled(f: &mut Frame, area: Rect, text: &Scrolled, view: &mut Scroll) 
     } else {
         f.render_widget(paragraph(body.lines.clone()), shown);
     }
-    let under = Rect { y: area.y + total.min(view_h) as u16, height: foot_h, ..area };
+    let above = (total + usize::from(text.slack)).min(view_h) as u16;
+    let under = Rect { y: area.y + above, height: foot_h, ..area };
     f.render_widget(Paragraph::new(text.foot.clone()).wrap(Wrap { trim: false }), under);
     if let Some((line, col)) = text.cursor
         && (first..end).contains(&row_of[line])
@@ -1438,8 +1464,15 @@ fn draw_scrolled(f: &mut Frame, area: Rect, text: &Scrolled, view: &mut Scroll) 
 const VALUE_MIN: usize = 30;
 
 /// A form's lines, with what's focused when `active`. Values are cut to fit `width` and hints
-/// wrap under them, so neither runs under the labels; notes wrap across the whole width.
-fn form_lines(form: &Form, active: bool, keys: &[(&str, &str)], width: u16) -> Scrolled {
+/// wrap under them, so neither runs under the labels; notes wrap across the whole width. The
+/// keys take at least `key_h` rows, blank above the error line when they need fewer.
+fn form_lines(
+    form: &Form,
+    active: bool,
+    keys: &[(&str, &str)],
+    key_h: usize,
+    width: u16,
+) -> Scrolled {
     let label_w =
         form.fields.iter().filter(|f| !f.hidden).map(|f| util::width(f.label)).max().unwrap_or(8)
             + 2;
@@ -1593,7 +1626,10 @@ fn form_lines(form: &Form, active: bool, keys: &[(&str, &str)], width: u16) -> S
             focus = Some(Focus { lines: start..text.len(), header, at });
         }
     }
-    let mut foot = vec![Line::from("")];
+    // Rows the keys don't need go above the error line, so it stays right above the keys and
+    // they stay at the bottom.
+    let keys = key_rows(keys, usize::from(width));
+    let mut foot = vec![Line::from(""); key_h.saturating_sub(keys.len()) + 1];
     foot.push(match &form.error {
         _ if form.checking.is_some() => {
             Line::from(Span::styled(format!("{} Checking the connection…", spinner()), dim()))
@@ -1601,7 +1637,7 @@ fn form_lines(form: &Form, active: bool, keys: &[(&str, &str)], width: u16) -> S
         Some(e) => Line::from(Span::styled(e.clone(), Style::new().fg(Color::Red))),
         None => Line::from(""),
     });
-    foot.extend(key_rows(keys, usize::from(width)));
+    foot.extend(keys);
     let mut body = crate::links::Linked::default();
     for (n, line) in text.into_iter().enumerate() {
         body.push(line);
@@ -1609,7 +1645,12 @@ fn form_lines(form: &Form, active: bool, keys: &[(&str, &str)], width: u16) -> S
             body.link(1, url);
         }
     }
-    Scrolled { body, foot, cursor, focus, starts: Some(starts) }
+    // Room for the longest list a field shows only while it's focused, less what's listed now.
+    let lists = || form.fields.iter().filter(|f| !f.hidden).map(|f| f.list.focused_lines);
+    let most = lists().max().unwrap_or(0);
+    let shown = form.fields.get(form.focus).map_or(0, |f| f.list.focused_lines);
+    let slack = most.saturating_sub(shown) as u16;
+    Scrolled { body, foot, cursor, focus, starts: Some(starts), slack }
 }
 
 /// The most lines a prose field takes; a longer one scrolls while typed and is cut otherwise.
@@ -1742,24 +1783,15 @@ fn fit(field: &crate::app::Field, room: usize) -> String {
 /// form on the right.
 fn draw_settings(f: &mut Frame, app: &mut App) {
     let Mode::Settings(s) = &app.mode else { return };
-    let deletable =
-        matches!(s.items[s.cursor], SettingsItem::Project(_) | SettingsItem::Account(_));
-    let mut keys = if s.editing {
-        editing_keys(&s.form.fields[s.form.focus])
-    } else if s.items[s.cursor] == SettingsItem::Help {
-        vec![("↑/↓", "choose"), ("Enter", "pick a link")]
-    } else {
-        vec![("↑/↓", "choose"), ("Enter", "edit")]
-    };
-    if deletable {
-        keys.push(("ctrl+d", "delete"));
-    }
-    keys.push(("Esc", if s.editing { "back to list" } else { "close" }));
+    let keys = settings_keys(s, s.editing.then_some(s.form.focus));
     // Tall enough for the form, wrapped hints and keys included, within the screen: a taller
     // form scrolls. 3 rows for the borders and the pane title. The form is as wide as the dialog
-    // `centered` gives, less its borders, the list and the pane's border and gap.
+    // `centered` gives, less its borders, the list and the pane's border and gap. The keys keep
+    // the rows of the longest the form shows, in the list or editing any field.
     let form_w = 108u16.min(f.area().width.saturating_sub(2)).saturating_sub(2 + 30 + 2);
-    let rows = form_lines(&s.form, s.editing, &keys, form_w).rows(form_w);
+    let sets = shown(&s.form).map(|i| settings_keys(s, Some(i)));
+    let key_h = keys_height(std::iter::once(settings_keys(s, None)).chain(sets), form_w);
+    let rows = form_lines(&s.form, s.editing, &keys, key_h, form_w).rows(form_w);
     let r = centered(f, 108, (rows + 3).max(28));
     f.render_widget(Clear, r);
     let block = dialog("Settings");
@@ -1849,10 +1881,26 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
     f.render_widget(pane, form_area);
     let body =
         Rect { x: pane_inner.x + 1, width: pane_inner.width.saturating_sub(1), ..pane_inner };
-    render_form(f, &s.form, body, s.editing, &keys);
+    render_form(f, &s.form, body, s.editing, &keys, key_h);
     if let Mode::Settings(s) = &mut app.mode {
         s.top = top;
     }
+}
+
+/// The keys under Settings: editing the form's field `editing`, or with `None` in the list.
+fn settings_keys(s: &Settings, editing: Option<usize>) -> Vec<(&'static str, &'static str)> {
+    let mut keys = match editing {
+        Some(focus) => editing_keys(&s.form.fields[focus]),
+        None if s.items[s.cursor] == SettingsItem::Help => {
+            vec![("↑/↓", "choose"), ("Enter", "pick a link")]
+        }
+        None => vec![("↑/↓", "choose"), ("Enter", "edit")],
+    };
+    if matches!(s.items[s.cursor], SettingsItem::Project(_) | SettingsItem::Account(_)) {
+        keys.push(("ctrl+d", "delete"));
+    }
+    keys.push(("Esc", if editing.is_some() { "back to list" } else { "close" }));
+    keys
 }
 
 /// Help's widest text, inside its border and padding: wider than this, lines wrap.
@@ -1861,6 +1909,7 @@ const HELP_W: usize = 78;
 fn draw_help(f: &mut Frame, app: &mut App) {
     // The quit dialog offers detach in the background service.
     let quit = if app.in_service { "quit, or detach (taskman keeps running)" } else { "quit" };
+    let tiled = app.tiled();
     let Mode::Help(view) = &mut app.mode else { return };
     let p = prefix();
     let (again, send) = (p.to_string(), format!("send {p} itself to the session"));
@@ -1879,6 +1928,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
                 ("[ / ]", "prev/next ticket"),
                 (&again, "next waiting: one needing you, else one done (or tab)"),
                 ("w", "who needs you: oldest first, with what each asks"),
+                ("W", "answer them, one at a time, in the pane"),
                 ("/", "find a ticket, agent or project by typing"),
             ],
         ),
@@ -1920,6 +1970,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
             &[
                 ("j / c / g", "tracker / comments / GitHub: show or hide each"),
                 ("b", "sidebar: collapse / expand it"),
+                ("Esc", "in tiles: out of the session to its project"),
                 ("r", "refresh tracker and GitHub now"),
                 ("m", "mark read: take the ● off this ticket's new comments"),
                 ("z", "fold / unfold the current project"),
@@ -1933,6 +1984,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
                     ",",
                     "settings: prefix, updates, sessions, theme, notifications, projects, accounts",
                 ),
+                ("L", "layout: sidebar or tiles (Settings › General)"),
                 ("~", "notices: what the footer showed, newest first"),
                 ("q", quit),
                 ("a", &send),
@@ -1972,6 +2024,10 @@ fn draw_help(f: &mut Frame, app: &mut App) {
     let mut text = Vec::new();
     let heading = format!("Every key goes to the session, except after the {p} prefix:");
     text.extend(wrap_words(&heading, inner).into_iter().map(|l| Line::from(l.bold())));
+    if tiled {
+        let tiles = "On the tiles: the arrows move, Enter opens, Esc goes out.";
+        text.extend(wrap_words(tiles, inner).into_iter().map(|l| Line::from(l.bold())));
+    }
     text.push(Line::from(""));
     // Each key's description wraps under its own column, or under the key when that column
     // would be too narrow to read.
@@ -2006,6 +2062,12 @@ fn draw_help(f: &mut Frame, app: &mut App) {
                  it again, Esc clears it. Drag a card or a project header in the sidebar to reorder \
                  it; Esc cancels.";
     text.extend(wrap_words(mouse, inner).into_iter().map(|l| Line::from(l.bold())));
+    if tiled {
+        let tiles = "On the tiles: the wheel scrolls them; a click points at a tile or card, and a \
+                     second click (or Enter) opens it. Click the breadcrumb above a session to go \
+                     back out.";
+        text.extend(wrap_words(tiles, inner).into_iter().map(|l| Line::from(l.bold())));
+    }
     text.push(Line::from(""));
     // Two to a row where they fit, else one, its words wrapping beside the badge.
     if pairs_w <= inner {
@@ -2143,8 +2205,11 @@ mod tests {
             ],
         );
         let one = Form::new(FormKind::General, "One", vec![Field::text("Name", "", "")]);
-        assert_eq!(form_keys(&one), [("Enter", "save"), ("ctrl+u", "clear"), ("Esc", "cancel")]);
-        assert!(form_keys(&form).contains(&("Tab", "next field")));
+        assert_eq!(
+            form_keys(&one, one.focus),
+            [("Enter", "save"), ("ctrl+u", "clear"), ("Esc", "cancel")]
+        );
+        assert!(form_keys(&form, form.focus).contains(&("Tab", "next field")));
         // A hidden field is no field to go to.
         let mut hidden = Form::new(
             FormKind::General,
@@ -2152,7 +2217,7 @@ mod tests {
             vec![Field::text("Name", "", ""), Field::text("Other", "", "")],
         );
         hidden.fields[1].hidden = true;
-        assert!(!form_keys(&hidden).iter().any(|(key, _)| *key == "Tab"));
+        assert!(!form_keys(&hidden, hidden.focus).iter().any(|(key, _)| *key == "Tab"));
         let keys = |form: &Form| editing_keys(&form.fields[form.focus]);
         // ←/→ move the cursor in text, and change a choice.
         assert_eq!(keys(&form), [("Enter", "save"), ("Tab", "next field")]);
@@ -2164,10 +2229,15 @@ mod tests {
         form.focus = 0;
         form.fields[0].list.picks = 3;
         assert_eq!(keys(&form), [("↑/↓", "choose"), ("Enter", "save"), ("Tab", "next field")]);
+        // A list it shows only while focused has the same keys before it's shown, so another
+        // field's focus can keep their rows.
+        let mut unfocused = Field::text("Branch", "", "");
+        unfocused.list.focused_lines = 3;
+        assert_eq!(editing_keys(&unfocused), keys(&form));
         // At the bottom of the form, broken between hints at its width.
         let mut all = keys(&form);
         all.extend([("ctrl+u", "clear"), ("Esc", "cancel")]);
-        let foot = form_lines(&form, true, &all, 40).foot;
+        let foot = form_lines(&form, true, &all, 0, 40).foot;
         let text: Vec<String> = foot.iter().map(|l| l.to_string()).collect();
         assert_eq!(
             text[text.len() - 2..],
@@ -2224,7 +2294,7 @@ mod tests {
             Form::new(FormKind::Project, "Project", vec![Field::text("Path", path, ""), account]);
         let width = 50;
         let rows = |form: &Form| {
-            let Scrolled { body, cursor, .. } = form_lines(form, true, &[], width);
+            let Scrolled { body, cursor, .. } = form_lines(form, true, &[], 0, width);
             let lines = body.lines;
             assert_eq!(form_rows(lines.clone(), width), lines.len() as u16, "a line wrapped");
             (lines.iter().map(|l| l.to_string()).collect::<Vec<_>>(), cursor)
@@ -2246,7 +2316,7 @@ mod tests {
         let hint = "e.g. ~/work/clients/acme/repositories/acme-web-frontend-monorepo-ENG-52 on ENG-52-fix-login";
         let form = Form::new(FormKind::Project, "Project", vec![Field::text("Folder", "", hint)]);
         let width = 40;
-        let lines = form_lines(&form, false, &[], width).body.lines;
+        let lines = form_lines(&form, false, &[], 0, width).body.lines;
         assert_eq!(form_rows(lines.clone(), width), lines.len() as u16, "a line wrapped");
         let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         assert_eq!(
@@ -2271,7 +2341,7 @@ mod tests {
         let mut form = Form::new(FormKind::Project, "General", fields);
         focus_on(&mut form, "Theme");
         let text = |width| {
-            let t = form_lines(&form, true, &[], width);
+            let t = form_lines(&form, true, &[], 0, width);
             let lines: Vec<String> = t.body.lines.iter().map(|l| l.to_string()).collect();
             (lines, t.cursor, t.focus.map(|f| (f.lines, f.at)), t.starts.unwrap_or_default())
         };
@@ -2430,11 +2500,11 @@ mod tests {
     fn the_highlighted_issue_is_on_the_selected_cards_background() {
         use crate::app::{Field, FormKind, List};
         let lines = vec!["ENG-2 Task 2".to_string(), "ENG-3 Task 3".into(), "↓ 1 more".into()];
-        let list = List { lines, picks: 3, at: Some(2), top: 1 };
+        let list = List { lines, picks: 3, at: Some(2), top: 1, ..List::default() };
         let field = Field { list, ..Field::text("Ticket", "", "") };
         let form = Form::new(FormKind::Ticket, "Add", vec![field]);
         let bg = |active: bool| -> Vec<bool> {
-            let lines = form_lines(&form, active, &[], 40).body.lines;
+            let lines = form_lines(&form, active, &[], 0, 40).body.lines;
             let shaded = |l: &Line| l.spans.iter().any(|s| s.style.bg == Some(selection_bg()));
             lines[2..5].iter().map(shaded).collect()
         };
@@ -2453,7 +2523,7 @@ mod tests {
         focus_on(&mut form, "Role");
         let width = 40;
         let lines = |form: &Form| {
-            let Scrolled { body, cursor, .. } = form_lines(form, true, &[], width);
+            let Scrolled { body, cursor, .. } = form_lines(form, true, &[], 0, width);
             let lines = body.lines;
             assert_eq!(form_rows(lines.clone(), width), lines.len() as u16, "a line wrapped");
             (lines.iter().map(|l| l.to_string()).collect::<Vec<_>>(), cursor)

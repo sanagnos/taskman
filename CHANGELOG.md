@@ -2,6 +2,23 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.59 - 2026-12-16
+
+- On a busy machine, a session's turn is less likely to be missing from its log: the hook that writes it keeps its git calls within a deadline from its own start, however slow it was to start: 1.5 s of the 3 s Codex gives a hook, 2.5 s of Claude Code's 5 s.
+
+## 0.1.58 - 2026-12-16
+
+- A second layout, Tiles: every project as a tile with what needs you, then a project's agents and tickets as cards, then one session at the full width. Pick it in Settings → General → Layout, or switch either way with `ctrl+a L`; Enter zooms in, Esc (`ctrl+a Esc` in a session) zooms out. The sidebar stays the default.
+- In the needs-you view (`ctrl+a W`), typing to a session that runs in another terminal no longer keeps it shown: it still gives way to one you can answer here. Agents by the same name in two projects by the same name are told apart, as their sessions' names are.
+- Connections to Jira, Linear and GitHub releases now use hybrid post-quantum key exchange (X25519MLKEM768) with servers that offer it, which protects what they carry today from decryption by a future quantum computer. taskman's TLS now runs on aws-lc-rs instead of ring.
+- If HTTPS to a self-hosted tracker starts failing after this update, check the network equipment in front of it: an old firewall or proxy can drop the larger first TLS message that post-quantum key exchange sends.
+- Settings and the Add form keep their size as Tab moves through their fields: a field whose keys take another row, or that lists choices under it while it's focused, no longer makes the dialog grow and shrink.
+
+## 0.1.57 - 2026-12-16
+
+- Closing a ticket deletes only the ticket's own merged branch with its worktree, never another branch its session checked out or renamed there. It also always keeps the default branch (`main` and `master` when git doesn't know it), the branch the repository's HEAD names, a branch that's a link to another (made with `git symbolic-ref`) and one checked out in another folder. The toast says which branch stayed and why. Before, removing a worktree could delete main.
+- `ctrl+a W` opens the needs-you view: the sessions that need you in the sidebar and the one shown live in the pane, where your keys answer its prompt; `ctrl+a ↑`/`↓` shows another, and the next one shows once it's answered.
+
 ## 0.1.56 - 2026-12-13
 
 - `taskman service install` on macOS no longer crashes when the shell has an environment variable that isn't valid UTF-8.

@@ -475,7 +475,10 @@ impl App {
         let now = crate::util::now();
         let limits_before = self.usage_line(now, usize::MAX);
         let mut turn_ends = Vec::new();
+        // The session the user is looking at, whose news they see as it comes.
+        let watched = self.in_view();
         for (i, tv) in self.tickets.iter_mut().enumerate() {
+            let in_view = watched == Some(i);
             if let Some(Away::Leaving(at)) = tv.away {
                 if tv.session.as_mut().is_none_or(Session::ended) || at.elapsed() >= HAND_OFF_WAIT {
                     handed_off.push(i);
@@ -542,7 +545,7 @@ impl App {
                     {
                         reported.push((i, sid));
                     }
-                    if tv.hook_reported(rec, i == self.sel) {
+                    if tv.hook_reported(rec, in_view) {
                         waiting.push(i);
                     }
                     self.dirty.store(true, Ordering::Relaxed);
@@ -617,7 +620,7 @@ impl App {
             if tv.status.review.is_some()
                 && tv.status.review(
                     || tv.session.as_ref().and_then(|s| cli.approver(&s.screen_text())),
-                    i == self.sel,
+                    in_view,
                 )
             {
                 waiting.push(i);
@@ -625,8 +628,7 @@ impl App {
             }
             // A question about trusting the folder comes before any hook: read only until one fires.
             if let Some(s) = tv.session.as_ref().filter(|s| !s.exited())
-                && let Some(state) =
-                    tv.status.trust(|| cli.asks_trust(&s.screen_text()), i == self.sel)
+                && let Some(state) = tv.status.trust(|| cli.asks_trust(&s.screen_text()), in_view)
             {
                 if state == AgentState::Needs {
                     waiting.push(i);
@@ -637,7 +639,7 @@ impl App {
             if tv.status.state == AgentState::Working
                 && let Some(s) = &tv.session
                 && let Some(state) =
-                    tv.status.infer(s.quiet_for(), || s.screen_count("Interrupted"), i == self.sel)
+                    tv.status.infer(s.quiet_for(), || s.screen_count("Interrupted"), in_view)
             {
                 if state == AgentState::Needs {
                     waiting.push(i);
@@ -653,7 +655,7 @@ impl App {
                 && tv.status.state != AgentState::Exited
             {
                 tv.status.state = AgentState::Exited;
-                tv.status.seen = i == self.sel;
+                tv.status.seen = in_view;
                 self.dirty.store(true, Ordering::Relaxed);
             }
             // Ended in the pane: `taskman resume` may take it now.
@@ -755,7 +757,7 @@ impl App {
     /// notification if the user is away from taskman (`notify::wanted`). Once per wait, as a
     /// reminder of the same prompt isn't a change of state.
     pub(super) fn started_waiting(&mut self, i: usize) {
-        let selected = i == self.sel;
+        let selected = self.in_view() == Some(i);
         self.bell |= !selected;
         if !crate::notify::wanted(self.config.notify, self.focused, selected) {
             return;
@@ -782,6 +784,7 @@ impl App {
             let Some(board) = self.access(&self.tickets[i].t).board().map(Path::to_path_buf) else {
                 continue;
             };
+            let shown = self.selection_in_sight() == Some(i);
             let files = self.trackers.board_listing(&board);
             let tv = &mut self.tickets[i];
             let forced = std::mem::take(&mut tv.jira.force);
@@ -800,7 +803,7 @@ impl App {
                     tv.jira.finish(res);
                     tv.local_file = seen;
                     changed |= tv.baseline_seen();
-                    changed |= i == self.sel && tv.mark_seen();
+                    changed |= shown && tv.mark_seen();
                 }
                 Err(e) => {
                     if tv.jira.error.as_ref() == Some(&e) && tv.jira.data.is_none() {

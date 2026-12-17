@@ -333,6 +333,23 @@ fn streaming() -> Work {
     run.done()
 }
 
+/// The needs-you view (`prefix W`) opened on ENG-53, waiting on the user, whose session writes
+/// step by step: it's drawn as the selected one would be, the list in the sidebar's place.
+fn needs_you_view() -> Work {
+    let mut run = eng_52();
+    attach(&mut run.app, "ENG-53", SESSION);
+    let tv = run.app.tickets.iter_mut().find(|tv| tv.t.key == "ENG-53").unwrap();
+    tv.status.state = crate::app::AgentState::Needs;
+    tv.status.waiting_since = Some(crate::util::now() - 30 * 60 - 30);
+    run.keys(&[ctrl('a'), key(KeyCode::Char('W'))]);
+    let shown = run.app.answer_shown().map(|i| run.app.tickets[i].t.key.clone());
+    assert_eq!(shown.as_deref(), Some("ENG-53"), "the longest waiting shows first");
+    for i in 0..20 {
+        run.output("ENG-53", &step(i));
+    }
+    run.done()
+}
+
 /// Another ticket's session writes: no frame is due for it.
 fn background_output() -> Work {
     let mut run = eng_52();
@@ -411,6 +428,22 @@ fn long_sidebar_selection() -> Work {
     run.done()
 }
 
+/// The Tiles layout through its three levels: every project, the cursor moved along them; into
+/// acme, its cards moved through, down a long list and back; into a session; out again.
+fn tiles() -> Work {
+    let mut app = long_sidebar(20);
+    app.set_layout(crate::store::Layout::Tiles);
+    lay_out(&mut app, 160, 40);
+    attach(&mut app, "ENG-52", SESSION);
+    let mut run = Run::new(app, 160, 40);
+    run.keys(&[key(KeyCode::Right), key(KeyCode::Left), key(KeyCode::Enter)]);
+    run.keys(&[key(KeyCode::Down); 8]);
+    run.keys(&[key(KeyCode::Up); 8]);
+    run.keys(&[key(KeyCode::Enter)]);
+    run.keys(&[ctrl('a'), key(KeyCode::Esc), key(KeyCode::Esc)]);
+    run.done()
+}
+
 /// A scenario's name, as the file has it, and the scenario.
 type Scenario = (&'static str, fn() -> Work);
 
@@ -418,10 +451,12 @@ const SCENARIOS: &[Scenario] = &[
     ("idle", idle),
     ("streaming", streaming),
     ("background_output", background_output),
+    ("needs_you_view", needs_you_view),
     ("long_panel", long_panel),
     ("pane_scrollback", pane_scrollback),
     ("resize", resize),
     ("long_sidebar", long_sidebar_selection),
+    ("tiles", tiles),
 ];
 
 const FILE: &str = "src/ui/drawing_work.txt";

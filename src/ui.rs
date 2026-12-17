@@ -12,6 +12,7 @@ mod dialogs;
 mod pane;
 mod panels;
 mod sidebar;
+mod tiles;
 
 pub use sidebar::{SIDEBAR_STEP, SidebarScroll};
 
@@ -53,18 +54,33 @@ pub struct Areas {
     /// beside a usable Claude pane, whatever the prefs say.
     pub sidebar_folded: bool,
     pub panels_hidden: bool,
+    /// The Tiles layout's tiles or cards, which take the screen above the footer in place of the
+    /// session, the panels and the sidebar (`tiles_layout`).
+    pub tiles: Option<Rect>,
 }
 
 /// `panels`: whether the tracker and PR panels show beside the session (`App::panels`); an agent's
 /// board takes the column when either does.
 pub fn layout(area: Rect, prefs: &UiPrefs, panels: (bool, bool)) -> Areas {
+    let want_sw = if prefs.sidebar_collapsed { SIDEBAR_COLLAPSED_W } else { SIDEBAR_W };
+    lay(area, want_sw, panels).0
+}
+
+/// The Tiles layout: the session and its panels as `layout` lays them out with no sidebar; with
+/// `zoomed_out`, the tiles over all of that, the session's pane laid out unseen.
+pub fn tiles_layout(area: Rect, panels: (bool, bool), zoomed_out: bool) -> Areas {
+    let (areas, main) = lay(area, 0, panels);
+    Areas { tiles: zoomed_out.then_some(main), ..areas }
+}
+
+/// The screen laid out with a sidebar `want_sw` wide where it fits, and the room above the footer.
+fn lay(area: Rect, want_sw: u16, panels: (bool, bool)) -> (Areas, Rect) {
     // A blank row between the panes and the footer, so their last rows and bottom borders don't
     // sit on the bar. Claude's terminal is sized to what's left.
     let gap = if area.height >= FOOTER_GAP_MIN_H { 1 } else { 0 };
     let [main, _, footer] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(gap), Constraint::Length(1)])
             .areas(area);
-    let want_sw = if prefs.sidebar_collapsed { SIDEBAR_COLLAPSED_W } else { SIDEBAR_W };
     let want_rw =
         if panels.0 || panels.1 { (main.width / 3).clamp(PANELS_W.0, PANELS_W.1) } else { 0 };
     let (sw, rw) = fit_widths(main.width, want_sw, want_rw);
@@ -90,7 +106,7 @@ pub fn layout(area: Rect, prefs: &UiPrefs, panels: (bool, bool)) -> Areas {
         (false, true) => (None, Some(right)),
         _ => (None, None),
     };
-    Areas {
+    let areas = Areas {
         sidebar,
         header,
         claude,
@@ -99,7 +115,9 @@ pub fn layout(area: Rect, prefs: &UiPrefs, panels: (bool, bool)) -> Areas {
         footer,
         sidebar_folded: sw < want_sw,
         panels_hidden: want_rw > 0 && rw == 0,
-    }
+        tiles: None,
+    };
+    (areas, main)
 }
 
 /// The sidebar's and the right column's widths on a screen `w` wide, given the ones wanted: the
@@ -203,10 +221,28 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // From the frame's own size: see `App::lay_out`.
     app.lay_out(f.area());
     let a = app.areas;
-    draw_sidebar(f, app, a.sidebar);
-    draw_header(f, app, a.header);
+    if let Some(r) = a.tiles {
+        tiles::draw_tiles(f, app, r);
+        draw_rest(f, app);
+        return;
+    }
+    if app.tiled() {
+        // The session at the full width, under where it is.
+        let header = tiles::draw_crumbs(f, app, a.header);
+        draw_header(f, app, header);
+    } else {
+        draw_sidebar(f, app, a.sidebar);
+        draw_header(f, app, a.header);
+    }
+    // The session the tiles hid is on screen, unless a dialog or the prefix's menu covers it (the
+    // menu sits over the pane's foot, where a prompt is): keys typed from here on are meant for
+    // it, once none has come for a moment (`App::tiles_holds_key`).
+    if matches!(app.mode, Mode::Normal) && !app.prefix && !app.tiles.hold_drawn {
+        app.tiles.hold_drawn = true;
+        app.tiles.hold.restart();
+    }
     draw_claude(f, app, a.claude);
-    if app.selected().is_some_and(|tv| tv.t.agent.is_some()) {
+    if app.viewed().is_some_and(|tv| tv.t.agent.is_some()) {
         // An agent has no ticket or PR: the right column shows its project's board instead.
         if let Some(r) = match (a.jira, a.gh) {
             (Some(j), Some(g)) => Some(j.union(g)),
@@ -222,11 +258,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_gh(f, app, r);
         }
     }
-    draw_footer(f, app, a.footer);
+    draw_rest(f, app);
+}
+
+/// What every layout draws over its panes: the footer, the selection, the prefix's menu and any
+/// dialog.
+fn draw_rest(f: &mut Frame, app: &mut App) {
+    let footer = app.areas.footer;
+    draw_footer(f, app, footer);
     app.apply_selection(f.buffer_mut());
     draw_selecting(f, app);
     if app.prefix && matches!(app.mode, Mode::Normal) {
-        draw_prefix_menu(f, a.footer, app.in_service);
+        draw_prefix_menu(f, footer, app.in_service);
     }
     dialogs::draw_dialog(f, app);
 }
@@ -354,6 +397,35 @@ fn new_total(tv: &TicketView) -> Option<String> {
 
 fn total_wording(n: usize) -> String {
     format!("{n} new comment{}", if n == 1 { "" } else { "s" })
+}
+
+/// What a session waiting on the user asks, as `prefix w` and its project's tile say it: the tool
+/// and its input, else the hook's message. The session's text: draw it through `untrusted`.
+fn asks(tv: &TicketView) -> String {
+    match (&tv.status.tool, &tv.status.input) {
+        (Some(tool), Some(input)) => format!("{tool}: {input}"),
+        (None, Some(input)) => input.clone(),
+        _ => tv.status.message.clone(),
+    }
+}
+
+/// What `tv`'s sidebar badge shows, as a project's tile counts it (`app::tiles::Tally`), read
+/// off the badge's glyph: for tests that hold the two together.
+#[cfg(test)]
+pub(crate) fn badge_of(tv: &TicketView) -> Option<crate::app::tiles::Tally> {
+    use crate::app::tiles::Tally;
+    let badge = state_badge(tv).content.to_string();
+    let spinning = SPINNER.iter().any(|f| badge.starts_with(f));
+    match badge.chars().next() {
+        Some('▲') => Some(Tally::Needs),
+        Some('●') => Some(Tally::Turn),
+        Some('☾') => Some(Tally::Asleep),
+        // An end not looked at says so in words; a seen one is the glyph alone. The tile counts
+        // it with the finished turns, as the footer does.
+        Some('■') if badge.contains(AgentState::Exited.word()) => Some(Tally::Turn),
+        _ if spinning && badge.contains(AgentState::Working.word()) => Some(Tally::Working),
+        _ => None,
+    }
 }
 
 /// A faint background for the selected card, the footer and a focused field (`Theme::selection`).

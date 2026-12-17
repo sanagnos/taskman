@@ -15,5 +15,6 @@
   "max_awake": null,
   "scrollback": 10000,
   "theme": "auto",
+  "layout": "sidebar",
   "notify": "auto"
 }
