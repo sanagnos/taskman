@@ -430,6 +430,9 @@ pub struct App {
     /// While the close dialog is open: why the ticket's worktree couldn't be checked (git failed),
     /// so the dialog offers nothing and says so; the worktree stays.
     pub close_unchecked: Option<String>,
+    /// While the close dialog waits for its worktree check (`confirm_close`): the check's id and
+    /// the ticket it's for. Its answer counts only while both still match.
+    pub close_checking: Option<(u64, Id)>,
     /// Agents and new tickets `taskman add` asked for, by inbox id, oldest first, each waiting for
     /// its dialog, with whether it was queued while taskman was closed (`AgentAsk::closed`).
     asking: std::collections::VecDeque<(String, add::Request, bool)>,
@@ -650,6 +653,7 @@ impl App {
             gh_unanswered: Default::default(),
             close_check: None,
             close_unchecked: None,
+            close_checking: None,
             asking: Default::default(),
             closing: Default::default(),
             waking: Vec::new(),

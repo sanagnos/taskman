@@ -130,7 +130,8 @@ fn removing(dir: &Path, name: &'static str) -> (Tui, std::path::PathBuf) {
 
     tui.send(b"\x01x");
     tui.wait_text("Close ENG-9?");
-    tui.wait_text("r ");
+    // Offered once the worktree is checked: "r " alone is in "Enter close" before that.
+    tui.wait_text("r close and remove");
     tui.send(b"r");
     tui.wait_until("the removal never reached git worktree remove", || {
         dir.join("removing-wt-ENG-9").exists()

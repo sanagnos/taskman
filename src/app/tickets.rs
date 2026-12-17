@@ -5,7 +5,7 @@
 use super::poll::{remove_log_at, remove_status_at};
 use super::sync::Msg;
 use super::ticket::{Added, clean_label, merged_head, own_worktree};
-use super::{AgentState, App, Away, Field, Form, FormKind, Level, Mode, TicketView};
+use super::{AgentState, App, Away, Field, Form, FormKind, Id, Level, Mode, TicketView};
 use crate::session::Reaper;
 use crate::store::{self, Base, Cli, Ticket};
 use crate::{close, events_log, github, keys, resume, stack, untrusted, util, worktree};
@@ -423,24 +423,61 @@ impl App {
         None
     }
 
-    /// Asks before closing the selected ticket, checking first whether the worktree taskman
-    /// created for it could go too.
+    /// Asks before closing the selected ticket. The dialog opens at once; whether the worktree
+    /// taskman created for it could go too is checked on a thread (`close_checked`), as git can
+    /// take seconds on a big worktree, and removing it is offered only once that answers.
     pub(super) fn confirm_close(&mut self) {
         if let Some(e) = self.close_refusal(self.sel) {
             return self.warn(e);
         }
-        // Not a worktree of taskman's, or one git couldn't check: the dialog offers nothing,
-        // and says why when it's the latter, as `taskman close` does.
-        let checked = self.tickets.get(self.sel).filter(|tv| own_worktree(tv)).map(|tv| {
-            let check = worktree::removal_check(&tv.t.repo, &tv.t.cwd, merged_head(tv).as_deref());
-            check.map(|c| c.map(|c| c.for_ticket(tv.t.branch.as_deref())))
-        });
-        (self.close_check, self.close_unchecked) = match checked {
-            Some(Ok(check)) => (check, None),
-            Some(Err(e)) => (None, Some(e)),
-            None => (None, None),
-        };
+        (self.close_check, self.close_unchecked, self.close_checking) = (None, None, None);
         self.mode = Mode::ConfirmClose;
+        // Not a worktree of taskman's, or a sandboxed ticket, whose clone the close keeps (or,
+        // never ready, takes away): the dialog offers nothing.
+        let own = |tv: &&TicketView| own_worktree(tv) && tv.t.clone_id.is_none();
+        let Some(tv) = self.tickets.get(self.sel).filter(own) else {
+            return;
+        };
+        let what = format!("checking {}'s worktree", tv.t.display());
+        let ticket: Id = (tv.t.repo.clone(), tv.t.key.clone());
+        let (cwd, branch, merged) = (tv.t.cwd.clone(), tv.t.branch.clone(), merged_head(tv));
+        self.checks += 1;
+        let id = self.checks;
+        self.close_checking = Some((id, ticket.clone()));
+        let failed = ticket.clone();
+        self.reporter().spawn(
+            what,
+            move || {
+                let check = worktree::removal_check(&ticket.0, &cwd, merged.as_deref());
+                let check = check.map(|c| c.map(|c| c.for_ticket(branch.as_deref())));
+                Msg::CloseChecked(id, ticket, check)
+            },
+            move |e| Msg::CloseChecked(id, failed, Err(e)),
+        );
+    }
+
+    /// The close dialog's worktree check answered: taken only by the dialog that asked, while it's
+    /// still open on the ticket checked, else dropped. Err (git failed, or the check panicked)
+    /// offers nothing and says why, as `taskman close` does.
+    pub(super) fn close_checked(
+        &mut self,
+        id: u64,
+        ticket: &Id,
+        check: Result<Option<worktree::RemoveCheck>, String>,
+    ) {
+        let asked = self.close_checking.as_ref().is_some_and(|(n, t)| *n == id && t == ticket);
+        if !matches!(self.mode, Mode::ConfirmClose) || !asked {
+            return;
+        }
+        self.close_checking = None;
+        // The dialog names the selected ticket: another one now gets nothing offered.
+        if !self.tickets.get(self.sel).is_some_and(|tv| tv.t.is(&ticket.0, &ticket.1)) {
+            return;
+        }
+        (self.close_check, self.close_unchecked) = match check {
+            Ok(check) => (check, None),
+            Err(e) => (None, Some(e)),
+        };
     }
 
     /// Why ticket `i` can't close: its session runs in another terminal (`taskman resume`), which

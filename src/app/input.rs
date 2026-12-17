@@ -182,7 +182,8 @@ impl App {
                 return;
             }
             // `r` only when nothing would be lost (see `confirm_close`); `d` when only ignored
-            // files would, which it deletes, as the dialog says. Each key only where it's offered.
+            // files would, which it deletes, as the dialog says. Each key only where it's offered:
+            // neither while the check runs.
             Mode::ConfirmClose
                 if self.close_check.as_ref().is_some_and(|c| match key.code {
                     KeyCode::Char('r') => c.safe(),
@@ -242,6 +243,14 @@ impl App {
                     && key.modifiers.is_empty() =>
             {
                 self.detach();
+                return;
+            }
+            // Pressed from habit before the check answers: said, rather than seeming to do nothing.
+            Mode::ConfirmClose
+                if self.close_checking.is_some()
+                    && matches!(key.code, KeyCode::Char('r' | 'd')) =>
+            {
+                self.toast("Still checking the worktree: removing it is offered once that's done");
                 return;
             }
             // A dialog waits for Enter (yes) or Esc (cancel), so a stray key can't answer it.
@@ -333,6 +342,7 @@ impl App {
                 }
                 self.close_check = None;
                 self.close_unchecked = None;
+                self.close_checking = None;
                 self.mode = Mode::Normal;
                 return;
             }

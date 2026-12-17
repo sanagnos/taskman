@@ -132,6 +132,9 @@ pub(super) enum Msg {
     /// A form's check finished: the form's `checking` id and what it found, or Err when it
     /// panicked.
     Checked(u64, Result<Check, String>),
+    /// The close dialog's worktree check finished (`App::close_checking`): its id, the ticket it
+    /// checked, and what `worktree::removal_check` found, or Err when git failed or it panicked.
+    CloseChecked(u64, Id, Result<Option<worktree::RemoveCheck>, String>),
     /// Text went to the clipboard, or no command could take it; with what the toast calls it.
     Copied(String, selection::Copied, Option<String>),
     /// A notification no desktop command showed: its text, for the terminal (`notify::escape`).
@@ -513,6 +516,7 @@ impl App {
                 Msg::Choices(id, got) => self.choices_listed(id, got),
                 Msg::GhAccounts(host, got) => self.gh_accounts_listed(&host, got),
                 Msg::GhToken(id, got) => self.gh_token_read(id, got),
+                Msg::CloseChecked(id, ticket, check) => self.close_checked(id, &ticket, check),
                 Msg::Checked(id, check) => {
                     let form = match &mut self.mode {
                         Mode::Form(f) => f,
