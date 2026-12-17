@@ -596,7 +596,7 @@ impl App {
             }
             let report = report.clone();
             let login = self.github_login(&repo);
-            let clones = self.clones.clone();
+            let clones = self.guards();
             std::thread::spawn(store::job(move || {
                 report.send_lookups(&repo, login.as_deref(), ids, wanted, &clones);
             }));

@@ -345,7 +345,7 @@ fn a_clone_found_after_a_reboot_has_its_device_saved_again() {
         unmounted: None,
     };
     app.on_clone(Reply::Seen { record: r.id.clone(), seen, start: true });
-    let saved = saved().clones.into_iter().find(|s| s.id == r.id).expect("dropped");
+    let saved = saved().clones.ok.into_iter().find(|s| s.id == r.id).expect("dropped");
     assert_eq!(saved.identity.and_then(|i| i.device), Some(now));
 }
 
@@ -2219,4 +2219,71 @@ fn a_close_waits_for_a_reaper_its_ticket_took_back() {
     app.advance_closes();
     assert!(app.fetching.contains(&r.id), "the close imported nothing");
     kept(&mut app, &r.id);
+}
+
+/// One clone record taskman can't use (its token isn't one it makes) affects only its own
+/// ticket: the state still opens, and its other tickets are used and saved as ever. The record is
+/// written back unchanged through each save and read again, and taskman says so as it starts. Its
+/// folder is still kept from an ordinary session, and its ticket's clone is neither made nor
+/// closed. A record whose folder isn't a full path still refuses the state, as which folders to
+/// keep sessions out of can't be told.
+#[test]
+fn a_clone_record_taskman_cant_use_affects_only_its_ticket() {
+    let mut app = acme_app();
+    let i = index(&app, "ENG-52");
+    let clone = store::scratch::dir().join("clones/ENG-52");
+    std::fs::create_dir_all(clone.join("src")).unwrap();
+    let mut r = crate::clone::tests::record(Stage::Ready);
+    (r.path, r.real) = (clone.clone(), std::fs::canonicalize(&clone).unwrap());
+    (r.owner.repo, r.owner.key) = (app.tickets[i].t.repo.clone(), "ENG-52".into());
+    (app.tickets[i].t.clone_id, app.tickets[i].t.cwd) = (Some(r.id.clone()), clone.clone());
+    app.try_save().unwrap();
+    let file = store::state_dir().join("tickets.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let mut held = serde_json::to_value(&r).unwrap();
+    held["token"] = "not-one-of-ours".into();
+    state["clones"] = serde_json::json!([held]);
+    std::fs::write(&file, state.to_string()).unwrap();
+
+    let mut app = offline(store::load().expect("one record refused the whole state"));
+    lay_out(&mut app, 80, 24);
+    assert!(app.clones.is_empty() && app.held.len() == 1);
+    app.recover_clones();
+    let said = toast(&app).unwrap_or_default().to_string();
+    assert!(said.contains("ENG-52: its sandboxed clone's record in tickets.json can't be used"));
+    assert!(said.contains("its id or token isn't one taskman makes"), "{said}");
+    // Its folder is still a clone's to an ordinary session.
+    let o = index(&app, "ENG-70");
+    app.tickets[o].t.cwd = clone.join("src");
+    (app.tickets[o].end, app.tickets[o].status.state) = (None, AgentState::NotStarted);
+    app.select(o);
+    app.ensure_selected_session();
+    let Some(End::StartFailed(why)) = &app.tickets[o].end else { panic!("started in a clone") };
+    assert!(why.contains("is ENG-52's sandboxed clone"), "{why}");
+    // Nothing that needs its identity is done.
+    let i = index(&app, "ENG-52");
+    let busy = app.clone_busy(i).expect("closed a clone taskman leaves alone");
+    assert!(busy.contains("can't be used"), "{busy}");
+    let p = app.project_of(&app.tickets[i].t).unwrap();
+    app.create_clone(p, i);
+    assert!(!app.tickets[i].creating, "made a clone for a record it can't use");
+    let refused = app.tickets[i].t.pending_worktree.as_ref().and_then(|w| w.error.clone());
+    assert!(refused.is_some_and(|e| e.contains("can't be used")));
+    // An ordinary change saves, and the record is written back as it was, again and again.
+    app.tickets[o].t.cwd = app.tickets[o].t.repo.clone();
+    app.tickets[o].t.session_id = Some("sid-70".into());
+    app.try_save().unwrap();
+    for _ in 0..2 {
+        let saved = store::load().unwrap();
+        assert_eq!(saved.tickets[o].session_id.as_deref(), Some("sid-70"));
+        assert!(saved.clones.ok.is_empty());
+        assert_eq!(saved.clones.held.iter().map(|h| &h.raw).collect::<Vec<_>>(), [&held]);
+        offline(saved).try_save().unwrap();
+    }
+    // A folder that isn't a full path: then nothing opens.
+    held["path"] = "clones/ENG-52".into();
+    state["clones"] = serde_json::json!([held]);
+    std::fs::write(&file, state.to_string()).unwrap();
+    assert!(store::load().unwrap_err().contains("isn't a full path"));
 }

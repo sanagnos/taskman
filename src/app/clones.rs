@@ -233,6 +233,34 @@ impl App {
         self.clones.iter().position(|r| r.id == id)
     }
 
+    /// Why ticket `t`'s clone is left alone, if its record is one taskman can't use
+    /// (`clone::Held`).
+    pub(in crate::app) fn held_why(&self, t: &store::Ticket) -> Option<String> {
+        let held = clone::held(&self.held, t.clone_id.as_deref()?)?;
+        Some(format!(
+            "its clone's record in tickets.json can't be used ({}): taskman leaves it and its \
+             clone alone until the record is fixed",
+            held.why
+        ))
+    }
+
+    /// Says, as taskman starts, which records it can't use and leaves alone.
+    fn say_held(&mut self) {
+        let said: Vec<String> = (self.held.iter())
+            .map(|h| {
+                let key = crate::untrusted::line(&h.guard.owner.key);
+                format!(
+                    "{key}: its sandboxed clone's record in tickets.json can't be used ({}): \
+                     it's kept as it is, and its clone left alone until the record is fixed",
+                    h.why
+                )
+            })
+            .collect();
+        for line in said {
+            self.warn(line);
+        }
+    }
+
     /// Makes the sandboxed ticket `i`'s clone in the background, as `create_worktree` makes a
     /// worktree: its session waits for it. A ticket whose record is Reserved (an attempt that
     /// failed) makes it again with that record's branch and path; one whose record is anything
@@ -241,6 +269,9 @@ impl App {
         let retry = match self.tickets[i].t.clone_id.as_deref().map(|id| self.record(id)) {
             None => None,
             Some(None) => {
+                if let Some(why) = self.held_why(&self.tickets[i].t) {
+                    return self.clone_refused(i, &why);
+                }
                 return self
                     .clone_refused(i, "its clone's record is gone; close it and add it again");
             }
@@ -277,8 +308,8 @@ impl App {
         let n = self.creations;
         self.fetches += 1;
         let fetch = self.fetches;
-        let records = self.clones.clone();
-        let writable = crate::sandbox::WriteList::new(&self.clones);
+        let records = self.guards();
+        let writable = crate::sandbox::WriteList::new(&records);
         let projects: Vec<PathBuf> = self.projects.iter().map(|p| p.repo.clone()).collect();
         // Worktrees, and those being made, whose folders aren't the guard's to know yet.
         let worktrees: Vec<PathBuf> = (self.tickets.iter())
@@ -465,7 +496,8 @@ impl App {
             );
             self.commons.insert(record.owner.repo.clone(), common);
         }
-        let taken = self.clones.iter().filter(|r| r.id != record.id).find(|r| {
+        let guards = self.guards();
+        let taken = guards.iter().filter(|r| r.id != record.id).find(|r| {
             r.holds(&record.path)
                 || r.holds(&record.real)
                 || record.holds(&r.path)
@@ -495,9 +527,9 @@ impl App {
             self.warn(format!("{}: {note}", self.qualified(&self.tickets[i].t)));
         }
         self.clone_creations.insert(record.id.clone(), n);
-        let writable = crate::sandbox::WriteList::new(&self.clones);
-        let others: Vec<Record> =
-            self.clones.iter().filter(|r| r.id != record.id).cloned().collect();
+        let guards = self.guards();
+        let writable = crate::sandbox::WriteList::new(&guards);
+        let others: Vec<Record> = guards.into_iter().filter(|r| r.id != record.id).collect();
         let projects: Vec<PathBuf> = self.projects.iter().map(|p| p.repo.clone()).collect();
         let (tx, report) = (self.tx.clone(), self.reporter());
         let thread = std::thread::spawn(store::job(move || {
@@ -633,6 +665,9 @@ impl App {
     /// start, or is left alone (this run, or until a step finishes).
     pub(in crate::app) fn clone_busy(&self, i: usize) -> Option<String> {
         let t = &self.tickets.get(i)?.t;
+        if let Some(why) = self.held_why(t) {
+            return Some(format!("{} {why}", t.display()));
+        }
         let why = self.recovering.get(t.clone_id.as_ref()?)?;
         Some(match why {
             None => {
@@ -669,6 +704,7 @@ impl App {
     /// limit each; what's done with each (`clone::recover`) follows as each answers. Until then a
     /// record is used for nothing: its ticket's clone isn't made, and it doesn't close.
     pub(crate) fn recover_clones(&mut self) {
+        self.say_held();
         for record in self.clones.clone() {
             self.look_at(record, true);
         }
@@ -681,9 +717,12 @@ impl App {
                 None => repos.push((r.owner.repo.clone(), vec![r.id.clone()])),
             }
         }
-        let writable = crate::sandbox::WriteList::new(&self.clones);
+        let guards = self.guards();
+        let writable = crate::sandbox::WriteList::new(&guards);
         let report = self.reporter();
-        let ids: Vec<String> = self.clones.iter().map(|r| r.id.clone()).collect();
+        // Held records' too: what's theirs stays until the file is fixed.
+        let ids: Vec<String> =
+            guards.into_iter().map(|r| r.id).filter(|id| !id.is_empty()).collect();
         // And what lazy-fetch probes of records gone since left (`fetch::clear_probes`).
         let clones = store::state_dir().join("clones");
         if !repos.is_empty() || clones.is_dir() {
@@ -820,7 +859,7 @@ impl App {
     fn spawn_import(&mut self, r: usize, g: u64, why: clone::fetch::Why) {
         self.fetching.insert(self.clones[r].id.clone());
         let record = self.clones[r].clone();
-        let writable = crate::sandbox::WriteList::new(&self.clones);
+        let writable = crate::sandbox::WriteList::new(&self.guards());
         let tx = self.tx.clone();
         let report = self.reporter();
         std::thread::spawn(store::job(move || {
@@ -1321,7 +1360,7 @@ impl App {
     /// Runs recovery's `step` for record `r` on a worker.
     fn recover_step(&mut self, r: usize, step: Step) {
         let record = self.clones[r].clone();
-        let writable = crate::sandbox::WriteList::new(&self.clones);
+        let writable = crate::sandbox::WriteList::new(&self.guards());
         let tx = self.tx.clone();
         let report = self.reporter();
         std::thread::spawn(store::job(move || {

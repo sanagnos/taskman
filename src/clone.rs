@@ -383,23 +383,159 @@ fn check_path_with(
     safe(parent)
 }
 
-/// Why the records read from a saved state can't be taken as they are, if so: an id or token
-/// that isn't 16 lowercase hex digits (an id names refs and a folder), a path that isn't a full
-/// one, or two records with one id.
-pub fn check_records(records: &[Record]) -> Result<(), String> {
-    let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    for (n, r) in records.iter().enumerate() {
-        if !hex(&r.id) || !hex(&r.token) {
-            return Err("a sandboxed clone's id or token in it isn't one taskman makes".into());
+/// Whether `s` is an id or token as taskman makes them: 16 lowercase hex digits. An id names refs
+/// and folders, so nothing else is taken for one.
+pub fn is_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// tickets.json's clone records: those taskman acts on (`ok`, which the type derefs to), and those
+/// it can't take as they are (`held`). One record that can't be used affects only its own ticket:
+/// the rest of the state, ordinary projects and other clones included, is read as usual.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Records {
+    pub ok: Vec<Record>,
+    pub held: Vec<Held>,
+}
+
+/// A record taskman can't take as it is: an id or token it doesn't make, an owner that isn't a full
+/// path, a field it can't read, or an id another record has too (then neither is used). It's kept
+/// as it was written and written back unchanged, never dropped. Its folder is still kept from
+/// ordinary sessions, worktrees and other clones (`guard`), and nothing that needs its identity is
+/// done with it: its ticket's clone isn't started, fetched, looked at or closed until the file is
+/// fixed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Held {
+    pub raw: serde_json::Value,
+    /// Why it can't be used, said to the user.
+    pub why: String,
+    /// What it holds that keeps other sessions out of its folder: its paths, owner and branch as
+    /// written, and its id only if it's one taskman makes (`is_id`), as an id names folders. Never
+    /// acted on as a record.
+    pub guard: Record,
+}
+
+impl Held {
+    fn new(raw: serde_json::Value, why: String) -> Held {
+        let text =
+            |v: &serde_json::Value, k: &str| v.get(k).and_then(|v| v.as_str()).map(String::from);
+        let owner = raw.get("owner").cloned().unwrap_or_default();
+        let guard = Record {
+            id: text(&raw, "id").filter(|id| is_id(id)).unwrap_or_default(),
+            owner: Owner {
+                repo: text(&owner, "repo").unwrap_or_default().into(),
+                key: text(&owner, "key").unwrap_or_default(),
+                extra: Default::default(),
+            },
+            path: text(&raw, "path").unwrap_or_default().into(),
+            real: text(&raw, "real").unwrap_or_default().into(),
+            token: String::new(),
+            identity: None,
+            branch: text(&raw, "branch").unwrap_or_default(),
+            default: String::new(),
+            start: None,
+            stage: Stage::Kept,
+            sealed: false,
+            extra: Default::default(),
+        };
+        Held { raw, why, guard }
+    }
+
+    /// Its id as written, whatever it is: what its ticket's `clone_id` names.
+    pub fn id(&self) -> Option<&str> {
+        self.raw.get("id")?.as_str()
+    }
+}
+
+impl Records {
+    /// Sorts records as read: each that's one taskman makes is used, and any other held.
+    fn sort(values: Vec<serde_json::Value>) -> Records {
+        let mut ok = Vec::new();
+        let mut held = Vec::new();
+        for v in values {
+            match serde_json::from_value::<Record>(v.clone()) {
+                Ok(r) if !is_id(&r.id) || !is_id(&r.token) => {
+                    held.push(Held::new(v, "its id or token isn't one taskman makes".into()));
+                }
+                Ok(r) if !r.owner.repo.is_absolute() => {
+                    held.push(Held::new(v, "its project's folder isn't a full path".into()));
+                }
+                Ok(r) => ok.push((r, v)),
+                Err(e) => held.push(Held::new(v, format!("it can't be read: {e}"))),
+            }
         }
-        if ![&r.path, &r.real, &r.owner.repo].iter().all(|p| p.is_absolute()) {
+        let twice = |id: &str| ok.iter().filter(|(r, _): &&(Record, _)| r.id == id).count() > 1;
+        let (twins, ok): (Vec<_>, Vec<_>) = ok.iter().cloned().partition(|(r, _)| twice(&r.id));
+        held.extend(twins.into_iter().map(|(_, v)| Held::new(v, "another has its id".into())));
+        Records { ok: ok.into_iter().map(|(r, _)| r).collect(), held }
+    }
+
+    /// Every record's guard: the records used and the held ones' `Held::guard`, for whatever keeps
+    /// other sessions, worktrees and clones out of a clone's folder.
+    pub fn guards(&self) -> Vec<Record> {
+        guards(&self.ok, &self.held)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ok.is_empty() && self.held.is_empty()
+    }
+
+    /// Why the state can't be read, if so: a record whose folder isn't a full path, used or held,
+    /// as then which folders to keep other sessions out of can't be told.
+    pub fn check(&self) -> Result<(), String> {
+        if self.guards().iter().any(|r| !r.path.is_absolute() || !r.real.is_absolute()) {
             return Err("a sandboxed clone's path in it isn't a full path".into());
         }
-        if records[..n].iter().any(|o| o.id == r.id) {
-            return Err("two sandboxed clones in it have the same id".into());
-        }
+        Ok(())
     }
-    Ok(())
+
+    /// The held record ticket `id` points to, if so.
+    pub fn held(&self, id: &str) -> Option<&Held> {
+        held(&self.held, id)
+    }
+}
+
+/// `ok` and the guards of `held` (`Records::guards`).
+pub fn guards(ok: &[Record], held: &[Held]) -> Vec<Record> {
+    ok.iter().cloned().chain(held.iter().map(|h| h.guard.clone())).collect()
+}
+
+/// The record of `held` that a ticket's `clone_id` of `id` points to.
+pub fn held<'a>(held: &'a [Held], id: &str) -> Option<&'a Held> {
+    held.iter().find(|h| h.id() == Some(id))
+}
+
+impl std::ops::Deref for Records {
+    type Target = Vec<Record>;
+    fn deref(&self) -> &Vec<Record> {
+        &self.ok
+    }
+}
+
+impl std::ops::DerefMut for Records {
+    fn deref_mut(&mut self) -> &mut Vec<Record> {
+        &mut self.ok
+    }
+}
+
+impl Serialize for Records {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(self.ok.len() + self.held.len()))?;
+        for r in &self.ok {
+            seq.serialize_element(r)?;
+        }
+        for h in &self.held {
+            seq.serialize_element(&h.raw)?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Records {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Records, D::Error> {
+        Ok(Records::sort(Vec::<serde_json::Value>::deserialize(d)?))
+    }
 }
 
 /// Why folder `p` (resolved), or one on the way to it from `/`, could be changed by someone else,
@@ -1479,22 +1615,53 @@ pub(crate) mod tests {
         assert!(serde_json::from_value::<Record>(value).is_err());
     }
 
-    /// Records read from a saved state are checked: ids and tokens as taskman makes them, full
-    /// paths and one record to an id.
+    fn read(records: &[serde_json::Value]) -> Records {
+        serde_json::from_value(serde_json::Value::Array(records.to_vec())).unwrap()
+    }
+
+    /// Records read from a saved state are sorted: those with ids and tokens as taskman makes
+    /// them, a project's full path and an id of their own are used; any other is held, written
+    /// back as it was, its folder still guarded. A path that isn't a full one refuses the state,
+    /// as which folders to guard can't be told.
     #[test]
-    fn checks_records_as_read() {
+    fn sorts_records_as_read() {
         let good = record(Stage::Ready);
-        assert_eq!(check_records(std::slice::from_ref(&good)), Ok(()));
+        let value = |r: &Record| serde_json::to_value(r).unwrap();
+        let read_one = read(&[value(&good)]);
+        assert_eq!((read_one.ok.len(), read_one.held.len(), read_one.check()), (1, 0, Ok(())));
+        let mut broken = value(&good);
+        broken["stage"] = "melted".into();
         for bad in [
-            Record { id: "../../etc".into(), ..good.clone() },
-            Record { id: "0123456789ABCDEF".into(), ..good.clone() },
-            Record { token: "short".into(), ..good.clone() },
+            value(&Record { id: "../../etc".into(), ..good.clone() }),
+            value(&Record { id: "0123456789ABCDEF".into(), ..good.clone() }),
+            value(&Record { token: "short".into(), ..good.clone() }),
+            value(&Record {
+                owner: Owner { repo: "acme".into(), ..good.owner.clone() },
+                ..good.clone()
+            }),
+            broken,
+        ] {
+            let read = read(std::slice::from_ref(&bad));
+            assert!(read.ok.is_empty() && read.held.len() == 1, "{bad}");
+            assert_eq!(read.check(), Ok(()), "{bad}");
+            let guard = &read.held[0].guard;
+            assert_eq!((&guard.path, &guard.real), (&good.path, &good.real));
+            assert!(guard.id.is_empty() || guard.id == good.id, "{guard:?}");
+            assert_eq!(serde_json::to_value(&read).unwrap(), serde_json::json!([bad]));
+        }
+        for bad in [
             Record { path: "relative/c".into(), ..good.clone() },
             Record { real: "relative/c".into(), ..good.clone() },
+            Record { token: "short".into(), path: "relative/c".into(), ..good.clone() },
         ] {
-            assert!(check_records(std::slice::from_ref(&bad)).is_err(), "{bad:?}");
+            assert!(read(&[value(&bad)]).check().is_err(), "{bad:?}");
         }
-        assert!(check_records(&[good.clone(), good]).unwrap_err().contains("same id"));
+        // Two with one id: neither is used, both kept.
+        let twins = read(&[value(&good), value(&good)]);
+        assert!(twins.ok.is_empty() && twins.held.len() == 2);
+        assert_eq!(twins.held[0].why, "another has its id");
+        assert_eq!(twins.held(&good.id), Some(&twins.held[0]));
+        assert_eq!(twins.guards().len(), 2);
     }
 
     /// A clone's path must be free, apart from every project, its git folders wherever they
@@ -1661,7 +1828,8 @@ pub(crate) mod tests {
         assert!(default.contains("the default branch"), "{default}");
         assert_eq!(a.stage, Stage::Reserved);
         assert!(a.id != b.id && a.token != b.token && a.id.len() == 16 && a.token.len() == 16);
-        assert_eq!(check_records(&[a.clone(), b]), Ok(()));
+        let both = read(&[serde_json::to_value(&a).unwrap(), serde_json::to_value(&b).unwrap()]);
+        assert_eq!((both.ok.len(), both.check()), (2, Ok(())));
         assert_eq!(a.real, std::fs::canonicalize(&dir).unwrap().join("c"));
         assert_eq!(a.reference("set"), format!("{REFS}{}/set", a.id));
         assert!(a.holds(&dir.join("c/sub")) && a.holds(&a.real.join("x")) && !a.holds(&dir));

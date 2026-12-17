@@ -207,18 +207,19 @@ pub fn run(host: &Host, given: &Record, g: u64, why: Why, limit: Duration) -> Ra
 /// What starts the reason when the record is gone or another's: nothing is published for it.
 const GONE: &str = "its clone's record";
 
-/// Record `id` as saved in `state`'s `tickets.json`.
+/// Record `id` as saved in `state`'s `tickets.json`, among those taskman uses: another that can't
+/// be (`clone::Held`) stops no other's import.
 fn saved(state: &Path, id: &str) -> Result<Record, String> {
     #[derive(Deserialize)]
     struct Clones {
         #[serde(default)]
-        clones: Vec<Record>,
+        clones: crate::clone::Records,
     }
     let path = state.join("tickets.json");
     let text = std::fs::read(&path).map_err(|e| format!("couldn't read the saved state: {e}"))?;
     let saved: Clones =
         serde_json::from_slice(&text).map_err(|e| format!("couldn't read the saved state: {e}"))?;
-    (saved.clones.into_iter().find(|r| r.id == id))
+    (saved.clones.ok.into_iter().find(|r| r.id == id))
         .ok_or_else(|| format!("{GONE} is gone; nothing was fetched"))
 }
 

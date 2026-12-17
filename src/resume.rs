@@ -569,7 +569,7 @@ fn resume(args: &[String]) -> Result<i32, String> {
         ));
     }
     // Nor an ordinary session in a sandboxed ticket's clone (`App::start_session`).
-    if let Some(r) = crate::clone::owner_of(&t.cwd, &saved.clones)? {
+    if let Some(r) = crate::clone::owner_of(&t.cwd, &saved.clones.guards())? {
         return Err(format!(
             "{name}'s session doesn't start: {}",
             crate::clone::a_clones(&t.cwd, r)

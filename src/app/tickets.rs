@@ -188,7 +188,7 @@ impl App {
         }
         let found = if sandboxed { None } else { github::find_worktree(&repo, &key) };
         if let Some((path, _)) = &found
-            && let Some(r) = crate::clone::owner_of(path, &self.clones)?
+            && let Some(r) = crate::clone::owner_of(path, &self.guards())?
         {
             return Err(format!(
                 "{}, which git lists as {}'s worktree: if that's stale, run git worktree prune, \

@@ -119,7 +119,7 @@ impl App {
         }
         let record = t.clone_id.as_deref().and_then(|id| self.clones.iter().find(|r| r.id == id));
         let mut clones = Vec::new();
-        for r in &self.clones {
+        for r in &self.guards() {
             clones.extend([r.path.clone(), r.real.clone()]);
         }
         clones.dedup();
@@ -177,7 +177,7 @@ impl App {
                 .map(|(n, t)| (std::ffi::OsString::from(n), PathBuf::from(t)))
                 .collect(),
             accounts,
-            write: crate::sandbox::WriteList::new(&self.clones),
+            write: crate::sandbox::WriteList::new(&self.guards()),
             env,
             home: store::home(),
             claude_home,

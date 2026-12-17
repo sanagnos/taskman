@@ -513,8 +513,14 @@ impl App {
             }
             let path = store::status_file(&tv.t.repo, &tv.t.key);
             // A sandboxed session's hooks write its outbox, in its jail, never the status file.
-            let outbox =
-                tv.t.clone_id.as_deref().map(|id| crate::clone::outbox(&store::state_dir(), id));
+            let outbox = match tv.t.clone_id.as_deref() {
+                Some(id) if crate::clone::is_id(id) => {
+                    Some(crate::clone::outbox(&store::state_dir(), id))
+                }
+                // Only an id taskman makes names a folder: a held record's other one, nothing.
+                Some(_) => continue,
+                None => None,
+            };
             let mtime = match &outbox {
                 Some(outbox) => outbox_stamp(outbox),
                 None => std::fs::metadata(&path).and_then(|m| m.modified()).ok(),

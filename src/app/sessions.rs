@@ -301,7 +301,7 @@ impl App {
         // and settings, which its session wrote, on the host (spec S3). Under the claim, as
         // `taskman resume` checks.
         if !sandboxed {
-            let refused = match crate::clone::owner_of(&self.tickets[i].t.cwd, &self.clones) {
+            let refused = match crate::clone::owner_of(&self.tickets[i].t.cwd, &self.guards()) {
                 Ok(None) => None,
                 Ok(Some(r)) => Some(format!(
                     "{}'s session doesn't start: {}",

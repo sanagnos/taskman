@@ -526,7 +526,7 @@ impl Default for Format {
 impl Format {
     /// tickets.json's format for a state with `projects` and `clones`: 2 while any project is
     /// sandboxed or any clone has a record, else 1.
-    pub fn of(projects: &[Project], clones: &[crate::clone::Record]) -> Format {
+    pub fn of(projects: &[Project], clones: &crate::clone::Records) -> Format {
         Format(if clones.is_empty() && !projects.iter().any(|p| p.sandboxed) { 1 } else { 2 })
     }
 }
@@ -577,9 +577,10 @@ pub struct Saved {
     pub selected: usize,
     #[serde(default)]
     pub ui: UiPrefs,
-    /// Sandboxed sessions' clones (`clone::Record`), each owned by a ticket.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub clones: Vec<crate::clone::Record>,
+    /// Sandboxed sessions' clones (`clone::Record`), each owned by a ticket; any that can't be
+    /// used are kept as written (`clone::Held`).
+    #[serde(default, skip_serializing_if = "crate::clone::Records::is_empty")]
+    pub clones: crate::clone::Records,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -959,8 +960,7 @@ fn repo_hash(repo: &Path) -> String {
 pub fn load() -> Result<Saved, String> {
     let path = state_dir().join("tickets.json");
     let saved: Saved = read_json(&path)?;
-    crate::clone::check_records(&saved.clones)
-        .map_err(|why| format!("couldn't read {}: {why}", tilde(&path)))?;
+    (saved.clones.check()).map_err(|why| format!("couldn't read {}: {why}", tilde(&path)))?;
     Ok(saved)
 }
 
@@ -2078,14 +2078,22 @@ pub(crate) mod tests {
         assert!(load().is_ok(), "{whole}");
     }
 
-    /// Records that aren't as taskman writes them are refused as the state is read.
+    /// A record that isn't as taskman writes it is held as the state is read, the rest read as
+    /// ever; one whose folder isn't a full path refuses the state.
     #[test]
-    fn refuses_records_it_didnt_write() {
+    fn holds_records_it_didnt_write() {
         let path = state_dir().join("tickets.json");
         std::fs::create_dir_all(state_dir()).unwrap();
         let record = r#"{"id":"../x","owner":{"repo":"/src/acme","key":"ENG-52"},"path":"/c/ENG-52","real":"/c/ENG-52","token":"fedcba9876543210","branch":"eng-52","default":"main","stage":"ready"}"#;
-        std::fs::write(&path, format!(r#"{{"format":2,"clones":[{record}]}}"#)).unwrap();
-        assert!(load().unwrap_err().contains("id or token"));
+        let ticket = r#"{"key":"ENG-70","repo":"/src/acme","cwd":"/src/acme"}"#;
+        let state = format!(r#"{{"format":2,"tickets":[{ticket}],"clones":[{record}]}}"#);
+        std::fs::write(&path, &state).unwrap();
+        let saved = load().unwrap();
+        assert_eq!((saved.tickets.len(), saved.clones.ok.len()), (1, 0));
+        let held = &saved.clones.held[0];
+        assert_eq!((held.id(), held.guard.id.as_str()), (Some("../x"), ""));
+        std::fs::write(&path, state.replace(r#""path":"/c/ENG-52""#, r#""path":"c""#)).unwrap();
+        assert!(load().unwrap_err().contains("isn't a full path"));
     }
 
     /// config.json has a ceiling of its own: a format 2 there is refused while tickets.json's
@@ -2102,17 +2110,23 @@ pub(crate) mod tests {
         assert!(text.starts_with(r#"{"format":1,"#), "{text}");
     }
 
-    /// A state is written in format 2 while a clone has a record.
+    /// A state is written in format 2 while a clone has a record, used or held.
     #[test]
     fn a_clone_raises_the_format() {
-        assert_eq!(Format::of(&[], &[]), Format(1));
+        use crate::clone::Records;
+        let none = Records::default();
+        assert_eq!(Format::of(&[], &none), Format(1));
         let r = crate::clone::tests::record(crate::clone::Stage::Ready);
-        assert_eq!(Format::of(&[], &[r]), Format(2));
+        let mut value = serde_json::to_value(&r).unwrap();
+        assert_eq!(Format::of(&[], &Records { ok: vec![r], ..none.clone() }), Format(2));
+        value["token"] = "short".into();
+        let held: Records = serde_json::from_value(serde_json::json!([value])).unwrap();
+        assert_eq!((held.ok.len(), Format::of(&[], &held)), (0, Format(2)));
         // So does a sandboxed project, with no clone yet.
         let mut project = project("acme", "/src/acme");
-        assert_eq!(Format::of(std::slice::from_ref(&project), &[]), Format(1));
+        assert_eq!(Format::of(std::slice::from_ref(&project), &none), Format(1));
         project.sandboxed = true;
-        assert_eq!(Format::of(&[project], &[]), Format(2));
+        assert_eq!(Format::of(&[project], &none), Format(2));
     }
 
     /// tickets.json and config.json with a field this build doesn't know in each struct, as a

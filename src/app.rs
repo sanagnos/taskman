@@ -273,6 +273,9 @@ pub struct App {
     pub projects: Vec<Project>,
     /// Sandboxed sessions' clones, as saved (`clone::Record`): written by this thread alone.
     pub clones: Vec<crate::clone::Record>,
+    /// Clone records it can't use, kept as they were and written back unchanged
+    /// (`clone::Held`): their folders guarded, their tickets' clones left alone.
+    pub held: Vec<crate::clone::Held>,
     pub config: Config,
     /// The accounts' tokens, the tracker clients built from them, and Local files boards' listings.
     trackers: tracker::Clients,
@@ -582,7 +585,8 @@ impl App {
             prefix: false,
             mode: Mode::Normal,
             projects: saved.projects,
-            clones: saved.clones,
+            clones: saved.clones.ok,
+            held: saved.clones.held,
             config,
             trackers: Default::default(),
             dirty: Arc::new(AtomicBool::new(true)),
@@ -707,6 +711,7 @@ impl App {
     /// Err with why. `taskman resume` finds sessions in the saved state, so a session's owner lock
     /// goes, and a folder it could run in is deleted, only once the state no longer lists it.
     fn try_save(&mut self) -> Result<(), String> {
+        let clones = crate::clone::Records { ok: self.clones.clone(), held: self.held.clone() };
         let saved = Saved {
             projects: self.projects.clone(),
             tickets: self.tickets.iter().map(|tv| tv.t.clone()).collect(),
@@ -720,14 +725,14 @@ impl App {
                     .collect(),
                 ..self.prefs.clone()
             },
-            format: store::Format::of(&self.projects, &self.clones),
-            clones: self.clones.clone(),
+            format: store::Format::of(&self.projects, &clones),
+            clones,
             extra: self.unknown.clone(),
         };
         let path = store::state_dir().join("tickets.json");
         let res = store::save(&saved);
         if res.is_ok() {
-            crate::clone::hand_over(&self.clones);
+            crate::clone::hand_over(&saved.clones.guards());
         }
         self.save_errors[0] = res.as_ref().err().map(|e| unsaved(&path, e));
         res.map_err(|e| format!("couldn't save {}: {e}", store::tilde(&path)))
@@ -927,6 +932,12 @@ impl App {
             },
             |_| Msg::Keychain(None),
         );
+    }
+
+    /// Every clone record's guard, the held ones' included (`clone::Records::guards`): for
+    /// whatever keeps other sessions, worktrees and clones out of a clone's folder.
+    pub(crate) fn guards(&self) -> Vec<crate::clone::Record> {
+        crate::clone::guards(&self.clones, &self.held)
     }
 
     pub fn project_of(&self, t: &Ticket) -> Option<usize> {

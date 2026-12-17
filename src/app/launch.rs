@@ -379,6 +379,7 @@ impl App {
     pub(super) fn resumes<'a>(&self, t: &'a Ticket) -> Option<(&'a str, PathBuf)> {
         let sid = t.session_id.as_deref()?;
         let transcript = match &t.clone_id {
+            Some(id) if !crate::clone::is_id(id) => return None,
             Some(id) => {
                 crate::outbox::transcript(&crate::clone::transcripts(&store::state_dir(), id), sid)?
             }
