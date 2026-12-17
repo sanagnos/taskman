@@ -635,13 +635,12 @@ pub enum Action {
     Leave(String),
     /// Back to Reserved, with a fresh token, to be made again; `why` when something was left.
     Retry { why: Option<String> },
-    /// Delete the folder (its identity checked again as it's done), then retry or drop.
-    Delete { then_drop: bool },
-    /// Only tidy an empty folder (no identity was saved), then retry or drop.
-    Tidy { then_drop: bool },
-    /// Finish removing `.taskman-removing-<id>`, then drop the record: by deleting it, or where
-    /// that can't tell it's the record's (no token, no birth time saved: a deletion cut short),
-    /// by tidying what's empty there (`folder::tidy`).
+    /// Take the folder away if it holds only what taskman put there first, on its token
+    /// (`folder::clear`), then retry or drop; anything more in it, or no token, and it's kept and
+    /// the user told.
+    Clear { then_drop: bool },
+    /// Take away `.taskman-removing-<id>`, which only an earlier build made, as `Clear` would,
+    /// then drop the record.
     FinishRemoving,
     /// To Closing: its ticket is gone.
     Close,
@@ -677,10 +676,13 @@ pub fn recover(record: &Record, owned: bool, seen: &Seen) -> Action {
             match (&seen.at_path, record.identity.is_some()) {
                 (Found::Absent, _) if then_drop => Action::Drop,
                 (Found::Absent, _) => Action::Retry { why: None },
-                (Found::Ours { token: true, .. }, true) => Action::Delete { then_drop },
-                // No identity saved, or its folder with no token: a deletion cut short after the
-                // token went, or a session's doing. Either way only what's empty goes.
-                (Found::Ours { token: false, .. }, true) | (_, false) => Action::Tidy { then_drop },
+                // Its token there, or no identity saved (what's there may be what taskman made
+                // before it could save one, or anyone's): `folder::clear` takes it away only on
+                // its token and only while nothing else is in it. A folder a session had, its
+                // Ready lost from the saved state, holds its work, and is kept.
+                (Found::Ours { token: true, .. }, true) | (_, false) => Action::Clear { then_drop },
+                // Its folder, but its token gone (a deletion cut short, or a session's doing):
+                // nothing says what's in it is taskman's to take.
                 _ if then_drop => Action::Leave(not_ours(record, false)),
                 _ => Action::Retry { why: Some(not_ours(record, true)) },
             }
@@ -752,6 +754,20 @@ pub fn not_ours(record: &Record, retry: bool) -> String {
         if retry { "press Enter to try again" } else { "taskman forgets it at its next start" };
     format!(
         "a folder is at {} that taskman can't tell is its own; move it, and {then}",
+        crate::untrusted::path(&record.path)
+    )
+}
+
+/// What's said of a folder at `record`'s path that's taskman's but holds more than it put there
+/// first (a session's work, a clone cut short), which only the user may delete; `retry`: Enter
+/// makes the clone again once it's gone.
+#[cfg(target_os = "linux")]
+pub fn holds(record: &Record, retry: bool) -> String {
+    let then =
+        if retry { "press Enter to try again" } else { "taskman forgets it at its next start" };
+    format!(
+        "{} has more in it than taskman put there first, so it's kept: look at it, delete it \
+         yourself if nothing there is wanted, and {then}",
         crate::untrusted::path(&record.path)
     )
 }
@@ -1264,27 +1280,29 @@ pub(crate) mod tests {
         // Reserved: run again, or dropped with no ticket.
         assert_eq!(recover(&record(Stage::Reserved), true, &none), Action::Keep);
         assert_eq!(recover(&record(Stage::Reserved), false, &none), Action::Drop);
-        // Cloning: what it made is deleted and it's made again, or dropped with no ticket.
+        // Cloning: what it made is cleared, only if it holds nothing more (`folder::clear`), and
+        // it's made again, or dropped with no ticket.
         let cloning = record(Stage::Cloning);
-        assert_eq!(recover(&cloning, true, &theirs), Action::Delete { then_drop: false });
-        assert_eq!(recover(&cloning, false, &theirs), Action::Delete { then_drop: true });
+        assert_eq!(recover(&cloning, true, &theirs), Action::Clear { then_drop: false });
+        assert_eq!(recover(&cloning, false, &theirs), Action::Clear { then_drop: true });
         assert_eq!(recover(&cloning, true, &none), Action::Retry { why: None });
         assert_eq!(recover(&cloning, false, &none), Action::Drop);
         assert!(matches!(recover(&cloning, true, &other), Action::Retry { why: Some(_) }));
-        // Its folder without the token (a deletion cut short after the token went) is only tidied.
+        // Its folder without the token (a deletion cut short after the token went, or a
+        // session's doing) is kept: nothing says what's in it is taskman's.
         let tokenless = seen(ours(false), Absent);
-        assert_eq!(recover(&cloning, true, &tokenless), Action::Tidy { then_drop: false });
-        assert_eq!(recover(&cloning, false, &tokenless), Action::Tidy { then_drop: true });
+        assert!(matches!(recover(&cloning, true, &tokenless), Action::Retry { why: Some(_) }));
+        assert!(matches!(recover(&cloning, false, &tokenless), Action::Leave(_)));
         // With no ticket, a folder that can't be told for its own is left, and said, not
         // forgotten.
         let left = recover(&cloning, false, &other);
         assert!(matches!(&left, Action::Leave(why) if why.contains("can't tell")), "{left:?}");
-        // No identity saved: only an empty folder is tidied.
+        // No identity saved: cleared only on its token, holding nothing more.
         let unsaved = Record { identity: None, ..cloning.clone() };
-        assert_eq!(recover(&unsaved, true, &other), Action::Tidy { then_drop: false });
-        // Abandoned: deleted, then dropped; left when it can't be told.
+        assert_eq!(recover(&unsaved, true, &other), Action::Clear { then_drop: false });
+        // Abandoned: cleared, then dropped; left when it can't be told.
         let abandoned = record(Stage::Abandoned);
-        assert_eq!(recover(&abandoned, true, &theirs), Action::Delete { then_drop: true });
+        assert_eq!(recover(&abandoned, true, &theirs), Action::Clear { then_drop: true });
         assert_eq!(recover(&abandoned, true, &none), Action::Drop);
         assert!(matches!(recover(&abandoned, true, &other), Action::Leave(_)));
         // Ready: stays, or closes with no ticket.
@@ -1393,15 +1411,12 @@ pub(crate) mod tests {
                                     _ => false,
                                 };
                                 match &a {
-                                    Action::Delete { .. } => assert!(
-                                        identity.is_some()
-                                            && matches!(at_path, Ours { token: true, .. })
-                                            && matches!(stage, Stage::Cloning | Stage::Abandoned),
-                                        "{case}"
-                                    ),
-                                    Action::Tidy { .. } => assert!(
-                                        identity.is_none()
-                                            || matches!(at_path, Ours { token: false, .. }),
+                                    // On its token, or with no identity to tell by, where the
+                                    // step asks for the token.
+                                    Action::Clear { .. } => assert!(
+                                        matches!(stage, Stage::Cloning | Stage::Abandoned)
+                                            && (identity.is_none()
+                                                || matches!(at_path, Ours { token: true, .. })),
                                         "{case}"
                                     ),
                                     Action::FinishRemoving => assert!(

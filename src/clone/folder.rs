@@ -131,7 +131,7 @@ fn make_now(record: &Record) -> Result<Identity, String> {
         if let Some(git) = git {
             let _ = unlink_at(git, OsStr::new(TOKEN_FILE), 0);
         }
-        let _ = tidy_now(record, At::Path);
+        undo_made(record, &parent);
         format!("couldn't make {shown}: {e}")
     };
     let dir = open_dir(Some(&parent), name(record)).map_err(|e| fail(e, None))?;
@@ -156,18 +156,18 @@ fn make_now(record: &Record) -> Result<Identity, String> {
     written.map_err(|e| fail(e, Some(&git)))
 }
 
-/// Tidies away the record's folder at `at`, each part only while empty, so nothing else is lost:
-/// its token, if it holds the record's, then its `.git` and the folder. At its path, for one no
-/// session has had whose identity wasn't saved (taskman stopped, or the save failed), or a
-/// deletion cut short after its token went. At its removal name, which is taskman's alone, for a
-/// deletion cut short there that can't be finished (`delete` refuses one with no token and no
-/// birth time saved): opened up first, as a deletion leaves it closed off. Err (`not_ours`) when
-/// anything is left.
-pub fn tidy(record: &Record, at: At) -> Result<Gone, String> {
-    limited(QUICK_LIMIT, record, "tidying", move |r| tidy_now(r, at))
+/// Takes away the record's folder at `at` only when it holds nothing but what taskman puts there
+/// first, its `.git` with the record's token in it, and only on that token: recovery never removes
+/// a folder anything else is in (a session's work, a clone cut short, someone else's files), nor
+/// an empty one without the token, which could be anyone's. Where an identity is saved, the
+/// folder's must be it too. At its removal name, opened up to be read, as a deletion leaves it
+/// closed off, and closed off again when it stays. Err, the folder left as it is, otherwise:
+/// `not_ours` without the token, `super::holds` with more in it.
+pub fn clear(record: &Record, at: At, retry: bool) -> Result<Gone, String> {
+    limited(QUICK_LIMIT, record, "clearing", move |r| clear_now(r, at, retry))
 }
 
-fn tidy_now(record: &Record, at: At) -> Result<Gone, String> {
+fn clear_now(record: &Record, at: At, retry: bool) -> Result<Gone, String> {
     let shown = shown_at(record, at);
     let name = name_at(record, at);
     // A parent that isn't there may be a drive that isn't mounted: not proof of anything.
@@ -177,33 +177,51 @@ fn tidy_now(record: &Record, at: At) -> Result<Gone, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Gone::NotThere),
         d => d.map_err(|e| unopened(record, &shown, &e))?,
     };
+    let theirs = super::not_ours(record, retry);
+    if let Some(saved) = record.identity
+        && !identity(&dir).is_ok_and(|now| super::same(&saved, &now))
+    {
+        return Err(theirs);
+    }
     let removing = matches!(at, At::Removing);
     if removing {
         let _ = open_up(&dir);
     }
     let git = open_dir(Some(&dir), OsStr::new(".git")).ok();
-    if let Some(git) = &git {
+    // Closed off again, through the folders as opened, when it stays: at taskman's own name, so
+    // no identity to check.
+    let stays = |why: String| {
         if removing {
-            let _ = open_up(git);
-        }
-        if super::holds_token(&dir, &record.token) {
-            let _ = unlink_at(git, OsStr::new(TOKEN_FILE), 0);
-        }
-        let _ = unlink_at(&dir, OsStr::new(".git"), libc::AT_REMOVEDIR);
-    }
-    match unlink_at(&parent, &name, libc::AT_REMOVEDIR) {
-        Ok(()) => Ok(Gone::Removed),
-        Err(_) => {
-            // Something was left (a file a program still running wrote): closed off again, as it
-            // was, through the folders as opened. At taskman's own name, so no identity to check.
-            if removing {
-                if let Some(git) = &git {
-                    let _ = set_mode(git, 0);
-                }
-                let _ = set_mode(&dir, 0);
+            if let Some(git) = &git {
+                let _ = set_mode(git, 0);
             }
-            Err(not_ours(record))
+            let _ = set_mode(&dir, 0);
         }
+        Err(why)
+    };
+    let Some(git) = &git else { return stays(theirs) };
+    if removing {
+        let _ = open_up(git);
+    }
+    if !super::holds_token(&dir, &record.token) {
+        return stays(theirs);
+    }
+    let only = |d: &OwnedFd, n: &str| names(d, None).is_ok_and(|all| all == [OsStr::new(n)]);
+    if !only(&dir, ".git") || !only(git, TOKEN_FILE) {
+        return stays(super::holds(record, retry));
+    }
+    let gone = unlink_at(git, OsStr::new(TOKEN_FILE), 0)
+        .and_then(|()| unlink_at(&dir, OsStr::new(".git"), libc::AT_REMOVEDIR))
+        .and_then(|()| unlink_at(&parent, &name, libc::AT_REMOVEDIR));
+    gone.map(|()| Gone::Removed).map_err(|e| format!("couldn't take away {shown}: {e}"))
+}
+
+/// Takes away what `make` made of the record's folder a moment ago, its token gone already, when a
+/// step of it failed: each part only while empty.
+fn undo_made(record: &Record, parent: &OwnedFd) {
+    if let Ok(dir) = open_dir(Some(parent), name(record)) {
+        let _ = unlink_at(&dir, OsStr::new(".git"), libc::AT_REMOVEDIR);
+        let _ = unlink_at(parent, name(record), libc::AT_REMOVEDIR);
     }
 }
 
@@ -582,27 +600,48 @@ mod tests {
         sentinel_kept(&r);
     }
 
-    /// A folder made but not saved is tidied while it holds only what taskman put there; with
-    /// anything more, or another token, it's left.
+    /// Recovery takes a folder away only on its token, and only while it holds nothing but what
+    /// taskman put there first. One with more in it (work, a clone cut short) is kept, token and
+    /// all, as is one with another token or none: an unrelated empty folder, or one with an
+    /// unrelated empty `.git` and a file beside it.
     #[test]
-    fn tidies_only_an_empty_folder() {
-        let r = record("tidy");
+    fn clears_only_what_taskman_put_there() {
+        let r = record("clear");
         make(&r).unwrap();
-        assert_eq!(tidy(&r, At::Path), Ok(Gone::Removed));
+        assert_eq!(clear(&r, At::Path, true), Ok(Gone::Removed));
         assert!(!r.path.exists());
-        assert_eq!(tidy(&r, At::Path), Ok(Gone::NotThere), "nothing there is tidy");
-        make(&r).unwrap();
-        std::fs::write(r.path.join("work.txt"), "the user's").unwrap();
-        assert_eq!(tidy(&r, At::Path), Err(not_ours(&r)));
-        assert!(r.path.join("work.txt").exists());
-        let other = record("tidy-token");
+        assert_eq!(clear(&r, At::Path, true), Ok(Gone::NotThere), "nothing there is clear");
+        let saved = Record { identity: Some(make(&r).unwrap()), ..r.clone() };
+        assert_eq!(clear(&saved, At::Path, true), Ok(Gone::Removed), "with its identity");
+        for (at, retry) in [("work.txt", true), (".git/HEAD", false)] {
+            make(&r).unwrap();
+            std::fs::write(r.path.join(at), "the user's").unwrap();
+            assert_eq!(clear(&r, At::Path, retry), Err(super::super::holds(&r, retry)), "{at}");
+            assert!(r.path.join(at).exists() && r.path.join(".git").join(TOKEN_FILE).exists());
+            std::fs::remove_dir_all(&r.path).unwrap();
+        }
+        let other = record("clear-token");
         make(&Record { token: "0000000000000000".into(), ..other.clone() }).unwrap();
-        assert!(tidy(&other, At::Path).is_err(), "another token was taken away");
+        assert_eq!(clear(&other, At::Path, true), Err(not_ours(&other)), "another's token");
         assert!(other.path.join(".git").join(TOKEN_FILE).exists());
+        let empty = record("clear-empty");
+        std::fs::create_dir(&empty.path).unwrap();
+        assert_eq!(clear(&empty, At::Path, true), Err(not_ours(&empty)));
+        assert!(empty.path.is_dir(), "an empty folder that isn't taskman's went");
+        std::fs::create_dir(empty.path.join(".git")).unwrap();
+        std::fs::write(empty.path.join("notes"), "").unwrap();
+        assert_eq!(clear(&empty, At::Path, false), Err(super::super::not_ours(&empty, false)));
+        assert!(empty.path.join(".git").is_dir() && empty.path.join("notes").exists());
+        // Its identity saved, and another folder there: kept, token or not.
+        let moved = Record { identity: Some(make(&r).unwrap()), ..r.clone() };
+        std::fs::rename(&r.path, r.path.with_file_name("moved")).unwrap();
+        make(&r).unwrap();
+        assert_eq!(clear(&moved, At::Path, true), Err(not_ours(&r)));
+        assert!(r.path.join(".git").join(TOKEN_FILE).exists());
         sentinel_kept(&r);
         // A parent that isn't there may be a drive that isn't mounted: not "nothing there".
         let gone = Record { real: r.real.join("nowhere/clone"), ..r.clone() };
-        assert!(tidy(&gone, At::Path).unwrap_err().contains("is its drive mounted"));
+        assert!(clear(&gone, At::Path, true).unwrap_err().contains("is its drive mounted"));
     }
 
     /// A folder that can't be opened says why, rather than that it isn't taskman's.
@@ -613,9 +652,9 @@ mod tests {
         let parent = r.real.parent().unwrap().to_path_buf();
         set(&parent, 0o000);
         let deleted = delete(&r, At::Path, false);
-        let tidied = tidy(&r, At::Path);
+        let cleared = clear(&r, At::Path, true);
         set(&parent, 0o700);
-        for why in [deleted.unwrap_err(), tidied.unwrap_err()] {
+        for why in [deleted.unwrap_err(), cleared.unwrap_err()] {
             assert!(why.contains("couldn't open") && why.contains("ermission denied"), "{why}");
         }
         assert_eq!(delete(&r, At::Path, false), Ok(Gone::Removed));
@@ -753,11 +792,12 @@ mod tests {
         assert_ne!(mode(&r.path), 0);
     }
 
-    /// A deletion cut short at any step is finished by the next. A clone being made: by deleting
-    /// again while its token is there, and by recovery's tidy once it isn't. A session's: closed
-    /// off meanwhile, and deleted again, or, without a birth time and with its token gone, kept.
+    /// A deletion cut short at any step. A clone being made's: recovery takes away only what
+    /// holds nothing but its token, and keeps the rest, as it never removes a folder anything else
+    /// is in, nor one without its token. A session's: closed off meanwhile, and deleted again, or,
+    /// without a birth time and with its token gone, kept.
     #[test]
-    fn a_deletion_cut_short_is_finished_later() {
+    fn a_deletion_cut_short_is_finished_or_kept() {
         let steps = ["tree", "work", "git", "token", "folder"];
         for (i, at) in steps.into_iter().enumerate() {
             for token in [true, false] {
@@ -772,12 +812,20 @@ mod tests {
                 if token {
                     assert_ne!(mode(&r.path), 0, "{at}: a clone being made closed off");
                     let seen = observe(&r);
-                    match recover(&r, true, &seen) {
-                        Action::Delete { then_drop: false } if !late => {
-                            assert_eq!(delete(&r, At::Path, true), Ok(Gone::Removed), "{at}");
+                    match (at, recover(&r, true, &seen)) {
+                        ("git", Action::Clear { then_drop: false }) => {
+                            assert_eq!(clear(&r, At::Path, true), Ok(Gone::Removed), "{at}");
                         }
-                        Action::Tidy { then_drop: false } if late => {
-                            assert_eq!(tidy(&r, At::Path), Ok(Gone::Removed), "{at}");
+                        ("tree" | "work", Action::Clear { then_drop: false }) => {
+                            let held = super::super::holds(&r, true);
+                            assert_eq!(clear(&r, At::Path, true), Err(held), "{at}");
+                            assert!(r.path.join(".git").join(TOKEN_FILE).exists(), "{at}");
+                            std::fs::remove_dir_all(&r.path).unwrap();
+                        }
+                        (_, Action::Retry { why: Some(_) }) if late => {
+                            assert_eq!(clear(&r, At::Path, true), Err(not_ours(&r)), "{at}");
+                            assert!(r.path.is_dir(), "{at}");
+                            std::fs::remove_dir_all(&r.path).unwrap();
                         }
                         other => panic!("{at}: {other:?} for {seen:?}"),
                     }
@@ -797,45 +845,35 @@ mod tests {
         }
     }
 
-    /// A deletion cut short at the removal name, with its token gone and no birth time saved,
-    /// can't be finished by deleting, but is by tidying: what's left is empty, and the name is
-    /// taskman's alone. At its path, tidying leaves anything that isn't empty.
+    /// A folder at its removal name, which only an earlier build made, is taken away as at its
+    /// path: on its token, holding nothing more. Otherwise it's kept, closed off again, the folder
+    /// and its `.git`.
     #[test]
-    fn a_removal_cut_short_without_a_birth_time_is_tidied() {
-        for at in ["token", "folder"] {
-            let mut r = record(&format!("tidy-{at}"));
-            r.identity = Some(make(&r).unwrap());
-            std::fs::write(r.path.join("a"), "a").unwrap();
-            std::fs::rename(&r.path, r.path.with_file_name(r.removing_name())).unwrap();
-            r.identity = r.identity.map(|i| Identity { birth: None, ..i });
-            assert!(stopped_at(at, || delete_now(&r, At::Removing, false)).is_err(), "{at}");
-            assert_eq!(delete(&r, At::Removing, false), Err(not_ours(&r)), "{at}");
-            assert_eq!(tidy(&r, At::Removing), Ok(Gone::Removed), "{at}");
-            assert!(!r.path.with_file_name(r.removing_name()).exists(), "{at}");
-            sentinel_kept(&r);
+    fn a_removal_left_by_an_earlier_build_is_cleared_only_when_empty() {
+        let removed = |r: &Record| r.path.with_file_name(r.removing_name());
+        let r = record("removing-empty");
+        let r = Record { identity: Some(make(&r).unwrap()), ..r };
+        std::fs::rename(&r.path, removed(&r)).unwrap();
+        set(&removed(&r).join(".git"), 0);
+        set(&removed(&r), 0);
+        assert_eq!(clear(&r, At::Removing, false), Ok(Gone::Removed));
+        assert!(!removed(&r).exists());
+        sentinel_kept(&r);
+        for left in ["a", ".git/b"] {
+            let r = record(&format!("removing-{}", left.len()));
+            let r = Record { identity: Some(make(&r).unwrap()), ..r };
+            std::fs::write(r.path.join(left), "a").unwrap();
+            std::fs::rename(&r.path, removed(&r)).unwrap();
+            set(&removed(&r).join(".git"), 0);
+            set(&removed(&r), 0);
+            assert_eq!(clear(&r, At::Removing, false), Err(super::super::holds(&r, false)));
+            assert_eq!(mode(&removed(&r)), 0);
+            set(&removed(&r), 0o700);
+            assert_eq!(mode(&removed(&r).join(".git")), 0);
+            set(&removed(&r).join(".git"), 0o700);
+            assert!(removed(&r).join(left).exists());
+            std::fs::remove_dir_all(removed(&r)).unwrap();
         }
-        // Something left at the removal name: it's closed off again, the folder and its `.git`.
-        let mut r = record("tidy-left");
-        r.identity = Some(make(&r).unwrap());
-        std::fs::write(r.path.join("a"), "a").unwrap();
-        std::fs::write(r.path.join(".git/b"), "b").unwrap();
-        let removing = r.path.with_file_name(r.removing_name());
-        std::fs::rename(&r.path, &removing).unwrap();
-        set(&removing.join(".git"), 0);
-        set(&removing, 0);
-        assert_eq!(tidy(&r, At::Removing), Err(not_ours(&r)));
-        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&removing), 0);
-        set(&removing, 0o700);
-        assert_eq!(mode(&removing.join(".git")), 0);
-        set(&removing.join(".git"), 0o700);
-        std::fs::remove_dir_all(&removing).unwrap();
-        let mut r = record("tidy-full");
-        r.identity = Some(make(&r).unwrap());
-        std::fs::write(r.path.join("a"), "a").unwrap();
-        assert_eq!(tidy(&r, At::Path), Err(not_ours(&r)));
-        assert!(r.path.join("a").exists() && !r.path.join(".git").join(TOKEN_FILE).exists());
-        std::fs::remove_dir_all(&r.path).unwrap();
     }
 
     /// A deletion doesn't go into another file system mounted inside the folder: it stops there,
@@ -949,7 +987,7 @@ mod tests {
         };
         busy(make(&r).unwrap_err());
         assert!(!r.path.exists(), "make started");
-        busy(tidy(&r, At::Path).unwrap_err());
+        busy(clear(&r, At::Path, true).unwrap_err());
         busy(delete(&r, At::Path, true).unwrap_err());
         busy(seal(&r, At::Path).unwrap_err());
         // Another record's steps aren't held up.

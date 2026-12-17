@@ -210,9 +210,9 @@ impl Failed {
 /// A step recovery runs on a worker (`Reply::Recovered`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) enum Step {
-    /// Delete (or, `tidy`, tidy) the folder and undo the branch, then drop the record or make
-    /// it again.
-    Clear { tidy: bool, then_drop: bool },
+    /// Take the folder away, only if it holds just what taskman put there first
+    /// (`folder::clear`), and undo the branch, then drop the record or make it again.
+    Clear { then_drop: bool },
     /// Undo the branch, then drop the record.
     Drop,
     /// Finish removing the folder at its removal name, then drop the record.
@@ -1278,12 +1278,7 @@ impl App {
                 // Its folder isn't there (or isn't its own): only its branch may be left.
                 self.retry_clone(r, why, true, false);
             }
-            Action::Delete { then_drop } => {
-                self.recover_step(r, Step::Clear { tidy: false, then_drop });
-            }
-            Action::Tidy { then_drop } => {
-                self.recover_step(r, Step::Clear { tidy: true, then_drop });
-            }
+            Action::Clear { then_drop } => self.recover_step(r, Step::Clear { then_drop }),
             Action::FinishRemoving => self.recover_step(r, Step::Finish),
             Action::Close => {
                 self.clones[r].stage = Stage::Closing;
@@ -1432,9 +1427,10 @@ impl App {
 /// Takes away what an earlier attempt at `record`'s clone left, before it's made again: its folder
 /// by its identity, and its branch by its `set` ref (`make::undo_branch`'s rules). On a worker.
 fn leftovers(record: &Record, writable: &[PathBuf]) -> Result<(), String> {
-    // A deletion cut short takes the token last: what it left is empty, which a tidy takes.
-    if record.identity.is_some() && folder::delete(record, At::Path, true).is_err() {
-        folder::tidy(record, At::Path)?;
+    // Only what taskman put there first, on its token: a folder a session had (its Ready lost
+    // from the saved state) or a clone cut short is kept, and the user told.
+    if record.identity.is_some() {
+        folder::clear(record, At::Path, true)?;
     }
     if record.start.is_some() {
         let host = Host::here(writable)?;
@@ -1506,7 +1502,7 @@ fn build(
     let stopped = "stopped: its ticket closed, or the state couldn't be saved";
     if !saved(Change::Identity(identity)) {
         // Not saved, so tidied as a folder whose identity isn't known: only what's empty goes.
-        let gone = folder::tidy(&record, At::Path);
+        let gone = folder::clear(&record, At::Path, true);
         let why = match &gone {
             Ok(_) => stopped.to_string(),
             Err(e) => format!("{stopped}; {e}"),
@@ -1548,22 +1544,13 @@ fn run_step(record: &Record, step: Step, writable: &[PathBuf]) -> Result<Option<
 fn step_done(record: &Record, step: Step, writable: &[PathBuf]) -> Result<Option<String>, String> {
     let undo = |host: &Host| make::undo_branch(host, &record.owner.repo, record);
     match step {
-        Step::Clear { tidy, .. } => {
+        Step::Clear { then_drop } => {
             let host = Host::here(writable)?;
-            if tidy {
-                folder::tidy(record, At::Path)?;
-            } else {
-                folder::delete(record, At::Path, true)?;
-            }
+            folder::clear(record, At::Path, !then_drop)?;
             undo(&host)
         }
         Step::Drop => undo(&Host::here(writable)?),
-        Step::Finish => match folder::delete(record, At::Removing, false) {
-            Ok(_) => Ok(None),
-            // A deletion cut short where neither a token nor a birth time can tell: what's
-            // left is empty, at taskman's own name.
-            Err(_) => folder::tidy(record, At::Removing).map(|_| None),
-        },
+        Step::Finish => folder::clear(record, At::Removing, false).map(|_| None),
         Step::Seal(at) => folder::seal(record, at).map(|()| None),
     }
 }

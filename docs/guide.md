@@ -571,6 +571,8 @@ A kept clone you delete is forgotten at taskman's next start, or within a minute
 
 Deleting a project forgets its kept clones; the folders stay, for you to delete. So does a clone whose last fetch has failed at least once (its repository is gone, say), whose last work then stays only in the clone. The confirmation names each clone it forgets (`ENG-5's last work wasn't fetched; its clone stays at /src/web-ENG-5, closed off`), and once any folder not yet closed off is, the toast says the same. A clone whose close is still trying holds the deletion (`ENG-5's clone is still closing; once it's kept, delete it`), and so does one whose ticket is still open: close the ticket first. Removing a clone on its own, once nothing in it would be lost, comes in a later version.
 
+If taskman stops while it makes a clone, its next start takes away only what it had put in the folder before cloning into it. A folder with more in it (a clone cut short, or a session's work) is never removed: taskman keeps it, says so, and makes the clone again once you've moved or deleted the folder and pressed Enter on the ticket. Look at it first: after a crash, it can hold work.
+
 ### When a start is refused
 
 Before each start, taskman checks the machine, your settings and the repository, within a minute. When something would weaken the sandbox, the session doesn't start: the pane says `Sandbox:`, what's wrong and what to do, and Enter tries again once it's fixed. Settings are read at the start only, so a change made while a session runs counts from its next start. The usual causes:

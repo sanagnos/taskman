@@ -495,27 +495,52 @@ fn at_start_a_made_clone_is_kept_or_marked_closing() {
     kept(&mut app, &r.id);
 }
 
-/// At start, a clone that was being made, its folder ours: deleted with its branch, then made
-/// again for its ticket; or, its ticket closed meanwhile, deleted and the record dropped.
+/// At start, a clone saved as being made whose folder holds more than taskman put there first
+/// is kept with all of it, and the user told: a clone cut short, or one a session worked in whose
+/// Ready the saved state lost (a crash, and a disk that gave back the save before). Recovery never
+/// removes a folder anything is in. For its ticket, it's made again only once the folder's gone;
+/// with its ticket closed, the record waits for that, and goes then.
 #[test]
-fn at_start_a_clone_cut_short_is_deleted() {
+fn at_start_a_clone_being_made_that_holds_work_is_kept() {
     if no_jail() {
         return;
     }
-    let (mut app, _, repo, r) = ready("web");
-    stage(&mut app, &r.id, Stage::Cloning);
-    recover(&mut app);
-    let again = record(&app, &r.id).unwrap();
-    assert_eq!(again.stage, Stage::Reserved);
-    assert!(again.identity.is_none() && again.start.is_none());
-    assert!(!r.path.exists() && !leaves_refs(&repo, &r), "{}", refs(&repo));
-    assert_eq!(saved().clones[0].stage, Stage::Reserved);
-
-    let (mut app, _, repo, r) = ready("web2");
-    stage(&mut app, &r.id, Stage::Abandoned);
-    recover(&mut app);
-    assert!(app.clones.is_empty() && saved().clones.is_empty());
-    assert!(!r.path.exists() && !leaves_refs(&repo, &r), "{}", refs(&repo));
+    for closed in [false, true] {
+        let (mut app, i, repo, r) = ready(if closed { "web2" } else { "web" });
+        std::fs::write(r.path.join("work.txt"), "a session's").unwrap();
+        stage(&mut app, &r.id, if closed { Stage::Abandoned } else { Stage::Cloning });
+        app.save();
+        recover(&mut app);
+        assert!(r.path.join("work.txt").exists() && r.path.join(".git/HEAD").exists());
+        let said = toast(&app).unwrap_or_default().to_string();
+        let kept = record(&app, &r.id).expect("dropped a record whose folder is kept");
+        if closed {
+            assert_eq!(kept.stage, Stage::Abandoned);
+            assert!(said.contains("has more in it than taskman put there first"), "{said}");
+        } else {
+            assert_eq!(kept.stage, Stage::Reserved);
+            let pending = app.tickets[i].t.pending_worktree.as_ref().unwrap();
+            let why = pending.error.clone().unwrap_or_default();
+            assert!(why.contains("has more in it") && why.contains("Enter"), "{why}");
+            // Enter doesn't take it away either.
+            app.select(i);
+            app.on_key(key(KeyCode::Enter));
+            app.resume_worktrees();
+            settle_until(&mut app, |app| !app.tickets[i].creating);
+            assert!(r.path.join("work.txt").exists(), "Enter took the work away");
+        }
+        // Once the user has moved it, it's made again, or the record goes.
+        std::fs::rename(&r.path, r.path.with_file_name(format!("rescued-{closed}"))).unwrap();
+        if closed {
+            recover(&mut app);
+            assert!(record(&app, &r.id).is_none() && saved().clones.is_empty());
+            assert!(!leaves_refs(&repo, &r), "{}", refs(&repo));
+        } else {
+            app.on_key(key(KeyCode::Enter));
+            app.resume_worktrees();
+            assert_eq!(made(&mut app, i).stage, Stage::Ready);
+        }
+    }
 }
 
 /// At start, a clone that was being made with no identity saved: only what's empty is taken
@@ -559,8 +584,9 @@ fn at_start_a_clone_with_no_folder_is_made_again_or_dropped() {
     assert!(!leaves_refs(&repo, &r), "{}", refs(&repo));
 }
 
-/// At start, a clone cut short at its removal name is deleted there and its record dropped; one
-/// still at its path goes on closing: its work is fetched, and it's kept and closed off.
+/// At start, a clone at its removal name (which only an earlier build made) holding more than
+/// taskman put there first is kept there; one still at its path goes on closing: its work is
+/// fetched, and it's kept and closed off.
 #[test]
 fn at_start_a_closing_clone_is_removed_or_kept() {
     if no_jail() {
@@ -572,8 +598,9 @@ fn at_start_a_closing_clone_is_removed_or_kept() {
     let removing = r.path.parent().unwrap().join(r.removing_name());
     std::fs::rename(&r.path, &removing).unwrap();
     recover(&mut app);
-    assert!(app.clones.is_empty() && saved().clones.is_empty());
-    assert!(!removing.exists() && !r.path.exists());
+    assert_eq!(saved().clones[0].stage, Stage::Kept);
+    mode(&removing, 0o700);
+    assert!(removing.join(".git").exists(), "its work went");
 
     let (mut app, i, _, r) = ready("web2");
     app.tickets.remove(i);
@@ -1018,9 +1045,9 @@ fn mode(dir: &Path, mode: u32) {
 }
 
 /// A failed attempt whose folder couldn't be deleted (its parent closed to writes as the fetch
-/// fails) keeps the folder's identity: Enter takes it away before making the clone again, and a
-/// close hands it to recovery, which takes it away, rather than dropping a record of a folder
-/// that's there.
+/// fails) keeps the folder's identity, and the folder is kept: neither Enter nor a close's
+/// recovery removes a folder anything is in. Enter makes the clone again once it's moved, and the
+/// closed ticket's record goes then.
 #[test]
 fn a_failed_deletion_keeps_the_folder_for_a_retry_or_a_close() {
     if no_jail() {
@@ -1048,17 +1075,28 @@ fn a_failed_deletion_keeps_the_folder_for_a_retry_or_a_close() {
         if close {
             app.close_at(i).unwrap();
             assert_eq!(saved().clones[0].stage, Stage::Abandoned);
-            settle_until(&mut app, |app| app.clones.is_empty());
-            assert!(saved().clones.is_empty());
+            settle_until(&mut app, |app| app.recovering.is_empty());
+            assert_eq!(saved().clones[0].stage, Stage::Abandoned);
+            assert!(r.path.exists(), "the folder went");
+            std::fs::rename(&r.path, r.path.with_file_name(format!("moved-{close}"))).unwrap();
+            recover(&mut app);
+            assert!(app.clones.is_empty() && saved().clones.is_empty());
         } else {
             sh(&repo, "git update-ref refs/heads/main good");
             app.select(i);
             app.on_key(key(KeyCode::Enter));
             app.resume_worktrees();
+            settle_until(&mut app, |app| !app.tickets[i].creating);
+            let why = app.tickets[i].t.pending_worktree.as_ref().unwrap().error.clone();
+            let why = why.unwrap_or_default();
+            // Its deletion took its token before the folder could go: nothing says it's taskman's.
+            assert!(why.contains("can't tell is its own; move it"), "{why}");
+            assert!(r.path.exists(), "the folder went");
+            std::fs::rename(&r.path, r.path.with_file_name(format!("moved-{close}"))).unwrap();
+            app.on_key(key(KeyCode::Enter));
+            app.resume_worktrees();
             assert_eq!(made(&mut app, i).stage, Stage::Ready);
-            continue;
         }
-        assert!(!r.path.exists(), "the folder is still there");
     }
 }
 
@@ -1219,7 +1257,7 @@ fn at_start_the_rest_of_what_recovery_does() {
     assert!(why.unwrap_or_default().contains("can't tell is its own"));
     assert!(r.path.exists());
 
-    // A removal cut short: empty, tidied; with something left, kept.
+    // A removal cut short, its token gone: kept, empty or not, as nothing says it's taskman's.
     for left in [false, true] {
         let (mut app, i, _, r) = ready(if left { "web5" } else { "web4" });
         app.tickets.remove(i);
@@ -1234,14 +1272,10 @@ fn at_start_the_rest_of_what_recovery_does() {
             std::fs::write(removing.join("left"), "").unwrap();
         }
         recover(&mut app);
-        if left {
-            assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Kept);
-            assert_eq!(mode_of(&removing), 0, "not closed off again");
-            mode(&removing, 0o700);
-            assert!(removing.join("left").exists());
-        } else {
-            assert!(app.clones.is_empty() && !removing.exists());
-        }
+        assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Kept);
+        assert_eq!(mode_of(&removing), 0, "not closed off again");
+        mode(&removing, 0o700);
+        assert!(removing.is_dir() && removing.join("left").exists() == left);
     }
 }
 
