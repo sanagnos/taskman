@@ -1,1 +1,0 @@
-- The close dialog (`ctrl+a x`) opens at once and checks the ticket's worktree in the background; on a big worktree taskman used to freeze for seconds before it appeared. Removing the worktree is offered once the check is done.
