@@ -552,6 +552,10 @@ impl App {
     /// Enter on a session that ended because Claude runs its conversation in the background:
     /// stops that copy, off the UI thread. `background_stopped` resumes it here.
     pub(super) fn stop_background_copy(&mut self) {
+        // A sandboxed session's screen names no job of the host's (see the poll).
+        if self.tickets.get(self.sel).is_some_and(|tv| tv.t.clone_id.is_some()) {
+            return;
+        }
         // The user's own ask for its session, at its CLI's usage limit too.
         self.ask_for(self.sel);
         let Some(tv) = self.tickets.get_mut(self.sel) else { return };

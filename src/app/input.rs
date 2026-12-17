@@ -440,7 +440,11 @@ impl App {
             }
             // Running in another terminal, or on its way there.
             _ if tv.away.is_some() => {}
-            _ if key.code == KeyCode::Enter && tv.background.is_some() => {
+            // Never a sandboxed session's (see the poll): Enter starts it again, as after any end.
+            _ if key.code == KeyCode::Enter
+                && tv.background.is_some()
+                && tv.t.clone_id.is_none() =>
+            {
                 self.stop_background_copy();
             }
             _ if key.code == KeyCode::Enter && tv.gone.is_some() => self.remake_worktree(self.sel),

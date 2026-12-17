@@ -675,8 +675,10 @@ impl App {
                 }
                 tv.hold = None;
                 // Not from the state change: a hook may have marked it ended already. Once per
-                // ending: the screen only changes with a new session.
-                if tv.background.is_none() && !tv.screen_read {
+                // ending: the screen only changes with a new session. Never a sandboxed one's:
+                // its screen is the session's to write, and the job it names would be stopped by
+                // the host's CLI, which runs none of the session's.
+                if tv.background.is_none() && !tv.screen_read && tv.t.clone_id.is_none() {
                     tv.screen_read = true;
                     tv.background = tv
                         .session
