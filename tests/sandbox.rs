@@ -106,9 +106,9 @@ fn sidebar_row(tui: &common::Tui) -> String {
 
 /// The CLI a sandboxed session runs, a program (`elf_stub`): Claude Code's version when asked;
 /// else, in its cage, it notes what it sees of the host's (the home's `.ssh`, the project's
-/// checkout) in its clone, commits there and asks for a permission, through the hook its settings name for that. Once the test
-/// writes `end-the-turn` in the clone, it runs its Stop hook, as Claude Code would at a turn's
-/// end. Then it waits.
+/// checkout) in its clone, commits there and asks for a permission, through the hook its settings
+/// name for that. Once the test writes `end-the-turn` in the clone, it runs its Stop hook, as
+/// Claude Code would at a turn's end. Then it waits.
 #[cfg(target_os = "linux")]
 fn caged_cli(dir: &Path, repo: &Path) -> PathBuf {
     let text = r#"#!/bin/sh

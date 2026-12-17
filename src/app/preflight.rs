@@ -110,6 +110,13 @@ impl App {
         if t.clone_id.is_some() && !project.sandboxed {
             return Err(OFF_WITH_CLONE.into());
         }
+        if t.agent.is_some() {
+            return Err(format!(
+                "agents don't run sandboxed: turn Sandbox off in the project's settings ({} ,) \
+                 to start it",
+                crate::keys::prefix()
+            ));
+        }
         let record = t.clone_id.as_deref().and_then(|id| self.clones.iter().find(|r| r.id == id));
         let mut clones = Vec::new();
         for r in &self.clones {
@@ -299,6 +306,23 @@ mod tests {
             let name = format!(".claude-{login}-oauth.json");
             assert!(s.claude_json.iter().any(|f| f.ends_with(&name)), "{name}");
         }
+    }
+
+    /// An agent of a sandboxed project is refused before anything runs, saying what to do.
+    #[test]
+    fn an_agent_of_a_sandboxed_project_is_told_to_turn_sandbox_off() {
+        let mut app = acme_app();
+        app.projects[0].sandboxed = true;
+        let i = app.tickets.iter().position(|tv| tv.t.agent.is_some()).unwrap();
+        let why = app.snapshot(i).unwrap_err();
+        let want = format!(
+            "agents don't run sandboxed: turn Sandbox off in the project's settings ({} ,) to \
+             start it",
+            crate::keys::prefix()
+        );
+        assert_eq!(why, want);
+        let j = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+        assert!(app.snapshot(j).is_ok(), "a ticket's");
     }
 
     /// A path the hooks' command line can't hold refuses the start, taskman's own binary included.

@@ -564,7 +564,7 @@ Tested in `app/events/clones.rs` (a close with a turn's import in flight, a clos
 
 ### Projects with Sandbox off are as they were
 
-With Sandbox off, a project's sessions start exactly as before, and saved state stays compatible: `tests/fixtures/state-main/` holds the state and the session launch the version before the sandbox saves and starts, which a sandbox-off state and session must match byte for byte. The screens and `drawing_work`'s counts for sandbox-off scenarios are unchanged. A clone record that can't be read affects only sandboxed tickets.
+With Sandbox off, a project's sessions start exactly as before, and saved state stays compatible: `tests/fixtures/state-main/` holds the state and the session launch the version before the sandbox saves and starts, which a sandbox-off state and session must match byte for byte. The screens and `drawing_work`'s counts for sandbox-off scenarios are unchanged, with two exceptions, both chosen: the project settings' Sandbox row, on Linux, which also makes Settings taller, as it keeps the height of its tallest page; and Help's `ctrl+a F` line, on every system, where the key opens the folders of kept clones (off Linux it only says none are kept), so a key reads the same wherever taskman runs. A clone record that can't be read affects only sandboxed tickets.
 
 ### What taskman says matches what's guaranteed
 

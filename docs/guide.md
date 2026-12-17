@@ -514,7 +514,7 @@ Closing a ticket (`ctrl+a x`) offers to remove the worktree taskman created for 
 
 ## Sandboxed sessions (experimental, Linux only)
 
-A sandboxed session works in a clone of the repository that taskman makes for its ticket, inside a jail that taskman builds with bubblewrap, and Claude Code's own sandbox runs inside that jail around the commands Bash runs. It can't see your home folder, your checkout or the other tickets' folders, and its commands reach only the hosts you list. taskman brings its commits back into your repository itself, at the end of each turn. It's for letting a session work on its own without watching each command it runs.
+A sandboxed session works in a clone of the repository that taskman makes for its ticket, inside a jail that taskman builds with bubblewrap, and Claude Code's own sandbox runs inside that jail around the commands Bash runs. It can't see your checkout, the other tickets' folders or most of your home folder (below, what it can), and its commands reach only the hosts you list. taskman brings its commits back into your repository itself, at the end of each turn. It's for letting a session work on its own without watching each command it runs.
 
 It's experimental, off by default, and on Linux only (WSL included, for a project on WSL's own disk). It runs Claude Code only, 2.1.346 or newer; this version was tested with Claude Code 2.1.347. It needs bubblewrap, and a kernel that lets users make namespaces.
 
@@ -525,7 +525,7 @@ Open the project's settings (`ctrl+a ,`) and set **Sandbox** under Sessions to O
 - **Each ticket gets a clone** where its worktree would go (Folder must be "Beside the repo"), on the ticket's own branch, which can't be the default branch. Add offers no other choice, and `taskman add --no-worktree` is refused for the project.
 - **The project's agents don't start**, as they'd work in your checkout; saving says how many there are. Turn Sandbox off to use them.
 - **Its sessions stay in taskman:** `taskman resume` and `ctrl+a t` refuse a sandboxed ticket. Open it in taskman.
-- **Turning it on waits for the project's sessions to stop,** as they'd go on unsandboxed. Turning it off while a ticket has a clone stops that ticket's session from starting: turn Sandbox back on, or close the ticket.
+- **Turning it on is refused while any of the project's sessions runs:** stop them first, as they'd go on unsandboxed. Turning it off while a ticket has a clone stops that ticket's session from starting: turn Sandbox back on, or close the ticket.
 - **Also readable** lists folders its sessions may read too, as `~/path` or `/path`, separated by commas. Never the checkout, your whole home folder, taskman's or a CLI's own files, another ticket's folder, or a folder of your sockets (tmux's, an ssh agent's).
 - **Also reachable** lists the hosts its sessions' commands may reach, by full name or address, separated by commas; with a port, only that port (`git.example.com:8443`). Nothing else is reachable from Bash, so list your package registries here if builds fetch packages.
 

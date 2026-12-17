@@ -173,7 +173,8 @@ fn plain_name(name: &str) -> bool {
 }
 
 /// Whether `id` is an object's id as git writes one: 40 or 64 lowercase hex digits, and not all
-/// zeros, which `update-ref --stdin` takes as "no ref" (a deletion, or a ref that mustn't be there).
+/// zeros, which `update-ref --stdin` takes as "no ref" (a deletion, or a ref that mustn't be
+/// there).
 fn object(id: &str) -> bool {
     matches!(id.len(), 40 | 64)
         && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
