@@ -315,7 +315,7 @@ fn a_worktree_git_finished_after_a_quit_is_still_taskmans() {
     let t = &saved().tickets[app.sel];
     assert_eq!(t.cwd, wt);
     assert!(t.created_worktree && t.pending_worktree.is_none());
-    prefix(&mut app, KeyCode::Char('x'));
+    open_close_dialog(&mut app);
     let check = app.close_check.as_ref().expect("removal not considered");
     assert_eq!(check.path, wt);
 }

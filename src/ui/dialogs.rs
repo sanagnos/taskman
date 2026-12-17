@@ -69,49 +69,57 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 .map(|tv| (tv.t.display().to_string(), tv.t.agent.is_some()))
                 .unwrap_or_default();
             let question = format!("Close {name}?");
-            match &app.close_check {
-                _ if agent => draw_confirm(
+            let checked = app.close_checking.is_some()
+                || app.close_check.is_some()
+                || app.close_unchecked.is_some();
+            if agent {
+                let detail = "Stops its session. Its conversation is kept: add an agent with the same name to resume it.";
+                return draw_confirm(f, &question, detail);
+            }
+            if !checked {
+                return draw_confirm(
                     f,
                     &question,
-                    "Stops its session. Its conversation is kept: add an agent with the same name to resume it.",
-                ),
-                Some(c) if c.safe() || c.safe_but_ignored() => {
+                    "Stops its session. The worktree and branch are kept.",
+                );
+            }
+            // One size from the check to its answer, whichever it is, so the dialog doesn't jump
+            // as the answer lands: as wide as the widest keys it can show.
+            let w = [CLOSE_KEYS, REMOVE_KEYS, DELETE_KEYS, YES_NO]
+                .map(|keys| confirm_width(f, keys))
+                .into_iter()
+                .max()
+                .unwrap_or(CONFIRM_W);
+            let room = w.saturating_sub(2 + DIALOG_PAD_W) as usize;
+            let line = |s: String| vec![Line::from(Span::styled(s, dim()))];
+            let kept = "Stops its session. The worktree and branch are kept";
+            let (body, keys) = match (&app.close_check, &app.close_unchecked) {
+                // Enter doesn't wait for the check: it closes, as it would with nothing offered.
+                _ if app.close_checking.is_some() => {
+                    (line(format!("{} Checking the worktree…", spinner())), CLOSE_KEYS)
+                }
+                (Some(c), _) if c.safe() || c.safe_but_ignored() => {
                     // Deleting ignored files has a key of its own, which says so, as Enter
                     // says it keeps them.
-                    let keys: &[(&str, &str)] = if c.safe() {
-                        &[("Enter", "close"), ("r", "close and remove"), ("Esc", "cancel")]
-                    } else {
-                        &[
-                            ("Enter", "close, keep the worktree"),
-                            ("d", "close and delete them"),
-                            ("Esc", "cancel"),
-                        ]
-                    };
-                    let room = confirm_width(f, keys).saturating_sub(2 + DIALOG_PAD_W) as usize;
+                    let keys = if c.safe() { REMOVE_KEYS } else { DELETE_KEYS };
                     let branch = c.branch.as_deref().map(untrusted::line);
-                    let body = removal_lines(&tilde(&c.path), branch.as_deref(), &c.ignored, room);
-                    draw_confirm_lines(f, &question, body, keys);
+                    (removal_lines(&tilde(&c.path), branch.as_deref(), &c.ignored, room), keys)
                 }
-                Some(c) => {
+                (Some(c), _) => {
                     let mut has = c.problems.clone();
                     if !c.ignored.is_empty() {
                         has.push("ignored files".into());
                     }
-                    let detail = format!(
-                        "Stops its session. The worktree and branch are kept: it has {}.",
-                        join_and(&has)
-                    );
-                    draw_confirm(f, &question, &detail);
+                    (line(format!("{kept}: it has {}.", join_and(&has))), YES_NO)
                 }
-                None => {
-                    let kept = "Stops its session. The worktree and branch are kept";
-                    let detail = match &app.close_unchecked {
-                        Some(why) => format!("{kept}: they couldn't be checked ({why})."),
-                        None => format!("{kept}."),
-                    };
-                    draw_confirm(f, &question, &detail);
+                (None, why) => {
+                    let why = why.as_deref().unwrap_or_default();
+                    (line(format!("{kept}: they couldn't be checked ({why}).")), YES_NO)
                 }
-            }
+            };
+            // As tall as the tallest offer, the one listing ignored files.
+            let tallest = removal_lines("", None, &[String::new()], room).len();
+            draw_confirm_at(f, &question, pad_rows(body, tallest, room), keys, w);
         }
         Mode::ConfirmDeleteProject(p) => {
             let (name, agents, tickets) = app
@@ -987,6 +995,22 @@ const DIALOG_PAD_W: u16 = 4;
 const DIALOG_PAD_H: u16 = 2;
 
 const YES_NO: &[(&str, &str)] = &[("Enter", "yes"), ("Esc", "cancel")];
+/// The close dialog's keys while it checks the worktree.
+const CLOSE_KEYS: &[(&str, &str)] = &[("Enter", "close, keep the worktree"), ("Esc", "cancel")];
+/// The close dialog's keys when removing the worktree loses nothing.
+const REMOVE_KEYS: &[(&str, &str)] =
+    &[("Enter", "close"), ("r", "close and remove"), ("Esc", "cancel")];
+/// The close dialog's keys when removing the worktree deletes ignored files.
+const DELETE_KEYS: &[(&str, &str)] =
+    &[("Enter", "close, keep the worktree"), ("d", "close and delete them"), ("Esc", "cancel")];
+
+/// `body` with blank rows under it, so it takes `rows` rows at least when wrapped at `width`.
+fn pad_rows(mut body: Vec<Line<'_>>, rows: usize, width: usize) -> Vec<Line<'_>> {
+    let width = u16::try_from(width.max(1)).unwrap_or(u16::MAX);
+    let taken = Paragraph::new(body.clone()).wrap(Wrap { trim: false }).line_count(width);
+    body.extend(std::iter::repeat_n(Line::from(""), rows.saturating_sub(taken)));
+    body
+}
 
 /// The quit dialog's keys in the background service, `d` being `service::detach::KEY`.
 const DETACH_QUIT: &[(&str, &str)] =
@@ -1091,7 +1115,11 @@ fn draw_confirm(f: &mut Frame, question: &str, detail: &str) {
 }
 
 fn draw_confirm_lines(f: &mut Frame, question: &str, body: Vec<Line>, keys: &[(&str, &str)]) {
-    let w = confirm_width(f, keys);
+    draw_confirm_at(f, question, body, keys, confirm_width(f, keys));
+}
+
+/// A confirm dialog `w` columns wide.
+fn draw_confirm_at(f: &mut Frame, question: &str, body: Vec<Line>, keys: &[(&str, &str)], w: u16) {
     let r = centered(f, w, confirm_height(question, body.clone(), keys, w));
     f.render_widget(Clear, r);
     let inner_w = r.width.saturating_sub(2 + DIALOG_PAD_W);
