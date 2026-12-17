@@ -570,7 +570,7 @@ fn the_cages_environment_is_the_allow_list() {
     assert_eq!(get("PATH").as_deref(), Some("/usr/bin:/bin"));
 }
 
-/// The variables that pin git's configuration in the cage (`env::GIT_PINS`).
+/// The variables that pin git's configuration in the cage (`env::GIT_PINS`, `env::GIT_NO_LOCKS`).
 fn pins() -> Vec<(String, String)> {
     let pins = crate::sandbox::env::GIT_PINS;
     let mut out = vec![("GIT_CONFIG_COUNT".to_string(), pins.len().to_string())];
@@ -578,12 +578,14 @@ fn pins() -> Vec<(String, String)> {
         out.push((format!("GIT_CONFIG_KEY_{n}"), k.to_string()));
         out.push((format!("GIT_CONFIG_VALUE_{n}"), v.to_string()));
     }
+    let (k, v) = crate::sandbox::env::GIT_NO_LOCKS;
+    out.push((k.to_string(), v.to_string()));
     out
 }
 
 /// git given the cage's pins runs no fsmonitor a clone's configuration names, as the CLI's own
-/// git and the user's hooks' would be told to, through `commondir` or `.git/config`: without them
-/// it does.
+/// git and the user's hooks' would be told to, through `commondir` or `.git/config`, nor a
+/// `post-index-change` hook its `core.hooksPath` names on `git status`: without them it does.
 #[test]
 fn the_cages_git_runs_no_fsmonitor_the_clone_names() {
     let dir = crate::store::scratch::dir().join("cage-fsmonitor");
@@ -612,6 +614,26 @@ fn the_cages_git_runs_no_fsmonitor_the_clone_names() {
     };
     assert!(status(false), "git ran no fsmonitor even unpinned: the test sees nothing");
     assert!(!status(true), "the clone's fsmonitor ran with the cage's pins");
+    // A hook the index's refresh runs, in a hooks folder the clone's configuration names.
+    assert!(git().args(["config", "--unset", "core.fsmonitor"]).status().unwrap().success());
+    let hooks = dir.join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    std::fs::copy(&hook, hooks.join("post-index-change")).unwrap();
+    let set = git().args(["config", "core.hooksPath"]).arg(&hooks).status().unwrap();
+    assert!(set.success());
+    std::fs::write(dir.join("a"), "a").unwrap();
+    assert!(git().args(["add", "a"]).status().unwrap().success());
+    let refresh = |pinned: bool, at: u64| {
+        // A tracked file whose time changed: `git status` refreshes the index, and would write it.
+        let f = std::fs::File::options().write(true).open(dir.join("a")).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at)).unwrap();
+        status(pinned)
+    };
+    assert!(
+        refresh(false, 1_000_000),
+        "git ran no index hook even unpinned: the test sees nothing"
+    );
+    assert!(!refresh(true, 2_000_000), "the clone's post-index-change hook ran with the pins");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

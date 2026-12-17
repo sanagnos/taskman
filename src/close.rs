@@ -347,8 +347,8 @@ pub fn line(name: &str, project: &str, o: &Outcome) -> Line {
             Worktree::None => format!("Closed {name}"),
             Worktree::NotOurs(p) => kept(p, ": taskman didn't create it"),
             Worktree::Clone(p, true) => format!(
-                "Closed {name}. Its sandboxed clone at {} is kept; its work is being fetched to its \
-                 branch, and taskman shows the user how that went",
+                "Closed {name}. Its sandboxed clone at {} is kept; its work is being fetched to \
+                 its branch, and taskman shows the user how that went",
                 untrusted::path(p)
             ),
             Worktree::Clone(p, false) => format!(

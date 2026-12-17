@@ -902,8 +902,8 @@ fn close_dialog_offering_to_delete_ignored_files() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
-/// A sandboxed ticket's close keeps its clone, once ready, and says so rather than what it says of a
-/// worktree; one still being made holds no work.
+/// A sandboxed ticket's close keeps its clone, once ready, and says so rather than what it says of
+/// a worktree; one still being made holds no work.
 #[test]
 fn close_dialog_for_a_sandboxed_clone() {
     for stage in [crate::clone::Stage::Ready, crate::clone::Stage::Cloning] {

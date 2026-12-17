@@ -82,12 +82,14 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 _ if clone == Some(crate::clone::Stage::Ready) => draw_confirm(
                     f,
                     &question,
-                    "Stops its session and fetches its work to its branch. Its sandboxed clone is kept, closed off.",
+                    "Stops its session and fetches its work to its branch. Its sandboxed clone is \
+                     kept, closed off.",
                 ),
                 _ if clone.is_some() => draw_confirm(
                     f,
                     &question,
-                    "Its sandboxed clone isn't ready, so it holds no work yet: what was made of it is taken away.",
+                    "Its sandboxed clone isn't ready, so it holds no work yet: what was made of it \
+                     is taken away.",
                 ),
                 Some(c) if c.safe() || c.safe_but_ignored() => {
                     // Deleting ignored files has a key of its own, which says so, as Enter

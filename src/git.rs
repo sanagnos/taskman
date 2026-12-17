@@ -1037,8 +1037,9 @@ mod tests {
     }
 
     /// A `.git` file whose path goes into a sandboxed session's clone and out again through `..`,
-    /// written or through a link, gets no git: git walks the part in the clone as written, which the session could make a
-    /// link between taskman's check and git's open, though the whole leads outside it.
+    /// written or through a link, gets no git: git walks the part in the clone as written, which
+    /// the session could make a link between taskman's check and git's open, though the whole
+    /// leads outside it.
     #[test]
     fn a_git_folder_written_through_a_clone_gets_no_git() {
         let root = scratch("git-through-clone");

@@ -397,6 +397,11 @@ pub const GIT_PINS: [(&str, &str); 7] = [
     ("core.pager", "cat"),
 ];
 
+/// Set beside the pins: git takes no optional lock, so a read-only command such as `git status`
+/// doesn't write the index, and a `post-index-change` hook a clone's `core.hooksPath` names doesn't
+/// run on it. `core.hooksPath` itself isn't pinned, so a project's own hooks still run on commits.
+pub const GIT_NO_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
+
 /// Variables that set git's configuration over every file, which a session's environment would
 /// put over the pins: `GIT_CONFIG_PARAMETERS` (what `git -c` passes on) is read after
 /// `GIT_CONFIG_COUNT`'s pairs, so it's taken out (`git_pins`); a settings file's `env` block, which
@@ -405,9 +410,10 @@ pub const GIT_PINS: [(&str, &str); 7] = [
 const GIT_CONFIG_VARS: [&str; 2] = ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"];
 
 /// Whether variable `name` would put git's configuration over the pins (`GIT_CONFIG_VARS`, and a
-/// `GIT_CONFIG_KEY_n` or `GIT_CONFIG_VALUE_n`).
+/// `GIT_CONFIG_KEY_n` or `GIT_CONFIG_VALUE_n`), or undo `GIT_NO_LOCKS`.
 pub fn overrides_pins(name: &str) -> bool {
     GIT_CONFIG_VARS.contains(&name)
+        || name == GIT_NO_LOCKS.0
         || name.starts_with("GIT_CONFIG_KEY_")
         || name.starts_with("GIT_CONFIG_VALUE_")
 }
@@ -667,7 +673,9 @@ mod tests {
         assert!(git_pins(&env(&[("GIT_CONFIG_COUNT", "two")])).is_err());
         // git refuses what isn't the number alone, so taskman doesn't make it one.
         assert!(git_pins(&env(&[("GIT_CONFIG_COUNT", "2 ")])).is_err());
-        for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_3", "GIT_CONFIG_PARAMETERS"] {
+        for name in
+            ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_3", "GIT_CONFIG_PARAMETERS", "GIT_OPTIONAL_LOCKS"]
+        {
             assert!(overrides_pins(name), "{name}");
         }
         assert!(!overrides_pins("GIT_CONFIG_GLOBAL"));

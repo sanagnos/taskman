@@ -679,7 +679,8 @@ fn plain_absolute(p: &Path) -> bool {
 /// order (those under a folder shown) and then the system's; who the user is and the terminal and
 /// locale's settings, as the host has them; `/tmp`; the config folder, when the user names one;
 /// the caches, the clone's own; updates and claude.ai's MCP servers off; git's pins
-/// (`env::GIT_PINS`); and the proxies, unless one holds credentials, which is Err.
+/// (`env::GIT_PINS`, `env::GIT_NO_LOCKS`); and the proxies, unless one holds credentials, which
+/// is Err.
 fn environment(i: &CageInputs) -> Result<Vec<(OsString, OsString)>, String> {
     let host = |k: &str| i.env.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let mut path: Vec<PathBuf> = Vec::new();
@@ -724,6 +725,8 @@ fn environment(i: &CageInputs) -> Result<Vec<(OsString, OsString)>, String> {
         env.push((format!("GIT_CONFIG_KEY_{n}").into(), (*k).into()));
         env.push((format!("GIT_CONFIG_VALUE_{n}").into(), (*v).into()));
     }
+    let (k, v) = super::env::GIT_NO_LOCKS;
+    env.push((k.into(), v.into()));
     for k in ["USER", "LOGNAME", "COLORTERM", "TZ"] {
         if let Some(v) = host(k) {
             env.push((k.into(), v));
