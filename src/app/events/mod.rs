@@ -76,6 +76,13 @@ fn prefix(app: &mut App, code: KeyCode) {
     app.on_key(key(code));
 }
 
+/// Opens the close dialog on the selected ticket, waiting for its worktree check if one runs.
+fn open_close_dialog(app: &mut App) {
+    prefix(app, KeyCode::Char('x'));
+    assert!(matches!(app.mode, Mode::ConfirmClose));
+    settle_until(app, |app| app.close_checking.is_none());
+}
+
 /// tickets.json as `save` last wrote it.
 fn saved() -> Saved {
     store::read_json(&store::state_dir().join("tickets.json")).unwrap()

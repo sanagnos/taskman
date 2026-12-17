@@ -845,6 +845,14 @@ fn close_dialog_keeping_a_worktree_it_could_not_check() {
 }
 
 #[test]
+fn close_dialog_checking_the_worktree() {
+    let mut app = acme_app();
+    app.close_checking = Some((1, ("/src/acme".into(), "ENG-52".into())));
+    app.mode = Mode::ConfirmClose;
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+#[test]
 fn close_dialog_keeping_the_worktree() {
     let mut app = acme_app();
     app.close_check = Some(RemoveCheck {

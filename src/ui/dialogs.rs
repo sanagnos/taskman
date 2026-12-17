@@ -103,6 +103,13 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                     );
                     draw_confirm(f, &question, &detail);
                 }
+                // Enter doesn't wait for the check: it closes, as it would with nothing offered.
+                None if app.close_checking.is_some() => {
+                    let line = format!("{} Checking the worktree…", spinner());
+                    let body = vec![Line::from(Span::styled(line, dim()))];
+                    let keys = &[("Enter", "close, keep the worktree"), ("Esc", "cancel")];
+                    draw_confirm_lines(f, &question, body, keys);
+                }
                 None => {
                     let kept = "Stops its session. The worktree and branch are kept";
                     let detail = match &app.close_unchecked {

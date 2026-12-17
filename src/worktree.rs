@@ -407,8 +407,9 @@ pub fn some_of(names: &[String]) -> String {
 /// commit of the ticket's merged PR (a squash merge leaves the branch's own commits on no remote
 /// once GitHub deletes the branch, but commits made after the merge are in neither). Ok(None) when
 /// there's no worktree there to remove; Err when git couldn't be run or failed, with what went
-/// wrong, since the folder stays then and the reply says why. Local git only, so it's quick enough
-/// to run as the dialog opens.
+/// wrong, since the folder stays then and the reply says why. Local git only, but a dozen calls,
+/// some reading the whole index or every ignored folder: seconds on a big worktree, so the dialog
+/// runs it on a thread (`App::confirm_close`).
 pub fn removal_check(
     repo: &Path,
     path: &Path,

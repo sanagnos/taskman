@@ -182,7 +182,8 @@ impl App {
                 return;
             }
             // `r` only when nothing would be lost (see `confirm_close`); `d` when only ignored
-            // files would, which it deletes, as the dialog says. Each key only where it's offered.
+            // files would, which it deletes, as the dialog says. Each key only where it's offered:
+            // neither while the check runs.
             Mode::ConfirmClose
                 if self.close_check.as_ref().is_some_and(|c| match key.code {
                     KeyCode::Char('r') => c.safe(),
@@ -317,6 +318,7 @@ impl App {
                 }
                 self.close_check = None;
                 self.close_unchecked = None;
+                self.close_checking = None;
                 self.mode = Mode::Normal;
                 return;
             }
