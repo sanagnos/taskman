@@ -13,6 +13,7 @@ pub(crate) fn snapshot() -> Snapshot {
         clone_id: Some(r.id.clone()),
         clones: vec![r.path.clone()],
         others: Vec::new(),
+        projects: Vec::new(),
         record: Some(r),
         readable: Vec::new(),
         hosts: Vec::new(),

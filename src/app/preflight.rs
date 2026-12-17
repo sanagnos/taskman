@@ -167,6 +167,10 @@ impl App {
             record: record.cloned(),
             clones,
             others,
+            projects: (self.projects.iter())
+                .filter(|o| o.repo != project.repo)
+                .map(|o| (o.name.clone(), o.repo.clone()))
+                .collect(),
             readable: project.sandbox_readable.clone(),
             hosts: project.sandbox_hosts.clone(),
             links: (project.sandbox_links.iter())
@@ -374,20 +378,26 @@ mod tests {
         }
         assert!(!others.contains(&app.tickets[i].t.cwd), "its own");
         let p = PathBuf::from;
+        let snapshot = app.snapshot(i).unwrap();
+        assert!(snapshot.projects.contains(&("ops".into(), p("/opt/ops"))));
         let mut s = crate::sandbox::preflight::tests::snapshot();
-        s.others = others;
+        (s.others, s.projects) = (others, snapshot.projects);
         let mut look = crate::sandbox::preflight::tests::machine_look();
         for path in ["/opt", "/opt/ops/docs"] {
             look.seen.insert(p(path), Some(p(path)));
         }
         let policy = crate::sandbox::preflight::judge_machine(&s, &look).unwrap();
         assert!(!policy.toolchains.contains(&p("/opt")), "{:?}", policy.toolchains);
-        let why = "it holds a project's checkout, a worktree or a clone".to_string();
-        assert!(policy.left_out.contains(&(p("/opt"), why)), "{:?}", policy.left_out);
+        // Named, with what to do.
+        let why = "it holds or is inside project ops's checkout (/opt/ops): move that project \
+                   elsewhere to have it shown, or turn Sandbox off";
+        assert!(policy.left_out.contains(&(p("/opt"), why.into())), "{:?}", policy.left_out);
         s.readable = vec!["/opt/ops/docs".into()];
         let refused = crate::sandbox::preflight::judge_machine(&s, &look).unwrap_err();
-        let said = "Also readable: /opt/ops/docs is, holds or is inside a project's checkout";
-        assert!(refused.starts_with(said), "{refused}");
+        let said = "Also readable: /opt/ops/docs is, holds or is inside project ops's checkout \
+                    (/opt/ops), which a sandboxed session doesn't read: remove it from Also \
+                    readable, or move that project elsewhere";
+        assert_eq!(refused, said);
     }
 
     /// A worktree another project starts making while a preflight runs is a change to what it
