@@ -679,6 +679,7 @@ pub fn observe(record: &Record) -> Seen {
 
 /// Why `record`'s folder, absent from `parent` (open as `dir`), may be on a drive that isn't
 /// mounted rather than deleted (`Seen::unmounted`).
+#[cfg(target_os = "linux")]
 fn unmounted(record: &Record, dir: &OwnedFd, parent: &Path) -> Option<String> {
     let repo = &record.owner.repo;
     if !repo.is_dir() {
