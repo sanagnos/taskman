@@ -20,6 +20,9 @@ pub struct Kept<'a> {
     pub repos: &'a [PathBuf],
     /// The other projects, by name and checkout, among `repos`: named when a folder meets one.
     pub projects: &'a [(String, PathBuf)],
+    /// Every project's git folders, by the project's name, its own named "": a linked worktree's
+    /// can be anywhere, and hold its objects, refs and config.
+    pub gits: &'a [(String, PathBuf)],
     /// The folders Windows drives are mounted on (`sandbox::drives`).
     pub drives: &'a [PathBuf],
     /// Where the user's unix sockets are (`socket_places`): a program that can connect to one
@@ -39,6 +42,8 @@ enum Why {
     Own,
     /// It is, holds or is inside another project's checkout (`Kept::projects`, by index).
     Project(usize),
+    /// It is, holds or is inside a project's git folder (`Kept::gits`, by index).
+    Git(usize),
     /// It is, holds or is inside a checkout, worktree or clone.
     Repos,
     /// It holds or is inside a place the user's unix sockets are.
@@ -73,6 +78,9 @@ fn judged(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, Why>
     if let Some(n) = kept.projects.iter().position(|(_, p)| meets(std::slice::from_ref(p))) {
         return Err(Why::Project(n));
     }
+    if let Some(n) = kept.gits.iter().position(|(_, g)| meets(std::slice::from_ref(g))) {
+        return Err(Why::Git(n));
+    }
     if meets(kept.repos) {
         return Err(Why::Repos);
     }
@@ -98,8 +106,15 @@ pub fn judge(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf>, S
                 project(&kept.projects[n])
             );
         }
+        if let Why::Git(n) = why {
+            return format!(
+                "Also readable: {shown} is, holds or is inside {}, which a sandboxed session \
+                 doesn't read: remove it from Also readable",
+                git(&kept.gits[n])
+            );
+        }
         let why = match why {
-            Why::Project(_) => unreachable!(),
+            Why::Project(_) | Why::Git(_) => unreachable!(),
             Why::Pattern => {
                 "leads to a path with a character the sandbox can't be given (* ? [ ] { } \\ or a \
                  line break): name another folder"
@@ -140,8 +155,15 @@ pub fn toolchain(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf
                 project(&kept.projects[n])
             );
         }
+        if let Why::Git(n) = why {
+            return format!(
+                "it holds or is inside {}: move that repository elsewhere to have it shown, or \
+                 turn Sandbox off",
+                git(&kept.gits[n])
+            );
+        }
         match why {
-            Why::Project(_) => unreachable!(),
+            Why::Project(_) | Why::Git(_) => unreachable!(),
             Why::Pattern => "its path has a character the sandbox can't be given",
             Why::Home => "it holds your home folder",
             Why::Own => "it holds taskman's or a CLI's own files",
@@ -151,6 +173,16 @@ pub fn toolchain(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf
         }
         .to_string()
     })
+}
+
+/// A project's git folder, as a refusal names it: `project acme's git folder
+/// (/opt/repos/acme.git)`, or for the session's own, `this project's git folder (...)`.
+fn git((name, folder): &(String, PathBuf)) -> String {
+    let whose = match name.as_str() {
+        "" => "this project's".to_string(),
+        name => format!("project {}'s", crate::untrusted::line(name)),
+    };
+    format!("{whose} git folder ({})", crate::untrusted::path(folder))
 }
 
 /// Another project, as a refusal names it: `project acme's checkout (~/src/acme)`.
@@ -258,6 +290,7 @@ mod tests {
             own: &own,
             repos: &repos,
             projects: &[],
+            gits: &[],
             drives: &drives,
             sockets: &sockets,
         };

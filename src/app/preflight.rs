@@ -403,6 +403,50 @@ mod tests {
         assert_eq!(refused, said);
     }
 
+    /// A project opened at a linked worktree outside the default folders, whose common repository
+    /// is in one (`/opt/repos/ops.git`): the default `/opt` is left out, naming the repository, an
+    /// "Also readable" folder that meets it refuses, and with the repository elsewhere `/opt` is
+    /// shown. Git folders that couldn't be found refuse the start.
+    #[test]
+    fn a_linked_projects_git_folders_are_never_shown() {
+        use crate::sandbox::preflight::{judge_machine, tests};
+        let p = PathBuf::from;
+        let mut s = tests::snapshot();
+        s.projects = vec![("ops".into(), p("/home/tester/work/ops"))];
+        s.others = vec![p("/home/tester/work/ops")];
+        let mut look = tests::machine_look();
+        for path in ["/opt", "/opt/tools", "/opt/repos", "/opt/repos/ops.git/objects"] {
+            look.seen.insert(p(path), Some(p(path)));
+        }
+        let ops = |at: &str| -> Vec<(String, PathBuf)> {
+            let common = PathBuf::from(at);
+            // As `git_folders` lists them: the repository, then the worktree's own folder in it.
+            vec![("ops".into(), common.clone()), ("ops".into(), common.join("worktrees/ops"))]
+        };
+        look.gits = Ok(ops("/opt/repos/ops.git"));
+        let policy = judge_machine(&s, &look).unwrap();
+        assert!(!policy.toolchains.contains(&p("/opt")), "{:?}", policy.toolchains);
+        let why = "it holds or is inside project ops's git folder (/opt/repos/ops.git): move that \
+                   repository elsewhere to have it shown, or turn Sandbox off";
+        assert!(policy.left_out.contains(&(p("/opt"), why.into())), "{:?}", policy.left_out);
+        for (readable, ok) in
+            [("/opt/tools", true), ("/opt/repos", false), ("/opt/repos/ops.git/objects", false)]
+        {
+            s.readable = vec![readable.into()];
+            let judged = judge_machine(&s, &look);
+            assert_eq!(judged.is_ok(), ok, "{readable}: {judged:?}");
+            if let Err(why) = judged {
+                assert!(why.contains("project ops's git folder (/opt/repos/ops.git)"), "{why}");
+            }
+        }
+        s.readable.clear();
+        look.gits = Ok(ops("/srv/repos/ops.git"));
+        let policy = judge_machine(&s, &look).unwrap();
+        assert!(policy.toolchains.contains(&p("/opt")), "{:?}", policy.left_out);
+        look.gits = Err("couldn't find the git folders of the project at /media/ops".into());
+        assert!(judge_machine(&s, &look).unwrap_err().contains("/media/ops"));
+    }
+
     /// A worktree another project starts making while a preflight runs is a change to what it
     /// judged, so the preflight runs again rather than start on its answer.
     #[test]

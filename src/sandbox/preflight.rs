@@ -115,6 +115,9 @@ pub struct MachineLook {
     pub claude_json: Vec<Result<Option<String>, String>>,
     /// The git author the user set, name and email, each empty when it isn't set (`author`).
     pub author: (String, String),
+    /// Every project's git folders, by the project's name (`git_folders`); Err when one can't be
+    /// found.
+    pub gits: Result<Vec<(String, PathBuf)>, String>,
     pub seen: Seen,
 }
 
@@ -403,7 +406,9 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
         .collect();
     let readable: Vec<PathBuf> =
         s.readable.iter().filter_map(|t| super::readable(t, &s.home, &s.repo).ok()).collect();
+    let gits = git_folders(s);
     let mut paths: Vec<PathBuf> = env::named(&s.env);
+    paths.extend(gits.iter().flatten().map(|(_, g)| g.clone()));
     paths.extend(HOMES.iter().filter_map(|n| var(&s.env, n)).map(PathBuf::from));
     paths.extend(settings::named(&files));
     paths.extend(readable);
@@ -432,8 +437,34 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
         managed_mcp,
         claude_json,
         author,
+        gits,
         seen: Seen::look(paths.iter().map(PathBuf::as_path)),
     }
+}
+
+/// Every project's git folders, its own (named "") and the others', by the project's name
+/// (`git::project_git_folders`). A `.git` file can put them anywhere: a linked worktree's common
+/// folder under `/opt`, say, which a default toolchain folder would show with the project's
+/// objects, refs and config. Err when one can't be found, as it could be anywhere; a folder seen to
+/// hold no git (an agent's folder-only project) has none.
+fn git_folders(s: &Snapshot) -> Result<Vec<(String, PathBuf)>, String> {
+    let own = (String::new(), s.repo.clone());
+    let mut out = Vec::new();
+    for (name, repo) in std::iter::once(&own).chain(&s.projects) {
+        match crate::git::project_git_folders(repo) {
+            // The common folder first, the repository itself, which a refusal names as it's met.
+            Ok(gits) => out.extend(gits.into_iter().rev().map(|g| (name.clone(), g))),
+            Err(_) if crate::git::plain_folder(repo) => {}
+            Err(e) => {
+                return Err(format!(
+                    "couldn't find the git folders of the project at {}, which a sandboxed \
+                     session mustn't read: {e}; mount its drive, or remove the project",
+                    crate::untrusted::path(repo)
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The CLI `program` names (`Cli::program`): a full path as it is, a bare name found on `path`,
@@ -688,12 +719,14 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         }
     }
     // 6. "Also readable", judged in full.
+    let gits = look.gits.clone()?;
     let own = [&s.own[..], &readable::shared_temps(&s.env, uid())[..]].concat();
     let kept = readable::Kept {
         home: &s.home,
         own: &own,
         repos: &[&[s.repo.clone()][..], &s.others[..], &s.clones[..]].concat(),
         projects: &s.projects,
+        gits: &gits,
         drives: &drives,
         sockets: &readable::socket_places(&s.env, uid()),
     };

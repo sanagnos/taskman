@@ -60,6 +60,7 @@ pub(crate) fn machine_look() -> MachineLook {
         managed_mcp: Vec::new(),
         claude_json: vec![Ok(None)],
         author: ("Eng".into(), "eng@example.com".into()),
+        gits: Ok(Vec::new()),
         seen: Seen::from([
             there("/usr/bin"),
             there("/work/acme"),
@@ -785,4 +786,41 @@ fn the_clis_version_is_asked_with_little_of_the_environment() {
             .map(|(k, v)| (k.into(), v.into()))
             .to_vec();
     assert_eq!(got, want);
+}
+
+/// Every project's git folders are found on the worker, as a linked worktree's `.git` file says:
+/// its own folder in the common repository and that repository, wherever they are. A folder-only
+/// project has none, and one whose git folders can't be found refuses, as they could be anywhere.
+#[test]
+fn every_projects_git_folders_are_found_wherever_they_are() {
+    let dir = crate::store::scratch::dir().join("split-layout");
+    let (bare, linked, plain) =
+        (dir.join("repos/ops.git"), dir.join("work/ops"), dir.join("notes"));
+    std::fs::create_dir_all(&plain).unwrap();
+    let git = |args: &[&str]| {
+        let ok = crate::clone::tests::isolated_git().args(args).output().unwrap();
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    };
+    git(&["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+    let at = bare.to_str().unwrap();
+    let tip = crate::clone::tests::isolated_git()
+        .args(["-C", at, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree"])
+        .args(["-m", "a", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"])
+        .output()
+        .unwrap();
+    let tip = String::from_utf8(tip.stdout).unwrap();
+    git(&["-C", at, "update-ref", "refs/heads/main", tip.trim()]);
+    git(&["-C", at, "worktree", "add", "-q", linked.to_str().unwrap(), "main"]);
+    let mut s = snapshot();
+    s.repo = plain.clone();
+    s.projects = vec![("ops".into(), linked.clone())];
+    let found = git_folders(&s).unwrap();
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap();
+    let names: Vec<(String, PathBuf)> = found.iter().map(|(n, g)| (n.clone(), real(g))).collect();
+    assert!(names.contains(&("ops".into(), real(&bare))), "{found:?}");
+    assert!(names.contains(&("ops".into(), real(&bare.join("worktrees/ops")))), "{found:?}");
+    assert_eq!(found.len(), 2, "a folder-only project has none: {found:?}");
+    s.projects.push(("gone".into(), dir.join("gone")));
+    let why = git_folders(&s).unwrap_err();
+    assert!(why.contains("couldn't find the git folders") && why.contains("gone"), "{why}");
 }
