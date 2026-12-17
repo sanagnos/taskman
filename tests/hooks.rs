@@ -385,11 +385,13 @@ fn a_turns_end_records_the_tasks_its_cli_still_runs() {
 
 /// How a test starts the hook: for which CLI, by its label as `--cli` gives it (none, as for a
 /// session a much older taskman started), and how long its process waits once forked, before
-/// taskman runs in it: a slow start, which the system has recorded by then.
+/// taskman runs in it: a slow start, which the system has recorded by then; and taskman's command
+/// line, `hook done` when `words` is empty.
 #[derive(Default, Clone, Copy)]
-struct Hook {
+struct Hook<'a> {
     cli: Option<&'static str>,
     slow_start: Duration,
+    words: &'a [&'a str],
 }
 
 /// The real command with its real limits, started as `hook` says and given a Stop in the session
@@ -416,7 +418,10 @@ fn start_stop(
     std::fs::write(status.with_extension("turn.jsonl"), begun).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let mut cmd = taskman(dir);
-    cmd.args(["hook", "done"])
+    let words = if hook.words.is_empty() { &["hook", "done"][..] } else { hook.words };
+    // In the scratch folder, where a relative state folder would lead.
+    cmd.args(words)
+        .current_dir(dir)
         .env("TASKMAN_STATUS_FILE", &status)
         .env("TASKMAN_CWD", repo)
         .env("PATH", path)
@@ -438,7 +443,8 @@ fn start_stop(
     let spawned = Instant::now();
     let mut child = cmd.spawn().unwrap();
     let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"Done."}"#;
-    child.stdin.take().unwrap().write_all(stop.as_bytes()).unwrap();
+    // A hook that refuses before reading its input has closed the pipe by now.
+    let _ = child.stdin.take().unwrap().write_all(stop.as_bytes());
     (child, status, spawned)
 }
 
@@ -463,6 +469,64 @@ fn stop_with_git(dir: &Path, repo: &Path, head: &str, git: &str, hook: Hook) -> 
     assert!(child.wait().unwrap().success());
     let took = Took { all: spawned.elapsed(), spawning };
     (std::fs::read_to_string(status.with_extension("events.jsonl")).unwrap(), took)
+}
+
+/// A sandbox-off session's hook reads nothing of the sandbox's: with a tickets.json it can't read,
+/// its git still runs, as it did before there were sandboxed sessions. A sandboxed session's hook,
+/// which runs in its jail, writes only its outbox, as words and numbers: it runs no git, reads no
+/// state folder and writes nothing beside the status file the environment names.
+#[test]
+fn a_sandboxed_hook_writes_only_its_outbox() {
+    let dir = scratch_dir("hook-guard");
+    let state = dir.join("state/taskman");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("tickets.json"), "not json").unwrap();
+    let ran = dir.join("git.ran");
+    let git = format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", ran.display());
+    let outbox = dir.join("clones/0123456789abcdef/outbox");
+    std::fs::create_dir_all(&outbox).unwrap();
+    let here = dir.to_str().unwrap();
+    let run = |words: &[&str]| {
+        let _ = std::fs::remove_file(&ran);
+        let hook = Hook { words, ..Hook::default() };
+        let (mut child, status, _) = start_stop(&dir, &dir, "abc", &git, hook);
+        let code = child.wait().unwrap().code();
+        (ran.exists(), code, status)
+    };
+    let (ran_git, code, status) = run(&["hook", "done"]);
+    assert!(ran_git && code == Some(0), "a sandbox-off hook's git didn't run");
+    // What the sandbox-off hook left beside the environment's status file, which a sandboxed
+    // hook mustn't change: it couldn't write that folder in its jail.
+    let beside = || -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(status.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap())
+            })
+            .filter(|(name, _)| !name.ends_with(".turn.jsonl"))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = beside();
+    let folder = outbox.to_str().unwrap();
+    let told = ["--cwd", here, "--repo", here, "--launch", "41-7", "--cli", "Claude"];
+    let words: Vec<&str> = ["sandbox-hook", folder, "done"].into_iter().chain(told).collect();
+    let (ran_git, code, _) = run(&words);
+    assert!(!ran_git && code == Some(0), "{ran_git} {code:?}");
+    let read = |name: &str| std::fs::read_to_string(outbox.join(name)).unwrap_or_default();
+    assert_eq!((read("state").as_str(), read("stop").as_str()), ("done", "1"));
+    let (_, _, _) = run(&words);
+    assert_eq!(read("stop"), "2", "each turn's end counts one more");
+    assert!(beside() == before, "written beside the environment's status file");
+    assert!(!state.join("status").exists(), "written in the state folder");
+    // An outbox that isn't a full path, or none at all, fails the hook as a plain error, and
+    // runs no git.
+    for folder in ["clones/0123456789abcdef/outbox", ""] {
+        let (ran_git, code, _) = run(&["sandbox-hook", folder, "done"]);
+        assert!(!ran_git && code == Some(1), "{folder:?}: {ran_git} {code:?}");
+    }
 }
 
 /// A hook the CLI ends with SIGTERM, as Claude Code does one past its limit, stops the git it was
@@ -535,7 +599,8 @@ fn a_hung_git_that_ignores_being_stopped_still_leaves_the_turns_line() {
 #[test]
 fn a_hook_slow_to_start_still_leaves_the_turns_line() {
     let dir = scratch_dir("hook-slow-start");
-    let slow = Hook { cli: Some("Codex"), slow_start: Duration::from_millis(1200) };
+    let slow =
+        Hook { cli: Some("Codex"), slow_start: Duration::from_millis(1200), ..Hook::default() };
     let (log, took) = stop_with_git(&dir, &dir, "abc", STUBBORN_GIT, slow);
     assert!(log.contains(r#""message":"Done.""#), "{log}");
     assert!(took.all < HOOK_LIMIT, "{took:?}");

@@ -15,6 +15,8 @@ mod app;
 mod backend;
 mod background;
 mod cli;
+#[cfg_attr(not(test), expect(dead_code, reason = "the clone worker in the next part uses it"))]
+mod clone;
 mod close;
 mod coding_cli;
 mod events;
@@ -24,6 +26,13 @@ mod git;
 mod github;
 mod github_issues;
 mod hook;
+// Linux only: bubblewrap is.
+#[cfg(target_os = "linux")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "sandboxed sessions' launch, in a later commit, uses the rest")
+)]
+mod jail;
 mod jira;
 mod keychain;
 mod keys;
@@ -34,12 +43,22 @@ mod local;
 mod markdown;
 mod net;
 mod notify;
+mod outbox;
 mod proc;
 mod process;
 mod proctree;
 #[cfg(test)]
 mod replay;
 mod resume;
+// Linux only, as the jail that uses it is. Elsewhere, only what code built everywhere names: a
+// policy that can't be made, so a sandboxed launch can't be either.
+#[cfg(target_os = "linux")]
+mod sandbox;
+#[cfg(not(target_os = "linux"))]
+mod sandbox {
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Policy {}
+}
 mod selection;
 mod service;
 mod session;
@@ -376,6 +395,13 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn taskman() -> anyhow::Result<()> {
+    // A sandboxed session's start (`sandbox::cage::exec`): first, as it reads nothing but its
+    // arguments, which are paths and so may not be UTF-8.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "sandbox-exec") {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        std::process::exit(sandbox::cage::exec(&args));
+    }
     let Some(args) =
         std::env::args_os().map(|a| a.into_string().ok()).collect::<Option<Vec<String>>>()
     else {
@@ -386,7 +412,7 @@ fn taskman() -> anyhow::Result<()> {
         inherit_full_paths();
     }
     // Hints in every command name the prefix; a hook and a status line print none and run often.
-    if args.get(1).is_none_or(|a| a != "hook" && a != "statusline")
+    if args.get(1).is_none_or(|a| !["hook", "sandbox-hook", "statusline"].contains(&a.as_str()))
         && let Ok(config) = store::load_config()
     {
         keys::set_prefix(config.prefix);
@@ -414,12 +440,32 @@ fn taskman() -> anyhow::Result<()> {
     }
     match args.get(1).map(String::as_str) {
         Some("hook") => {
+            // A sandbox-off session's: it reads nothing of the sandbox's.
+            clone::guard_off();
             // A CLI that ends a hook with a signal it can catch (Claude Code sends SIGTERM, then
             // SIGKILL; Codex only SIGKILL) has it stop its git first, which is in a session of its
             // own and might otherwise run on, if the CLI's own cleanup misses it.
             proc::stop_on_signals();
             let state = args.get(2).map(String::as_str).unwrap_or("idle");
-            hook::run(state, args.get(3..).unwrap_or(&[]));
+            hook::run(state, args.get(3..).unwrap_or(&[]), None);
+            return Ok(());
+        }
+        // A sandboxed session's hook, `sandbox-hook OUTBOX STATE ...`, run in its jail: it writes
+        // only its outbox (`hook::run`). A command an older taskman doesn't know, so after a
+        // downgrade a sandboxed session still running fails its hooks (exit 2, which the command
+        // turns into 1: `hook::sandboxed_settings_json`).
+        Some("sandbox-hook") => {
+            // First, out of the clone the CLI starts it in, whose files the session writes.
+            let outbox = std::path::Path::new(args.get(2).map_or("", String::as_str));
+            if !outbox.is_absolute() || std::env::set_current_dir(outbox).is_err() {
+                eprintln!("taskman: a sandboxed session's hook can't go to its outbox");
+                std::process::exit(1);
+            }
+            // It runs no git.
+            clone::guard_refusing();
+            proc::stop_on_signals();
+            let word = args.get(3).map(String::as_str).unwrap_or("idle");
+            hook::run(word, args.get(4..).unwrap_or(&[]), Some(outbox));
             return Ok(());
         }
         // Run by Claude Code as a session's status line (`hook::settings_json`). No signal

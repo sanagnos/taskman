@@ -25,6 +25,8 @@ expression: screen
 " │  Open                                                                      │ "
 " │    ctrl+a o / p      ticket / PR in your browser                           │ "
 " │    ctrl+a l          links (ticket, PR, session) to open or copy           │ "
+" │    ctrl+a F          folders of kept clones: closed sandboxed tickets'     │ "
+" │                      copies                                                │ "
 " │  Session                                                                   │ "
 " │    ctrl+a R          restart the session                                   │ "
 " │    ctrl+a t          to a terminal: continue the session in another        │ "

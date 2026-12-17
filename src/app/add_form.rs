@@ -459,6 +459,13 @@ impl App {
             return;
         };
         let proj = &self.projects[p];
+        // Its own clone, made for it: there's nothing to choose (`add_ticket`).
+        if proj.sandboxed {
+            let f = &mut form.fields[i];
+            (f.choices, f.value) = (vec![CREATE.into()], CREATE.into());
+            f.hint = "sandboxed: it works in a clone of its own, made for it".into();
+            return;
+        }
         if self.gh(&proj.repo) == github::Gh::NotGit {
             let f = &mut form.fields[i];
             (f.choices, f.value) = (vec![NO_WORKTREE.into()], NO_WORKTREE.into());

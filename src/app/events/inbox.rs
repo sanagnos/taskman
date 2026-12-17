@@ -715,3 +715,61 @@ fn a_ticket_added_again_has_no_title_of_its_own() {
     app.take_inbox();
     assert_eq!(app.tickets[index(&app, "ENG-52")].t.label, None);
 }
+
+// ---- sandboxed tickets ------------------------------------------------------------------------
+
+/// A sandboxed project's ticket is added with a clone, and closed keeping it: the replies say so,
+/// not what they'd say of a worktree.
+#[cfg(target_os = "linux")]
+#[test]
+fn replies_name_a_sandboxed_tickets_clone() {
+    let mut app = acme_app();
+    app.projects[0].sandboxed = true;
+    request(
+        "0030",
+        &serde_json::json!({
+            "repo": "/src/acme", "reply_by": crate::util::now() + 60,
+            "items": [{ "kind": "ticket", "key": "ENG-90" }],
+        }),
+    );
+    app.take_inbox();
+    let lines = reply("0030");
+    assert_eq!(lines[0].text, "Added ENG-90 to acme; making its sandboxed clone /src/acme-ENG-90");
+    for (stage, id, said) in [
+        (
+            crate::clone::Stage::Ready,
+            "0031",
+            "Closed ENG-52. Its sandboxed clone at /src/acme-ENG-52 is kept; its work is being \
+             fetched to its branch, and taskman shows the user how that went",
+        ),
+        (
+            crate::clone::Stage::Cloning,
+            "0032",
+            "Closed ENG-53. Its sandboxed clone at /src/acme-ENG-53 wasn't ready, so it held no \
+             work: what was made of it is taken away",
+        ),
+    ] {
+        let key = if id == "0031" { "ENG-52" } else { "ENG-53" };
+        let i = index(&app, key);
+        let mut r = crate::clone::tests::record(stage);
+        (r.owner.repo, r.owner.key) = (app.tickets[i].t.repo.clone(), key.into());
+        r.id = format!("id-{key}");
+        r.path = format!("/src/acme-{key}").into();
+        app.tickets[i].t.clone_id = Some(r.id.clone());
+        (app.tickets[i].t.cwd, app.tickets[i].t.created_worktree) = (r.path.clone(), false);
+        app.clones.push(r);
+        request(
+            id,
+            &serde_json::json!({
+                "repo": "/src/acme", "reply_by": crate::util::now() + 60,
+                "items": [{ "kind": "ticket", "key": key }], "close": {},
+            }),
+        );
+        app.take_inbox();
+        // No PR to look up first: a clone isn't a worktree of taskman's to remove.
+        assert_eq!(app.closing.len(), 1);
+        app.close_next();
+        assert!(!app.tickets.iter().any(|tv| tv.t.key == key));
+        assert_eq!(reply(id), [add::Line::ok(said)]);
+    }
+}

@@ -47,6 +47,12 @@ pub(crate) fn offline(saved: Saved) -> App {
     app.detach_key = Arc::new(|_| {});
     app.notifier = Arc::new(|_, _| false);
     // As a CLI would answer that can fork, with no version known.
+    // As though the machine had no sandbox: a test of a sandboxed start sets its own answer.
+    #[cfg(target_os = "linux")]
+    {
+        app.preflight = Arc::new(|_| Err("no sandbox in tests".into()));
+        app.at_launch = Arc::new(|_, _| Err("no sandbox in tests".into()));
+    }
     app.probe_fork =
         Arc::new(|_| Ok(crate::coding_cli::ForkProbe { version: None, snapshot_off: true }));
     // As if the keychain check had found none; a test of the wait before it sets this back.

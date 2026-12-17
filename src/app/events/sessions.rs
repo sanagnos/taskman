@@ -678,6 +678,50 @@ fn enter_stops_the_background_copy_and_resumes() {
     assert_eq!(tv.status.state, AgentState::NotStarted);
 }
 
+/// A sandboxed session's screen is the session's to write, and names no job of the host's: the
+/// notice isn't taken from it, and Enter never asks the host's CLI to stop a job, even with one
+/// offered. An ordinary session's is, as above.
+#[test]
+fn a_sandboxed_session_is_never_offered_a_background_stop() {
+    for sandboxed in [false, true] {
+        let (mut app, _) = at_eng_52();
+        let stopped = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = stopped.clone();
+        app.stop_background = std::sync::Arc::new(move |id| {
+            log.lock().unwrap().push(id.to_string());
+            Ok(())
+        });
+        if sandboxed {
+            let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+            r.owner.repo = app.tickets[app.sel].t.repo.clone();
+            app.tickets[app.sel].t.clone_id = Some(r.id.clone());
+            app.clones.push(r);
+        }
+        let i = ended_with(&mut app, BACKGROUND);
+        assert_eq!(app.tickets[i].background.is_some(), !sandboxed, "sandboxed: {sandboxed}");
+        // Offered all the same, as by an older taskman: still never sent.
+        app.tickets[i].background.get_or_insert(crate::app::ticket::Blocked {
+            id: "a1b2c3d4".into(),
+            message: String::new(),
+            stopping: false,
+            error: None,
+        });
+        // Asking sets `stopping` before the thread starts: seen at once, with no thread to wait
+        // for.
+        let stopping = |app: &App| app.tickets[i].background.as_ref().is_some_and(|b| b.stopping);
+        app.stop_background_copy();
+        assert_eq!(stopping(&app), !sandboxed, "sandboxed: {sandboxed}");
+        if sandboxed {
+            app.on_key(key(KeyCode::Enter));
+            assert!(!stopping(&app));
+        } else {
+            settle(&mut app);
+        }
+        let want: &[&str] = if sandboxed { &[] } else { &["a1b2c3d4"] };
+        assert_eq!(*stopped.lock().unwrap(), want, "sandboxed: {sandboxed}");
+    }
+}
+
 #[test]
 fn a_failed_stop_says_so_and_gives_the_command() {
     let (mut app, _) = at_eng_52();
@@ -1107,4 +1151,30 @@ fn a_gh_answer_no_start_took_goes() {
     app.tickets[i].status.state = AgentState::Exited;
     app.ensure_selected_session();
     assert!(app.tickets[i].gh_read.is_none(), "kept for a later start");
+}
+
+/// Off Linux, a sandboxed project's ticket never starts, and no clone or worktree is made for it:
+/// each says sandboxed sessions are Linux only.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_sandboxed_project_starts_nothing_off_linux() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    let i = index(&app, "ENG-52");
+    let p = app.project_of(&app.tickets[i].t).unwrap();
+    app.projects[p].sandboxed = true;
+    // Never started, in a folder that's there: what's left to stop its start is the sandbox.
+    let folder = crate::store::scratch::dir().join("ENG-52");
+    std::fs::create_dir_all(&folder).unwrap();
+    let tv = &mut app.tickets[i];
+    (tv.t.cwd, tv.status.state, tv.end) = (folder, AgentState::NotStarted, None);
+    app.select(i);
+    app.ensure_selected_session();
+    let said = "Sandboxed sessions are Linux only for now: turn Sandbox off for this project";
+    let end = &app.tickets[i].end;
+    assert!(matches!(end, Some(crate::session::End::StartFailed(w)) if w == said), "{end:?}");
+    assert!(app.tickets[i].session.is_none() && app.spawned.is_empty());
+    app.create_worktree(p, i);
+    let pending = app.tickets[i].t.pending_worktree.as_ref().and_then(|w| w.error.as_deref());
+    assert_eq!(pending, Some(&*said.replacen('S', "s", 1)));
 }

@@ -499,6 +499,10 @@ pub(crate) mod tests {
             closed_agents: vec![],
             worktrees: Default::default(),
             github_account: None,
+            sandboxed: false,
+            sandbox_readable: Vec::new(),
+            sandbox_hosts: Vec::new(),
+            sandbox_links: Vec::new(),
             extra: Default::default(),
         }
     }
@@ -520,6 +524,7 @@ pub(crate) mod tests {
             base: None,
             pending_worktree: None,
             fork: None,
+            clone_id: None,
             prompt_snapshot_off: false,
             extra: Default::default(),
         }

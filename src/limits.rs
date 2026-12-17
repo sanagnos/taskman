@@ -38,7 +38,7 @@ const SLACK: i64 = 3600;
 
 /// How far after now a reading's time can be before it's taken as from a clock that has since
 /// been put back. Every reading on one machine is dated by the same clock, so a few seconds.
-const FUTURE: i64 = 5;
+pub(crate) const FUTURE: i64 = 5;
 
 /// How long a reading of the week with no reset time counts toward the limit the user set
 /// (`Facts::week_held`). The footer goes on showing it for as long as the week it could be of,
@@ -70,7 +70,7 @@ pub struct Window {
 impl Window {
     /// Whether it can be a limit as read at `at`: a length, a percent, and a reset no further
     /// out than the window's length allows.
-    fn plausible(&self, at: i64) -> bool {
+    pub(crate) fn plausible(&self, at: i64) -> bool {
         let reach = at.saturating_add(self.secs()).saturating_add(SLACK);
         self.minutes > 0
             && (0.0..=MOST_USED).contains(&self.used)
@@ -460,7 +460,7 @@ impl Slot {
 /// resets are rarely within `PERIOD`, so the account whose window resets later shows, whatever
 /// its percent, and the other is hidden. A percent a provider lowers within a period (a limit
 /// raised mid-week) shows higher until the reset.
-#[derive(Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct Facts(std::collections::BTreeMap<(String, i64), Slot>);
 
 impl Facts {

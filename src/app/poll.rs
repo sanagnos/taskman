@@ -474,6 +474,7 @@ impl App {
         // once-a-second frame, which comes with the status poll after it: up to 1.3 s late.
         let now = crate::util::now();
         let limits_before = self.usage_line(now, usize::MAX);
+        let mut turn_ends = Vec::new();
         // The session the user is looking at, whose news they see as it comes.
         let watched = self.in_view();
         for (i, tv) in self.tickets.iter_mut().enumerate() {
@@ -485,6 +486,9 @@ impl App {
             } else if tv.hold.is_some() {
                 // Handed off with its CLI still stopping: the claim goes once the CLI is gone.
                 tv.release_handed_off();
+            } else if tv.preflighting() {
+                // Its sandboxed start's preflight holds the claim: its own, not another
+                // terminal's, which the owner file can't tell apart.
             } else {
                 // Whether another terminal runs it, or ran it and ended (see `resume`).
                 let away = match resume::peek(&resume::owner_file(&tv.t.repo, &tv.t.key)) {
@@ -508,10 +512,37 @@ impl App {
                 }
             }
             let path = store::status_file(&tv.t.repo, &tv.t.key);
-            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            // A sandboxed session's hooks write its outbox, in its jail, never the status file.
+            let outbox = match tv.t.clone_id.as_deref() {
+                Some(id) if crate::clone::is_id(id) => {
+                    Some(crate::clone::outbox(&store::state_dir(), id))
+                }
+                // Only an id taskman makes names a folder: a held record's other one, nothing.
+                Some(_) => continue,
+                None => None,
+            };
+            let mtime = match &outbox {
+                Some(outbox) => outbox_stamp(outbox),
+                None => std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+            };
             if mtime.is_some() && mtime != tv.status.mtime {
                 tv.status.mtime = mtime;
-                let record = status_file::read(&path);
+                let record = match &outbox {
+                    Some(outbox) => {
+                        let said = crate::outbox::read(outbox);
+                        // A turn's end: any change of the counter, never compared by size.
+                        if said.stop != tv.outbox_stop {
+                            if tv.outbox_stop.is_some() || said.stop.is_some() {
+                                turn_ends.push(i);
+                            }
+                            tv.outbox_stop = said.stop;
+                        }
+                        let id = tv.t.clone_id.as_deref().unwrap_or_default();
+                        let projects = crate::clone::transcripts(&store::state_dir(), id);
+                        outbox_record(&said, tv.launch.as_deref(), &projects)
+                    }
+                    None => status_file::read(&path),
+                };
                 // A hook of an earlier start can write late (see `takes`): not this session's.
                 if let Some(mut rec) = record.filter(|rec| tv.takes(rec)) {
                     tv.status.hook_fired();
@@ -548,8 +579,29 @@ impl App {
             // limits until the next poll, which reads as a login that has none
             // (`App::limit_unit`).
             let spend_file = spend::file(&path);
+            // A sandboxed session's status line notes them in its outbox, as numbers: kept in a
+            // ledger of the ticket's own, as the status line keeps its file. Shown only, never
+            // merged: the session writes them, so they count towards no cap and say nothing of
+            // the login's unit (`App::sandboxed_spent`).
+            if let Some(outbox) = &outbox {
+                let stamp = outbox_numbers_stamp(outbox);
+                if stamp != tv.spend_stamp {
+                    tv.spend_stamp = stamp;
+                    if let Some(launch) = &tv.launch {
+                        for (conversation, cost) in crate::outbox::costs(outbox) {
+                            tv.outbox_spend.note(&spend::key(launch, &conversation), now, cost);
+                        }
+                    }
+                    // Its limits too: they hold no session at a limit (`App::usage_line`).
+                    if let (Some(id), Some(reading)) =
+                        (&tv.t.clone_id, crate::outbox::limits(outbox, now))
+                    {
+                        self.sandboxed_limits.insert(id.clone(), reading);
+                    }
+                }
+            }
             let stamp = std::fs::metadata(&spend_file).and_then(|m| m.modified()).ok();
-            if stamp != tv.spend_stamp {
+            if outbox.is_none() && stamp != tv.spend_stamp {
                 tv.spend_stamp = stamp;
                 if let Some(record) = spend::read(&spend_file) {
                     self.cost_seen |= record.rose();
@@ -562,7 +614,7 @@ impl App {
             // its session.
             let limits_file = limits::file(&path);
             let stamp = std::fs::metadata(&limits_file).and_then(|m| m.modified()).ok();
-            if stamp != tv.limits_stamp {
+            if outbox.is_none() && stamp != tv.limits_stamp {
                 tv.limits_stamp = stamp;
                 if let Some(reading) = limits::read(&limits_file) {
                     self.limits.fold(&reading, now);
@@ -599,6 +651,11 @@ impl App {
                 if state == AgentState::Needs {
                     waiting.push(i);
                 }
+                // Stopped with no hook (gone quiet, interrupted): a turn's end too, whose work
+                // a sandboxed session's hooks can't bring in from its jail.
+                if state == AgentState::Done && tv.t.clone_id.is_some() {
+                    turn_ends.push(i);
+                }
                 self.dirty.store(true, Ordering::Relaxed);
             }
             if tv.session.as_ref().is_some_and(|s| s.exited())
@@ -618,8 +675,10 @@ impl App {
                 }
                 tv.hold = None;
                 // Not from the state change: a hook may have marked it ended already. Once per
-                // ending: the screen only changes with a new session.
-                if tv.background.is_none() && !tv.screen_read {
+                // ending: the screen only changes with a new session. Never a sandboxed one's:
+                // its screen is the session's to write, and the job it names would be stopped by
+                // the host's CLI, which runs none of the session's.
+                if tv.background.is_none() && !tv.screen_read && tv.t.clone_id.is_none() {
                     tv.screen_read = true;
                     tv.background = tv
                         .session
@@ -637,6 +696,31 @@ impl App {
                 }
             }
         }
+        // A sandboxed session's turns brought in from its clone, as its hooks can't from its jail:
+        // each a generation more wanted. Then, for each, what its imports came to (a toast when
+        // that's new, the pane's header while it holds), read when its files change, and an
+        // import started for what's wanted and not yet brought.
+        #[cfg(target_os = "linux")]
+        {
+            for i in turn_ends {
+                self.want_import(i, false);
+            }
+            for i in 0..self.tickets.len() {
+                if self.tickets[i].t.clone_id.is_none() {
+                    continue;
+                }
+                if let Some(note) = self.read_imports(i) {
+                    self.warn(note);
+                }
+                self.import_wanted(i);
+            }
+            // A closed ticket's clone, once its session's CLI is gone or its last try's wait is
+            // up.
+            self.advance_closes();
+        }
+        // No ticket has a clone where sessions aren't sandboxed.
+        #[cfg(not(target_os = "linux"))]
+        drop(turn_ends);
         for i in handed_off {
             self.handed_off(i);
         }
@@ -746,6 +830,39 @@ impl App {
     }
 }
 
+/// When a sandboxed session's outbox last changed, as far as its status goes: the latest of the
+/// folder's, its state's and its Stop counter's times.
+fn outbox_stamp(outbox: &std::path::Path) -> Option<std::time::SystemTime> {
+    let at = |p: &std::path::Path| std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
+    // The folder's too, which a counter taken away moves.
+    at(outbox).max(at(&outbox.join("state"))).max(at(&outbox.join("stop")))
+}
+
+/// When anything in a sandboxed session's outbox last changed: the folder's own time, which each
+/// write's rename moves, so a cost or limit noted shows without listing the folder.
+fn outbox_numbers_stamp(outbox: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::symlink_metadata(outbox).and_then(|m| m.modified()).ok()
+}
+
+/// The status record a sandboxed session's outbox stands for (`outbox::read`): its state, the
+/// tasks still running, its conversation from its transcripts' names (`projects`), and the start
+/// that's running, as nothing of an earlier one writes there once it's gone (`outbox`). None
+/// without a state.
+fn outbox_record(
+    said: &crate::outbox::Said,
+    launch: Option<&str>,
+    projects: &std::path::Path,
+) -> Option<status_file::Record> {
+    let state = status_file::HookState::from_word(said.state?);
+    Some(status_file::Record {
+        state,
+        background: said.background.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0),
+        session_id: crate::outbox::latest_conversation(projects),
+        launch: launch.map(String::from),
+        ts: crate::util::now(),
+        ..Default::default()
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;

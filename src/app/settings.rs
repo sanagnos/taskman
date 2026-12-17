@@ -431,6 +431,7 @@ impl App {
         let period = spend::Period::at(now, self.config.cap_day());
         let spent = period.map(|p| dollars_text(self.spend.spent(&p))).unwrap_or_default();
         let corrected = period.is_some_and(|p| self.spend.corrected(&p));
+        let sandboxed = period.map_or(0, |p| self.sandboxed_spent(&p));
         let mut fields = vec![
             Field::choice(
                 "Prefix key",
@@ -521,15 +522,20 @@ impl App {
                             self.config.cap_day().to_string(),
                             "of the month, at local midnight",
                         ));
-                        fields.push(Field::text(
-                            SPENT,
-                            spent.clone(),
-                            if corrected {
-                                "corrected; empty it to undo"
-                            } else {
-                                "taskman's count; set it from /usage"
-                            },
-                        ));
+                        let said = if corrected {
+                            "corrected; empty it to undo"
+                        } else {
+                            "taskman's count; set it from /usage"
+                        };
+                        // Never in the count: a sandboxed session could say any amount.
+                        let hint = match sandboxed {
+                            0 => said.to_string(),
+                            n => format!(
+                                "{said}; sandboxed sessions said {} more, not counted",
+                                dollars_text(n)
+                            ),
+                        };
+                        fields.push(Field::text(SPENT, spent.clone(), hint));
                     }
                 }
             }

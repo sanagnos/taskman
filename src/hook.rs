@@ -68,7 +68,7 @@ impl Guarded {
 /// the system resolves it when that differs: a deny rule matches either the path a tool is given or
 /// the file it resolves to, so a path through a link (macOS's `/var`, a linked home) needs both
 /// forms to cover a tool given the other. A file not made yet resolves through its folder.
-fn forms(p: &Path) -> Vec<PathBuf> {
+pub(crate) fn forms(p: &Path) -> Vec<PathBuf> {
     let Ok(abs) = std::path::absolute(p) else { return vec![] };
     let real = std::fs::canonicalize(&abs).ok().or_else(|| {
         let real = std::fs::canonicalize(abs.parent()?).ok()?;
@@ -88,7 +88,7 @@ fn forms(p: &Path) -> Vec<PathBuf> {
 /// (checked with Claude Code 2.1.330). A path with a control character gets no rule, as one that
 /// isn't UTF-8: gitignore reads a pattern per line, so a line break would leave a second pattern,
 /// relative and matching at any depth.
-fn pattern(p: &Path, folder: bool) -> Option<String> {
+pub(crate) fn pattern(p: &Path, folder: bool) -> Option<String> {
     let s = p.to_str().filter(|s| s.starts_with('/') && !s.chars().any(char::is_control))?;
     let mut glob = String::from("/");
     for c in s.chars() {
@@ -190,23 +190,9 @@ fn status_line(exe: &Path, line: &Line) -> Option<Value> {
 /// status line that reads the account's usage limits (`status_line`).
 pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Line) -> String {
     let told = session.words();
-    let cmd = |state: &str| {
-        json!([{ "matcher": "*", "hooks": [{
-            "type": "command",
-            "command": format!("{} hook {state}{told}", shell_quote(exe)),
-            "timeout": CLAUDE_HOOK_TIMEOUT
-        }]}])
-    };
-    let mut settings = json!({ "env": session.env(), "hooks": {
-        "SessionStart": cmd("idle"),
-        "UserPromptSubmit": cmd("working"),
-        "PreToolUse": cmd("working"),
-        "PostToolUse": cmd("working"),
-        "Notification": cmd("needs"),
-        "PermissionRequest": cmd("needs"),
-        "Stop": cmd("done"),
-        "SessionEnd": cmd("ended"),
-    },
+    let mut settings = json!({ "env": session.env(), "hooks": hooks(|state| {
+        format!("{} hook {state}{told}", shell_quote(exe))
+    }),
     // The briefs point sessions here. status only reads; events only reads a file the TUI writes,
     // and prints nothing but ticket keys, PR numbers and fixed words (`events::Event`); move moves
     // a Local files ticket between columns; add opens tickets, but an agent or a role, which
@@ -231,6 +217,70 @@ pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Li
         settings["statusLine"] = line;
     }
     settings.to_string()
+}
+
+/// Each hook event taskman hears of, with the state its hook writes, running `command(state)`.
+fn hooks(command: impl Fn(&str) -> String) -> Value {
+    let cmd = |state: &str| {
+        json!([{ "matcher": "*", "hooks": [{
+            "type": "command",
+            "command": command(state),
+            "timeout": CLAUDE_HOOK_TIMEOUT
+        }]}])
+    };
+    json!({
+        "SessionStart": cmd("idle"),
+        "UserPromptSubmit": cmd("working"),
+        "PreToolUse": cmd("working"),
+        "PostToolUse": cmd("working"),
+        "Notification": cmd("needs"),
+        "PermissionRequest": cmd("needs"),
+        "Stop": cmd("done"),
+        "SessionEnd": cmd("ended"),
+    })
+}
+
+/// A sandboxed session's `--settings` JSON (`sandbox::launch::apply` adds what holds it in): its
+/// hooks run `taskman sandbox-hook` in its jail, told its outbox `outbox` (the one folder of
+/// taskman's they can write) and the rest on their command line, and no taskman command is
+/// allowed, as none is available to it. Each hook's command ends `|| exit 1`, so a hook that
+/// fails, as with a taskman too old to know `sandbox-hook`, which exits 2, fails as a plain
+/// error: Claude Code reads exit 2 as blocking the tool call, the prompt or the stop. The status
+/// line notes the account's limits and the session's cost in the outbox, and runs no command of
+/// the user's. Err, saying why, when a path can't be written into a command line whole
+/// (`Session::words`) or into the sandbox's settings (`sandbox::launch::apply`): the session
+/// doesn't start with less.
+#[cfg(target_os = "linux")]
+pub fn sandboxed_settings_json(
+    exe: &Path,
+    outbox: &Path,
+    session: &Session,
+    policy: &crate::sandbox::Policy,
+) -> Result<String, String> {
+    let odd = |p: &Path| {
+        format!(
+            "{} isn't text, which its hooks' command line can't hold: rename or move it",
+            crate::untrusted::path(p)
+        )
+    };
+    let told = session.words();
+    if told.is_empty() {
+        return Err("a folder its hooks are told of isn't text, which their command line can't \
+                    hold: rename or move it"
+            .into());
+    }
+    let outbox_word = quote(outbox.to_str().ok_or_else(|| odd(outbox))?);
+    let program = quote(exe.to_str().ok_or_else(|| odd(exe))?);
+    let line = Line::sandboxed(outbox, session.launch).command(exe).ok_or_else(|| odd(exe))?;
+    let hooks =
+        hooks(|word| format!("{program} sandbox-hook {outbox_word} {word}{told} || exit 1"));
+    let every = statusline::EVERY_SECS;
+    let mut settings = json!({
+        "hooks": hooks,
+        "statusLine": { "type": "command", "command": line, "refreshInterval": every },
+    });
+    crate::sandbox::launch::apply(&mut settings, policy)?;
+    Ok(settings.to_string())
 }
 
 /// `p` as one shell word: hooks run their command through a shell, and a path can hold a quote.
@@ -370,16 +420,29 @@ impl Told {
     }
 }
 
-/// `taskman hook <state> <args>`, with the CLI's hook input on stdin.
-pub fn run(state_arg: &str, args: &[String]) {
+/// `taskman hook <state> <args>`, with the CLI's hook input on stdin; for a sandboxed session's
+/// (`taskman sandbox-hook`), run in its jail, `sandboxed` is its outbox (`outbox`), the one folder
+/// of taskman's it can write: it keeps its own record there (`OUTBOX_RECORD`) and leaves the TUI
+/// only words and numbers (`outbox::publish`). It runs no git and touches nothing else.
+pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
     let begun = begun();
-    let Some(told) = Told::read(args, std::env::var_os) else { return };
+    // A sandboxed session's goes by its command line alone: the environment and the input are the
+    // CLI's, which the session's own settings can change.
+    let told = match sandboxed {
+        Some(outbox) => {
+            let mut args = args.to_vec();
+            args.extend(["--status".into(), outbox.join(OUTBOX_RECORD).display().to_string()]);
+            Told::parse(&args)
+        }
+        None => Told::read(args, std::env::var_os),
+    };
+    let Some(told) = told else { return };
     let mut input = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
     let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
 
     let path = told.status.as_path();
-    if v["hook_event_name"] == "PostToolUse" {
+    if v["hook_event_name"] == "PostToolUse" && sandboxed.is_none() {
         // Tell the TUI to refresh a panel right away when Claude may have changed what it shows.
         let tool = v["tool_name"].as_str().unwrap_or("");
         let command = v["tool_input"]["command"].as_str().unwrap_or("");
@@ -411,6 +474,10 @@ pub fn run(state_arg: &str, args: &[String]) {
     out.launch = told.launch.clone().filter(|l| !l.is_empty());
     out.background = background(cli, &v, out.launch.as_deref(), &prev);
     let _ = status_file::write(path, &out);
+    if let Some(outbox) = sandboxed {
+        let _ = crate::outbox::publish(outbox, &out, v["hook_event_name"] == "Stop");
+        return;
+    }
     // Before the turn's log, whose git calls can use up what time the CLI gives a hook.
     save_limits(path, cli, &v);
     // After the status record, so the git calls a turn's end makes never hold up "done": nothing
@@ -435,6 +502,10 @@ fn begun() -> Instant {
         .and_then(|age| now.checked_sub(age))
         .unwrap_or(now)
 }
+
+/// The record a sandboxed session's hook keeps for itself in its outbox, as a status file: what
+/// the next hook reads to tell its state (`entry_for`). The TUI never reads it.
+pub const OUTBOX_RECORD: &str = "hook.json";
 
 /// How many tasks the CLI still runs in the background, for a hook's record
 /// (`Record::background`). Only a turn's end says: what its Stop hook's input lists
@@ -1021,6 +1092,78 @@ mod tests {
             launch: "41-7",
             cli,
         }
+    }
+
+    /// A sandboxed session's hooks are told its outbox, through the shell as it was, and the
+    /// status line its outbox and start; nothing of the state folder, its clone's record or
+    /// taskman's programs, which it has no use for in its jail.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_hook_is_told_its_outbox() {
+        let dir = crate::store::scratch::dir().join("told o'outbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("taskman");
+        std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let policy = crate::sandbox::launch::tests::policy();
+        let session = eng_52(Cli::Claude);
+        let json = sandboxed_settings_json(&exe, &dir, &session, &policy);
+        let v: Value = serde_json::from_str(&json.unwrap()).unwrap();
+        let run = |command: &str| -> Vec<String> {
+            let out = std::process::Command::new("/bin/sh").args(["-c", command]).output();
+            let out = String::from_utf8(out.unwrap().stdout).unwrap();
+            out.split_terminator('\0').map(String::from).collect()
+        };
+        let args = run(v["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap());
+        assert_eq!(
+            args[..3],
+            ["sandbox-hook".to_string(), dir.display().to_string(), "done".into()]
+        );
+        for word in ["--record", "--git", "--bwrap"] {
+            assert!(!args.iter().any(|a| a == word), "{args:?}");
+        }
+        let told = Told::parse(&args[3..]).unwrap();
+        assert_eq!((told.status, told.launch.as_deref()), (session.status.into(), Some("41-7")));
+        let line = run(v["statusLine"]["command"].as_str().unwrap());
+        assert_eq!(
+            line,
+            ["statusline", "--outbox", &dir.display().to_string(), "--launch", "41-7"]
+        );
+    }
+
+    /// A sandboxed session's hook that fails fails as a plain error, never as exit 2, which
+    /// Claude Code reads as blocking: a taskman too old to know `sandbox-hook` exits 2.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_hook_that_fails_exits_1() {
+        let dir = crate::store::scratch::dir().join("old taskman's $HOME");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("taskman");
+        std::fs::write(&exe, "#!/bin/sh\necho \"unknown command: $1\" >&2\nexit 2\n").unwrap();
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let policy = crate::sandbox::launch::tests::policy();
+        let session = eng_52(Cli::Claude);
+        let json = sandboxed_settings_json(&exe, &dir, &session, &policy);
+        let v: Value = serde_json::from_str(&json.unwrap()).unwrap();
+        for event in ["SessionStart", "PreToolUse", "UserPromptSubmit", "Stop"] {
+            let command = v["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
+            let out = std::process::Command::new("/bin/sh").args(["-c", command]).output();
+            assert_eq!(out.unwrap().status.code(), Some(1), "{event}: {command}");
+        }
+        // Nor does it start without what its command line must say.
+        use std::os::unix::ffi::OsStrExt;
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"/state/\xff"));
+        let unsaid = sandboxed_settings_json(&exe, odd, &session, &policy);
+        assert!(unsaid.unwrap_err().contains("isn't text"), "a state folder that isn't text");
+        let unsaid = sandboxed_settings_json(odd, &dir, &session, &policy);
+        assert!(unsaid.unwrap_err().contains("isn't text"), "a taskman that isn't text");
+        // Nor with a path its sandbox's settings can't name.
+        let mut odd = policy.clone();
+        odd.cage.cfg = "/srv/a*".into();
+        let unsaid = sandboxed_settings_json(&exe, &dir, &session, &odd);
+        assert!(unsaid.unwrap_err().contains("can't hold"));
     }
 
     /// What `eng_52`'s hooks are told after `hook <state>`, but for the CLI.

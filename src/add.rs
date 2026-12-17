@@ -934,6 +934,14 @@ fn fork_source<'a>(input: &str, p: usize, saved: &'a Saved) -> Result<&'a Ticket
                 .ok_or_else(|| format!("{key} isn't open in {}", untrusted::line(&project.name)))?
         }
     };
+    // Its CLI's transcripts are in its clone's own config folder, and the TUI refuses it anyway.
+    if source.clone_id.is_some() {
+        return Err(format!(
+            "{} is sandboxed, and a sandboxed session isn't forked: its fork would run outside the \
+             sandbox",
+            source.display()
+        ));
+    }
     // The hooks write the latest id to the status file a moment before the TUI saves it.
     let latest = crate::status_file::read(&store::status_file(&source.repo, &source.key))
         .and_then(|r| r.session_id);
@@ -1275,6 +1283,11 @@ mod tests {
         assert_eq!(fork_source("planner", 1, &saved).unwrap().key, "acme-api-planner");
         saved.tickets[0].session_id = Some("sid-planner".into());
         assert_eq!(fork_source("52", 0, &saved).unwrap().key, "ENG-52");
+        // A sandboxed ticket's, whose transcripts aren't where this looks, says why it isn't.
+        saved.tickets[0].clone_id = Some("0123456789abcdef".into());
+        let sandboxed = fork_source("52", 0, &saved).unwrap_err();
+        assert!(sandboxed.starts_with("ENG-52 is sandboxed"), "{sandboxed}");
+        saved.tickets[0].clone_id = None;
         assert_eq!(fork_source("53", 0, &saved).unwrap_err(), "ENG-53 isn't open in acme-web");
         assert!(fork_source("planner", 0, &saved).is_err(), "another project's agent");
     }

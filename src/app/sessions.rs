@@ -1,6 +1,7 @@
 //! The sessions in the pane: starting them (one copy each, under the owner lock), their names,
 //! and handing them to another terminal (`ctrl+a t`, `taskman resume`) and back.
 
+use super::launch::Given;
 use super::poll::remove_status_at;
 use super::sync::Msg;
 use super::{AgentState, App, Away, Gone, Id, Level, Mode};
@@ -9,7 +10,7 @@ use crate::session::{self, End, Session};
 use crate::store::{self, Ticket};
 use crate::{keys, limits, resume, untrusted};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How long `ctrl+a t` waits for the CLI to quit before stopping it.
@@ -202,6 +203,11 @@ impl App {
             self.tickets[i].drop_gh_answer();
             return;
         }
+        // Nor while its preflight runs: its reply starts it, or says why not.
+        #[cfg(target_os = "linux")]
+        if self.tickets[i].preflight.is_some() {
+            return;
+        }
         // Nor at its CLI's usage limit, unless the user asked for this one (`ask_for`): every
         // start comes through here, so this is the one gate. Its pane says why, and Enter there
         // asks.
@@ -217,8 +223,10 @@ impl App {
             return;
         }
         // Nor before its project's own GitHub account's token is read for it, which goes in its
-        // environment: gh's answer wakes the loop, and the start queue tries again (`start`).
-        if self.gh_token_wait(i) {
+        // environment: gh's answer wakes the loop, and the start queue tries again (`start`). A
+        // sandboxed session's gets none.
+        let sandboxed = self.sandboxed(&self.tickets[i].t);
+        if !sandboxed && self.gh_token_wait(i) {
             self.tickets[i].start = true;
             return;
         }
@@ -288,13 +296,89 @@ impl App {
             self.error(msg);
             return;
         }
+        // Nor an ordinary session in a sandboxed ticket's clone, whatever led its folder there (a
+        // worktree registration gone stale, a link changed): it would run the clone's git hooks and
+        // settings, which its session wrote, on the host, outside any sandbox. Under the claim, as
+        // `taskman resume` checks.
+        if !sandboxed {
+            let refused = match crate::clone::owner_of(&self.tickets[i].t.cwd, &self.guards()) {
+                Ok(None) => None,
+                Ok(Some(r)) => Some(format!(
+                    "{}'s session doesn't start: {}",
+                    untrusted::line(self.tickets[i].t.display()),
+                    crate::clone::a_clones(&self.tickets[i].t.cwd, r)
+                )),
+                Err(e) => Some(format!(
+                    "{}'s session doesn't start: {e}",
+                    untrusted::line(self.tickets[i].t.display())
+                )),
+            };
+            if let Some(why) = refused {
+                drop(hold);
+                let tv = &mut self.tickets[i];
+                tv.end = Some(End::StartFailed(why.clone()));
+                tv.status.state = AgentState::Exited;
+                self.error(why);
+                return;
+            }
+        }
         let hold = hold.taskman();
+        // A sandboxed ticket's starts once its preflight passes, never in its clone, nor its
+        // project's checkout, without the sandbox: it runs on a worker, with the claim held, and
+        // its reply starts it (`preflown`).
+        if sandboxed {
+            #[cfg(target_os = "linux")]
+            self.start_preflight(i, hold, woken);
+            #[cfg(not(target_os = "linux"))]
+            {
+                drop(hold);
+                let tv = &mut self.tickets[i];
+                tv.end = Some(End::StartFailed(
+                    "Sandboxed sessions are Linux only for now: turn Sandbox off for this project"
+                        .into(),
+                ));
+                tv.status.state = AgentState::Exited;
+            }
+            return;
+        }
+        self.spawn_session(i, hold, woken, Given::Token(token.as_ref()), without);
+    }
+
+    /// Starts ticket `i`'s session in its pane, its claim `hold` taken: what `start_session` does
+    /// once nothing stops it, `woken` and with what it gives the session (`Given`) as it found
+    /// them, `without` saying why it has no token where it should.
+    pub(super) fn spawn_session(
+        &mut self,
+        i: usize,
+        hold: resume::Hold,
+        woken: bool,
+        given: super::launch::Given,
+        without: Option<String>,
+    ) {
         self.fork_source_gone(i);
         let area = self.areas.claude;
         let name = self.qualified(&self.tickets[i].t);
         let launch = super::launch::launch_id();
+        let sandboxed = matches!(given, super::launch::Given::Sandbox(_));
         let (cmd, watch, resumed) =
-            self.starting(i, &name, &launch, Instant::now(), woken, token.as_ref());
+            match self.starting(i, &name, &launch, Instant::now(), woken, given) {
+                Ok(started) => started,
+                // Only a sandboxed start fails here: its settings couldn't be built whole.
+                Err(why) => {
+                    #[cfg(target_os = "linux")]
+                    self.refuse_start(i, &why);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = why;
+                    return;
+                }
+            };
+        // portable-pty starts a command in the home folder when its own isn't a folder, which a
+        // sandboxed session's policy never judged: its clone, checked a moment ago, must still be.
+        if sandboxed && !cmd.get_cwd().is_some_and(|c| Path::new(c).is_dir()) {
+            #[cfg(target_os = "linux")]
+            self.refuse_start(i, "its clone's folder is gone; press Enter to try again");
+            return;
+        }
         // What the status file says is an earlier start's: at taskman's next start it would pass
         // for the session's latest conversation (`take_leftover_status`).
         let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
@@ -303,6 +387,8 @@ impl App {
         let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
         let wake = self.wake.clone();
         let (scrollback, colours) = (self.config.scrollback, self.theme.colours);
+        #[cfg(test)]
+        self.spawned.push(cmd.clone());
         match Session::spawn(cmd.clone(), &name, area.height, area.width, scrollback, wake, colours)
         {
             Ok(s) => {
@@ -466,6 +552,10 @@ impl App {
     /// Enter on a session that ended because Claude runs its conversation in the background:
     /// stops that copy, off the UI thread. `background_stopped` resumes it here.
     pub(super) fn stop_background_copy(&mut self) {
+        // A sandboxed session's screen names no job of the host's (see the poll).
+        if self.tickets.get(self.sel).is_some_and(|tv| tv.t.clone_id.is_some()) {
+            return;
+        }
         // The user's own ask for its session, at its CLI's usage limit too.
         self.ask_for(self.sel);
         let Some(tv) = self.tickets.get_mut(self.sel) else { return };
@@ -524,8 +614,16 @@ impl App {
     /// `ctrl+a t`: stops the session in the pane, so it can continue in another terminal with
     /// `taskman resume`. The CLI is asked to quit and given time to; see `handed_off`.
     pub(super) fn hand_off(&mut self) {
-        let Some(tv) = self.tickets.get_mut(self.sel) else { return };
+        let Some(tv) = self.tickets.get(self.sel) else { return };
         let name = tv.t.display().to_string();
+        // `taskman resume` refuses it, so it would have nowhere to go: not offered either, for one
+        // handed off before Sandbox went on.
+        if self.sandboxed(&tv.t) && !matches!(tv.away, Some(Away::Leaving(_) | Away::Outside)) {
+            return self.warn(format!(
+                "{name} is sandboxed, and a sandboxed session can't be handed off yet"
+            ));
+        }
+        let Some(tv) = self.tickets.get_mut(self.sel) else { return };
         match tv.away {
             Some(Away::Leaving(_)) => return,
             Some(Away::Outside) => {
@@ -558,6 +656,7 @@ impl App {
         let tv = &mut self.tickets[i];
         tv.stop_session();
         let path = resume::owner_file(&tv.t.repo, &tv.t.key);
+        tv.hold = tv.take_hold();
         if tv.hold.is_none() {
             tv.hold = resume::take(&path).ok().and_then(Result::ok);
         }

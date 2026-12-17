@@ -64,9 +64,13 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
             }
         }
         Mode::ConfirmClose => {
-            let (name, agent) = app
+            let (name, agent, clone) = app
                 .selected()
-                .map(|tv| (tv.t.display().to_string(), tv.t.agent.is_some()))
+                .map(|tv| {
+                    let id = tv.t.clone_id.as_deref();
+                    let r = id.and_then(|id| app.clones.iter().find(|r| r.id == id));
+                    (tv.t.display().to_string(), tv.t.agent.is_some(), r.map(|r| r.stage))
+                })
                 .unwrap_or_default();
             let question = format!("Close {name}?");
             let checked = app.close_checking.is_some()
@@ -74,6 +78,18 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 || app.close_unchecked.is_some();
             if agent {
                 let detail = "Stops its session. Its conversation is kept: add an agent with the same name to resume it.";
+                return draw_confirm(f, &question, detail);
+            }
+            // A sandboxed ticket's clone is kept, or, never made ready, taken away: no worktree to
+            // check.
+            if clone == Some(crate::clone::Stage::Ready) {
+                let detail = "Stops its session and fetches its work to its branch. Its sandboxed \
+                              clone is kept, closed off.";
+                return draw_confirm(f, &question, detail);
+            }
+            if clone.is_some() {
+                let detail = "Its sandboxed clone isn't ready, so it holds no work yet: what was \
+                              made of it is taken away.";
                 return draw_confirm(f, &question, detail);
             }
             if !checked {
@@ -131,11 +147,24 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                     (proj.name.clone(), agents, open.count() - agents)
                 })
                 .unwrap_or_default();
+            // Its clones forgotten with it, named with what of them is lost.
+            #[cfg(target_os = "linux")]
+            let forgotten = app
+                .projects
+                .get(*p)
+                .map(|proj| app.forgotten_clones(&proj.repo))
+                .unwrap_or_default();
+            #[cfg(not(target_os = "linux"))]
+            let forgotten: Vec<String> = Vec::new();
+            let clones = match forgotten.is_empty() {
+                true => String::new(),
+                false => format!(" {}.", forgotten.join("; ")),
+            };
             draw_confirm(
                 f,
                 &format!("Delete project {name}?"),
                 &format!(
-                    "{} The repo, worktrees, branches and accounts are kept.",
+                    "{} The repo, worktrees, branches and accounts are kept.{clones}",
                     closes_too(agents, tickets)
                 ),
             );
@@ -182,6 +211,8 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
         }
         Mode::ConfirmAgent(ask) if !ask.req.new_tickets().is_empty() => draw_new_ask(f, app),
         Mode::ConfirmAgent(_) => draw_agent_ask(f, app),
+        #[cfg(target_os = "linux")]
+        Mode::OfferConfig(_) => draw_config_offer(f, app),
         Mode::OfferTmux((repo, key)) => {
             let Some(i) = app.tickets.iter().position(|tv| tv.t.is(repo, key)) else { return };
             let line = app.resume_line(i);
@@ -200,6 +231,84 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
             );
         }
     }
+}
+
+/// The offer made as Sandbox is turned on (`App::offer_config`): what Claude Code's folder lacks,
+/// which a yes makes, and the links it holds, recorded as the user's either way. The question,
+/// the note and the keys stay on screen, and the list between them scrolls (`draw_ask`), so a
+/// short terminal or many links never hides what Enter does or anything it covers.
+#[cfg(target_os = "linux")]
+fn draw_config_offer(f: &mut Frame, app: &mut App) {
+    let Mode::OfferConfig(offer) = &mut app.mode else { return };
+    let folder = crate::store::tilde(&offer.cfg);
+    let keys: &[(&str, &str)] = if offer.absent.is_empty() {
+        &[("Enter", "OK")]
+    } else {
+        &[("Enter", "make them"), ("Esc", "not now")]
+    };
+    let width = usize::from(ask_width(f, keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
+    let prose = |text: &str, body: &mut Vec<Line<'static>>| {
+        body.extend(wrap_words(text, width).into_iter().map(Line::from));
+    };
+    // An entry wraps under its own indent, every character kept, so a name reads as written.
+    let entry = |text: &str, body: &mut Vec<Line<'static>>| {
+        for row in wrap_prose(text, width.saturating_sub(2)) {
+            body.push(Line::from(Span::styled(format!("  {row}"), Style::new().fg(accent()))));
+        }
+    };
+    let mut body = Vec::new();
+    if !offer.absent.is_empty() {
+        // What Enter makes comes first, so it's in view however short the screen.
+        let names: Vec<String> =
+            offer.absent.iter().map(|n| crate::sandbox::offer::shown(n)).collect();
+        entry(&names.join(", "), &mut body);
+        body.push(Line::default());
+        prose(
+            &format!(
+                "Sandboxed sessions see {folder} as it is at each start. What isn't there, a \
+                 session could make in your folder, under Claude Code's own rules alone, as could \
+                 an IDE (ide/). Make each now, empty, so every start covers it."
+            ),
+            &mut body,
+        );
+    }
+    if !offer.links.is_empty() {
+        if !body.is_empty() {
+            body.push(Line::default());
+        }
+        // A name or target that isn't text can't be saved in the project's state.
+        let text = |(n, t): &&(std::ffi::OsString, std::path::PathBuf)| {
+            n.to_str().is_some() && t.to_str().is_some()
+        };
+        let (kept, odd): (Vec<_>, Vec<_>) = offer.links.iter().partition(text);
+        let link = |(name, said): &(std::ffi::OsString, std::path::PathBuf)| {
+            let name = crate::untrusted::path(std::path::Path::new(name));
+            format!("{name} → {}", crate::untrusted::path(said))
+        };
+        if !kept.is_empty() {
+            prose(
+                "Its links are kept as yours: each start shows what they lead to, and refuses at \
+                 any other link there, or one that leads nowhere.",
+                &mut body,
+            );
+            kept.into_iter().for_each(|l| entry(&link(l), &mut body));
+        }
+        if !odd.is_empty() {
+            prose(
+                "These can't be kept, as a name or target isn't text, and each start refuses at \
+                 them: rename them, or replace them with what they lead to.",
+                &mut body,
+            );
+            odd.into_iter().for_each(|l| entry(&link(l), &mut body));
+        }
+    }
+    let question = if offer.absent.is_empty() {
+        format!("Links in {folder}")
+    } else {
+        format!("Make what {folder} lacks?")
+    };
+    let note = "Nothing there is changed or replaced. Turning Sandbox on again asks again.";
+    draw_ask(f, &question, body, note, keys, &mut offer.view);
 }
 
 /// The ticket's links, then the session's newest first (`prefix l`): the text each showed, its URL
@@ -1881,6 +1990,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
             &[
                 ("o / p", "ticket / PR in your browser"),
                 ("l", "links (ticket, PR, session) to open or copy"),
+                ("F", "folders of kept clones: closed sandboxed tickets' copies"),
             ],
         ),
         (

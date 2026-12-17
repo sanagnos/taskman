@@ -89,9 +89,10 @@ fn plain() -> Command {
 }
 
 /// Whether git may run in `dir` of the project at `repo` at all: the one place for a rule about
-/// where taskman never runs git. There is none yet.
-fn allowed(_repo: &Path, _dir: &Path) -> io::Result<()> {
-    Ok(())
+/// where taskman never runs git. Never with a sandboxed session's own clone as either
+/// (`clone::allowed`).
+fn allowed(repo: &Path, dir: &Path) -> io::Result<()> {
+    crate::clone::allowed(repo, dir)
 }
 
 /// `git -C dir args`, given up after `limit`.
@@ -173,14 +174,60 @@ fn own_folders(repo: &Path) -> io::Result<Found> {
         return Ok(Found { git_dir: dot.clone(), common: dot, checkout: Some(repo) });
     }
     if let Some(named) = named_in(&dot, "gitdir: ") {
+        // Beside the file when relative, as git takes it, and kept as written (a submodule's
+        // `../.git/modules/x`, a path through a link): git matches `includeIf "gitdir:"` against
+        // it as well as where it leads, as it does for the user. The guard compares it both as
+        // written and where it leads, and one written through `..` by the part before its first
+        // `..` and where the whole leads (`apart_resolved`).
         let git_dir = repo.join(named);
+        if !git_dir.is_dir() {
+            return Err(refusal(&repo, "its .git file names a folder that isn't there; check it"));
+        }
         let common = recorded_in(&git_dir).unwrap_or_else(|| git_dir.clone());
         return Ok(Found { git_dir, common, checkout: Some(repo) });
+    }
+    if dot.symlink_metadata().is_ok() {
+        return Err(refusal(
+            &repo,
+            "its .git file names no folder git and taskman read alike; check it",
+        ));
     }
     if is_git_dir(&repo) {
         return Ok(Found { git_dir: repo.clone(), common: repo, checkout: None });
     }
     Err(refusal(&repo, "it isn't a git repository"))
+}
+
+/// The git folders of the project at `repo`, as `own_folders` finds them: its git folder and its
+/// common folder, which a `.git` file can put anywhere. Found each time it's asked, as a `.git`
+/// file can change; Err when they can't be (the folder gone, a `.git` that names nothing).
+/// Looks at the disk, so not for the UI thread.
+pub fn project_git_folders(repo: &Path) -> io::Result<Vec<PathBuf>> {
+    own_folders(repo).map(|f| vec![f.git_dir, f.common])
+}
+
+/// Whether `repo` is a folder seen to hold no repository: no `.git` in it, and seen to lack what
+/// git needs to take it for a git folder itself (a bare repository, or a worktree's record): its
+/// `HEAD`, or its `refs` and a `commondir`. git looks for `HEAD` in the folder, and for `objects`
+/// and `refs` in its common folder, which a `commondir` file can put elsewhere; so `objects`
+/// alone decides nothing. This goes by the folder's own files, not by the environment of a git
+/// run later, which no look at a folder can see (`GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`). So an
+/// agent's notes with a `refs/` folder in them are plain, as are ones with `HEAD` and `objects`.
+/// A folder whose entries can't be looked at isn't known to be plain. Looks at the disk, so not
+/// for the UI thread.
+pub fn plain_folder(repo: &Path) -> bool {
+    let absent = |name: &str| {
+        let seen = repo.join(name).symlink_metadata();
+        matches!(seen, Err(e) if e.kind() == io::ErrorKind::NotFound)
+    };
+    repo.is_dir() && absent(".git") && (absent("HEAD") || (absent("refs") && absent("commondir")))
+}
+
+/// The common folder of the repository at `repo` (`own_folders`): where its branches are, and
+/// the state of each of its checkouts. Looks at the disk, so not for the UI thread.
+#[cfg(target_os = "linux")]
+pub fn common_folder(repo: &Path) -> io::Result<PathBuf> {
+    own_folders(repo).map(|f| f.common)
 }
 
 /// The repository whose worktree records hold `git_dir`, when it's one: git keeps each linked
@@ -213,9 +260,13 @@ fn is_git_dir(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
-/// The first 8 KiB of `file`, one of the small files git keeps beside a repository. None for
-/// anything but a regular file: opened without waiting, so a named pipe put in its place holds
-/// nothing up.
+/// How much of one of git's small files is read (`small_file`): a pointer longer than this
+/// names nothing. git's own limit for a `.git` file, which it refuses past 1 MiB.
+const SMALL_FILE: u64 = 1 << 20;
+
+/// `file`, one of the small files git keeps beside a repository, whole. None for anything but a
+/// regular file, opened without waiting, so a named pipe put in its place holds nothing up, and
+/// for one longer than `SMALL_FILE`.
 fn small_file(file: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -225,19 +276,44 @@ fn small_file(file: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let mut bytes = Vec::new();
-    f.take(8192).read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    f.take(SMALL_FILE + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= SMALL_FILE).then_some(bytes)
 }
 
-/// The path a small file names on its first line, after `prefix`: a `.git` file's `gitdir: `, a
-/// worktree record's `gitdir` or `commondir`, a git folder's `HEAD` (`ref: refs/heads/`). None
-/// when it isn't a regular file (`small_file`) or names none.
+/// The path a small file names after `prefix`: a `.git` file's `gitdir: `, a worktree record's
+/// `gitdir` or `commondir`, a git folder's `HEAD` (`ref: refs/heads/`). None when it isn't a
+/// regular file (`small_file`) or names none (`pointer`).
 fn named_in(file: &Path, prefix: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let bytes = small_file(file)?;
-    let line = bytes.split(|&b| b == b'\n').next()?;
-    let line = line.strip_prefix(prefix.as_bytes())?.trim_ascii_end();
-    (!line.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(line.to_vec())))
+    let path = pointer(&bytes, prefix)?;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())))
+}
+
+/// What a small file git reads with its end trimmed names after `prefix`: a worktree record's
+/// `gitdir`, a git folder's `HEAD`. git takes every space, tab and line end off their end
+/// (`strbuf_rtrim`), unlike a `.git` file or `commondir` (`named_in`); what's left must still be
+/// one path, as `pointer` takes it.
+fn trimmed_in(file: &Path, prefix: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = small_file(file)?;
+    let path = pointer(bytes.trim_ascii_end(), prefix)?;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())))
+}
+
+/// The path `bytes`, a pointer file's whole content, names after `prefix`, read as git reads a
+/// `.git` file or a `commondir` (`read_gitfile_gently`, `get_common_dir_noenv`): the whole file,
+/// with every `\n` and `\r` taken off its end, and nothing else, so a space or tab at the end of
+/// the path is part of it, as it is to git. What git would read otherwise is refused (None): a
+/// line end, or a NUL, inside the path, or no path at all.
+fn pointer<'a>(bytes: &'a [u8], prefix: &str) -> Option<&'a [u8]> {
+    let mut body = bytes;
+    while let [rest @ .., b'\n' | b'\r'] = body {
+        body = rest;
+    }
+    let path = body.strip_prefix(prefix.as_bytes())?;
+    let odd = path.iter().any(|b| matches!(b, b'\n' | b'\r' | 0));
+    (!odd && !path.is_empty()).then_some(path)
 }
 
 /// The linked worktrees the git folder `common` records: for each, the folder its record names,
@@ -248,7 +324,7 @@ fn records(common: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut records: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     records.sort();
     let named = |record: PathBuf| {
-        let git_file = record.join(named_in(&record.join("gitdir"), "")?);
+        let git_file = record.join(trimmed_in(&record.join("gitdir"), "")?);
         Some((std::fs::canonicalize(git_file.parent()?).ok()?, record))
     };
     records.into_iter().filter_map(named).collect()
@@ -290,6 +366,10 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
     let own = own_folders(repo)?;
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let Some(here) = real(dir) else { return Err(refusal(dir, "the folder is gone")) };
+    // The guard's second look, at where the paths lead: a link, or a `.git` link or file, can
+    // lead into a clone from a path that isn't in one. Before anything in the git folder is read
+    // further, or git asked.
+    apart_resolved(&[dir, repo, &own.git_dir, &own.common])?;
     let found = if real(repo).as_ref() == Some(&here) {
         own
     } else {
@@ -301,11 +381,152 @@ fn pinned(repo: &Path, dir: &Path, limit: Duration) -> io::Result<Pin> {
             );
             return Err(refusal(dir, &why));
         };
+        // The record git is given as its folder, which a link could put in a clone too.
+        apart_resolved(&[&record])?;
         Found { git_dir: record, common: own.common, checkout: Some(absolute(dir)) }
     };
     trusted(&found, limit)?;
     let common = (!finds_common(&found.git_dir, &found.common)).then_some(found.common);
     Ok(Pin { git_dir: found.git_dir, common })
+}
+
+/// The guard (`clone::allowed_resolved`) on `folders`, each as given and as resolved: one that
+/// can't be resolved is one git can't open either, but is compared as given all the same. One
+/// written through `..` (a submodule's git folder), which the guard takes no `..` of as written,
+/// is compared where it leads, by the part before each `..`, resolved and as written, and whole as
+/// written: git walks each such part and the rest after the last, so a folder there in a clone,
+/// which its session could make a link between this check and git's, is refused. So is each folder
+/// the walk passes through following links (`walked`), as a link of the user's can lead through a
+/// clone and out of it with `..`. One that leads nowhere is still given, and refused.
+fn apart_resolved(folders: &[&Path]) -> io::Result<()> {
+    use std::path::Component;
+    let real: Vec<PathBuf> = folders.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
+    let through = |p: &&Path| p.components().any(|c| c == Component::ParentDir);
+    let resolves = |p: &&Path| std::fs::canonicalize(p).is_ok();
+    // The part before each `..`: where git's walk has got to when it meets it, resolved, and
+    // as written with the `..`s before it taken off a folder each; and the whole as written so,
+    // which is where the walk goes after the last.
+    let mut before: Vec<PathBuf> = Vec::new();
+    for p in folders.iter().filter(|p| through(p)) {
+        let mut written = PathBuf::new();
+        let mut walked = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::ParentDir => {
+                    before.extend(std::fs::canonicalize(&walked));
+                    before.push(written.clone());
+                    written.pop();
+                }
+                Component::CurDir => {}
+                c => written.push(c),
+            }
+            walked.push(c);
+        }
+        before.push(written);
+    }
+    before.extend(folders.iter().flat_map(|p| walked(p)));
+    let all: Vec<&Path> = (folders.iter().copied())
+        .filter(|p| !(through(p) && resolves(p)))
+        .chain(real.iter().map(PathBuf::as_path))
+        .chain(before.iter().map(PathBuf::as_path))
+        .collect();
+    crate::clone::allowed_resolved(&all)
+}
+
+/// Each folder the kernel passes through on the way to `p`, as it follows links (each a full path
+/// with no link or `..` in it): up to the first part that isn't there, or 40 links, where the
+/// kernel stops too. A link through a folder that isn't the user's, say a clone's, is one its
+/// session can change between a look at the end and git's open.
+fn walked(p: &Path) -> Vec<PathBuf> {
+    use std::path::Component;
+    let mut left: Vec<std::ffi::OsString> = Vec::new();
+    let push = |left: &mut Vec<_>, p: &Path| {
+        left.extend(p.components().rev().map(|c| c.as_os_str().to_os_string()));
+    };
+    push(&mut left, p);
+    let (mut at, mut out, mut links) = (PathBuf::from("/"), Vec::new(), 0);
+    while let Some(part) = left.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) => at = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                at.pop();
+            }
+            Some(Component::Normal(name)) => {
+                let next = at.join(name);
+                let Ok(meta) = std::fs::symlink_metadata(&next) else { break };
+                if meta.file_type().is_symlink() {
+                    links += 1;
+                    let Ok(to) = std::fs::read_link(&next) else { break };
+                    if links > 40 {
+                        break;
+                    }
+                    push(&mut left, &to);
+                    continue;
+                }
+                at = next;
+            }
+            _ => continue,
+        }
+        out.push(at.clone());
+    }
+    out
+}
+
+/// The git folders host git is given for the project at `repo` where nothing else names them,
+/// as for the git a clone is made with (`clone::make`): its git folder and common folder, found as
+/// `own_folders` finds them, each resolved and kept apart from every clone, as given and resolved
+/// (the guard, as `pinned` applies it), and the user's own, by git's rule for ownership
+/// (`owners_looked_at`, as `pinned` asks it). The caller names both to git outright (`GIT_DIR`,
+/// `GIT_COMMON_DIR`), so git discovers nothing: it follows no pointer file of its own, only those
+/// taskman read as git reads them (`pointer`). Refused when the git folder names another common
+/// folder (`commondir`), which git's ref store follows whatever it's told.
+///
+/// Only these folders are checked. What's inside them is the user's, and git follows it as it
+/// is: an entry that is a link into a clone (`config`, `refs`, `packed-refs`, `objects`, which git
+/// may write through), an `objects/info/alternates` line, or an `include.path` naming a clone's
+/// file.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only sandboxed sessions use it, on Linux; tested everywhere")
+)]
+pub fn project_folders(repo: &Path) -> io::Result<Folders> {
+    allowed(repo, repo)?;
+    let own = own_folders(repo)?;
+    apart_resolved(&[repo, &own.git_dir, &own.common])?;
+    let looked = owners_looked_at(&own);
+    if looked.is_empty() || !looked.iter().all(|p| ours(p)) {
+        return Err(refusal(
+            repo,
+            "it isn't yours; taskman makes clones of your own repositories only",
+        ));
+    }
+    if !finds_common(&own.git_dir, &own.common) {
+        let file = own.git_dir.join("commondir");
+        let why = format!(
+            "{} names another repository's git folder: a repository's own git folder has no \
+             commondir (remove it), and a linked worktree's record holds ../..",
+            untrusted::path(&file)
+        );
+        return Err(refusal(repo, &why));
+    }
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    match (real(&own.git_dir), real(&own.common)) {
+        (Some(git_dir), Some(common)) if git_dir.join("HEAD").is_file() && is_git_dir(&common) => {
+            Ok(Folders { git_dir, common })
+        }
+        _ => Err(refusal(repo, "its .git doesn't lead to a git folder; check what it names")),
+    }
+}
+
+/// A project's git folder and common folder, resolved (`project_folders`).
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only sandboxed sessions use it, on Linux; tested everywhere")
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folders {
+    pub git_dir: PathBuf,
+    pub common: PathBuf,
 }
 
 /// The paths whose owner is looked at before git is trusted with the repository `found`: at least
@@ -422,7 +643,7 @@ pub fn checkout_holding(repo: &Path, path: &Path) -> Option<PathBuf> {
 pub fn listed(repo: &Path) -> Option<crate::github::Worktrees> {
     let own = own_folders(repo).ok()?;
     let branch = |git_dir: &Path| {
-        let named = named_in(&git_dir.join("HEAD"), "ref: refs/heads/")?;
+        let named = trimmed_in(&git_dir.join("HEAD"), "ref: refs/heads/")?;
         named.to_str().map(str::to_string)
     };
     let real = |p: &Path| std::fs::canonicalize(p).ok();
@@ -463,7 +684,101 @@ pub fn top_of(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::cell::Cell;
+
+    /// A pointer is read as git reads one: the path, then any line ends, which go. Anything git
+    /// would read as another path than a trimming reader would names nothing.
+    #[test]
+    fn reads_pointers_as_git_reads_them() {
+        let read = |b: &[u8]| pointer(b, "gitdir: ").map(<[u8]>::to_vec);
+        for ok in [&b"gitdir: /a b\n"[..], b"gitdir: /a b\r\n", b"gitdir: /a b"] {
+            assert_eq!(read(ok).as_deref(), Some(&b"/a b"[..]), "{ok:?}");
+        }
+        // Kept, as git keeps them.
+        assert_eq!(read(b"gitdir: /a \n").as_deref(), Some(&b"/a "[..]));
+        assert_eq!(read(b"gitdir: /a\t").as_deref(), Some(&b"/a\t"[..]));
+        // Every line end at the end goes, as git takes them all off.
+        for ended in [&b"gitdir: /a\n\n"[..], b"gitdir: /a\r", b"gitdir: /a\r\n\r\n", b"gitdir: /a"]
+        {
+            assert_eq!(read(ended).as_deref(), Some(&b"/a"[..]), "{ended:?}");
+        }
+        for odd in [
+            &b"gitdir: /a\nX"[..],
+            b"gitdir: /a\rb\n",
+            b"gitdir: /a\0b\n",
+            b"gitdir: \n\n",
+            b"gitdir: \n",
+            b"gitdir:/a\n",
+            b"",
+        ] {
+            assert_eq!(read(odd), None, "{odd:?}");
+        }
+        assert_eq!(pointer(b"../..\n", ""), Some(&b"../.."[..]));
+        assert_eq!(pointer(b". \n", ""), Some(&b". "[..]));
+        // HEAD and a worktree record's gitdir are trimmed, as git trims them.
+        let file = crate::store::scratch::dir().join("trimmed-pointer");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "ref: refs/heads/main \t\n\n").unwrap();
+        assert_eq!(trimmed_in(&file, "ref: refs/heads/"), Some(PathBuf::from("main")));
+        std::fs::write(&file, "ref: refs/heads/main\nX\n").unwrap();
+        assert_eq!(trimmed_in(&file, "ref: refs/heads/"), None);
+        // Past what's read, none either.
+        let file = crate::store::scratch::dir().join("long-pointer");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let long = format!("gitdir: /{}\n", "a".repeat(usize::try_from(SMALL_FILE).unwrap()));
+        std::fs::write(&file, long).unwrap();
+        assert_eq!(named_in(&file, "gitdir: "), None);
+    }
+
+    /// A project's git folders, as host git is given them: resolved, and only real git folders,
+    /// so a `.git` git wouldn't take never sends it looking in the folders above.
+    #[test]
+    fn project_folders_are_resolved_git_folders() {
+        let root = crate::store::scratch::dir().join("project-folders");
+        let repo = root.join("acme");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut init = crate::clone::tests::isolated_git();
+        assert!(init.args(["init", "-q"]).arg(&repo).status().unwrap().success());
+        let real = std::fs::canonicalize(repo.join(".git")).unwrap();
+        let found = project_folders(&repo).unwrap();
+        assert_eq!(found, Folders { git_dir: real.clone(), common: real });
+        // Another user's, as git would refuse it without asking.
+        OTHER_OWNER.set(Some(false));
+        let e = project_folders(&repo).unwrap_err();
+        OTHER_OWNER.set(None);
+        assert!(e.to_string().contains("it isn't yours"), "{e}");
+        std::fs::remove_file(repo.join(".git/HEAD")).unwrap();
+        let e = project_folders(&repo).unwrap_err();
+        assert!(e.to_string().contains("doesn't lead to a git folder"), "{e}");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Whatever a pointer holds, it's read exactly when git reads it as one path, and as git
+        /// reads it: git strips every line end at the end, and nothing else. Refused, it's one git
+        /// would read otherwise, or not at all. Line ends and NULs weighted in, as they're what
+        /// it turns on.
+        #[test]
+        fn a_pointer_reads_as_git_reads_it(
+            bytes in proptest::collection::vec(
+                prop_oneof![Just(b'\n'), Just(b'\r'), Just(0u8), Just(b' '), any::<u8>()],
+                0..24,
+            ),
+            prefixed in any::<bool>(),
+        ) {
+            let bytes = if prefixed { [b"gitdir: ".as_slice(), &bytes].concat() } else { bytes };
+            let mut git = bytes.as_slice();
+            while let [rest @ .., b'\n' | b'\r'] = git {
+                git = rest;
+            }
+            let one_path = git.strip_prefix(b"gitdir: ").filter(|p| {
+                !p.is_empty() && !p.iter().any(|b| matches!(b, b'\n' | b'\r' | 0))
+            });
+            prop_assert_eq!(pointer(&bytes, "gitdir: "), one_path);
+        }
+    }
 
     thread_local! {
         /// Set, the folders this thread runs git in count as another user's (`ours`). True also
@@ -520,45 +835,265 @@ mod tests {
     const BRANCH: [&str; 3] = ["symbolic-ref", "--short", "HEAD"];
 
     /// A project's own folders are found as git finds them, whatever its layout, and a worktree
-    /// made from it is then found in its records.
+    /// made from it is then found in its records. The same once a sandboxed session's clone is
+    /// recorded: the guard keeps taskman's git out of clones, never out of a sandbox-off project.
     #[test]
     fn a_projects_own_git_folders_are_found_in_every_layout() {
         let root = scratch("git-layouts");
+        // `ended`'s `.git` file ends in more than one line end, `big`'s in 9 KiB of them and
+        // `most`'s fills git's limit of 1 MiB; git reads each as it does one line end. `over`'s is
+        // a byte longer, which git refuses. `super/sub` is a submodule, whose `.git` file names its
+        // git folder relative to itself, through `..`. `through-link` is `plain` reached through a
+        // link, `bare-side` a bare repository's linked worktree, `rel` a worktree whose `.git`
+        // file names its record relative to itself, and `dotbare` a bare repository kept in
+        // `.bare` beside a `.git` file naming it.
         let script = format!(
             "git init -q -b main plain && git -C plain {ID} commit -q --allow-empty -m one && \
-             git init -q -b main --separate-git-dir=\"$PWD/apart.git\" apart && \
-             git -C apart {ID} commit -q --allow-empty -m one && \
+             for n in apart ended big most over; do \
+               git init -q -b main --separate-git-dir=\"$PWD/$n.git\" $n && \
+               git -C $n {ID} commit -q --allow-empty -m one || exit 1; \
+             done && \
+             printf 'gitdir: %s\\r\\n\\n' \"$PWD/ended.git\" > ended/.git && \
+             ends() {{ p=\"gitdir: $PWD/$1.git\"; printf %s \"$p\" > $1/.git && \
+               head -c $(($2 - ${{#p}})) /dev/zero | tr '\\0' '\\n' >> $1/.git; }} && \
+             ends big 9216 && ends most 1048576 && ends over 1048577 && \
              git -C plain worktree add -q -b side \"$PWD/linked\" && \
-             git clone -q --bare plain bare.git"
+             git clone -q --bare plain bare.git && \
+             git init -q -b main super && git -C super {ID} commit -q --allow-empty -m one && \
+             git -C super -c protocol.file.allow=always submodule add -q \"$PWD/plain\" sub && \
+             git -C super/sub checkout -q -B main && \
+             ln -s plain through-link && \
+             git -C bare.git worktree add -q -b bare-side \"$PWD/bare-side\" && \
+             git -C plain worktree add -q -b rel \"$PWD/rel\" && \
+             printf 'gitdir: ../plain/.git/worktrees/rel\\n' > rel/.git && \
+             mkdir dotbare && git clone -q --bare plain dotbare/.bare && \
+             printf 'gitdir: ./.bare\\n' > dotbare/.git"
         );
         sh(&root, &script);
-        for (name, branch) in [("plain", "main"), ("apart", "main"), ("linked", "side")] {
+        assert_eq!(std::fs::metadata(root.join("most/.git")).unwrap().len(), 1 << 20);
+        layouts_work(&root, "eng-1");
+        let clone = root.join("clones/c");
+        std::fs::create_dir_all(&clone).unwrap();
+        let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        (r.path, r.real) = (clone.clone(), clone);
+        crate::clone::hand_over(&[r]);
+        layouts_work(&root, "eng-2");
+        crate::clone::forget_guard();
+    }
+
+    /// Every layout `a_projects_own_git_folders_are_found_in_every_layout` makes runs as git runs
+    /// it, and gets a worktree named after `ticket`.
+    fn layouts_work(root: &Path, ticket: &str) {
+        let layouts = [
+            ("plain", "main"),
+            ("apart", "main"),
+            ("ended", "main"),
+            ("big", "main"),
+            ("most", "main"),
+            ("linked", "side"),
+            ("super/sub", "main"),
+            ("through-link", "main"),
+            ("bare-side", "bare-side"),
+            ("rel", "rel"),
+        ];
+        for (name, branch) in layouts {
             let repo = root.join(name);
             assert_eq!(out(run(&repo, &BRANCH, LIMIT)), branch, "{name}");
             assert_eq!(out(run(&repo, &["status", "--porcelain"], LIMIT)), "", "{name}");
-            let made = root.join(format!("{name}-eng-1"));
-            let new = format!("{name}-eng-1");
+            // The git folder is the one git finds there by itself.
+            let git = crate::clone::tests::isolated_git()
+                .args(["rev-parse", "--absolute-git-dir"])
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            let found = PathBuf::from(String::from_utf8_lossy(&git.stdout).trim());
+            let ours = &project_git_folders(&repo).unwrap()[0];
+            assert_eq!(std::fs::canonicalize(ours).unwrap(), found, "{name}");
+            let new = format!("{}-{ticket}", name.replace('/', "-"));
+            let made = root.join(&new);
             let add = ["worktree", "add", "-q", "-b", &new, made.to_str().unwrap()];
             out(run(&repo, &add, LIMIT));
             assert_eq!(out(run_in(&repo, &made, &BRANCH, LIMIT)), new, "{name}");
             assert_eq!(checkout_holding(&repo, &made), Some(made.clone()), "{name}");
         }
+        // A bare repository in `.bare`, named by the `.git` file beside it: no checkout, and
+        // worktrees are made from it.
+        let dotbare = root.join("dotbare");
+        assert_eq!(out(run(&dotbare, &["rev-parse", "--is-bare-repository"], LIMIT)), "true");
+        let new = format!("dotbare-{ticket}");
+        let made = root.join(&new);
+        let add = ["worktree", "add", "-q", "-b", &new, made.to_str().unwrap()];
+        out(run(&dotbare, &add, LIMIT));
+        assert_eq!(out(run_in(&dotbare, &made, &BRANCH, LIMIT)), new);
+        // A `.git` file longer than git reads names nothing, for git and taskman alike.
+        let over = root.join("over");
+        let git = crate::clone::tests::isolated_git().arg("status").current_dir(&over).output();
+        assert!(!git.unwrap().status.success());
+        assert!(refused(&run(&over, &["status"], LIMIT).unwrap_err()));
         // A bare repository has no checkout, and worktrees are still made from it.
         let bare = root.join("bare.git");
         assert_eq!(out(run(&bare, &["rev-parse", "--is-bare-repository"], LIMIT)), "true");
-        let made = root.join("bare-eng-1");
-        let add = ["worktree", "add", "-q", "-b", "bare-eng-1", made.to_str().unwrap()];
+        let new = format!("bare-{ticket}");
+        let made = root.join(&new);
+        let add = ["worktree", "add", "-q", "-b", &new, made.to_str().unwrap()];
         out(run(&bare, &add, LIMIT));
-        assert_eq!(out(run_in(&bare, &made, &BRANCH, LIMIT)), "bare-eng-1");
+        assert_eq!(out(run_in(&bare, &made, &BRANCH, LIMIT)), new);
         // Listed with no branch for itself, as git lists it.
         let listed = listed(&bare).unwrap();
         assert_eq!((listed[0].path.clone(), listed[0].branch.clone()), (bare.clone(), None));
-        assert_eq!(listed[1].branch.as_deref(), Some("bare-eng-1"));
+        assert!(listed[1..].iter().any(|w| w.branch.as_deref() == Some(new.as_str())));
         // A folder with no repository gets no git.
         let none = root.join("none");
         std::fs::create_dir_all(&none).unwrap();
         let e = run(&none, &["status"], LIMIT).unwrap_err();
         assert!(refused(&e) && e.to_string().ends_with("it isn't a git repository"), "{e}");
+    }
+
+    /// What the user's `includeIf "gitdir:"` on a path through a link sets applies to taskman's
+    /// git as it did on main, before and after a clone is recorded: for a project reached through
+    /// a link, as for git run there by hand (which goes by `$PWD`); and for a `.git` file naming
+    /// its git folder through a link, where main gave git the folder as the file names it (git run
+    /// by hand resolves it, and doesn't apply it).
+    #[test]
+    fn includes_by_the_git_folders_path_through_a_link_apply_as_on_main() {
+        let root = scratch("git-include-link");
+        let script = format!(
+            "git config -f inc.cfg remote.origin.url https://example.com/acme.git && \
+             mkdir real && ln -s real link && \
+             git init -q -b main --separate-git-dir=\"$PWD/real/via.git\" via && \
+             git -C via {ID} commit -q --allow-empty -m one && \
+             printf 'gitdir: %s\\n' \"$PWD/link/via.git\" > via/.git && \
+             git config -f real/via.git/config \"includeIf.gitdir:$PWD/link/via.git.path\" \
+               \"$PWD/inc.cfg\" && \
+             mkdir real2 && ln -s real2 link2 && git init -q -b main real2/acme && \
+             git -C real2/acme {ID} commit -q --allow-empty -m one && \
+             git config -f real2/acme/.git/config \"includeIf.gitdir:$PWD/link2/acme/.git.path\" \
+               \"$PWD/inc.cfg\" && \
+             cd link2/acme && test \"$(git config remote.origin.url)\" = \
+               https://example.com/acme.git"
+        );
+        sh(&root, &script);
+        let url = ["config", "remote.origin.url"];
+        let check = || {
+            for project in [root.join("via"), root.join("link2/acme")] {
+                let got = out(run(&project, &url, LIMIT));
+                assert_eq!(got, "https://example.com/acme.git", "{}", project.display());
+            }
+        };
+        check();
+        let clone = root.join("clones/c");
+        std::fs::create_dir_all(&clone).unwrap();
+        let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        (r.path, r.real) = (clone.clone(), clone);
+        crate::clone::hand_over(&[r]);
+        check();
+        crate::clone::forget_guard();
+    }
+
+    /// A folder git couldn't take for a repository is plain: no `.git`, and no `HEAD`, or no
+    /// `refs` and no `commondir`. One with `HEAD` and either, or a `.git`, isn't, nor is one
+    /// whose entries can't be looked at.
+    #[test]
+    fn a_folder_git_cant_take_for_a_repository_is_plain() {
+        let root = scratch("plain-folders");
+        let at = |name: &str, entries: &[&str]| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for e in entries {
+                match e.strip_suffix('/') {
+                    Some(folder) => std::fs::create_dir(dir.join(folder)).unwrap(),
+                    None => std::fs::write(dir.join(e), "ref: refs/heads/main\n").unwrap(),
+                }
+            }
+            dir
+        };
+        assert!(plain_folder(&at("empty", &[])));
+        assert!(plain_folder(&at("notes", &["drafts/", "refs/"])));
+        assert!(plain_folder(&at("no-head", &["objects/", "refs/"])));
+        assert!(plain_folder(&at("no-refs", &["HEAD", "objects/"])));
+        assert!(!plain_folder(&at("objects-elsewhere", &["HEAD", "refs/"])));
+        assert!(!plain_folder(&at("bare", &["HEAD", "objects/", "refs/"])));
+        // A worktree's record: git takes its objects and refs from the folder `commondir` names.
+        let record = at("record", &["HEAD"]);
+        std::fs::write(record.join("commondir"), "../bare\n").unwrap();
+        assert!(!plain_folder(&record), "HEAD and commondir, which git takes for a git folder");
+        // With no HEAD, a commondir decides nothing.
+        let headless = at("headless-record", &["refs/"]);
+        std::fs::write(headless.join("commondir"), "../bare\n").unwrap();
+        assert!(plain_folder(&headless));
+        assert!(!plain_folder(&at("checkout", &[".git/", "drafts/"])));
+        assert!(!plain_folder(&at("git-file", &[".git"])));
+        assert!(!plain_folder(&root.join("missing")));
+        // Root looks into any folder, so only someone else is kept out of one.
+        // SAFETY: takes nothing and can't fail.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let shut = at("shut", &["refs/"]);
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let plain = plain_folder(&shut);
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(!plain, "a folder that can't be looked into was taken as plain");
+        }
+    }
+
+    /// A `.git` file whose path goes into a sandboxed session's clone and out again through `..`,
+    /// written or through a link, gets no git: git walks the part in the clone as written, which
+    /// the session could make a link between taskman's check and git's open, though the whole
+    /// leads outside it.
+    #[test]
+    fn a_git_folder_written_through_a_clone_gets_no_git() {
+        let root = scratch("git-through-clone");
+        let script = format!(
+            "mkdir -p clones/c/x && \
+             git init -q -b main --separate-git-dir=\"$PWD/apart.git\" apart && \
+             git -C apart {ID} commit -q --allow-empty -m one && \
+             printf 'gitdir: %s\\n' \"$PWD/clones/c/x/../../../apart.git\" > apart/.git"
+        );
+        sh(&root, &script);
+        let apart = root.join("apart");
+        assert_eq!(out(run(&apart, &BRANCH, LIMIT)), "main", "no clone recorded");
+        let clone = root.join("clones/c");
+        let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        (r.path, r.real) = (clone.clone(), clone);
+        crate::clone::hand_over(&[r]);
+        let e = run(&apart, &BRANCH, LIMIT).unwrap_err();
+        assert!(refused(&e) && e.to_string().contains("own clone"), "{e}");
+        assert!(project_folders(&apart).is_err());
+        // Out of a folder of the user's first, then through the clone and out again: each part
+        // before a `..` counts.
+        let twice = format!("gitdir: {}/x/../clones/c/x/../../../apart.git\n", root.display());
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        std::fs::write(apart.join(".git"), twice).unwrap();
+        let e = run(&apart, &BRANCH, LIMIT).unwrap_err();
+        assert!(refused(&e) && e.to_string().contains("own clone"), "{e}");
+        // Out of a folder of the user's, then into the clone through a link the session made
+        // there, which leads out again: the part after the last `..` counts as written too.
+        std::os::unix::fs::symlink(&root, root.join("clones/c/sub")).unwrap();
+        let after = format!("gitdir: {}/x/../clones/c/sub/apart.git\n", root.display());
+        std::fs::write(apart.join(".git"), after).unwrap();
+        let e = run(&apart, &BRANCH, LIMIT).unwrap_err();
+        assert!(refused(&e) && e.to_string().contains("own clone"), "{e}");
+        // A link of the user's whose target goes through the clone and out with `..`: for the
+        // git folder the `.git` file names, and for the project's folder itself.
+        std::fs::write(apart.join(".git"), format!("gitdir: {}/apart.git\n", root.display()))
+            .unwrap();
+        assert_eq!(out(run(&apart, &BRANCH, LIMIT)), "main", "nothing through the clone");
+        std::os::unix::fs::symlink("clones/c/x/../../../apart.git", root.join("via.git")).unwrap();
+        std::fs::write(apart.join(".git"), format!("gitdir: {}/via.git\n", root.display()))
+            .unwrap();
+        let e = run(&apart, &BRANCH, LIMIT).unwrap_err();
+        assert!(refused(&e) && e.to_string().contains("own clone"), "{e}");
+        std::fs::write(apart.join(".git"), format!("gitdir: {}/apart.git\n", root.display()))
+            .unwrap();
+        std::os::unix::fs::symlink(root.join("clones/c/x/../../../apart"), root.join("via"))
+            .unwrap();
+        let e = run(&root.join("via"), &BRANCH, LIMIT).unwrap_err();
+        assert!(refused(&e) && e.to_string().contains("own clone"), "{e}");
+        // A link that goes around it is fine.
+        std::os::unix::fs::symlink("x/../apart", root.join("around")).unwrap();
+        assert_eq!(out(run(&root.join("around"), &BRANCH, LIMIT)), "main");
+        crate::clone::forget_guard();
+        assert_eq!(out(run(&apart, &BRANCH, LIMIT)), "main", "with no clone recorded");
     }
 
     /// A ticket's worktree is found in its repository's records. Its own `.git` file, which its

@@ -277,10 +277,51 @@ pub fn parse_version(out: &str) -> Option<String> {
 /// A random (version 4) UUID, as Claude Code takes for `--session-id`. From the system's random
 /// source: std has no stable way to it, and the format is simple enough not to need a crate.
 pub fn uuid_v4() -> std::io::Result<String> {
+    Ok(uuid_from(random_bytes()?))
+}
+
+/// 16 random hex digits from the system's random source, for names and tokens no one can guess.
+pub fn random_hex() -> std::io::Result<String> {
+    let b: [u8; 8] = random_bytes()?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
     use std::io::Read;
-    let mut b = [0u8; 16];
+    let mut b = [0u8; N];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(uuid_from(b))
+    Ok(b)
+}
+
+/// The current user's home folder from the system's user list (`getpwuid_r`), never `HOME`, which
+/// a session's settings can set for the processes it starts.
+#[cfg(target_os = "linux")]
+pub fn passwd_home() -> Result<std::path::PathBuf, String> {
+    use std::ffi::CStr;
+    // SAFETY: getuid reads no memory and can't fail.
+    let uid = unsafe { libc::getuid() };
+    let mut buf = vec![0u8; 16 * 1024];
+    // SAFETY: a passwd of null pointers and zeros, which getpwuid_r fills in.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is to memory of this frame, `buf` with its length; the string it
+    // leaves in `pw` points into `buf`, which outlives its read below.
+    let rc = unsafe {
+        libc::getpwuid_r(uid, &raw mut pw, buf.as_mut_ptr().cast(), buf.len(), &raw mut found)
+    };
+    if rc != 0 || found.is_null() || pw.pw_dir.is_null() {
+        return Err(format!("couldn't look up user {uid}'s home folder in the system's user list"));
+    }
+    // SAFETY: getpwuid_r succeeded and the field isn't null, so it's a NUL-terminated string in
+    // `buf`.
+    let dir = unsafe { CStr::from_ptr(pw.pw_dir) };
+    use std::os::unix::ffi::OsStrExt;
+    let home = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+    if home.is_absolute() {
+        Ok(home)
+    } else {
+        Err(format!("user {uid}'s home folder in the system's user list isn't a full path"))
+    }
 }
 
 fn uuid_from(mut b: [u8; 16]) -> String {

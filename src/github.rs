@@ -781,6 +781,9 @@ pub struct Wanted {
     /// The PR the ticket shows: kept, rather than fetched again, when the list finds it unchanged
     /// (`unchanged`). None fetches the details of whichever PR is found.
     pub shown: Option<Pr>,
+    /// Its branch is its own, a sandboxed ticket's clone's: no worktree git finds for its key
+    /// stands in for it (`app::sync::pr_lookups`).
+    pub own_branch: bool,
 }
 
 /// What the PR list query found for one ticket: the PRs on its branch, and those that mention its
@@ -970,6 +973,7 @@ pub fn fetch(
         branch: branch.map(String::from),
         closes: closes.cloned(),
         shown: None,
+        own_branch: false,
     };
     let mut found = fetch_all(repo, std::slice::from_ref(&wanted), gh);
     found.pop().unwrap_or_else(|| Err("no lookup ran".into()))
@@ -2060,6 +2064,7 @@ mod tests {
             branch: branch.map(String::from),
             closes: closes.cloned(),
             shown: None,
+            own_branch: false,
         };
         let mut found = lookups(repo, &acme_web(), &[wanted], gh);
         (found.pop().unwrap(), calls.into_inner().unwrap())
@@ -2087,6 +2092,7 @@ mod tests {
             branch: None,
             closes: Some(closes.clone()),
             shown: None,
+            own_branch: false,
         };
         let mut found = lookups(Path::new("/src/acme"), here, &[wanted], gh);
         (found.pop().unwrap(), calls.into_inner().unwrap())

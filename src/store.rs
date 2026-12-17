@@ -101,6 +101,24 @@ pub struct Project {
     /// active account. The host is each call's own: the remote's, or GitHub Issues' repository's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_account: Option<String>,
+    /// Its tickets' sessions run sandboxed, each in a clone of its own (`clone::Record`). Saved
+    /// as `sandboxed`, never `sandbox`, which an earlier development build wrote
+    /// (`old_sandbox_state`); a state with it on is written in format 2 (`Format::of`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandboxed: bool,
+    /// Folders its sandboxed sessions may also read ("Also readable"), as typed (`~/path` or
+    /// `/path`); judged as each starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_readable: Vec<String>,
+    /// Hosts its sandboxed sessions may also reach ("Also reachable"), exact names with a port if
+    /// given (`sandbox::host`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_hosts: Vec<String>,
+    /// The links in Claude Code's folder the user had when Sandbox was last turned on for it,
+    /// each by its name and what it says (`sandbox::offer`): its sandboxed starts mount those
+    /// where they lead, and refuse at any other (`cage::config_layout`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_links: Vec<(String, String)>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -232,6 +250,10 @@ pub struct Ticket {
     /// transcript is there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<Fork>,
+    /// The id of the record of this ticket's sandboxed clone (`clone::Record`), which the ticket
+    /// points at, never at a path.
+    #[serde(default, rename = "clone", skip_serializing_if = "Option::is_none")]
+    pub clone_id: Option<String>,
     /// A fork whose CLI records its system prompt (Claude's `--system-prompt-snapshot`): its
     /// history carries the source's record, which every resume would send again in place of its
     /// own brief, so each of its starts turns recording off (`Cli::no_prompt_snapshot`).
@@ -458,26 +480,83 @@ impl Default for UiPrefs {
     }
 }
 
-/// The format of tickets.json and config.json this build writes, and the newest it reads: a file
-/// of a newer format is refused (`read_json`) rather than misread, and one with none is format 1.
-/// A new field doesn't raise it, since builds that don't know a field keep it (`Extra`); a change
-/// older builds would misread does, and is a breaking release.
-pub const FORMAT: u64 = 1;
+/// The newest format of tickets.json this build reads: a file of a newer format is refused
+/// (`read_json`) rather than misread, and one with none is format 1. A new field doesn't raise it,
+/// since builds that don't know a field keep it (`Extra`); a change older builds would misread
+/// does. Format 2 is written only for a state that uses sandboxed sessions (`Format::of`), which
+/// older builds must refuse rather than run a clone unsandboxed: every other state is still
+/// written in format 1, so the raise breaks only a downgrade after opting in.
+pub const TICKETS_FORMAT: u64 = 2;
 
-/// A saved file's `format`, written as this build's `FORMAT` whatever the file said: `read_json`
-/// has refused a newer one, and an older one was read into this build's shape.
+/// The same for config.json, which has a ceiling of its own: one file's raise lets this build read
+/// no newer form of the other.
+pub const CONFIG_FORMAT: u64 = 1;
+
+/// A file `read_json` reads: the newest format of it this build reads, and what else in its text
+/// it refuses before anything is read.
+pub trait Stored: serde::de::DeserializeOwned + Default {
+    const FORMAT: u64;
+    fn refused(_text: &str) -> Option<String> {
+        None
+    }
+}
+
+impl Stored for Saved {
+    const FORMAT: u64 = TICKETS_FORMAT;
+    fn refused(text: &str) -> Option<String> {
+        old_sandbox_state(text.as_bytes())
+    }
+}
+
+impl Stored for Config {
+    const FORMAT: u64 = CONFIG_FORMAT;
+}
+
+/// tickets.json's `format`: what the state needs (`Format::of`) rather than what the file said,
+/// as `read_json` has refused a newer one and an older one was read into this build's shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Format(u64);
+
+impl Default for Format {
+    fn default() -> Self {
+        Format(1)
+    }
+}
+
+impl Format {
+    /// tickets.json's format for a state with `projects` and `clones`: 2 while any project is
+    /// sandboxed or any clone has a record, else 1.
+    pub fn of(projects: &[Project], clones: &crate::clone::Records) -> Format {
+        Format(if clones.is_empty() && !projects.iter().any(|p| p.sandboxed) { 1 } else { 2 })
+    }
+}
+
+/// config.json's `format`, written as this build's `CONFIG_FORMAT` whatever the file said:
+/// `read_json` has refused a newer one, and an older one was read into this build's shape.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Format;
+pub struct ConfigFormat;
+
+impl Serialize for ConfigFormat {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(CONFIG_FORMAT)
+    }
+}
+
+impl<'de> Deserialize<'de> for ConfigFormat {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        u64::deserialize(d).map(|_| ConfigFormat)
+    }
+}
 
 impl Serialize for Format {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_u64(FORMAT)
+        s.serialize_u64(self.0)
     }
 }
 
 impl<'de> Deserialize<'de> for Format {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        u64::deserialize(d).map(|_| Format)
+        u64::deserialize(d).map(Format)
     }
 }
 
@@ -498,6 +577,10 @@ pub struct Saved {
     pub selected: usize,
     #[serde(default)]
     pub ui: UiPrefs,
+    /// Sandboxed sessions' clones (`clone::Record`), each owned by a ticket; any that can't be
+    /// used are kept as written (`clone::Held`).
+    #[serde(default, skip_serializing_if = "crate::clone::Records::is_empty")]
+    pub clones: crate::clone::Records,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -541,7 +624,11 @@ pub fn panics_log() -> String {
 #[cfg(test)]
 pub mod scratch {
     use std::cell::RefCell;
-    use std::path::PathBuf;
+    use std::ffi::{CStr, CString, OsStr, OsString};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -550,7 +637,7 @@ pub mod scratch {
     impl Drop for Dir {
         fn drop(&mut self) {
             // Still listed for `at_exit` when a write under way kept it from going.
-            let gone = std::fs::remove_dir_all(&self.0)
+            let gone = remove(&self.0)
                 .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |()| true);
             if gone {
                 live().retain(|d| *d != self.0);
@@ -567,8 +654,132 @@ pub mod scratch {
 
     extern "C" fn at_exit() {
         for dir in live().iter() {
-            let _ = std::fs::remove_dir_all(dir);
+            let _ = remove(dir);
         }
+    }
+
+    /// Removes the folder `path` and all in it, each folder opened to its owner first: a test
+    /// that fails before it opens up a folder it closed off (mode 000, as a kept clone is) leaves
+    /// nothing behind. Walked by descriptor, each name in the folder it was read from, so a link
+    /// is removed and never followed, even one that takes a folder's place meanwhile.
+    pub fn remove(path: &Path) -> io::Result<()> {
+        let parent = std::fs::File::open(path.parent().unwrap_or(Path::new("/")))?;
+        let name = path.file_name().ok_or_else(|| io::Error::other("no folder name"))?;
+        remove_at(parent.as_raw_fd(), name)
+    }
+
+    /// Removes `name` in `dir` (`remove`). One gone meanwhile, a child or itself, is as good as
+    /// removed: only the folder's own NotFound says it's gone (`Dir`'s drop), and a child another
+    /// thread of the test removed mustn't keep the folder.
+    fn remove_at(dir: RawFd, name: &OsStr) -> io::Result<()> {
+        match remove_walking(dir, name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    }
+
+    thread_local! {
+        /// A folder of this name is removed just as `remove` comes to open it up: as one another
+        /// thread removes meanwhile.
+        static GONE_MEANWHILE: RefCell<Option<OsString>> = const { RefCell::new(None) };
+    }
+
+    fn remove_walking(dir: RawFd, name: &OsStr) -> io::Result<()> {
+        let c = CString::new(name.as_bytes())?;
+        let failed = || Err(io::Error::last_os_error());
+        // A file or a link goes as it is.
+        // SAFETY: a descriptor that's open, and a NUL-terminated name that outlives the call.
+        if unsafe { libc::unlinkat(dir, c.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            // A folder: Linux says EISDIR, macOS EPERM.
+            Some(libc::EISDIR | libc::EPERM) => {}
+            Some(libc::ENOENT) => return Ok(()),
+            _ => return failed(),
+        }
+        // `try_with`: this runs as the thread's own folder goes too, after this may have.
+        if GONE_MEANWHILE.try_with(|g| g.borrow().as_deref() == Some(name)).unwrap_or(false) {
+            // SAFETY: as above.
+            unsafe { libc::unlinkat(dir, c.as_ptr(), libc::AT_REMOVEDIR) };
+        }
+        open_up(dir, &c)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: as above.
+        let fd = unsafe { libc::openat(dir, c.as_ptr(), flags) };
+        if fd < 0 {
+            return failed();
+        }
+        // SAFETY: a descriptor just opened, owned by nothing else.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        for child in names(&fd)? {
+            remove_at(fd.as_raw_fd(), &child)?;
+        }
+        // SAFETY: as above.
+        if unsafe { libc::unlinkat(dir, c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            return failed();
+        }
+        Ok(())
+    }
+
+    /// Opens up the folder `name` in `dir` to its owner (0700), never through a link.
+    fn open_up(dir: RawFd, name: &CStr) -> io::Result<()> {
+        // SAFETY: a descriptor that's open, and a NUL-terminated name that outlives the call.
+        if unsafe { libc::fchmodat(dir, name.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        // glibc before 2.32 has no fchmodat that follows no link: by the folder's descriptor.
+        #[cfg(target_os = "linux")]
+        if e.raw_os_error() == Some(libc::EOPNOTSUPP) {
+            return open_up_by_descriptor(dir, name);
+        }
+        Err(e)
+    }
+
+    /// What glibc 2.32's fchmodat does without following a link: the folder opened by its path
+    /// alone (a link refused), and changed through /proc's name for that descriptor.
+    #[cfg(target_os = "linux")]
+    fn open_up_by_descriptor(dir: RawFd, name: &CStr) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: a descriptor that's open, and a NUL-terminated name that outlives the call.
+        let fd = unsafe { libc::openat(dir, name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor just opened, owned by nothing else.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let at = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700))
+    }
+
+    /// The names in the open folder `fd`, but `.` and `..`.
+    fn names(fd: &OwnedFd) -> io::Result<Vec<OsString>> {
+        let own = fd.try_clone()?.into_raw_fd();
+        // SAFETY: a descriptor of a folder, which the stream owns from here.
+        let d = unsafe { libc::fdopendir(own) };
+        if d.is_null() {
+            // SAFETY: not taken by the stream, so still ours to close.
+            unsafe { libc::close(own) };
+            return Err(io::Error::last_os_error());
+        }
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: a stream that's open; the entry is read before the next call.
+            let entry = unsafe { libc::readdir(d) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: readdir's entry holds a NUL-terminated name.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if name != b"." && name != b".." {
+                names.push(OsStr::from_bytes(name).to_os_string());
+            }
+        }
+        // SAFETY: the stream, closed once.
+        unsafe { libc::closedir(d) };
+        Ok(names)
     }
 
     thread_local! {
@@ -606,6 +817,65 @@ pub mod scratch {
     /// Makes `dir`, another thread's folder, this thread's; it's left for that thread to remove.
     pub fn lend(dir: PathBuf) {
         LENT.with(|l| *l.borrow_mut() = Some(dir));
+    }
+
+    /// The way a folder is opened up where glibc can't: by its descriptor, a link refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opens_up_a_folder_by_its_descriptor() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = dir().join("open-up");
+        let outside = dir().join("open-up-outside");
+        std::fs::create_dir_all(root.join("shut")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        std::fs::set_permissions(root.join("shut"), PermissionsExt::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&outside, PermissionsExt::from_mode(0o500)).unwrap();
+        let parent = std::fs::File::open(&root).unwrap();
+        let name = |n: &str| CString::new(n).unwrap();
+        open_up_by_descriptor(parent.as_raw_fd(), &name("shut")).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&root.join("shut")), 0o700);
+        assert!(open_up_by_descriptor(parent.as_raw_fd(), &name("link")).is_err());
+        assert_eq!(mode(&outside), 0o500, "the link was followed");
+        std::fs::set_permissions(&outside, PermissionsExt::from_mode(0o700)).unwrap();
+    }
+
+    /// A folder in it that's gone as it's removed doesn't keep the rest: it's as good as removed.
+    #[test]
+    fn removes_a_folder_whose_child_goes_meanwhile() {
+        let root = dir().join("going");
+        std::fs::create_dir_all(root.join("a/gone")).unwrap();
+        std::fs::write(root.join("a/f"), "f").unwrap();
+        GONE_MEANWHILE.with(|g| *g.borrow_mut() = Some("gone".into()));
+        let removed = remove(&root);
+        GONE_MEANWHILE.with(|g| *g.borrow_mut() = None);
+        removed.unwrap();
+        assert!(!root.exists());
+    }
+
+    /// Closed-off folders go, and so do links, without what they lead to.
+    #[test]
+    fn removes_closed_off_folders_and_follows_no_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = dir().join("remove");
+        let outside = dir().join("outside");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("a/b/f"), "f").unwrap();
+        std::fs::write(outside.join("kept"), "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("a/link")).unwrap();
+        let shut =
+            |p: &Path| std::fs::set_permissions(p, PermissionsExt::from_mode(0o000)).unwrap();
+        shut(&root.join("a/b"));
+        shut(&root.join("a"));
+        std::fs::set_permissions(&outside, PermissionsExt::from_mode(0o500)).unwrap();
+        remove(&root).unwrap();
+        assert!(!root.exists());
+        assert!(outside.join("kept").exists());
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o500, "the link was followed");
+        std::fs::set_permissions(&outside, PermissionsExt::from_mode(0o700)).unwrap();
     }
 }
 
@@ -688,14 +958,59 @@ fn repo_hash(repo: &Path) -> String {
 }
 
 pub fn load() -> Result<Saved, String> {
-    read_json(&state_dir().join("tickets.json"))
+    let path = state_dir().join("tickets.json");
+    let saved: Saved = read_json(&path)?;
+    (saved.clones.check()).map_err(|why| format!("couldn't read {}: {why}", tilde(&path)))?;
+    Ok(saved)
+}
+
+/// What marks a state an earlier development build of sandboxed sessions wrote
+/// (`old_sandbox_state`).
+#[derive(Deserialize)]
+struct DevMarks {
+    #[serde(default)]
+    clones_left: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    tickets: Vec<DevTicket>,
+    #[serde(default)]
+    projects: Vec<DevProject>,
+}
+
+#[derive(Deserialize)]
+struct DevTicket {
+    #[serde(default)]
+    sandbox_clone: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct DevProject {
+    #[serde(default)]
+    sandbox: Option<serde::de::IgnoredAny>,
+}
+
+/// Why the saved state `text` is one a development build of sandboxed sessions wrote, in a shape
+/// this build doesn't read, if so: its clones in the tickets (`sandbox_clone`), a list of closed
+/// ones (`clones_left`), or a project's setting as it saved it (`sandbox`, where this build's is
+/// `sandboxed`). This build would drop them, losing track of the clones or starting a sandboxed
+/// project's sessions unsandboxed. Both readers of the state go by it: `read_json` and the git
+/// guard's (`clone::read_listed`).
+pub fn old_sandbox_state(text: &[u8]) -> Option<String> {
+    let marks: DevMarks = serde_json::from_slice(text).ok()?;
+    let old = marks.clones_left.is_some()
+        || marks.tickets.iter().any(|t| t.sandbox_clone.is_some())
+        || marks.projects.iter().any(|p| p.sandbox.is_some());
+    old.then(|| {
+        "it holds sandboxed sessions as an earlier development build saved them; close those \
+         tickets and turn the setting off with that build first"
+            .to_string()
+    })
 }
 
 /// Reads a saved file, or the default when there is none yet. Any other failure is an error and
 /// the file is left as it is: the first save would replace whatever couldn't be read, which may
-/// be every project and account, or state a newer taskman wrote. A file of a newer `FORMAT` is
-/// refused before anything else in it is read.
-pub fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+/// be every project and account, or state a newer taskman wrote. A file of a newer format than
+/// `T::FORMAT`, or one `T::refused`, is refused before anything else in it is read.
+pub fn read_json<T: Stored>(path: &Path) -> Result<T, String> {
     let left = "It was left as it is. If a newer taskman wrote it, run that one (taskman update installs the latest)";
     let aside = "otherwise fix the file, or move it aside to start without it.";
     let text = match std::fs::read_to_string(path) {
@@ -714,12 +1029,17 @@ pub fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Resul
         .ok()
         .and_then(|v| v.get("format")?.as_u64());
     if let Some(n) = format
-        && n > FORMAT
+        && n > T::FORMAT
     {
         return Err(format!(
-            "couldn't read {}: it's in format {n}, and this taskman reads format {FORMAT} and older\n{left}.",
-            tilde(path)
+            "couldn't read {}: it's in format {n}, and this taskman reads format {} and \
+             older\n{left}.",
+            tilde(path),
+            T::FORMAT
         ));
+    }
+    if let Some(why) = T::refused(&text) {
+        return Err(format!("couldn't read {}: {why}", tilde(path)));
     }
     serde_json::from_str(&text)
         .map_err(|e| format!("couldn't read {}: {e}\n{left}; {aside}", tilde(path)))
@@ -827,17 +1147,106 @@ pub fn save(saved: &Saved) -> anyhow::Result<()> {
 /// over it; a crash leaves the old file or the new one, never an empty or a half-written one. The
 /// folder is synced after, where the system lets it be, so the rename itself lasts too.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    write_renamed(path, bytes, true)
+    Ok(write_renamed(path, bytes, Sync::Lenient)?)
 }
 
 /// `write_atomic` without the syncs, for a file rewritten all the time whose loss costs nothing:
 /// the inbox heartbeat, of which only the time is read. Syncing it would commit the disk's
 /// journal every second for as long as taskman runs.
 pub fn write_unsynced(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    write_renamed(path, bytes, false)
+    Ok(write_renamed(path, bytes, Sync::None)?)
 }
 
-fn write_renamed(path: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
+/// `write_atomic` for a record whose loss would be taken for something it isn't (a sandboxed
+/// clone's byte reservation and counter, its imports' generations): every sync must succeed, the
+/// file's and then its folder's, or it's an error, never success. Elsewhere a system that can't
+/// sync keeps working; these records are new, so no setup that works today is refused.
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(dead_code, reason = "only sandboxed sessions' clones use it, on Linux")
+)]
+pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), Unlasting> {
+    write_renamed(path, bytes, Sync::Strict)
+}
+
+/// Makes a file a strict write left in place but `Unsure` last, or one already lasting stay so:
+/// its folder synced, any failure an error.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "only sandboxed sessions' clones use it, on Linux")
+)]
+pub fn make_last(path: &Path) -> std::io::Result<()> {
+    let path = &link_target(path);
+    match path.parent() {
+        Some(dir) => sync_folder(path, dir),
+        None => Ok(()),
+    }
+}
+
+/// Syncs folder `dir`, where `path` was just renamed in.
+fn sync_folder(path: &Path, dir: &Path) -> std::io::Result<()> {
+    let synced = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    // In place of the real sync's answer, so a caller that drops it fails the test.
+    #[cfg(test)]
+    let synced = {
+        let ending = FAIL_DIR_SYNC
+            .with_borrow_mut(|f| f.take_if(|end| path.to_string_lossy().ends_with(*end)).is_some());
+        let mut at = FAIL_DIR_SYNC_AT.lock().unwrap();
+        let exact = at.iter().position(|p| p == path).map(|k| at.remove(k)).is_some();
+        match ending || exact {
+            true => Err(std::io::Error::other("injected")),
+            false => synced,
+        }
+    };
+    #[cfg(not(test))]
+    let _ = path;
+    synced
+}
+
+/// A write that may not last, and whether the file was replaced.
+#[derive(Debug)]
+pub enum Unlasting {
+    /// The file is as it was.
+    NotWritten(std::io::Error),
+    /// The new file is in place, but a crash could still take it back: the caller can't count
+    /// on it, nor on its being gone.
+    Unsure(std::io::Error),
+}
+
+impl std::fmt::Display for Unlasting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unlasting::NotWritten(e) => write!(f, "{e}"),
+            Unlasting::Unsure(e) => write!(f, "written, but its folder couldn't be synced: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Unlasting {}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sync {
+    None,
+    /// What the system can't sync is kept unsynced.
+    Lenient,
+    Strict,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Has this thread's next strict write to a file whose name ends so fail its folder's sync,
+    /// once, after the rename.
+    pub(crate) static FAIL_DIR_SYNC: std::cell::RefCell<Option<&'static str>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Files whose next strict write, on any thread (a worker's), fails its folder's sync once, by
+/// their whole path: a test's own state folder, so no other test's.
+#[cfg(test)]
+pub(crate) static FAIL_DIR_SYNC_AT: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn write_renamed(path: &Path, bytes: &[u8], sync: Sync) -> Result<(), Unlasting> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -845,7 +1254,7 @@ fn write_renamed(path: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
     // A link (stow, home-manager) stays one: the file it leads to is what's written.
     let path = &link_target(path);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).map_err(Unlasting::NotWritten)?;
     }
     // This process's and this write's own, so two taskmans or two threads saving the same file
     // never rename each other's half-written one.
@@ -854,19 +1263,21 @@ fn write_renamed(path: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
     // The file's own mode carries over: a config.json kept at 0600 outside taskman's folder stays
     // so. A new file is the user's alone, whatever the umask.
     let mode = std::fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
-    let write = || -> anyhow::Result<()> {
+    let write = || -> std::io::Result<()> {
         let mut f =
             std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
         // `mode` above is masked by the umask; this isn't.
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.write_all(bytes)?;
-        // A system that can't sync a file (some network and virtual filesystems) still keeps it.
-        if sync
+        // A system that can't sync a file (some network and virtual filesystems) still keeps it,
+        // but for a strict write.
+        if sync != Sync::None
             && let Err(e) = f.sync_all()
-            && e.kind() != std::io::ErrorKind::Unsupported
-            && e.raw_os_error() != Some(libc::EINVAL)
+            && (sync == Sync::Strict
+                || e.kind() != std::io::ErrorKind::Unsupported
+                    && e.raw_os_error() != Some(libc::EINVAL))
         {
-            return Err(e.into());
+            return Err(e);
         }
         drop(f);
         std::fs::rename(&tmp, path)?;
@@ -874,13 +1285,17 @@ fn write_renamed(path: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
     };
     if let Err(e) = write() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        return Err(Unlasting::NotWritten(e));
     }
-    if sync
-        && let Some(dir) = path.parent()
-        && let Ok(d) = std::fs::File::open(dir)
-    {
-        let _ = d.sync_all();
+    let Some(dir) = path.parent() else { return Ok(()) };
+    match sync {
+        Sync::None => {}
+        Sync::Lenient => {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Sync::Strict => sync_folder(path, dir).map_err(Unlasting::Unsure)?,
     }
     Ok(())
 }
@@ -1218,7 +1633,7 @@ impl<'de> Deserialize<'de> for Layout {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Config {
     #[serde(default)]
-    pub format: Format,
+    pub format: ConfigFormat,
     #[serde(default)]
     pub accounts: Vec<Account>,
     /// Install new releases in the background; off only says one is out.
@@ -1295,7 +1710,7 @@ fn scrollback() -> usize {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            format: Format,
+            format: ConfigFormat,
             accounts: Vec::new(),
             auto_update: true,
             prefix: crate::keys::Prefix::default(),
@@ -1469,8 +1884,34 @@ pub fn project_name(repo: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A strict write whose folder can't be synced says so: the file is replaced, but it's no
+    /// success. One that can't be made at all leaves the file as it was.
+    #[test]
+    fn a_durable_write_says_when_it_may_not_last() {
+        let dir = scratch::dir();
+        let file = dir.join("a.reserved");
+        write_durable(&file, b"one").unwrap();
+        FAIL_DIR_SYNC.set(Some(".reserved"));
+        let Err(Unlasting::Unsure(_)) = write_durable(&file, b"two") else { panic!("lasting") };
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        write_durable(&file, b"three").unwrap();
+        let blocked = dir.join("in-the-way");
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        let Err(Unlasting::NotWritten(_)) = write_durable(&blocked, b"four") else {
+            panic!("written")
+        };
+        assert!(blocked.join("x").is_dir());
+        assert!(
+            std::fs::read_dir(&dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp"))
+        );
+    }
     use serde_json::Value;
 
     fn scratch(name: &str) -> PathBuf {
@@ -1481,10 +1922,7 @@ mod tests {
     }
 
     /// Reads `json` as a saved file; returns the result and whether the file is still as written.
-    fn read<T: serde::de::DeserializeOwned + Default>(
-        name: &str,
-        json: &str,
-    ) -> (Result<T, String>, bool) {
+    fn read<T: Stored>(name: &str, json: &str) -> (Result<T, String>, bool) {
         let path = scratch(name).join("tickets.json");
         std::fs::write(&path, json).unwrap();
         let res = read_json(&path);
@@ -1515,11 +1953,11 @@ mod tests {
     #[test]
     fn refuses_a_newer_format_and_leaves_the_file() {
         // Read first, whatever else in the file this build can't read either.
-        let newer = r#"{"format": 2, "projects": [{"name": "acme", "repo": "/src/acme", "tracker": {"provider": "youtrack", "site": "acme"}}]}"#;
+        let newer = r#"{"format": 3, "projects": [{"name": "acme", "repo": "/src/acme", "tracker": {"provider": "youtrack", "site": "acme"}}]}"#;
         let (res, kept) = read::<Saved>("format", newer);
         let e = res.unwrap_err();
         assert!(
-            e.contains("format 2") && e.contains("newer taskman wrote it, run that one"),
+            e.contains("format 3") && e.contains("newer taskman wrote it, run that one"),
             "{e}"
         );
         assert!(kept);
@@ -1577,6 +2015,118 @@ mod tests {
             let (config, _) = read::<Config>(&format!("{name}-config"), json);
             assert_eq!(serde_json::to_value(config.unwrap()).unwrap()["format"], 1);
         }
+    }
+
+    /// A state with no clones is written as before, in format 1 with no `clones` or `clone`; one
+    /// with a clone in format 2, which reads back the same.
+    #[test]
+    fn only_a_state_with_clones_is_written_in_format_2() {
+        let plain =
+            r#"{"projects":[],"tickets":[{"key":"ENG-52","repo":"/src/acme","cwd":"/src/acme"}]}"#;
+        let (saved, _) = read::<Saved>("format-plain", plain);
+        let mut saved = saved.unwrap();
+        saved.format = Format::of(&saved.projects, &saved.clones);
+        let text = serde_json::to_string(&saved).unwrap();
+        assert!(text.starts_with(r#"{"format":1,"#), "{text}");
+        assert!(!text.contains("clone"), "{text}");
+        let record = r#"{"id":"0123456789abcdef","owner":{"repo":"/src/acme","key":"ENG-52"},"path":"/c/ENG-52","real":"/c/ENG-52","token":"fedcba9876543210","branch":"eng-52","default":"main","stage":"ready"}"#;
+        let with = format!(
+            r#"{{"format":2,"tickets":[{{"key":"ENG-52","repo":"/src/acme","cwd":"/c/ENG-52","clone":"0123456789abcdef"}}],"clones":[{record}]}}"#
+        );
+        let (saved, _) = read::<Saved>("format-clones", &with);
+        let mut saved = saved.unwrap();
+        assert_eq!(saved.clones[0].stage, crate::clone::Stage::Ready);
+        assert_eq!(saved.tickets[0].clone_id.as_deref(), Some("0123456789abcdef"));
+        saved.format = Format::of(&saved.projects, &saved.clones);
+        let again = serde_json::to_value(&saved).unwrap();
+        assert_eq!(again["format"], 2);
+        assert_eq!(again["clones"][0], serde_json::from_str::<serde_json::Value>(record).unwrap());
+    }
+
+    /// A state an earlier development build of sandboxed sessions wrote, with its clones in the
+    /// tickets, a list of closed ones and a project's setting as it saved them.
+    pub(crate) const OLD_DEV_STATE: &str = r#"{"format":2,"projects":[{"name":"acme","repo":"/a","sandbox":{"on":true,"write":["~/notes"]}}],"tickets":[{"key":"ENG-52","repo":"/a","cwd":"/b","sandbox_clone":"/b"}],"clones_left":["/c"]}"#;
+
+    /// A state an earlier development build of sandboxed sessions wrote is refused by
+    /// `store::load`, not read with its clones or setting dropped, for each of its marks alone.
+    #[test]
+    fn refuses_an_old_development_sandbox_state() {
+        let path = state_dir().join("tickets.json");
+        std::fs::create_dir_all(state_dir()).unwrap();
+        let mut whole: Value = serde_json::from_str(OLD_DEV_STATE).unwrap();
+        std::fs::write(&path, OLD_DEV_STATE).unwrap();
+        assert!(load().unwrap_err().contains("earlier development build"));
+        let marks = [
+            |v: &mut Value| drop(v["projects"][0].as_object_mut().unwrap().remove("sandbox")),
+            |v: &mut Value| drop(v["tickets"][0].as_object_mut().unwrap().remove("sandbox_clone")),
+            |v: &mut Value| drop(v.as_object_mut().unwrap().remove("clones_left")),
+        ];
+        for (n, mark) in marks.iter().enumerate() {
+            // Only this mark left.
+            let mut one = whole.clone();
+            for (m, other) in marks.iter().enumerate() {
+                if m != n {
+                    other(&mut one);
+                }
+            }
+            std::fs::write(&path, one.to_string()).unwrap();
+            assert!(load().unwrap_err().contains("development build"), "{one}");
+            mark(&mut whole);
+        }
+        // Without any, it's read.
+        std::fs::write(&path, whole.to_string()).unwrap();
+        assert!(load().is_ok(), "{whole}");
+    }
+
+    /// A record that isn't as taskman writes it is held as the state is read, the rest read as
+    /// ever; one whose folder isn't a full path refuses the state.
+    #[test]
+    fn holds_records_it_didnt_write() {
+        let path = state_dir().join("tickets.json");
+        std::fs::create_dir_all(state_dir()).unwrap();
+        let record = r#"{"id":"../x","owner":{"repo":"/src/acme","key":"ENG-52"},"path":"/c/ENG-52","real":"/c/ENG-52","token":"fedcba9876543210","branch":"eng-52","default":"main","stage":"ready"}"#;
+        let ticket = r#"{"key":"ENG-70","repo":"/src/acme","cwd":"/src/acme"}"#;
+        let state = format!(r#"{{"format":2,"tickets":[{ticket}],"clones":[{record}]}}"#);
+        std::fs::write(&path, &state).unwrap();
+        let saved = load().unwrap();
+        assert_eq!((saved.tickets.len(), saved.clones.ok.len()), (1, 0));
+        let held = &saved.clones.held[0];
+        assert_eq!((held.id(), held.guard.id.as_str()), (Some("../x"), ""));
+        std::fs::write(&path, state.replace(r#""path":"/c/ENG-52""#, r#""path":"c""#)).unwrap();
+        assert!(load().unwrap_err().contains("isn't a full path"));
+    }
+
+    /// config.json has a ceiling of its own: a format 2 there is refused while tickets.json's
+    /// is read, and config.json is written in its own format whatever the file said.
+    #[test]
+    fn config_and_tickets_have_ceilings_of_their_own() {
+        let (config, kept) = read::<Config>("config-format", r#"{"format": 2}"#);
+        assert!(config.unwrap_err().contains("format 2"));
+        assert!(kept);
+        let (saved, _) = read::<Saved>("tickets-format", r#"{"format": 2}"#);
+        assert!(saved.is_ok());
+        let (config, _) = read::<Config>("config-format-0", r#"{"format": 0}"#);
+        let text = serde_json::to_string(&config.unwrap()).unwrap();
+        assert!(text.starts_with(r#"{"format":1,"#), "{text}");
+    }
+
+    /// A state is written in format 2 while a clone has a record, used or held.
+    #[test]
+    fn a_clone_raises_the_format() {
+        use crate::clone::Records;
+        let none = Records::default();
+        assert_eq!(Format::of(&[], &none), Format(1));
+        let r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        let mut value = serde_json::to_value(&r).unwrap();
+        assert_eq!(Format::of(&[], &Records { ok: vec![r], ..none.clone() }), Format(2));
+        value["token"] = "short".into();
+        let held: Records = serde_json::from_value(serde_json::json!([value])).unwrap();
+        assert_eq!((held.ok.len(), Format::of(&[], &held)), (0, Format(2)));
+        // So does a sandboxed project, with no clone yet.
+        let mut project = project("acme", "/src/acme");
+        assert_eq!(Format::of(std::slice::from_ref(&project), &none), Format(1));
+        project.sandboxed = true;
+        assert_eq!(Format::of(&[project], &none), Format(2));
     }
 
     /// tickets.json and config.json with a field this build doesn't know in each struct, as a
@@ -1718,6 +2268,23 @@ mod tests {
         assert_eq!(read.github, BTreeMap::from([("/src/acme".into(), Gh::Ready)]));
         let read: UiPrefs = serde_json::from_str(r#"{"github":["/src/acme"]}"#).unwrap();
         assert!(read.github.is_empty());
+    }
+
+    /// The state and config main saves for mock state (`tests/fixtures/state-main`, written by
+    /// main's own save) load, and save back byte for byte: a sandbox-off user's files are as main
+    /// left them, so main still reads them after a downgrade.
+    #[test]
+    fn main_state_saves_back_byte_for_byte() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state-main");
+        let tickets = std::fs::read(dir.join("tickets.json")).unwrap();
+        let config = std::fs::read(dir.join("config.json")).unwrap();
+        std::fs::create_dir_all(state_dir()).unwrap();
+        std::fs::write(state_dir().join("tickets.json"), &tickets).unwrap();
+        std::fs::write(config_path(), &config).unwrap();
+        save(&load().unwrap()).unwrap();
+        save_config(&load_config().unwrap()).unwrap();
+        assert_eq!(std::fs::read(state_dir().join("tickets.json")).unwrap(), tickets);
+        assert_eq!(std::fs::read(config_path()).unwrap(), config);
     }
 
     /// tickets.json and config.json as the first private build wrote them: its own serializer's
@@ -2185,6 +2752,10 @@ mod tests {
             closed_agents: Vec::new(),
             worktrees,
             github_account: None,
+            sandboxed: false,
+            sandbox_readable: Vec::new(),
+            sandbox_hosts: Vec::new(),
+            sandbox_links: Vec::new(),
             extra: Default::default(),
         };
         let reload = |p: Project| {

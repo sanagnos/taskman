@@ -53,9 +53,20 @@ pub struct TicketView {
     /// When its session's reading of the account's usage limits was last written, as last read
     /// (`limits::file`).
     pub(super) limits_stamp: Option<SystemTime>,
+    /// A sandboxed session's note that its branch wasn't brought in at its last import, or
+    /// didn't follow, or that an import was cut short (`App::read_imports`): whether nothing came
+    /// across, and why, as shown.
+    pub fetch_note: Option<(bool, String)>,
+    /// The known entries of Claude Code's folder that weren't there at its sandboxed session's
+    /// start (`sandbox::Policy::absent`): while that session runs, they rest on Claude Code's
+    /// rules alone for it, and its project's Sandbox row says so (`App::config_absent`).
+    pub config_absent: Vec<String>,
     /// When its session's record of what its conversations cost was last written, as last read
     /// (`spend::file`).
     pub(super) spend_stamp: Option<SystemTime>,
+    /// A sandboxed session's costs as its outbox gave them, in a ledger of its own
+    /// (`app::poll`), as a session's status line keeps its own file.
+    pub(super) outbox_spend: crate::spend::Ledger,
     /// A Local files ticket's file and its modification time when last read; the panel rereads
     /// it when either changes.
     pub local_file: Option<(PathBuf, Option<SystemTime>)>,
@@ -66,6 +77,9 @@ pub struct TicketView {
     /// The creation's id, which its result carries (`Msg::Worktree`): a result for an earlier
     /// creation, from before the ticket closed and was added again, isn't this one's.
     pub(super) creation_id: u64,
+    /// Its sandboxed session's preflight under way, which holds its claim until it answers.
+    #[cfg(target_os = "linux")]
+    pub(super) preflight: Option<super::preflight::Pending>,
     /// Added by `taskman add` and not selected since; the sidebar marks it.
     pub new: bool,
     /// Its session starts without being selected, once its last CLI is gone: an agent `taskman
@@ -84,6 +98,9 @@ pub struct TicketView {
     /// Which start of its session the pane runs (`launch::launch_id`), which its hooks' records
     /// name; see `takes`.
     pub(super) launch: Option<String>,
+    /// A sandboxed session's Stop counter as the poll last read it from its outbox (`outbox`):
+    /// any change is a turn's end.
+    pub(super) outbox_stop: Option<u64>,
     /// Why its session didn't start the last time it was tried: the owner lock couldn't be taken
     /// (`start_session`), as "<file>: <error>". Enter tries again.
     pub lock_error: Option<String>,
@@ -147,6 +164,27 @@ pub(super) enum Added {
 }
 
 impl TicketView {
+    /// Its claim, taken: the pane's, or that of a preflight under way, whose reply is then
+    /// dropped as no run's.
+    pub(super) fn take_hold(&mut self) -> Option<resume::Hold> {
+        #[cfg(target_os = "linux")]
+        if self.hold.is_none()
+            && let Some(pending) = self.preflight.take()
+        {
+            return Some(pending.into_hold());
+        }
+        self.hold.take()
+    }
+
+    /// Whether its sandboxed session's preflight is under way, holding its claim.
+    pub(super) fn preflighting(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.preflight.is_some() {
+            return true;
+        }
+        false
+    }
+
     pub(super) fn new(t: Ticket) -> Self {
         Self {
             t,
@@ -163,17 +201,23 @@ impl TicketView {
             jira_signal: None,
             gh_signal: None,
             limits_stamp: None,
+            fetch_note: None,
+            config_absent: Vec::new(),
             spend_stamp: None,
+            outbox_spend: Default::default(),
             local_file: None,
             creating: false,
             creation: None,
             creation_id: 0,
+            #[cfg(target_os = "linux")]
+            preflight: None,
             new: false,
             start: false,
             woken: false,
             name: None,
             hold: None,
             launch: None,
+            outbox_stop: None,
             lock_error: None,
             gone: None,
             away: None,
@@ -477,11 +521,17 @@ impl TicketView {
         worktree: Option<(PathBuf, String)>,
     ) -> bool {
         let mut changed = false;
+        // A clone ticket keeps its folder and its branch, its record's, whatever's found, so its
+        // session's work never runs outside the sandbox: neither a PR's branch nor a worktree is
+        // taken.
+        let own = self.t.clone_id.is_some();
+        let worktree = worktree.filter(|_| !own);
         let res = res.map(|found| {
             self.feed_pr(&found);
             // Adopt an open PR's branch; forget a remembered branch that's gone. A fork's branch
             // isn't the ticket's: anyone can open a PR that says it closes the issue.
             if let Some(p) = &found.pr
+                && !own
                 && p.state == PrState::Open
                 && !p.cross_repository
                 && self.t.branch.is_none()
@@ -489,7 +539,7 @@ impl TicketView {
                 self.t.branch = Some(p.head.clone());
                 changed = true;
             }
-            if found.branch_gone && worktree.is_none() && self.t.branch.is_some() {
+            if found.branch_gone && !own && worktree.is_none() && self.t.branch.is_some() {
                 self.t.branch = None;
                 changed = true;
             }
@@ -1343,6 +1393,31 @@ mod tests {
         );
     }
 
+    /// A sandboxed ticket's clone is its folder and branch whatever a lookup finds: neither a
+    /// PR's branch, nor a worktree git lists for its key, nor a branch said to be gone moves it
+    /// (its work stays in its clone). The PR still shows.
+    #[test]
+    fn a_clone_ticket_keeps_its_folder_and_branch() {
+        let clone = PathBuf::from("/src/clones/acme-ENG-52");
+        let t = Ticket {
+            cwd: clone.clone(),
+            branch: Some("eng-52".into()),
+            clone_id: Some("0123456789abcdef".into()),
+            ..ticket()
+        };
+        let mut tv = TicketView::new(t);
+        let wt = || Some((PathBuf::from("/src/acme-ENG-52"), "eng-52-wt".to_string()));
+        tv.take_pr(found(Some(pr("OPEN", "eng-52-login")), None, false), wt());
+        tv.take_pr(found(None, Some(14), true), wt());
+        tv.take_pr(found(None, None, true), None);
+        assert_eq!((&tv.t.cwd, tv.t.branch.as_deref()), (&clone, Some("eng-52")));
+        assert_eq!(tv.closed_pr, Some(14));
+        // Its clone still being made, it has no branch yet: a PR's isn't taken meanwhile.
+        tv.t.branch = None;
+        tv.take_pr(found(Some(pr("OPEN", "eng-52-login")), None, false), None);
+        assert_eq!(tv.t.branch, None);
+    }
+
     /// A PR from a fork names a branch its author chose, and anyone can open one saying it closes
     /// the issue: it shows in the panel, but the ticket doesn't take its branch.
     #[test]
@@ -1520,7 +1595,8 @@ mod tests {
         tv.status.seen = true;
         assert!(!tv.hook_reported(rec("needs"), false));
         assert!(tv.status.seen);
-        // A finished turn: unseen, not waiting on the user, and the panels refresh what's older than STALE.
+        // A finished turn: unseen, not waiting on the user, and the panels refresh what's older
+        // than STALE.
         let mut tv = TicketView::new(ticket());
         tv.jira.start(1);
         tv.jira.finish(Ok(Issue::default()));

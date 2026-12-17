@@ -57,6 +57,8 @@ pub fn taskman(dir: &Path) -> Command {
     }
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
     let path =
         format!("{}:{}", stub_tools(dir).display(), std::env::var("PATH").unwrap_or_default());
     cmd.env("XDG_STATE_HOME", dir.join("state"))
@@ -71,6 +73,9 @@ pub fn taskman(dir: &Path) -> Command {
         .env("TASKMAN_TEST_TMUX_TMP", dir.join("tmp"))
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        // The temporary folders the sessions it starts share: not the developer's own.
+        .env("TMPDIR", &tmp)
+        .env("CLAUDE_CODE_TMPDIR", &tmp)
         .env("PATH", path);
     cmd
 }
@@ -322,9 +327,16 @@ impl AsRef<std::ffi::OsStr> for Scratch {
 }
 
 pub fn scratch_dir(name: &str) -> Scratch {
+    scratch_dir_in(&std::env::temp_dir(), name)
+}
+
+/// `scratch_dir` in `base` rather than the temporary folder, removed the same way: for a test
+/// whose folders must be somewhere a sandboxed session's cage covers with nothing of its own, as it
+/// does `/tmp` and `/dev`.
+pub fn scratch_dir_in(base: &Path, name: &str) -> Scratch {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = base.join(format!(
         "taskman-{name}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)

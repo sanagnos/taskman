@@ -40,7 +40,9 @@ fn closed_while_created(key: &str, w: &close::Worktree) -> String {
         close::Worktree::Kept(path, why) => {
             format!("{what}. Kept {}: {why}", untrusted::path(path))
         }
-        close::Worktree::Asked(path) | close::Worktree::NotOurs(path) => {
+        close::Worktree::Asked(path)
+        | close::Worktree::NotOurs(path)
+        | close::Worktree::Clone(path, _) => {
             format!("{what}. Kept {}", untrusted::path(path))
         }
         close::Worktree::None => what,
@@ -100,6 +102,7 @@ impl App {
             .filter(|tv| {
                 tv.t.repo == *repo
                     && tv.t.agent.is_none()
+                    && !self.sandboxed(&tv.t)
                     && !tv.waiting()
                     && Some(tv.t.key.as_str()) != except
             })
@@ -120,6 +123,10 @@ impl App {
         }
         let proj = &self.projects[p];
         Err(match self.tickets.iter().find(|tv| tv.t.is(&proj.repo, key) && tv.t.agent.is_none()) {
+            // Its branch is in its own clone, which nothing else works in.
+            Some(tv) if self.sandboxed(&tv.t) => {
+                format!("{key} is sandboxed, so nothing stacks on it; start from the main branch")
+            }
             None => format!("{key} isn't open in {}; add it first", untrusted::line(&proj.name)),
             Some(tv) if tv.creating => {
                 format!("{key}'s worktree is still being created; try again in a moment")
@@ -168,11 +175,33 @@ impl App {
         if resume::peek(&resume::owner_file(&repo, &key)) == resume::Owner::Closing {
             return Err(resume::closing(&key));
         }
+        // A sandboxed project's ticket works in a clone of its own, made for it: never the main
+        // checkout, nor a worktree git finds for its key, where its work would run unsandboxed.
+        let sandboxed = self.projects[p].sandboxed;
+        if sandboxed && !create {
+            return Err(format!(
+                "{} is sandboxed: each of its tickets works in a clone of its own, never in the \
+                 main checkout; add {} with a clone, or turn Sandbox off",
+                untrusted::line(&self.projects[p].name),
+                untrusted::line(&key)
+            ));
+        }
+        let found = if sandboxed { None } else { github::find_worktree(&repo, &key) };
+        if let Some((path, _)) = &found
+            && let Some(r) = crate::clone::owner_of(path, &self.guards())?
+        {
+            return Err(format!(
+                "{}, which git lists as {}'s worktree: if that's stale, run git worktree prune, \
+                 then add it again",
+                crate::clone::a_clones(path, r),
+                untrusted::line(&key)
+            ));
+        }
         // What a hook of its last session wrote after the ticket closed (see `TicketView::takes`).
         remove_status_at(&store::status_file(&repo, &key));
         remove_log_at(&store::status_file(&repo, &key));
-        let found = github::find_worktree(&repo, &key);
-        let create = found.is_none() && create && self.gh(&repo) != github::Gh::NotGit;
+        let create =
+            sandboxed || (found.is_none() && create && self.gh(&repo) != github::Gh::NotGit);
         let (cwd, branch) = match found {
             Some((path, b)) => (path, Some(b)),
             None => (repo.clone(), None),
@@ -193,6 +222,7 @@ impl App {
             base: None,
             pending_worktree: None,
             fork: None,
+            clone_id: None,
             prompt_snapshot_off: false,
             extra: Default::default(),
         });
@@ -236,6 +266,13 @@ impl App {
     /// Runs the selected ticket's session in the main checkout after its worktree failed, as the
     /// user chose.
     pub(super) fn use_main_checkout(&mut self) {
+        if self.tickets.get(self.sel).is_some_and(|tv| self.sandboxed(&tv.t)) {
+            self.warn(format!(
+                "{} M isn't for a sandboxed ticket: its session runs in its own clone only",
+                keys::prefix()
+            ));
+            return;
+        }
         let Some(tv) = self.tickets.get_mut(self.sel) else { return };
         if tv.creating || tv.t.pending_worktree.as_ref().is_none_or(|w| w.error.is_none()) {
             self.warn(format!(
@@ -282,6 +319,15 @@ impl App {
             }
             return Ok(Added::Open(i));
         }
+        // Agents work in the main checkout, which a sandboxed project's sessions never do.
+        if self.projects[p].sandboxed {
+            return Err(format!(
+                "{} is sandboxed, and agents don't run sandboxed: turn its Sandbox off in its \
+                 settings ({} ,) to add one",
+                untrusted::line(&self.projects[p].name),
+                keys::prefix()
+            ));
+        }
         let key = store::agent_key(&self.projects[p].name, &name);
         // An agent added before the project was renamed can have it: agent web-x of project
         // acme is acme-web-x, and so is agent x once the project is acme-web.
@@ -327,6 +373,7 @@ impl App {
             base: None,
             pending_worktree: None,
             fork: None,
+            clone_id: None,
             prompt_snapshot_off: prompt_snapshot_off.unwrap_or(false),
             extra: Default::default(),
         };
@@ -385,8 +432,10 @@ impl App {
         }
         (self.close_check, self.close_unchecked, self.close_checking) = (None, None, None);
         self.mode = Mode::ConfirmClose;
-        // Not a worktree of taskman's: the dialog offers nothing.
-        let Some(tv) = self.tickets.get(self.sel).filter(|tv| own_worktree(tv)) else {
+        // Not a worktree of taskman's, or a sandboxed ticket, whose clone the close keeps (or,
+        // never ready, takes away): the dialog offers nothing.
+        let own = |tv: &&TicketView| own_worktree(tv) && tv.t.clone_id.is_none();
+        let Some(tv) = self.tickets.get(self.sel).filter(own) else {
             return;
         };
         let what = format!("checking {}'s worktree", tv.t.display());
@@ -458,11 +507,16 @@ impl App {
         if self.close_refusal(i).is_some() {
             return Err(close::Outcome::Elsewhere);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(why) = self.clone_busy(i) {
+            return Err(close::Outcome::Unsaved(why));
+        }
         let tv = &mut self.tickets[i];
         // Taken before anything changes; kept from the pane's session, else claimed now. A state
         // folder that can't be written doesn't stop tickets closing, only removing.
-        let from_pane = tv.hold.is_some();
-        let hold = match tv.hold.take() {
+        let taken = tv.take_hold();
+        let from_pane = taken.is_some();
+        let hold = match taken {
             Some(hold) => Ok(hold),
             None => match resume::take(&resume::owner_file(&tv.t.repo, &tv.t.key)) {
                 Ok(Ok(hold)) => Ok(hold),
@@ -475,6 +529,9 @@ impl App {
         // stays.
         let shown = self.shown(i);
         let tv = self.tickets.remove(i);
+        let clones = self.clones.clone();
+        #[cfg(target_os = "linux")]
+        self.close_clone(&tv.t);
         let (sel, p) = (self.sel, self.projects.iter().position(|p| p.repo == tv.t.repo));
         let closed = p.map(|p| (p, self.projects[p].closed_agents.clone()));
         if let Some(name) = &tv.t.agent
@@ -501,6 +558,7 @@ impl App {
             if let Some((p, closed)) = closed {
                 self.projects[p].closed_agents = closed;
             }
+            self.clones = clones;
             self.tickets.insert(i, tv);
             self.sel = sel;
             if from_pane {

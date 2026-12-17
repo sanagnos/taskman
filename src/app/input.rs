@@ -302,6 +302,22 @@ impl App {
                 self.move_key(key);
                 return;
             }
+            #[cfg(target_os = "linux")]
+            Mode::OfferConfig(offer) => {
+                // A list that doesn't fit scrolls at once, as scrolling answers nothing.
+                if offer.view.key(key.code)
+                    || !matches!(key.code, KeyCode::Enter | KeyCode::Esc)
+                    || offer.shown.elapsed() < ASK_ARMS
+                {
+                    return;
+                }
+                let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)
+                else {
+                    unreachable!()
+                };
+                self.answer_offer(*offer, key.code == KeyCode::Enter);
+                return;
+            }
             Mode::OfferTmux(_) if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) => return,
             Mode::OfferTmux(_) => {
                 let Mode::OfferTmux(id) = std::mem::replace(&mut self.mode, Mode::Normal) else {
@@ -424,7 +440,11 @@ impl App {
             }
             // Running in another terminal, or on its way there.
             _ if tv.away.is_some() => {}
-            _ if key.code == KeyCode::Enter && tv.background.is_some() => {
+            // Never a sandboxed session's (see the poll): Enter starts it again, as after any end.
+            _ if key.code == KeyCode::Enter
+                && tv.background.is_some()
+                && tv.t.clone_id.is_none() =>
+            {
                 self.stop_background_copy();
             }
             _ if key.code == KeyCode::Enter && tv.gone.is_some() => self.remake_worktree(self.sel),
@@ -635,6 +655,11 @@ impl App {
             }
             KeyCode::Char('t') if !self.tickets.is_empty() => self.hand_off(),
             KeyCode::Char('f') if !self.tickets.is_empty() => self.open_fork_form(),
+            #[cfg(target_os = "linux")]
+            KeyCode::Char('F') => self.open_kept(),
+            // Sandboxed tickets are Linux only, so none has a clone to keep elsewhere.
+            #[cfg(not(target_os = "linux"))]
+            KeyCode::Char('F') => self.toast("No clones are kept"),
             KeyCode::Char('v') => self.open_history(),
             KeyCode::Char('l') => self.open_links(),
             KeyCode::Char('~') => self.open_log(),

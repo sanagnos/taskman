@@ -175,7 +175,14 @@ impl App {
                 let branch = tv.t.branch.clone();
                 // Fetched in full, whatever the panel shows: the PR decides `--merged`.
                 let shown = None;
-                wanted.push(github::Wanted { key: tv.t.key.clone(), branch, closes, shown });
+                let own_branch = tv.t.clone_id.is_some();
+                wanted.push(github::Wanted {
+                    key: tv.t.key.clone(),
+                    branch,
+                    closes,
+                    shown,
+                    own_branch,
+                });
             }
         }
         if ids.is_empty() {
@@ -184,8 +191,9 @@ impl App {
         }
         let report = self.reporter();
         let login = self.github_login(&req.repo);
+        let clones = self.guards();
         std::thread::spawn(store::job(move || {
-            report.send_lookups(&req.repo, login.as_deref(), ids, wanted);
+            report.send_lookups(&req.repo, login.as_deref(), ids, wanted, &clones);
             // After the lookups' messages, so the panels hold what they found.
             report.send(Msg::Close(id, req));
         }));
@@ -285,6 +293,12 @@ impl App {
             let keep_new = (close.keep_worktree && tv.creating).then_some(tv.creation_id);
             let plan = if tv.t.agent.is_some() || path == repo {
                 Plan::Done(close::Outcome::Closed(close::Worktree::None))
+            } else if let Some(id) = &tv.t.clone_id {
+                let ready = self
+                    .clones
+                    .iter()
+                    .any(|r| &r.id == id && r.stage == crate::clone::Stage::Ready);
+                Plan::Done(close::Outcome::Closed(close::Worktree::Clone(path, ready)))
             } else if !own_worktree(tv) {
                 Plan::Done(close::Outcome::Closed(close::Worktree::NotOurs(path)))
             } else if close.keep_worktree {
@@ -607,7 +621,9 @@ impl App {
                 }
                 add::Item::Ticket { key, title } => {
                     let proj = &self.projects[p];
-                    let create = req.worktree.unwrap_or_else(|| proj.worktrees.creates());
+                    // A sandboxed project's default is its clone; `--no-worktree` is refused.
+                    let create =
+                        req.worktree.unwrap_or_else(|| proj.sandboxed || proj.worktrees.creates());
                     match self.add_ticket(p, key.clone(), req.cli, create, base.clone(), false) {
                         Ok(Added::Open(_)) => {
                             add::Line::ok(format!("{key} is already open in taskman"))
@@ -698,7 +714,14 @@ impl App {
         } else {
             format!(" \"{}\"", util::truncate(&untrusted::line(title), 60))
         };
-        let place = if tv.creating {
+        let folder = || {
+            let pending = tv.t.pending_worktree.as_ref().and_then(|p| p.folder.clone());
+            pending
+                .unwrap_or_else(|| worktree::folder_path(worktree::BESIDE, &proj.repo, &tv.t.key))
+        };
+        let place = if tv.creating && proj.sandboxed {
+            format!("making its sandboxed clone {}", untrusted::path(&folder()))
+        } else if tv.creating {
             format!(
                 "creating worktree {}",
                 untrusted::path(&worktree::folder_path(

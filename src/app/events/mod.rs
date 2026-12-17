@@ -17,6 +17,8 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 mod accounts;
 mod add_form;
 mod answer;
+#[cfg(target_os = "linux")]
+mod clones;
 mod feed;
 mod find;
 mod fork;
@@ -152,6 +154,38 @@ fn list_rows(app: &App) -> std::ops::Range<u16> {
 
 // ---- sessions, their claims and saving -----------------------------------------------------
 
+/// A folder closed to writes (mode 500) until it's dropped, so a test that fails part-way still
+/// leaves it as it was.
+#[cfg(target_os = "linux")]
+struct Shut(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+fn shut(dir: &std::path::Path) -> Shut {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    Shut(dir.to_path_buf())
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Shut {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Whether the tests run as root, whom a folder closed to writes doesn't stop: a test that needs
+/// it to says it's skipped, rather than pass for nothing.
+#[cfg(target_os = "linux")]
+fn skipped_as_root() -> bool {
+    // SAFETY: geteuid reads no memory and can't fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    if root {
+        eprintln!("skipped: as root, a folder's mode doesn't stop a write");
+    }
+    root
+}
+
 /// Holds ticket `key`'s claim as `taskman resume` does while it runs the session elsewhere.
 fn held_outside(key: &str) -> resume::Hold {
     let mut hold = resume::take(&resume::owner_file("/src/acme".as_ref(), key)).unwrap().unwrap();
@@ -269,7 +303,8 @@ fn request(id: &str, req: &serde_json::Value) {
 }
 
 fn reply(id: &str) -> Vec<add::Line> {
-    store::read_json(&store::state_dir().join("inbox").join(format!("{id}.reply.json"))).unwrap()
+    let path = store::state_dir().join("inbox").join(format!("{id}.reply.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
 // ---- forms ---------------------------------------------------------------------------------
@@ -366,7 +401,8 @@ fn choose(app: &mut App, label: &str, value: &str) {
 /// read and then its verdict).
 fn submit(app: &mut App) {
     app.on_key(key(KeyCode::Enter));
-    while settings_form(app).checking.is_some() {
+    // What a save opens over Settings, such as Sandbox's offer, ends the wait.
+    while matches!(&app.mode, Mode::Settings(s) if s.form.checking.is_some()) {
         settle(app);
     }
 }

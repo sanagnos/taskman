@@ -154,6 +154,10 @@ pub(super) enum Msg {
     PrefixTip(String),
     /// The OS keychain to save tokens to, or None: there's none.
     Keychain(Option<crate::keychain::Keychain>),
+    /// What Claude Code's folder lacked at taskman's start, of what the offer makes
+    /// (`App::look_at_config`).
+    #[cfg(target_os = "linux")]
+    ConfigAbsent(Vec<String>),
     /// A session's process tree was looked at (`App::scan`): its ticket, the start it belongs to,
     /// why, and the pids under its CLI.
     Scanned(Id, String, super::sleep::Scan, Result<std::collections::HashSet<u32>, String>),
@@ -171,6 +175,12 @@ pub(super) enum Msg {
     /// The account's usage limits a resumed session's transcript last held, read as it started
     /// (`App::read_limits`): its ticket, and the reading.
     Limits(Id, crate::limits::Reading),
+    /// A sandboxed session's clone's worker reported (`clones::Reply`).
+    #[cfg(target_os = "linux")]
+    Clone(super::clones::Reply),
+    /// A sandboxed start's preflight answered (`preflight::Reply`).
+    #[cfg(target_os = "linux")]
+    Preflight(Box<super::preflight::Reply>),
 }
 
 /// Where the threads send their `Msg`s: the App's channel, and the event loop's wake-up pipe
@@ -258,10 +268,11 @@ impl Reporter {
         login: Option<&str>,
         ids: Vec<(u64, String)>,
         wanted: Vec<github::Wanted>,
+        clones: &[crate::clone::Record],
     ) {
         let keys: Vec<&str> = ids.iter().map(|(_, k)| k.as_str()).collect();
         let what = format!("looking up the PRs of {}", keys.join(", "));
-        let found = match self.reported(&what, || pr_lookups(repo, login, wanted)) {
+        let found = match self.reported(&what, || pr_lookups(repo, login, wanted, clones)) {
             Ok(found) => found,
             Err(e) => ids.iter().map(|_| (Err(e.clone()), None)).collect(),
         };
@@ -286,14 +297,16 @@ pub(super) type LookedUp = (Result<github::Lookup, String>, Option<(PathBuf, Str
 /// Looks up the PRs of tickets in `repo`, in order: one that `closes` each one's issue, else on
 /// its worktree's branch, else on the branch it remembers; each with the worktree git found for
 /// it. git lists the worktrees once, and gh lists the PRs of them all in one query, as the
-/// project's own GitHub account (`login`) when it names one.
+/// project's own GitHub account (`login`) when it names one. No worktree is taken in a sandboxed
+/// ticket's clone (`clones`), nor where it can't be told.
 pub(super) fn pr_lookups(
     repo: &Path,
     login: Option<&str>,
     mut wanted: Vec<github::Wanted>,
+    clones: &[crate::clone::Record],
 ) -> Vec<LookedUp> {
     let list = github::worktrees(repo).unwrap_or_default();
-    let worktrees: Vec<_> = wanted.iter().map(|w| github::pick_worktree(&list, &w.key)).collect();
+    let worktrees = picked(&list, &wanted, clones);
     for (w, wt) in wanted.iter_mut().zip(&worktrees) {
         if let Some((_, b)) = wt {
             w.branch = Some(b.clone());
@@ -302,6 +315,22 @@ pub(super) fn pr_lookups(
     let caller = github::Caller::new(repo, login);
     let found = github::fetch_all(repo, &wanted, |args| caller.run(args));
     found.into_iter().zip(worktrees).collect()
+}
+
+/// The worktree of git's `list` each of `wanted` takes. A clone ticket's branch is its own: no
+/// worktree found for its key is taken: its clone is its only folder. Nor is a worktree git still
+/// lists where a clone now is, or where it can't be told, for an ordinary ticket, which would work
+/// in a clone.
+fn picked(
+    list: &[github::Worktree],
+    wanted: &[github::Wanted],
+    clones: &[crate::clone::Record],
+) -> Vec<Option<(PathBuf, String)>> {
+    let ordinary = |path: &PathBuf| matches!(crate::clone::owner_of(path, clones), Ok(None));
+    (wanted.iter())
+        .map(|w| if w.own_branch { None } else { github::pick_worktree(list, &w.key) })
+        .map(|wt| wt.filter(|(path, _)| ordinary(path)))
+        .collect()
 }
 
 impl App {
@@ -410,6 +439,11 @@ impl App {
                         }
                     });
                 }
+                #[cfg(target_os = "linux")]
+                // Saved as each is applied.
+                Msg::Clone(reply) => self.on_clone(reply),
+                #[cfg(target_os = "linux")]
+                Msg::Preflight(reply) => self.preflown(*reply),
                 Msg::Removed(res) => {
                     toasts.push(match res {
                         Ok(done) => (Level::Info, done),
@@ -449,6 +483,8 @@ impl App {
                 Msg::Gh(repo, login, _) if login != self.github_login(&repo) => {}
                 Msg::Gh(repo, _, gh) => changed |= self.gh_checked(repo, gh),
                 Msg::Keychain(k) => self.keychain_probed(k),
+                #[cfg(target_os = "linux")]
+                Msg::ConfigAbsent(absent) => self.config_looked_at(&absent),
                 Msg::Machine(m) => self.machine_found(m),
                 Msg::Turns(id, turns) => self.turns_read(&id, turns),
                 Msg::LatestMessages(read) => self.latest_messages_read(read),
@@ -554,12 +590,20 @@ impl App {
                 let shown = keeps_details(i == self.sel, tv.pr.loud)
                     .then(|| tv.pr.data.clone().flatten())
                     .flatten();
-                wanted.push(github::Wanted { key: tv.t.key.clone(), branch, closes, shown });
+                let own_branch = tv.t.clone_id.is_some();
+                wanted.push(github::Wanted {
+                    key: tv.t.key.clone(),
+                    branch,
+                    closes,
+                    shown,
+                    own_branch,
+                });
             }
             let report = report.clone();
             let login = self.github_login(&repo);
+            let clones = self.guards();
             std::thread::spawn(store::job(move || {
-                report.send_lookups(&repo, login.as_deref(), ids, wanted);
+                report.send_lookups(&repo, login.as_deref(), ids, wanted, &clones);
             }));
         }
     }
@@ -597,6 +641,9 @@ impl App {
             tv.jira.request(true);
             tv.pr.request(true);
         }
+        // A sandboxed ticket's branch, brought in from its clone.
+        #[cfg(target_os = "linux")]
+        self.want_import(self.sel, true);
         let repos = self.selected().map(|tv| vec![tv.t.repo.clone()]).unwrap_or_default();
         self.check_github(repos);
     }
@@ -660,6 +707,19 @@ impl App {
     /// Creates the ticket's pending worktree in the background; its session waits for it. The
     /// tracker fetch for the branch name fills the tracker panel too.
     pub(super) fn create_worktree(&mut self, p: usize, i: usize) {
+        if self.projects[p].sandboxed || self.tickets[i].t.clone_id.is_some() {
+            #[cfg(target_os = "linux")]
+            return self.create_clone(p, i);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let pending = self.tickets[i].t.pending_worktree.get_or_insert_default();
+                pending.error = Some(
+                    "sandboxed sessions are Linux only for now: turn Sandbox off for this project"
+                        .into(),
+                );
+                return;
+            }
+        }
         let access = self.access(&self.tickets[i].t);
         let later = match access {
             Access::Reading => self.trackers.access_later(&self.config, &self.projects[p]),
@@ -763,6 +823,33 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::test_support::ago;
+
+    /// A PR lookup takes no worktree for a clone ticket, nor one in a clone's folder for an
+    /// ordinary ticket, which would move its folder and branch there.
+    #[test]
+    fn a_lookup_takes_no_worktree_in_a_clone() {
+        let record = crate::clone::tests::record(crate::clone::Stage::Ready);
+        let worktree = |path: &str, branch: &str| github::Worktree {
+            path: path.into(),
+            branch: Some(branch.into()),
+            locked: None,
+        };
+        let list =
+            [worktree("/work/clones/ENG-52", "eng-7-spike"), worktree("/work/eng-8", "eng-8")];
+        let wanted = |key: &str, own_branch: bool| github::Wanted {
+            key: key.into(),
+            branch: None,
+            closes: None,
+            shown: None,
+            own_branch,
+        };
+        let wanted = [wanted("ENG-7", false), wanted("ENG-8", false), wanted("ENG-8", true)];
+        let eng8 = Some(("/work/eng-8".into(), "eng-8".to_string()));
+        assert_eq!(picked(&list, &wanted, &[record]), [None, eng8.clone(), None]);
+        let ordinary = picked(&list, &wanted, &[]);
+        assert_eq!(ordinary[0], Some(("/work/clones/ENG-52".into(), "eng-7-spike".to_string())));
+        assert_eq!(ordinary[1..], [eng8, None]);
+    }
 
     #[test]
     fn refreshes_remote_data_when_due_and_keeps_the_last_good_value() {

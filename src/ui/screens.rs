@@ -695,7 +695,7 @@ fn prefix_menu_on_a_short_screen() {
 fn help() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 80, 72);
+    let screen = draw(&mut app, 80, 74);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -705,7 +705,7 @@ fn help() {
 fn help_on_a_wide_screen() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 120, 65);
+    let screen = draw(&mut app, 120, 66);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -788,6 +788,74 @@ fn tmux_offer() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
+/// Turning Sandbox on offers to make what Claude Code's folder lacks, and lists its links, which
+/// are kept as the user's; with nothing lacking, only the links, and only OK.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_config_offer() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut app = acme_app();
+    let odd = std::ffi::OsStr::from_bytes(b"../dotfiles/ag\xffents");
+    let offer = |absent: Vec<&'static str>| {
+        Mode::OfferConfig(Box::new(crate::app::ConfigOffer {
+            repo: "/src/acme".into(),
+            cfg: "/home/tester/.claude".into(),
+            absent,
+            links: vec![
+                ("skills".into(), "../dotfiles/skills".into()),
+                // Not text, so it can't be kept.
+                ("agents".into(), odd.into()),
+            ],
+            shown: std::time::Instant::now(),
+            view: Default::default(),
+        }))
+    };
+    app.mode = offer(vec!["CLAUDE.md", "agents", "keybindings.json", "ide"]);
+    assert_snapshot!("sandbox_config_offer", draw(&mut app, 100, 30));
+    app.mode = offer(Vec::new());
+    assert_snapshot!("sandbox_config_offer_links_only", draw(&mut app, 100, 30));
+}
+
+/// On an 80x24 terminal, and on a shorter one with more links than fit, the offer's question,
+/// note and keys stay on screen, and the list between them scrolls, saying what's below.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_config_offer_on_small_terminals() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut app = acme_app();
+    let offer = |links: Vec<(std::ffi::OsString, std::path::PathBuf)>| {
+        Mode::OfferConfig(Box::new(crate::app::ConfigOffer {
+            repo: "/src/acme".into(),
+            cfg: "/home/tester/.claude".into(),
+            absent: vec!["CLAUDE.md", "agents", "keybindings.json", "ide"],
+            links,
+            shown: std::time::Instant::now(),
+            view: Default::default(),
+        }))
+    };
+    let shows_all_but_the_list = |screen: &str| {
+        assert!(screen.contains("Make what ~/.claude lacks?"), "{screen}");
+        assert!(screen.contains("CLAUDE.md, agents/, keybindings.json, ide/"), "{screen}");
+        assert!(screen.contains("Enter make them   Esc not now"), "{screen}");
+        assert!(screen.contains("Nothing there is changed or replaced."), "{screen}");
+    };
+    // `sandbox_config_offer`'s, which takes more rows than 80x24 has.
+    let odd = std::ffi::OsStr::from_bytes(b"../dotfiles/ag\xffents");
+    app.mode =
+        offer(vec![("skills".into(), "../dotfiles/skills".into()), ("agents".into(), odd.into())]);
+    let screen = draw(&mut app, 80, 24);
+    shows_all_but_the_list(&screen);
+    assert!(screen.contains("more lines"), "{screen}");
+    assert_snapshot!("sandbox_config_offer_80x24", screen);
+    let many =
+        (0..12).map(|n| (format!("link{n}").into(), format!("../dotfiles/{n}").into())).collect();
+    app.mode = offer(many);
+    let screen = draw(&mut app, 80, 18);
+    shows_all_but_the_list(&screen);
+    assert!(screen.contains("more lines"), "{screen}");
+    assert_snapshot!("sandbox_config_offer_short", screen);
+}
+
 /// `prefix l`: the ticket's links from its panels, then the session's, newest first; a link
 /// that doesn't open in a browser is dimmed and says it can be copied.
 #[test]
@@ -832,6 +900,24 @@ fn close_dialog_offering_to_delete_ignored_files() {
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// A sandboxed ticket's close keeps its clone, once ready, and says so rather than what it says of
+/// a worktree; one still being made holds no work.
+#[test]
+fn close_dialog_for_a_sandboxed_clone() {
+    for stage in [crate::clone::Stage::Ready, crate::clone::Stage::Cloning] {
+        let mut app = acme_app();
+        let i = app.sel;
+        let mut r = crate::clone::tests::record(stage);
+        r.owner.repo = app.tickets[i].t.repo.clone();
+        app.tickets[i].t.clone_id = Some(r.id.clone());
+        app.clones.push(r);
+        app.mode = Mode::ConfirmClose;
+        insta::with_settings!({ snapshot_suffix => format!("{stage:?}").to_lowercase() }, {
+            assert_snapshot!(draw(&mut app, 80, 24));
+        });
+    }
 }
 
 #[test]
@@ -1143,6 +1229,29 @@ fn project_settings_gh_account() {
         }
         app.on_key(crate::app::test_support::key(KeyCode::Tab));
     }
+    assert_snapshot!(crate::app::test_support::draw_cursor(&mut app, 120, 40));
+}
+
+/// A sandboxed project's settings, at its Sessions section: the hint, and what else its sessions
+/// may read and reach.
+#[test]
+fn project_settings_sandboxed() {
+    let mut app = acme_app();
+    app.projects[0].sandboxed = true;
+    app.projects[0].sandbox_readable = vec!["~/notes".into()];
+    app.projects[0].sandbox_hosts = vec!["git.example.com:8443".into(), "10.0.0.2".into()];
+    app.open_settings(SettingsItem::Project(0), true);
+    crate::app::test_support::answer_choices(&mut app, Ok(&[("ENG", "Engineering")]));
+    crate::app::test_support::gh_lists(&mut app, "github.com", &["you", "you-work"]);
+    for _ in 0..30 {
+        let Mode::Settings(s) = &app.mode else { panic!("Settings closed") };
+        if s.form.fields[s.form.focus].label == "Also reachable" {
+            break;
+        }
+        app.on_key(crate::app::test_support::key(KeyCode::Tab));
+    }
+    let Mode::Settings(s) = &app.mode else { panic!("Settings closed") };
+    assert_eq!(s.form.fields[s.form.focus].label, "Also reachable");
     assert_snapshot!(crate::app::test_support::draw_cursor(&mut app, 120, 40));
 }
 
@@ -2268,6 +2377,30 @@ fn a_turn_opened() {
     assert_snapshot!(screen);
 }
 
+/// A sandboxed ticket whose clone failed: said as the clone, with no main checkout offered.
+#[test]
+fn a_sandboxed_clone_that_failed() {
+    let mut app = acme_app();
+    app.projects[0].sandboxed = true;
+    select(&mut app, "ENG-53");
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-53").unwrap();
+    let pending = app.tickets[i].t.pending_worktree.get_or_insert_default();
+    pending.error = Some("git init failed: no space left on device".into());
+    assert_snapshot!(draw(&mut app, 100, 24));
+}
+
+/// A sandboxed ticket whose branch wasn't fetched at its last turn's end: its pane's header says
+/// so until a fetch brings it in.
+#[test]
+fn a_branch_not_fetched() {
+    let mut app = acme_app();
+    draw(&mut app, 100, 24);
+    attach(&mut app, "ENG-52", SESSION);
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+    app.tickets[i].fetch_note = Some((true, "its clone at /work/clones/ENG-52 is gone".into()));
+    assert_snapshot!(draw(&mut app, 100, 24));
+}
+
 // ---- the Tiles layout (`app::tiles`) -----------------------------------------------------------
 
 /// `acme_app` in the Tiles layout, laid out at `w` by `h`, on every project.
@@ -2336,6 +2469,24 @@ fn help_on_the_tiles() {
     assert!(screen.contains("On the tiles: the arrows move"), "{screen}");
     assert!(screen.contains("second click (or Enter) opens it"), "{screen}");
     assert_snapshot!(screen);
+}
+
+/// A sandboxed ticket's session in the tiles has the same header as in the sidebar's layout,
+/// its notes on its last fetch included.
+#[test]
+fn tiles_session_says_its_branch_wasnt_fetched() {
+    let mut app = tiled(160, 40);
+    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Enter));
+    draw(&mut app, 160, 40);
+    attach(&mut app, "ENG-52", SESSION);
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+    for (none, badge) in [(true, " not fetched"), (false, " branch kept")] {
+        app.tickets[i].fetch_note = Some((none, "its clone at /work/clones/ENG-52 is gone".into()));
+        let screen = draw(&mut app, 160, 40);
+        let header = screen.lines().find(|l| l.contains("All projects")).unwrap();
+        assert!(header.contains(badge), "{screen}");
+    }
 }
 
 /// The first click on a card only points at it, and the footer says how to open it.

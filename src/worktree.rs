@@ -136,6 +136,11 @@ pub fn create(
     };
     // Where the worktree's folder is, before the fetch, which takes a while (`not_plain`).
     let led = folder.parent().map(leads_to);
+    // Never at, in or around a sandboxed session's clone, as written or where it leads.
+    crate::clone::apart(folder)?;
+    if let (Some(led), Some(name)) = (&led, folder.file_name()) {
+        crate::clone::apart(&led.join(name))?;
+    }
     let list = github::worktrees(repo).unwrap_or_default();
     let listed = list.iter().find(|w| same_path(&w.path, folder));
     if !folder.exists()
@@ -179,15 +184,7 @@ pub fn create(
     let has_origin = ok(&git(repo, &["remote", "get-url", "origin"]));
     let fetched = has_origin.then(|| fetch(repo));
     let f = folder.to_string_lossy();
-    let local =
-        ok(&git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]));
-    let remote = has_origin
-        && ok(&git(
-            repo,
-            &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")],
-        ));
-    let mut note = None;
-    let mut stacked = false;
+    let Start { from, note, stacked } = start_of(repo, branch, base, fetched.as_ref());
     // Checked again here, after the fetch, as git creates the folder: one that appeared meanwhile,
     // or a link put on the way to it, would have git check the branch out wherever the link leads.
     // A session can write the main checkout, `.claude/worktrees/` included, where inside worktrees
@@ -195,34 +192,11 @@ pub fn create(
     if let Some(why) = not_plain(folder, led.as_deref()) {
         return Err(why);
     }
-    let out = if local {
-        add(repo, &[&f, branch])
-    } else if remote {
+    let out = match &from {
+        StartFrom::Local => add(repo, &[&f, branch]),
         // The full ref: a local branch named `origin/<branch>` makes `origin/<branch>` ambiguous.
-        add(repo, &["--track", "-b", branch, &f, &format!("refs/remotes/origin/{branch}")])
-    } else {
-        let start = base.and_then(|b| {
-            let start = start_point(repo, b, has_origin);
-            if start.is_none() {
-                note = Some(format!("{b} is gone (merged?), so it starts from the default branch"));
-            }
-            start
-        });
-        stacked = start.is_some();
-        let fetched_ok = matches!(fetched, Some(Ok(())));
-        let start = match start.or_else(|| fetched_ok.then(|| default_branch(repo)).flatten()) {
-            Some(b) => b,
-            None => {
-                if let Some(fetched) = &fetched {
-                    let why = fetched.as_ref().err().map(|w| format!(": {w}")).unwrap_or_default();
-                    note = Some(format!(
-                        "couldn't fetch origin, so it starts from your local HEAD{why}"
-                    ));
-                }
-                "HEAD".into()
-            }
-        };
-        add(repo, &["--no-track", "-b", branch, &f, &start])
+        StartFrom::Origin => add(repo, &["--track", "-b", branch, &f, &origin_ref(branch)]),
+        StartFrom::New(start) => add(repo, &["--no-track", "-b", branch, &f, start]),
     };
     let err = match out {
         Ok(o) if o.status.success() => return done(note, stacked, true),
@@ -236,6 +210,113 @@ pub fn create(
         let _ = remove_unfinished(repo, folder);
     }
     Err(err)
+}
+
+/// Where a ticket's branch comes from (`start_of`).
+enum StartFrom {
+    /// It's there locally.
+    Local,
+    /// Only on origin: the local one is made from it, tracking it.
+    Origin,
+    /// A new branch, at this ref (another ticket's branch, the default branch or `HEAD`).
+    New(String),
+}
+
+/// Where a ticket's branch starts, what to say about it, and whether it's stacked on its base.
+struct Start {
+    from: StartFrom,
+    note: Option<String>,
+    stacked: bool,
+}
+
+fn origin_ref(branch: &str) -> String {
+    format!("refs/remotes/origin/{branch}")
+}
+
+/// The rules a ticket's branch starts by, for a worktree (`create`) and a sandboxed clone
+/// (`starting_commit`) alike: the branch where it is, locally then on origin; else a new one from
+/// `base` (`start_point`), or origin's default branch after a fetch that worked, or else the local
+/// HEAD. `fetched` is the fetch's result where there's an origin.
+fn start_of(
+    repo: &Path,
+    branch: &str,
+    base: Option<&str>,
+    fetched: Option<&Result<(), String>>,
+) -> Start {
+    let has_origin = fetched.is_some();
+    let exists = |r: &str| ok(&git(repo, &["rev-parse", "--verify", "--quiet", r]));
+    let found = |from| Start { from, note: None, stacked: false };
+    if exists(&format!("refs/heads/{branch}")) {
+        return found(StartFrom::Local);
+    }
+    if has_origin && exists(&origin_ref(branch)) {
+        return found(StartFrom::Origin);
+    }
+    let mut note = None;
+    let start = base.and_then(|b| {
+        let start = start_point(repo, b, has_origin);
+        if start.is_none() {
+            note = Some(format!("{b} is gone (merged?), so it starts from the default branch"));
+        }
+        start
+    });
+    let stacked = start.is_some();
+    let fetched_ok = matches!(fetched, Some(Ok(())));
+    let start = match start.or_else(|| fetched_ok.then(|| default_branch(repo)).flatten()) {
+        Some(b) => b,
+        None => {
+            if let Some(fetched) = fetched {
+                let why = fetched.as_ref().err().map(|w| format!(": {w}")).unwrap_or_default();
+                note =
+                    Some(format!("couldn't fetch origin, so it starts from your local HEAD{why}"));
+            }
+            "HEAD".into()
+        }
+    };
+    Start { from: StartFrom::New(start), note, stacked }
+}
+
+/// Where a sandboxed ticket's clone's branch starts, as `create` would start a worktree's
+/// (`start_of`).
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only sandboxed sessions use it, on Linux; tested everywhere")
+)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Starting {
+    /// The commit, resolved.
+    pub commit: String,
+    /// What the ticket says about where it started, as `Created::note`.
+    pub note: Option<String>,
+    /// Whether it starts from `base`.
+    pub stacked: bool,
+    /// The branch is only on origin: the one made from it tracks it, as a worktree's does.
+    pub track: bool,
+}
+
+/// Where a clone's `branch` starts (`Starting`): what `create` would check out, as a commit, made
+/// nowhere. Slow: it fetches.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only sandboxed sessions use it, on Linux; tested everywhere")
+)]
+pub fn starting_commit(repo: &Path, branch: &str, base: Option<&str>) -> Result<Starting, String> {
+    if !ok(&git(repo, &["check-ref-format", "--branch", branch])) {
+        return Err(format!(
+            "{branch} isn't a valid branch name; change Branch in Project settings"
+        ));
+    }
+    let has_origin = ok(&git(repo, &["remote", "get-url", "origin"]));
+    let fetched = has_origin.then(|| fetch(repo));
+    let Start { from, note, stacked } = start_of(repo, branch, base, fetched.as_ref());
+    let at = match &from {
+        StartFrom::Local => format!("refs/heads/{branch}"),
+        StartFrom::Origin => origin_ref(branch),
+        StartFrom::New(start) => start.clone(),
+    };
+    let commit = rev(repo, &format!("{at}^{{commit}}"))
+        .ok_or_else(|| format!("{at} isn't a commit to start from"))?;
+    Ok(Starting { commit, note, stacked, track: matches!(from, StartFrom::Origin) })
 }
 
 /// Why a worktree can't be created at `folder` now: something is there, or its folder is no
@@ -281,6 +362,7 @@ fn add(repo: &Path, args: &[&str]) -> std::io::Result<Output> {
 /// Removes a worktree whose `git worktree add` never finished, so it can be made again. Its
 /// checkout never finished, so it holds no work; git keeps it locked, so it takes two `--force`s.
 fn remove_unfinished(repo: &Path, folder: &Path) -> Result<(), String> {
+    crate::clone::clear_of(folder)?;
     let f = folder.to_string_lossy();
     let removed = git::command(repo)
         .and_then(|mut git| changing(git.args(["worktree", "remove", "--force", "--force", &f])));
@@ -767,6 +849,7 @@ pub fn remove(
     if now.head != check.head || check.branch.is_some() && now.branch != check.branch {
         return Err("its branch moved after the check".into());
     }
+    crate::clone::clear_of(&check.path)?;
     let f = check.path.to_string_lossy();
     // git's own refusal runs `git status` with the repository's settings, so it's told to look for
     // untracked files too (see `STATUS`); the check above already did, this is the last guard.
@@ -1152,6 +1235,30 @@ mod tests {
         (root, repo)
     }
 
+    /// A clone's branch starts where a worktree's would: a local branch at its tip, origin's
+    /// branch at its tip, and a new one at origin's default after the fetch (here ahead of the
+    /// local main), or at a base it stacks on; a base that's gone says so.
+    #[test]
+    fn a_clones_branch_starts_where_a_worktrees_would() {
+        let (root, repo) = scratch_repo("starting");
+        let at = |r: &str| rev(&repo, &format!("{r}^{{commit}}")).unwrap();
+        let start = |b: &str, base: Option<&str>| starting_commit(&repo, b, base).unwrap();
+        let s = start("eng-7-old", None);
+        assert_eq!((s.commit, s.stacked), (at("eng-7-old"), false));
+        let s = start("eng-8-remote", None);
+        assert_eq!((s.commit, s.track), (at("refs/remotes/origin/eng-8-remote"), true));
+        assert!(!start("eng-7-old", None).track);
+        let s = start("eng-52", None);
+        assert_eq!(s.commit, at("refs/remotes/origin/main"));
+        assert_ne!(s.commit, at("main"), "not fetched first");
+        let s = start("eng-53", Some("eng-7-old"));
+        assert_eq!((s.commit, s.stacked), (at("eng-7-old"), true));
+        let s = start("eng-54", Some("eng-1-gone"));
+        assert!(!s.stacked && s.note.unwrap().contains("eng-1-gone is gone"));
+        assert!(starting_commit(&repo, "bad..name", None).unwrap_err().contains("valid branch"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Commits a file to a new branch `eng-52-slow` whose checkout, while `<root>/slow` exists,
     /// writes its process group to `<root>/pgid` and waits, as a big or Git LFS checkout might.
     fn slow_branch(root: &Path, repo: &Path) {
@@ -1422,6 +1529,27 @@ mod tests {
             )
         );
         assert!(!folder.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A worktree that holds a sandboxed session's clone isn't removed, nor one that's half
+    /// made: `--force` would delete the clone with it.
+    #[test]
+    fn removes_no_worktree_holding_a_clone() {
+        let (root, repo) = scratch_repo("holds-clone");
+        let lock = hold(&root);
+        let made = create(&repo, &root.join("acme-ENG-1"), "ENG-1", None, false).unwrap().path;
+        let check = removal_check(&repo, &made, None).unwrap().unwrap();
+        let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        (r.path, r.real) =
+            (made.join("clone"), std::fs::canonicalize(&made).unwrap().join("clone"));
+        crate::clone::hand_over(&[r]);
+        let e = remove(&repo, &check, None, &lock).unwrap_err();
+        assert!(e.contains("clone"), "{e}");
+        assert!(made.is_dir());
+        assert!(remove_unfinished(&repo, &made).unwrap_err().contains("clone"));
+        crate::clone::hand_over(&[]);
+        assert!(remove(&repo, &check, None, &lock).is_ok());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1773,6 +1901,26 @@ mod tests {
         assert!(made.made && away.join(inside.file_name().unwrap()).join(".git").exists());
         let beside = folder_path(BESIDE, &repo, "ENG-12");
         assert_eq!(not_plain(&beside, beside.parent().map(leads_to).as_deref()), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// No worktree is made at, in or around a sandboxed session's clone, as written or where a
+    /// link to its folder leads.
+    #[test]
+    fn never_makes_a_worktree_near_a_clone() {
+        let (root, repo) = scratch_repo("near-clone");
+        let clones = root.join("clones");
+        std::fs::create_dir_all(clones.join("c")).unwrap();
+        let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+        (r.path, r.real) = (clones.join("c"), std::fs::canonicalize(clones.join("c")).unwrap());
+        crate::clone::hand_over(&[r]);
+        let why = create(&repo, &clones.join("c/ENG-1"), "ENG-1", None, false).unwrap_err();
+        assert!(why.contains("pick another folder"), "{why}");
+        std::os::unix::fs::symlink(clones.join("c"), root.join("link")).unwrap();
+        let why = create(&repo, &root.join("link/ENG-2"), "ENG-2", None, false).unwrap_err();
+        assert!(why.contains("pick another folder"), "{why}");
+        assert!(std::fs::read_dir(clones.join("c")).unwrap().next().is_none());
+        crate::clone::forget_guard();
         let _ = std::fs::remove_dir_all(root);
     }
 

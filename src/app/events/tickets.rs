@@ -171,6 +171,30 @@ fn closing_before_the_check_answers_keeps_the_worktree() {
     assert!(app.removing.is_empty() && wt.exists());
 }
 
+/// A sandboxed ticket's close has no worktree to check, whatever its record says: its clone is
+/// kept, or taken away when it was never ready, so no check starts, the dialog says that, and `r`
+/// removes nothing.
+#[test]
+fn closing_a_sandboxed_ticket_checks_no_worktree() {
+    let (repo, wt) = merged_worktree();
+    let (mut app, _) = at_eng_52();
+    let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+    r.owner.repo = repo.clone();
+    let tv = &mut app.tickets[app.sel];
+    (tv.t.repo, tv.t.cwd, tv.t.created_worktree) = (repo, wt.clone(), true);
+    tv.t.clone_id = Some(r.id.clone());
+    app.clones.push(r);
+    prefix(&mut app, KeyCode::Char('x'));
+    assert!(matches!(app.mode, Mode::ConfirmClose));
+    assert!(app.close_checking.is_none() && app.close_check.is_none());
+    let screen = draw(&mut app, 80, 24);
+    assert!(screen.contains("sandboxed clone is kept, closed off"), "{screen}");
+    assert!(!screen.contains("Checking the worktree"), "{screen}");
+    app.on_key(key(KeyCode::Char('r')));
+    assert!(matches!(app.mode, Mode::ConfirmClose) && app.removing.is_empty() && wt.exists());
+    app.on_key(key(KeyCode::Esc));
+}
+
 /// A check that answers after its dialog was left, or after another dialog opened, is dropped: it
 /// was about another ticket, or a dialog no longer there.
 #[test]

@@ -40,6 +40,9 @@ pub use toasts::{Level, Toast};
 mod accounts;
 mod add_form;
 mod answer;
+// Linux only, as sandboxed sessions are (`clone::folder`).
+#[cfg(target_os = "linux")]
+mod clones;
 #[cfg(test)]
 mod events;
 mod feed;
@@ -54,7 +57,11 @@ mod launch;
 mod limit;
 mod line_edit;
 mod mouse;
+#[cfg(target_os = "linux")]
+mod offer;
 mod poll;
+#[cfg(target_os = "linux")]
+mod preflight;
 mod projects;
 mod queue;
 mod reorder;
@@ -136,8 +143,28 @@ pub enum Mode {
     Move(Box<reorder::Moving>),
     /// Every toast shown (`prefix ~`), newest first.
     Log(Scroll),
+    /// Sandbox just turned on for a project: make the entries Claude Code's folder lacks, so each
+    /// sandboxed start covers them (`sandbox::offer`)?
+    #[cfg(target_os = "linux")]
+    OfferConfig(Box<ConfigOffer>),
     /// What a session's turns did (`prefix d`), newest first.
     Turns(Box<turns::Turns>),
+}
+
+/// The offer made as Sandbox is turned on for project `repo` (`App::offer_config`): the known
+/// entries absent from Claude Code's folder `cfg`, and the links it holds, by name and what each
+/// says, which are recorded as the user's whatever the answer.
+#[cfg(target_os = "linux")]
+pub struct ConfigOffer {
+    pub repo: PathBuf,
+    pub cfg: PathBuf,
+    pub absent: Vec<&'static str>,
+    pub links: Vec<(std::ffi::OsString, PathBuf)>,
+    /// When it opened: keys are ignored for `ASK_ARMS`, so an Enter held or typed ahead on the
+    /// form that opened it doesn't make anything unseen.
+    pub shown: Instant,
+    /// The list, scrolled when it doesn't fit between the question and the keys.
+    pub view: Scroll,
 }
 
 pub struct LinkList {
@@ -244,6 +271,11 @@ pub struct App {
     pub prefix: bool,
     pub mode: Mode,
     pub projects: Vec<Project>,
+    /// Sandboxed sessions' clones, as saved (`clone::Record`): written by this thread alone.
+    pub clones: Vec<crate::clone::Record>,
+    /// Clone records it can't use, kept as they were and written back unchanged
+    /// (`clone::Held`): their folders guarded, their tickets' clones left alone.
+    pub held: Vec<crate::clone::Held>,
     pub config: Config,
     /// The accounts' tokens, the tracker clients built from them, and Local files boards' listings.
     trackers: tracker::Clients,
@@ -272,6 +304,17 @@ pub struct App {
     /// Every reading of the accounts' usage limits the poll has read, merged window by window
     /// into one fact per window for each CLI (`poll_status`), which the footer shows.
     pub limits: crate::limits::Facts,
+    /// Each sandboxed session's last reading of the limits, by its clone's record: shown in the
+    /// footer, never gone by, as the session writes them (`usage_line`).
+    pub sandboxed_limits: std::collections::BTreeMap<String, crate::limits::Reading>,
+    /// The toolchain folders each project's last sandboxed start left out of its cage, with why
+    /// (`sandbox::Policy::left_out`), by the project's folder: its Sandbox row says them.
+    pub left_out: std::collections::BTreeMap<PathBuf, Vec<(PathBuf, String)>>,
+    /// The known entries of Claude Code's folder that weren't there when each project's offer was
+    /// answered (`sandbox::offer::absent`), by the project's folder. Its Sandbox row says them,
+    /// with those its running sessions started without (`TicketView::config_absent`), as they
+    /// rest on Claude Code's rules alone (`App::config_absent`).
+    pub offer_absent: std::collections::BTreeMap<PathBuf, Vec<String>>,
     /// What Claude sessions cost, from every session's record the poll has read and the ledger
     /// saved at earlier runs (`spend::Total`): the footer shows it against a cap, where one is
     /// set and the login reports no limits (`estimate`).
@@ -409,8 +452,53 @@ pub struct App {
     /// Tickets closed while git was still creating their worktree, by creation id, until git is
     /// done (`created_after_close`); quitting waits for them (`may_quit`).
     closed_creating: std::collections::HashMap<u64, ClosedCreating>,
+    /// The creation each clone being made is for, by record id: a worker's reply for another
+    /// isn't its (`clones::Reply`).
+    #[cfg(target_os = "linux")]
+    clone_creations: std::collections::HashMap<String, u64>,
+    /// Records not yet recovered since the start (`recover_clones`), by id: None while their
+    /// folder is being looked at, else how long and why they're left alone ("this run: …",
+    /// "until its step finishes: …"). Their tickets' clones aren't made, and the tickets don't
+    /// close.
+    #[cfg(target_os = "linux")]
+    recovering: std::collections::HashMap<String, Option<String>>,
+    /// Records whose branch is being imported (`import_wanted`), by id: one import each at a time.
+    #[cfg(target_os = "linux")]
+    fetching: std::collections::HashSet<String>,
+    /// Where each sandboxed ticket's record's imports stand, by id (`clones::Imports`).
+    #[cfg(target_os = "linux")]
+    imports: std::collections::HashMap<String, clones::Imports>,
+    /// The first wait before an import that came to nothing lasting is tried again; each next
+    /// try waits twice as long, up to `clones::RETRY_MOST`. A test's own.
+    #[cfg(target_os = "linux")]
+    import_retry: Duration,
+    /// When kept records' folders were last looked at again (`clones::KEPT_LOOK`).
+    #[cfg(target_os = "linux")]
+    kept_looked: Option<Instant>,
+    /// Each sandboxed project's repository's common folder, resolved, as its clones' creations
+    /// found it: a branch is one clone's across the checkouts of one repository. A hint, which
+    /// only widens that check: one gone stale refuses a branch it needn't, never takes one.
+    commons: std::collections::HashMap<PathBuf, PathBuf>,
     /// The last worktree creation's id (`create_worktree`).
     creations: u64,
+    /// The last sandboxed start's preflight's number (`preflight::Pending`).
+    #[cfg(target_os = "linux")]
+    preflights: u64,
+    /// Runs a sandboxed start's preflight (`sandbox::preflight::check`, on a thread); a test's
+    /// answers without the machine.
+    #[cfg(target_os = "linux")]
+    preflight: Arc<preflight::Preflighter>,
+    /// How long a preflight may take before its start is refused (`preflight::LIMIT`); a test's
+    /// is shorter.
+    #[cfg(target_os = "linux")]
+    preflight_limit: std::time::Duration,
+    /// Each command a session was spawned with, in order: a test's view of what started.
+    #[cfg(test)]
+    spawned: Vec<portable_pty::CommandBuilder>,
+    /// Checks again, as a sandboxed session starts, what its preflight checked by path
+    /// (`sandbox::preflight::at_launch`); a test's answers in place of the disk.
+    #[cfg(target_os = "linux")]
+    at_launch: Arc<preflight::AtLaunch>,
     /// The last tracker or PR fetch's id (`Remote::start`), or open issues list's
     /// (`add_form::Listing`), which its reply carries so a late one is told from the latest.
     fetches: u64,
@@ -461,10 +549,16 @@ impl App {
             },
         );
         let mut app = Self::from_saved(exe, saved, config, update::Updater::new(exe), wake);
+        // From here the guard goes by the records in memory, not the file.
+        crate::clone::hand_over(&app.guards());
+        #[cfg(target_os = "linux")]
+        app.recover_clones();
         app.load_spend();
         app.bin_dir = link_bin(exe);
         app.rebuild_clients();
         app.probe_keychain();
+        #[cfg(target_os = "linux")]
+        app.look_at_config();
         // The first frame draws from the saved answers; gh can take a second to give its own.
         app.check_github(app.projects.iter().map(|p| p.repo.clone()).collect());
         if resumed {
@@ -494,6 +588,8 @@ impl App {
             prefix: false,
             mode: Mode::Normal,
             projects: saved.projects,
+            clones: saved.clones.ok,
+            held: saved.clones.held,
             config,
             trackers: Default::default(),
             dirty: Arc::new(AtomicBool::new(true)),
@@ -508,6 +604,9 @@ impl App {
             toast: None,
             toast_log: Default::default(),
             limits: Default::default(),
+            sandboxed_limits: Default::default(),
+            left_out: Default::default(),
+            offer_absent: Default::default(),
             spend: Default::default(),
             cost_seen: false,
             limited: Vec::new(),
@@ -561,7 +660,30 @@ impl App {
             removing: Vec::new(),
             reapers: Vec::new(),
             closed_creating: Default::default(),
+            #[cfg(target_os = "linux")]
+            clone_creations: Default::default(),
+            #[cfg(target_os = "linux")]
+            recovering: Default::default(),
+            #[cfg(target_os = "linux")]
+            fetching: Default::default(),
+            #[cfg(target_os = "linux")]
+            imports: Default::default(),
+            #[cfg(target_os = "linux")]
+            import_retry: clones::RETRY_FIRST,
+            #[cfg(target_os = "linux")]
+            kept_looked: None,
+            commons: Default::default(),
             creations: 0,
+            #[cfg(target_os = "linux")]
+            preflights: 0,
+            #[cfg(target_os = "linux")]
+            preflight: Arc::new(crate::sandbox::preflight::check),
+            #[cfg(target_os = "linux")]
+            preflight_limit: preflight::LIMIT,
+            #[cfg(test)]
+            spawned: Vec::new(),
+            #[cfg(target_os = "linux")]
+            at_launch: Arc::new(crate::sandbox::preflight::at_launch),
             fetches: 0,
             updater,
             save_errors: Default::default(),
@@ -593,6 +715,7 @@ impl App {
     /// Err with why. `taskman resume` finds sessions in the saved state, so a session's owner lock
     /// goes, and a folder it could run in is deleted, only once the state no longer lists it.
     fn try_save(&mut self) -> Result<(), String> {
+        let clones = crate::clone::Records { ok: self.clones.clone(), held: self.held.clone() };
         let saved = Saved {
             projects: self.projects.clone(),
             tickets: self.tickets.iter().map(|tv| tv.t.clone()).collect(),
@@ -606,11 +729,15 @@ impl App {
                     .collect(),
                 ..self.prefs.clone()
             },
-            format: store::Format,
+            format: store::Format::of(&self.projects, &clones),
+            clones,
             extra: self.unknown.clone(),
         };
         let path = store::state_dir().join("tickets.json");
         let res = store::save(&saved);
+        if res.is_ok() {
+            crate::clone::hand_over(&saved.clones.guards());
+        }
         self.save_errors[0] = res.as_ref().err().map(|e| unsaved(&path, e));
         res.map_err(|e| format!("couldn't save {}: {e}", store::tilde(&path)))
     }
@@ -731,6 +858,16 @@ impl App {
         poll::remove_status_files(t);
     }
 
+    /// What sandboxed sessions said they spent in `period`, which no cap counts, as they wrote
+    /// it themselves: shown beside the count, marked (`general_form`).
+    pub fn sandboxed_spent(&self, period: &spend::Period) -> u64 {
+        let mut all = spend::Ledger::default();
+        for tv in &self.tickets {
+            all.merge(&tv.outbox_spend);
+        }
+        all.since(period.start)
+    }
+
     /// The month's spend as a share of the cap the user set, at `now`: None with no cap, which
     /// is how it starts, and where the limit isn't in dollars (`limit_unit`), so a cap set on
     /// a login that reports limits shows nothing and stops nothing. For the one CLI that says
@@ -755,7 +892,16 @@ impl App {
         let estimate = self.estimate(now);
         let limit =
             |cli| self.percent_limit(cli).filter(|_| self.limits.week_held(cli, now).is_some());
-        self.limits.line_with(now, room, selected, estimate.as_ref(), &limit)
+        if self.sandboxed_limits.is_empty() {
+            return self.limits.line_with(now, room, selected, estimate.as_ref(), &limit);
+        }
+        // With what sandboxed sessions said, which only the line shows: the limit's mark and
+        // `App::at_limit` go by `limits` alone.
+        let mut shown = self.limits.clone();
+        for reading in self.sandboxed_limits.values() {
+            shown.fold(reading, now);
+        }
+        shown.line_with(now, room, selected, estimate.as_ref(), &limit)
     }
 
     /// Toasts a failed save, and keeps toasting it until a save works: later toasts would hide a
@@ -792,8 +938,19 @@ impl App {
         );
     }
 
+    /// Every clone record's guard, the held ones' included (`clone::Records::guards`): for
+    /// whatever keeps other sessions, worktrees and clones out of a clone's folder.
+    pub(crate) fn guards(&self) -> Vec<crate::clone::Record> {
+        crate::clone::guards(&self.clones, &self.held)
+    }
+
     pub fn project_of(&self, t: &Ticket) -> Option<usize> {
         self.projects.iter().position(|p| p.repo == t.repo)
+    }
+
+    /// Whether `t`'s session is a sandboxed one: it has a clone, or its project is sandboxed.
+    pub fn sandboxed(&self, t: &Ticket) -> bool {
+        t.clone_id.is_some() || self.project_of(t).is_some_and(|p| self.projects[p].sandboxed)
     }
 
     /// The issue the ticket's PR closes, when its tracker is the repository's own issues.
@@ -1241,6 +1398,29 @@ mod tests {
         for step in [Step::Arm, Step::Disarm] {
             assert!(detach_reply(step, false).is_none() && detach_reply(step, true).is_none());
         }
+    }
+
+    /// A save writes format 2 while a clone has a record, and a state without one exactly as
+    /// it did before there were records.
+    #[test]
+    fn a_save_writes_format_2_only_with_a_clone() {
+        let mut app = crate::app::test_support::acme_app();
+        let path = store::state_dir().join("tickets.json");
+        app.try_save().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let read = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).unwrap();
+        assert_eq!(read(&before)["format"], 1);
+        assert!(!String::from_utf8_lossy(&before).contains("clone"));
+        app.clones.push(crate::clone::tests::record(crate::clone::Stage::Ready));
+        app.try_save().unwrap();
+        let with = read(&std::fs::read(&path).unwrap());
+        assert_eq!(
+            (with["format"].as_u64(), with["clones"].as_array().map(Vec::len)),
+            (Some(2), Some(1))
+        );
+        app.clones.clear();
+        app.try_save().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]
