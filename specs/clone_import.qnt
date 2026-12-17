@@ -666,32 +666,32 @@ module clone_import {
 
   // ---- safety ----
 
-  /// S4. No ref moves with the record past Closing (Kept, Removed, Forgotten), and none by a
+  /// Refs. No ref moves with the record past Closing (Kept, Removed, Forgotten), and none by a
   /// refresh once the close holds the record lock and has begun g_close. The close's own import
   /// moves refs only while the record is Closing.
   invariant refsOwned = not(broke.unowned)
-  /// S4, as first worded: no refresh moves a ref once the record is Closing. The design
+  /// Refs, as first worded: no refresh moves a ref once the record is Closing. The design
   /// doesn't hold this (clone_import.md): the UI writes Closing without the lock, between a
   /// refresh's re-read and its transaction.
   invariant refsStopAtClosing = not(broke.afterClosing)
-  /// S4. A branch the user moved stays where they put it.
+  /// Refs. A branch the user moved stays where they put it.
   invariant usersBranchStays = not(broke.usersBranch)
-  /// S5. The published g never goes down.
+  /// Imports. The published g never goes down.
   invariant publishedRises = disk.pub.g == acct.peak
-  /// S5. A turn end taskman observed is never forgotten: the wanted g stays at or above it.
+  /// Imports. A turn end taskman observed is never forgotten: the wanted g stays at or above it.
   invariant turnEndsKept = acct.owed <= disk.wanted
-  /// S5. A fetched or kept outcome for g holds a tip fetched after g was raised.
+  /// Imports. A fetched or kept outcome for g holds a tip fetched after g was raised.
   invariant importHoldsTip = not(broke.staleTip)
-  /// S5. No commit is in the user's repository without its bytes counted or reserved first.
+  /// Imports. No commit is in the user's repository without its bytes counted or reserved first.
   invariant chargedCoversDisk =
     disk.objs.size() - 1 <= disk.charged + (if (disk.resv.on) disk.resv.bytes else 0)
-  /// S5's crash test: with no reservation on disk, the byte counter matches the disk, whatever
-  /// step a crash came at.
+  /// The imports' crash test: with no reservation on disk, the byte counter matches the disk,
+  /// whatever step a crash came at.
   invariant chargeMatchesDisk = disk.resv.on or disk.objs.size() - 1 == disk.charged
-  /// S6. Removal only after g_close's own published outcome, begun with the record Closing and
-  /// the session gone.
+  /// The close. Removal only after g_close's own published outcome, begun with the record Closing
+  /// and the session gone.
   invariant removalEarned = not(broke.removedEarly)
-  /// S6. Unique work is never removed: no commit outside `import`, no file not committed.
+  /// The close. Unique work is never removed: no commit outside `import`, no file not committed.
   invariant workKept = not(broke.workLost)
 
   // ---- liveness ----
@@ -716,14 +716,14 @@ module clone_import {
   // after the last raise, it catches up with all of them. Said so, each is one property for the
   // checker, not one for each g.
 
-  /// S5. Every wanted g is published while the record is Ready; past Ready, the close's g_close
-  /// is above it.
+  /// Imports. Every wanted g is published while the record is Ready; past Ready, the close's
+  /// g_close is above it.
   temporal wantedPublished = fair implies
     always(eventually(disk.stage != Ready or disk.pub.g >= disk.wanted))
-  /// S5. Every observed turn end leads to an outcome published for a g at or above it.
+  /// Imports. Every observed turn end leads to an outcome published for a g at or above it.
   temporal turnsPublished = fair implies
     always(eventually(disk.stage != Ready or disk.pub.g >= acct.owed))
-  /// S6. A close ends: the clone removed or kept, or the close waiting for the user.
+  /// The close. A close ends: the clone removed or kept, or the close waiting for the user.
   temporal closeFinishes = fair implies
     always(disk.stage == Closing implies
       eventually(disk.stage != Closing or (mem.up and mem.failed)))

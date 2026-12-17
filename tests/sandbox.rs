@@ -135,7 +135,7 @@ while :; do sleep 0.1; done
 }
 
 /// A program, `dir/cli/claude`, that runs `script` with `/bin/sh`, given its arguments: a stand-in
-/// CLI the preflight takes, as it takes a program and no script (S1). Built with rustc, which the
+/// CLI the preflight takes, as it takes a program and no script. Built with rustc, which the
 /// tests have.
 #[cfg(target_os = "linux")]
 fn elf_stub(dir: &Path, script: &str) -> PathBuf {

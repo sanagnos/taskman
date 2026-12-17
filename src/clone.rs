@@ -83,17 +83,17 @@ pub struct Owner {
     pub extra: crate::store::Extra,
 }
 
-/// What tells a clone's folder from any other at the same path (`same`): its inode, its birth
-/// time where the file system gives one (`statx`), which a new folder on a reused inode doesn't
-/// share, and its device as seen in the boot it was made in (spec S4): a folder with the same
-/// inode on another device (a mount put over the path) isn't the record's. A device isn't kept
-/// across a reboot on every file system (btrfs, device-mapper, NFS), so after one it isn't
-/// compared, as for a record saved without it: the folder is only ever looked for at its record's
-/// path, through a parent taskman resolved. Without a birth time the inode alone could be a new
-/// folder's, so nothing is deleted or closed off there unless its token is in it too
+/// What tells a clone's folder from any other at the same path (`same`): its inode, its birth time
+/// where the file system gives one (`statx`), which a new folder on a reused inode doesn't share,
+/// and its device as seen in the boot it was made in, so nothing else is taken for it: a folder
+/// with the same inode on another device (a mount put over the path) isn't the record's. A device
+/// isn't kept across a reboot on every file system (btrfs, device-mapper, NFS), so after one it
+/// isn't compared, as for a record saved without it: the folder is only ever looked for at its
+/// record's path, through a parent taskman resolved. Without a birth time the inode alone could be
+/// a new folder's, so nothing is deleted or closed off there unless its token is in it too
 /// (`sealable`, `folder::delete`). Unknown fields are refused rather than dropped, so a new field
-/// needs a new `store::TICKETS_FORMAT`, or an older build reads it as broken. `device` came
-/// without one, as only development builds had records then.
+/// needs a new `store::TICKETS_FORMAT`, or an older build reads it as broken. `device` came without
+/// one, as only development builds had records then.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
@@ -208,13 +208,13 @@ pub fn resolved(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// The sandboxed clone `folder` is in, if any: the record whose folder it is or is inside, as
-/// written or resolved on either side (spec S3, S4). The one place that decides whether a folder
-/// is a clone's, for everything that would put an ordinary session or a worktree there: adding a
-/// ticket, a PR lookup's worktree, an ordinary start in the TUI or through `taskman resume`. Err
-/// when where `folder` leads can't be told, other than its not being there, which callers refuse
-/// on: it could be a clone's. A record's own folder of taskman's (`own_folder`: its home, outbox
-/// and caches, which its session writes too) counts as its clone. With no records, nothing on the
-/// drive is looked at.
+/// written or resolved on either side, so no ordinary session or worktree goes there. The one place
+/// that decides whether a folder is a clone's, for everything that would put an ordinary session or
+/// a worktree there: adding a ticket, a PR lookup's worktree, an ordinary start in the TUI or
+/// through `taskman resume`. Err when where `folder` leads can't be told, other than its not being
+/// there, which callers refuse on: it could be a clone's. A record's own folder of taskman's
+/// (`own_folder`: its home, outbox and caches, which its session writes too) counts as its clone.
+/// With no records, nothing on the drive is looked at.
 pub fn owner_of<'a>(folder: &Path, records: &'a [Record]) -> Result<Option<&'a Record>, String> {
     if records.is_empty() {
         return Ok(None);
@@ -613,7 +613,8 @@ pub struct Seen {
 
 /// `record`'s identity with its device as `seen` in this boot, when that's new and the folder at
 /// its path is the record's by its token too: after a reboot (or for a record saved without one),
-/// so the device is compared again within this boot (spec S4). None when nothing changes.
+/// so the device is compared again within this boot, as a mount over the path would differ. None
+/// when nothing changes.
 pub fn renewed(record: &Record, seen: &Seen) -> Option<Identity> {
     let (saved, now) = (record.identity?, seen.device?);
     let ours = matches!(seen.at_path, Found::Ours { token: true, .. });
@@ -1270,7 +1271,7 @@ pub(crate) mod tests {
         Found::Ours { token, sealed: false }
     }
 
-    /// Each stage's way out after a crash, as the plan's table has it.
+    /// Each stage's way out after a crash.
     #[test]
     fn recovers_each_stage() {
         use Found::*;

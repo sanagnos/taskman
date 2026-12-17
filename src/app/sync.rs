@@ -315,8 +315,9 @@ pub(super) fn pr_lookups(
 }
 
 /// The worktree of git's `list` each of `wanted` takes. A clone ticket's branch is its own: no
-/// worktree found for its key is taken (spec S3). Nor is a worktree git still lists where a clone
-/// now is, or where it can't be told, for an ordinary ticket (spec S4).
+/// worktree found for its key is taken: its clone is its only folder. Nor is a worktree git still
+/// lists where a clone now is, or where it can't be told, for an ordinary ticket, which would work
+/// in a clone.
 fn picked(
     list: &[github::Worktree],
     wanted: &[github::Wanted],

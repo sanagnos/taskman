@@ -139,7 +139,7 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                     (proj.name.clone(), agents, open.count() - agents)
                 })
                 .unwrap_or_default();
-            // Its clones forgotten with it (S6's forget), named with what of them is lost.
+            // Its clones forgotten with it, named with what of them is lost.
             #[cfg(target_os = "linux")]
             let forgotten = app
                 .projects

@@ -1,9 +1,10 @@
 //! A sandboxed session's outbox: the one folder of taskman's its jail can write, where its hooks
 //! and status line leave what the TUI needs of it. Everything in it is the session's to write, so
 //! the TUI reads each file as ASCII digits or one word from a fixed set, up to `MOST` bytes, never
-//! following a link and never waiting on a pipe; anything else reads as nothing (spec S2, S3). It
-//! has no folders: a name in it is a file or nothing, so no read goes through a link the session
-//! put there, and the folder itself is a mount point in the jail, which the session can't move.
+//! following a link and never waiting on a pipe; anything else reads as nothing, as the session
+//! writes the folder. It has no folders: a name in it is a file or nothing, so no read goes through
+//! a link the session put there, and the folder itself is a mount point in the jail, which the
+//! session can't move.
 //!
 //! - `state`: what its last hook said it's doing, one of `WORDS`;
 //! - `stop`: how many turns its Stop hook has seen end, which the TUI takes as a turn's end

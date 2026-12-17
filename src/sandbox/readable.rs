@@ -295,7 +295,7 @@ mod tests {
             let got = judged(path).unwrap_err();
             assert!(got.starts_with(&format!("Also readable: {path} ")), "{got}");
             assert!(got.contains(why), "{path}: {got}");
-            // What spec §4 has it say to do, for a checkout, a clone or the state folder.
+            // What it says to do, for a checkout, a clone or the state folder.
             if why == "own files" || why.ends_with("clone") || why.ends_with("worktree") {
                 assert!(got.ends_with(": remove it from Also readable"), "{got}");
             }

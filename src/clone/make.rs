@@ -884,8 +884,8 @@ pub(crate) mod tests {
     }
 
     /// A project whose `.git` is a file is cloned when it's a linked worktree, from the
-    /// repository's common folder; one whose `.git` names a separate git folder isn't (spec §4),
-    /// and nothing's fetched into its clone.
+    /// repository's common folder; one whose `.git` names a separate git folder isn't, as its
+    /// objects would be left behind, and nothing's fetched into its clone.
     #[test]
     fn a_linked_worktree_is_cloned_and_a_separate_git_folder_refused() {
         let (host, main, _) = setup("git-file");

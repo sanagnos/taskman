@@ -1,5 +1,6 @@
-//! The refs taskman keeps for a clone in the user's repository: its branch, and the record's
-//! `set` and `import` (`Record::reference`). They're read and changed here only (spec S4):
+//! The refs taskman keeps for a clone in the user's repository: its branch, and the record's `set`
+//! and `import` (`Record::reference`). They're read and changed here only, so taskman moves no ref
+//! it can't show is its own:
 //! - A ref that's symbolic is never changed, nor taken for the branch it names: a `b` that's an
 //!   alias of main would otherwise have main moved or its alias deleted. It's refused, naming it.
 //! - Every change is one `update-ref --no-deref --stdin` transaction, each ref at the value it was

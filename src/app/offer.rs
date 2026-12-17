@@ -1,4 +1,4 @@
-//! The offer made as Sandbox is turned on for a project (`sandbox::offer`, spec §1): the dialog
+//! The offer made as Sandbox is turned on for a project (`sandbox::offer`): the dialog
 //! that lists what Claude Code's folder lacks and the links it holds, and its answer. Yes makes the
 //! entries; no makes nothing; either way the links are recorded as the user's, and the project's
 //! Sandbox row says what its sessions' starts don't cover.

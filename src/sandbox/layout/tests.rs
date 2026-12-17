@@ -28,8 +28,8 @@ fn host() -> Host {
 }
 
 /// A plain checkout, a linked worktree (of a checkout and of a bare repository) and a bare
-/// repository kept beside its worktrees are taken (S4); a `.git` that names a separate git
-/// folder, and a submodule, refuse with §4's action; so do a shallow, a SHA-256 and a partial
+/// repository kept beside its worktrees are taken; a `.git` that names a separate git
+/// folder, and a submodule, refuse, saying what to do; so do a shallow, a SHA-256 and a partial
 /// clone, by the extension or by a promisor remote. A remote whose `promisor` is false isn't
 /// one.
 #[test]

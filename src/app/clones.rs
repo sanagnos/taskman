@@ -75,7 +75,7 @@ pub(in crate::app) struct Imports {
     kept_said: Option<String>,
 }
 
-/// A close's final import (spec S6, and its first version's close, which keeps the clone): for a
+/// A close's final import (a close keeps the clone, and fetches its work last): for a
 /// generation of its own, begun once the record is Closing and its session reaped, and how its
 /// tries went. An import already under way when it began counts for nothing here.
 #[derive(Default)]
@@ -1112,9 +1112,10 @@ impl App {
         }
     }
 
-    /// Forgets `records`, their project deleted (S6's forget, which its dialog named): their
-    /// folders stay where they are, closed off on a worker if they aren't yet, which then says
-    /// project `name` is deleted, and where each clone is, and what of them wasn't fetched.
+    /// Forgets `records`, their project deleted (which its dialog named, with what of them is
+    /// lost): their folders stay where they are, closed off on a worker if they aren't yet, which
+    /// then says project `name` is deleted, and where each clone is, and what of them wasn't
+    /// fetched.
     pub(in crate::app) fn let_go(&mut self, name: String, records: Vec<Record>) {
         let said: Vec<(Record, bool)> = (records.into_iter())
             .map(|r| {

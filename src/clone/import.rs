@@ -1,10 +1,11 @@
-//! The one way a sandboxed session's work comes into its project's repository: `run`, on the
-//! TUI's worker, for a generation `g` the TUI wanted (`wanted_path`), at a turn's end, a refresh
-//! or the close. Under the record's lock (`fetch::Lock`) it settles what a stopped fetch left,
-//! re-reads the record as saved, fetches (`fetch::bring`, which re-reads it again before each ref
-//! it changes), and publishes what came of it in one file per record (`Published`), only if its
-//! `g` is above the one published: an older import never replaces a newer one (spec S5).
-//! While it runs, a file says so (`Importing`); one left by a process that's gone was cut short.
+//! The one way a sandboxed session's work comes into its project's repository: `run`, on the TUI's
+//! worker, for a generation `g` the TUI wanted (`wanted_path`), at a turn's end, a refresh or the
+//! close. Under the record's lock (`fetch::Lock`) it settles what a stopped fetch left, re-reads
+//! the record as saved, fetches (`fetch::bring`, which re-reads it again before each ref it
+//! changes), and publishes what came of it in one file per record (`Published`), only if its `g` is
+//! above the one published: an older import never replaces a newer one, so no turn's work is
+//! reported lost. While it runs, a file says so (`Importing`); one left by a process that's gone
+//! was cut short.
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "the TUI drives it from the next change on; until then, the tests")

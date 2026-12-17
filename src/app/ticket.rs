@@ -521,8 +521,9 @@ impl TicketView {
         worktree: Option<(PathBuf, String)>,
     ) -> bool {
         let mut changed = false;
-        // A clone ticket keeps its folder and its branch, its record's, whatever's found (spec
-        // S3): neither a PR's branch nor a worktree is taken.
+        // A clone ticket keeps its folder and its branch, its record's, whatever's found, so its
+        // session's work never runs outside the sandbox: neither a PR's branch nor a worktree is
+        // taken.
         let own = self.t.clone_id.is_some();
         let worktree = worktree.filter(|_| !own);
         let res = res.map(|found| {
@@ -1394,7 +1395,7 @@ mod tests {
 
     /// A sandboxed ticket's clone is its folder and branch whatever a lookup finds: neither a
     /// PR's branch, nor a worktree git lists for its key, nor a branch said to be gone moves it
-    /// (spec S3). The PR still shows.
+    /// (its work stays in its clone). The PR still shows.
     #[test]
     fn a_clone_ticket_keeps_its_folder_and_branch() {
         let clone = PathBuf::from("/src/clones/acme-ENG-52");
@@ -1594,7 +1595,8 @@ mod tests {
         tv.status.seen = true;
         assert!(!tv.hook_reported(rec("needs"), false));
         assert!(tv.status.seen);
-        // A finished turn: unseen, not waiting on the user, and the panels refresh what's older than STALE.
+        // A finished turn: unseen, not waiting on the user, and the panels refresh what's older
+        // than STALE.
         let mut tv = TicketView::new(ticket());
         tv.jira.start(1);
         tv.jira.finish(Ok(Issue::default()));

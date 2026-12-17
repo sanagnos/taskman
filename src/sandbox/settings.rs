@@ -20,7 +20,7 @@ pub const POLICY: &str = "/etc/claude-code";
 pub const POLICY_VAR: &str = "CLAUDE_CODE_MANAGED_SETTINGS_PATH";
 
 /// The managed MCP servers' file in a policy folder: servers given to every session, which a
-/// sandboxed session can't take (S1).
+/// sandboxed session can't take, as they run outside its sandbox.
 pub const MANAGED_MCP: &str = "managed-mcp.json";
 
 /// The managed settings file in a policy folder, and its drop-in folder: each `.json` file in it,
@@ -127,7 +127,7 @@ pub const ENV_PINNED: [(&str, &str); 4] = [
 /// managed, `--settings` or user settings, which doesn't say that `--settings` wins.
 const PINNED_IN_USER: [&str; 3] = [
     "sandbox.network.strictAllowlist",
-    // Refused in the user's file as S1 lists them, whatever `--settings` wins.
+    // Refused in the user's file too, whatever `--settings` wins.
     "sandbox.allowUnsandboxedCommands",
     "sandbox.enableWeakerNestedSandbox",
 ];
@@ -204,7 +204,7 @@ const ENV_MOVES: [&str; 11] = [
 ///   one of another form, can't be told not to open every host.
 /// - `Edit` and `Write` rules with a path become paths the sandbox's commands may write
 ///   ("Merged with paths from Edit(...) allow permission rules"): only one naming the clone's
-///   folder as a whole (`//CLONE`, `//CLONE/`, `//CLONE/**`) is taken (S1, `in_clone`). Where a
+///   folder as a whole (`//CLONE`, `//CLONE/`, `//CLONE/**`) is taken (`in_clone`). Where a
 ///   relative one, or `/path` (from the settings file's folder), leads for the sandbox's list
 ///   isn't documented, so it refuses, as does one holding a space or a control character
 ///   anywhere, which the CLI may read otherwise than trimmed. Without a path, the file tools may
@@ -297,7 +297,7 @@ fn allow_refusal(rule: &str, given: &Given) -> Option<String> {
 /// glob over them), and None otherwise. A `.` or `..` anywhere in it, a backslash, which a
 /// matcher may take for an escape, or a brace, which expands into another path (`{a,..}`), keeps
 /// it from either: where it leads once normalised or expanded isn't the path it names. Part of
-/// the clone refuses as well (spec's F3): the CLI turns the rule into paths the sandbox's commands
+/// the clone refuses as well: the CLI turns the rule into paths the sandbox's commands
 /// may write, and the session can replace any of them with a link, which whether Claude Code's
 /// sandbox follows isn't known yet.
 fn in_clone(pattern: &str, clone: &[&Path]) -> Option<bool> {
@@ -597,7 +597,7 @@ fn leaves<'a>(v: &'a Value, at: &mut Vec<String>, out: &mut Vec<(String, &'a Val
 }
 
 /// The variables that give Claude Code a login other than the one in its folder: an API key, a
-/// token, or another provider's. A sandboxed session uses only the folder's (S1).
+/// token, or another provider's. A sandboxed session uses only the folder's.
 pub const LOGIN_VARS: [&str; 7] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -977,7 +977,7 @@ mod tests {
                 r#"{"permissions":{"allow":["WebFetch(domain:example.com)"]}}"#,
                 "Also reachable as well",
             ),
-            // Pins that S1 refuses set the other way in the user's file too.
+            // Pins set the other way, refused in the user's file too.
             (r#"{"sandbox":{"allowUnsandboxedCommands":true}}"#, "allowUnsandboxedCommands"),
             (r#"{"sandbox":{"enableWeakerNestedSandbox":true}}"#, "enableWeakerNestedSandbox"),
             // A WebFetch rule opens its host to the sandbox's commands.
@@ -1085,7 +1085,7 @@ mod tests {
             r#"{"enableAllProjectMcpServers":false,"enabledMcpjsonServers":[]}"#,
             r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}}"#,
             r#"{"permissions":{"defaultMode":"dontAsk"}}"#,
-            // Edit and Write inside the clone (S1).
+            // Edit and Write inside the clone.
             r#"{"permissions":{"allow":["Edit(//clone/**)","Write(//clone/)","Edit(//clone)"]}}"#,
             r#"{"sandbox":{"allowUnsandboxedCommands":false,"enableWeakerNestedSandbox":false}}"#,
         ] {
@@ -1124,7 +1124,7 @@ mod tests {
             assert_eq!(refused(text, false), None, "{text}");
         }
         assert_eq!(refused(r#"{"sandbox":{"enabled":true}}"#, true), None);
-        // Those S1 lists refuse in the user's file too; null there is the default.
+        // Those refused in the user's file too; null there is the default.
         let empty = r#"{"sandbox":{"allowUnsandboxedCommands":{}}}"#;
         for managed in [false, true] {
             assert!(

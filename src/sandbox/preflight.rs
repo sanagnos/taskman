@@ -181,7 +181,7 @@ pub fn ready(s: &Snapshot, look: &MachineLook, mut policy: Policy) -> Result<Pol
         format!("couldn't clear {}: {e}", crate::untrusted::path(&c.places.outbox()))
     })?;
     // The known entries absent at this start, which rest on Claude Code's own rules for this
-    // session (spec §1): looked at just before the mounts are decided.
+    // session: looked at just before the mounts are decided.
     policy.absent = super::offer::absent(&c.cfg)?.into_iter().map(String::from).collect();
     c.config =
         super::cage::config_layout(&c.cfg, &c.places.config(), &c.places.claude_json(), &s.links)?;
@@ -468,7 +468,7 @@ const PACKAGE: &str = "@anthropic-ai/claude-code";
 /// node, a program found on `path` apart from the write list (`resolve_apart`), where it leads:
 /// the cage runs that node with `cli.js`, never the script's own `#!` line, which would look for
 /// node on the cage's `PATH`. Err for anything else: a script, such as a version manager's shim,
-/// which could run whatever it names as the session starts (S1, #4).
+/// which could run whatever it names as the session starts, outside the sandbox.
 fn cli_kind(claude: &Path, path: &OsStr, writable: &[PathBuf]) -> Result<Option<PathBuf>, String> {
     let shown = crate::untrusted::path(claude);
     let start = |p: &Path| -> Result<Vec<u8>, String> {
@@ -772,8 +772,8 @@ fn unheld(p: &Path) -> String {
     )
 }
 
-/// Why a start is refused when taskman's jail doesn't run here (`jail::missing`), with what to do
-/// (§4): a newer bubblewrap, user namespaces let on, or Sandbox off.
+/// Why a start is refused when taskman's jail doesn't run here (`jail::missing`), with what to do:
+/// a newer bubblewrap, user namespaces let on, or Sandbox off.
 fn jail_refusal(why: &str) -> String {
     let what = if why.contains("namespace") && !why.contains("shares taskman's") {
         "; let users make namespaces (sysctl kernel.unprivileged_userns_clone=1, or on Ubuntu \

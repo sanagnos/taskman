@@ -151,9 +151,9 @@ fn a_lock_that_fails_is_said_at_once() {
     assert_eq!(published(&host.state, &r.id), None);
 }
 
-/// S5's crash test: an import stopped at each durable write, as a kill would, then run again for
-/// the same generation, publishes it once, with the commit at `import`, and the counter matching
-/// the bytes in the repository.
+/// The crash test of an import: an import stopped at each durable write, as a kill would, then run
+/// again for the same generation, publishes it once, with the commit at `import`, and the counter
+/// matching the bytes in the repository.
 #[test]
 fn an_import_stopped_anywhere_is_done_once_after() {
     use std::panic::{AssertUnwindSafe, catch_unwind};

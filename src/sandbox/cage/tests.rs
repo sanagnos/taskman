@@ -1094,11 +1094,11 @@ fn a_config_entry_shown_is_the_one_checked() {
     assert!(!out.contains("PROBE") && !out.contains("a key"), "{out}");
 }
 
-/// From inside, the cage holds only what S2 permits: no checkout, no other clone, no private file
-/// of the home's, nothing else of the state folder's, no `/run/user` or drives, and none of the
-/// user's transcripts or history; the config folder covered entry by entry, a hidden entry and
-/// what's read-only failing to be written with EROFS; `/dev` with bubblewrap's few nodes; and the
-/// environment the cage was given, exactly.
+/// From inside, the cage holds only what a sandboxed session may reach: no checkout, no other
+/// clone, no private file of the home's, nothing else of the state folder's, no `/run/user` or
+/// drives, and none of the user's transcripts or history; the config folder covered entry by entry,
+/// a hidden entry and what's read-only failing to be written with EROFS; `/dev` with bubblewrap's
+/// few nodes; and the environment the cage was given, exactly.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_cage_holds_only_what_it_permits() {

@@ -43,8 +43,9 @@ const OFF_WITH_CLONE: &str = "Sandbox is off for its project, and its session wo
                               which runs only sandboxed: turn Sandbox back on, or close the \
                               ticket (the clone's work is kept)";
 
-/// How long a preflight may take: one that hasn't answered by then, held up by a drive that
-/// doesn't answer or a command that hangs, refuses the start (S1), and its answer is dropped.
+/// How long a preflight may take: one that hasn't answered by then, held up by a drive that doesn't
+/// answer or a command that hangs, refuses the start, never lets it through unchecked, and its
+/// answer is dropped.
 pub(in crate::app) const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What a test's preflight answers in place of the machine's (`App::preflight`).
@@ -285,8 +286,9 @@ impl App {
     }
 
     /// Drops the preflights under way for project `repo`'s tickets, whose settings changed: each
-    /// lets go of its claim, its reply is dropped, and its start is tried again, unless Sandbox
-    /// was turned off, which refuses it: the start was asked for sandboxed (S1).
+    /// lets go of its claim, its reply is dropped, and its start is tried again, unless Sandbox was
+    /// turned off, which refuses it: the start was asked for sandboxed, and never goes on
+    /// unsandboxed.
     pub(in crate::app) fn drop_preflights(&mut self, repo: &std::path::Path) {
         let on = self.projects.iter().any(|p| p.repo == repo && p.sandboxed);
         for i in 0..self.tickets.len() {
@@ -366,9 +368,10 @@ mod tests {
         (app, i)
     }
 
-    /// Another project's checkout and its tickets' worktrees, made or being made, are never
-    /// shown to a sandboxed session (S2): with that project under /opt, the default /opt
-    /// toolchain folder is left out, and an "Also readable" folder in its checkout refuses.
+    /// Another project's checkout and its tickets' worktrees, made or being made, are never shown
+    /// to a sandboxed session, whose mounts never show one: with that project under /opt, the
+    /// default /opt toolchain folder is left out, and an "Also readable" folder in its checkout
+    /// refuses.
     #[test]
     fn another_projects_checkout_and_worktrees_are_never_shown() {
         let (app, i) = with_ops();

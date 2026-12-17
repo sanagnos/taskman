@@ -310,7 +310,7 @@ fn named(input: &[u8]) -> Option<PathBuf> {
     v["workspace"]["project_dir"].as_str().map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
-/// How much of a sandboxed session's status line input is read (spec S2's bound).
+/// How much of a sandboxed session's status line input is read (bounded, as the session writes it).
 const OUTBOX_INPUT_MOST: u64 = 1 << 20;
 
 /// Notes in a sandboxed session's `outbox` what its status line's input `text` says, as numbers:

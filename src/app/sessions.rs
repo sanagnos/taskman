@@ -297,8 +297,8 @@ impl App {
             return;
         }
         // Nor an ordinary session in a sandboxed ticket's clone, whatever led its folder there (a
-        // worktree registration gone stale, a link changed): it would run the clone's git hooks
-        // and settings, which its session wrote, on the host (spec S3). Under the claim, as
+        // worktree registration gone stale, a link changed): it would run the clone's git hooks and
+        // settings, which its session wrote, on the host, outside any sandbox. Under the claim, as
         // `taskman resume` checks.
         if !sandboxed {
             let refused = match crate::clone::owner_of(&self.tickets[i].t.cwd, &self.guards()) {

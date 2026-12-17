@@ -891,10 +891,10 @@ fn a_preflight_that_passes_starts_the_session_with_its_claim() {
     assert!(matches!(resume::take(&owner), Ok(Err(_))), "the claim isn't held");
 }
 
-/// Each route a sandboxed session starts by, a start, a restart's resume of its conversation and
-/// a wake through the inbox, runs the preflight and starts what the one builder builds from its
-/// answer: the same argv and environment, but for the conversation it resumes (S1). A route that
-/// skipped the preflight, or built its command another way, fails it.
+/// Each route a sandboxed session starts by, a start, a restart's resume of its conversation and a
+/// wake through the inbox, runs the preflight and starts what the one builder builds from its
+/// answer: the same argv and environment, but for the conversation it resumes, so none starts
+/// unchecked. A route that skipped the preflight, or built its command another way, fails it.
 #[test]
 fn every_sandboxed_start_route_runs_the_preflight_and_the_one_builder() {
     const SID: &str = "0b6c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3";

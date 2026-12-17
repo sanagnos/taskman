@@ -370,7 +370,7 @@ const RESERVED_FILES: usize = 64;
 /// under the objects folder with its size, and the counter's total once they're in. The record's
 /// lock is held from before it's written to after it's gone, and its next holder settles one a
 /// fetch stopped part-way left before anything else (`settle`), so wherever a fetch is stopped,
-/// the counter comes to match what it put in the repository (spec S5).
+/// the counter comes to match what it put in the repository, and no fetch goes past its bound.
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct Reservation {
     bytes: u64,
@@ -805,8 +805,8 @@ const PROBE: &str = "probe-";
 /// holding it is ever removed as a probe's.
 const PROBE_MARK: &str = "taskman-probe";
 
-/// A probe's folder, made by this process where nothing was, and removed when it's dropped
-/// (spec S4): never one that was there before, whatever its name.
+/// A probe's folder, made by this process where nothing was, and removed when it's dropped,
+/// so nothing of anyone else's is touched: never one that was there before, whatever its name.
 struct Probe {
     dir: PathBuf,
     mark: String,
@@ -1373,10 +1373,10 @@ pub(crate) mod tests {
         commit_in(host, &r.path, name)
     }
 
-    /// S5's crash test: a fetch stopped at each durable write, and part-way through its move, as
-    /// a kill would, and then one run to its end, leave the counter matching the bytes fetches put
-    /// in the repository; a stop while the next one settles what the first left too. Each starts
-    /// from a counter a fetch has set.
+    /// The crash test of a fetch's byte count: a fetch stopped at each durable write, and part-way
+    /// through its move, as a kill would, and then one run to its end, leave the counter matching
+    /// the bytes fetches put in the repository; a stop while the next one settles what the first
+    /// left too. Each starts from a counter a fetch has set.
     #[test]
     fn the_counter_matches_the_disk_wherever_a_fetch_is_stopped() {
         use std::panic::{AssertUnwindSafe, catch_unwind};

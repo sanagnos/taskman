@@ -469,7 +469,7 @@ fn each_machine_step_refuses_in_order() {
     let mut l = machine_look();
     l.layout = Some("/src/acme is a submodule of another repository: add the outer one".into());
     refused(&s, &l, "/src/acme is a submodule of another repository: add the outer one");
-    // The jail itself, as its own check found it, with what to do (§4).
+    // The jail itself, as its own check found it, with what to do.
     let mut l = machine_look();
     l.jail = Some("bubblewrap here lacks --ro-bind-fd, which taskman's jail needs".into());
     refused(&s, &l, "taskman's jail, which doesn't run here: bubblewrap here lacks --ro-bind-fd");

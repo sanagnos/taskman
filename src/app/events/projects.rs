@@ -651,7 +651,7 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
         drop(closed);
         assert!(form_error(&app).unwrap_or_default().starts_with("Not saved:"));
         assert!(!app.projects[0].sandboxed);
-        // And lets go of the claims it took to save (S1).
+        // And lets go of the claims it took to save, so no start is left waiting on them.
         let owner = crate::resume::owner_file("/src/acme".as_ref(), "ENG-61");
         assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "still claimed");
     }

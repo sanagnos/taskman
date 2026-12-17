@@ -1,10 +1,10 @@
 //! Whether a sandboxed project's repository is one its sessions' clones can be made of and brought
-//! back into (spec §4, S4's layouts), looked at by the preflight before each start. A plain
-//! checkout and a linked worktree are; a `.git` that names a separate git folder, a submodule, a
-//! SHA-256, partial or shallow repository aren't, nor a repository or state folder on a drive
-//! where a file can't be moved in without perhaps replacing one there. The clone code refuses
-//! most of these again as it works (`clone::make`, `clone::fetch`): this says so at the start,
-//! with what to do.
+//! back into (the layouts taken, and a refusal with what to do for the rest), looked at by the
+//! preflight before each start. A plain checkout and a linked worktree are; a `.git` that names a
+//! separate git folder, a submodule, a SHA-256, partial or shallow repository aren't, nor a
+//! repository or state folder on a drive where a file can't be moved in without perhaps replacing
+//! one there. The clone code refuses most of these again as it works (`clone::make`,
+//! `clone::fetch`): this says so at the start, with what to do.
 
 use crate::git::Folders;
 use crate::jail::Host;

@@ -176,7 +176,7 @@ impl App {
             return Err(resume::closing(&key));
         }
         // A sandboxed project's ticket works in a clone of its own, made for it: never the main
-        // checkout, nor a worktree git finds for its key (spec S3).
+        // checkout, nor a worktree git finds for its key, where its work would run unsandboxed.
         let sandboxed = self.projects[p].sandboxed;
         if sandboxed && !create {
             return Err(format!(
