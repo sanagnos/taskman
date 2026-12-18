@@ -2,7 +2,7 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
-## Unreleased
+## 0.1.62 - 2026-12-18
 
 - 0.1.61 was not released; its changes are here.
 - Sandboxed sessions, experimental and Linux only: turn **Sandbox** on in a project's settings and each ticket's Claude session works in a clone of its own, in a bubblewrap jail with Claude Code's sandbox inside it. It can't see your checkout or most of your home folder, its commands reach only the hosts you list under Also reachable, and taskman fetches its commits back into your repository at the end of each turn. Closing the ticket keeps the clone and says where it is. Off by default; see the guide's "Sandboxed sessions" for what a session can reach and what to do when a start is refused.
