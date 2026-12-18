@@ -1889,10 +1889,11 @@ fn other_service(release: bool, unit: &str, this: &str) -> (String, String) {
 #[test]
 fn attach_says_when_the_service_runs_a_release() {
     let (attach, status) = other_service(false, "a", "b");
-    // Quoted as it may be: the paths are checked by their ends.
+    // Quoted as it may be: the paths are checked by their ends, from a separator: a folder
+    // above them, such as the temporary folder with its random name, can end in a b.
     let runs = ", a release (its tmux is -L taskman)";
     assert!(attach.contains("the service runs ") && attach.contains(runs), "{attach}");
-    assert!(attach.contains("a/taskman") && !attach.contains("b/taskman"), "{attach}");
+    assert!(attach.contains("/a/taskman") && !attach.contains("/b/taskman"), "{attach}");
     assert!(attach.contains("this taskman is a build from source: to switch, run taskman service"));
     assert!(attach.contains("; or attach with: "), "{attach}");
     assert!(status.contains("The service runs ") && status.contains(runs), "{status}");
