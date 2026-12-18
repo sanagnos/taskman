@@ -567,6 +567,13 @@ fn resume(args: &[String]) -> Result<i32, String> {
              start it in taskman"
         ));
     }
+    // Nor one that waits for the user to look at what its sandboxed session committed.
+    if t.review {
+        return Err(format!(
+            "{name} has what its sandboxed session committed on its branch: look at that, then \
+             start it in taskman"
+        ));
+    }
     // Nor an ordinary session in a sandboxed ticket's clone (`App::start_session`).
     if let Some(r) = crate::clone::owner_of(&t.cwd, &saved.clones.guards())? {
         return Err(format!(

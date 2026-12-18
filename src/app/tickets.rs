@@ -252,6 +252,16 @@ impl App {
         if create {
             tv.t.pending_worktree = Some(store::PendingWorktree { base, ..Default::default() });
         }
+        // Added normal after closing sandboxed: its branch has what the clone's session committed.
+        #[cfg(target_os = "linux")]
+        {
+            use crate::clone::Stage;
+            let worked = |r: &crate::clone::Record| {
+                matches!(r.stage, Stage::Ready | Stage::Closing | Stage::Kept)
+                    && tv.t.is(&r.owner.repo, &r.owner.key)
+            };
+            tv.t.review = !sandboxed && self.clones.iter().any(worked);
+        }
         // Closed a moment ago, its CLI may still be stopping: the new session waits for it.
         tv.reaper = self.take_reaper(&tv.t.repo, &tv.t.key);
         self.tickets.push(tv);

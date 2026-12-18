@@ -309,3 +309,27 @@ fn a_branch_is_taskmans_only_while_the_ticket_is_on_it() {
     t.branch = None;
     assert!(!t.branch_is_ours());
 }
+
+/// A ticket added normal after it closed sandboxed waits for the user too: its branch has what
+/// the clone's session committed. One added sandboxed, or never sandboxed, doesn't.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_ticket_added_normal_after_its_clone_waits_for_the_user() {
+    let mut app = acme_app();
+    let p = 0;
+    let repo = app.projects[p].repo.clone();
+    let owner = crate::clone::Owner { repo, key: "ENG-90".into(), extra: Default::default() };
+    let dir = store::scratch::dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = dir.join("ENG-90");
+    let mut r = crate::clone::Record::reserve(owner, &at, "eng-90-work", "main").unwrap();
+    r.stage = crate::clone::Stage::Kept;
+    app.clones.push(r);
+    let added = app.add_ticket(p, "ENG-90".into(), store::Cli::Claude, false, None, false);
+    assert!(added.is_ok(), "{:?}", added.err());
+    let t = &app.tickets.iter().find(|tv| tv.t.key == "ENG-90").unwrap().t;
+    assert!(t.review && !t.sandboxed);
+    let added = app.add_ticket(p, "ENG-91".into(), store::Cli::Claude, false, None, false);
+    assert!(added.is_ok(), "{:?}", added.err());
+    assert!(!app.tickets.iter().find(|tv| tv.t.key == "ENG-91").unwrap().t.review);
+}

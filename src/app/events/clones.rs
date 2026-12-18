@@ -2365,6 +2365,8 @@ fn a_ticket_switches_from_its_clone_to_a_worktree_and_back() {
     git(&host, &r.path, &["add", "work"]);
     let work = commit_in(&host, &r.path, "work");
     app.select(i);
+    // Its session ran, and was idle.
+    app.tickets[i].status.state = AgentState::Idle;
     prefix(&mut app, KeyCode::Char('S'));
     let Mode::ConfirmSwitch(ask) = &app.mode else { panic!("not asked: {:?}", toast(&app)) };
     assert!(!ask.sandboxed && ask.says.iter().any(|l| l.contains("kept at")), "{:?}", ask.says);
@@ -2392,8 +2394,13 @@ fn a_ticket_switches_from_its_clone_to_a_worktree_and_back() {
     let beside = r.path.with_file_name(format!("{}-2", r.path.file_name().unwrap().display()));
     assert_eq!((&t.cwd, t.branch.as_deref()), (&beside, Some(&*r.branch)), "{:?}", toast(&app));
     assert!(!app.sandboxed(t) && t.created_worktree && t.branch_is_ours());
-    // Its first unsandboxed start waits for the user to look at what the sandbox committed.
+    // Its first unsandboxed start waits for the user to look at what the sandbox committed, and
+    // says so.
     assert!(t.review);
+    app.ensure_selected_session();
+    assert!(app.tickets[i].session.is_none());
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("sandboxed session committed"), "{screen}");
     app.restart_session(i);
     // And back: the worktree goes, the branch stays, and the new clone takes it over.
     prefix(&mut app, KeyCode::Char('S'));

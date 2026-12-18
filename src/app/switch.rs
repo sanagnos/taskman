@@ -366,6 +366,8 @@ impl App {
             ..Default::default()
         });
         t.sandboxed = true;
+        // A clone holds nothing its sandboxed session committed that would run outside it.
+        t.review = false;
         let said = match branch {
             Some(b) => {
                 format!("restarts sandboxed, in a clone of its own on {}", untrusted::line(&b))
@@ -453,7 +455,10 @@ impl App {
             }
             return self.error(format!("{name} wasn't restarted: couldn't save the change: {e}"));
         }
+        // A new start, whatever its last session's state was: `start_session` decides, and says
+        // why it waits (`Ticket::review`).
         self.tickets[i].end = None;
+        self.tickets[i].status.state = super::AgentState::NotStarted;
         // The user's own ask for its session, at its CLI's usage limit too.
         self.ask_for(i);
         self.toast(format!("{name} {said}"));
