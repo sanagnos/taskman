@@ -509,8 +509,14 @@ fn span(today: Date, day: u32) -> (Date, Date) {
 
 /// The local date at time `at`, by the system's time zone. The one place, with
 /// `local_midnight`, that taskman asks for local time: only the TUI does, for the cap's month.
+#[expect(
+    clippy::useless_conversion,
+    reason = "`time_t` is an i64 on the targets built today, and not on every one"
+)]
 pub(crate) fn local_date(at: i64) -> Option<Date> {
-    let at = libc::time_t::try_from(at).ok()?;
+    // `time_t` as `localtime_r` takes it: naming `libc::time_t` warns on musl, which libc marks
+    // as changing size.
+    let at = at.try_into().ok()?;
     // SAFETY: `tm` is integers, and a pointer where it has the zone's name: all zeros is one.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: both point at values of this frame; `localtime_r` writes its answer into `tm`

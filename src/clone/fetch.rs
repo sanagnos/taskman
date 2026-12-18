@@ -1106,7 +1106,9 @@ pub(crate) fn put(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Renames `from` to `to` unless something is there (`RENAME_NOREPLACE`).
+/// Renames `from` to `to` unless something is there (`RENAME_NOREPLACE`). Through the system
+/// call itself, as musl's C library has no `renameat2` to link to; its `syscall`, as glibc's, sets
+/// `errno` and returns -1 on failure.
 fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     #[cfg(test)]
@@ -1116,15 +1118,12 @@ fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let c =
         |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
     let (from, to) = (c(from)?, c(to)?);
+    // `syscall` reads each argument as a long, so the ints are widened here.
+    let (here, flags) =
+        (libc::c_long::from(libc::AT_FDCWD), libc::c_long::from(libc::RENAME_NOREPLACE));
     // SAFETY: both are NUL-terminated paths that live through the call.
     let r = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
+        libc::syscall(libc::SYS_renameat2, here, from.as_ptr(), here, to.as_ptr(), flags)
     };
     if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
