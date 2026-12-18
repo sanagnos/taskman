@@ -153,3 +153,29 @@ fn a_ticket_leaves_its_worktree_for_a_clone_on_its_branch() {
     assert_eq!(String::from_utf8_lossy(&tip.stdout).trim(), "work", "the branch went");
     assert!(saved().tickets[0].sandboxed);
 }
+
+/// A ticket whose clone wasn't made (refused, say) restarts normally on the branch it carried
+/// over, not a new one.
+#[test]
+fn a_ticket_whose_clone_wasnt_made_goes_back_to_its_branch() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let i = index(&app, "ENG-70");
+    let t = &mut app.tickets[i].t;
+    (t.cwd, t.sandboxed, t.created_worktree) = (t.repo.clone(), true, false);
+    t.pending_worktree = Some(store::PendingWorktree {
+        branch: Some("eng-70-work".into()),
+        adopt: true,
+        error: Some("its folder can't hold a clone".into()),
+        ..Default::default()
+    });
+    press_switch(&mut app, "ENG-70");
+    let Mode::ConfirmSwitch(ask) = &app.mode else { panic!("not asked: {:?}", toast(&app)) };
+    assert!(ask.says[0].contains("a worktree on eng-70-work"), "{:?}", ask.says);
+    app.on_key(key(KeyCode::Enter));
+    let t = &app.tickets[i].t;
+    assert!(!t.sandboxed, "{:?}", toast(&app));
+    let pending = t.pending_worktree.clone().unwrap();
+    assert_eq!(pending.branch.as_deref(), Some("eng-70-work"));
+    assert!(!pending.adopt && pending.error.is_none());
+}

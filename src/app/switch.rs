@@ -199,7 +199,17 @@ impl App {
                 None if t.agent.is_some() => {
                     says.push(format!("It starts in {}, not sandboxed.", store::tilde(&t.repo)));
                 }
-                None => says.push("It gets a worktree, not sandboxed.".into()),
+                None => {
+                    let carried = (record.map(|r| r.branch.as_str()))
+                        .or(t.pending_worktree.as_ref().and_then(|w| w.branch.as_deref()));
+                    says.push(match carried {
+                        Some(b) => format!(
+                            "It gets a worktree on {}, not sandboxed.",
+                            untrusted::line(b)
+                        ),
+                        None => "It gets a worktree, not sandboxed.".into(),
+                    });
+                }
             },
         }
         if t.agent.is_none() {
@@ -322,8 +332,11 @@ impl App {
             t.clone_id.as_ref().and_then(|id| self.record(id)).map(|r| self.clones[r].clone());
         #[cfg(not(target_os = "linux"))]
         let record: Option<crate::clone::Record> = None;
+        // The branch it was to work on when its clone isn't made (yet): the one carried over to
+        // it, or its record's.
+        let branch = (record.as_ref().map(|r| r.branch.clone()))
+            .or_else(|| t.pending_worktree.as_ref().and_then(|w| w.branch.clone()));
         let ready = record.filter(|r| r.stage == crate::clone::Stage::Ready);
-        let branch = ready.as_ref().map(|r| r.branch.clone());
         let folder = self.project_of(t).map(|p| {
             let base =
                 worktree::folder_path(self.projects[p].worktrees.folder_format(), &t.repo, &t.key);
