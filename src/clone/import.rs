@@ -78,6 +78,73 @@ pub struct Published {
     pub why: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// Where the clone's HEAD was, the session's word for it; None when it couldn't be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<On>,
+}
+
+/// Where a clone's HEAD was at an import (`fetch::head`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum On {
+    /// On this branch, or this ref when it isn't one.
+    Branch(String),
+    Detached,
+}
+
+/// What an import is published as (`settled`).
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    state: State,
+    why: String,
+    commit: Option<String>,
+    on: Option<On>,
+}
+
+/// What `outcome`, of an import for `why`, is published as, given where the clone's HEAD was
+/// (`on`) and the ticket's `branch`. Only the branch is fetched, so a session that left it says
+/// so: what it committed elsewhere isn't fetched. At the close, a branch that's gone ends it Kept,
+/// saying why: no later try would bring it back, and nothing is deleted.
+fn settled(outcome: &Result<Fetched, String>, branch: &str, on: Option<On>, why: Why) -> Outcome {
+    let left = match &on {
+        Some(On::Branch(b)) if b != branch => {
+            Some(format!("its clone is on {b}, not {branch}: what's committed there isn't fetched"))
+        }
+        Some(On::Detached) => Some(format!(
+            "its clone's HEAD is detached, not on {branch}: what's committed there isn't fetched"
+        )),
+        _ => None,
+    };
+    let (state, why, commit) = match outcome {
+        Ok(Fetched { commit, kept }) => {
+            let state = if kept.is_some() { State::Kept } else { State::Fetched };
+            let why = [kept.clone(), left].into_iter().flatten().collect::<Vec<_>>().join("; ");
+            (state, why, Some(commit.clone()))
+        }
+        Err(e) if e.starts_with(fetch::NO_BRANCH) => {
+            let gone = match &on {
+                Some(On::Branch(b)) if b != branch => format!("{e} any more: it's on {b}"),
+                Some(On::Detached) => format!("{e} any more: its HEAD is detached"),
+                _ => format!("{e} any more"),
+            };
+            match why {
+                Why::Closing => (
+                    State::Kept,
+                    format!(
+                        "{gone}, so nothing more was fetched; what the session committed stays \
+                         in the clone"
+                    ),
+                    None,
+                ),
+                _ => (State::None, gone, None),
+            }
+        }
+        Err(e) => {
+            let why = [Some(e.clone()), left].into_iter().flatten().collect::<Vec<_>>();
+            (State::None, why.join("; "), None)
+        }
+    };
+    Outcome { state, why, commit, on }
 }
 
 /// An import under way, for `g`, in the process `pid` that started at `started` (clock ticks
@@ -121,12 +188,7 @@ pub fn interrupted(i: &Importing) -> bool {
 /// what was published. The caller holds the record's lock. One already published for `g` itself
 /// (a write before that may not have lasted, which its import tries again) is made to last, and
 /// is what `g` came to: the file is left as it is.
-fn publish(
-    state: &Path,
-    id: &str,
-    g: u64,
-    outcome: &Result<Fetched, String>,
-) -> Result<Option<Published>, String> {
+fn publish(state: &Path, id: &str, g: u64, outcome: Outcome) -> Result<Option<Published>, String> {
     let failed =
         |e: &dyn std::fmt::Display| format!("couldn't publish what its import came to: {e}");
     match published(state, id) {
@@ -137,12 +199,8 @@ fn publish(
         }
         _ => {}
     }
-    let (state_now, why, commit) = match outcome {
-        Ok(Fetched { commit, kept: None }) => (State::Fetched, String::new(), Some(commit.clone())),
-        Ok(Fetched { commit, kept: Some(why) }) => (State::Kept, why.clone(), Some(commit.clone())),
-        Err(why) => (State::None, why.clone(), None),
-    };
-    let p = Published { v: VERSION, g, at: crate::util::now(), state: state_now, why, commit };
+    let Outcome { state: state_now, why, commit, on } = outcome;
+    let p = Published { v: VERSION, g, at: crate::util::now(), state: state_now, why, commit, on };
     let bytes = serde_json::to_vec(&p).map_err(|e| e.to_string())?;
     crate::store::write_durable(&result_path(state, id), &bytes).map_err(|e| failed(&e))?;
     Ok(Some(p))
@@ -194,7 +252,9 @@ pub fn run(host: &Host, given: &Record, g: u64, why: Why, limit: Duration) -> Ra
         let _ = std::fs::remove_file(importing_path(&host.state, id));
         return Ran::NotRun(e.clone());
     }
-    let ran = match publish(&host.state, id, g, &outcome) {
+    // Read as each import ends, whatever it came to, for what it says (`settled`).
+    let on = fetch::head(host, given, until);
+    let ran = match publish(&host.state, id, g, settled(&outcome, &given.branch, on, why)) {
         Ok(Some(p)) => Ran::Published(p),
         Ok(None) => Ran::Unpublished(outcome, None),
         Err(e) => Ran::Unpublished(outcome, Some(e)),

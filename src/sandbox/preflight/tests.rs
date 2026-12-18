@@ -90,7 +90,7 @@ fn each_folder_step_refuses_what_it_cant_tell_or_isnt_so() {
     refused(&s, &folder_look(), "Folder is Inside");
     let mut s = snapshot();
     s.clone_id = None;
-    refused(&s, &folder_look(), "no clone yet");
+    refused(&s, &folder_look(), "close it and add it again");
     let mut s = snapshot();
     s.clone_id = Some("ffffffffffffffff".into());
     refused(&s, &folder_look(), "isn't its own");

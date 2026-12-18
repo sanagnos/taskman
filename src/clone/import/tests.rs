@@ -19,6 +19,11 @@ fn work(host: &Host, r: &Record) -> String {
     commit_in(host, &r.path, "noise")
 }
 
+/// `outcome` of a refresh's import, of a clone on its branch, as it's published.
+fn of(outcome: &Result<Fetched, String>) -> Outcome {
+    settled(outcome, "eng-52", Some(On::Branch("eng-52".into())), Why::Asked)
+}
+
 fn outcome(ran: Ran) -> Published {
     match ran {
         Ran::Published(p) => p,
@@ -47,23 +52,23 @@ fn the_generation_wanted_is_kept() {
 fn only_a_newer_generation_is_published() {
     let state = crate::store::scratch::dir().join("results");
     let id = "0123456789abcdef";
-    let fetched = |c: &str| Ok(Fetched { commit: c.repeat(40), kept: None });
-    assert!(publish(&state, id, 2, &fetched("b")).unwrap().is_some());
+    let fetched = |c: &str| of(&Ok(Fetched { commit: c.repeat(40), kept: None }));
+    assert!(publish(&state, id, 2, fetched("b")).unwrap().is_some());
     let two = std::fs::read(result_path(&state, id)).unwrap();
-    assert_eq!(publish(&state, id, 1, &fetched("a")), Ok(None));
+    assert_eq!(publish(&state, id, 1, fetched("a")), Ok(None));
     assert_eq!(std::fs::read(result_path(&state, id)).unwrap(), two);
     // The same generation again: what it came to before, made to last, the file as it was.
-    let again = publish(&state, id, 2, &fetched("a")).unwrap().unwrap();
+    let again = publish(&state, id, 2, fetched("a")).unwrap().unwrap();
     assert_eq!((again.g, again.commit), (2, Some("b".repeat(40))));
     assert_eq!(std::fs::read(result_path(&state, id)).unwrap(), two);
     crate::store::FAIL_DIR_SYNC.set(Some(".result"));
-    let e = publish(&state, id, 2, &fetched("a")).unwrap_err();
+    let e = publish(&state, id, 2, fetched("a")).unwrap_err();
     assert!(e.contains("couldn't publish") && e.contains("injected"), "{e}");
-    assert!(publish(&state, id, 3, &Err("timed out".into())).unwrap().is_some());
+    assert!(publish(&state, id, 3, of(&Err("timed out".into()))).unwrap().is_some());
     let p = published(&state, id).unwrap();
     assert_eq!((p.g, p.state, p.why.as_str(), p.commit), (3, State::None, "timed out", None));
-    let kept = Ok(Fetched { commit: "c".repeat(40), kept: Some("it moved".into()) });
-    assert!(publish(&state, id, 4, &kept).unwrap().is_some());
+    let kept = of(&Ok(Fetched { commit: "c".repeat(40), kept: Some("it moved".into()) }));
+    assert!(publish(&state, id, 4, kept).unwrap().is_some());
     assert_eq!(published(&state, id).unwrap().state, State::Kept);
     std::fs::write(result_path(&state, id), r#"{"v":2,"g":9,"at":0,"state":"fetched"}"#).unwrap();
     assert_eq!(published(&state, id), None);
@@ -278,4 +283,89 @@ fn an_outcome_that_cant_be_published_is_said() {
     assert!(why.contains("couldn't publish"), "{why}");
     assert!(result.join("in-the-way").is_dir() && published(&host.state, &r.id).is_none());
     assert!(!importing_path(&host.state, &r.id).exists());
+}
+
+/// Only the ticket's branch is fetched, so an import says when the clone's HEAD is elsewhere: on
+/// another branch, or detached. A branch that's gone stays a failure for a turn's or a refresh's
+/// import, which the session can mend, and ends the close as kept, with why; any other failure
+/// of the close's is still tried again.
+#[test]
+fn an_import_says_where_the_session_left_its_branch() {
+    let branch = "eng-52";
+    let fetched = Ok(Fetched { commit: "a".repeat(40), kept: None });
+    let other = || Some(On::Branch("feature/x".into()));
+    let o = settled(&fetched, branch, Some(On::Branch(branch.into())), Why::Turn);
+    assert_eq!((o.state, o.why.as_str(), o.commit.is_some()), (State::Fetched, "", true));
+    // Not known, it says nothing.
+    assert_eq!(settled(&fetched, branch, None, Why::Turn).why, "");
+    let o = settled(&fetched, branch, other(), Why::Turn);
+    assert_eq!((o.state, o.on.clone()), (State::Fetched, other()));
+    assert_eq!(
+        o.why,
+        "its clone is on feature/x, not eng-52: what's committed there isn't fetched"
+    );
+    let o = settled(&fetched, branch, Some(On::Detached), Why::Closing);
+    assert_eq!(o.state, State::Fetched);
+    assert!(o.why.starts_with("its clone's HEAD is detached, not on eng-52"), "{}", o.why);
+    // Kept already: both are said.
+    let kept = Ok(Fetched { commit: "a".repeat(40), kept: Some("eng-52 moved".into()) });
+    let o = settled(&kept, branch, other(), Why::Turn);
+    assert_eq!(o.state, State::Kept);
+    assert!(o.why.starts_with("eng-52 moved; its clone is on feature/x"), "{}", o.why);
+    // The branch gone.
+    let gone = Err(format!("{}{branch}", fetch::NO_BRANCH));
+    for why in [Why::Turn, Why::Asked] {
+        let o = settled(&gone, branch, other(), why);
+        assert_eq!((o.state, o.commit), (State::None, None));
+        assert_eq!(o.why, "its clone has no branch eng-52 any more: it's on feature/x");
+    }
+    let o = settled(&gone, branch, Some(On::Detached), Why::Closing);
+    assert_eq!((o.state, o.commit), (State::Kept, None));
+    assert_eq!(
+        o.why,
+        "its clone has no branch eng-52 any more: its HEAD is detached, so nothing more was \
+         fetched; what the session committed stays in the clone"
+    );
+    let o = settled(&gone, branch, None, Why::Closing);
+    assert!(o.why.starts_with("its clone has no branch eng-52 any more, so"), "{}", o.why);
+    let o = settled(&Err("git fetch failed: x".into()), branch, other(), Why::Closing);
+    assert_eq!(o.state, State::None);
+    assert!(o.why.starts_with("git fetch failed: x; its clone is on feature/x"), "{}", o.why);
+}
+
+/// With a real clone: a session that switched to another branch, or detached its HEAD, and
+/// committed there has its ticket's branch fetched, said to be left, with where it is; one that
+/// renamed its branch has nothing fetched, and its close ends kept.
+#[test]
+fn an_import_reads_where_the_clones_head_is() {
+    use crate::clone::make::tests::git;
+    let Some((host, repo, r, work_at)) = ready("import-head") else { return };
+    save(&host, std::slice::from_ref(&r));
+    let p = outcome(run(&host, &r, 1, Why::Asked, FETCH_LIMIT));
+    assert_eq!(
+        (p.state, p.why.as_str(), p.on),
+        (State::Fetched, "", Some(On::Branch(r.branch.clone())))
+    );
+    git(&host, &r.path, &["switch", "-q", "-c", "feature/x"]);
+    let elsewhere = commit_in(&host, &r.path, "on another branch");
+    let p = outcome(run(&host, &r, 2, Why::Asked, FETCH_LIMIT));
+    assert_eq!((p.state, p.on), (State::Fetched, Some(On::Branch("feature/x".into()))));
+    assert!(p.why.contains("its clone is on feature/x, not"), "{}", p.why);
+    assert_eq!(rev(&host, &repo, &r.reference("import")), Some(work_at.clone()));
+    assert_ne!(rev(&host, &repo, &r.reference("import")), Some(elsewhere));
+    git(&host, &r.path, &["switch", "-q", "--detach"]);
+    let p = outcome(run(&host, &r, 3, Why::Turn, FETCH_LIMIT));
+    assert_eq!((p.state, p.on), (State::Fetched, Some(On::Detached)));
+    assert!(p.why.contains("HEAD is detached"), "{}", p.why);
+    // Renamed away: a turn's import fetches nothing; the close's ends.
+    git(&host, &r.path, &["switch", "-q", &r.branch]);
+    git(&host, &r.path, &["branch", "-m", "renamed"]);
+    let p = outcome(run(&host, &r, 4, Why::Turn, FETCH_LIMIT));
+    assert_eq!((p.state, p.on), (State::None, Some(On::Branch("renamed".into()))));
+    assert!(p.why.contains("no branch") && p.why.contains("it's on renamed"), "{}", p.why);
+    let closing = Record { stage: Stage::Closing, ..r.clone() };
+    save(&host, std::slice::from_ref(&closing));
+    let p = outcome(run(&host, &closing, 5, Why::Closing, FETCH_LIMIT));
+    assert_eq!((p.state, p.commit), (State::Kept, None));
+    assert!(p.why.contains("stays in the clone"), "{}", p.why);
 }

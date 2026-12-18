@@ -118,12 +118,13 @@ pub(in crate::app) fn retry_wait(first: Duration, tries: u32) -> Duration {
 }
 
 /// What a ticket's note says of an import's outcome `p` (`TicketView::fetch_note`): none when its
-/// branch came across and followed.
+/// branch came across and followed, and the session was on it.
 fn note_of(p: &clone::import::Published) -> Option<(bool, String)> {
     use clone::import::State;
     let why = crate::untrusted::line(&p.why);
     match p.state {
-        State::Fetched => None,
+        State::Fetched if p.why.is_empty() => None,
+        State::Fetched => Some((false, why)),
         State::Kept => Some((false, why)),
         State::None => Some((true, why)),
     }
@@ -1036,24 +1037,31 @@ impl App {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Closing record `id`'s final import published `p`, which brought its work: it's Kept, said
-    /// with its path and how to look inside or delete it, and closed off, as a session's files
-    /// may make tools that read them run code (git's settings, say).
+    /// Closing record `id`'s final import published `p`, which brought its work, or found its
+    /// branch gone: it's Kept, said with its path and how to look inside or delete it, and closed
+    /// off, as a session's files may make tools that read them run code (git's settings, say).
     fn closed(&mut self, id: &str, p: &clone::import::Published) {
         let Some(r) = self.record(id) else { return };
         self.clones[r].stage = Stage::Kept;
         if let Err(e) = self.try_save() {
             // Closing still, as saved: its close runs again, for another generation.
             self.clones[r].stage = Stage::Closing;
-            let said = format!("its work was fetched, but couldn't save that it's kept: {e}");
-            return self.close_failed(id, &said, false, true);
+            let done = match p.commit {
+                Some(_) => "its work was fetched",
+                None => "its branch is gone from its clone",
+            };
+            let said = format!("{done}, but couldn't save that it's kept: {e}");
+            return self.close_failed(id, &said, p.commit.is_none(), true);
         }
         self.imports(id).close = None;
         let record = &self.clones[r];
         let (key, path) = (record.owner.key.clone(), crate::untrusted::path(&record.path));
+        let branch = crate::untrusted::line(&record.branch);
         let brought = match p.state {
             clone::import::State::Kept => crate::untrusted::line(&p.why),
-            _ => format!("its work is on {}", crate::untrusted::line(&record.branch)),
+            _ if p.why.is_empty() => format!("its work is on {branch}"),
+            // Fetched, but the session wasn't on its branch (`import::settled`).
+            _ => format!("its work on {branch} is fetched, but {}", crate::untrusted::line(&p.why)),
         };
         // Said once it's closed off, or couldn't be (`recovered`).
         self.imports(id).kept_said = Some(format!("{key}'s clone is kept at {path}: {brought}"));

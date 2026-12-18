@@ -604,8 +604,8 @@ fn the_sandbox_row_shows_with_git_and_a_tracker() {
 }
 
 /// Turning Sandbox on is saved before anything goes by it, and refused while a session of the
-/// project runs, with Folder inside the checkout, or when it can't be saved. Agents are said not
-/// to start.
+/// project runs, with Folder inside the checkout, or when it can't be saved. Agents, and tickets
+/// added before, which have no clone, are said not to start.
 #[cfg(target_os = "linux")]
 #[test]
 fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
@@ -667,6 +667,7 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
     assert!(file.starts_with(r#"{"format":2"#) || file.contains(r#""format": 2"#), "{file}");
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains("2 agents in this project won't start while Sandbox is on"), "{said}");
+    assert!(said.contains("tickets added before (ENG-") && said.contains("need a clone"), "{said}");
 }
 
 /// Turning Sandbox on offers to make what Claude Code's folder lacks. Esc makes nothing, records

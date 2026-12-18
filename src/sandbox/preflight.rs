@@ -269,6 +269,11 @@ fn git_dir(repo: &Path) -> Result<(), String> {
     Err(e.to_string())
 }
 
+/// Why a ticket with no clone doesn't start: added before Sandbox was turned on, it never got
+/// one, and none is made for an open ticket. Added again, it gets one from its branch.
+pub const NO_CLONE: &str = "it has no clone, as it was added before Sandbox was on: turn Sandbox \
+                            off for this project to work on it, or close it and add it again";
+
 /// Steps 1 and 2: the repository, and the folder the session starts in.
 pub fn judge_folder(s: &Snapshot, look: &FolderLook) -> Result<(), String> {
     look.git_dir.clone()?;
@@ -278,7 +283,7 @@ pub fn judge_folder(s: &Snapshot, look: &FolderLook) -> Result<(), String> {
             .into());
     }
     let (Some(id), Some(record)) = (&s.clone_id, &s.record) else {
-        return Err("it has no clone yet".into());
+        return Err(NO_CLONE.into());
     };
     let shown = crate::untrusted::path(&record.path);
     if record.id != *id || record.owner.repo != s.repo {
@@ -611,7 +616,7 @@ const HOMES: [&str; 2] = ["HOME", "CLAUDE_CONFIG_DIR"];
 /// the policy. There's no step 3 now: the cage has a `/tmp` of its own, so taskman makes the
 /// session no temporary folder.
 pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String> {
-    let record = s.record.as_ref().ok_or("it has no clone yet")?;
+    let record = s.record.as_ref().ok_or(NO_CLONE)?;
     // 4. The machine: the CLI, the programs, the environment, git's pins and the drives.
     let claude = look.claude.clone()?;
     look.kind.clone()?;
