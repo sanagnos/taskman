@@ -1858,8 +1858,9 @@ fn run_copy(program: &Path, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> 
 
 /// A service whose tmux has the other kind of build's name, `name`, with its unit naming the
 /// taskman at `dir/<unit>/taskman`, attached to and asked of by `dir/<this>/taskman`, a release if
-/// `release`: said at once rather than waited out. Returns what attach and status said.
-fn other_service(release: bool, unit: &str, this: &str) -> (String, String) {
+/// `release`: said at once rather than waited out. Returns what attach and status said, and the
+/// folder the copies were in.
+fn other_service(release: bool, unit: &str, this: &str) -> (String, String, PathBuf) {
     let dir = scratch_dir("other-build");
     fake_systemd(&dir);
     let installer = copy_of(&dir, unit);
@@ -1883,17 +1884,18 @@ fn other_service(release: bool, unit: &str, this: &str) -> (String, String) {
     assert!(attach.contains(&afresh), "{attach}");
     let status = stdout(&run_copy(&program, &dir, &["service", "status"], &env));
     assert!(status.contains(&afresh), "{status}");
-    (attach, status)
+    (attach, status, dir.to_path_buf())
 }
 
 #[test]
 fn attach_says_when_the_service_runs_a_release() {
-    let (attach, status) = other_service(false, "a", "b");
-    // Quoted as it may be: the paths are checked by their ends, from a separator: a folder
-    // above them, such as the temporary folder with its random name, can end in a b.
+    let (attach, status, dir) = other_service(false, "a", "b");
+    // Each copy by its whole path: a folder above them, such as the temporary folder with its
+    // random name, can end in a b.
+    let shown = |copy: &str| attach.contains(dir.join(copy).to_str().unwrap());
     let runs = ", a release (its tmux is -L taskman)";
     assert!(attach.contains("the service runs ") && attach.contains(runs), "{attach}");
-    assert!(attach.contains("/a/taskman") && !attach.contains("/b/taskman"), "{attach}");
+    assert!(shown("a/taskman") && !shown("b/taskman"), "{attach}");
     assert!(attach.contains("this taskman is a build from source: to switch, run taskman service"));
     assert!(attach.contains("; or attach with: "), "{attach}");
     assert!(status.contains("The service runs ") && status.contains(runs), "{status}");
@@ -1902,7 +1904,7 @@ fn attach_says_when_the_service_runs_a_release() {
 
 #[test]
 fn attach_says_when_the_service_runs_a_build_from_source() {
-    let (attach, status) = other_service(true, "a", "b");
+    let (attach, status, _) = other_service(true, "a", "b");
     let runs = ", a build from source (its tmux is -L taskman-dev)";
     assert!(attach.contains(runs) && attach.contains("this taskman is a release: to switch"));
     assert!(status.contains(runs) && status.contains("this taskman, a release, can't"));
@@ -1913,7 +1915,7 @@ fn attach_says_when_the_service_runs_a_build_from_source() {
 /// other ran. Starting afresh is all it takes.
 #[test]
 fn attach_says_when_the_services_tmux_is_from_before() {
-    let (attach, status) = other_service(false, "a", "a");
+    let (attach, status, _) = other_service(false, "a", "a");
     let before = "tmux is -L taskman, from a taskman started before this one was installed";
     assert!(attach.contains(&format!("the service's {before}: start it afresh")), "{attach}");
     assert!(status.contains(&format!("The service's {before}, so taskman attach")), "{status}");

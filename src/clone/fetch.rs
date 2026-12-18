@@ -8,6 +8,7 @@
 use super::make::{checked_out_by, origin_default, ran, said, user_git};
 use super::refs::{self, Op};
 use super::{Found, Record};
+use crate::git::NO_UPKEEP;
 use crate::jail::{self, GitDir, Host};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -45,11 +46,12 @@ pub(crate) const INCOMING: &str = "taskman-incoming-";
 
 /// The settings every git on the user's repository here runs with. Nothing fetched from anywhere
 /// the clone's configuration names: only the local protocol the clone is read by, no bundle or
-/// packfile URIs; protocol v2, which serves a commit asked for by its id. And no automatic gc,
-/// maintenance or commit-graph: each fetch adds a pack, and a repack of the whole repository
-/// would run inside the fetch, past a turn's end's time, while the objects aren't in yet. One
-/// thread for index-pack, and a bound on the user's packs mapped at once, within `MAX_MEMORY`.
-const QUIET: [&str; 22] = [
+/// packfile URIs; protocol v2, which serves a commit asked for by its id. And no commit-graph, nor
+/// automatic gc or maintenance (`NO_UPKEEP`, which goes with it): each fetch adds a pack, and a
+/// repack of the whole repository would run inside the fetch, past a turn's end's time, while the
+/// objects aren't in yet. One thread for index-pack, and a bound on the user's packs mapped at
+/// once, within `MAX_MEMORY`.
+const QUIET: [&str; 18] = [
     "-c",
     "protocol.allow=never",
     "-c",
@@ -60,10 +62,6 @@ const QUIET: [&str; 22] = [
     "fetch.uriProtocols=",
     "-c",
     "protocol.version=2",
-    "-c",
-    "gc.auto=0",
-    "-c",
-    "maintenance.auto=false",
     "-c",
     "fetch.writeCommitGraph=false",
     "-c",
@@ -231,7 +229,10 @@ pub(super) fn bring(
     let listed = serving
         .run(left(), Some(LISTED_MOST), move |words| {
             let mut cmd = ask;
-            cmd.args(QUIET).args(["ls-remote", "--heads"]).arg(upload_pack_arg(words));
+            cmd.args(QUIET)
+                .args(NO_UPKEEP)
+                .args(["ls-remote", "--heads"])
+                .arg(upload_pack_arg(words));
             cmd.arg(CLONE_URL);
             cmd.arg(branch);
             limited(&mut cmd, None);
@@ -280,7 +281,7 @@ pub(super) fn bring(
             .run(left(), None, move |words| {
                 // Checked as each object comes. Both unpack limits, as `fetch.unpackLimit`
                 // overrides `transfer.unpackLimit`, so what comes is one pack to measure.
-                cmd.args(QUIET).args(["-c", "fetch.fsckObjects=true"]);
+                cmd.args(QUIET).args(NO_UPKEEP).args(["-c", "fetch.fsckObjects=true"]);
                 cmd.args(["-c", "transfer.fsckObjects=true"]);
                 cmd.args(["-c", "transfer.unpackLimit=1", "-c", "fetch.unpackLimit=1"]);
                 cmd.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
@@ -1979,7 +1980,7 @@ pub(crate) mod tests {
         assert_eq!(rev(&host, &repo, &format!("{secret}^{{commit}}")), None, "it came across");
         // The control: git's own upload-pack, outside the jail, follows the alternates.
         let mut cmd = host.own_git();
-        cmd.arg("-C").arg(&repo).args(["fetch", "-q", "--no-tags"]).arg(&r.path);
+        cmd.args(NO_UPKEEP).arg("-C").arg(&repo).args(["fetch", "-q", "--no-tags"]).arg(&r.path);
         cmd.arg("refs/heads/eng-52:refs/control");
         assert!(crate::proc::run(&mut cmd, Duration::from_secs(20)).unwrap().status.success());
         assert_eq!(rev(&host, &repo, "refs/control"), Some(secret));
@@ -2104,7 +2105,10 @@ pub(crate) mod tests {
         let mut cmd = user_git(host, repo).unwrap();
         serving
             .run(Duration::from_secs(20), None, move |words| {
-                cmd.args(QUIET).args(["fetch", "-q", "--no-tags"]).arg(upload_pack_arg(words));
+                cmd.args(QUIET)
+                    .args(NO_UPKEEP)
+                    .args(["fetch", "-q", "--no-tags"])
+                    .arg(upload_pack_arg(words));
                 cmd.arg(CLONE_URL).arg(commit);
                 cmd
             })
@@ -2138,7 +2142,12 @@ pub(crate) mod tests {
         let (into, home, wanted) = (incoming.clone(), objects.clone(), second.clone());
         let got = serving
             .run(Duration::from_secs(20), None, move |words| {
-                cmd.args(QUIET).args(["-c", "transfer.unpackLimit=1", "-c", "fetch.unpackLimit=1"]);
+                cmd.args(QUIET).args(NO_UPKEEP).args([
+                    "-c",
+                    "transfer.unpackLimit=1",
+                    "-c",
+                    "fetch.unpackLimit=1",
+                ]);
                 cmd.args(["fetch", "-q", "--no-tags", "--no-write-fetch-head"]);
                 cmd.arg(upload_pack_arg(words)).arg(CLONE_URL).arg(&wanted);
                 quarantined(&mut cmd, &into, &home);

@@ -5,17 +5,12 @@
 
 use super::Record;
 use super::refs::{self, Op};
+use crate::git::NO_UPKEEP;
 use crate::jail::Host;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
-
-/// No automatic gc or maintenance: a fetch or a commit starts `git maintenance run --auto`, which
-/// since git 2.47 carries on in the background once the command has ended, holding a lock in
-/// `.git/objects` and perhaps writing packs, so a clone deleted soon after (a making that failed
-/// past its fetch) would be written into as it's removed, and its deletion fail.
-pub(crate) const NO_UPKEEP: [&str; 4] = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
 
 /// How long a ref update or a look at one may take.
 const GIT_LIMIT: Duration = Duration::from_secs(30);
