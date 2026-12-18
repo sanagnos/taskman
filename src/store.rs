@@ -272,10 +272,11 @@ pub struct Ticket {
     /// never move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made_branch: Option<String>,
-    /// Restarted normally out of a sandboxed clone: its session doesn't start until the user asks
-    /// (`App::restart_session`), so they look at what the sandboxed session committed before an
-    /// unsandboxed CLI loads it. Saved, so a restart of taskman, an agent or a wake doesn't start
-    /// it either.
+    /// Restarted normally out of a sandboxed clone, or added normal after one of its clones ran
+    /// (`App::clone_worked`): its session doesn't start until the user asks, once its pane has
+    /// said why (`App::restart_session`), so they look at what the sandboxed session committed
+    /// before an unsandboxed CLI loads it. Saved, so a restart of taskman, an agent or a wake
+    /// doesn't start it either. Going sandboxed again clears it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review: bool,
     #[serde(flatten)]

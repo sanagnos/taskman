@@ -253,15 +253,7 @@ impl App {
             tv.t.pending_worktree = Some(store::PendingWorktree { base, ..Default::default() });
         }
         // Added normal after closing sandboxed: its branch has what the clone's session committed.
-        #[cfg(target_os = "linux")]
-        {
-            use crate::clone::Stage;
-            let worked = |r: &crate::clone::Record| {
-                matches!(r.stage, Stage::Ready | Stage::Closing | Stage::Kept)
-                    && tv.t.is(&r.owner.repo, &r.owner.key)
-            };
-            tv.t.review = !sandboxed && self.clones.iter().any(worked);
-        }
+        tv.t.review = !sandboxed && self.clone_worked(&tv.t);
         // Closed a moment ago, its CLI may still be stopping: the new session waits for it.
         tv.reaper = self.take_reaper(&tv.t.repo, &tv.t.key);
         self.tickets.push(tv);
@@ -314,7 +306,9 @@ impl App {
             ));
             return;
         }
-        tv.t.pending_worktree = None;
+        // Its hold for a clone's commits stays: the main checkout may be on that branch too.
+        let p = tv.t.pending_worktree.take();
+        tv.t.review |= p.is_some_and(|p| p.review);
         // One being made again in place of a worktree that's gone was in its own folder.
         tv.t.cwd = tv.t.repo.clone();
         tv.t.created_worktree = false;
@@ -430,6 +424,17 @@ impl App {
         tv.reaper = self.take_reaper(&tv.t.repo, &tv.t.key);
         self.tickets.push(tv);
         Ok(Added::New(self.show_added(p, focus)))
+    }
+
+    /// Whether a sandboxed session of ticket `t`'s ran in a clone (its record `Ready`, `Closing`
+    /// or `Kept`): its branch may have that session's commits, which an unsandboxed session would
+    /// run (`Ticket::review`).
+    pub(in crate::app) fn clone_worked(&self, t: &Ticket) -> bool {
+        use crate::clone::Stage;
+        let worked = |r: &&crate::clone::Record| {
+            matches!(r.stage, Stage::Ready | Stage::Closing | Stage::Kept)
+        };
+        self.clones.iter().filter(worked).any(|r| t.is(&r.owner.repo, &r.owner.key))
     }
 
     /// Why a session with `cli` can't be added to project `p` sandboxed, if it can't: Codex, a

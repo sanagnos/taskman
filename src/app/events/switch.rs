@@ -281,6 +281,9 @@ fn a_ticket_out_of_its_clone_waits_for_the_user_to_start_it() {
     app.save();
     assert!(saved().tickets.iter().any(|t| t.key == "ENG-61" && t.review));
     app.select(i);
+    // An Enter before its pane said why doesn't clear it.
+    app.restart_session(i);
+    assert!(app.tickets[i].t.review);
     app.ensure_selected_session();
     let tv = &app.tickets[i];
     assert!(tv.session.is_none() && tv.status.state == AgentState::Exited);
@@ -310,8 +313,9 @@ fn a_branch_is_taskmans_only_while_the_ticket_is_on_it() {
     assert!(!t.branch_is_ours());
 }
 
-/// A ticket added normal after it closed sandboxed waits for the user too: its branch has what
-/// the clone's session committed. One added sandboxed, or never sandboxed, doesn't.
+/// A ticket added normal after it closed sandboxed waits for the user too, saved: its branch has
+/// what the clone's session committed. One never sandboxed doesn't. Restarted normally while a
+/// new clone of its isn't made, it waits as well, for the kept one's commits.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_ticket_added_normal_after_its_clone_waits_for_the_user() {
@@ -329,7 +333,23 @@ fn a_ticket_added_normal_after_its_clone_waits_for_the_user() {
     assert!(added.is_ok(), "{:?}", added.err());
     let t = &app.tickets.iter().find(|tv| tv.t.key == "ENG-90").unwrap().t;
     assert!(t.review && !t.sandboxed);
+    assert!(saved().tickets.iter().any(|t| t.key == "ENG-90" && t.review));
     let added = app.add_ticket(p, "ENG-91".into(), store::Cli::Claude, false, None, false);
     assert!(added.is_ok(), "{:?}", added.err());
     assert!(!app.tickets.iter().find(|tv| tv.t.key == "ENG-91").unwrap().t.review);
+    // Restarted normally while its new clone isn't made: still the kept clone's branch.
+    let i = index(&app, "ENG-90");
+    let t = &mut app.tickets[i].t;
+    t.sandboxed = true;
+    t.pending_worktree = Some(store::PendingWorktree {
+        branch: Some("eng-90-work".into()),
+        error: Some("its clone couldn't be made".into()),
+        ..Default::default()
+    });
+    t.review = false;
+    press_switch(&mut app, "ENG-90");
+    app.on_key(key(KeyCode::Enter));
+    let t = &app.tickets[i].t;
+    assert!(!t.sandboxed, "{:?}", toast(&app));
+    assert!(t.pending_worktree.as_ref().unwrap().review);
 }

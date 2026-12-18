@@ -75,6 +75,9 @@ pub struct TicketView {
     /// `prefix S` is moving it out of its worktree (`App::leave_worktree`): no session starts,
     /// and it can't close, until that's done.
     pub switching: bool,
+    /// Its pane has said why its session waits (`Ticket::review`): Enter then clears the hold,
+    /// as the user has seen it, and not before.
+    pub review_shown: bool,
     /// The thread creating it.
     pub(super) creation: Option<std::thread::JoinHandle<()>>,
     /// The creation's id, which its result carries (`Msg::Worktree`): a result for an earlier
@@ -211,6 +214,7 @@ impl TicketView {
             local_file: None,
             creating: false,
             switching: false,
+            review_shown: false,
             creation: None,
             creation_id: 0,
             #[cfg(target_os = "linux")]

@@ -207,6 +207,7 @@ impl App {
         // committed would run unsandboxed (`Ticket::review`). Its pane says so, and Enter starts.
         if self.tickets[i].t.review {
             let tv = &mut self.tickets[i];
+            tv.review_shown = true;
             tv.woken = false;
             tv.drop_gh_answer();
             tv.status.state = AgentState::Exited;
@@ -513,8 +514,8 @@ impl App {
         if let Some(tv) = self.tickets.get_mut(i) {
             tv.stop_session();
             tv.status.state = AgentState::NotStarted;
-            // The user's own ask: what it holds for has been seen.
-            if std::mem::take(&mut tv.t.review) {
+            // The user's own ask, once its pane has said what it holds for.
+            if std::mem::take(&mut tv.review_shown) && std::mem::take(&mut tv.t.review) {
                 self.save();
             }
         }

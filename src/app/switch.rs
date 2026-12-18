@@ -410,7 +410,7 @@ impl App {
             folder,
             adopt: adopted,
             set_ref,
-            review: ready.is_some(),
+            review: self.clone_worked(t),
             ..Default::default()
         });
         #[cfg(target_os = "linux")]
