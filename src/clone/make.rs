@@ -434,6 +434,10 @@ fn fsck_refused(said: &str) -> bool {
     said.contains("fsck error") || said.contains("error in object")
 }
 
+/// Where a push from a clone goes: nowhere. A path, not a `name::` URL, which would have git look
+/// for a `git-remote-<name>` helper on the session's PATH.
+pub const NO_PUSH: &str = "/sandboxed-sessions-cannot-push/push-from-your-own-checkout";
+
 /// Builds the clone in the folder `folder::make` made, as `git clone` would but in place: `init`
 /// into the prepared `.git`, origin set to the user's repository (its branches as `origin/*`, and
 /// its copy of its remote's as `upstream/*`, which the session updates with `git fetch origin`),
@@ -491,6 +495,9 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
     run(git().args(["remote", "add", "origin"]).arg(&folders.common), GIT_LIMIT, "git remote")?;
     let upstream = "+refs/remotes/origin/*:refs/remotes/upstream/*";
     run(git().args(["config", "--add", "remote.origin.fetch", upstream]), GIT_LIMIT, "git config")?;
+    // origin is the user's git folder, which the sandbox doesn't show, so a push from the clone
+    // fails anyway: this says why in git's own message. Read by the session's git only.
+    run(git().args(["config", "remote.origin.pushurl", NO_PUSH]), GIT_LIMIT, "git config")?;
     let fetching = "fetching the repository into the clone";
     run(&mut fetch(), CLONE_LIMIT, fetching)?;
     let found = |rev: &str| -> Result<Option<String>, String> {
@@ -906,6 +913,14 @@ pub(crate) mod tests {
             r.start.clone().unwrap()
         );
         assert!(r.path.join(".git").join(crate::clone::TOKEN_FILE).exists());
+        // A push says why it can't, and pushes nothing.
+        let mut push = host.own_git();
+        push.arg("-C").arg(&r.path).args(["push", "origin", "eng-52"]).env("LC_ALL", "C");
+        let o = crate::proc::run(&mut push, Duration::from_secs(20)).unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && said.contains(NO_PUSH), "{said}");
+        assert!(!git(&host, &repo, &["branch", "--list", "eng-52"]).is_empty());
+        assert_eq!(git(&host, &repo, &["rev-parse", "eng-52"]), r.start.clone().unwrap());
         // What the sandbox puts in the folder isn't work to commit; the same names deeper are, and
         // so is a new file in a folder the repository has, which the sandbox doesn't cover.
         std::fs::write(r.path.join(".bashrc"), "").unwrap();

@@ -152,7 +152,7 @@ pub(super) fn show_project_rows(
             }
             "Account" if new => f.hint = not_saved(file).into(),
             "Account" => f.hint = "←/→ to pick, or + new account".into(),
-            "Sandbox" => f.hint = sandbox_hint(on).into(),
+            "Sandbox" => f.hint = sandbox_hint(on),
             ALSO_READABLE => {
                 f.hint = "folders its sessions may read too, as ~/path or /path, separated by \
                           commas; never the project's checkout"
@@ -420,16 +420,23 @@ fn note_closed_clones(form: &mut Form, said: Option<String>) {
     }
 }
 
-fn sandbox_hint(on: bool) -> &'static str {
+fn sandbox_hint(on: bool) -> String {
+    let switch = format!("{} S restarts one the other way", crate::keys::prefix());
     if on {
-        "each ticket's session works in a clone of its own, in taskman's sandbox and Claude Code's; \
-         its commands write only there and in its own /tmp and caches, see only parts of your home \
-         folder, and reach only the hosts below. Agents don't start; \
-         plugins and MCP servers are off. Your own hooks run outside Claude Code's sandbox, though \
-         in taskman's, and can read and run the clone's files"
+        format!(
+            "new sessions run sandboxed, as the Add form says by default; {switch}. A sandboxed \
+             session works in a clone of its own, in taskman's sandbox and Claude Code's: its \
+             commands write only there and in its own /tmp and caches, see only parts of your home \
+             folder, reach only the hosts below, and can't push. Plugins and MCP servers are off. \
+             Your own hooks run outside Claude Code's sandbox, though in taskman's, and can read \
+             and run the clone's files"
+        )
     } else {
-        "sessions do what your Claude settings allow · On: each ticket's session works in a clone \
-         of its own, in Claude Code's sandbox"
+        format!(
+            "new sessions do what your Claude settings allow, as the Add form says by default; \
+             {switch} · On: new sessions work in a clone of their own, in taskman's sandbox and \
+             Claude Code's"
+        )
     }
 }
 

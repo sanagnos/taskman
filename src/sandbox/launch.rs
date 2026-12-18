@@ -147,7 +147,8 @@ pub fn brief(p: &Policy) -> String {
     };
     format!(
         " This session runs sandboxed, in its own clone of the repository, {}, on {branch}: commit \
-         your work there. Its commands and file tools write only this folder, the session's own \
+         your work there, and taskman brings it to the user's repository. It can't push: the user \
+         pushes from their own checkout. Its commands and file tools write only this folder, the session's own \
          /tmp and its tool caches; the project's checkout and most of your home folder are \
          hidden, and hosts outside the sandbox's list are refused. What is refused stays refused: \
          nobody is asked, so don't try another way round, and say at the end what the work still \
