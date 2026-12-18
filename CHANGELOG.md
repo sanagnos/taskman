@@ -2,6 +2,11 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.63 - 2026-12-18
+
+- Sandboxed sessions: a ticket added before Sandbox was turned on now says what to do when it doesn't start (turn Sandbox off, or close it and add it again), and turning Sandbox on names such tickets. A session that switches its clone to another branch, or detaches its HEAD, is said to have left its ticket's branch, as what it commits there isn't fetched; and closing a ticket whose session deleted or renamed its branch keeps the clone at once, saying why, instead of retrying forever.
+- Sandboxed sessions: when Ubuntu's AppArmor stops bubblewrap, the start's refusal no longer tells you to turn off Ubuntu's user-namespace restriction for the whole machine. It points to the guide, which gives an AppArmor profile for bubblewrap alone and says what it costs. Elsewhere it says what keeps user namespaces off, such as Debian's `kernel.unprivileged_userns_clone=0`, rather than telling you to turn them on.
+
 ## 0.1.62 - 2026-12-18
 
 - 0.1.61 was not released; its changes are here.
