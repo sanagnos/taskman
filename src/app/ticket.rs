@@ -31,6 +31,10 @@ pub enum Away {
 
 /// What a sandboxed session's last import came to, when there's something to say of it
 /// (`TicketView::fetch_note`).
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only sandboxed sessions note it, on Linux; tested everywhere")
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fetch {
     /// Nothing came across.
