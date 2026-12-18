@@ -1814,8 +1814,9 @@ pub(crate) mod tests {
         assert!(counter(&host, &r) > brought, "{} for {brought}", counter(&host, &r));
     }
 
+    use crate::clone::folder::{self, Gone};
     use crate::clone::make::tests::{git, setup};
-    use crate::clone::{At, Stage, folder, make};
+    use crate::clone::{At, Stage, make};
 
     /// A user's repository with a finished clone of it on `eng-52`, made as taskman makes one,
     /// and a commit of the session's in the clone: a host with a jail, the repository and the
@@ -2088,7 +2089,7 @@ pub(crate) mod tests {
         assert!(!left.exists());
         assert!(others.iter().all(|d| d.is_dir()), "swept what isn't its own");
         assert!(Lock::take(&host, "../x", Instant::now()).is_err(), "not a record's id");
-        assert!(folder::delete(&r, At::Path, true).is_ok());
+        assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
     }
 
     /// A fetch of `commit` into `repo` served from `git_dir` through the jail, with nothing else of
