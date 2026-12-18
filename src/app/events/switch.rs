@@ -287,7 +287,15 @@ fn a_ticket_out_of_its_clone_waits_for_the_user_to_start_it() {
     assert!(app.tickets[i].session.is_none() && app.tickets[i].end.is_some());
     app.restart_session(i);
     assert!(app.tickets[i].t.review, "cleared unseen");
+    // Refused again in the background, then selected: its pane shows why, and one Enter clears it.
+    app.tickets[i].start = true;
+    app.ensure_selected_session();
     app.select(i);
+    assert!(app.tickets[i].end.is_some());
+    app.restart_session(i);
+    assert!(!app.tickets[i].t.review, "the reason was on screen");
+    app.tickets[i].t.review = true;
+    app.tickets[i].status.state = AgentState::NotStarted;
     // An Enter before its pane said why doesn't clear it.
     app.restart_session(i);
     assert!(app.tickets[i].t.review);

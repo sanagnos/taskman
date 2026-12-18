@@ -514,7 +514,10 @@ impl App {
     /// usage limit is what lets it start.
     pub(super) fn restart_session(&mut self, i: usize) {
         self.ask_for(i);
+        // Its pane shows why it waits now, whenever that start was refused.
+        let showing = self.in_view() == Some(i);
         if let Some(tv) = self.tickets.get_mut(i) {
+            tv.review_shown |= showing && matches!(tv.end, Some(End::StartFailed(_)));
             tv.stop_session();
             tv.status.state = AgentState::NotStarted;
             // The user's own ask, once its pane has said what it holds for.
