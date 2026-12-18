@@ -39,6 +39,10 @@ const OVERRIDES: [&str; 2] = ["core.fsmonitor=false", "log.showSignature=false"]
 /// `.git/objects` and perhaps writing packs, so a folder deleted soon after (a clone whose making
 /// failed past its fetch, a test's scratch folder) would be written into as it's removed, and its
 /// deletion fail. git that taskman runs in a user's repository for them keeps the user's.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only clones use it, on Linux; tests use it everywhere")
+)]
 pub(crate) const NO_UPKEEP: [&str; 4] = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
 
 /// How long git gets to say whether it trusts a repository (`trusted`), where the caller has no
