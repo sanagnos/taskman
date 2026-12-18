@@ -114,7 +114,7 @@ From the pre-open-source review; the install and integrity fixes, attestations, 
 ## Sandboxed sessions: what's next
 
 - **Sandboxed agents:** an agent with a clone of its own, on a branch of its own named from it (`agent/<name>`), its commits brought back as a ticket's are. Until then an agent is added normal, and one an older state left sandboxed says how to restart it normally.
-- **Messages to a sandboxed session:** a sandboxed CLI's session registry and socket are its cage's own (its config folder and its own `/tmp`), so no other session lists it or reaches it, and it lists none. A relay through the inbox (`taskman send`), typed into its pane by the TUI as a message from the sender, would let an agent reach it one way, without opening its cage.
+- **Messages to a sandboxed session:** a sandboxed CLI's session registry and socket are its cage's own (its config folder and its own `/tmp`), so no other session lists it or reaches it, and it lists none. Its CLI isn't given the tools to try (ListAgents, SendMessage), and its brief says it can't message. Sandboxed sessions are to be added as targets of the one message path planned for messaging Codex sessions, typed into the pane by the TUI, which reaches them without opening their cage.
 - **Not verified by hand:** `ctrl+a S` both ways was checked in unit tests with real git and taskman's jail, not yet with a real Claude Code session in the TUI.
 
 ## Known gaps
