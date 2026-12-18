@@ -432,6 +432,10 @@ impl App {
                             let pending = tv.t.pending_worktree.take().unwrap_or_default();
                             let ours = c.branch_made || pending.adopt;
                             tv.t.made_branch = ours.then(|| tv.t.branch.clone()).flatten();
+                            // A new hold, which the pane has yet to say.
+                            if pending.review && !tv.t.review {
+                                tv.review_shown = false;
+                            }
                             tv.t.review |= pending.review;
                             (level, msg)
                         }

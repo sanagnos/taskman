@@ -206,8 +206,11 @@ impl App {
         // Nor, out of a sandboxed clone, before the user has asked: what the sandboxed session
         // committed would run unsandboxed (`Ticket::review`). Its pane says so, and Enter starts.
         if self.tickets[i].t.review {
+            // Said only when its pane is in view: started in the background, or zoomed out on
+            // the tiles, which don't show it, the user hasn't seen why.
+            let shown = self.in_view() == Some(i);
             let tv = &mut self.tickets[i];
-            tv.review_shown = true;
+            tv.review_shown |= shown;
             tv.woken = false;
             tv.drop_gh_answer();
             tv.status.state = AgentState::Exited;

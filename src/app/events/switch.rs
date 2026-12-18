@@ -280,6 +280,13 @@ fn a_ticket_out_of_its_clone_waits_for_the_user_to_start_it() {
     app.tickets[i].status.state = AgentState::NotStarted;
     app.save();
     assert!(saved().tickets.iter().any(|t| t.key == "ENG-61" && t.review));
+    // Started in the background (a wake), out of view: refused, but not yet seen.
+    app.select(index(&app, "ENG-52"));
+    app.tickets[i].start = true;
+    app.ensure_selected_session();
+    assert!(app.tickets[i].session.is_none() && app.tickets[i].end.is_some());
+    app.restart_session(i);
+    assert!(app.tickets[i].t.review, "cleared unseen");
     app.select(i);
     // An Enter before its pane said why doesn't clear it.
     app.restart_session(i);
