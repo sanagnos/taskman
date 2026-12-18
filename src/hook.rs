@@ -1177,6 +1177,7 @@ mod tests {
     /// `git args` in `dir`, as a user who commits.
     fn git_in(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
+            .args(crate::git::NO_UPKEEP)
             .args(["-c", "user.name=Tester", "-c", "user.email=tester@example.com"])
             .args(args)
             .current_dir(dir)
