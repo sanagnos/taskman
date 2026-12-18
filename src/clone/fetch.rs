@@ -5,6 +5,7 @@
 //! ticket's clone is removed. Every git here is a host command on the user's repository
 //! (`make::user_git`); none runs in the clone, which only the jail reads.
 
+use super::import::On;
 use super::make::{checked_out_by, origin_default, ran, said, user_git};
 use super::refs::{self, Op};
 use super::{Found, Record};
@@ -255,7 +256,7 @@ pub(super) fn bring(
         .find(|(_, name)| *name == wanted)
         .map(|(id, _)| id.to_string())
         .filter(|id| object_id(id))
-        .ok_or_else(|| format!("its clone has no branch {}", record.branch))?;
+        .ok_or_else(|| format!("{NO_BRANCH}{}", record.branch))?;
     let incoming = objects.join(format!("{INCOMING}{}-{}", record.id, random()?));
     let brought = (|| {
         std::fs::create_dir_all(incoming.join("pack"))
@@ -958,6 +959,38 @@ fn upload_pack_arg(words: &std::ffi::OsStr) -> std::ffi::OsString {
     arg
 }
 
+/// What starts the reason when the clone has no ticket branch (the session deleted or renamed
+/// it): a try again won't bring it back, unless the session makes it again.
+pub(super) const NO_BRANCH: &str = "its clone has no branch ";
+
+/// The longest branch name `head` takes as one: a longer one reads as unknown.
+const HEAD_MOST: usize = 256;
+
+/// Where `record`'s clone's HEAD is, as git in taskman's jail reads it (`git_in_clone`), by
+/// `until`: on a branch, or detached; None when that can't be told.
+pub(super) fn head(host: &Host, record: &Record, until: Instant) -> Option<On> {
+    let git_dir = clone_git_dir(record).ok()?;
+    let left = until.saturating_duration_since(Instant::now());
+    // Capped, as ls-remote is: past a name `on` takes, it's stopped, and can't be told.
+    let args = ["symbolic-ref", "-q", "HEAD"];
+    let o = jail::git_in_clone(host, &git_dir, &args, left, Some(HEAD_MOST + 16)).ok()?;
+    on(o.status.code()?, &o.stdout)
+}
+
+/// Where HEAD is, from `git symbolic-ref -q HEAD`'s exit `code` and output, which are the
+/// session's: 1 is a detached HEAD; 0 names the ref, a branch shown by its name alone.
+fn on(code: i32, out: &[u8]) -> Option<On> {
+    match code {
+        1 => Some(On::Detached),
+        0 => {
+            let name = std::str::from_utf8(out).ok()?.strip_suffix('\n')?;
+            let fine = !name.is_empty() && name.len() <= HEAD_MOST && !name.contains('\n');
+            fine.then(|| On::Branch(name.strip_prefix("refs/heads/").unwrap_or(name).into()))
+        }
+        _ => None,
+    }
+}
+
 /// What a git call that couldn't run says.
 fn failed(what: &str, e: &std::io::Error) -> String {
     match e.kind() {
@@ -973,7 +1006,7 @@ fn random() -> Result<String, String> {
 
 /// How many bytes the clone's objects take, as git counts them in the jail (`count`).
 fn objects_in_clone(host: &Host, git_dir: &GitDir, limit: Duration) -> Result<u64, String> {
-    let o = jail::git_in_clone(host, git_dir, &["count-objects", "-v"], limit)
+    let o = jail::git_in_clone(host, git_dir, &["count-objects", "-v"], limit, None)
         .map_err(|e| failed("count-objects", &e))?;
     match o.status.success().then(|| count(&o.stdout)).flatten() {
         Some(n) => Ok(n),
@@ -2540,5 +2573,21 @@ pub(crate) mod tests {
         assert_eq!(count(out), Some(33 * 1024));
         assert_eq!(count(b"nothing\n"), None);
         assert_eq!(count(b"size: lots\n"), None);
+    }
+
+    /// Where HEAD is, from `git symbolic-ref -q HEAD`, the session's text: a branch by its name,
+    /// another ref whole, 1 detached; anything else, or a name too long or of more than a line,
+    /// can't be told.
+    #[test]
+    fn head_is_read_from_symbolic_ref() {
+        assert_eq!(on(0, b"refs/heads/feature/x\n"), Some(On::Branch("feature/x".into())));
+        assert_eq!(on(0, b"refs/remotes/o/x\n"), Some(On::Branch("refs/remotes/o/x".into())));
+        assert_eq!(on(1, b""), Some(On::Detached));
+        for (code, out) in [(0, &b""[..]), (0, b"\n"), (0, b"a\nb\n"), (0, b"x"), (128, b"x\n")] {
+            assert_eq!(on(code, out), None, "{out:?}");
+        }
+        assert_eq!(on(0, b"\xff\n"), None);
+        let long = format!("refs/heads/{}\n", "x".repeat(HEAD_MOST));
+        assert_eq!(on(0, long.as_bytes()), None);
     }
 }

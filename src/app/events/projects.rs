@@ -604,8 +604,8 @@ fn the_sandbox_row_shows_with_git_and_a_tracker() {
 }
 
 /// Turning Sandbox on is saved before anything goes by it, and refused while a session of the
-/// project runs, with Folder inside the checkout, or when it can't be saved. Agents are said not
-/// to start.
+/// project runs, with Folder inside the checkout, or when it can't be saved. Agents, and tickets
+/// added before, which have no clone, are said not to start.
 #[cfg(target_os = "linux")]
 #[test]
 fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
@@ -657,6 +657,16 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
     }
     // Claude Code's folder, which the offer looks at once it's saved.
     std::fs::create_dir_all(store::Cli::Claude.home()).unwrap();
+    // Every ticket but one with its worktree still to be made, which gets a clone on Enter.
+    let older: Vec<usize> = (0..app.tickets.len())
+        .filter(|&i| {
+            app.tickets[i].t.repo == app.projects[0].repo && app.tickets[i].t.agent.is_none()
+        })
+        .collect();
+    let (&last, rest) = older.split_last().unwrap();
+    for &i in rest {
+        app.tickets[i].t.pending_worktree.get_or_insert_default();
+    }
     on(&mut app);
     assert!(matches!(app.mode, Mode::OfferConfig(_)), "no offer made");
     assert!(app.projects[0].sandboxed && saved().projects[0].sandboxed);
@@ -667,6 +677,8 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
     assert!(file.starts_with(r#"{"format":2"#) || file.contains(r#""format": 2"#), "{file}");
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains("2 agents in this project won't start while Sandbox is on"), "{said}");
+    let named = format!("1 ticket added before ({})", app.tickets[last].t.display());
+    assert!(said.contains(&named) && said.contains("need a clone"), "{said}");
 }
 
 /// Turning Sandbox on offers to make what Claude Code's folder lacks. Esc makes nothing, records

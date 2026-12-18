@@ -43,6 +43,9 @@ pub struct Snapshot {
     /// The record the ticket points to, by id, and the record with that id, if any.
     pub clone_id: Option<String>,
     pub record: Option<Record>,
+    /// Why the record it points to can't be used, when it's one taskman holds as it is
+    /// (`App::held_why`).
+    pub held: Option<String>,
     /// Every record's folder, as written and resolved: no session reads another's clone.
     pub clones: Vec<PathBuf>,
     /// Every project's checkout and every other ticket's worktree, whatever its project, made
@@ -104,6 +107,9 @@ pub struct MachineLook {
     /// Why taskman's jail doesn't run here with the programs found, if so (`jail::missing`):
     /// the cage takes the same bubblewrap, options and seccomp filter.
     pub jail: Option<String>,
+    /// What keeps users from making namespaces here, if it can be told (`userns_off`), which
+    /// decides what a jail that doesn't run tells the user.
+    pub userns: Option<UsernsOff>,
     /// Why the project's repository refuses, if it does: its layout, and the drives its objects
     /// and taskman's state are on (`layout::refusal`).
     pub layout: Option<String>,
@@ -269,6 +275,29 @@ fn git_dir(repo: &Path) -> Result<(), String> {
     Err(e.to_string())
 }
 
+/// Why a ticket with no clone doesn't start: added before Sandbox was turned on, it never got
+/// one, and none is made for an open ticket. Added again, it gets one from its branch, where its
+/// worktree was: so only once that's gone, which a close keeps while it holds work nothing else
+/// does (`worktree::removal_check`).
+pub const NO_CLONE: &str = "it has no clone, as it was added before Sandbox was on: turn Sandbox \
+                            off for this project to work on it, or close it and add it again \
+                            once its worktree is gone (a close keeps one with unpushed commits, \
+                            or uncommitted or ignored files: push its branch and move those out \
+                            first)";
+
+/// The record of the clone `s`'s ticket points to: Err with why when it has none, or its record
+/// is gone or can't be used.
+fn record_of(s: &Snapshot) -> Result<&Record, String> {
+    match (&s.clone_id, &s.record, &s.held) {
+        (None, _, _) => Err(NO_CLONE.into()),
+        (Some(_), Some(record), _) => Ok(record),
+        (Some(_), None, Some(why)) => Err(why.clone()),
+        (Some(_), None, None) => {
+            Err("its clone's record is gone from tickets.json: close it and add it again".into())
+        }
+    }
+}
+
 /// Steps 1 and 2: the repository, and the folder the session starts in.
 pub fn judge_folder(s: &Snapshot, look: &FolderLook) -> Result<(), String> {
     look.git_dir.clone()?;
@@ -277,9 +306,8 @@ pub fn judge_folder(s: &Snapshot, look: &FolderLook) -> Result<(), String> {
                     doesn't read: set Folder to Beside the repo in the project's settings"
             .into());
     }
-    let (Some(id), Some(record)) = (&s.clone_id, &s.record) else {
-        return Err("it has no clone yet".into());
-    };
+    let id = s.clone_id.as_ref().ok_or(NO_CLONE)?;
+    let record = record_of(s)?;
     let shown = crate::untrusted::path(&record.path);
     if record.id != *id || record.owner.repo != s.repo {
         return Err("its clone's record isn't its own; close the ticket and add it again".into());
@@ -430,6 +458,7 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
         exe,
         probe,
         jail,
+        userns: userns_off(),
         layout,
         drives: super::drives(),
         settings: files,
@@ -611,15 +640,15 @@ const HOMES: [&str; 2] = ["HOME", "CLAUDE_CONFIG_DIR"];
 /// the policy. There's no step 3 now: the cage has a `/tmp` of its own, so taskman makes the
 /// session no temporary folder.
 pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String> {
-    let record = s.record.as_ref().ok_or("it has no clone yet")?;
+    let record = record_of(s)?;
     // 4. The machine: the CLI, the programs, the environment, git's pins and the drives.
     let claude = look.claude.clone()?;
     look.kind.clone()?;
     cli(s.cli, look.version.as_deref())?;
     let writable = Writable(&look.writable);
-    let programs = look.programs.clone().map_err(|why| jail_refusal(&why))?;
+    let programs = look.programs.clone().map_err(|why| jail_refusal(&why, look.userns))?;
     if let Some(why) = &look.jail {
-        return Err(jail_refusal(why));
+        return Err(jail_refusal(why, look.userns));
     }
     if let Some(why) = &look.layout {
         return Err(why.clone());
@@ -805,14 +834,54 @@ fn unheld(p: &Path) -> String {
     )
 }
 
-/// Why a start is refused when taskman's jail doesn't run here (`jail::missing`), with what to do:
-/// a newer bubblewrap, user namespaces let on, or Sandbox off.
-fn jail_refusal(why: &str) -> String {
-    let what = if why.contains("namespace") && !why.contains("shares taskman's") {
-        "; let users make namespaces (sysctl kernel.unprivileged_userns_clone=1, or on Ubuntu \
-         kernel.apparmor_restrict_unprivileged_userns=0)"
+/// What keeps users from making namespaces, as the kernel's switches say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsernsOff {
+    /// Ubuntu's AppArmor, for programs without a profile that lets them
+    /// (`kernel.apparmor_restrict_unprivileged_userns=1`).
+    AppArmor,
+    /// Debian's switch, on by default since Debian 11 (`kernel.unprivileged_userns_clone=0`).
+    Debian,
+}
+
+/// What keeps users from making namespaces here, read from the kernel's switches; None when
+/// neither does (or can't be read), as in a container.
+fn userns_off() -> Option<UsernsOff> {
+    let is = |name: &str, v: &str| {
+        std::fs::read_to_string(format!("/proc/sys/kernel/{name}")).is_ok_and(|t| t.trim() == v)
+    };
+    if is("unprivileged_userns_clone", "0") {
+        Some(UsernsOff::Debian)
+    } else if is("apparmor_restrict_unprivileged_userns", "1") {
+        Some(UsernsOff::AppArmor)
     } else {
-        ""
+        None
+    }
+}
+
+/// Why a start is refused when taskman's jail doesn't run here (`jail::missing`), with what to do:
+/// a newer bubblewrap, or Sandbox off. When namespaces are what's missing, what's off (`userns`),
+/// and never a machine-wide switch to turn: that's for whoever runs the machine. Where Ubuntu's
+/// AppArmor is why, the guide's profile for bubblewrap.
+fn jail_refusal(why: &str, userns: Option<UsernsOff>) -> String {
+    let what = match why.contains("namespace") && !why.contains("shares taskman's") {
+        false => "",
+        true => match userns {
+            Some(UsernsOff::AppArmor) => {
+                "; Ubuntu's AppArmor keeps programs from making namespaces: give bubblewrap a \
+                 profile that lets it, as taskman's guide shows (Sandboxed sessions, When a start \
+                 is refused)"
+            }
+            Some(UsernsOff::Debian) => {
+                "; unprivileged user namespaces are off here (kernel.unprivileged_userns_clone=0), \
+                 and sandboxed sessions need them: turning them on is a choice for the whole \
+                 machine, for whoever turned them off"
+            }
+            None => {
+                "; users can't make namespaces here, and sandboxed sessions need them: that's a \
+                 choice for the whole machine, for whoever runs it"
+            }
+        },
     };
     format!(
         "sandboxed sessions run in taskman's jail, which doesn't run here: {why}{what}; or turn \

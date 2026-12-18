@@ -920,6 +920,22 @@ fn close_dialog_for_a_sandboxed_clone() {
     }
 }
 
+/// A sandboxed ticket whose clone's record is gone: its close says the folder stays as it is,
+/// never that it's taken away.
+#[test]
+fn close_dialog_for_a_clone_whose_record_is_gone() {
+    let mut app = acme_app();
+    let i = app.sel;
+    app.tickets[i].t.clone_id = Some("0123456789abcdef".into());
+    app.tickets[i].t.cwd = "/src/acme-ENG-52".into();
+    app.mode = Mode::ConfirmClose;
+    let screen = draw(&mut app, 100, 30);
+    let flat = screen.replace(['│', '┃'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("Its sandboxed clone's record is gone"), "{screen}");
+    assert!(flat.contains("/src/acme-ENG-52"), "{screen}");
+    assert!(!flat.contains("taken away"), "{screen}");
+}
+
 #[test]
 fn close_dialog_keeping_a_worktree_it_could_not_check() {
     let mut app = acme_app();
@@ -2397,7 +2413,8 @@ fn a_branch_not_fetched() {
     draw(&mut app, 100, 24);
     attach(&mut app, "ENG-52", SESSION);
     let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
-    app.tickets[i].fetch_note = Some((true, "its clone at /work/clones/ENG-52 is gone".into()));
+    let gone = "its clone at /work/clones/ENG-52 is gone".to_string();
+    app.tickets[i].fetch_note = Some((crate::app::Fetch::NotFetched, gone));
     assert_snapshot!(draw(&mut app, 100, 24));
 }
 
@@ -2481,8 +2498,13 @@ fn tiles_session_says_its_branch_wasnt_fetched() {
     draw(&mut app, 160, 40);
     attach(&mut app, "ENG-52", SESSION);
     let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
-    for (none, badge) in [(true, " not fetched"), (false, " branch kept")] {
-        app.tickets[i].fetch_note = Some((none, "its clone at /work/clones/ENG-52 is gone".into()));
+    use crate::app::Fetch;
+    for (fetch, badge) in [
+        (Fetch::NotFetched, " not fetched"),
+        (Fetch::Kept, " branch kept"),
+        (Fetch::OffBranch, " off its branch"),
+    ] {
+        app.tickets[i].fetch_note = Some((fetch, "its clone is on feature/x".into()));
         let screen = draw(&mut app, 160, 40);
         let header = screen.lines().find(|l| l.contains("All projects")).unwrap();
         assert!(header.contains(badge), "{screen}");
