@@ -2192,6 +2192,13 @@ fn a_kept_clone_is_opened_and_let_go_with_its_project() {
     let path = crate::untrusted::path(&r.path);
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains(&path) && said.contains("chmod"), "{said}");
+    // Without its outcome, nothing proves its work came: said as not fetched.
+    let result = crate::clone::import::result_path(&store::state_dir(), &r.id);
+    let outcome = std::fs::read(&result).unwrap();
+    std::fs::remove_file(&result).unwrap();
+    let forgotten = app.forgotten_clones(&r.owner.repo);
+    assert!(forgotten[0].starts_with("ENG-5's last work wasn't fetched"), "{forgotten:?}");
+    std::fs::write(&result, outcome).unwrap();
     let p = app.projects.len() - 1;
     app.mode = Mode::ConfirmDeleteProject(p);
     let asked = draw(&mut app, 200, 24);

@@ -1250,9 +1250,10 @@ pub(crate) fn open_at(dir: Option<&OwnedFd>, name: &OsStr, flags: i32) -> std::i
 
 /// `git args` on the clone `git_dir`, in a jail that shows only it, read-only, at `GIT_DIR`, within
 /// `limit`, its output past `cap` bytes stopping it (`proc::run_bounded`): for what taskman reads
-/// of the clone's git folder (its refs, its HEAD), so a link the session put there leads nowhere. The clone's own configuration applies, less what runs a
-/// program (`PINS`); in the jail it reads only what the session could, and writes nothing. The
-/// output is the session's text. Err when the jail doesn't run (`missing`).
+/// of the clone's git folder (its refs, its HEAD), so a link the session put there leads nowhere.
+/// The clone's own configuration applies, less what runs a program (`PINS`); in the jail it reads
+/// only what the session could, and writes nothing. The output is the session's text. Err when
+/// the jail doesn't run (`missing`).
 pub fn git_in_clone(
     host: &Host,
     git_dir: &GitDir,

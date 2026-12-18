@@ -920,6 +920,22 @@ fn close_dialog_for_a_sandboxed_clone() {
     }
 }
 
+/// A sandboxed ticket whose clone's record is gone: its close says the folder stays as it is,
+/// never that it's taken away.
+#[test]
+fn close_dialog_for_a_clone_whose_record_is_gone() {
+    let mut app = acme_app();
+    let i = app.sel;
+    app.tickets[i].t.clone_id = Some("0123456789abcdef".into());
+    app.tickets[i].t.cwd = "/src/acme-ENG-52".into();
+    app.mode = Mode::ConfirmClose;
+    let screen = draw(&mut app, 100, 30);
+    let flat = screen.replace(['│', '┃'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("Its sandboxed clone's record is gone"), "{screen}");
+    assert!(flat.contains("/src/acme-ENG-52"), "{screen}");
+    assert!(!flat.contains("taken away"), "{screen}");
+}
+
 #[test]
 fn close_dialog_keeping_a_worktree_it_could_not_check() {
     let mut app = acme_app();

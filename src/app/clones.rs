@@ -130,14 +130,18 @@ fn note_of(p: &clone::import::Published) -> Option<(Fetch, String)> {
     }
 }
 
-/// Whether record `r`'s last work stays only in its clone, for deleting its project: Closing
+/// Whether record `r`'s last work may be only in its clone, for deleting its project: Closing
 /// with a close that hasn't fetched it (`close`: whether its last try brought nothing, None before
-/// any), or Kept by a close that found its branch gone (`import::settled`), which fetched nothing.
+/// any); or Kept without its last published outcome proving it was (fetched, or kept at
+/// `import` with a commit), such as one whose close found its branch gone (`import::settled`), or
+/// one recovery kept, or whose outcome can't be read.
 fn work_unfetched(r: &Record, close: Option<bool>) -> bool {
+    use clone::import::State;
     match r.stage {
         Stage::Closing => close.is_none_or(|unfetched| unfetched),
-        Stage::Kept => clone::import::published(&store::state_dir(), &r.id)
-            .is_some_and(|p| p.state == clone::import::State::Kept && p.commit.is_none()),
+        Stage::Kept => !clone::import::published(&store::state_dir(), &r.id).is_some_and(|p| {
+            p.state == State::Fetched || (p.state == State::Kept && p.commit.is_some())
+        }),
         _ => false,
     }
 }

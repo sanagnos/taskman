@@ -64,12 +64,14 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
             }
         }
         Mode::ConfirmClose => {
-            let (name, agent, clone) = app
+            let (name, agent, clone, unrecorded) = app
                 .selected()
                 .map(|tv| {
                     let id = tv.t.clone_id.as_deref();
                     let r = id.and_then(|id| app.clones.iter().find(|r| r.id == id));
-                    (tv.t.display().to_string(), tv.t.agent.is_some(), r.map(|r| r.stage))
+                    let unrecorded = (id.is_some() && r.is_none()).then(|| tv.t.cwd.clone());
+                    let stage = r.map(|r| r.stage);
+                    (tv.t.display().to_string(), tv.t.agent.is_some(), stage, unrecorded)
                 })
                 .unwrap_or_default();
             let question = format!("Close {name}?");
@@ -91,6 +93,16 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 let detail = "Its sandboxed clone isn't ready, so it holds no work yet: what was \
                               made of it is taken away.";
                 return draw_confirm(f, &question, detail);
+            }
+            // Its record gone, nothing takes the clone away or closes it off (`close_clone`).
+            if let Some(path) = unrecorded {
+                let detail = format!(
+                    "Its sandboxed clone's record is gone, so its folder at {} stays as it is, \
+                     not closed off, and may hold work that wasn't fetched: copy out what you \
+                     want and delete it, then add the ticket again.",
+                    crate::untrusted::path(&path)
+                );
+                return draw_confirm(f, &question, &detail);
             }
             if !checked {
                 return draw_confirm(
