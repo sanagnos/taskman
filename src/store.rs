@@ -305,6 +305,10 @@ pub struct PendingWorktree {
     pub folder: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// For a sandboxed clone on `branch`, which taskman made for the ticket's worktree before
+    /// a restart made it sandboxed: the clone's record takes the branch over (`Record::adopted`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopt: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }

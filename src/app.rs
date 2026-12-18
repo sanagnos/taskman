@@ -68,6 +68,7 @@ mod reorder;
 mod sessions;
 mod settings;
 mod sleep;
+pub(crate) mod switch;
 mod sync;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -124,6 +125,8 @@ pub enum Mode {
     ConfirmQuit,
     /// `prefix R` on a session that's working or needs the user, which restarting interrupts.
     ConfirmRestart(Id),
+    /// `prefix S`: restart a session sandboxed, or normally.
+    ConfirmSwitch(Box<switch::SwitchAsk>),
     /// A `taskman add` that adds a project agent, sets an agent's role or, from a session, creates
     /// a ticket, waiting for the user.
     ConfirmAgent(Box<AgentAsk>),

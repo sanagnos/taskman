@@ -29,6 +29,8 @@ expression: screen
 " │                      copies                                                │ "
 " │  Session                                                                   │ "
 " │    ctrl+a R          restart the session                                   │ "
+" │    ctrl+a S          restart sandboxed, or normally: a fresh conversation  │ "
+" │                      in a new folder, branch carried over                  │ "
 " │    ctrl+a t          to a terminal: continue the session in another        │ "
 " │    ctrl+a f          fork into a new agent, conversation and all           │ "
 " │  Look back                                                                 │ "

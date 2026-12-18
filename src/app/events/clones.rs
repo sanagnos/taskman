@@ -2344,3 +2344,67 @@ fn a_clone_record_taskman_cant_use_affects_only_its_ticket() {
     std::fs::write(&file, state.to_string()).unwrap();
     assert!(store::load().unwrap_err().contains("isn't a full path"));
 }
+
+/// `prefix S` both ways on a sandboxed ticket. Restarted normally, its clone closes as a closed
+/// ticket's does, and its worktree waits for that: it's made on the clone's branch once the
+/// clone's work is fetched there, beside the kept clone, which has the project's folder.
+/// Restarted sandboxed again, its worktree goes, its branch kept, and its new clone takes over
+/// that branch, which taskman made for the worktree: its `set` ref is put at its tip, so imports
+/// move it.
+#[test]
+fn a_ticket_switches_from_its_clone_to_a_worktree_and_back() {
+    use crate::clone::fetch::tests::commit_in;
+    use crate::clone::make::tests::{git, host};
+    if no_jail() {
+        return;
+    }
+    let (mut app, i, repo, r) = ready("switch");
+    lay_out(&mut app, 120, 40);
+    let host = host();
+    std::fs::write(r.path.join("work"), "work").unwrap();
+    git(&host, &r.path, &["add", "work"]);
+    let work = commit_in(&host, &r.path, "work");
+    app.select(i);
+    prefix(&mut app, KeyCode::Char('S'));
+    let Mode::ConfirmSwitch(ask) = &app.mode else { panic!("not asked: {:?}", toast(&app)) };
+    assert!(!ask.sandboxed && ask.says.iter().any(|l| l.contains("kept at")), "{:?}", ask.says);
+    app.on_key(key(KeyCode::Enter));
+    let t = &app.tickets[i].t;
+    assert!(!t.sandboxed && t.clone_id.is_none() && t.cwd == repo);
+    assert_eq!(t.pending_worktree.as_ref().unwrap().branch.as_deref(), Some(&*r.branch));
+    assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Closing);
+    // The worktree waits for the clone's last fetch.
+    app.resume_worktrees();
+    assert!(!app.tickets[i].creating, "made before the clone's work came");
+    for _ in 0..20 {
+        app.advance_closes();
+        if record(&app, &r.id).is_some_and(|r| r.stage == Stage::Kept && r.sealed) {
+            break;
+        }
+        settle(&mut app);
+    }
+    assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Kept);
+    assert_eq!(at(&repo, &r.branch), work);
+    app.resume_worktrees();
+    assert!(app.tickets[i].creating);
+    settle_until(&mut app, |app| !app.tickets[i].creating);
+    let t = &app.tickets[i].t;
+    let beside = r.path.with_file_name(format!("{}-2", r.path.file_name().unwrap().display()));
+    assert_eq!((&t.cwd, t.branch.as_deref()), (&beside, Some(&*r.branch)), "{:?}", toast(&app));
+    assert!(!app.sandboxed(t) && t.created_worktree);
+    // And back: the worktree goes, the branch stays, and the new clone takes it over.
+    prefix(&mut app, KeyCode::Char('S'));
+    settle_until(&mut app, |app| matches!(&app.mode, Mode::ConfirmSwitch(a) if a.check.is_some()));
+    app.on_key(key(KeyCode::Enter));
+    settle_until(&mut app, |app| !app.tickets[i].switching);
+    let pending = app.tickets[i].t.pending_worktree.clone().unwrap();
+    assert!(pending.adopt && pending.branch.as_deref() == Some(&*r.branch), "{pending:?}");
+    assert!(!beside.exists());
+    app.resume_worktrees();
+    let again = made(&mut app, i);
+    assert_ne!(again.id, r.id);
+    assert!(again.adopted && again.stage == Stage::Ready);
+    assert_eq!((again.path.as_path(), again.branch.as_str()), (beside.as_path(), &*r.branch));
+    assert_eq!(at(&repo, &again.reference("set")), work);
+    assert_eq!(at(&again.path, "HEAD"), work);
+}

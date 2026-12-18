@@ -70,6 +70,11 @@ pub struct Record {
     /// For a kept clone: whether its folder has been closed off (mode 000).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sealed: bool,
+    /// Its branch was the ticket's own before the clone, made by taskman for its worktree: the
+    /// record takes it over (its `set` ref at the tip it found, so its imports move it), and
+    /// never deletes it (`make::undo_branch`), as its `start` is the branch itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
     #[serde(flatten)]
     pub extra: crate::store::Extra,
 }
@@ -166,6 +171,7 @@ impl Record {
             start: None,
             stage: Stage::Reserved,
             sealed: false,
+            adopted: false,
             extra: crate::store::Extra::new(),
         })
     }
@@ -436,6 +442,7 @@ impl Held {
             start: None,
             stage: Stage::Kept,
             sealed: false,
+            adopted: false,
             extra: Default::default(),
         };
         Held { raw, why, guard }
@@ -1259,6 +1266,7 @@ pub(crate) mod tests {
             start: Some("abc".into()),
             stage,
             sealed: false,
+            adopted: false,
             extra: Default::default(),
         }
     }

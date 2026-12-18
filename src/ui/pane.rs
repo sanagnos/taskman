@@ -350,14 +350,27 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             );
         }
         (None, None) if tv.waiting() => {
+            let name = tv.t.display();
+            #[cfg(target_os = "linux")]
+            let fetching = app.clone_closing(&tv.t) && !tv.creating;
+            #[cfg(not(target_os = "linux"))]
+            let fetching = false;
+            let (doing, then) = if tv.switching {
+                (format!("Removing {name}'s worktree…"), "Its clone is made next".to_string())
+            } else if fetching {
+                (
+                    format!("Fetching {name}'s work from its clone…"),
+                    "Its worktree is made next".into(),
+                )
+            } else {
+                (format!("Creating a worktree for {name}…"), "Once git is done".into())
+            };
             let text = vec![
                 Line::from(""),
-                Line::from(
-                    format!("{} Creating a worktree for {}…", spinner(), tv.t.display()).bold(),
-                ),
+                Line::from(format!("{} {doing}", spinner()).bold()),
                 Line::from(""),
                 Line::from(Span::styled(
-                    format!("The {} session starts in it once git is done.", tv.t.cli.label()),
+                    format!("{then}, the {} session starts in it.", tv.t.cli.label()),
                     dim(),
                 )),
             ];
@@ -891,7 +904,13 @@ pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool) {
         ("Open", &[("o", "ticket"), ("p", "PR"), ("l", "links")]),
         (
             "Session",
-            &[("R", "restart"), ("t", "to a terminal"), ("f", "fork"), ("W", "answer waiting")],
+            &[
+                ("R", "restart"),
+                ("S", "sandbox / normal"),
+                ("t", "to a terminal"),
+                ("f", "fork"),
+                ("W", "answer waiting"),
+            ],
         ),
         ("Look back", &[("d", "what it did"), ("v", "history in $EDITOR"), ("PgUp", "scroll")]),
         (

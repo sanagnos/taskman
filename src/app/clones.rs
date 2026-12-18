@@ -229,7 +229,7 @@ fn owner_of(tickets: &[TicketView], r: &Record) -> Option<usize> {
 }
 
 impl App {
-    fn record(&self, id: &str) -> Option<usize> {
+    pub(in crate::app) fn record(&self, id: &str) -> Option<usize> {
         self.clones.iter().position(|r| r.id == id)
     }
 
@@ -311,9 +311,11 @@ impl App {
         let records = self.guards();
         let writable = crate::sandbox::WriteList::new(&records);
         let projects: Vec<PathBuf> = self.projects.iter().map(|p| p.repo.clone()).collect();
-        // Worktrees, and those being made, whose folders aren't the guard's to know yet.
-        let worktrees: Vec<PathBuf> = (self.tickets.iter())
-            .filter(|tv| tv.t.clone_id.is_none())
+        // Worktrees, and those being made, whose folders aren't the guard's to know yet: other
+        // tickets', as this one's pending folder is where its clone goes (`prefix S`).
+        let worktrees: Vec<PathBuf> = (self.tickets.iter().enumerate())
+            .filter(|&(j, tv)| j != i && tv.t.clone_id.is_none())
+            .map(|(_, tv)| tv)
             .flat_map(|tv| {
                 let made = (tv.t.cwd != tv.t.repo).then(|| tv.t.cwd.clone());
                 let pending = tv.t.pending_worktree.as_ref().and_then(|w| w.folder.clone());
@@ -331,6 +333,7 @@ impl App {
         let folder = (pending.folder.clone())
             .unwrap_or_else(|| worktree::folder_path(worktree::BESIDE, &repo, &key));
         let fixed_branch = retry.as_ref().map(|r| r.branch.clone()).or(pending.branch.clone());
+        let adopt = pending.adopt && pending.branch.is_some();
         let base = pending.base.clone();
         // Its spinner only for a fetch that runs: none with the branch known already.
         let started = match &access {
@@ -382,7 +385,10 @@ impl App {
                         leftovers(&r, &writable.look())?;
                         Record { token: fresh_token()?, identity: None, start: None, ..r }
                     }
-                    None => Record::reserve(owner, &folder, &branch, &default)?,
+                    None => Record {
+                        adopted: adopt,
+                        ..Record::reserve(owner, &folder, &branch, &default)?
+                    },
                 };
                 let common = |p: &std::path::Path| {
                     crate::git::common_folder(p).ok().and_then(|c| std::fs::canonicalize(c).ok())
@@ -502,7 +508,10 @@ impl App {
                 || r.holds(&record.real)
                 || record.holds(&r.path)
                 || record.holds(&r.real)
-                || (same_repo.contains(&r.owner.repo) && r.branch == record.branch)
+                // A kept clone's is shared: it never fetches again (`prefix S` back to a clone).
+                || (same_repo.contains(&r.owner.repo)
+                    && r.branch == record.branch
+                    && r.stage != Stage::Kept)
         });
         if let Some(r) = taken {
             let why = format!(
@@ -675,6 +684,13 @@ impl App {
             }
             Some(why) => format!("{}'s clone is left alone {why}", t.display()),
         })
+    }
+
+    /// Whether a clone of ticket `t`'s, closed, is still on its last fetch: its work isn't on its
+    /// branch yet.
+    pub(crate) fn clone_closing(&self, t: &store::Ticket) -> bool {
+        (self.clones.iter())
+            .any(|r| r.stage == Stage::Closing && r.owner.repo == t.repo && r.owner.key == t.key)
     }
 
     /// What closing ticket `t` does to its clone's record, in the same save as the close: a
@@ -1355,7 +1371,17 @@ impl App {
 
     /// Runs recovery's `step` for record `r` on a worker.
     fn recover_step(&mut self, r: usize, step: Step) {
-        let record = self.clones[r].clone();
+        let mut record = self.clones[r].clone();
+        // A kept clone's branch that a later clone of the ticket's took over (`prefix S`) is that
+        // one's now: forgetting this record leaves it, as it would an adopted branch.
+        let common = |repo: &Path| self.commons.get(repo).cloned();
+        let shared = |o: &Record| {
+            o.id != record.id
+                && o.branch == record.branch
+                && (o.owner.repo == record.owner.repo
+                    || common(&o.owner.repo).is_some_and(|c| Some(c) == common(&record.owner.repo)))
+        };
+        record.adopted |= self.clones.iter().any(shared);
         let writable = crate::sandbox::WriteList::new(&self.guards());
         let tx = self.tx.clone();
         let report = self.reporter();

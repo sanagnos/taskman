@@ -1,0 +1,155 @@
+//! `prefix S` (`app/switch.rs`): a session restarted sandboxed or normally, refused saying why
+//! where it can't be, and asked first, its worktree checked. The clone's side, which needs the
+//! jail, is in `clones.rs`.
+
+use super::*;
+
+/// Selects the session `key` and presses `prefix S`.
+fn press_switch(app: &mut App, key: &str) {
+    app.select(index(app, key));
+    prefix(app, KeyCode::Char('S'));
+}
+
+/// Each session that can't switch now says why, and nothing changes.
+#[test]
+fn a_session_that_cant_switch_says_why() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let refused = |app: &mut App, key: &str, why: &str| {
+        let before = chosen(app);
+        press_switch(app, key);
+        assert!(matches!(app.mode, Mode::Normal), "{key}: asked");
+        let said = toast(app).unwrap_or_default();
+        assert!(said.contains(why), "{key}: {said}");
+        assert_eq!(chosen(app), before, "{key}: changed");
+    };
+    refused(&mut app, "acme-lead", "agents don't run sandboxed yet");
+    let i = index(&app, "ENG-61");
+    refused(&mut app, "ENG-61", "can't run sandboxed");
+    // Its turn would be cut short, or it runs elsewhere.
+    attach(&mut app, "ENG-52", "");
+    let j = index(&app, "ENG-52");
+    app.tickets[j].status.state = AgentState::Working;
+    refused(&mut app, "ENG-52", "is working or waiting on you");
+    app.tickets[i].away = Some(Away::Outside);
+    refused(&mut app, "ENG-61", "another terminal");
+    // A worktree on the default branch has nothing to carry over to a clone.
+    let i = index(&app, "ENG-70");
+    app.tickets[i].t.branch = Some(app.default_branch(&app.tickets[i].t.repo));
+    refused(&mut app, "ENG-70", "is on the default branch");
+}
+
+/// Each session's choice and its folder, as `prefix S` would change them.
+fn chosen(app: &App) -> Vec<String> {
+    let t = app.tickets.iter().map(|tv| &tv.t);
+    t.map(|t| {
+        format!("{} {} {:?} {:?}", t.sandboxed, t.cwd.display(), t.pending_worktree, t.session_id)
+    })
+    .collect()
+}
+
+/// A ticket in the main checkout restarts sandboxed in a clone of its own, on a branch of its
+/// own, with a fresh conversation; Esc on the dialog changes nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_ticket_in_the_main_checkout_restarts_sandboxed() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let i = index(&app, "ENG-70");
+    let t = &mut app.tickets[i].t;
+    (t.cwd, t.branch, t.created_worktree) = (t.repo.clone(), None, false);
+    t.session_id = Some("a1b2c3d4".into());
+    press_switch(&mut app, "ENG-70");
+    let Mode::ConfirmSwitch(ask) = &app.mode else { panic!("not asked: {:?}", toast(&app)) };
+    assert!(ask.sandboxed && !ask.worktree && ask.held().is_none());
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("Restart ENG-70 sandboxed?"), "{screen}");
+    assert!(screen.contains("a clone of its own"), "{screen}");
+    app.on_key(key(KeyCode::Esc));
+    assert!(matches!(app.mode, Mode::Normal) && !app.sandboxed(&app.tickets[i].t));
+    press_switch(&mut app, "ENG-70");
+    app.on_key(key(KeyCode::Enter));
+    let t = &app.tickets[i].t;
+    assert!(t.sandboxed && t.clone_id.is_none() && t.session_id.is_none());
+    let pending = t.pending_worktree.clone().expect("no clone asked for");
+    assert_eq!(pending.branch, None);
+    assert!(!pending.adopt);
+    assert_eq!(pending.folder.as_deref(), Some(std::path::Path::new("/src/acme-ENG-70")));
+    let s = saved();
+    let t = s.tickets.iter().find(|t| t.key == "ENG-70").unwrap();
+    assert!(t.sandboxed && t.pending_worktree.is_some(), "not saved");
+    assert!(toast(&app).unwrap().contains("ENG-70 restarts sandboxed"));
+}
+
+/// An agent sandboxed by an older state restarts normally in the main checkout, on the same
+/// conversation, as its folder doesn't change.
+#[test]
+fn a_sandboxed_agent_restarts_normally_on_its_conversation() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    crate::app::test_support::sandbox_all(&mut app, 0);
+    let i = index(&app, "acme-lead");
+    app.tickets[i].t.session_id = Some("a1b2c3d4".into());
+    press_switch(&mut app, "acme-lead");
+    let Mode::ConfirmSwitch(ask) = &app.mode else { panic!("not asked: {:?}", toast(&app)) };
+    assert!(!ask.sandboxed);
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("Restart lead normally?"), "{screen}");
+    app.on_key(key(KeyCode::Enter));
+    let t = &app.tickets[i].t;
+    assert!(!app.sandboxed(t) && t.pending_worktree.is_none() && t.cwd == t.repo);
+    assert_eq!(t.session_id.as_deref(), Some("a1b2c3d4"));
+    let s = saved();
+    assert!(!s.tickets.iter().find(|t| t.key == "acme-lead").unwrap().sandboxed);
+}
+
+/// A ticket in a worktree restarts sandboxed only once nothing would be lost: what isn't
+/// committed holds it, and says so; its commits don't, as its branch goes with it. Its worktree
+/// is removed under its claim, its branch kept, and its clone asked for on that branch, which
+/// the clone takes over since taskman made it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_ticket_leaves_its_worktree_for_a_clone_on_its_branch() {
+    let mut app = offline(Saved::default());
+    lay_out(&mut app, 120, 40);
+    let (p, repo) = web_project(&mut app);
+    let added = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, true);
+    assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
+    settle(&mut app);
+    let i = app.sel;
+    let (folder, branch) = (app.tickets[i].t.cwd.clone(), app.tickets[i].t.branch.clone().unwrap());
+    assert_ne!(folder, repo);
+    sh(&folder, "git commit -q --allow-empty -m work && touch notes.txt");
+    let ask = |app: &mut App| {
+        prefix(app, KeyCode::Char('S'));
+        assert!(matches!(app.mode, Mode::ConfirmSwitch(_)), "{:?}", toast(app));
+        settle_until(app, |app| matches!(&app.mode, Mode::ConfirmSwitch(a) if a.check.is_some()));
+    };
+    ask(&mut app);
+    let Mode::ConfirmSwitch(a) = &app.mode else { unreachable!() };
+    let held = a.held().unwrap_or_default();
+    assert!(held.contains("1 untracked file") && !held.contains("not on"), "{held}");
+    assert!(draw(&mut app, 120, 40).contains("1 untracked file"));
+    app.on_key(key(KeyCode::Enter));
+    assert!(toast(&app).unwrap().contains("untracked"));
+    assert!(!app.sandboxed(&app.tickets[i].t) && folder.exists());
+    std::fs::remove_file(folder.join("notes.txt")).unwrap();
+    ask(&mut app);
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.tickets[i].switching && app.tickets[i].waiting());
+    // It can't close meanwhile.
+    assert!(app.close_at(i).is_err());
+    settle_until(&mut app, |app| !app.tickets[i].switching);
+    let t = &app.tickets[i].t;
+    assert!(t.sandboxed && t.cwd == repo && t.session_id.is_none(), "{:?}", toast(&app));
+    let pending = t.pending_worktree.clone().unwrap();
+    assert_eq!(pending.branch.as_deref(), Some(branch.as_str()));
+    assert!(pending.adopt);
+    assert!(!folder.exists(), "the worktree is still there");
+    let tip = std::process::Command::new("git")
+        .args(["-C", &repo.display().to_string(), "log", "-1", "--format=%s", &branch])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&tip.stdout).trim(), "work", "the branch went");
+    assert!(saved().tickets[0].sandboxed);
+}

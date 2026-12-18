@@ -573,6 +573,10 @@ impl App {
         if self.close_refusal(i).is_some() {
             return Err(close::Outcome::Elsewhere);
         }
+        if self.tickets[i].switching {
+            let why = "its worktree is being removed for its clone; close it once that's done";
+            return Err(close::Outcome::Unsaved(why.into()));
+        }
         #[cfg(target_os = "linux")]
         if let Some(why) = self.clone_busy(i) {
             return Err(close::Outcome::Unsaved(why));

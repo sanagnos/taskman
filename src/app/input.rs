@@ -259,6 +259,7 @@ impl App {
             | Mode::ConfirmDeleteAccount(_)
             | Mode::ConfirmQuit
             | Mode::ConfirmRestart(_)
+            | Mode::ConfirmSwitch(_)
                 if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) =>
             {
                 return;
@@ -389,6 +390,23 @@ impl App {
                     && let Some(i) = self.tickets.iter().position(|tv| tv.t.is(&id.0, &id.1))
                 {
                     self.restart_with_toast(i);
+                }
+                return;
+            }
+            // Enter while its worktree is checked says so, and the dialog stays.
+            Mode::ConfirmSwitch(ask)
+                if key.code == KeyCode::Enter && ask.check.is_none() && ask.worktree =>
+            {
+                self.toast("Still checking its worktree");
+                return;
+            }
+            Mode::ConfirmSwitch(_) => {
+                let Mode::ConfirmSwitch(ask) = std::mem::replace(&mut self.mode, Mode::Normal)
+                else {
+                    unreachable!()
+                };
+                if key.code == KeyCode::Enter {
+                    self.switch(*ask);
                 }
                 return;
             }
@@ -653,6 +671,7 @@ impl App {
                     None => self.restart_with_toast(self.sel),
                 }
             }
+            KeyCode::Char('S') if !self.tickets.is_empty() => self.ask_switch(),
             KeyCode::Char('t') if !self.tickets.is_empty() => self.hand_off(),
             KeyCode::Char('f') if !self.tickets.is_empty() => self.open_fork_form(),
             #[cfg(target_os = "linux")]

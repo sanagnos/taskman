@@ -433,9 +433,27 @@ pub struct RemoveCheck {
     /// (`tagged_cache`). Removal is offered only when empty, unless the user chooses to delete
     /// them.
     pub ignored: Vec<String>,
+    /// Its commits on no remote, the last of `problems`: kept when the branch is
+    /// (`keeping_branch`).
+    pub unpushed: bool,
+    /// Removed with its branch kept, its commits too (`keeping_branch`): `remove` checks again
+    /// the same way.
+    pub keeps_branch: bool,
 }
 
 impl RemoveCheck {
+    /// The check for removing the worktree and keeping its branch, as a session restarted in a
+    /// clone on it does: its commits stay on the branch, so only what isn't committed is lost.
+    pub fn keeping_branch(mut self) -> Self {
+        if std::mem::take(&mut self.unpushed) {
+            self.problems.pop();
+        }
+        self.branch = None;
+        self.kept_branch = None;
+        self.keeps_branch = true;
+        self
+    }
+
     /// The check for a ticket whose branch is `ours`, as taskman recorded it: the branch goes
     /// with the worktree only if it's that one, never another the session checked out there
     /// (main, say). Every removal of a ticket's worktree passes its check through this.
@@ -578,6 +596,8 @@ pub fn removal_check(
         kept_branch: None,
         head,
         ignored,
+        unpushed: unpushed > 0,
+        keeps_branch: false,
     };
     Ok(Some(check))
 }
@@ -836,8 +856,11 @@ pub fn remove(
     hold: &Hold,
 ) -> Result<String, String> {
     let place = untrusted::path(&check.path);
-    let now = removal_check(repo, &check.path, merged)?
+    let mut now = removal_check(repo, &check.path, merged)?
         .ok_or_else(|| format!("{place} isn't a worktree any more"))?;
+    if check.keeps_branch {
+        now = now.keeping_branch();
+    }
     if !now.problems.is_empty() {
         return Err(format!("it has {} now", now.problems.join(", ")));
     }

@@ -695,7 +695,7 @@ fn prefix_menu_on_a_short_screen() {
 fn help() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 80, 74);
+    let screen = draw(&mut app, 80, 76);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -705,7 +705,7 @@ fn help() {
 fn help_on_a_wide_screen() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 120, 66);
+    let screen = draw(&mut app, 120, 68);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -769,6 +769,36 @@ fn restart_dialog_while_working() {
 fn restart_dialog_while_it_needs_you() {
     let mut app = acme_app();
     app.mode = Mode::ConfirmRestart(("/src/acme".into(), "ENG-53".into()));
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// `prefix S` on a ticket in a worktree: what restarting it sandboxed does, held while its
+/// worktree has a file that isn't committed, said with what to do.
+#[test]
+fn switch_dialog_held_by_an_untracked_file() {
+    let mut app = acme_app();
+    let check = RemoveCheck {
+        path: "/src/acme-ENG-52".into(),
+        problems: vec!["1 untracked file".into()],
+        branch: None,
+        kept_branch: None,
+        head: "0123456".into(),
+        ignored: Vec::new(),
+        unpushed: false,
+        keeps_branch: true,
+    };
+    app.mode = Mode::ConfirmSwitch(Box::new(crate::app::switch::SwitchAsk {
+        id: ("/src/acme".into(), "ENG-52".into()),
+        sandboxed: true,
+        check: Some(Ok(check)),
+        worktree: true,
+        says: vec![
+            "Its worktree /src/acme-ENG-52 is removed, its branch eng-52-login kept, and a clone \
+             of its own is made on eng-52-login."
+                .into(),
+            "Its conversation starts fresh, in the new folder.".into(),
+        ],
+    }));
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
@@ -882,6 +912,8 @@ fn close_dialog_offering_to_remove_the_worktree() {
         kept_branch: None,
         head: "0123456".into(),
         ignored: Vec::new(),
+        unpushed: false,
+        keeps_branch: false,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
@@ -897,6 +929,8 @@ fn close_dialog_offering_to_delete_ignored_files() {
         kept_branch: None,
         head: "0123456".into(),
         ignored: [".env", "data.db", "notes/", "uploads/"].map(String::from).to_vec(),
+        unpushed: false,
+        keeps_branch: false,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
@@ -948,6 +982,8 @@ fn close_dialog_keeping_the_worktree() {
         kept_branch: None,
         head: "0123456".into(),
         ignored: vec![".env".into()],
+        unpushed: false,
+        keeps_branch: false,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));

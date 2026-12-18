@@ -12,8 +12,8 @@ background_output    frames       1
 background_output    bytes        6071
 background_output    allocations  1094
 needs_you_view       frames       23
-needs_you_view       bytes        18919
-needs_you_view       allocations  12955
+needs_you_view       bytes        19140
+needs_you_view       allocations  12959
 long_panel           frames       21
 long_panel           bytes        30793
 long_panel           allocations  23361
@@ -24,8 +24,8 @@ resize               frames       3
 resize               bytes        16960
 resize               allocations  2886
 long_sidebar         frames       61
-long_sidebar         bytes        181873
-long_sidebar         allocations  155100
+long_sidebar         bytes        188503
+long_sidebar         allocations  155221
 tiles                frames       24
-tiles                bytes        58639
-tiles                allocations  25087
+tiles                bytes        58837
+tiles                allocations  25092

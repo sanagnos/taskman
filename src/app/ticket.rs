@@ -72,6 +72,9 @@ pub struct TicketView {
     pub local_file: Option<(PathBuf, Option<SystemTime>)>,
     /// Its worktree is being created; the session starts once it's there.
     pub creating: bool,
+    /// `prefix S` is moving it out of its worktree (`App::leave_worktree`): no session starts,
+    /// and it can't close, until that's done.
+    pub switching: bool,
     /// The thread creating it.
     pub(super) creation: Option<std::thread::JoinHandle<()>>,
     /// The creation's id, which its result carries (`Msg::Worktree`): a result for an earlier
@@ -207,6 +210,7 @@ impl TicketView {
             outbox_spend: Default::default(),
             local_file: None,
             creating: false,
+            switching: false,
             creation: None,
             creation_id: 0,
             #[cfg(target_os = "linux")]
@@ -240,7 +244,7 @@ impl TicketView {
     /// Its session waits for a worktree: being created, or failed until the user retries or
     /// chooses the main checkout.
     pub fn waiting(&self) -> bool {
-        self.creating || self.t.pending_worktree.is_some()
+        self.creating || self.switching || self.t.pending_worktree.is_some()
     }
 
     /// Stops its session, if it has one: the CLI is hung up and reaped on a thread

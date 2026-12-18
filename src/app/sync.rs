@@ -117,6 +117,10 @@ pub(super) enum Msg {
     /// ticket, and the base it was asked to start from.
     Worktree(u64, Id, Result<worktree::Created, String>, Option<Base>),
     Removed(Result<String, String>),
+    /// `prefix S`'s check of a ticket's worktree, for its dialog.
+    SwitchCheck(Id, Box<Result<worktree::RemoveCheck, String>>),
+    /// `prefix S` removed a ticket's worktree, or didn't, to make its clone.
+    Switched(Id, Result<String, String>),
     /// A `taskman close` request's PR lookups finished: it can close (`close_next`).
     Close(String, add::Request),
     /// A `taskman close` request finished; the toast.
@@ -450,6 +454,8 @@ impl App {
                         Err(e) => (Level::Warn, format!("Kept the worktree: {e}")),
                     });
                 }
+                Msg::SwitchCheck(id, check) => self.switch_checked(&id, *check),
+                Msg::Switched(id, res) => self.left_worktree(&id, res),
                 Msg::Close(id, req) => self.closing.push_back((id, req)),
                 Msg::Closed(text) => toasts.push((Level::Info, text)),
                 Msg::Created(id, req, made) => self.created(&id, &req, made),
@@ -719,6 +725,12 @@ impl App {
                 ));
                 return;
             }
+        }
+        // Its clone's last fetch first, which brings the clone's work to the branch the worktree
+        // is made on (`prefix S`, or the ticket closed sandboxed and added again).
+        #[cfg(target_os = "linux")]
+        if self.clone_closing(&self.tickets[i].t) {
+            return;
         }
         let access = self.access(&self.tickets[i].t);
         let later = match access {

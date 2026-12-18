@@ -1,7 +1,7 @@
 //! What draws over the screen: confirm dialogs, links, forms, settings and help.
 
 use super::sidebar::{Mark, more_line, scroll_to_show, shown_rows};
-use super::{accent, asleep, badge, dim, selection_bg, spinner};
+use super::{accent, asleep, badge, dim, selection_bg, spinner, yellow};
 use crate::app::{
     AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, toasts,
 };
@@ -208,6 +208,24 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 &format!("Restart {}?", tv.t.display()),
                 &format!("{lost} The conversation resumes."),
             );
+        }
+        Mode::ConfirmSwitch(ask) => {
+            let Some(tv) = app.tickets.iter().find(|tv| tv.t.is(&ask.id.0, &ask.id.1)) else {
+                return;
+            };
+            let how = if ask.sandboxed { "sandboxed" } else { "normally" };
+            let mut body: Vec<Line> =
+                ask.says.iter().map(|l| Line::from(Span::styled(l.clone(), dim()))).collect();
+            let keys = match ask.held() {
+                Some(why) => {
+                    body.push(Line::from(""));
+                    let style = if ask.check.is_none() { dim() } else { Style::new().fg(yellow()) };
+                    body.push(Line::from(Span::styled(why, style)));
+                    if ask.check.is_none() { YES_NO } else { OK_ONLY }
+                }
+                None => YES_NO,
+            };
+            draw_confirm_lines(f, &format!("Restart {} {how}?", tv.t.display()), body, keys);
         }
         Mode::ConfirmAgent(ask) if !ask.req.new_tickets().is_empty() => draw_new_ask(f, app),
         Mode::ConfirmAgent(_) => draw_agent_ask(f, app),
@@ -1104,6 +1122,7 @@ const DIALOG_PAD_W: u16 = 4;
 const DIALOG_PAD_H: u16 = 2;
 
 const YES_NO: &[(&str, &str)] = &[("Enter", "yes"), ("Esc", "cancel")];
+const OK_ONLY: &[(&str, &str)] = &[("Esc", "close")];
 /// The close dialog's keys while it checks the worktree.
 const CLOSE_KEYS: &[(&str, &str)] = &[("Enter", "close, keep the worktree"), ("Esc", "cancel")];
 /// The close dialog's keys when removing the worktree loses nothing.
@@ -1997,6 +2016,10 @@ fn draw_help(f: &mut Frame, app: &mut App) {
             "Session",
             &[
                 ("R", "restart the session"),
+                (
+                    "S",
+                    "restart sandboxed, or normally: a fresh conversation in a new folder, branch carried over",
+                ),
                 ("t", "to a terminal: continue the session in another"),
                 ("f", "fork into a new agent, conversation and all"),
             ],
