@@ -53,7 +53,7 @@ pub(crate) fn machine_look() -> MachineLook {
         exe: Some("/usr/bin/taskman".into()),
         probe: Ok(true),
         jail: None,
-        restricted: false,
+        userns: None,
         layout: None,
         drives: Ok(Vec::new()),
         settings: Vec::new(),
@@ -481,13 +481,21 @@ fn each_machine_step_refuses_in_order() {
                    permission to create a new namespace"
             .into(),
     );
-    refused(&s, &l, "sysctl kernel.unprivileged_userns_clone=1");
+    // What's off is said, and never a switch to turn: that's for whoever runs the machine.
+    let said = |l: &MachineLook| judge_machine(&s, l).unwrap_err();
+    let why = said(&l);
+    assert!(why.contains("users can't make namespaces here") && !why.contains("sysctl"), "{why}");
+    l.userns = Some(UsernsOff::Debian);
+    let why = said(&l);
+    assert!(why.contains("unprivileged user namespaces are off here"), "{why}");
+    assert!(why.contains("(kernel.unprivileged_userns_clone=0)"), "{why}");
+    assert!(why.contains("for whoever turned them off") && !why.contains("sysctl"), "{why}");
     // Where Ubuntu's AppArmor is why, the guide's profile, never its machine-wide switch.
-    l.restricted = true;
-    let why = judge_machine(&s, &l).unwrap_err();
+    l.userns = Some(UsernsOff::AppArmor);
+    let why = said(&l);
     assert!(why.contains("give bubblewrap a profile") && why.contains("guide"), "{why}");
     assert!(!why.contains("sysctl") && !why.contains("apparmor_restrict"), "{why}");
-    l.restricted = false;
+    l.userns = None;
     l.jail = Some(
         "bubblewrap ran a command without isolating it: shares taskman's net namespace".into(),
     );
