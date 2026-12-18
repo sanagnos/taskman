@@ -580,7 +580,7 @@ If taskman stops while it makes a clone, its next start takes away only what it 
 
 Before each start, taskman checks the machine, your settings and the repository, within a minute. When something would weaken the sandbox, the session doesn't start: the pane says `Sandbox:`, what's wrong and what to do, and Enter tries again once it's fixed. Settings are read at the start only, so a change made while a session runs counts from its next start. The usual causes:
 
-- **bubblewrap is missing or too old, or namespaces are off:** install bubblewrap from your distribution, or let users make namespaces (`sysctl kernel.unprivileged_userns_clone=1`, or on Ubuntu `kernel.apparmor_restrict_unprivileged_userns=0`); or turn Sandbox off.
+- **bubblewrap is missing or too old, or namespaces are off:** install bubblewrap from your distribution, or let users make namespaces (on Debian, `sysctl kernel.unprivileged_userns_clone=1`; on Ubuntu, see below); or turn Sandbox off.
 - **Claude Code is a script, such as a version manager's shim, or too old:** install Claude Code's native build, or put the real program first on `PATH`; `claude update` for an old one.
 - **A login other than your Claude account's:** `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, Bedrock, Vertex or Foundry, `ANTHROPIC_BASE_URL`, `apiKeyHelper` or a `primaryApiKey`, in the environment or a settings file. Sandboxed sessions use only the login in Claude Code's folder: run `/login` with a Claude account, or turn Sandbox off.
 - **A setting that would widen the sandbox,** in your settings or managed settings: a proxy port, `sandbox.excludedCommands`, `sandbox.network.allowUnixSockets`, `sandbox.filesystem.allowWrite`, `sandbox.allowUnsandboxedCommands`, `sandbox.enableWeakerNestedSandbox`, `permissions.additionalDirectories`, `permissions.defaultMode` set to `bypassPermissions`, an `Edit` or `Write` rule for anything but the clone as a whole, a `WebFetch(domain:…)` rule for a host not in Also reachable, an `env` that moves `PATH` or the like, or any other `sandbox` key taskman doesn't know to narrow it. Hosts and folders in `sandbox.network.allowedDomains` and `sandbox.filesystem.allowRead` refuse too: list them in the project's Also reachable and Also readable instead. The message names the setting and its file: take it out, or turn Sandbox off. Managed settings also refuse when they set any setting or variable taskman pins for a sandboxed session otherwise, such as `disableClaudeAiConnectors` or `ENABLE_CLAUDEAI_MCP_SERVERS` in their `env` (a `permissions.defaultMode` of `default` or `dontAsk` is fine). Managed settings that pin one of these, or a `managed-mcp.json`, need whoever manages Claude Code on the machine.
@@ -590,6 +590,21 @@ Before each start, taskman checks the machine, your settings and the repository,
 - **A link in Claude Code's folder** that wasn't there when Sandbox was turned on: turn Sandbox off and on to keep it as yours.
 - **A project whose git folders can't be found,** such as one on a drive that isn't mounted: they could be anywhere a sandboxed session reads, a toolchain folder say. Mount its drive, or remove the project.
 - **`HOME` or `CLAUDE_CONFIG_DIR` in a clone,** as written or through a link, or leading to nothing: set it where taskman starts to a folder of yours. Likewise a project folder or git folder reached through a link that passes through a clone.
+
+**On Ubuntu** (23.10 and later), AppArmor keeps programs from making user namespaces unless a profile lets them, so the refusal names AppArmor. To let bubblewrap make them, save this as `/etc/apparmor.d/bwrap`:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}
+```
+
+Then load it with `sudo apparmor_parser -r /etc/apparmor.d/bwrap`. The catch: any program on the machine can then use bubblewrap to get round Ubuntu's restriction, which Ubuntu's security team calls a bypass. If you don't accept that, Sandbox can't run on this machine: turn it off. Ubuntu's own `bwrap-userns-restrict` profile doesn't help here: it takes away the capabilities Claude Code's sandbox needs inside taskman's jail, so every command the session runs would be refused.
 
 ### What it rests on
 
