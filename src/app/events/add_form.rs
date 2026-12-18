@@ -714,7 +714,7 @@ fn a_sandboxed_projects_ticket_from_the_inbox_gets_a_clone_only() {
     request("0022", &serde_json::json!({ "repo": repo, "reply_by": by, "items": ticket("WP-2") }));
     app.take_inbox();
     let refused = reply("0021");
-    assert!(refused.iter().any(|l| l.text.contains("plan is sandboxed")), "{refused:?}");
+    assert!(refused.iter().any(|l| l.text.contains("WP-1 would be sandboxed")), "{refused:?}");
     assert!(!app.tickets.iter().any(|tv| tv.t.key == "WP-1"));
     let added = reply("0022");
     assert!(
@@ -737,4 +737,106 @@ fn a_sandboxed_projects_ticket_from_the_inbox_gets_a_clone_only() {
     };
     assert_eq!(n, app.tickets[i].creation_id);
     assert!(made.is_ok(), "{:?}", made.err());
+}
+
+// ---- Sandbox -------------------------------------------------------------------------------
+
+/// Cycles the open Add form's choice `label` to `value`.
+fn pick(app: &mut App, label: &str, value: &str) {
+    focus(app, label);
+    for _ in 0..10 {
+        if field(app, label) == value {
+            return;
+        }
+        app.on_key(key(KeyCode::Right));
+    }
+    panic!("{label} has no {value}");
+}
+
+/// The Add form's Sandbox starts as the project's default, and follows the project as it
+/// changes; it isn't offered where no session can be sandboxed (no git).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_add_forms_sandbox_starts_as_its_projects_default() {
+    let mut app = acme_app();
+    app.projects[0].sandboxed = true;
+    app.open_ticket_form(Some(0));
+    assert_eq!(field(&app, "Sandbox"), "On");
+    pick(&mut app, "Project", "notes");
+    assert_eq!(field(&app, "Sandbox"), "Off");
+    pick(&mut app, "Project", "acme");
+    assert_eq!(field(&app, "Sandbox"), "On");
+    // Changed by hand, it stays as long as the project does.
+    pick(&mut app, "Sandbox", "Off");
+    pick(&mut app, "Type", "Ticket");
+    assert_eq!(field(&app, "Sandbox"), "Off");
+    app.mode = Mode::Normal;
+    app.github.insert("/src/notes".into(), crate::github::Gh::NotGit);
+    app.open_ticket_form(Some(1));
+    let Mode::Form(f) = &app.mode else { panic!("no form") };
+    let sandbox = f.field("Sandbox").unwrap();
+    assert!(sandbox.hidden && sandbox.value == "Off");
+}
+
+/// In a project sandboxed by default, an agent is added normal, as an orchestrator beside its
+/// sandboxed tickets is, and starts; one asked for sandboxed is refused for now, and a Codex
+/// ticket asked for sandboxed too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_normal_agent_is_added_beside_sandboxed_tickets() {
+    let mut app = acme_app();
+    app.projects[0].sandboxed = true;
+    app.open_ticket_form(Some(0));
+    focus(&mut app, "Name");
+    type_text(&mut app, "orchestrator");
+    app.on_key(key(KeyCode::Enter));
+    let why = add_error(&app).unwrap_or_default();
+    assert!(why.contains("agents don't run sandboxed yet"), "{why}");
+    pick(&mut app, "Sandbox", "Off");
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::Normal), "{:?}", add_error(&app));
+    let i = app.tickets.iter().position(|tv| tv.t.agent.as_deref() == Some("orchestrator"));
+    let i = i.expect("not added");
+    assert!(!app.sandboxed(&app.tickets[i].t));
+    let s = saved();
+    let t = s.tickets.iter().find(|t| t.agent.as_deref() == Some("orchestrator")).unwrap();
+    assert!(!t.sandboxed && t.cwd == t.repo);
+    // A Codex ticket, sandboxed.
+    open_ticket_form_on_ticket(&mut app, 0);
+    type_text(&mut app, "99");
+    pick(&mut app, "CLI", "Codex");
+    assert_eq!(field(&app, "Sandbox"), "On");
+    app.on_key(key(KeyCode::Enter));
+    let why = add_error(&app).unwrap_or_default();
+    assert!(why.contains("Codex sessions don't run sandboxed: choose Claude"), "{why}");
+    assert!(!app.tickets.iter().any(|tv| tv.t.key == "ENG-99"));
+}
+
+/// An agent sandboxed by an older state (its project's setting, before each session chose)
+/// doesn't start, and says how to restart it normally.
+#[test]
+fn a_sandboxed_agent_from_before_says_how_to_switch() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    // Its folder is there, or the start refuses for that first.
+    let dir = store::scratch::dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for tv in app.tickets.iter_mut().filter(|tv| tv.t.repo == app.projects[0].repo) {
+        (tv.t.repo, tv.t.cwd) = (dir.clone(), dir.clone());
+    }
+    app.projects[0].repo = dir;
+    crate::app::test_support::sandbox_all(&mut app, 0);
+    crate::app::test_support::reaped(&mut app);
+    let i = app.tickets.iter().position(|tv| tv.t.agent.as_deref() == Some("lead")).unwrap();
+    app.select(i);
+    app.tickets[i].status.state = AgentState::NotStarted;
+    app.ensure_selected_session();
+    let tv = &app.tickets[i];
+    let said = |w: &str| w.contains("agents don't run sandboxed yet") && w.ends_with("normally");
+    assert!(
+        matches!(&tv.end, Some(crate::session::End::StartFailed(w)) if said(w)),
+        "{:?}",
+        tv.end
+    );
+    assert!(tv.session.is_none() && tv.preflight.is_none());
 }

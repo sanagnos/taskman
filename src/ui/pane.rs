@@ -50,6 +50,10 @@ pub(super) fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Magenta),
         ));
     }
+    // Chosen when it was added, so each session says which it is; a normal one says nothing.
+    if app.sandboxed(&tv.t) {
+        spans.push(Span::styled(" sandboxed", Style::new().fg(accent())));
+    }
     // Its branch wasn't brought in at its last fetch, or didn't follow; the toast said why.
     if let Some((none, _)) = &tv.fetch_note {
         let badge = if *none { " not fetched" } else { " branch kept" };

@@ -603,12 +603,13 @@ fn the_sandbox_row_shows_with_git_and_a_tracker() {
     assert!(app.projects[0].tracker.is_some() && app.projects[0].sandboxed);
 }
 
-/// Turning Sandbox on is saved before anything goes by it, and refused while a session of the
-/// project runs, with Folder inside the checkout, or when it can't be saved. Agents are said not
-/// to start.
+/// Turning Sandbox on is saved before anything goes by it, and refused with Folder inside the
+/// checkout, on a Windows drive, or when it can't be saved. It's the default for new sessions
+/// only, so a session running, in the pane or through `taskman resume`, doesn't refuse it, and
+/// every session stays as it was chosen.
 #[cfg(target_os = "linux")]
 #[test]
-fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
+fn turning_the_sandbox_on_is_saved_first_and_changes_no_session() {
     let mut app = acme_app();
     let on = |app: &mut App| {
         app.open_settings(crate::app::SettingsItem::Project(0), true);
@@ -617,23 +618,11 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
         submit(app);
     };
     attach(&mut app, "ENG-52", "");
-    on(&mut app);
-    let why = form_error(&app).unwrap_or_default();
-    assert!(why.contains("stop its sessions first (ENG-52)"), "{why}");
-    assert!(!app.projects[0].sandboxed);
-    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
-    // Ended, it doesn't count: none starts again once Sandbox is saved on.
-    app.tickets[i].session.as_mut().unwrap().exit(0);
+    let outside = held_outside("ENG-61");
     app.projects[0].worktrees.inside = true;
     on(&mut app);
     assert!(form_error(&app).unwrap_or_default().starts_with("Folder:"));
     app.projects[0].worktrees.inside = false;
-    // A session `taskman resume` runs.
-    let outside = held_outside("ENG-61");
-    on(&mut app);
-    let why = form_error(&app).unwrap_or_default();
-    assert!(why.contains("stop its sessions first (ENG-61)"), "{why}");
-    drop(outside);
     // A checkout on a Windows drive.
     let drives = Some(vec![std::path::PathBuf::from("/src")]);
     crate::sandbox::tests::DRIVES.set(drives);
@@ -651,22 +640,18 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
         drop(closed);
         assert!(form_error(&app).unwrap_or_default().starts_with("Not saved:"));
         assert!(!app.projects[0].sandboxed);
-        // And lets go of the claims it took to save, so no start is left waiting on them.
-        let owner = crate::resume::owner_file("/src/acme".as_ref(), "ENG-61");
-        assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "still claimed");
     }
     // Claude Code's folder, which the offer looks at once it's saved.
     std::fs::create_dir_all(store::Cli::Claude.home()).unwrap();
     on(&mut app);
     assert!(matches!(app.mode, Mode::OfferConfig(_)), "no offer made");
     assert!(app.projects[0].sandboxed && saved().projects[0].sandboxed);
-    // The sessions' claims, held while it was saved, are let go.
-    let owner = crate::resume::owner_file("/src/acme".as_ref(), "ENG-61");
-    assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "still claimed");
+    // Its sessions, running or not, stay unsandboxed, and none was claimed.
+    assert!(app.tickets.iter().all(|tv| !app.sandboxed(&tv.t)));
+    assert!(saved().tickets.iter().all(|t| !t.sandboxed));
+    drop(outside);
     let file = std::fs::read_to_string(store::state_dir().join("tickets.json")).unwrap();
-    assert!(file.starts_with(r#"{"format":2"#) || file.contains(r#""format": 2"#), "{file}");
-    let said = toast(&app).unwrap_or_default();
-    assert!(said.contains("2 agents in this project won't start while Sandbox is on"), "{said}");
+    assert!(file.starts_with(r#"{"format":3"#) || file.contains(r#""format": 3"#), "{file}");
 }
 
 /// Turning Sandbox on offers to make what Claude Code's folder lacks. Esc makes nothing, records
@@ -837,27 +822,6 @@ fn turning_the_sandbox_on_before_claude_has_a_folder_says_so() {
     assert!(said.contains("isn't there yet: start Claude Code once"), "{said}");
 }
 
-/// Every ticket of the project with no live session is claimed while Sandbox is saved on, one
-/// whose pane session has ended included, so `taskman resume` can't take one meanwhile; they're
-/// let go after.
-#[cfg(target_os = "linux")]
-#[test]
-fn turning_the_sandbox_on_claims_every_session_not_running() {
-    let mut app = acme_app();
-    attach(&mut app, "ENG-52", "");
-    let i = index(&app, "ENG-52");
-    app.tickets[i].session.as_mut().unwrap().exit(0);
-    app.tickets[i].hold = None;
-    let owner = |key: &str| crate::resume::owner_file("/src/acme".as_ref(), key);
-    let claims = app.sandbox_refusal(0).unwrap();
-    for key in ["ENG-52", "ENG-61"] {
-        let taken = crate::resume::take(&owner(key)).unwrap();
-        assert!(taken.is_err(), "taskman resume could take {key}");
-    }
-    drop(claims);
-    assert!(crate::resume::take(&owner("ENG-52")).unwrap().is_ok(), "still claimed");
-}
-
 /// What a sandboxed session may also reach: exact hosts, a port allowed, and folders outside
 /// the checkout, each said when it isn't one.
 #[cfg(target_os = "linux")]
@@ -890,7 +854,7 @@ fn a_sandboxed_project_takes_exact_hosts_and_folders_outside_its_checkout() {
 fn a_sandboxed_project_takes_no_agent_and_no_stack() {
     let mut app = acme_app();
     assert!(!app.base_candidates(0, None).is_empty());
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     let why = app.add_agent(0, "helper", crate::store::Cli::Claude, None, false).err();
     assert!(why.unwrap_or_default().contains("agents don't run sandboxed"));
     assert!(app.base_candidates(0, None).is_empty());

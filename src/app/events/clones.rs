@@ -152,7 +152,7 @@ fn stage(app: &mut App, id: &str, stage: Stage) {
 /// A ticket of a sandboxed project's is made a clone of its own: its record is saved as Cloning,
 /// with where it starts and the ticket pointing at it, before anything is made; the folder's
 /// identity is saved before the repository is made in it; then it's Ready, and the ticket works
-/// there, on its branch. The state is written in format 2.
+/// there, on its branch. The state is written in format 3.
 #[test]
 fn a_sandboxed_ticket_works_in_a_clone_of_its_own() {
     if no_jail() {
@@ -179,9 +179,43 @@ fn a_sandboxed_ticket_works_in_a_clone_of_its_own() {
     assert_eq!(saved().clones[0].stage, Stage::Ready);
     let file = std::fs::read_to_string(store::state_dir().join("tickets.json")).unwrap();
     let file: serde_json::Value = serde_json::from_str(&file).unwrap();
-    assert_eq!(file["format"], 2);
+    assert_eq!(file["format"], 3);
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains("ENG-5 works in its sandboxed clone"), "{said}");
+}
+
+/// Each ticket is sandboxed as it was chosen, whatever its project's default: one chosen
+/// sandboxed in a project whose default is off gets a clone, and one chosen normal in a project
+/// whose default is on gets a worktree, which it starts in unsandboxed.
+#[test]
+fn each_ticket_is_sandboxed_as_it_was_chosen() {
+    if no_jail() {
+        return;
+    }
+    let mut app = offline(Saved::default());
+    let (p, repo) = web(&mut app, "web");
+    app.projects[p].sandboxed = false;
+    let added = app.add_ticket_as(p, "ENG-5".into(), store::Cli::Claude, true, None, true, true);
+    assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
+    let i = app.sel;
+    assert!(app.tickets[i].creating && app.sandboxed(&app.tickets[i].t), "no clone being made");
+    let save = held_save(&mut app);
+    apply(&mut app, save);
+    let r = made(&mut app, i);
+    assert_eq!((r.stage, &app.tickets[i].t.cwd), (Stage::Ready, &r.path));
+    assert!(saved().tickets[i].sandboxed);
+    // The default on, a ticket chosen normal: a worktree, no record.
+    app.projects[p].sandboxed = true;
+    let added = app.add_ticket_as(p, "ENG-6".into(), store::Cli::Claude, true, None, true, false);
+    assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
+    let j = app.sel;
+    assert!(!app.sandboxed(&app.tickets[j].t));
+    settle_until(&mut app, |app| !app.tickets[j].creating);
+    let t = &app.tickets[j].t;
+    assert!(t.clone_id.is_none() && t.cwd != repo && t.cwd.is_dir(), "{:?}", t.cwd);
+    assert!(crate::clone::owner_of(&t.cwd, &app.guards()).unwrap().is_none());
+    assert_eq!(app.clones.len(), 1);
+    assert!(!saved().tickets[j].sandboxed);
 }
 
 /// A folder-only project open beside it (an agent's notes, no git in it, though it has a `refs/`
@@ -220,7 +254,10 @@ fn a_sandboxed_ticket_always_gets_a_clone() {
     assert!(crate::github::find_worktree(&repo, "ENG-5").is_some(), "git lists none for ENG-5");
     let refused = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, false, None, true);
     let Err(why) = refused else { panic!("added without a clone") };
-    assert!(why.contains("web is sandboxed: each of its tickets works in a clone"), "{why}");
+    assert!(
+        why.contains("ENG-5 would be sandboxed, and a sandboxed ticket works in a clone"),
+        "{why}"
+    );
     assert!(app.tickets.is_empty());
     let i = add(&mut app, p);
     let t = &app.tickets[i].t;
@@ -674,7 +711,7 @@ fn a_record_not_yet_recovered_holds_its_ticket() {
 fn a_sandboxed_ticket_starts_no_session() {
     let mut app = acme_app();
     lay_out(&mut app, 80, 24);
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     reaped(&mut app);
     // Held by `taskman resume` here: the start is tried under the claim, so it shows as running
     // elsewhere, and no preflight runs.
@@ -737,7 +774,7 @@ pub(super) fn preflown_app(
 ) -> (App, usize, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let mut app = acme_app();
     lay_out(&mut app, 80, 24);
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     reaped(&mut app);
     let i = index(&app, "ENG-52");
     let mut r = crate::clone::tests::record(Stage::Ready);
@@ -783,45 +820,31 @@ fn a_preflights_reply_is_applied_only_to_its_own_run() {
     assert_eq!(tv.end, Some(End::StartFailed(said.into())));
 }
 
-/// Sandbox turned off while a preflight runs refuses the start, its claim let go, rather than
-/// start it unsandboxed; a clone's ticket says to turn it back on or close it, at every start
-/// after.
+/// The project's default turned off while a preflight runs changes no session: the preflight
+/// is dropped, its claim let go, and the start tried again, sandboxed as the ticket was chosen,
+/// whether it has its clone yet or not. It never starts unsandboxed.
 #[test]
-fn sandbox_turned_off_refuses_a_clones_ticket_and_a_start_being_checked() {
-    let (mut app, i, runs) = preflown_app(|| Err("its clone isn't ready".into()));
-    app.ensure_selected_session();
-    assert!(app.tickets[i].preflight.is_some());
-    let owner = crate::resume::owner_file(&app.tickets[i].t.repo, "ENG-52");
-    app.projects[0].sandboxed = false;
-    let repo = app.tickets[i].t.repo.clone();
-    app.drop_preflights(&repo);
-    settle(&mut app);
-    let tv = &app.tickets[i];
-    let off = "turn Sandbox back on, or close the ticket (the clone's work is kept)";
-    assert!(matches!(&tv.end, Some(End::StartFailed(w)) if w.ends_with(off)), "{:?}", tv.end);
-    assert!(!tv.start && tv.preflight.is_none());
-    assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "the claim is held");
-    // Enter: it's still a sandboxed session, refused before any preflight runs.
-    app.tickets[i].end = None;
-    app.tickets[i].status.state = AgentState::NotStarted;
-    app.ensure_selected_session();
-    let tv = &app.tickets[i];
-    assert!(matches!(&tv.end, Some(End::StartFailed(w)) if w.ends_with(off)), "{:?}", tv.end);
-    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(app.tickets[i].session.is_none());
-    // A ticket with no clone yet, its project's Sandbox turned off while its start was checked.
-    let (mut app, i, _) = preflown_app(|| Err("its clone isn't ready".into()));
-    app.tickets[i].t.clone_id = None;
-    app.ensure_selected_session();
-    assert!(app.tickets[i].preflight.is_some());
-    app.projects[0].sandboxed = false;
-    let repo = app.tickets[i].t.repo.clone();
-    app.drop_preflights(&repo);
-    settle(&mut app);
-    let tv = &app.tickets[i];
-    let said = "Sandbox: Sandbox was turned off for its project while its start was checked";
-    assert!(matches!(&tv.end, Some(End::StartFailed(w)) if w.starts_with(said)), "{:?}", tv.end);
-    assert!(!tv.start && tv.session.is_none());
+fn the_default_turned_off_keeps_a_ticket_being_checked_sandboxed() {
+    for has_clone in [true, false] {
+        let (mut app, i, _) = preflown_app(|| Err("its clone isn't ready".into()));
+        if !has_clone {
+            app.tickets[i].t.clone_id = None;
+        }
+        app.ensure_selected_session();
+        assert!(app.tickets[i].preflight.is_some());
+        let owner = crate::resume::owner_file(&app.tickets[i].t.repo, "ENG-52");
+        app.projects[0].sandboxed = false;
+        let repo = app.tickets[i].t.repo.clone();
+        app.drop_preflights(&repo);
+        let tv = &app.tickets[i];
+        assert!(tv.start && tv.preflight.is_none() && tv.end.is_none(), "{:?}", tv.end);
+        assert!(app.sandboxed(&tv.t), "it's no longer sandboxed");
+        assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "the claim is held");
+        // Tried again: a preflight of its own, never a session without one.
+        app.ensure_selected_session();
+        assert!(app.tickets[i].preflight.is_some(), "no preflight");
+        assert!(app.tickets[i].session.is_none());
+    }
 }
 
 /// A preflight that doesn't answer within its limit refuses the start, its claim let go; its
@@ -1027,7 +1050,7 @@ fn a_ticket_closes_while_its_preflight_runs() {
 #[test]
 fn a_clone_never_goes_inside_the_main_checkout() {
     let mut app = acme_app();
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     app.projects[0].worktrees.inside = true;
     let i = index(&app, "ENG-70");
     app.tickets[i].t.pending_worktree = Some(Default::default());
@@ -1328,7 +1351,7 @@ fn a_project_with_clones_isnt_deleted() {
 fn sandboxed_eng_52() -> (App, usize) {
     let mut app = acme_app();
     lay_out(&mut app, 80, 24);
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     // The project, its tickets' and the record's, a folder in the test's own that's no
     // repository: a worker started for it never reaches a real project or clone, and fails there.
     let (was, scratch) = (app.projects[0].repo.clone(), store::state_dir().join("acme"));
@@ -1737,7 +1760,7 @@ fn an_import_cut_short_is_done_once_after_a_restart() {
         // taskman again, on the same state.
         let mut app = acme_app();
         let i = index(&app, "ENG-52");
-        app.projects[0].sandboxed = true;
+        crate::app::test_support::sandbox_all(&mut app, 0);
         app.tickets[i].t.clone_id = Some(r.id.clone());
         app.clones.push(r.clone());
         app.poll_status();
@@ -1777,7 +1800,7 @@ fn real_clone(name: &str) -> Option<(App, usize, crate::jail::Host, PathBuf, Rec
     let mut app = acme_app();
     lay_out(&mut app, 80, 24);
     let i = index(&app, "ENG-52");
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     app.tickets[i].t.clone_id = Some(r.id.clone());
     app.clones.push(r.clone());
     let _ = attach(&mut app, "ENG-52", "");

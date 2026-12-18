@@ -2,7 +2,7 @@
 source: src/ui/screens.rs
 expression: "crate::app::test_support::draw_cursor(&mut app, 120, 40)"
 ---
-" taskman v0.0.0              │  ENG-52                     /src/acme-ENG-52 eng-52-login    ╭ Linear EN updated 2m ago ╮"
+" taskman v0.0.0              │  ENG-52  sandboxed          /src/acme-ENG-52 eng-52-login    ╭ Linear EN updated 2m ago ╮"
 "      ╭ Settings ────────────────────────────────────────────────────────────────────────────────────────────────╮     │"
 "▾ acme│ GENERAL                      │ Project                                                                   │     │"
 " ─────│  General                     │ ↑ 5 more                                                                  │a    │"

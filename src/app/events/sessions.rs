@@ -1162,7 +1162,7 @@ fn a_sandboxed_project_starts_nothing_off_linux() {
     lay_out(&mut app, 80, 24);
     let i = index(&app, "ENG-52");
     let p = app.project_of(&app.tickets[i].t).unwrap();
-    app.projects[p].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, p);
     // Never started, in a folder that's there: what's left to stop its start is the sandbox.
     let folder = crate::store::scratch::dir().join("ENG-52");
     std::fs::create_dir_all(&folder).unwrap();

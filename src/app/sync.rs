@@ -707,16 +707,16 @@ impl App {
     /// Creates the ticket's pending worktree in the background; its session waits for it. The
     /// tracker fetch for the branch name fills the tracker panel too.
     pub(super) fn create_worktree(&mut self, p: usize, i: usize) {
-        if self.projects[p].sandboxed || self.tickets[i].t.clone_id.is_some() {
+        if self.sandboxed(&self.tickets[i].t) {
             #[cfg(target_os = "linux")]
             return self.create_clone(p, i);
             #[cfg(not(target_os = "linux"))]
             {
                 let pending = self.tickets[i].t.pending_worktree.get_or_insert_default();
-                pending.error = Some(
-                    "sandboxed sessions are Linux only for now: turn Sandbox off for this project"
-                        .into(),
-                );
+                pending.error = Some(format!(
+                    "sandboxed sessions are Linux only for now: {} S restarts it normally",
+                    crate::keys::prefix()
+                ));
                 return;
             }
         }

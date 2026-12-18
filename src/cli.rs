@@ -526,6 +526,7 @@ pub(crate) mod tests {
             fork: None,
             clone_id: None,
             prompt_snapshot_off: false,
+            sandboxed: false,
             extra: Default::default(),
         }
     }

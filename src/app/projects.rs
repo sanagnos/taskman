@@ -8,7 +8,6 @@ use super::accounts::{account_defaults, not_saved, offers_file, stored_error, ta
 use super::add_form::{NO_WORKTREE, example_key};
 use super::forms::{Check, List};
 use super::sync::Msg;
-use super::toasts::Level;
 use super::{App, Field, Form, FormKind, Mode, Remote, SettingsItem};
 use crate::keychain::{self, Keychain};
 use crate::store::{self, Account, Config, Project, Provider, Tracker, WorktreePrefs};
@@ -344,8 +343,8 @@ fn possessive(name: &str) -> String {
     if name.ends_with('s') { format!("{name}'") } else { format!("{name}'s") }
 }
 
-const SANDBOX_OFF: &str = "Off";
-const SANDBOX_ON: &str = "On";
+pub(super) const SANDBOX_OFF: &str = "Off";
+pub(super) const SANDBOX_ON: &str = "On";
 const ALSO_READABLE: &str = "Also readable";
 const ALSO_REACHABLE: &str = "Also reachable";
 
@@ -477,9 +476,6 @@ struct Sandbox {
     on: bool,
     readable: Vec<String>,
     hosts: Vec<String>,
-    /// With Sandbox turned on, the claims of the project's sessions, held until it's saved
-    /// (`sandbox_refusal`).
-    claims: Vec<crate::resume::Hold>,
 }
 
 /// The Worktrees section of a project's settings, keeping only what differs from the defaults.
@@ -1173,7 +1169,6 @@ impl App {
             .map(String::from);
         let closed_agents =
             existing.map(|p| self.projects[p].closed_agents.clone()).unwrap_or_default();
-        let claims = sandbox.claims;
         let project = Project {
             name,
             repo,
@@ -1200,7 +1195,6 @@ impl App {
         if let Some(p) = existing {
             self.save_sandbox_first(p, &project)?;
         }
-        drop(claims);
         let repo = project.repo.clone();
         match existing {
             Some(p) => self.update_project(p, project),
@@ -1209,19 +1203,6 @@ impl App {
         // A preflight under way judged the settings as they were.
         #[cfg(target_os = "linux")]
         self.drop_preflights(&repo);
-        let agents = self.tickets.iter().filter(|tv| tv.t.repo == repo && tv.t.agent.is_some());
-        match agents.count() {
-            0 => {}
-            n if turned_on => self.toast_at(
-                Level::Warn,
-                format!(
-                    "Saved {} · {n} agent{} in this project won't start while Sandbox is on",
-                    untrusted::line(&name),
-                    if n == 1 { "" } else { "s" }
-                ),
-            ),
-            _ => {}
-        }
         if let Some(toast) = connected {
             let done = if existing.is_some() { "Saved" } else { "Added project" };
             self.toast(format!("{done} {name} · {toast}"));
@@ -1312,17 +1293,15 @@ impl App {
     }
 
     /// The Sessions section of project `p`'s settings (`tracker`: whether the form has one). Kept
-    /// as saved while its rows are hidden. Turning Sandbox on is refused while a session of the
-    /// project runs, in the pane or through `taskman resume` (it would go on unsandboxed), and
-    /// for clones that would be kept where they're refused: inside the checkout, or on a Windows
-    /// drive.
+    /// as saved while its rows are hidden. Sandbox is the default for new sessions only, so it
+    /// changes no session; turning it on is refused for clones that would be kept where they're
+    /// refused: inside the checkout, or on a Windows drive.
     fn sandbox_from_form(&self, form: &Form, p: usize, tracker: bool) -> Result<Sandbox, String> {
         let proj = &self.projects[p];
         let kept = Sandbox {
             on: proj.sandboxed,
             readable: proj.sandbox_readable.clone(),
             hosts: proj.sandbox_hosts.clone(),
-            claims: Vec::new(),
         };
         // A project with no tracker has agents only, which never start sandboxed: it would
         // start nothing, with no row to turn it off.
@@ -1351,8 +1330,10 @@ impl App {
         let hosts = (crate::sandbox::entries(&form.value(ALSO_REACHABLE)).iter())
             .map(|h| crate::sandbox::host(h).map_err(|e| format!("{ALSO_REACHABLE}: {e}")))
             .collect::<Result<Vec<_>, _>>()?;
-        let claims = if proj.sandboxed { Vec::new() } else { self.sandbox_refusal(p)? };
-        Ok(Sandbox { on: true, readable, hosts, claims })
+        if !proj.sandboxed {
+            self.sandbox_refusal(p)?;
+        }
+        Ok(Sandbox { on: true, readable, hosts })
     }
 
     /// Never on: the row is shown on Linux only.
@@ -1373,57 +1354,19 @@ impl App {
         Ok(typed)
     }
 
-    /// Why project `p`'s Sandbox can't be turned on now, if so.
+    /// Why project `p`'s sessions can't be sandboxed by default, if so: clones can't be kept
+    /// where it is. Changing the default changes no session (`Ticket::sandboxed`), so the
+    /// project's sessions may be running.
     #[cfg(target_os = "linux")]
-    pub(in crate::app) fn sandbox_refusal(
-        &self,
-        p: usize,
-    ) -> Result<Vec<crate::resume::Hold>, String> {
-        use crate::resume::{self, Owner};
+    pub(in crate::app) fn sandbox_refusal(&self, p: usize) -> Result<(), String> {
         let repo = &self.projects[p].repo;
-        let tickets = || self.tickets.iter().filter(|tv| &tv.t.repo == repo);
-        let owner = |tv: &crate::app::TicketView| resume::owner_file(&tv.t.repo, &tv.t.key);
-        let held = |o: &Owner| matches!(o, Owner::Taskman(_) | Owner::Outside(_) | Owner::Stopping);
-        // A pane's session that has ended doesn't count: none starts again once it's saved. Its
-        // ticket is claimed below like any other, once the TUI has let its claim go.
-        let live = |tv: &&crate::app::TicketView| tv.session.as_ref().is_some_and(|s| !s.exited());
-        let running: Vec<&str> = tickets()
-            .filter(|tv| live(tv) || held(&resume::peek(&owner(tv))))
-            .map(|tv| tv.t.display())
-            .collect();
-        if !running.is_empty() {
-            return Err(format!(
-                "Sandbox: stop its sessions first ({}): they'd go on running unsandboxed",
-                untrusted::line(&running.join(", "))
-            ));
-        }
-        // Held until it's saved, so `taskman resume`, which reads the state once it holds the
-        // claim, either took it first (and is refused here) or reads Sandbox on. One that does
-        // in this moment shows its owner file's old text, as though it ran; run again, it runs.
-        let mut claims = Vec::new();
-        for tv in tickets().filter(|tv| !live(tv)) {
-            match resume::take(&owner(tv)) {
-                Ok(Ok(hold)) => claims.push(hold),
-                Ok(Err(o)) if held(&o) => {
-                    return Err(format!(
-                        "Sandbox: stop its sessions first ({}): they'd go on running unsandboxed",
-                        untrusted::line(tv.t.display())
-                    ));
-                }
-                Ok(Err(_)) => {}
-                Err(e) => {
-                    let name = tv.t.display();
-                    return Err(format!("Sandbox: couldn't claim {name}'s session: {e}"));
-                }
-            }
-        }
         let drives = crate::sandbox::drives().map_err(|e| format!("Sandbox: {e}"))?;
         if drives.iter().any(|d| repo.starts_with(d)) {
             return Err("Sandbox: the project is on a Windows drive, where clones can't be kept; \
                         move it into WSL's own disk (under ~) to sandbox it"
                 .into());
         }
-        Ok(claims)
+        Ok(())
     }
 
     /// Saves project `p` changed to `project` before anything goes by it, when its sandbox

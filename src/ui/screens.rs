@@ -1166,8 +1166,10 @@ fn add_form_editing_a_role() {
     let mut app = acme_app();
     app.on_key(crate::app::test_support::ctrl('a'));
     app.on_key(key(KeyCode::Char('n')));
-    app.on_key(key(KeyCode::Down));
-    app.on_key(key(KeyCode::Down));
+    // Past CLI and Sandbox to Role.
+    for _ in 0..3 {
+        app.on_key(key(KeyCode::Down));
+    }
     let role = "Review every pull request on the acme web app for missing tests and unclear names, \
         and say what to change in a comment";
     role.chars().for_each(|c| app.on_key(key(KeyCode::Char(c))));
@@ -1237,7 +1239,7 @@ fn project_settings_gh_account() {
 #[test]
 fn project_settings_sandboxed() {
     let mut app = acme_app();
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     app.projects[0].sandbox_readable = vec!["~/notes".into()];
     app.projects[0].sandbox_hosts = vec!["git.example.com:8443".into(), "10.0.0.2".into()];
     app.open_settings(SettingsItem::Project(0), true);
@@ -1578,7 +1580,7 @@ fn add_form_listing_open_issues() {
     app.on_key(key(KeyCode::Char('n')));
     // Opens on Type, as an Agent; the list is under the Ticket field.
     app.on_key(key(KeyCode::Left));
-    for _ in 0..4 {
+    for _ in 0..5 {
         app.on_key(key(KeyCode::Tab));
     }
     assert_snapshot!(draw(&mut app, 80, 30));
@@ -1603,7 +1605,7 @@ fn add_form_picking_an_open_issue() {
     app.on_key(key(KeyCode::Char('n')));
     // Opens on Type, as an Agent; the list is under the Ticket field.
     app.on_key(key(KeyCode::Left));
-    for _ in 0..4 {
+    for _ in 0..5 {
         app.on_key(key(KeyCode::Tab));
     }
     for _ in 0..6 {
@@ -2381,7 +2383,7 @@ fn a_turn_opened() {
 #[test]
 fn a_sandboxed_clone_that_failed() {
     let mut app = acme_app();
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     select(&mut app, "ENG-53");
     let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-53").unwrap();
     let pending = app.tickets[i].t.pending_worktree.get_or_insert_default();

@@ -2,7 +2,7 @@
 source: src/ui/screens.rs
 expression: "draw(&mut app, 100, 24)"
 ---
-" taskman v0.0.0              │  ENG-53                               /src/acme-ENG-53 eng-53-work   "
+" taskman v0.0.0              │  ENG-53  sandboxed                    /src/acme-ENG-53 eng-53-work   "
 "                             │                                                                      "
 "▾ acme                       │             Couldn't make the sandboxed clone for ENG-53             "
 " ─────────────────────────── │               git init failed: no space left on device               "

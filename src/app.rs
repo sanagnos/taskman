@@ -729,9 +729,13 @@ impl App {
                     .collect(),
                 ..self.prefs.clone()
             },
-            format: store::Format::of(&self.projects, &clones),
+            format: store::Format::default(),
             clones,
             extra: self.unknown.clone(),
+        };
+        let saved = Saved {
+            format: store::Format::of(&saved.projects, &saved.tickets, &saved.clones),
+            ..saved
         };
         let path = store::state_dir().join("tickets.json");
         let res = store::save(&saved);
@@ -948,9 +952,10 @@ impl App {
         self.projects.iter().position(|p| p.repo == t.repo)
     }
 
-    /// Whether `t`'s session is a sandboxed one: it has a clone, or its project is sandboxed.
+    /// Whether `t`'s session is a sandboxed one: chosen so (`Ticket::sandboxed`), or it has a
+    /// clone, which only a sandboxed session works in.
     pub fn sandboxed(&self, t: &Ticket) -> bool {
-        t.clone_id.is_some() || self.project_of(t).is_some_and(|p| self.projects[p].sandboxed)
+        t.sandboxed || t.clone_id.is_some()
     }
 
     /// The issue the ticket's PR closes, when its tracker is the repository's own issues.
@@ -1400,10 +1405,10 @@ mod tests {
         }
     }
 
-    /// A save writes format 2 while a clone has a record, and a state without one exactly as
-    /// it did before there were records.
+    /// A save writes format 3 while a clone has a record or a session is sandboxed, and a state
+    /// with neither exactly as it did before there were records.
     #[test]
-    fn a_save_writes_format_2_only_with_a_clone() {
+    fn a_save_writes_format_3_only_with_a_sandbox() {
         let mut app = crate::app::test_support::acme_app();
         let path = store::state_dir().join("tickets.json");
         app.try_save().unwrap();
@@ -1416,11 +1421,18 @@ mod tests {
         let with = read(&std::fs::read(&path).unwrap());
         assert_eq!(
             (with["format"].as_u64(), with["clones"].as_array().map(Vec::len)),
-            (Some(2), Some(1))
+            (Some(3), Some(1))
         );
         app.clones.clear();
         app.try_save().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), before);
+        app.tickets[0].t.sandboxed = true;
+        app.try_save().unwrap();
+        let with = read(&std::fs::read(&path).unwrap());
+        assert_eq!(
+            (with["format"].as_u64(), &with["tickets"][0]["sandboxed"]),
+            (Some(3), &true.into())
+        );
     }
 
     #[test]

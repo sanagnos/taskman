@@ -719,7 +719,7 @@ impl App {
             pending
                 .unwrap_or_else(|| worktree::folder_path(worktree::BESIDE, &proj.repo, &tv.t.key))
         };
-        let place = if tv.creating && proj.sandboxed {
+        let place = if tv.creating && self.sandboxed(&tv.t) {
             format!("making its sandboxed clone {}", untrusted::path(&folder()))
         } else if tv.creating {
             format!(

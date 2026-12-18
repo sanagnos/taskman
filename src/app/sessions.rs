@@ -323,6 +323,22 @@ impl App {
             }
         }
         let hold = hold.taskman();
+        // An agent chosen sandboxed (its project's default, from before agents could choose)
+        // doesn't start: agents work in the main checkout, never sandboxed yet.
+        if sandboxed && self.tickets[i].t.agent.is_some() {
+            drop(hold);
+            let why = format!(
+                "{} is sandboxed, and {}; {} S restarts it normally",
+                untrusted::line(self.tickets[i].t.display()),
+                super::tickets::AGENT_NOT_SANDBOXED,
+                crate::keys::prefix()
+            );
+            let tv = &mut self.tickets[i];
+            tv.end = Some(End::StartFailed(why.clone()));
+            tv.status.state = AgentState::Exited;
+            self.error(why);
+            return;
+        }
         // A sandboxed ticket's starts once its preflight passes, never in its clone, nor its
         // project's checkout, without the sandbox: it runs on a worker, with the claim held, and
         // its reply starts it (`preflown`).
