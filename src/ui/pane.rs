@@ -50,9 +50,14 @@ pub(super) fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Magenta),
         ));
     }
-    // Its branch wasn't brought in at its last fetch, or didn't follow; the toast said why.
-    if let Some((none, _)) = &tv.fetch_note {
-        let badge = if *none { " not fetched" } else { " branch kept" };
+    // Its branch wasn't brought in at its last fetch, or didn't follow, or the session was off
+    // it; the toast said why.
+    if let Some((fetch, _)) = &tv.fetch_note {
+        let badge = match fetch {
+            crate::app::Fetch::NotFetched => " not fetched",
+            crate::app::Fetch::Kept => " branch kept",
+            crate::app::Fetch::OffBranch => " off its branch",
+        };
         spans.push(Span::styled(badge, Style::new().fg(Color::Yellow)));
     }
     // Claude titles its window with the session's --name; the label already shows that.
