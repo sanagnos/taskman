@@ -308,6 +308,7 @@ impl App {
         }
         // Its hold for a clone's commits stays: the main checkout may be on that branch too.
         let p = tv.t.pending_worktree.take();
+        let left = p.as_ref().and_then(|p| p.left.clone());
         tv.t.review |= p.is_some_and(|p| p.review);
         // One being made again in place of a worktree that's gone was in its own folder.
         tv.t.cwd = tv.t.repo.clone();
@@ -316,7 +317,10 @@ impl App {
         // The user's own ask for its session, which starts there now.
         self.ask_for(self.sel);
         self.save();
-        self.toast(msg);
+        match left {
+            Some(left) => self.warn(format!("{msg}; {left}")),
+            None => self.toast(msg),
+        }
     }
 
     /// `add_agent_as`, normal whatever its project's default (`taskman add`, a fork): agents run

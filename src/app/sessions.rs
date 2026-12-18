@@ -207,6 +207,9 @@ impl App {
         // committed would run unsandboxed (`Ticket::review`). Its pane says so, and Enter starts.
         if self.tickets[i].t.review {
             let tv = &mut self.tickets[i];
+            // Drawn ahead of the hold's reason, which the user must see to clear it: a start
+            // that's refused here never reached the lock.
+            tv.lock_error = None;
             tv.woken = false;
             tv.drop_gh_answer();
             tv.status.state = AgentState::Exited;

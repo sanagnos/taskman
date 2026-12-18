@@ -641,6 +641,9 @@ impl App {
         let record = &mut self.clones[r];
         record.stage = Stage::Ready;
         let (path, branch) = (record.path.clone(), record.branch.clone());
+        // Where its last clone's commits are, when that clone's final fetch left them off the
+        // branch.
+        let left = owner.and_then(|i| self.tickets[i].t.pending_worktree.as_ref()?.left.clone());
         if let Some(i) = owner {
             let t = &mut self.tickets[i].t;
             (t.cwd, t.branch) = (path.clone(), Some(branch.clone()));
@@ -661,7 +664,7 @@ impl App {
         }
         if let Some(i) = owner {
             let key = self.qualified(&self.tickets[i].t);
-            let note = note.map(|n| format!("; {n}")).unwrap_or_default();
+            let note = note.into_iter().chain(left).map(|n| format!("; {n}")).collect::<String>();
             let msg = format!(
                 "{key} works in its sandboxed clone {} on {branch}{note}",
                 store::tilde(&path)
