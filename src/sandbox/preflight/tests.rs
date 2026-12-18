@@ -53,6 +53,7 @@ pub(crate) fn machine_look() -> MachineLook {
         exe: Some("/usr/bin/taskman".into()),
         probe: Ok(true),
         jail: None,
+        restricted: false,
         layout: None,
         drives: Ok(Vec::new()),
         settings: Vec::new(),
@@ -481,6 +482,12 @@ fn each_machine_step_refuses_in_order() {
             .into(),
     );
     refused(&s, &l, "sysctl kernel.unprivileged_userns_clone=1");
+    // Where Ubuntu's AppArmor is why, the guide's profile, never its machine-wide switch.
+    l.restricted = true;
+    let why = judge_machine(&s, &l).unwrap_err();
+    assert!(why.contains("give bubblewrap a profile") && why.contains("guide"), "{why}");
+    assert!(!why.contains("sysctl") && !why.contains("apparmor_restrict"), "{why}");
+    l.restricted = false;
     l.jail = Some(
         "bubblewrap ran a command without isolating it: shares taskman's net namespace".into(),
     );

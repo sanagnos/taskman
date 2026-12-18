@@ -104,6 +104,9 @@ pub struct MachineLook {
     /// Why taskman's jail doesn't run here with the programs found, if so (`jail::missing`):
     /// the cage takes the same bubblewrap, options and seccomp filter.
     pub jail: Option<String>,
+    /// Whether Ubuntu's AppArmor keeps unprivileged programs from making user namespaces here
+    /// (`userns_restricted`), which decides what a jail that doesn't run tells the user to do.
+    pub restricted: bool,
     /// Why the project's repository refuses, if it does: its layout, and the drives its objects
     /// and taskman's state are on (`layout::refusal`).
     pub layout: Option<String>,
@@ -435,6 +438,7 @@ pub fn look_machine(s: &Snapshot) -> MachineLook {
         exe,
         probe,
         jail,
+        restricted: userns_restricted(),
         layout,
         drives: super::drives(),
         settings: files,
@@ -622,9 +626,9 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
     look.kind.clone()?;
     cli(s.cli, look.version.as_deref())?;
     let writable = Writable(&look.writable);
-    let programs = look.programs.clone().map_err(|why| jail_refusal(&why))?;
+    let programs = look.programs.clone().map_err(|why| jail_refusal(&why, look.restricted))?;
     if let Some(why) = &look.jail {
-        return Err(jail_refusal(why));
+        return Err(jail_refusal(why, look.restricted));
     }
     if let Some(why) = &look.layout {
         return Err(why.clone());
@@ -810,14 +814,26 @@ fn unheld(p: &Path) -> String {
     )
 }
 
+/// Whether Ubuntu's AppArmor keeps unprivileged programs from making user namespaces here: its
+/// switch (`kernel.apparmor_restrict_unprivileged_userns`) is on.
+fn userns_restricted() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|t| t.trim() == "1")
+}
+
 /// Why a start is refused when taskman's jail doesn't run here (`jail::missing`), with what to do:
-/// a newer bubblewrap, user namespaces let on, or Sandbox off.
-fn jail_refusal(why: &str) -> String {
-    let what = if why.contains("namespace") && !why.contains("shares taskman's") {
-        "; let users make namespaces (sysctl kernel.unprivileged_userns_clone=1, or on Ubuntu \
-         kernel.apparmor_restrict_unprivileged_userns=0)"
-    } else {
-        ""
+/// a newer bubblewrap, user namespaces let on, or Sandbox off. Where Ubuntu's AppArmor keeps them
+/// from users (`restricted`), never its machine-wide switch: the guide's profile for bubblewrap.
+fn jail_refusal(why: &str, restricted: bool) -> String {
+    let what = match why.contains("namespace") && !why.contains("shares taskman's") {
+        false => "",
+        true if restricted => {
+            "; Ubuntu's AppArmor keeps programs from making namespaces: give bubblewrap a profile \
+             that lets it, as taskman's guide shows (Sandboxed sessions, When a start is refused)"
+        }
+        true => {
+            "; let users make namespaces (on Debian, sysctl kernel.unprivileged_userns_clone=1)"
+        }
     };
     format!(
         "sandboxed sessions run in taskman's jail, which doesn't run here: {why}{what}; or turn \
