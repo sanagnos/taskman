@@ -15,6 +15,7 @@ pub(crate) fn snapshot() -> Snapshot {
         others: Vec::new(),
         projects: Vec::new(),
         record: Some(r),
+        held: None,
         readable: Vec::new(),
         hosts: Vec::new(),
         links: Vec::new(),
@@ -91,7 +92,14 @@ fn each_folder_step_refuses_what_it_cant_tell_or_isnt_so() {
     refused(&s, &folder_look(), "Folder is Inside");
     let mut s = snapshot();
     s.clone_id = None;
-    refused(&s, &folder_look(), "close it and add it again");
+    refused(&s, &folder_look(), "added before Sandbox was on");
+    // Its record gone, or held as one taskman can't use: never said to be from before.
+    let mut s = snapshot();
+    s.record = None;
+    refused(&s, &folder_look(), "its clone's record is gone from tickets.json");
+    s.held = Some("its clone's record in tickets.json can't be used (no path)".into());
+    let why = judge_folder(&s, &folder_look()).unwrap_err();
+    assert!(why.contains("can't be used (no path)") && !why.contains("before"), "{why}");
     let mut s = snapshot();
     s.clone_id = Some("ffffffffffffffff".into());
     refused(&s, &folder_look(), "isn't its own");

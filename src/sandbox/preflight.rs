@@ -43,6 +43,9 @@ pub struct Snapshot {
     /// The record the ticket points to, by id, and the record with that id, if any.
     pub clone_id: Option<String>,
     pub record: Option<Record>,
+    /// Why the record it points to can't be used, when it's one taskman holds as it is
+    /// (`App::held_why`).
+    pub held: Option<String>,
     /// Every record's folder, as written and resolved: no session reads another's clone.
     pub clones: Vec<PathBuf>,
     /// Every project's checkout and every other ticket's worktree, whatever its project, made
@@ -273,9 +276,27 @@ fn git_dir(repo: &Path) -> Result<(), String> {
 }
 
 /// Why a ticket with no clone doesn't start: added before Sandbox was turned on, it never got
-/// one, and none is made for an open ticket. Added again, it gets one from its branch.
+/// one, and none is made for an open ticket. Added again, it gets one from its branch, where its
+/// worktree was: so only once that's gone, which a close keeps while it holds work nothing else
+/// does (`worktree::removal_check`).
 pub const NO_CLONE: &str = "it has no clone, as it was added before Sandbox was on: turn Sandbox \
-                            off for this project to work on it, or close it and add it again";
+                            off for this project to work on it, or close it and add it again \
+                            once its worktree is gone (a close keeps one with unpushed commits, \
+                            or uncommitted or ignored files: push its branch and move those out \
+                            first)";
+
+/// The record of the clone `s`'s ticket points to: Err with why when it has none, or its record
+/// is gone or can't be used.
+fn record_of(s: &Snapshot) -> Result<&Record, String> {
+    match (&s.clone_id, &s.record, &s.held) {
+        (None, _, _) => Err(NO_CLONE.into()),
+        (Some(_), Some(record), _) => Ok(record),
+        (Some(_), None, Some(why)) => Err(why.clone()),
+        (Some(_), None, None) => {
+            Err("its clone's record is gone from tickets.json: close it and add it again".into())
+        }
+    }
+}
 
 /// Steps 1 and 2: the repository, and the folder the session starts in.
 pub fn judge_folder(s: &Snapshot, look: &FolderLook) -> Result<(), String> {
@@ -285,9 +306,8 @@ pub fn judge_folder(s: &Snapshot, look: &FolderLook) -> Result<(), String> {
                     doesn't read: set Folder to Beside the repo in the project's settings"
             .into());
     }
-    let (Some(id), Some(record)) = (&s.clone_id, &s.record) else {
-        return Err(NO_CLONE.into());
-    };
+    let id = s.clone_id.as_ref().ok_or(NO_CLONE)?;
+    let record = record_of(s)?;
     let shown = crate::untrusted::path(&record.path);
     if record.id != *id || record.owner.repo != s.repo {
         return Err("its clone's record isn't its own; close the ticket and add it again".into());
@@ -620,7 +640,7 @@ const HOMES: [&str; 2] = ["HOME", "CLAUDE_CONFIG_DIR"];
 /// the policy. There's no step 3 now: the cage has a `/tmp` of its own, so taskman makes the
 /// session no temporary folder.
 pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String> {
-    let record = s.record.as_ref().ok_or(NO_CLONE)?;
+    let record = record_of(s)?;
     // 4. The machine: the CLI, the programs, the environment, git's pins and the drives.
     let claude = look.claude.clone()?;
     look.kind.clone()?;

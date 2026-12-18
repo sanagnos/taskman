@@ -971,7 +971,9 @@ const HEAD_MOST: usize = 256;
 pub(super) fn head(host: &Host, record: &Record, until: Instant) -> Option<On> {
     let git_dir = clone_git_dir(record).ok()?;
     let left = until.saturating_duration_since(Instant::now());
-    let o = jail::git_in_clone(host, &git_dir, &["symbolic-ref", "-q", "HEAD"], left).ok()?;
+    // Capped, as ls-remote is: past a name `on` takes, it's stopped, and can't be told.
+    let args = ["symbolic-ref", "-q", "HEAD"];
+    let o = jail::git_in_clone(host, &git_dir, &args, left, Some(HEAD_MOST + 16)).ok()?;
     on(o.status.code()?, &o.stdout)
 }
 
@@ -1004,7 +1006,7 @@ fn random() -> Result<String, String> {
 
 /// How many bytes the clone's objects take, as git counts them in the jail (`count`).
 fn objects_in_clone(host: &Host, git_dir: &GitDir, limit: Duration) -> Result<u64, String> {
-    let o = jail::git_in_clone(host, git_dir, &["count-objects", "-v"], limit)
+    let o = jail::git_in_clone(host, git_dir, &["count-objects", "-v"], limit, None)
         .map_err(|e| failed("count-objects", &e))?;
     match o.status.success().then(|| count(&o.stdout)).flatten() {
         Some(n) => Ok(n),

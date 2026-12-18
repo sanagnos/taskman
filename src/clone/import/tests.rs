@@ -357,15 +357,20 @@ fn an_import_reads_where_the_clones_head_is() {
     let p = outcome(run(&host, &r, 3, Why::Turn, FETCH_LIMIT));
     assert_eq!((p.state, p.on), (State::Fetched, Some(On::Detached)));
     assert!(p.why.contains("HEAD is detached"), "{}", p.why);
+    // A name past what's read stops the read: where HEAD is can't be told.
+    let long = "x/".repeat(200) + "x";
+    git(&host, &r.path, &["switch", "-q", "-c", &long]);
+    let p = outcome(run(&host, &r, 4, Why::Turn, FETCH_LIMIT));
+    assert_eq!((p.state, p.on, p.why.as_str()), (State::Fetched, None, ""));
     // Renamed away: a turn's import fetches nothing; the close's ends.
     git(&host, &r.path, &["switch", "-q", &r.branch]);
     git(&host, &r.path, &["branch", "-m", "renamed"]);
-    let p = outcome(run(&host, &r, 4, Why::Turn, FETCH_LIMIT));
+    let p = outcome(run(&host, &r, 5, Why::Turn, FETCH_LIMIT));
     assert_eq!((p.state, p.on), (State::None, Some(On::Branch("renamed".into()))));
     assert!(p.why.contains("no branch") && p.why.contains("it's on renamed"), "{}", p.why);
     let closing = Record { stage: Stage::Closing, ..r.clone() };
     save(&host, std::slice::from_ref(&closing));
-    let p = outcome(run(&host, &closing, 5, Why::Closing, FETCH_LIMIT));
+    let p = outcome(run(&host, &closing, 6, Why::Closing, FETCH_LIMIT));
     assert_eq!((p.state, p.commit), (State::Kept, None));
     assert!(p.why.contains("stays in the clone"), "{}", p.why);
 }

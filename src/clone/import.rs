@@ -59,7 +59,9 @@ pub fn want(state: &Path, id: &str, g: u64) -> Result<(), String> {
 pub enum State {
     /// Brought in, and the branch followed (or was there).
     Fetched,
-    /// Brought in, at the record's `import` ref, and the branch didn't follow: `why`.
+    /// Brought in, at the record's `import` ref, and the branch didn't follow: `why`. Or, at the
+    /// close only, nothing brought, with no `commit`: the branch is gone from the clone, which no
+    /// later try would change, so the close ends kept, saying why (`settled`).
     Kept,
     /// Nothing came across, or not all the way: `why`.
     None,

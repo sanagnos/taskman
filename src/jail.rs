@@ -614,10 +614,14 @@ impl Jailed {
         crate::proc::run(&mut self.cmd, limit).map_err(spawn_error)
     }
 
-    /// Runs it within `limit`, with what it writes bounded (`proc::run_bounded`): for a program
-    /// whose output the session chooses.
-    pub fn run_bounded(mut self, limit: Duration) -> std::io::Result<std::process::Output> {
-        crate::proc::run_bounded(&mut self.cmd, limit, None).map_err(spawn_error)
+    /// Runs it within `limit`, with what it writes bounded (`proc::run_bounded`), stopped past
+    /// `cap` bytes on stdout if given: for a program whose output the session chooses.
+    pub fn run_bounded(
+        mut self,
+        limit: Duration,
+        cap: Option<usize>,
+    ) -> std::io::Result<std::process::Output> {
+        crate::proc::run_bounded(&mut self.cmd, limit, cap).map_err(spawn_error)
     }
 }
 
@@ -1245,8 +1249,8 @@ pub(crate) fn open_at(dir: Option<&OwnedFd>, name: &OsStr, flags: i32) -> std::i
 }
 
 /// `git args` on the clone `git_dir`, in a jail that shows only it, read-only, at `GIT_DIR`, within
-/// `limit`: for what taskman reads of the clone's git folder (its refs, its HEAD), so a link the
-/// session put there leads nowhere. The clone's own configuration applies, less what runs a
+/// `limit`, its output past `cap` bytes stopping it (`proc::run_bounded`): for what taskman reads
+/// of the clone's git folder (its refs, its HEAD), so a link the session put there leads nowhere. The clone's own configuration applies, less what runs a
 /// program (`PINS`); in the jail it reads only what the session could, and writes nothing. The
 /// output is the session's text. Err when the jail doesn't run (`missing`).
 pub fn git_in_clone(
@@ -1254,6 +1258,7 @@ pub fn git_in_clone(
     git_dir: &GitDir,
     args: &[&str],
     limit: Duration,
+    cap: Option<usize>,
 ) -> std::io::Result<std::process::Output> {
     let until = Instant::now() + limit;
     if let Some(why) = missing_within(host, limit) {
@@ -1262,7 +1267,7 @@ pub fn git_in_clone(
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir").arg(GIT_DIR).args(args);
     let jailed = wrap(host, &cmd, &[(git_dir, GIT_DIR)]).map_err(std::io::Error::other)?;
-    jailed.run_bounded(until.saturating_duration_since(Instant::now()))
+    jailed.run_bounded(until.saturating_duration_since(Instant::now()), cap)
 }
 
 /// For a test that needs the jail, on Linux, where a sandboxed session needs one: this machine's
@@ -1677,6 +1682,7 @@ mod tests {
             &git_dir,
             &["for-each-ref", "--format=%(refname)"],
             Duration::from_secs(10),
+            None,
         )
         .unwrap();
         let refs = String::from_utf8_lossy(&o.stdout).to_string();
@@ -1698,7 +1704,8 @@ mod tests {
             std::fs::write(clone.join(format!(".git/refs/heads/eng-{n:05}")), "broken\n").unwrap();
         }
         let git_dir = GitDir::open(&clone).unwrap();
-        let o = git_in_clone(&host, &git_dir, &["for-each-ref"], Duration::from_secs(60)).unwrap();
+        let o = git_in_clone(&host, &git_dir, &["for-each-ref"], Duration::from_secs(60), None)
+            .unwrap();
         assert!(o.status.success(), "{o:?}");
         assert_eq!(o.stderr.len(), crate::proc::STDERR_KEPT);
         assert!(String::from_utf8_lossy(&o.stderr).starts_with("warning: ignoring broken ref"));
@@ -1717,9 +1724,14 @@ mod tests {
         let git_dir = GitDir::open(&clone).unwrap();
         std::fs::rename(clone.join(".git"), root.join("moved.git")).unwrap();
         std::os::unix::fs::symlink(secret.join(".git"), clone.join(".git")).unwrap();
-        let o =
-            git_in_clone(&host, &git_dir, &["log", "-1", "--format=%s"], Duration::from_secs(10))
-                .unwrap();
+        let o = git_in_clone(
+            &host,
+            &git_dir,
+            &["log", "-1", "--format=%s"],
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "the clone's");
     }
@@ -1740,9 +1752,14 @@ mod tests {
         ]);
         assert!(crate::proc::run(&mut cmd, Duration::from_secs(10)).unwrap().status.success());
         let git_dir = GitDir::open(&clone).unwrap();
-        let o =
-            git_in_clone(&host, &git_dir, &["config", "core.fsmonitor"], Duration::from_secs(10))
-                .unwrap();
+        let o = git_in_clone(
+            &host,
+            &git_dir,
+            &["config", "core.fsmonitor"],
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "false");
     }
 

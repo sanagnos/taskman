@@ -166,6 +166,7 @@ impl App {
             cwd: t.cwd.clone(),
             clone_id: t.clone_id.clone(),
             record: record.cloned(),
+            held: self.held_why(t),
             clones,
             others,
             projects: (self.projects.iter())

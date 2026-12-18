@@ -487,14 +487,16 @@ fn wont_start(agents: usize, tickets: &[&str]) -> Option<String> {
     }
     if !tickets.is_empty() {
         let n = tickets.len();
-        let (them, it) = if n == 1 { ("it", "its") } else { ("them", "their") };
+        let (them, it, are) =
+            if n == 1 { ("it", "its", "worktree is") } else { ("them", "their", "worktrees are") };
         let mut named = tickets[..n.min(NAMED)].join(", ");
         if n > NAMED {
             named.push_str(&format!(" and {} more", n - NAMED));
         }
         said.push(format!(
-            "{n} ticket{} added before ({}) won't start, as {it} sessions need a clone: close \
-             and add {them} again, or turn Sandbox off to work on {them}",
+            "{n} ticket{} added before ({}) won't start, as {it} sessions need a clone: turn \
+             Sandbox off to work on {them}, or close and add {them} again once {it} {are} \
+             gone (pushed and cleared first, as a close keeps one with work in it)",
             plural(n),
             untrusted::line(&named)
         ));
@@ -1243,7 +1245,10 @@ impl App {
         if turned_on {
             let ours = || self.tickets.iter().filter(|tv| tv.t.repo == repo);
             let agents = ours().filter(|tv| tv.t.agent.is_some()).count();
-            let without = ours().filter(|tv| tv.t.agent.is_none() && tv.t.clone_id.is_none());
+            // A ticket whose worktree is still to be made gets a clone instead, on Enter.
+            let without = ours().filter(|tv| {
+                tv.t.agent.is_none() && tv.t.clone_id.is_none() && tv.t.pending_worktree.is_none()
+            });
             let tickets: Vec<&str> = without.map(|tv| tv.t.display()).collect();
             if let Some(said) = wont_start(agents, &tickets) {
                 self.toast_at(Level::Warn, format!("Saved {} · {said}", untrusted::line(&name)));
@@ -1613,14 +1618,16 @@ mod tests {
         assert_eq!(
             wont_start(0, &["ENG-5"]).as_deref(),
             Some(
-                "1 ticket added before (ENG-5) won't start, as its sessions need a clone: close \
-                 and add it again, or turn Sandbox off to work on it"
+                "1 ticket added before (ENG-5) won't start, as its sessions need a clone: turn \
+                 Sandbox off to work on it, or close and add it again once its worktree is gone \
+                 (pushed and cleared first, as a close keeps one with work in it)"
             )
         );
         let said = wont_start(2, &["ENG-1", "ENG-2", "ENG-3", "ENG-4", "ENG-5"]).unwrap();
         assert!(said.starts_with("2 agents in this project won't start while Sandbox is on · "));
         assert!(said.contains("5 tickets added before (ENG-1, ENG-2, ENG-3 and 2 more)"), "{said}");
-        assert!(said.ends_with("close and add them again, or turn Sandbox off to work on them"));
+        assert!(said.contains("turn Sandbox off to work on them, or close and add them again"));
+        assert!(said.ends_with("as a close keeps one with work in it)"), "{said}");
     }
 
     /// Off Linux, Sandbox can't be turned on: Settings says why.

@@ -2,6 +2,7 @@
 //! record in each stage, what's done with each record at start, and what's refused meanwhile.
 
 use super::*;
+use crate::app::Fetch;
 use crate::app::clones::{Change, Reply};
 use crate::clone::{Found, Record, Seen, Stage};
 use crate::session::End;
@@ -1374,7 +1375,7 @@ fn a_note_of_an_import_shows_once_and_clears() {
     app.poll_status();
     let said = "ENG-52's branch wasn't fetched: taskman's jail doesn't run (bwrap)";
     assert_eq!(toast(&app), Some(said));
-    assert_eq!(app.tickets[i].fetch_note.as_ref().map(|n| n.0), Some(true));
+    assert_eq!(app.tickets[i].fetch_note.as_ref().map(|n| n.0), Some(Fetch::NotFetched));
     // Unchanged, it isn't said again; nor when the next import publishes the same.
     app.toast = None;
     app.poll_status();
@@ -1391,7 +1392,7 @@ fn a_note_of_an_import_shows_once_and_clears() {
     published(&id, 4, State::Fetched, left);
     app.poll_status();
     assert_eq!(toast(&app), Some(&*format!("ENG-52: {left}")));
-    assert_eq!(app.tickets[i].fetch_note.as_ref().map(|n| n.0), Some(false));
+    assert_eq!(app.tickets[i].fetch_note.as_ref().map(|n| n.0), Some(Fetch::OffBranch));
     published(&id, 5, State::Fetched, "");
     app.poll_status();
     assert_eq!(app.tickets[i].fetch_note, None);
@@ -1820,7 +1821,7 @@ fn an_import_that_fails_is_tried_again() {
     imported(&mut app);
     assert_eq!(app.imports[&id].wanted, 7);
     assert_eq!(app.imports[&id].retry.as_ref().map(|r| r.g), Some(7));
-    let note = app.tickets[i].fetch_note.clone().unwrap_or_default().1;
+    let note = app.tickets[i].fetch_note.clone().map(|n| n.1).unwrap_or_default();
     assert!(note.contains("couldn't lock") && note.ends_with("it's tried again"), "{note}");
     assert!(toast(&app).is_some_and(|t| t.contains("it's tried again")), "{:?}", toast(&app));
     assert_eq!(import::published(&store::state_dir(), &id), None);
@@ -1858,7 +1859,7 @@ fn an_outcome_that_may_not_last_is_published_by_its_next_try() {
     app.imports.get_mut(&id).unwrap().stamps = None;
     app.poll_status();
     assert_eq!(app.imports[&id].published, 0, "counted a result that may not last");
-    let note = app.tickets[i].fetch_note.clone().unwrap_or_default().1;
+    let note = app.tickets[i].fetch_note.clone().map(|n| n.1).unwrap_or_default();
     assert!(note.contains("couldn't be synced"), "{note}");
     app.imports.get_mut(&id).unwrap().retry.as_mut().unwrap().next = std::time::Instant::now();
     app.poll_status();
@@ -2007,6 +2008,38 @@ fn a_close_whose_branch_is_gone_ends_kept() {
     let gone = format!("has no branch {} any more: it's on renamed", r.branch);
     assert!(said.contains(&gone) && said.contains("stays in the clone"), "{said}");
     assert!(!said.contains("still closing"), "{said}");
+    // Its last work is only in the clone, which deleting the project says.
+    let forgotten = app.forgotten_clones(&r.owner.repo);
+    assert!(forgotten.iter().any(|f| f.contains("last work wasn't fetched")), "{forgotten:?}");
+}
+
+/// A close that found its branch gone, whose Kept can't be saved, stays Closing, and says so
+/// without claiming its work was fetched: deleting the project counts it as not fetched.
+#[test]
+fn a_close_whose_branch_is_gone_and_cant_be_saved_says_nothing_was_fetched() {
+    use crate::clone::import::{Published, Ran, State, VERSION};
+    if skipped_as_root() {
+        return;
+    }
+    let (mut app, i) = sandboxed_eng_52();
+    let id = app.tickets[i].t.clone_id.clone().unwrap();
+    let r = app.clones.iter().position(|r| r.id == id).unwrap();
+    app.clones[r].stage = Stage::Closing;
+    app.imports.entry(id.clone()).or_default().close.get_or_insert_default().g = 1;
+    let state = store::state_dir();
+    std::fs::create_dir_all(&state).unwrap();
+    app.save();
+    let why = "its clone has no branch eng-52 any more, so nothing more was fetched".to_string();
+    let p = Published { v: VERSION, g: 1, at: 0, state: State::Kept, why, commit: None, on: None };
+    let closed = shut(&state);
+    app.on_clone(Reply::Imported { record: id.clone(), g: 1, ran: Ran::Published(p) });
+    drop(closed);
+    assert_eq!(app.clones[r].stage, Stage::Closing);
+    let why = app.close_why(&id).unwrap_or_default().to_string();
+    assert!(why.starts_with("its branch is gone from its clone, but couldn't save"), "{why}");
+    assert!(!why.contains("work was fetched"), "{why}");
+    let forgotten = app.forgotten_clones(&app.clones[r].owner.repo.clone());
+    assert!(forgotten.iter().any(|f| f.contains("last work wasn't fetched")), "{forgotten:?}");
 }
 
 /// An import under way as the ticket closes publishes its own generation, fetched, and the close
