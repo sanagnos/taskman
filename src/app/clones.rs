@@ -1071,6 +1071,20 @@ impl App {
             clone::import::State::Kept => crate::untrusted::line(&p.why),
             _ => format!("its work is on {}", crate::untrusted::line(&record.branch)),
         };
+        // A ticket waiting on this close for its new folder, on a branch that hasn't these commits.
+        if p.state == clone::import::State::Kept {
+            let owner = &record.owner;
+            let left = format!(
+                "its last clone's commits aren't on {}: {brought}; that clone is kept at {path}",
+                crate::untrusted::line(&record.branch)
+            );
+            let waiting = self.tickets.iter_mut().filter(|tv| tv.t.agent.is_none());
+            for tv in waiting.filter(|tv| tv.t.is(&owner.repo, &owner.key)) {
+                if let Some(w) = &mut tv.t.pending_worktree {
+                    w.left = Some(left.clone());
+                }
+            }
+        }
         // Said once it's closed off, or couldn't be (`recovered`).
         self.imports(id).kept_said = Some(format!("{key}'s clone is kept at {path}: {brought}"));
         self.recover_step(r, Step::Seal(At::Path));

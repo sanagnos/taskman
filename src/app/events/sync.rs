@@ -233,6 +233,27 @@ fn a_created_worktree_becomes_the_tickets_and_taskmans_only_if_git_made_it() {
     assert!(!t.created_worktree && t.pending_worktree.is_none());
 }
 
+/// A worktree made after its ticket's clone closed without its branch taking the last commits
+/// says where they are, and holds the session for the user to look first.
+#[test]
+fn a_worktree_says_where_its_last_clones_commits_were_left() {
+    let mut app = acme_app();
+    let n = creating(&mut app, "ENG-90");
+    let i = index(&app, "ENG-90");
+    let pending = app.tickets[i].t.pending_worktree.as_mut().unwrap();
+    pending.review = true;
+    pending.left = Some(
+        "its last clone's commits aren't on eng-90-export: its commits are at \
+         refs/taskman/0123/import; that clone is kept at /c/ENG-90"
+            .into(),
+    );
+    app.tx.send(created(&app, n, "ENG-90", true)).unwrap();
+    app.drain_messages();
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("refs/taskman/0123/import") && said.contains("/c/ENG-90"), "{said}");
+    assert!(app.tickets[i].t.review);
+}
+
 /// Project web (`web_project`) with ENG-5's worktree made by hand, on the branch taskman would
 /// give it. Returns the project and the worktree.
 fn hand_made_worktree(app: &mut App) -> (usize, std::path::PathBuf) {

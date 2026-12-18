@@ -368,7 +368,7 @@ impl App {
         t.sandboxed = true;
         // A clone holds nothing its sandboxed session committed that would run outside it.
         t.review = false;
-        self.tickets[i].review_shown = false;
+        self.tickets[i].review_shown.set(false);
         let said = match branch {
             Some(b) => {
                 format!("restarts sandboxed, in a clone of its own on {}", untrusted::line(&b))

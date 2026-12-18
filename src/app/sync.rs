@@ -430,11 +430,16 @@ impl App {
                             // ticket must leave.
                             tv.t.created_worktree = c.made;
                             let pending = tv.t.pending_worktree.take().unwrap_or_default();
+                            // The kept clone's last commits that its branch didn't take: where.
+                            let (level, msg) = match &pending.left {
+                                Some(left) => (Level::Warn, format!("{msg}; {left}")),
+                                None => (level, msg),
+                            };
                             let ours = c.branch_made || pending.adopt;
                             tv.t.made_branch = ours.then(|| tv.t.branch.clone()).flatten();
                             // A new hold, which the pane has yet to say.
                             if pending.review && !tv.t.review {
-                                tv.review_shown = false;
+                                tv.review_shown.set(false);
                             }
                             tv.t.review |= pending.review;
                             (level, msg)
@@ -720,6 +725,13 @@ impl App {
     /// Creates the ticket's pending worktree in the background; its session waits for it. The
     /// tracker fetch for the branch name fills the tracker panel too.
     pub(super) fn create_worktree(&mut self, p: usize, i: usize) {
+        // Its last clone's final fetch first, which brings that clone's work to the branch the new
+        // folder is made on (`prefix S`, or the ticket closed sandboxed and added again): a new
+        // clone, or a worktree, never starts from the branch before it.
+        #[cfg(target_os = "linux")]
+        if self.clone_closing(&self.tickets[i].t) {
+            return;
+        }
         if self.sandboxed(&self.tickets[i].t) {
             #[cfg(target_os = "linux")]
             return self.create_clone(p, i);
@@ -732,12 +744,6 @@ impl App {
                 ));
                 return;
             }
-        }
-        // Its clone's last fetch first, which brings the clone's work to the branch the worktree
-        // is made on (`prefix S`, or the ticket closed sandboxed and added again).
-        #[cfg(target_os = "linux")]
-        if self.clone_closing(&self.tickets[i].t) {
-            return;
         }
         let access = self.access(&self.tickets[i].t);
         let later = match access {

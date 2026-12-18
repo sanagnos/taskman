@@ -330,6 +330,10 @@ pub struct PendingWorktree {
     /// taskman's then as with `adopt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_ref: Option<String>,
+    /// The ticket's last clone's final fetch didn't move `branch` (the user moved it, say): where
+    /// its commits are, said when the folder is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }

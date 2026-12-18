@@ -206,11 +206,7 @@ impl App {
         // Nor, out of a sandboxed clone, before the user has asked: what the sandboxed session
         // committed would run unsandboxed (`Ticket::review`). Its pane says so, and Enter starts.
         if self.tickets[i].t.review {
-            // Said only when its pane is in view: started in the background, or zoomed out on
-            // the tiles, which don't show it, the user hasn't seen why.
-            let shown = self.in_view() == Some(i);
             let tv = &mut self.tickets[i];
-            tv.review_shown |= shown;
             tv.woken = false;
             tv.drop_gh_answer();
             tv.status.state = AgentState::Exited;
@@ -514,14 +510,11 @@ impl App {
     /// usage limit is what lets it start.
     pub(super) fn restart_session(&mut self, i: usize) {
         self.ask_for(i);
-        // Its pane shows why it waits now, whenever that start was refused.
-        let showing = self.in_view() == Some(i);
         if let Some(tv) = self.tickets.get_mut(i) {
-            tv.review_shown |= showing && matches!(tv.end, Some(End::StartFailed(_)));
             tv.stop_session();
             tv.status.state = AgentState::NotStarted;
-            // The user's own ask, once its pane has said what it holds for.
-            if std::mem::take(&mut tv.review_shown) && std::mem::take(&mut tv.t.review) {
+            // The user's own ask, once a frame has shown them what it holds for (`review_shown`).
+            if tv.review_shown.take() && std::mem::take(&mut tv.t.review) {
                 self.save();
             }
         }

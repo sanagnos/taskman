@@ -358,9 +358,10 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             let (doing, then) = if tv.switching {
                 (format!("Removing {name}'s worktree…"), "Its clone is made next".to_string())
             } else if fetching {
+                let next = if app.sandboxed(&tv.t) { "new clone" } else { "worktree" };
                 (
-                    format!("Fetching {name}'s work from its clone…"),
-                    "Its worktree is made next".into(),
+                    format!("Fetching {name}'s work from its last clone…"),
+                    format!("Its {next} is made next"),
                 )
             } else {
                 (format!("Creating a worktree for {name}…"), "Once git is done".into())
@@ -438,6 +439,10 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             let (cli, name) = (tv.t.cli.label(), tv.t.display());
             let text = match &tv.end {
                 Some(End::StartFailed(e)) => {
+                    // The hold's reason on screen, not under a dialog: its Enter may clear it.
+                    if tv.t.review && matches!(app.mode, Mode::Normal) {
+                        tv.review_shown.set(true);
+                    }
                     let mut text = vec![
                         Line::from(""),
                         Line::from(format!("The {cli} session for {name} didn't start.").bold()),
