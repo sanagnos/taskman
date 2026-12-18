@@ -14,11 +14,11 @@ use std::path::PathBuf;
 /// pages), scheduling, plan mode and the question dialog, which would wait on the user (a
 /// question is refused, not asked); LSP, whose servers run the project's code outside the
 /// sandbox; WebFetch, which fetches from the CLI's own process, not through the sandbox's proxy;
-/// and the tools sessions message each other with (ListAgents, SendMessage), as the cage keeps
-/// the session's registry and socket its own, so no other session is there to reach. Both names
-/// of the subagent tool, as the CLI has used each. MCP tools aren't built in: they stay behind
-/// permission.
-pub const TOOLS: [&str; 20] = [
+/// and ListAgents, as the cage keeps the session's registry and socket its own, so no other
+/// session is there to list (SendMessage stays, for its own subagents, and reaches no other
+/// session). Both names of the subagent tool, as the CLI has used each. MCP tools aren't built in:
+/// they stay behind permission.
+pub const TOOLS: [&str; 21] = [
     "Read",
     "Edit",
     "Write",
@@ -39,6 +39,7 @@ pub const TOOLS: [&str; 20] = [
     "ReadMcpResourceTool",
     "ReadMcpResourceDirTool",
     "McpTaskCheck",
+    "SendMessage",
 ];
 
 /// Keeps Claude Code from gathering `git status` for the session's context: its own process runs
