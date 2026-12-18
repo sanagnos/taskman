@@ -527,6 +527,7 @@ pub(crate) mod tests {
             clone_id: None,
             prompt_snapshot_off: false,
             sandboxed: false,
+            made_branch: false,
             extra: Default::default(),
         }
     }

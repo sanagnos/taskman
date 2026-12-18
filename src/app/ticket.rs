@@ -525,10 +525,10 @@ impl TicketView {
         worktree: Option<(PathBuf, String)>,
     ) -> bool {
         let mut changed = false;
-        // A clone ticket keeps its folder and its branch, its record's, whatever's found, so its
-        // session's work never runs outside the sandbox: neither a PR's branch nor a worktree is
-        // taken.
-        let own = self.t.clone_id.is_some();
+        // A sandboxed ticket keeps its folder and its branch, its record's, whatever's found, so
+        // its session's work never runs outside the sandbox: neither a PR's branch nor a worktree
+        // is taken.
+        let own = self.t.sandboxed || self.t.clone_id.is_some();
         let worktree = worktree.filter(|_| !own);
         let res = res.map(|found| {
             self.feed_pr(&found);

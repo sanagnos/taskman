@@ -435,18 +435,21 @@ impl App {
         let cli = Cli::from_label(&form.value("CLI"));
         let agent = form.value("Type") == "Agent";
         let Some(f) = form.field_mut("Sandbox") else { return };
-        f.hidden = !possible;
         if !possible {
-            f.value = SANDBOX_OFF.into();
+            (f.hidden, f.value) = (true, SANDBOX_OFF.into());
             return;
         }
         if reset || f.value.is_empty() {
             f.value = if proj.sandboxed { SANDBOX_ON } else { SANDBOX_OFF }.into();
         }
+        // Agents run normally until they can have clones of their own: not offered, and kept
+        // for when Type is Ticket again.
+        f.hidden = agent;
+        if f.hidden {
+            return;
+        }
         f.hint = if f.value != SANDBOX_ON {
-            "runs as your Claude settings allow".into()
-        } else if agent {
-            format!("{} · Off to add it", super::tickets::AGENT_NOT_SANDBOXED)
+            format!("runs as your {} settings allow", cli.label())
         } else if cli != Cli::Claude {
             format!("{} sessions don't run sandboxed: choose Claude, or Off", cli.label())
         } else {

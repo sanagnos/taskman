@@ -207,6 +207,7 @@ fn created(app: &App, n: u64, key: &str, made: bool) -> Msg {
         note: None,
         stacked: false,
         made,
+        branch_made: false,
     };
     Msg::Worktree(n, (app.projects[0].repo.clone(), key.into()), Ok(c), None)
 }

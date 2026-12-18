@@ -935,7 +935,7 @@ fn fork_source<'a>(input: &str, p: usize, saved: &'a Saved) -> Result<&'a Ticket
         }
     };
     // Its CLI's transcripts are in its clone's own config folder, and the TUI refuses it anyway.
-    if source.clone_id.is_some() {
+    if source.sandboxed || source.clone_id.is_some() {
         return Err(format!(
             "{} is sandboxed, and a sandboxed session isn't forked: its fork would run outside the \
              sandbox",

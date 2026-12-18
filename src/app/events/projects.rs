@@ -848,15 +848,18 @@ fn a_sandboxed_project_takes_exact_hosts_and_folders_outside_its_checkout() {
     assert_eq!(acme.sandbox_readable, ["~/notes", "/opt/docs"]);
 }
 
-/// A sandboxed project takes no agent, and nothing stacks on a sandboxed ticket.
+/// A project sandboxed by default takes its agents normal, and nothing stacks on a sandboxed
+/// ticket.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_sandboxed_project_takes_no_agent_and_no_stack() {
+fn a_sandboxed_project_takes_normal_agents_and_no_stack() {
     let mut app = acme_app();
     assert!(!app.base_candidates(0, None).is_empty());
     crate::app::test_support::sandbox_all(&mut app, 0);
-    let why = app.add_agent(0, "helper", crate::store::Cli::Claude, None, false).err();
-    assert!(why.unwrap_or_default().contains("agents don't run sandboxed"));
+    let added = app.add_agent(0, "helper", crate::store::Cli::Claude, None, false);
+    assert!(added.is_ok(), "{:?}", added.err());
+    let agent = app.tickets.iter().find(|tv| tv.t.agent.as_deref() == Some("helper")).unwrap();
+    assert!(!app.sandboxed(&agent.t));
     assert!(app.base_candidates(0, None).is_empty());
     let why = app.base_named(0, "ENG-52").unwrap_err();
     assert!(why.contains("nothing stacks on it"), "{why}");

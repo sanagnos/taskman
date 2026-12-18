@@ -154,6 +154,47 @@ fn a_ticket_leaves_its_worktree_for_a_clone_on_its_branch() {
     assert!(saved().tickets[0].sandboxed);
 }
 
+/// Commits that aren't on the ticket's branch (a detached HEAD, another branch) would go with
+/// the worktree: they hold it, and say so. A branch taskman didn't make isn't taken over.
+#[cfg(target_os = "linux")]
+#[test]
+fn commits_off_the_branch_hold_the_worktree() {
+    let mut app = offline(Saved::default());
+    lay_out(&mut app, 120, 40);
+    let (p, repo) = web_project(&mut app);
+    let added = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, true);
+    assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
+    settle(&mut app);
+    let i = app.sel;
+    let folder = app.tickets[i].t.cwd.clone();
+    assert!(app.tickets[i].t.made_branch);
+    sh(&folder, "git checkout -q --detach && git commit -q --allow-empty -m lost");
+    let ask = |app: &mut App| {
+        prefix(app, KeyCode::Char('S'));
+        assert!(matches!(app.mode, Mode::ConfirmSwitch(_)), "{:?}", toast(app));
+        settle_until(app, |app| matches!(&app.mode, Mode::ConfirmSwitch(a) if a.check.is_some()));
+    };
+    ask(&mut app);
+    let Mode::ConfirmSwitch(a) = &app.mode else { unreachable!() };
+    let held = a.held().unwrap_or_default();
+    assert!(held.contains("its checkout on no branch"), "{held}");
+    app.on_key(key(KeyCode::Enter));
+    assert!(!app.sandboxed(&app.tickets[i].t) && folder.exists());
+    // Back on its branch, it goes; as the user's branch, kept as it is.
+    let branch = app.tickets[i].t.branch.clone().unwrap();
+    sh(&folder, &format!("git checkout -q {branch}"));
+    app.tickets[i].t.made_branch = false;
+    ask(&mut app);
+    let Mode::ConfirmSwitch(a) = &app.mode else { unreachable!() };
+    assert!(a.held().is_none(), "{:?}", a.held());
+    assert!(a.says.iter().any(|s| s.contains("taskman didn't make")), "{:?}", a.says);
+    app.on_key(key(KeyCode::Enter));
+    settle_until(&mut app, |app| !app.tickets[i].switching);
+    let t = &app.tickets[i].t;
+    assert!(t.sandboxed && t.cwd == repo, "{:?}", toast(&app));
+    assert!(!t.pending_worktree.clone().unwrap().adopt);
+}
+
 /// A ticket whose clone wasn't made (refused, say) restarts normally on the branch it carried
 /// over, not a new one.
 #[test]
@@ -177,5 +218,53 @@ fn a_ticket_whose_clone_wasnt_made_goes_back_to_its_branch() {
     assert!(!t.sandboxed, "{:?}", toast(&app));
     let pending = t.pending_worktree.clone().unwrap();
     assert_eq!(pending.branch.as_deref(), Some("eng-70-work"));
-    assert!(!pending.adopt && pending.error.is_none());
+    // Still taskman's: it was carried over as such.
+    assert!(pending.adopt && pending.error.is_none());
+}
+
+/// A ticket whose worktree wasn't made yet restarts sandboxed on the branch it was to have,
+/// not a new one; not while its clone is still on its last fetch, which that worktree waits for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_ticket_waiting_for_its_worktree_goes_sandboxed_on_its_branch() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let i = index(&app, "ENG-70");
+    let t = &mut app.tickets[i].t;
+    (t.cwd, t.created_worktree) = (t.repo.clone(), false);
+    t.pending_worktree = Some(store::PendingWorktree {
+        branch: Some("eng-70-work".into()),
+        adopt: true,
+        ..Default::default()
+    });
+    press_switch(&mut app, "ENG-70");
+    let Mode::ConfirmSwitch(ask) = &app.mode else { panic!("not asked: {:?}", toast(&app)) };
+    assert!(ask.says[0].contains("a clone of its own on eng-70-work"), "{:?}", ask.says);
+    app.on_key(key(KeyCode::Enter));
+    let t = &app.tickets[i].t;
+    assert!(t.sandboxed, "{:?}", toast(&app));
+    let pending = t.pending_worktree.clone().unwrap();
+    assert_eq!(pending.branch.as_deref(), Some("eng-70-work"));
+    assert!(pending.adopt);
+}
+
+/// A dialog takes only its own worktree check's answer, not one an earlier dialog asked for.
+#[test]
+fn a_switch_dialog_takes_only_its_own_check() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    app.mode = Mode::ConfirmSwitch(Box::new(crate::app::switch::SwitchAsk {
+        id: ("/src/acme".into(), "ENG-70".into()),
+        n: 2,
+        sandboxed: true,
+        check: None,
+        worktree: true,
+        says: Vec::new(),
+    }));
+    app.switch_checked(1, Err("an earlier check".into()));
+    let Mode::ConfirmSwitch(ask) = &app.mode else { unreachable!() };
+    assert!(ask.check.is_none());
+    app.switch_checked(2, Err("its own".into()));
+    let Mode::ConfirmSwitch(ask) = &app.mode else { unreachable!() };
+    assert!(ask.check.is_some());
 }

@@ -266,6 +266,11 @@ pub struct Ticket {
     /// takes its project's setting as it was then (`load`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sandboxed: bool,
+    /// taskman made its branch for it: new, for its worktree, or one a clone of its had taken
+    /// over. A clone `prefix S` makes on it takes it over too (`PendingWorktree::adopt`); any other
+    /// branch is the user's, which a clone's imports never move.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub made_branch: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -305,10 +310,18 @@ pub struct PendingWorktree {
     pub folder: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// For a sandboxed clone on `branch`, which taskman made for the ticket's worktree before
-    /// a restart made it sandboxed: the clone's record takes the branch over (`Record::adopted`).
+    /// `branch` is taskman's for the ticket (`Ticket::made_branch`): a clone made on it takes it
+    /// over (`Record::adopted`), and a worktree made on it keeps that.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopt: bool,
+    /// Its worktree gets a sandboxed clone's commits (`prefix S`): its first unsandboxed start
+    /// waits for Enter, so the user can look at them first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review: bool,
+    /// The `set` ref of the clone it comes from: there, that clone made `branch`, which is
+    /// taskman's then as with `adopt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_ref: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }

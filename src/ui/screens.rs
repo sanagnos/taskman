@@ -785,10 +785,12 @@ fn switch_dialog_held_by_an_untracked_file() {
         head: "0123456".into(),
         ignored: Vec::new(),
         unpushed: false,
-        keeps_branch: true,
+        on: Some("eng-52-login".into()),
+        keeps_branch: Some("eng-52-login".into()),
     };
     app.mode = Mode::ConfirmSwitch(Box::new(crate::app::switch::SwitchAsk {
         id: ("/src/acme".into(), "ENG-52".into()),
+        n: 1,
         sandboxed: true,
         check: Some(Ok(check)),
         worktree: true,
@@ -913,7 +915,8 @@ fn close_dialog_offering_to_remove_the_worktree() {
         head: "0123456".into(),
         ignored: Vec::new(),
         unpushed: false,
-        keeps_branch: false,
+        on: None,
+        keeps_branch: None,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
@@ -930,7 +933,8 @@ fn close_dialog_offering_to_delete_ignored_files() {
         head: "0123456".into(),
         ignored: [".env", "data.db", "notes/", "uploads/"].map(String::from).to_vec(),
         unpushed: false,
-        keeps_branch: false,
+        on: None,
+        keeps_branch: None,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
@@ -983,7 +987,8 @@ fn close_dialog_keeping_the_worktree() {
         head: "0123456".into(),
         ignored: vec![".env".into()],
         unpushed: false,
-        keeps_branch: false,
+        on: None,
+        keeps_branch: None,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
@@ -1202,8 +1207,8 @@ fn add_form_editing_a_role() {
     let mut app = acme_app();
     app.on_key(crate::app::test_support::ctrl('a'));
     app.on_key(key(KeyCode::Char('n')));
-    // Past CLI and Sandbox to Role.
-    for _ in 0..3 {
+    // Past CLI to Role.
+    for _ in 0..2 {
         app.on_key(key(KeyCode::Down));
     }
     let role = "Review every pull request on the acme web app for missing tests and unclear names, \

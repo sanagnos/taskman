@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 /// `prefix S`'s dialog: ticket `id` restarted `sandboxed` or not, once its worktree is checked.
 pub struct SwitchAsk {
     pub id: Id,
+    /// Its worktree check's id: a later dialog's isn't answered by an earlier check.
+    pub n: u64,
     pub sandboxed: bool,
     /// For one going sandboxed from a worktree: what removing it, its branch kept, would lose.
     /// None while the check runs; never asked for otherwise (`worktree` false).
@@ -41,7 +43,7 @@ impl SwitchAsk {
 fn lost(c: &worktree::RemoveCheck) -> Option<String> {
     let mut what = c.problems.clone();
     if !c.ignored.is_empty() {
-        what.push(format!("ignored files ({})", c.ignored.join(", ")));
+        what.push(format!("ignored files ({})", worktree::some_of(&c.ignored)));
     }
     (!what.is_empty()).then(|| {
         format!(
@@ -77,27 +79,34 @@ impl App {
         let tv = &self.tickets[i];
         let id = (tv.t.repo.clone(), tv.t.key.clone());
         let worktree = sandboxed && tv.t.cwd != tv.t.repo;
-        if worktree {
-            let (repo, path, tx, id) =
-                (tv.t.repo.clone(), tv.t.cwd.clone(), self.tx.clone(), id.clone());
-            std::thread::spawn(store::job(move || {
-                let check = worktree::removal_check(&repo, &path, None).and_then(|c| {
-                    c.map(worktree::RemoveCheck::keeping_branch).ok_or_else(|| {
-                        format!("git doesn't list {} as a worktree", untrusted::path(&path))
-                    })
-                });
-                let _ = tx.send(super::sync::Msg::SwitchCheck(id, Box::new(check)));
-            }));
+        self.checks += 1;
+        let n = self.checks;
+        // `switch_refused` saw it has one.
+        if worktree && let Some(ours) = tv.t.branch.clone() {
+            let what = format!("checking {}'s worktree", tv.t.display());
+            let (repo, path) = (tv.t.repo.clone(), tv.t.cwd.clone());
+            self.reporter().spawn(
+                what,
+                move || {
+                    let check = worktree::removal_check(&repo, &path, None).and_then(|c| {
+                        c.map(|c| c.keeping_branch(&ours)).ok_or_else(|| {
+                            format!("git doesn't list {} as a worktree", untrusted::path(&path))
+                        })
+                    });
+                    super::sync::Msg::SwitchCheck(n, Box::new(check))
+                },
+                move |e| super::sync::Msg::SwitchCheck(n, Box::new(Err(e))),
+            );
         }
         let says = self.switch_says(i, sandboxed);
-        self.mode =
-            Mode::ConfirmSwitch(Box::new(SwitchAsk { id, sandboxed, check: None, worktree, says }));
+        let ask = SwitchAsk { id, n, sandboxed, check: None, worktree, says };
+        self.mode = Mode::ConfirmSwitch(Box::new(ask));
     }
 
-    /// Ticket `id`'s worktree check came back: the dialog's, if it's still open for it.
-    pub(super) fn switch_checked(&mut self, id: &Id, check: Result<worktree::RemoveCheck, String>) {
+    /// Worktree check `n` came back: the dialog's, if it's still open for it.
+    pub(super) fn switch_checked(&mut self, n: u64, check: Result<worktree::RemoveCheck, String>) {
         if let Mode::ConfirmSwitch(ask) = &mut self.mode
-            && ask.id == *id
+            && ask.n == n
         {
             ask.check = Some(check);
         }
@@ -128,6 +137,13 @@ impl App {
         }
         if !sandboxed {
             return Ok(());
+        }
+        // Its worktree waits for that fetch, on the branch a clone would be made on.
+        #[cfg(target_os = "linux")]
+        if self.clone_closing(&tv.t) {
+            return Err(format!(
+                "{name}'s clone is still on its last fetch: try again once its worktree is made"
+            ));
         }
         if tv.t.agent.is_some() {
             return Err(format!("{name}: {AGENT_NOT_SANDBOXED}"));
@@ -170,20 +186,35 @@ impl App {
                      made on {b}.",
                     untrusted::path(&t.cwd)
                 ));
-                says.push(if t.created_worktree {
+                if !t.created_worktree {
+                    says.push(
+                        "taskman didn't make that worktree; it's removed all the same, once \
+                         nothing in it would be lost."
+                            .into(),
+                    );
+                }
+                says.push(if t.made_branch {
                     format!("The session's commits come back to {b}, as a sandboxed ticket's do.")
                 } else {
                     format!(
-                        "{b} was there before taskman made the worktree, so the session's commits \
-                         don't move it: they're fetched to a ref of their own, which taskman names."
+                        "taskman didn't make {b}, so the session's commits don't move it: they're \
+                         fetched to a ref of their own, which taskman names."
                     )
                 });
             }
-            (true, _) => says.push(
-                "It moves to a clone of its own, on a branch of its own; the main checkout stays as \
-                 it is."
-                    .into(),
-            ),
+            (true, _) => {
+                let carried = t.pending_worktree.as_ref().and_then(|w| w.branch.as_deref());
+                says.push(match carried {
+                    Some(b) => format!(
+                        "It moves to a clone of its own on {}, the branch its worktree was to \
+                         have; the main checkout stays as it is.",
+                        untrusted::line(b)
+                    ),
+                    None => "It moves to a clone of its own, on a branch of its own; the main \
+                             checkout stays as it is."
+                        .into(),
+                });
+            }
             (false, _) => match ready {
                 Some(r) => {
                     let b = untrusted::line(&r.branch);
@@ -195,6 +226,11 @@ impl App {
                         "The clone is kept at {}, closed off, with anything not committed in it.",
                         untrusted::path(&r.path)
                     ));
+                    says.push(
+                        "Its session then waits for Enter: look at the clone's commits first, as \
+                         it would run them unsandboxed (CLAUDE.md, .claude settings, hooks)."
+                            .into(),
+                    );
                 }
                 None if t.agent.is_some() => {
                     says.push(format!("It starts in {}, not sandboxed.", store::tilde(&t.repo)));
@@ -203,10 +239,9 @@ impl App {
                     let carried = (record.map(|r| r.branch.as_str()))
                         .or(t.pending_worktree.as_ref().and_then(|w| w.branch.as_deref()));
                     says.push(match carried {
-                        Some(b) => format!(
-                            "It gets a worktree on {}, not sandboxed.",
-                            untrusted::line(b)
-                        ),
+                        Some(b) => {
+                            format!("It gets a worktree on {}, not sandboxed.", untrusted::line(b))
+                        }
                         None => "It gets a worktree, not sandboxed.".into(),
                     });
                 }
@@ -230,6 +265,14 @@ impl App {
         if let Some(why) = ask.held() {
             return self.warn(why);
         }
+        let t = &self.tickets[i].t;
+        if ask.sandboxed && (t.cwd != t.repo) != ask.worktree {
+            let name = untrusted::line(t.display());
+            return self.warn(format!(
+                "{name}'s folder changed meanwhile: {} S asks again",
+                keys::prefix()
+            ));
+        }
         match (ask.sandboxed, ask.check) {
             (true, Some(Ok(check))) => self.leave_worktree(i, check),
             (true, _) => {
@@ -247,33 +290,35 @@ impl App {
         let tv = &mut self.tickets[i];
         let name = untrusted::line(tv.t.display()).to_string();
         tv.stop_session();
+        let stays = |why: String| {
+            format!(
+                "{name} stays in its worktree, not sandboxed: {why}; Enter starts its session again"
+            )
+        };
         let hold = match tv.take_hold() {
             Some(hold) => hold,
             None => match resume::take(&resume::owner_file(&tv.t.repo, &tv.t.key)) {
                 Ok(Ok(hold)) => hold,
-                Ok(Err(_)) => {
-                    return self.warn(format!(
-                        "{name} is running in another terminal: quit it there first"
-                    ));
-                }
-                Err(e) => {
-                    return self
-                        .warn(format!("{name} stays as it was: {}", crate::close::unreserved(&e)));
-                }
+                Ok(Err(_)) => return self.warn(stays("it's running in another terminal".into())),
+                Err(e) => return self.warn(stays(crate::close::unreserved(&e))),
             },
         };
         tv.switching = true;
         let reaper = tv.take_reaper();
-        let (repo, id, tx) =
-            (tv.t.repo.clone(), (tv.t.repo.clone(), tv.t.key.clone()), self.tx.clone());
-        std::thread::spawn(store::job(move || {
-            if let Some(reaper) = reaper {
-                reaper.wait();
-            }
-            let res = worktree::remove(&repo, &check, None, &hold);
-            drop(hold);
-            let _ = tx.send(super::sync::Msg::Switched(id, res));
-        }));
+        let (repo, id) = (tv.t.repo.clone(), (tv.t.repo.clone(), tv.t.key.clone()));
+        let failed = id.clone();
+        self.reporter().spawn(
+            format!("removing {name}'s worktree"),
+            move || {
+                if let Some(reaper) = reaper {
+                    reaper.wait();
+                }
+                let res = worktree::remove(&repo, &check, None, &hold);
+                drop(hold);
+                super::sync::Msg::Switched(id, res)
+            },
+            move |e| super::sync::Msg::Switched(failed, Err(e)),
+        );
         self.toast(format!("Removing {name}'s worktree, then making its clone…"));
     }
 
@@ -285,7 +330,10 @@ impl App {
             Ok(_) => self.make_sandboxed(i),
             Err(e) => {
                 let name = untrusted::line(self.tickets[i].t.display()).to_string();
-                self.warn(format!("{name} stays in its worktree, not sandboxed: {e}"));
+                self.warn(format!(
+                    "{name} stays in its worktree, not sandboxed: {e}; Enter starts its session \
+                     again"
+                ));
             }
         }
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -297,8 +345,14 @@ impl App {
     fn make_sandboxed(&mut self, i: usize) {
         let before = self.tickets[i].t.clone();
         let t = &self.tickets[i].t;
-        let branch = (t.cwd != t.repo).then(|| t.branch.clone()).flatten();
-        let adopt = branch.is_some() && t.created_worktree;
+        // Its worktree's branch, or the one its pending worktree is to be made on.
+        let pending = t.pending_worktree.as_ref();
+        let (branch, adopt) = if t.cwd != t.repo {
+            (t.branch.clone(), t.made_branch)
+        } else {
+            (pending.and_then(|w| w.branch.clone()), pending.is_some_and(|w| w.adopt))
+        };
+        let adopt = adopt && branch.is_some();
         let base = worktree::folder_path(worktree::BESIDE, &t.repo, &t.key);
         let folder = free_folder(base, &self.clone_paths());
         let t = &mut self.tickets[i].t;
@@ -336,6 +390,10 @@ impl App {
         // it, or its record's.
         let branch = (record.as_ref().map(|r| r.branch.clone()))
             .or_else(|| t.pending_worktree.as_ref().and_then(|w| w.branch.clone()));
+        // Its record's, or what was carried over to a clone that wasn't made.
+        let carried = t.pending_worktree.as_ref().is_some_and(|w| w.adopt);
+        let adopted = record.as_ref().map_or(carried, |r| r.adopted);
+        let set_ref = record.as_ref().map(|r| r.reference("set"));
         let ready = record.filter(|r| r.stage == crate::clone::Stage::Ready);
         let folder = self.project_of(t).map(|p| {
             let base =
@@ -345,6 +403,9 @@ impl App {
         let pending = t.agent.is_none().then(|| PendingWorktree {
             branch: branch.clone(),
             folder,
+            adopt: adopted,
+            set_ref,
+            review: ready.is_some(),
             ..Default::default()
         });
         #[cfg(target_os = "linux")]
@@ -355,8 +416,8 @@ impl App {
         t.pending_worktree = pending;
         let said = match (&ready, &branch) {
             (Some(r), Some(b)) => format!(
-                "restarts normally, in a worktree on {} once its clone's work is fetched; the clone \
-                 is kept at {}, closed off",
+                "restarts normally, in a worktree on {} once its clone's work is fetched; the \
+                 clone is kept at {}, closed off",
                 untrusted::line(b),
                 untrusted::path(&r.path)
             ),
@@ -387,7 +448,7 @@ impl App {
             if let Some(clones) = clones {
                 self.clones = clones;
             }
-            return self.error(format!("{name} stays as it was: couldn't save the change: {e}"));
+            return self.error(format!("{name} wasn't restarted: couldn't save the change: {e}"));
         }
         self.tickets[i].end = None;
         // The user's own ask for its session, at its CLI's usage limit too.

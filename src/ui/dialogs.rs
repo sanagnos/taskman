@@ -2018,7 +2018,8 @@ fn draw_help(f: &mut Frame, app: &mut App) {
                 ("R", "restart the session"),
                 (
                     "S",
-                    "restart sandboxed, or normally: a fresh conversation in a new folder, branch carried over",
+                    "restart sandboxed, or normally: a fresh conversation in a new folder, \
+                     branch carried over",
                 ),
                 ("t", "to a terminal: continue the session in another"),
                 ("f", "fork into a new agent, conversation and all"),

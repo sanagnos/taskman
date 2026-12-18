@@ -28,6 +28,12 @@ fn web_app() -> App {
     app
 }
 
+/// Whether the Add form's field `label` is hidden.
+fn hidden(app: &App, label: &str) -> bool {
+    let Mode::Form(f) = &app.mode else { panic!("no form open") };
+    f.field(label).is_some_and(|f| f.hidden)
+}
+
 /// The Add form's error.
 fn add_error(app: &App) -> Option<&str> {
     let Mode::Form(f) = &app.mode else { panic!("no form open") };
@@ -761,13 +767,19 @@ fn the_add_forms_sandbox_starts_as_its_projects_default() {
     let mut app = acme_app();
     app.projects[0].sandboxed = true;
     app.open_ticket_form(Some(0));
+    // It opens on an agent, which isn't offered it.
+    assert!(hidden(&app, "Sandbox"));
+    pick(&mut app, "Type", "Ticket");
     assert_eq!(field(&app, "Sandbox"), "On");
     pick(&mut app, "Project", "notes");
     assert_eq!(field(&app, "Sandbox"), "Off");
     pick(&mut app, "Project", "acme");
+    pick(&mut app, "Type", "Ticket");
     assert_eq!(field(&app, "Sandbox"), "On");
     // Changed by hand, it stays as long as the project does.
     pick(&mut app, "Sandbox", "Off");
+    pick(&mut app, "Type", "Agent");
+    assert!(hidden(&app, "Sandbox"));
     pick(&mut app, "Type", "Ticket");
     assert_eq!(field(&app, "Sandbox"), "Off");
     app.mode = Mode::Normal;
@@ -779,20 +791,17 @@ fn the_add_forms_sandbox_starts_as_its_projects_default() {
 }
 
 /// In a project sandboxed by default, an agent is added normal, as an orchestrator beside its
-/// sandboxed tickets is, and starts; one asked for sandboxed is refused for now, and a Codex
-/// ticket asked for sandboxed too.
+/// sandboxed tickets is, from the form and from `taskman add`; a Codex ticket asked for
+/// sandboxed is refused.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_normal_agent_is_added_beside_sandboxed_tickets() {
     let mut app = acme_app();
     app.projects[0].sandboxed = true;
     app.open_ticket_form(Some(0));
+    assert!(hidden(&app, "Sandbox"));
     focus(&mut app, "Name");
     type_text(&mut app, "orchestrator");
-    app.on_key(key(KeyCode::Enter));
-    let why = add_error(&app).unwrap_or_default();
-    assert!(why.contains("agents don't run sandboxed yet"), "{why}");
-    pick(&mut app, "Sandbox", "Off");
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::Normal), "{:?}", add_error(&app));
     let i = app.tickets.iter().position(|tv| tv.t.agent.as_deref() == Some("orchestrator"));
@@ -801,6 +810,11 @@ fn a_normal_agent_is_added_beside_sandboxed_tickets() {
     let s = saved();
     let t = s.tickets.iter().find(|t| t.agent.as_deref() == Some("orchestrator")).unwrap();
     assert!(!t.sandboxed && t.cwd == t.repo);
+    // As `taskman add` adds one.
+    let added = app.add_agent(0, "reviewer", store::Cli::Claude, None, false);
+    assert!(added.is_ok(), "{:?}", added.err());
+    let i = app.tickets.iter().position(|tv| tv.t.agent.as_deref() == Some("reviewer")).unwrap();
+    assert!(!app.sandboxed(&app.tickets[i].t));
     // A Codex ticket, sandboxed.
     open_ticket_form_on_ticket(&mut app, 0);
     type_text(&mut app, "99");

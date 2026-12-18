@@ -245,6 +245,7 @@ impl App {
             clone_id: None,
             prompt_snapshot_off: false,
             sandboxed,
+            made_branch: false,
             extra: Default::default(),
         });
         if create {
@@ -313,7 +314,9 @@ impl App {
         self.toast(msg);
     }
 
-    /// `add_agent_as`, sandboxed as its project's default says (`taskman add`).
+    /// `add_agent_as`, normal whatever its project's default (`taskman add`, a fork): agents run
+    /// in the main checkout until they can have clones of their own, so one that coordinates
+    /// sandboxed tickets keeps working beside them.
     pub(super) fn add_agent(
         &mut self,
         p: usize,
@@ -322,8 +325,7 @@ impl App {
         role: Option<String>,
         focus: bool,
     ) -> Result<Added, String> {
-        let sandboxed = self.projects[p].sandboxed;
-        self.add_agent_as(p, name, cli, role, focus, sandboxed)
+        self.add_agent_as(p, name, cli, role, focus, false)
     }
 
     /// Adds a project agent: a session in the repo's main checkout, with no ticket. `focus` as
@@ -406,6 +408,7 @@ impl App {
             clone_id: None,
             prompt_snapshot_off: prompt_snapshot_off.unwrap_or(false),
             sandboxed,
+            made_branch: false,
             extra: Default::default(),
         };
         self.prefs.codex_explained |= !cli.is_default();
@@ -449,7 +452,7 @@ impl App {
                     .into(),
             );
         }
-        None
+        self.sandbox_refusal(p).err()
     }
 
     /// The worktree git finished for ticket `key` after the ticket closed. No session ran in it, so
@@ -865,6 +868,7 @@ mod tests {
             note: None,
             stacked: false,
             made,
+            branch_made: false,
         };
         let kept = "ENG-52 closed while its worktree was being created. Kept /src/acme-ENG-52";
         let repo = || PathBuf::from("/src/acme");

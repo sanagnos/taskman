@@ -7,7 +7,7 @@ use super::{App, Id, Level, Mode};
 use crate::session::Wake;
 use crate::store::{self, Base, Ticket};
 use crate::tracker::{Access, FetchError, Issue, Text};
-use crate::{add, github, keys, selection, worktree};
+use crate::{add, github, keys, selection, untrusted, worktree};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -118,7 +118,7 @@ pub(super) enum Msg {
     Worktree(u64, Id, Result<worktree::Created, String>, Option<Base>),
     Removed(Result<String, String>),
     /// `prefix S`'s check of a ticket's worktree, for its dialog.
-    SwitchCheck(Id, Box<Result<worktree::RemoveCheck, String>>),
+    SwitchCheck(u64, Box<Result<worktree::RemoveCheck, String>>),
     /// `prefix S` removed a ticket's worktree, or didn't, to make its clone.
     Switched(Id, Result<String, String>),
     /// A `taskman close` request's PR lookups finished: it can close (`close_next`).
@@ -429,7 +429,19 @@ impl App {
                             // taskman had started it there: someone else's, which closing the
                             // ticket must leave.
                             tv.t.created_worktree = c.made;
-                            tv.t.pending_worktree = None;
+                            let pending = tv.t.pending_worktree.take().unwrap_or_default();
+                            tv.t.made_branch = c.branch_made || pending.adopt;
+                            // A sandboxed clone's commits, which an unsandboxed session would
+                            // run (its CLAUDE.md, settings and hooks): the user looks first.
+                            if pending.review {
+                                tv.status.state = super::AgentState::Exited;
+                                tv.end = Some(crate::session::End::StartFailed(format!(
+                                    "its worktree has what its sandboxed session committed, \
+                                     which it would now run unsandboxed (CLAUDE.md, .claude \
+                                     settings, hooks): look at {} first",
+                                    untrusted::line(tv.t.branch.as_deref().unwrap_or_default())
+                                )));
+                            }
                             (level, msg)
                         }
                         // The session waits rather than editing the shared checkout; see
@@ -454,7 +466,7 @@ impl App {
                         Err(e) => (Level::Warn, format!("Kept the worktree: {e}")),
                     });
                 }
-                Msg::SwitchCheck(id, check) => self.switch_checked(&id, *check),
+                Msg::SwitchCheck(n, check) => self.switch_checked(n, *check),
                 Msg::Switched(id, res) => self.left_worktree(&id, res),
                 Msg::Close(id, req) => self.closing.push_back((id, req)),
                 Msg::Closed(text) => toasts.push((Level::Info, text)),
@@ -596,7 +608,7 @@ impl App {
                 let shown = keeps_details(i == self.sel, tv.pr.loud)
                     .then(|| tv.pr.data.clone().flatten())
                     .flatten();
-                let own_branch = tv.t.clone_id.is_some();
+                let own_branch = tv.t.sandboxed || tv.t.clone_id.is_some();
                 wanted.push(github::Wanted {
                     key: tv.t.key.clone(),
                     branch,
@@ -754,6 +766,7 @@ impl App {
         let folder = (pending.folder.clone())
             .unwrap_or_else(|| worktree::folder_path(prefs.folder_format(), &repo, &key));
         let fixed_branch = pending.branch.clone();
+        let set_ref = pending.set_ref.clone().filter(|_| !pending.adopt);
         let base = pending.base.clone();
         let ours = pending.making.as_ref().is_some_and(|f| worktree::same_path(f, &folder));
         pending.making = Some(folder.clone());
@@ -798,7 +811,11 @@ impl App {
                     worktree::branch_name(&format, provider, &key, &title, &tracker_branch)
                 });
                 let base = base.as_ref().map(|b| b.branch.as_str());
-                worktree::create(&repo, &folder, &branch, base, ours)
+                let made = worktree::create(&repo, &folder, &branch, base, ours);
+                made.map(|mut c| {
+                    c.branch_made |= set_ref.is_some_and(|r| worktree::has_ref(&repo, &r));
+                    c
+                })
             });
             // A panic before the fetch replied would leave its spinner on.
             if let Err(e) = &res

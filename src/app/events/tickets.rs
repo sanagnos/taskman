@@ -241,7 +241,8 @@ fn the_close_dialog_keeps_its_place_when_the_check_answers() {
         head: "0123456".into(),
         ignored: ignored.iter().map(|s| s.to_string()).collect(),
         unpushed: false,
-        keeps_branch: false,
+        on: None,
+        keeps_branch: None,
     };
     let answers = [
         (Some(check(&[], &[])), None, "r close and remove"),
