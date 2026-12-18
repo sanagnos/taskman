@@ -1198,10 +1198,12 @@ impl App {
                 .map_err(|e| format!("Couldn't create {}: {e}", store::tilde(&board)))?;
         }
         let name = project.name.clone();
+        #[cfg(target_os = "linux")]
         let turned_on = existing.is_some_and(|p| project.sandboxed && !self.projects[p].sandboxed);
         if let Some(p) = existing {
             self.save_sandbox_first(p, &project)?;
         }
+        #[cfg(target_os = "linux")]
         let repo = project.repo.clone();
         match existing {
             Some(p) => self.update_project(p, project),

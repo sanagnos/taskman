@@ -167,7 +167,7 @@ fn commits_off_the_branch_hold_the_worktree() {
     settle(&mut app);
     let i = app.sel;
     let folder = app.tickets[i].t.cwd.clone();
-    assert!(app.tickets[i].t.made_branch);
+    assert!(app.tickets[i].t.branch_is_ours());
     sh(&folder, "git checkout -q --detach && git commit -q --allow-empty -m lost");
     let ask = |app: &mut App| {
         prefix(app, KeyCode::Char('S'));
@@ -183,7 +183,7 @@ fn commits_off_the_branch_hold_the_worktree() {
     // Back on its branch, it goes; as the user's branch, kept as it is.
     let branch = app.tickets[i].t.branch.clone().unwrap();
     sh(&folder, &format!("git checkout -q {branch}"));
-    app.tickets[i].t.made_branch = false;
+    app.tickets[i].t.made_branch = None;
     ask(&mut app);
     let Mode::ConfirmSwitch(a) = &app.mode else { unreachable!() };
     assert!(a.held().is_none(), "{:?}", a.held());
@@ -267,4 +267,45 @@ fn a_switch_dialog_takes_only_its_own_check() {
     app.switch_checked(2, Err("its own".into()));
     let Mode::ConfirmSwitch(ask) = &app.mode else { unreachable!() };
     assert!(ask.check.is_some());
+}
+
+/// A ticket restarted normally out of its clone doesn't start until the user asks: not when
+/// selected, nor after taskman restarts, as the hold is saved; Enter clears it.
+#[test]
+fn a_ticket_out_of_its_clone_waits_for_the_user_to_start_it() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let i = index(&app, "ENG-61");
+    app.tickets[i].t.review = true;
+    app.tickets[i].status.state = AgentState::NotStarted;
+    app.save();
+    assert!(saved().tickets.iter().any(|t| t.key == "ENG-61" && t.review));
+    app.select(i);
+    app.ensure_selected_session();
+    let tv = &app.tickets[i];
+    assert!(tv.session.is_none() && tv.status.state == AgentState::Exited);
+    let end = &tv.end;
+    let held = matches!(end, Some(crate::session::End::StartFailed(e)) if e.contains("look at"));
+    assert!(held, "{end:?}");
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("sandboxed session committed"), "{screen}");
+    app.restart_session(i);
+    assert!(!app.tickets[i].t.review);
+    assert!(saved().tickets.iter().any(|t| t.key == "ENG-61" && !t.review));
+}
+
+/// A branch taskman made stops being taken for its own once the ticket's branch is another,
+/// such as a pull request's checked out in its worktree.
+#[test]
+fn a_branch_is_taskmans_only_while_the_ticket_is_on_it() {
+    let app = acme_app();
+    let mut t = app.tickets[index(&app, "ENG-52")].t.clone();
+    t.branch = Some("eng-52-login".into());
+    t.made_branch = Some("eng-52-login".into());
+    assert!(t.branch_is_ours());
+    t.branch = Some("change/ENG-52".into());
+    assert!(!t.branch_is_ours());
+    t.made_branch = None;
+    t.branch = None;
+    assert!(!t.branch_is_ours());
 }

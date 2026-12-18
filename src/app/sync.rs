@@ -7,7 +7,7 @@ use super::{App, Id, Level, Mode};
 use crate::session::Wake;
 use crate::store::{self, Base, Ticket};
 use crate::tracker::{Access, FetchError, Issue, Text};
-use crate::{add, github, keys, selection, untrusted, worktree};
+use crate::{add, github, keys, selection, worktree};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -430,18 +430,9 @@ impl App {
                             // ticket must leave.
                             tv.t.created_worktree = c.made;
                             let pending = tv.t.pending_worktree.take().unwrap_or_default();
-                            tv.t.made_branch = c.branch_made || pending.adopt;
-                            // A sandboxed clone's commits, which an unsandboxed session would
-                            // run (its CLAUDE.md, settings and hooks): the user looks first.
-                            if pending.review {
-                                tv.status.state = super::AgentState::Exited;
-                                tv.end = Some(crate::session::End::StartFailed(format!(
-                                    "its worktree has what its sandboxed session committed, \
-                                     which it would now run unsandboxed (CLAUDE.md, .claude \
-                                     settings, hooks): look at {} first",
-                                    untrusted::line(tv.t.branch.as_deref().unwrap_or_default())
-                                )));
-                            }
+                            let ours = c.branch_made || pending.adopt;
+                            tv.t.made_branch = ours.then(|| tv.t.branch.clone()).flatten();
+                            tv.t.review |= pending.review;
                             (level, msg)
                         }
                         // The session waits rather than editing the shared checkout; see

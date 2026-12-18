@@ -152,8 +152,8 @@ pub fn brief(p: &Policy) -> String {
          session's own /tmp and its tool caches; the project's checkout and most of your home \
          folder are hidden, and hosts outside the sandbox's list are refused. What is refused \
          stays refused: nobody is asked, so don't try another way round, and say at the end what \
-         the work still needs. There is no question dialog or plan mode: put a question to the user in your \
-         reply. taskman's commands (taskman status and the rest) aren't available here. The \
+         the work still needs. There is no question dialog or plan mode: put a question to the \
+         user in your reply. taskman's commands (taskman status and the rest) aren't available here. The \
          repository's CLAUDE.md files and .claude folder aren't loaded for you: read CLAUDE.md, \
          and any it points to, before you start.",
         crate::untrusted::path(&p.folder)

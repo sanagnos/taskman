@@ -266,11 +266,18 @@ pub struct Ticket {
     /// takes its project's setting as it was then (`load`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sandboxed: bool,
-    /// taskman made its branch for it: new, for its worktree, or one a clone of its had taken
-    /// over. A clone `prefix S` makes on it takes it over too (`PendingWorktree::adopt`); any other
-    /// branch is the user's, which a clone's imports never move.
+    /// The branch taskman made for it: new, for its worktree, or one a clone of its had made or
+    /// taken over. A clone `prefix S` makes on it takes it over too (`Ticket::branch_is_ours`),
+    /// as long as it's still `branch`; any other branch is the user's, which a clone's imports
+    /// never move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_branch: Option<String>,
+    /// Restarted normally out of a sandboxed clone: its session doesn't start until the user asks
+    /// (`App::restart_session`), so they look at what the sandboxed session committed before an
+    /// unsandboxed CLI loads it. Saved, so a restart of taskman, an agent or a wake doesn't start
+    /// it either.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub made_branch: bool,
+    pub review: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -310,12 +317,12 @@ pub struct PendingWorktree {
     pub folder: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// `branch` is taskman's for the ticket (`Ticket::made_branch`): a clone made on it takes it
-    /// over (`Record::adopted`), and a worktree made on it keeps that.
+    /// `branch` is taskman's for the ticket (`Ticket::branch_is_ours`): a clone made on it takes
+    /// it over (`Record::adopted`), and a worktree made on it keeps that.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopt: bool,
-    /// Its worktree gets a sandboxed clone's commits (`prefix S`): its first unsandboxed start
-    /// waits for Enter, so the user can look at them first.
+    /// Its worktree gets a sandboxed clone's commits (`prefix S`): once it's made, the ticket
+    /// waits for the user to start it (`Ticket::review`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review: bool,
     /// The `set` ref of the clone it comes from: there, that clone made `branch`, which is
@@ -337,6 +344,11 @@ pub struct Base {
 }
 
 impl Ticket {
+    /// Whether its branch is the one taskman made for it (`made_branch`).
+    pub fn branch_is_ours(&self) -> bool {
+        self.made_branch.is_some() && self.made_branch == self.branch
+    }
+
     /// What the sidebar and headers call it: the agent's name or the ticket key.
     pub fn display(&self) -> &str {
         self.agent.as_deref().unwrap_or(&self.key)

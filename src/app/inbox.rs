@@ -175,7 +175,7 @@ impl App {
                 let branch = tv.t.branch.clone();
                 // Fetched in full, whatever the panel shows: the PR decides `--merged`.
                 let shown = None;
-                let own_branch = tv.t.clone_id.is_some();
+                let own_branch = tv.t.sandboxed || tv.t.clone_id.is_some();
                 wanted.push(github::Wanted {
                     key: tv.t.key.clone(),
                     branch,

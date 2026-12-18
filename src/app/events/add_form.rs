@@ -29,6 +29,7 @@ fn web_app() -> App {
 }
 
 /// Whether the Add form's field `label` is hidden.
+#[cfg(target_os = "linux")]
 fn hidden(app: &App, label: &str) -> bool {
     let Mode::Form(f) = &app.mode else { panic!("no form open") };
     f.field(label).is_some_and(|f| f.hidden)
@@ -748,6 +749,7 @@ fn a_sandboxed_projects_ticket_from_the_inbox_gets_a_clone_only() {
 // ---- Sandbox -------------------------------------------------------------------------------
 
 /// Cycles the open Add form's choice `label` to `value`.
+#[cfg(target_os = "linux")]
 fn pick(app: &mut App, label: &str, value: &str) {
     focus(app, label);
     for _ in 0..10 {
@@ -828,6 +830,7 @@ fn a_normal_agent_is_added_beside_sandboxed_tickets() {
 
 /// An agent sandboxed by an older state (its project's setting, before each session chose)
 /// doesn't start, and says how to restart it normally.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_sandboxed_agent_from_before_says_how_to_switch() {
     let mut app = acme_app();

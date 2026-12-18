@@ -83,7 +83,7 @@ impl App {
         let n = self.checks;
         // `switch_refused` saw it has one.
         if worktree && let Some(ours) = tv.t.branch.clone() {
-            let what = format!("checking {}'s worktree", tv.t.display());
+            let what = format!("checking {}'s worktree", untrusted::line(tv.t.display()));
             let (repo, path) = (tv.t.repo.clone(), tv.t.cwd.clone());
             self.reporter().spawn(
                 what,
@@ -193,7 +193,7 @@ impl App {
                             .into(),
                     );
                 }
-                says.push(if t.made_branch {
+                says.push(if t.branch_is_ours() {
                     format!("The session's commits come back to {b}, as a sandboxed ticket's do.")
                 } else {
                     format!(
@@ -266,7 +266,10 @@ impl App {
             return self.warn(why);
         }
         let t = &self.tickets[i].t;
-        if ask.sandboxed && (t.cwd != t.repo) != ask.worktree {
+        // Checked for a branch, which a lookup may have moved it off meanwhile.
+        let checked = ask.check.as_ref().and_then(|c| c.as_ref().ok()?.keeps_branch.as_deref());
+        let moved = ask.worktree && checked != t.branch.as_deref();
+        if ask.sandboxed && ((t.cwd != t.repo) != ask.worktree || moved) {
             let name = untrusted::line(t.display());
             return self.warn(format!(
                 "{name}'s folder changed meanwhile: {} S asks again",
@@ -348,7 +351,7 @@ impl App {
         // Its worktree's branch, or the one its pending worktree is to be made on.
         let pending = t.pending_worktree.as_ref();
         let (branch, adopt) = if t.cwd != t.repo {
-            (t.branch.clone(), t.made_branch)
+            (t.branch.clone(), t.branch_is_ours())
         } else {
             (pending.and_then(|w| w.branch.clone()), pending.is_some_and(|w| w.adopt))
         };

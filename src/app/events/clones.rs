@@ -2391,11 +2391,10 @@ fn a_ticket_switches_from_its_clone_to_a_worktree_and_back() {
     let t = &app.tickets[i].t;
     let beside = r.path.with_file_name(format!("{}-2", r.path.file_name().unwrap().display()));
     assert_eq!((&t.cwd, t.branch.as_deref()), (&beside, Some(&*r.branch)), "{:?}", toast(&app));
-    assert!(!app.sandboxed(t) && t.created_worktree && t.made_branch);
+    assert!(!app.sandboxed(t) && t.created_worktree && t.branch_is_ours());
     // Its first unsandboxed start waits for the user to look at what the sandbox committed.
-    let end = &app.tickets[i].end;
-    let held = matches!(end, Some(crate::session::End::StartFailed(e)) if e.contains("look at"));
-    assert!(held, "{end:?}");
+    assert!(t.review);
+    app.restart_session(i);
     // And back: the worktree goes, the branch stays, and the new clone takes it over.
     prefix(&mut app, KeyCode::Char('S'));
     settle_until(&mut app, |app| matches!(&app.mode, Mode::ConfirmSwitch(a) if a.check.is_some()));

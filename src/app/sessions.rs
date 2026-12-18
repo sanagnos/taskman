@@ -203,6 +203,21 @@ impl App {
             self.tickets[i].drop_gh_answer();
             return;
         }
+        // Nor, out of a sandboxed clone, before the user has asked: what the sandboxed session
+        // committed would run unsandboxed (`Ticket::review`). Its pane says so, and Enter starts.
+        if self.tickets[i].t.review {
+            let tv = &mut self.tickets[i];
+            tv.woken = false;
+            tv.drop_gh_answer();
+            tv.status.state = AgentState::Exited;
+            tv.end = Some(End::StartFailed(format!(
+                "its worktree has what its sandboxed session committed, which an unsandboxed \
+                 session runs as it starts (CLAUDE.md, .claude settings and hooks, .mcp.json): \
+                 look at {} first",
+                untrusted::line(tv.t.branch.as_deref().unwrap_or("its branch"))
+            )));
+            return;
+        }
         // Nor while its preflight runs: its reply starts it, or says why not.
         #[cfg(target_os = "linux")]
         if self.tickets[i].preflight.is_some() {
@@ -498,6 +513,10 @@ impl App {
         if let Some(tv) = self.tickets.get_mut(i) {
             tv.stop_session();
             tv.status.state = AgentState::NotStarted;
+            // The user's own ask: what it holds for has been seen.
+            if std::mem::take(&mut tv.t.review) {
+                self.save();
+            }
         }
     }
 
@@ -560,6 +579,7 @@ impl App {
             base: t.base.clone(),
             folder,
             branch: t.branch.clone(),
+            adopt: t.branch_is_ours(),
             ..Default::default()
         });
         self.create_worktree(p, i);

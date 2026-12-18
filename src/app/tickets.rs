@@ -245,7 +245,8 @@ impl App {
             clone_id: None,
             prompt_snapshot_off: false,
             sandboxed,
-            made_branch: false,
+            made_branch: None,
+            review: false,
             extra: Default::default(),
         });
         if create {
@@ -408,7 +409,8 @@ impl App {
             clone_id: None,
             prompt_snapshot_off: prompt_snapshot_off.unwrap_or(false),
             sandboxed,
-            made_branch: false,
+            made_branch: None,
+            review: false,
             extra: Default::default(),
         };
         self.prefs.codex_explained |= !cli.is_default();
@@ -452,7 +454,10 @@ impl App {
                     .into(),
             );
         }
-        self.sandbox_refusal(p).err()
+        #[cfg(target_os = "linux")]
+        return self.sandbox_refusal(p).err();
+        #[cfg(not(target_os = "linux"))]
+        None
     }
 
     /// The worktree git finished for ticket `key` after the ticket closed. No session ran in it, so

@@ -444,7 +444,8 @@ mod tests {
             clone_id: None,
             prompt_snapshot_off: false,
             sandboxed: false,
-            made_branch: false,
+            made_branch: None,
+            review: false,
             extra: Default::default(),
         }
     }
