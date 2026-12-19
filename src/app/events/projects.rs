@@ -929,7 +929,7 @@ fn a_sessions_links_are_kept_only_once_seen() {
         app.on_key(key(KeyCode::Enter));
     }
     assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept with no room");
-    assert!(toast(&app).unwrap_or_default().contains("taller"), "{:?}", toast(&app));
+    assert!(toast(&app).unwrap_or_default().contains("larger"), "{:?}", toast(&app));
     // Opened again, with a frame for each Enter; a resize part-way starts over, as its rows wrap
     // otherwise.
     let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
@@ -955,7 +955,13 @@ fn a_sessions_links_are_kept_only_once_seen() {
     }
     app.on_key(key(KeyCode::Enter));
     assert!(draw(&mut app, 80, 24).contains("Enter make and keep"));
+    // Nor does one held since: each starts the wait again.
+    let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
+    let nearly = ago(crate::app::ASK_ARMS.as_secs_f32() / 2.0);
+    offer.seen.offered = nearly;
     app.on_key(key(KeyCode::Enter));
+    let Mode::OfferConfig(offer) = &app.mode else { panic!("kept too soon") };
+    assert!(offer.seen.offered > nearly, "a held Enter didn't start the wait again");
     assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept too soon");
     arm_offer(&mut app);
     app.on_key(key(KeyCode::Enter));

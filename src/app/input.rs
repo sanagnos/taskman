@@ -315,11 +315,13 @@ impl App {
                 // Links that may be a session's are kept only once they've all been on screen.
                 if key.code == KeyCode::Enter && offer.unseen() {
                     if !offer.show_unseen() {
-                        self.warn("Make the terminal taller to see the links before you keep them");
+                        self.warn("Make the terminal larger to see the links before you keep them");
                     }
                     return;
                 }
                 if key.code == KeyCode::Enter && !offer.answers() {
+                    // Held, it waits until it's let go.
+                    offer.seen.offered = offer.seen.offered.map(|_| std::time::Instant::now());
                     return;
                 }
                 let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)
