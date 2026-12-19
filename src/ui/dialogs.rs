@@ -1493,8 +1493,10 @@ struct Focus {
 }
 
 /// What `draw_scrolled` drew of a body: its `rows` of `total`, at `width`, in a view `height` tall.
-// Read by the links offer alone (`ConfigOffer::unseen`), which is Linux's.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "only the links offer reads it, which is Linux's")
+)]
 struct Drawn {
     rows: std::ops::Range<usize>,
     total: usize,
