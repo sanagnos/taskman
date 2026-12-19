@@ -689,6 +689,29 @@ fn a_sandboxed_projects_add_form_offers_a_clone_only() {
     assert!(wt.hint.contains("sandboxed"), "{}", wt.hint);
 }
 
+/// A ticket added sandboxed in a project whose default is off asks about the links in Claude
+/// Code's folder, as a start refuses at one that isn't kept; one added normal doesn't.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_ticket_added_sandboxed_asks_about_links() {
+    let mut app = acme_app();
+    let cfg = store::Cli::Claude.home();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::os::unix::fs::symlink("../dotfiles/CLAUDE.md", cfg.join("CLAUDE.md")).unwrap();
+    for (ticket, sandbox) in [("ENG-90", "Off"), ("ENG-91", "On")] {
+        open_ticket_form_on_ticket(&mut app, 0);
+        pick(&mut app, "Sandbox", sandbox);
+        let Mode::Form(f) = &mut app.mode else { panic!("no form open") };
+        f.set("Ticket", ticket);
+        app.on_key(key(KeyCode::Enter));
+        let tv = app.tickets.iter().find(|tv| tv.t.key == ticket).unwrap();
+        assert_eq!(tv.t.sandboxed, sandbox == "On");
+        let asked = matches!(&app.mode, Mode::OfferConfig(o) if o.links.len() == 1);
+        assert_eq!(asked, sandbox == "On", "{ticket}: {:?}", toast(&app));
+    }
+    settle(&mut app);
+}
+
 /// A sandboxed project's ticket from the inbox gets a clone of its own: `--no-worktree` is
 /// refused, and without it the clone's worker reserves one. The project is a repository in the
 /// test's own folder, the only project there is, so the worker looks at nothing outside it; the

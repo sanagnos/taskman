@@ -7,6 +7,7 @@
 //! records the links the folder holds, as the user's, which a start then follows. Nothing is made
 //! without the user's yes, and nothing there is ever replaced or changed.
 
+pub use super::cage::CREDENTIALS;
 use super::cage::{READ_ONLY, WRITABLE};
 use std::ffi::OsString;
 use std::io;

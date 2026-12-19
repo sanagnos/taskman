@@ -263,16 +263,18 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
     }
 }
 
-/// The offer made as Sandbox is turned on, or for a project's first sandboxed session
-/// (`App::offer_config`, `App::offer_first`): what Claude Code's folder lacks,
-/// which a yes makes, and the links it holds, recorded as the user's either way. The question,
-/// the note and the keys stay on screen, and the list between them scrolls (`draw_ask`), so a
-/// short terminal or many links never hides what Enter does or anything it covers.
+/// The offer made as Sandbox is turned on, or for a session chosen sandboxed (`App::offer_config`,
+/// `App::offer_first`): what Claude Code's folder lacks, which a yes makes, and the links it
+/// holds, recorded as the user's either way, or for a session on a yes alone, given once they've
+/// all been in view (`ConfigOffer::unseen`). The question, the note and the keys stay on screen,
+/// and the list between them scrolls (`draw_ask`), so a short terminal or many links never hides
+/// what Enter does or anything it covers.
 #[cfg(target_os = "linux")]
 fn draw_config_offer(f: &mut Frame, app: &mut App) {
     let Mode::OfferConfig(offer) = &mut app.mode else { return };
     let folder = crate::store::tilde(&offer.cfg);
     let keys: &[(&str, &str)] = match (offer.first, offer.links.is_empty()) {
+        _ if offer.unseen() => &[("Enter", "more"), ("Esc", "don't keep")],
         (true, false) if offer.absent.is_empty() => {
             &[("Enter", "keep as mine"), ("Esc", "don't keep")]
         }
@@ -290,26 +292,23 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
             body.push(Line::from(Span::styled(format!("  {row}"), Style::new().fg(accent()))));
         }
     };
-    let mut body = Vec::new();
+    let mut lacks = Vec::new();
     if !offer.absent.is_empty() {
-        // What Enter makes comes first, so it's in view however short the screen.
         let names: Vec<String> =
             offer.absent.iter().map(|n| crate::sandbox::offer::shown(n)).collect();
-        entry(&names.join(", "), &mut body);
-        body.push(Line::default());
+        entry(&names.join(", "), &mut lacks);
+        lacks.push(Line::default());
         prose(
             &format!(
                 "Sandboxed sessions see {folder} as it is at each start. What isn't there, a \
                  session could make in your folder, under Claude Code's own rules alone, as could \
                  an IDE (ide/). Make each now, empty, so every start covers it."
             ),
-            &mut body,
+            &mut lacks,
         );
     }
+    let mut held = Vec::new();
     if !offer.links.is_empty() {
-        if !body.is_empty() {
-            body.push(Line::default());
-        }
         // A name or target that isn't text can't be saved in the project's state.
         let text = |(n, t): &&(std::ffi::OsString, std::path::PathBuf)| {
             n.to_str().is_some() && t.to_str().is_some()
@@ -318,6 +317,14 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
         let link = |(name, said): &(std::ffi::OsString, std::path::PathBuf)| {
             let name = crate::untrusted::path(std::path::Path::new(name));
             format!("{name} → {}", crate::untrusted::path(said))
+        };
+        // One kept before that now says something else: what it said, as that's the surest sign.
+        let before = (app.projects.iter().find(|p| p.repo == offer.repo))
+            .filter(|_| offer.first)
+            .map_or(&[][..], |p| &p.sandbox_links);
+        let was = |(name, _): &(std::ffi::OsString, std::path::PathBuf)| {
+            let old = before.iter().find(|(n, _)| name.to_str() == Some(n));
+            old.map(|(_, t)| format!(" (was {})", crate::untrusted::line(t))).unwrap_or_default()
         };
         if !kept.is_empty() {
             let says = match offer.first {
@@ -332,18 +339,25 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
                      at any other link there, or one that leads nowhere."
                 }
             };
-            prose(says, &mut body);
-            kept.into_iter().for_each(|l| entry(&link(l), &mut body));
+            prose(says, &mut held);
+            kept.into_iter().for_each(|l| entry(&format!("{}{}", link(l), was(l)), &mut held));
         }
         if !odd.is_empty() {
             prose(
                 "These can't be kept, as a name or target isn't text, and each start refuses at \
                  them: rename them, or replace them with what they lead to.",
-                &mut body,
+                &mut held,
             );
-            odd.into_iter().for_each(|l| entry(&link(l), &mut body));
+            odd.into_iter().for_each(|l| entry(&link(l), &mut held));
         }
     }
+    // What Enter makes comes first, so it's in view however short the screen; for a session, the
+    // links, which the user must look at.
+    let (mut body, then) = if offer.first { (held, lacks) } else { (lacks, held) };
+    if !body.is_empty() && !then.is_empty() {
+        body.push(Line::default());
+    }
+    body.extend(then);
     let question = match (offer.first, offer.links.is_empty(), offer.absent.is_empty()) {
         (true, false, true) => format!("Keep the links in {folder} as yours?"),
         (true, false, false) => format!("Make what {folder} lacks, and keep its links?"),

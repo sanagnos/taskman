@@ -1,9 +1,8 @@
-//! The offer made as Sandbox is turned on for a project, or as a project whose default is off gets
-//! its first sandboxed session (`sandbox::offer`): the dialog
-//! that lists what Claude Code's folder lacks and the links it holds, and its answer. Yes makes the
-//! entries; no makes nothing; from the settings, either way the links are recorded as the user's
-//! (for a session, only a yes records them); and the project's
-//! Sandbox row says what its sessions' starts don't cover.
+//! The offer made as Sandbox is turned on for a project, or as a session of one whose default is
+//! off is chosen sandboxed (`sandbox::offer`): the dialog that lists what Claude Code's folder
+//! lacks and the links it holds, and its answer. Yes makes the entries; no makes nothing. From the
+//! settings, the links are recorded as the user's either way; for a session, on a yes alone. The
+//! project's Sandbox row says what its sessions' starts don't cover.
 
 use super::{App, ConfigOffer, Mode, Msg, SettingsItem};
 use crate::sandbox::offer;
@@ -73,6 +72,8 @@ impl App {
         }
         let kept = &self.projects[p].sandbox_links;
         links.retain(|(n, t)| match (n.to_str(), t.to_str()) {
+            // Refused as a link whatever it says: its start says what to do.
+            (Some(offer::CREDENTIALS), _) => false,
             (Some(n), Some(t)) => !kept.iter().any(|(kn, kt)| kn == n && kt == t),
             _ => false,
         });
@@ -143,26 +144,34 @@ impl App {
             (true, false) => old.clone(),
         };
         self.projects[p].sandbox_links = all;
-        if let Err(e) = self.try_save() {
+        let saved = self.try_save();
+        if let Err(e) = &saved {
             self.projects[p].sandbox_links = old;
             self.error(format!("Not saved: {e}"));
         }
         let folder = store::tilde(&offer.cfg);
         let made = if yes { offer::make(&offer.cfg, &offer.absent) } else { Ok(()) };
+        let links = if kept == 1 { "link" } else { "links" };
         match (&made, yes) {
             (Err(why), _) => self.error(format!("Not all made: taskman {why}")),
             (Ok(()), false) if offer.first && kept > 0 => self.warn(format!(
-                "Not kept: the link{} in {folder}. A sandboxed start refuses at one until it's \
-                 gone, or kept by turning Sandbox on in the project's settings",
-                if kept == 1 { "" } else { "s" }
+                "Not kept as yours: {kept} {links} in {folder}. A sandboxed start refuses at one \
+                 until it's gone, or kept by turning Sandbox on in the project's settings"
             )),
+            // What didn't save was said.
+            (Ok(()), true) if kept > 0 && saved.is_err() => {}
+            (Ok(()), true) if kept > 0 && !offer.absent.is_empty() && offer.first => {
+                self.toast(format!(
+                    "Kept {kept} {links} in {folder} as yours, and made {} empty there",
+                    offer.absent.len()
+                ));
+            }
             // Only links were listed, and only OK asked.
             (Ok(()), _) if offer.absent.is_empty() => {
                 if kept > 0 {
                     self.toast(format!(
-                        "Kept {kept} link{} in {folder} as yours; each sandboxed start shows what \
-                         they lead to",
-                        if kept == 1 { "" } else { "s" }
+                        "Kept {kept} {links} in {folder} as yours; each sandboxed start shows what \
+                         they lead to"
                     ));
                 }
             }

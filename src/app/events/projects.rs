@@ -875,6 +875,82 @@ fn a_session_chosen_sandboxed_asks_about_links_not_kept() {
     assert!(matches!(app.mode, Mode::Normal), "asked about links it keeps");
 }
 
+/// A session's links are kept only once they've all been in view: on a terminal too short for them,
+/// Enter shows more first, so one a session made can't hide below those before it. One kept before
+/// that says something else now is marked. Enter then makes what the folder lacks too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sessions_links_are_kept_only_once_seen() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    let cfg = store::Cli::Claude.home();
+    std::fs::create_dir_all(&cfg).unwrap();
+    for n in 0..20 {
+        let name = cfg.join(format!("a{n:02}"));
+        std::os::unix::fs::symlink(format!("../dotfiles/{n}"), name).unwrap();
+    }
+    std::os::unix::fs::symlink("../.ssh", cfg.join("skills")).unwrap();
+    app.projects[0].sandbox_links = vec![("skills".into(), "../dotfiles/skills".into())];
+    goes_sandboxed(&mut app, "ENG-70");
+    let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(&app)) };
+    assert!(!offer.absent.is_empty());
+    offer.shown -= crate::app::ASK_ARMS;
+    let mut seen = String::new();
+    for _ in 0..20 {
+        seen.push_str(&draw(&mut app, 80, 24));
+        let Mode::OfferConfig(offer) = &app.mode else { break };
+        let last = !offer.unseen();
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(last, matches!(app.mode, Mode::Normal), "answered unseen, or not at the end");
+    }
+    assert!(matches!(app.mode, Mode::Normal), "never answered");
+    for n in 0..20 {
+        assert!(seen.contains(&format!("a{n:02} → ../dotfiles/{n}")), "a{n:02} never in view");
+    }
+    assert!(seen.contains("skills → ../.ssh (was ../dotfiles/skills)"), "{seen}");
+    let links = &saved().projects[0].sandbox_links;
+    assert_eq!(links.len(), 21);
+    assert!(links.contains(&("skills".into(), "../.ssh".into())));
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("Kept 21 links") && said.contains("empty there"), "{said}");
+    assert!(cfg.join("ide").is_dir(), "nothing made");
+}
+
+/// With a project's agent running, its ticket sessions start by themselves, but for a sandboxed one
+/// waiting for the offer's answer, which doesn't hold up the others.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_waiting_for_the_offer_holds_up_no_other() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    attach(&mut app, "acme-lead", "");
+    app.select(index(&app, "acme-lead"));
+    let repo = app.projects[0].repo.clone();
+    let keys = ["ENG-52", "ENG-70"].map(|k| index(&app, k));
+    for tv in app.tickets.iter_mut().filter(|tv| tv.t.agent.is_none()) {
+        tv.status.state = AgentState::Exited;
+    }
+    let (held, other) = (keys[0].min(keys[1]), keys[0].max(keys[1]));
+    for i in [held, other] {
+        let tv = &mut app.tickets[i];
+        (tv.t.cli, tv.status.state) = (store::Cli::Claude, AgentState::NotStarted);
+        (tv.session, tv.end) = (None, None);
+    }
+    app.tickets[held].t.sandboxed = true;
+    let cfg = store::Cli::Claude.home();
+    let (absent, links) = (vec!["ide"], Vec::new());
+    let shown = std::time::Instant::now();
+    let view = Default::default();
+    let offer = crate::app::ConfigOffer { repo, cfg, absent, links, first: true, shown, view };
+    app.mode = Mode::OfferConfig(Box::new(offer));
+    app.ensure_selected_session();
+    let tv = &app.tickets[held];
+    assert!(tv.status.state == AgentState::NotStarted && tv.end.is_none(), "started unanswered");
+    // Tried: its folder isn't there in a test, which it says.
+    let tv = &app.tickets[other];
+    assert!(tv.gone.is_some() || tv.end.is_some(), "held up: {:?}", tv.status.state);
+}
+
 /// With Sandbox off, what a project's sandboxed sessions may also reach is still its to set, and
 /// checked as it's saved.
 #[cfg(target_os = "linux")]

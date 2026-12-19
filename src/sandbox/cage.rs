@@ -65,7 +65,7 @@ const HISTORY: &str = "history.jsonl";
 
 /// The login, left live: a token refresh in the cage rotates the one login that the host and the
 /// other sessions share, as a copy would log them out.
-const CREDENTIALS: &str = ".credentials.json";
+pub const CREDENTIALS: &str = ".credentials.json";
 
 /// The CLI's own state file, which is given the seeded copy (`prepare`).
 const CLAUDE_JSON: &str = ".claude.json";
@@ -179,11 +179,11 @@ pub fn config_layout(
             }
             if !links.iter().any(|(n, t)| *n == name && *t == said) {
                 return Err(format!(
-                    "{} is a link that wasn't there, or said something else, when taskman last \
-                     listed that folder's links to you, which a sandboxed session could have made \
-                     to show another of your folders to the next one, so taskman doesn't follow \
-                     it: if it's yours, turn Sandbox on in the project's settings (off first, if \
-                     it's on) to keep it, or replace it with what it leads to",
+                    "{} is a link that isn't kept as yours, or says something else than the one \
+                     that is, which a sandboxed session could have made to show another of your folders \
+                     to the next one, so taskman doesn't follow it: if it's yours, turn Sandbox on \
+                     in the project's settings (off first, if it's on) to keep it, or replace it \
+                     with what it leads to",
                     shown(&at)
                 ));
             }

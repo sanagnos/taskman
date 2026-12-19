@@ -743,7 +743,9 @@ impl App {
                 self.ask_for(i);
                 self.mode = Mode::Normal;
                 #[cfg(target_os = "linux")]
-                self.offer_first(i);
+                if sandboxed {
+                    self.offer_first(i);
+                }
                 return Ok(());
             }
         }

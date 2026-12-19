@@ -312,6 +312,11 @@ impl App {
                 {
                     return;
                 }
+                // Links that may be a session's are kept only once they've all been in view.
+                if key.code == KeyCode::Enter && offer.unseen() {
+                    offer.view.key(KeyCode::PageDown);
+                    return;
+                }
                 let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)
                 else {
                     unreachable!()

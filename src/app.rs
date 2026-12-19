@@ -173,6 +173,15 @@ pub struct ConfigOffer {
     pub view: Scroll,
 }
 
+#[cfg(target_os = "linux")]
+impl ConfigOffer {
+    /// Whether some of a session's offer of links is still below its view: Enter shows more, and
+    /// answers only at the end.
+    pub fn unseen(&self) -> bool {
+        self.first && !self.links.is_empty() && self.view.top < self.view.max
+    }
+}
+
 pub struct LinkList {
     pub links: Vec<links::Link>,
     pub sel: usize,
