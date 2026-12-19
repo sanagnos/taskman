@@ -160,6 +160,12 @@ impl App {
             return Err(format!("{name}: {AGENT_NOT_SANDBOXED}"));
         }
         let p = self.project_of(&tv.t).ok_or("its project is gone")?;
+        // `sandbox_refused` says how to add it instead, and it's there.
+        if !cfg!(target_os = "linux") {
+            return Err(format!(
+                "{name} can't run sandboxed: sandboxed sessions are Linux only for now"
+            ));
+        }
         if let Some(why) = self.sandbox_refused(p, tv.t.cli, true) {
             return Err(format!("{name} can't run sandboxed: {why}"));
         }

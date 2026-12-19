@@ -1176,5 +1176,9 @@ fn a_sandboxed_project_starts_nothing_off_linux() {
     assert!(app.tickets[i].session.is_none() && app.spawned.is_empty());
     app.create_worktree(p, i);
     let pending = app.tickets[i].t.pending_worktree.as_ref().and_then(|w| w.error.as_deref());
-    assert_eq!(pending, Some(&*said.replacen('S', "s", 1)));
+    let said = format!(
+        "sandboxed sessions are Linux only for now: {} S restarts it normally",
+        crate::keys::prefix()
+    );
+    assert_eq!(pending, Some(&*said));
 }

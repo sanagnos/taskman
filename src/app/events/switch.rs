@@ -36,7 +36,11 @@ fn a_session_that_cant_switch_says_why() {
     // A worktree on the default branch has nothing to carry over to a clone.
     let i = index(&app, "ENG-70");
     app.tickets[i].t.branch = Some(app.default_branch(&app.tickets[i].t.repo));
-    refused(&mut app, "ENG-70", "is on the default branch");
+    let why = match cfg!(target_os = "linux") {
+        true => "is on the default branch",
+        false => "Linux only",
+    };
+    refused(&mut app, "ENG-70", why);
 }
 
 /// Each session's choice and its folder, as `prefix S` would change them.

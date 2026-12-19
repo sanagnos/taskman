@@ -425,13 +425,15 @@ impl App {
     /// The Add form's Sandbox field: whether the session runs sandboxed, the project's default
     /// (`Project::sandboxed`) until changed, and `reset` to it with each new project. Hidden, and
     /// off, where a session can't be sandboxed at all: a folder that isn't a git repository, or a
-    /// system other than Linux.
+    /// system other than Linux. Shown in every unit test, as the settings' is, so the screens draw
+    /// the same on any system.
     fn update_sandbox_field(&self, form: &mut Form, reset: bool) {
         let Some(p) = self.projects.iter().position(|p| p.name == form.value("Project")) else {
             return;
         };
         let proj = &self.projects[p];
-        let possible = cfg!(target_os = "linux") && self.gh(&proj.repo) != github::Gh::NotGit;
+        let possible =
+            (cfg!(target_os = "linux") || cfg!(test)) && self.gh(&proj.repo) != github::Gh::NotGit;
         let cli = Cli::from_label(&form.value("CLI"));
         let agent = form.value("Type") == "Agent";
         let Some(f) = form.field_mut("Sandbox") else { return };
