@@ -208,8 +208,8 @@ impl App {
         if self.tickets[i].t.review {
             let tv = &mut self.tickets[i];
             // Drawn ahead of the hold's reason, which the user must see to clear it: a start
-            // that's refused here never reached the lock.
-            tv.lock_error = None;
+            // that's refused here never reached the lock, nor looked for its folder.
+            (tv.lock_error, tv.gone) = (None, None);
             tv.woken = false;
             tv.drop_gh_answer();
             tv.status.state = AgentState::Exited;

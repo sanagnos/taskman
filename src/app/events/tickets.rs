@@ -550,3 +550,20 @@ fn prefix_shift_m_runs_a_ticket_whose_worktree_failed_in_the_main_checkout() {
     assert!(t.pending_worktree.is_none() && !t.created_worktree);
     assert!(!app.tickets[i].waiting(), "the session still waits");
 }
+
+/// Run in the main checkout after a failed worktree, a ticket whose last clone's commits aren't
+/// on its branch still says where they are, and keeps its hold.
+#[test]
+fn prefix_shift_m_says_where_a_last_clones_commits_are() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    let (i, _) = failed_worktree(&mut app);
+    let pending = app.tickets[i].t.pending_worktree.as_mut().unwrap();
+    pending.review = true;
+    pending.left = Some("its last clone's commits are at refs/taskman/0123/import".into());
+    prefix(&mut app, KeyCode::Char('M'));
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("runs in the main checkout"), "{said}");
+    assert!(said.contains("refs/taskman/0123/import"), "{said}");
+    assert!(app.tickets[i].t.review);
+}

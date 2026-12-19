@@ -356,6 +356,8 @@ impl App {
             (pending.and_then(|w| w.branch.clone()), pending.is_some_and(|w| w.adopt))
         };
         let adopt = adopt && branch.is_some();
+        // Where its last clone's commits are, still to say when the new clone is made.
+        let left = pending.and_then(|w| w.left.clone());
         let base = worktree::folder_path(worktree::BESIDE, &t.repo, &t.key);
         let folder = free_folder(base, &self.clone_paths());
         let t = &mut self.tickets[i].t;
@@ -363,6 +365,7 @@ impl App {
             branch: branch.clone(),
             adopt,
             folder: Some(folder),
+            left,
             ..Default::default()
         });
         t.sandboxed = true;
