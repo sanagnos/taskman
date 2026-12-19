@@ -272,10 +272,13 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
 fn draw_config_offer(f: &mut Frame, app: &mut App) {
     let Mode::OfferConfig(offer) = &mut app.mode else { return };
     let folder = crate::store::tilde(&offer.cfg);
-    let keys: &[(&str, &str)] = if offer.absent.is_empty() {
-        &[("Enter", "OK")]
-    } else {
-        &[("Enter", "make them"), ("Esc", "not now")]
+    let keys: &[(&str, &str)] = match (offer.first, offer.links.is_empty()) {
+        (true, false) if offer.absent.is_empty() => {
+            &[("Enter", "keep as mine"), ("Esc", "don't keep")]
+        }
+        (true, false) => &[("Enter", "make and keep"), ("Esc", "neither")],
+        _ if offer.absent.is_empty() => &[("Enter", "OK")],
+        _ => &[("Enter", "make them"), ("Esc", "not now")],
     };
     let width = usize::from(ask_width(f, keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
     let prose = |text: &str, body: &mut Vec<Line<'static>>| {
@@ -317,11 +320,19 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
             format!("{name} → {}", crate::untrusted::path(said))
         };
         if !kept.is_empty() {
-            prose(
-                "Its links are kept as yours: each start shows what they lead to, and refuses at \
-                 any other link there, or one that leads nowhere.",
-                &mut body,
-            );
+            let says = match offer.first {
+                true => {
+                    "Keep these links only if you made them. Each sandboxed start here would show \
+                     its session what they lead to, and any project's sandboxed session could have \
+                     made one, to show the next a folder of yours. Not kept, a start refuses at \
+                     them."
+                }
+                false => {
+                    "Its links are kept as yours: each start shows what they lead to, and refuses \
+                     at any other link there, or one that leads nowhere."
+                }
+            };
+            prose(says, &mut body);
             kept.into_iter().for_each(|l| entry(&link(l), &mut body));
         }
         if !odd.is_empty() {
@@ -333,13 +344,16 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
             odd.into_iter().for_each(|l| entry(&link(l), &mut body));
         }
     }
-    let question = if offer.absent.is_empty() {
-        format!("Links in {folder}")
-    } else {
-        format!("Make what {folder} lacks?")
+    let question = match (offer.first, offer.links.is_empty(), offer.absent.is_empty()) {
+        (true, false, true) => format!("Keep the links in {folder} as yours?"),
+        (true, false, false) => format!("Make what {folder} lacks, and keep its links?"),
+        (_, _, true) => format!("Links in {folder}"),
+        (_, _, false) => format!("Make what {folder} lacks?"),
     };
     let note = match offer.first {
-        true => "Nothing there is changed or replaced. Turning on Sandbox in Settings asks again.",
+        true => {
+            "The sandboxed session waits for your answer. Nothing there is changed or replaced."
+        }
         false => "Nothing there is changed or replaced. Turning Sandbox on again asks again.",
     };
     draw_ask(f, &question, body, note, keys, &mut offer.view);

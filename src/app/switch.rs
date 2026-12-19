@@ -278,7 +278,7 @@ impl App {
             },
         }
         // As `make_normal` holds it; one out of a Ready clone has its own words above.
-        let unrecorded = t.clone_id.is_some() && record.is_none();
+        let unrecorded = t.clone_id.is_some() && record.is_none() && t.cwd != t.repo;
         if !sandboxed && ready.is_none() && (self.clone_worked(t) || unrecorded) {
             says.push(
                 "Its session then waits for Enter, so you can look at its branch first.".into(),
@@ -313,7 +313,8 @@ impl App {
                 keys::prefix()
             ));
         }
-        match (ask.sandboxed, ask.check) {
+        let going = ask.sandboxed;
+        match (going, ask.check) {
             (true, Some(Ok(check))) => self.leave_worktree(i, check),
             (true, _) => {
                 self.tickets[i].stop_session();
@@ -323,7 +324,7 @@ impl App {
         }
         // Asked now, while the user is at it: its worktree may take a moment to go.
         #[cfg(target_os = "linux")]
-        if self.tickets[i].switching || self.tickets[i].t.sandboxed {
+        if going && (self.tickets[i].switching || self.tickets[i].t.sandboxed) {
             self.offer_first(i);
         }
     }

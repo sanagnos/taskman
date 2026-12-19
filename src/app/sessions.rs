@@ -153,6 +153,10 @@ impl App {
         if area.width > 0
             && let Some(i) = (0..self.tickets.len()).find(|&i| {
                 let tv = &self.tickets[i];
+                #[cfg(target_os = "linux")]
+                if self.offering(&tv.t) {
+                    return false;
+                }
                 tv.t.agent.is_none()
                     && tv.t.cli.messages_agents()
                     && tv.session.is_none()

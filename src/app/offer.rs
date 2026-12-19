@@ -1,7 +1,8 @@
 //! The offer made as Sandbox is turned on for a project, or as a project whose default is off gets
 //! its first sandboxed session (`sandbox::offer`): the dialog
 //! that lists what Claude Code's folder lacks and the links it holds, and its answer. Yes makes the
-//! entries; no makes nothing; either way the links are recorded as the user's, and the project's
+//! entries; no makes nothing; from the settings, either way the links are recorded as the user's
+//! (for a session, only a yes records them); and the project's
 //! Sandbox row says what its sessions' starts don't cover.
 
 use super::{App, ConfigOffer, Mode, Msg, SettingsItem};
@@ -49,23 +50,33 @@ impl App {
         self.mode = Mode::OfferConfig(Box::new(offer));
     }
 
-    /// The user just chose ticket `i` sandboxed, as it was added or restarted: its project's first
-    /// sandboxed session, with the default off, gets the offer turning the default on makes, as
-    /// nothing made it yet and a start refuses at a link that isn't recorded as the user's. Its
-    /// session waits for the answer (`offering`). What can't be looked at is left for its start
-    /// to say.
+    /// The user just chose ticket `i` sandboxed, as it was added or restarted, in a project whose
+    /// default is off, where nothing made the offer turning it on makes. Asks about the links in
+    /// Claude Code's folder that aren't kept as the user's, as a start refuses at one, and, for the
+    /// project's first sandboxed session, about what the folder lacks. Any project's sandboxed
+    /// session can write that folder, so a link may be one's: the dialog says so, and only a yes
+    /// keeps it. Its session waits for the answer (`offering`). What can't be looked at, or kept (a
+    /// name or target that isn't text), is left for its start to say.
     pub(super) fn offer_first(&mut self, i: usize) {
         let t = &self.tickets[i].t;
         let repo = t.repo.clone();
-        let default_off = self.project_of(t).is_some_and(|p| !self.projects[p].sandboxed);
+        let Some(p) = self.project_of(t).filter(|&p| !self.projects[p].sandboxed) else { return };
         let others = (self.tickets.iter().enumerate())
             .any(|(j, tv)| j != i && tv.t.repo == repo && self.sandboxed(&tv.t));
-        let worked = self.clones.iter().any(|r| r.owner.repo == repo);
-        if !default_off || others || worked {
-            return;
-        }
+        let first = !others && !self.clones.iter().any(|r| r.owner.repo == repo);
         let cfg = store::Cli::Claude.home();
-        if let (Ok(absent), Ok(links)) = (offer::absent(&cfg), offer::links(&cfg)) {
+        let (Ok(mut absent), Ok(mut links)) = (offer::absent(&cfg), offer::links(&cfg)) else {
+            return;
+        };
+        if !first {
+            absent.clear();
+        }
+        let kept = &self.projects[p].sandbox_links;
+        links.retain(|(n, t)| match (n.to_str(), t.to_str()) {
+            (Some(n), Some(t)) => !kept.iter().any(|(kn, kt)| kn == n && kt == t),
+            _ => false,
+        });
+        if !absent.is_empty() || !links.is_empty() {
             self.show_offer(&repo, cfg, absent, links, true);
         }
     }
@@ -104,7 +115,8 @@ impl App {
         }
     }
 
-    /// The offer's answer, `yes` to make what's absent: the links are recorded either way, and the
+    /// The offer's answer, `yes` to make what's absent: the links are recorded either way, but for
+    /// a session's (`offer_first`), whose yes keeps them too and whose no keeps none; and the
     /// project's Sandbox row says what the folder still lacks. Settings shows the project again,
     /// when it was made from there.
     pub(super) fn answer_offer(&mut self, offer: ConfigOffer, yes: bool) {
@@ -117,7 +129,20 @@ impl App {
             .filter_map(|(n, t)| Some((n.to_str()?.to_string(), t.to_str()?.to_string())))
             .collect();
         let kept = links.len();
-        let old = std::mem::replace(&mut self.projects[p].sandbox_links, links);
+        let old = self.projects[p].sandbox_links.clone();
+        let all = match (offer.first, yes) {
+            (false, _) => links,
+            // Only those not kept yet were listed: a yes adds them, in place of one by the same
+            // name that said something else.
+            (true, true) => {
+                let mut all = old.clone();
+                all.retain(|(n, _)| !links.iter().any(|(new, _)| new == n));
+                all.extend(links);
+                all
+            }
+            (true, false) => old.clone(),
+        };
+        self.projects[p].sandbox_links = all;
         if let Err(e) = self.try_save() {
             self.projects[p].sandbox_links = old;
             self.error(format!("Not saved: {e}"));
@@ -126,6 +151,11 @@ impl App {
         let made = if yes { offer::make(&offer.cfg, &offer.absent) } else { Ok(()) };
         match (&made, yes) {
             (Err(why), _) => self.error(format!("Not all made: taskman {why}")),
+            (Ok(()), false) if offer.first && kept > 0 => self.warn(format!(
+                "Not kept: the link{} in {folder}. A sandboxed start refuses at one until it's \
+                 gone, or kept by turning Sandbox on in the project's settings",
+                if kept == 1 { "" } else { "s" }
+            )),
             // Only links were listed, and only OK asked.
             (Ok(()), _) if offer.absent.is_empty() => {
                 if kept > 0 {

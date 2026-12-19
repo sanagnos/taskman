@@ -146,8 +146,8 @@ pub enum Mode {
     Move(Box<reorder::Moving>),
     /// Every toast shown (`prefix ~`), newest first.
     Log(Scroll),
-    /// Sandbox just turned on for a project: make the entries Claude Code's folder lacks, so each
-    /// sandboxed start covers them (`sandbox::offer`)?
+    /// Sandbox just turned on for a project, or chosen for a session of one: make the entries
+    /// Claude Code's folder lacks, so each sandboxed start covers them (`sandbox::offer`)?
     #[cfg(target_os = "linux")]
     OfferConfig(Box<ConfigOffer>),
     /// What a session's turns did (`prefix d`), newest first.

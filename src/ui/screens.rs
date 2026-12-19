@@ -847,6 +847,10 @@ fn sandbox_config_offer() {
     assert_snapshot!("sandbox_config_offer", draw(&mut app, 100, 30));
     app.mode = offer(Vec::new());
     assert_snapshot!("sandbox_config_offer_links_only", draw(&mut app, 100, 30));
+    // For a session of a project whose default is off: kept on a yes only.
+    let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
+    (offer.first, offer.links) = (true, vec![("skills".into(), "../dotfiles/skills".into())]);
+    assert_snapshot!("sandbox_config_offer_for_a_session", draw(&mut app, 100, 30));
 }
 
 /// On an 80x24 terminal, and on a shorter one with more links than fit, the offer's question,

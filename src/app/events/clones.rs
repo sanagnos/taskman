@@ -723,12 +723,28 @@ fn a_sandboxed_ticket_starts_no_session() {
     let tv = &app.tickets[app.sel];
     assert!(tv.away.is_some() && tv.preflight.is_none() && tv.session.is_none());
     drop(outside);
-    // Free, it runs one preflight, with the claim held, however often it's asked; the pane says
-    // why it didn't start.
     let i = app.sel;
     (app.tickets[i].away, app.tickets[i].status.state) = (None, AgentState::NotStarted);
     // Its folder is there, or the start refuses before the preflight.
     app.tickets[i].t.cwd = crate::store::scratch::dir();
+    // Not while its project's offer waits for an answer: what it records is what a start goes by.
+    app.mode = Mode::OfferConfig(Box::new(crate::app::ConfigOffer {
+        repo: app.tickets[i].t.repo.clone(),
+        cfg: crate::store::Cli::Claude.home(),
+        absent: Vec::new(),
+        links: Vec::new(),
+        first: true,
+        shown: std::time::Instant::now(),
+        view: Default::default(),
+    }));
+    for _ in 0..3 {
+        app.ensure_selected_session();
+    }
+    let tv = &app.tickets[i];
+    assert!(tv.preflight.is_none() && tv.start && tv.end.is_none(), "started unanswered");
+    app.mode = Mode::Normal;
+    // Free, it runs one preflight, with the claim held, however often it's asked; the pane says
+    // why it didn't start.
     for _ in 0..3 {
         app.ensure_selected_session();
     }

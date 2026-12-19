@@ -809,51 +809,70 @@ fn the_sandbox_row_names_what_claudes_folder_lacks_from_the_start() {
     assert!(others.iter().all(|r| !app.offer_absent.contains_key(r)));
     app.open_settings(crate::app::SettingsItem::Project(0), true);
     let said = hint_of(&app, "Sandbox");
-    assert!(said.contains("when taskman started or Sandbox was turned on"), "{said}");
+    assert!(said.contains("when taskman started or last asked about it"), "{said}");
     // An answer meanwhile is newer than what the start found.
     app.offer_absent.insert(repo.clone(), vec!["ide".into()]);
     app.config_looked_at(&["CLAUDE.md".into()]);
     assert_eq!(app.config_absent(&repo), ["ide"]);
 }
 
-/// A project whose default is off makes the offer for its first sandboxed session, as nothing
-/// recorded the folder's links yet and a start refuses at one that isn't. Its session waits for
-/// the answer, which leaves Settings alone; the next sandboxed session isn't asked about again.
+/// Restarts `ticket`, put in the main checkout, sandboxed.
+#[cfg(target_os = "linux")]
+fn goes_sandboxed(app: &mut App, ticket: &str) {
+    let i = index(app, ticket);
+    let t = &mut app.tickets[i].t;
+    t.cli = store::Cli::Claude;
+    (t.cwd, t.created_worktree) = (t.repo.clone(), false);
+    app.select(i);
+    prefix(app, KeyCode::Char('S'));
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.tickets[i].t.sandboxed, "{:?}", toast(app));
+}
+
+/// A project whose default is off asks about the links in Claude Code's folder as a session is
+/// chosen sandboxed, as a start refuses at one that isn't kept. A sandboxed session could have made
+/// one, so the dialog says so and Esc keeps none; asked again for the next, Enter keeps them; then
+/// only a new one is asked about.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_first_sandboxed_session_offers_what_turning_it_on_does() {
+fn a_session_chosen_sandboxed_asks_about_links_not_kept() {
     let mut app = acme_app();
     lay_out(&mut app, 120, 40);
     let cfg = store::Cli::Claude.home();
     std::fs::create_dir_all(&cfg).unwrap();
-    std::os::unix::fs::symlink("../dotfiles/CLAUDE.md", cfg.join("CLAUDE.md")).unwrap();
-    let i = index(&app, "ENG-70");
-    let t = &mut app.tickets[i].t;
-    (t.cwd, t.created_worktree) = (t.repo.clone(), false);
-    app.select(i);
-    prefix(&mut app, KeyCode::Char('S'));
-    app.on_key(key(KeyCode::Enter));
-    assert!(app.tickets[i].t.sandboxed, "{:?}", toast(&app));
-    let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(&app)) };
-    assert!(offer.first);
-    offer.shown -= crate::app::ASK_ARMS;
-    // Its start waits for the answer, whatever else would start it.
-    assert!(app.offering(&app.tickets[i].t));
-    app.on_key(key(KeyCode::Esc));
-    assert!(matches!(app.mode, Mode::Normal), "Settings opened");
-    assert!(!app.offering(&app.tickets[i].t));
-    let links = [("CLAUDE.md".to_string(), "../dotfiles/CLAUDE.md".to_string())];
-    assert_eq!(saved().projects[0].sandbox_links, links);
+    let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, cfg.join(name)).unwrap();
+    link("../dotfiles/CLAUDE.md", "CLAUDE.md");
+    let answer = |app: &mut App, code| {
+        let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(app)) };
+        offer.shown -= crate::app::ASK_ARMS;
+        app.on_key(key(code));
+        assert!(matches!(app.mode, Mode::Normal), "Settings opened");
+    };
+    goes_sandboxed(&mut app, "ENG-70");
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("only if you made them"), "{screen}");
+    answer(&mut app, KeyCode::Esc);
+    assert!(app.projects[0].sandbox_links.is_empty(), "kept on a no");
+    assert!(toast(&app).unwrap_or_default().contains("Not kept"), "{:?}", toast(&app));
+
+    goes_sandboxed(&mut app, "ENG-61");
+    let Mode::OfferConfig(offer) = &app.mode else { panic!("not asked again") };
+    assert!(offer.absent.is_empty(), "what it lacks is offered for the first session only");
+    answer(&mut app, KeyCode::Enter);
+    let claude = ("CLAUDE.md".to_string(), "../dotfiles/CLAUDE.md".to_string());
+    assert_eq!(saved().projects[0].sandbox_links, std::slice::from_ref(&claude));
     assert!(!app.projects[0].sandboxed, "the default changed");
-    // The project's next one: recorded already.
-    let j = index(&app, "ENG-61");
-    let t = &mut app.tickets[j].t;
-    t.cli = store::Cli::Claude;
-    (t.cwd, t.created_worktree) = (t.repo.clone(), false);
-    app.select(j);
-    prefix(&mut app, KeyCode::Char('S'));
-    app.on_key(key(KeyCode::Enter));
-    assert!(app.tickets[j].t.sandboxed && matches!(app.mode, Mode::Normal), "{:?}", toast(&app));
+
+    // A new one: it alone is listed, and kept with the other.
+    link("../.ssh", "skills");
+    app.offer_first(index(&app, "ENG-61"));
+    let Mode::OfferConfig(offer) = &app.mode else { panic!("not asked about a new one") };
+    assert_eq!(offer.links, [("skills".into(), "../.ssh".into())]);
+    answer(&mut app, KeyCode::Enter);
+    let ssh = ("skills".to_string(), "../.ssh".to_string());
+    assert_eq!(saved().projects[0].sandbox_links, [claude, ssh]);
+    app.offer_first(index(&app, "ENG-61"));
+    assert!(matches!(app.mode, Mode::Normal), "asked about links it keeps");
 }
 
 /// With Sandbox off, what a project's sandboxed sessions may also reach is still its to set, and

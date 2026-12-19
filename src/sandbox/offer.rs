@@ -1,4 +1,5 @@
-//! The offer made when Sandbox is turned on for a project (the layout taken): Claude Code's
+//! The offer made when Sandbox is turned on for a project, or chosen for a session of one whose
+//! default is off (the layout taken): Claude Code's
 //! folder is bound into each sandboxed session's cage read-write, and only what's there at a
 //! session's start is covered (`cage::config_layout`). An entry of the CLI's known layout that's
 //! absent then could be made by the session, in the user's real folder, under Claude Code's own

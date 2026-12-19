@@ -389,7 +389,7 @@ fn note_config_absent(form: &mut Form, absent: &[String]) {
     let folder = store::tilde(&store::Cli::Claude.home());
     if let Some(f) = form.fields.iter_mut().find(|f| f.label == "Sandbox") {
         f.hint = format!(
-            "{} · Not in {folder} when taskman started or Sandbox was turned on, or when a \
+            "{} · Not in {folder} when taskman started or last asked about it, or when a \
              session still running started: {}. What's made there meanwhile, by a \
              session or an IDE, its sessions can read and write under Claude Code's rules alone \
              (Bash can't see the folder); turning Sandbox on (off first, if it's on) offers to \

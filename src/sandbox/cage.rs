@@ -125,7 +125,7 @@ pub enum Mount {
 ///
 /// An entry that isn't there gets nothing. Nor is a link followed: any session can write the
 /// folder, so one there may be a session's, made to have a later start show some other folder of
-/// the host's. One the user had when Sandbox was turned on (`links`, each name and what it says)
+/// the host's. One recorded as the user's (`links`, each name and what it says)
 /// is taken: the mount goes where it leads in the cage, and from what it leads to on the host,
 /// which mustn't be in the folder itself. Any other link refuses the start. This is the one place
 /// that decides the config folder's mounts: anything made in the folder before it's called is
