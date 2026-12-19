@@ -1104,8 +1104,8 @@ impl App {
         // the branch didn't move, or the session committed off it.
         if p.state == clone::import::State::Kept || !p.why.is_empty() {
             let owner = &record.owner;
-            let left = match p.state {
-                clone::import::State::Kept => {
+            let left = match p.commit {
+                Some(_) if p.state == clone::import::State::Kept => {
                     format!("its last clone's commits aren't on {branch}: {brought}")
                 }
                 _ => format!("its last clone: {brought}"),

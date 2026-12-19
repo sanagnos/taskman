@@ -2020,9 +2020,11 @@ fn a_worktree_hears_what_a_session_off_its_branch_left() {
     // Its record's owner, whose worktree hears it.
     (app.tickets[i].t.repo, app.projects[0].repo) = (r.owner.repo.clone(), r.owner.repo.clone());
     git(&host, &r.path, &["switch", "-q", "-c", "feature/x"]);
+    app.tickets[i].fetch_note = Some((crate::app::Fetch::OffBranch, "it's on feature/x".into()));
     app.select(i);
     prefix(&mut app, KeyCode::Char('S'));
-    assert!(matches!(app.mode, Mode::ConfirmSwitch(_)), "{:?}", toast(&app));
+    let Mode::ConfirmSwitch(ask) = &app.mode else { panic!("not asked: {:?}", toast(&app)) };
+    assert!(ask.says.iter().any(|s| s.contains("At its last fetch: it's on feature/x")));
     app.on_key(key(KeyCode::Enter));
     assert!(!app.tickets[i].t.sandboxed && app.tickets[i].fetch_note.is_none());
     app.advance_closes();

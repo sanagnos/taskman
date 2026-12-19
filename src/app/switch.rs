@@ -1,7 +1,8 @@
 //! `prefix S`: a ticket's session restarted sandboxed, or normally. Each is chosen as the ticket
 //! is added and kept for its session's life (`Ticket::sandboxed`), so switching starts a fresh
 //! conversation in a new folder, with the ticket's branch carried over: from its worktree to a
-//! clone of its own, or from its clone, after one last fetch of its work, to a worktree. See
+//! clone of its own, or from its clone, after one last fetch of its work, to a worktree. One that
+//! never had a folder of its own to leave (`stays`) carries on where it is. See
 //! "Switching a session's sandbox" in docs/design.md.
 
 use super::tickets::AGENT_NOT_SANDBOXED;
@@ -253,7 +254,7 @@ impl App {
                     ));
                 }
                 // Its record gone, nothing fetches its clone's work or closes it off.
-                None if t.clone_id.is_some() && record.is_none() => {
+                None if t.clone_id.is_some() && record.is_none() && t.cwd != t.repo => {
                     says.push(match branch {
                         Some(b) => format!("It gets a worktree on {b}, not sandboxed."),
                         None => "It gets a worktree, not sandboxed.".into(),
@@ -275,6 +276,13 @@ impl App {
                     });
                 }
             },
+        }
+        // As `make_normal` holds it; one out of a Ready clone has its own words above.
+        let unrecorded = t.clone_id.is_some() && record.is_none();
+        if !sandboxed && ready.is_none() && (self.clone_worked(t) || unrecorded) {
+            says.push(
+                "Its session then waits for Enter, so you can look at its branch first.".into(),
+            );
         }
         if t.agent.is_none() && (sandboxed || !stays(t)) {
             says.push("Its conversation starts fresh, in the new folder.".into());
@@ -312,6 +320,11 @@ impl App {
                 self.make_sandboxed(i);
             }
             (false, _) => self.make_normal(i),
+        }
+        // Asked now, while the user is at it: its worktree may take a moment to go.
+        #[cfg(target_os = "linux")]
+        if self.tickets[i].switching || self.tickets[i].t.sandboxed {
+            self.offer_first(i);
         }
     }
 
@@ -439,7 +452,8 @@ impl App {
             .or_else(|| t.pending_worktree.as_ref().and_then(|w| w.branch.clone()))
             // Its clone's record gone, the branch it worked on.
             .or_else(|| t.clone_id.as_ref().and(t.branch.clone()));
-        let unrecorded = (t.clone_id.is_some() && record.is_none()).then(|| t.cwd.clone());
+        let unrecorded =
+            (t.clone_id.is_some() && record.is_none() && t.cwd != t.repo).then(|| t.cwd.clone());
         // Its record's, or what was carried over to a clone that wasn't made.
         let carried = t.pending_worktree.as_ref().is_some_and(|w| w.adopt);
         let adopted = record.as_ref().map_or(carried, |r| r.adopted);
@@ -457,6 +471,8 @@ impl App {
             set_ref,
             // With its record gone, its branch may still have what its clone's session committed.
             review: self.clone_worked(t) || unrecorded.is_some(),
+            // Where its last clone's commits are, still to say when the worktree is made.
+            left: t.pending_worktree.as_ref().and_then(|w| w.left.clone()),
             ..Default::default()
         };
         #[cfg(target_os = "linux")]

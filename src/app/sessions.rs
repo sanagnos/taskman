@@ -177,10 +177,13 @@ impl App {
         // either way: at once, so a wake that waits for it is told now, not that it's starting.
         // Nor while gh is asked for its token: it would hold up the rest until gh answers.
         if area.width > 0
-            && let Some(i) = self
-                .tickets
-                .iter()
-                .position(|tv| tv.start && !tv.gh_pending() && (!tv.reaping() || self.held(tv)))
+            && let Some(i) = self.tickets.iter().position(|tv| {
+                #[cfg(target_os = "linux")]
+                if self.offering(&tv.t) {
+                    return false;
+                }
+                tv.start && !tv.gh_pending() && (!tv.reaping() || self.held(tv))
+            })
         {
             self.tickets[i].start = false;
             // Not started yet, or asleep (`taskman wake`). Otherwise it started some other way
@@ -219,6 +222,13 @@ impl App {
                  look at {} first",
                 untrusted::line(tv.t.branch.as_deref().unwrap_or("its branch"))
             )));
+            return;
+        }
+        // Nor, sandboxed, while its project's offer waits for an answer, which records what its
+        // start goes by: the start queue tries again once it's answered.
+        #[cfg(target_os = "linux")]
+        if self.offering(&self.tickets[i].t) {
+            self.tickets[i].start = true;
             return;
         }
         // Nor while its preflight runs: its reply starts it, or says why not.

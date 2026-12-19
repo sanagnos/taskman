@@ -154,7 +154,8 @@ pub enum Mode {
     Turns(Box<turns::Turns>),
 }
 
-/// The offer made as Sandbox is turned on for project `repo` (`App::offer_config`): the known
+/// The offer made as Sandbox is turned on for project `repo` (`App::offer_config`), or as it gets
+/// its first sandboxed session with the setting off (`App::offer_first`): the known
 /// entries absent from Claude Code's folder `cfg`, and the links it holds, by name and what each
 /// says, which are recorded as the user's whatever the answer.
 #[cfg(target_os = "linux")]
@@ -163,6 +164,8 @@ pub struct ConfigOffer {
     pub cfg: PathBuf,
     pub absent: Vec<&'static str>,
     pub links: Vec<(std::ffi::OsString, PathBuf)>,
+    /// Made for the project's first sandboxed session, not from its settings.
+    pub first: bool,
     /// When it opened: keys are ignored for `ASK_ARMS`, so an Enter held or typed ahead on the
     /// form that opened it doesn't make anything unseen.
     pub shown: Instant,

@@ -739,7 +739,13 @@ impl App {
         let sandboxed = Self::sandbox_chosen(form);
         match self.add_ticket_as(p, key.clone(), cli, create, base, true, sandboxed)? {
             Added::Open(_) => self.toast(format!("{key} is already open; switched to it")),
-            Added::New(i) => self.ask_for(i),
+            Added::New(i) => {
+                self.ask_for(i);
+                self.mode = Mode::Normal;
+                #[cfg(target_os = "linux")]
+                self.offer_first(i);
+                return Ok(());
+            }
         }
         self.mode = Mode::Normal;
         Ok(())

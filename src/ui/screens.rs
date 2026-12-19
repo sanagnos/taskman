@@ -838,6 +838,7 @@ fn sandbox_config_offer() {
                 // Not text, so it can't be kept.
                 ("agents".into(), odd.into()),
             ],
+            first: false,
             shown: std::time::Instant::now(),
             view: Default::default(),
         }))
@@ -861,6 +862,7 @@ fn sandbox_config_offer_on_small_terminals() {
             cfg: "/home/tester/.claude".into(),
             absent: vec!["CLAUDE.md", "agents", "keybindings.json", "ide"],
             links,
+            first: false,
             shown: std::time::Instant::now(),
             view: Default::default(),
         }))

@@ -857,9 +857,9 @@ fn userns_off() -> Option<UsernsOff> {
 }
 
 /// Why a start is refused when taskman's jail doesn't run here (`jail::missing`), with what to do:
-/// a newer bubblewrap, or Sandbox off. When namespaces are what's missing, what's off (`userns`),
-/// and never a machine-wide switch to turn: that's for whoever runs the machine. Where Ubuntu's
-/// AppArmor is why, the guide's profile for bubblewrap.
+/// a newer bubblewrap, or the session run normally. When namespaces are what's missing, what's off
+/// (`userns`), and never a machine-wide switch to turn: that's for whoever runs the machine. Where
+/// Ubuntu's AppArmor is why, the guide's profile for bubblewrap.
 fn jail_refusal(why: &str, userns: Option<UsernsOff>) -> String {
     let what = match why.contains("namespace") && !why.contains("shares taskman's") {
         false => "",

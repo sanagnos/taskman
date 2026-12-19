@@ -263,7 +263,8 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
     }
 }
 
-/// The offer made as Sandbox is turned on (`App::offer_config`): what Claude Code's folder lacks,
+/// The offer made as Sandbox is turned on, or for a project's first sandboxed session
+/// (`App::offer_config`, `App::offer_first`): what Claude Code's folder lacks,
 /// which a yes makes, and the links it holds, recorded as the user's either way. The question,
 /// the note and the keys stay on screen, and the list between them scrolls (`draw_ask`), so a
 /// short terminal or many links never hides what Enter does or anything it covers.
@@ -337,7 +338,10 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
     } else {
         format!("Make what {folder} lacks?")
     };
-    let note = "Nothing there is changed or replaced. Turning Sandbox on again asks again.";
+    let note = match offer.first {
+        true => "Nothing there is changed or replaced. Turning on Sandbox in Settings asks again.",
+        false => "Nothing there is changed or replaced. Turning Sandbox on again asks again.",
+    };
     draw_ask(f, &question, body, note, keys, &mut offer.view);
 }
 

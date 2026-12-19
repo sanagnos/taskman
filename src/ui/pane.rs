@@ -338,7 +338,12 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                 Line::from(""),
                 Line::from("Press Enter to try again once it's fixed."),
             ];
-            if !sandboxed {
+            if sandboxed {
+                text.push(Line::from(Span::styled(
+                    format!("Or {} S to run it normally, in a worktree.", prefix()),
+                    dim(),
+                )));
+            } else {
                 text.push(Line::from(Span::styled(
                     format!(
                         "Or {} M to run the {} session in the main checkout {}, shared with other sessions.",
@@ -458,9 +463,9 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                         Line::from(Span::styled(l.to_string(), Style::new().fg(Color::Red)))
                     }));
                     text.push(Line::from(""));
-                    // What a sandboxed start's refusal offers besides a fix.
-                    let normally = match app.sandboxed(&tv.t) {
-                        true => format!(", {} S to run it normally", crate::keys::prefix()),
+                    // What a sandboxed start's refusal offers besides a fix; an agent's names it.
+                    let normally = match app.sandboxed(&tv.t) && tv.t.agent.is_none() {
+                        true => format!(", {} S to run it normally", prefix()),
                         false => String::new(),
                     };
                     text.push(Line::from(format!(

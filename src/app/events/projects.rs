@@ -570,9 +570,10 @@ fn a_project_through_a_link_into_a_clone_is_refused() {
 
 // ---- the Sessions section: Sandbox and what a sandboxed session may also reach ---------------
 
-/// Sandbox shows for a project with git and a tracker; what it may also reach, only while it's
-/// on, and the toolchain folders its last sandboxed start left out, with why. A sandboxed
-/// project's tracker isn't taken away: it would start nothing, with no row to turn Sandbox off.
+/// Sandbox shows for a project with git and a tracker; what its sandboxed sessions may also reach,
+/// while it's on or the project has one; and the toolchain folders the last sandboxed start left
+/// out, with why. A sandboxed project's tracker isn't taken away: there'd be no row to turn
+/// Sandbox off.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_sandbox_row_shows_with_git_and_a_tracker() {
@@ -582,9 +583,15 @@ fn the_sandbox_row_shows_with_git_and_a_tracker() {
     app.open_settings(crate::app::SettingsItem::Project(0), true);
     let rows = shown(&app);
     assert!(rows.contains(&"Sandbox") && !rows.contains(&"Also readable"), "{rows:?}");
-    assert!(!hint_of(&app, "Sandbox").contains("Not shown"), "said while off");
-    choose(&mut app, "Sandbox", "On");
+    let i = index(&app, "ENG-70");
+    app.tickets[i].t.sandboxed = true;
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
+    assert!(shown(&app).contains(&"Also readable"), "{:?}", shown(&app));
+    app.tickets[i].t.sandboxed = false;
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
     let said = format!("Not shown to its sessions: /opt, as {why}");
+    assert!(hint_of(&app, "Sandbox").contains(&said), "{}", hint_of(&app, "Sandbox"));
+    choose(&mut app, "Sandbox", "On");
     assert!(hint_of(&app, "Sandbox").contains(&said), "{}", hint_of(&app, "Sandbox"));
     let rows = shown(&app);
     assert!(rows.contains(&"Also readable") && rows.contains(&"Also reachable"), "{rows:?}");
@@ -732,6 +739,7 @@ fn the_sandbox_offer_scrolls_a_list_that_doesnt_fit() {
         cfg: store::Cli::Claude.home(),
         absent: Vec::new(),
         links,
+        first: false,
         shown: ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap(),
         view: crate::app::Scroll::default(),
     }));
@@ -806,6 +814,69 @@ fn the_sandbox_row_names_what_claudes_folder_lacks_from_the_start() {
     app.offer_absent.insert(repo.clone(), vec!["ide".into()]);
     app.config_looked_at(&["CLAUDE.md".into()]);
     assert_eq!(app.config_absent(&repo), ["ide"]);
+}
+
+/// A project whose default is off makes the offer for its first sandboxed session, as nothing
+/// recorded the folder's links yet and a start refuses at one that isn't. Its session waits for
+/// the answer, which leaves Settings alone; the next sandboxed session isn't asked about again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_first_sandboxed_session_offers_what_turning_it_on_does() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let cfg = store::Cli::Claude.home();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::os::unix::fs::symlink("../dotfiles/CLAUDE.md", cfg.join("CLAUDE.md")).unwrap();
+    let i = index(&app, "ENG-70");
+    let t = &mut app.tickets[i].t;
+    (t.cwd, t.created_worktree) = (t.repo.clone(), false);
+    app.select(i);
+    prefix(&mut app, KeyCode::Char('S'));
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.tickets[i].t.sandboxed, "{:?}", toast(&app));
+    let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(&app)) };
+    assert!(offer.first);
+    offer.shown -= crate::app::ASK_ARMS;
+    // Its start waits for the answer, whatever else would start it.
+    assert!(app.offering(&app.tickets[i].t));
+    app.on_key(key(KeyCode::Esc));
+    assert!(matches!(app.mode, Mode::Normal), "Settings opened");
+    assert!(!app.offering(&app.tickets[i].t));
+    let links = [("CLAUDE.md".to_string(), "../dotfiles/CLAUDE.md".to_string())];
+    assert_eq!(saved().projects[0].sandbox_links, links);
+    assert!(!app.projects[0].sandboxed, "the default changed");
+    // The project's next one: recorded already.
+    let j = index(&app, "ENG-61");
+    let t = &mut app.tickets[j].t;
+    t.cli = store::Cli::Claude;
+    (t.cwd, t.created_worktree) = (t.repo.clone(), false);
+    app.select(j);
+    prefix(&mut app, KeyCode::Char('S'));
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.tickets[j].t.sandboxed && matches!(app.mode, Mode::Normal), "{:?}", toast(&app));
+}
+
+/// With Sandbox off, what a project's sandboxed sessions may also reach is still its to set, and
+/// checked as it's saved.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_sandboxed_sessions_reach_is_set_with_the_default_off() {
+    let mut app = acme_app();
+    let i = index(&app, "ENG-70");
+    app.tickets[i].t.sandboxed = true;
+    let save = |app: &mut App, hosts: &str| {
+        app.open_settings(crate::app::SettingsItem::Project(0), true);
+        answer_choices(app, Ok(&[("ENG", "Engineering")]));
+        let Mode::Settings(s) = &mut app.mode else { panic!("not in settings") };
+        s.form.set("Also reachable", hosts);
+        submit(app);
+    };
+    save(&mut app, "http://example.com/x");
+    assert!(form_error(&app).unwrap_or_default().starts_with("Also reachable:"));
+    save(&mut app, "registry.example.com");
+    let p = &saved().projects[0];
+    assert!(!p.sandboxed, "{:?}", toast(&app));
+    assert_eq!(p.sandbox_hosts, ["registry.example.com"]);
 }
 
 /// A Claude Code folder that isn't there yet makes no offer, and says what to do.
