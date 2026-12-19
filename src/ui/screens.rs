@@ -841,6 +841,7 @@ fn sandbox_config_offer() {
             first: false,
             shown: std::time::Instant::now(),
             view: Default::default(),
+            seen: Default::default(),
         }))
     };
     app.mode = offer(vec!["CLAUDE.md", "agents", "keybindings.json", "ide"]);
@@ -869,6 +870,7 @@ fn sandbox_config_offer_on_small_terminals() {
             first: false,
             shown: std::time::Instant::now(),
             view: Default::default(),
+            seen: Default::default(),
         }))
     };
     let shows_all_but_the_list = |screen: &str| {

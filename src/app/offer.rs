@@ -40,9 +40,9 @@ impl App {
         first: bool,
     ) {
         let shown = std::time::Instant::now();
-        let view = super::Scroll::default();
+        let (view, seen) = (super::Scroll::default(), super::Seen::default());
         let repo = repo.to_path_buf();
-        let offer = ConfigOffer { repo, cfg, absent, links, first, shown, view };
+        let offer = ConfigOffer { repo, cfg, absent, links, first, shown, view, seen };
         if offer.absent.is_empty() && offer.links.is_empty() {
             return self.answer_offer(offer, false);
         }
@@ -153,14 +153,21 @@ impl App {
         let made = if yes { offer::make(&offer.cfg, &offer.absent) } else { Ok(()) };
         let links = if kept == 1 { "link" } else { "links" };
         match (&made, yes) {
+            (Err(why), _) if offer.first && kept > 0 && saved.is_ok() => {
+                self.error(format!(
+                    "Kept {kept} {links} as yours, but not all made: taskman {why}"
+                ));
+            }
             (Err(why), _) => self.error(format!("Not all made: taskman {why}")),
             (Ok(()), false) if offer.first && kept > 0 => self.warn(format!(
                 "Not kept as yours: {kept} {links} in {folder}. A sandboxed start refuses at one \
                  until it's gone, or kept by turning Sandbox on in the project's settings"
             )),
             // What didn't save was said.
-            (Ok(()), true) if kept > 0 && saved.is_err() => {}
-            (Ok(()), true) if kept > 0 && !offer.absent.is_empty() && offer.first => {
+            (Ok(()), _) if kept > 0 && saved.is_err() && offer.absent.is_empty() => {}
+            (Ok(()), true)
+                if offer.first && kept > 0 && saved.is_ok() && !offer.absent.is_empty() =>
+            {
                 self.toast(format!(
                     "Kept {kept} {links} in {folder} as yours, and made {} empty there",
                     offer.absent.len()

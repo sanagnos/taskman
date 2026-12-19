@@ -370,7 +370,8 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
         }
         false => "Nothing there is changed or replaced. Turning Sandbox on again asks again.",
     };
-    draw_ask(f, &question, body, note, keys, &mut offer.view);
+    let drawn = draw_ask(f, &question, body, note, keys, &mut offer.view);
+    offer.seen.drew(drawn.width, drawn.rows, drawn.total, drawn.height);
 }
 
 /// The ticket's links, then the session's newest first (`prefix l`): the text each showed, its URL
@@ -1027,7 +1028,7 @@ fn ask_width(f: &Frame, keys: &[(&str, &str)]) -> u16 {
 /// `note` on what answering does and the keys stay on screen, and the body between them, in rows
 /// already wrapped to the dialog's width (`ask_width`), scrolls when the screen can't fit it, an
 /// edge row saying how many rows are hidden past it (`draw_scrolled`). On a screen too short for
-/// that, the note goes first.
+/// that, the note goes first. Returns what of the body it drew.
 fn draw_ask(
     f: &mut Frame,
     question: &str,
@@ -1035,7 +1036,7 @@ fn draw_ask(
     note: &str,
     keys: &[(&str, &str)],
     view: &mut Scroll,
-) {
+) -> Drawn {
     let w = ask_width(f, keys);
     let inner = usize::from(w.saturating_sub(2 + DIALOG_PAD_W)).max(1);
     let head: Vec<Line> =
@@ -1078,7 +1079,7 @@ fn draw_ask(
     let mut text = Scrolled { foot, ..Scrolled::default() };
     body.into_iter().for_each(|l| text.body.push(l));
     let below = Rect { y: area.y + head_h, height: area.height - head_h, ..area };
-    draw_scrolled(f, below, &text, view);
+    draw_scrolled(f, below, &text, view)
 }
 
 /// The most of a new ticket's title or description the dialog shows: far more than a ticket
@@ -1491,12 +1492,22 @@ struct Focus {
     at: usize,
 }
 
+/// What `draw_scrolled` drew of a body: its `rows` of `total`, at `width`, in a view `height` tall.
+// Read by the links offer alone (`ConfigOffer::unseen`), which is Linux's.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Drawn {
+    rows: std::ops::Range<usize>,
+    total: usize,
+    width: u16,
+    height: usize,
+}
+
 /// Draws `text`'s body wrapped in `area` from `view.top`, and its foot under it: right under it
 /// while it fits, and pinned to the bottom of `area` when it doesn't, the body scrolling above it
 /// with an edge row where it goes on. Scrolls to its focus first, if any, and sets `view.max`
 /// and `view.page` for the keys that scroll it. Puts the text cursor on the cursor's line when
 /// that's shown.
-fn draw_scrolled(f: &mut Frame, area: Rect, text: &Scrolled, view: &mut Scroll) {
+fn draw_scrolled(f: &mut Frame, area: Rect, text: &Scrolled, view: &mut Scroll) -> Drawn {
     let width = area.width.max(1);
     let body = &text.body;
     // The row each line starts on, and after the last the rows they all take.
@@ -1564,6 +1575,7 @@ fn draw_scrolled(f: &mut Frame, area: Rect, text: &Scrolled, view: &mut Scroll) 
         let x = (area.x + col).min(area.right().saturating_sub(1));
         f.set_cursor_position((x, at_row(row_of[line])));
     }
+    Drawn { rows: first..end, total, width, height: view_h }
 }
 
 /// Narrower than its labels and this, a form puts each field's value and hint under its label

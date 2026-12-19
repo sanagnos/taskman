@@ -742,6 +742,7 @@ fn the_sandbox_offer_scrolls_a_list_that_doesnt_fit() {
         first: false,
         shown: ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap(),
         view: crate::app::Scroll::default(),
+        seen: Default::default(),
     }));
     draw(&mut app, 80, 16);
     let view = |app: &App| match &app.mode {
@@ -845,6 +846,7 @@ fn a_session_chosen_sandboxed_asks_about_links_not_kept() {
     let answer = |app: &mut App, code| {
         let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(app)) };
         offer.shown -= crate::app::ASK_ARMS;
+        draw(app, 120, 40);
         app.on_key(key(code));
         assert!(matches!(app.mode, Mode::Normal), "Settings opened");
     };
@@ -895,6 +897,32 @@ fn a_sessions_links_are_kept_only_once_seen() {
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(&app)) };
     assert!(!offer.absent.is_empty());
     offer.shown -= crate::app::ASK_ARMS;
+    let links = |app: &App| app.projects[0].sandbox_links.len();
+    // Nothing drawn yet, then End, several keys before a frame, and a screen with no room for a
+    // row: none shows them all, so none keeps them.
+    app.on_key(key(KeyCode::Enter));
+    draw(&mut app, 80, 24);
+    for code in [KeyCode::End, KeyCode::Enter] {
+        app.on_key(key(code));
+    }
+    draw(&mut app, 80, 24);
+    for _ in 0..30 {
+        app.on_key(key(KeyCode::Enter));
+    }
+    draw(&mut app, 80, 24);
+    app.on_key(key(KeyCode::End));
+    draw(&mut app, 80, 24);
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept unseen");
+    for _ in 0..60 {
+        draw(&mut app, 80, 11);
+        app.on_key(key(KeyCode::Enter));
+    }
+    assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept with no room");
+    assert!(toast(&app).unwrap_or_default().contains("taller"), "{:?}", toast(&app));
+    // Opened again, with a frame for each Enter.
+    let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
+    (offer.view, offer.seen) = Default::default();
     let mut seen = String::new();
     for _ in 0..20 {
         seen.push_str(&draw(&mut app, 80, 24));
@@ -940,8 +968,9 @@ fn a_session_waiting_for_the_offer_holds_up_no_other() {
     let cfg = store::Cli::Claude.home();
     let (absent, links) = (vec!["ide"], Vec::new());
     let shown = std::time::Instant::now();
-    let view = Default::default();
-    let offer = crate::app::ConfigOffer { repo, cfg, absent, links, first: true, shown, view };
+    let (view, seen) = Default::default();
+    let offer =
+        crate::app::ConfigOffer { repo, cfg, absent, links, first: true, shown, view, seen };
     app.mode = Mode::OfferConfig(Box::new(offer));
     app.ensure_selected_session();
     let tv = &app.tickets[held];

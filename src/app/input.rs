@@ -312,9 +312,11 @@ impl App {
                 {
                     return;
                 }
-                // Links that may be a session's are kept only once they've all been in view.
+                // Links that may be a session's are kept only once they've all been on screen.
                 if key.code == KeyCode::Enter && offer.unseen() {
-                    offer.view.key(KeyCode::PageDown);
+                    if !offer.show_unseen() {
+                        self.warn("Make the terminal taller to see the links before you keep them");
+                    }
                     return;
                 }
                 let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)

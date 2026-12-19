@@ -154,31 +154,72 @@ pub enum Mode {
     Turns(Box<turns::Turns>),
 }
 
-/// The offer made as Sandbox is turned on for project `repo` (`App::offer_config`), or as it gets
-/// its first sandboxed session with the setting off (`App::offer_first`): the known
-/// entries absent from Claude Code's folder `cfg`, and the links it holds, by name and what each
-/// says, which are recorded as the user's whatever the answer.
+/// The offer made as Sandbox is turned on for project `repo` (`App::offer_config`), or as a session
+/// is chosen sandboxed there with the setting off (`App::offer_first`): the known entries absent
+/// from Claude Code's folder `cfg`, and the links it holds, by name and what each says, which are
+/// recorded as the user's whatever the answer, or for a session on a yes alone.
 #[cfg(target_os = "linux")]
 pub struct ConfigOffer {
     pub repo: PathBuf,
     pub cfg: PathBuf,
     pub absent: Vec<&'static str>,
     pub links: Vec<(std::ffi::OsString, PathBuf)>,
-    /// Made for the project's first sandboxed session, not from its settings.
+    /// Made for a session, not from the project's settings: `links` are those not kept yet.
     pub first: bool,
     /// When it opened: keys are ignored for `ASK_ARMS`, so an Enter held or typed ahead on the
     /// form that opened it doesn't make anything unseen.
     pub shown: Instant,
     /// The list, scrolled when it doesn't fit between the question and the keys.
     pub view: Scroll,
+    pub seen: Seen,
+}
+
+/// How much of a dialog's body has been drawn, whatever the keys scrolled past meanwhile: several
+/// can come between two frames, and End skips what's between.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Seen {
+    /// The rows drawn so far, from the first with none left out, of `total`, at this width.
+    rows: usize,
+    total: usize,
+    width: u16,
+    /// The last frame had no room to show a row between its edge rows.
+    short: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Seen {
+    /// A frame `width` wide drew rows `drawn` of `total`, in a view `height` rows tall.
+    pub fn drew(&mut self, width: u16, drawn: std::ops::Range<usize>, total: usize, height: usize) {
+        // Wrapped otherwise, its rows are others.
+        if (self.width, self.total) != (width, total) {
+            *self = Seen { width, total, ..Seen::default() };
+        }
+        if drawn.start <= self.rows {
+            self.rows = self.rows.max(drawn.end);
+        }
+        self.short = height < 3 && height < total;
+    }
+
+    /// Whether every row has been drawn; false before the first frame.
+    fn all(&self) -> bool {
+        self.total > 0 && self.rows >= self.total
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl ConfigOffer {
-    /// Whether some of a session's offer of links is still below its view: Enter shows more, and
-    /// answers only at the end.
+    /// Whether some of a session's offer of links hasn't been on screen: one may be a session's, so
+    /// Enter shows more, and keeps them only once all has.
     pub fn unseen(&self) -> bool {
-        self.first && !self.links.is_empty() && self.view.top < self.view.max
+        self.first && !self.links.is_empty() && !self.seen.all()
+    }
+
+    /// Scrolls to the first row not seen yet, under the edge row; false when the screen is too
+    /// short to show any.
+    fn show_unseen(&mut self) -> bool {
+        self.view.top = self.seen.rows.saturating_sub(1).min(self.view.max);
+        !self.seen.short
     }
 }
 

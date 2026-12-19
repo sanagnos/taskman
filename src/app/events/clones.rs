@@ -736,6 +736,7 @@ fn a_sandboxed_ticket_starts_no_session() {
         first: true,
         shown: std::time::Instant::now(),
         view: Default::default(),
+        seen: Default::default(),
     }));
     for _ in 0..3 {
         app.ensure_selected_session();
