@@ -29,6 +29,23 @@ pub enum Away {
     Back,
 }
 
+/// What a sandboxed session's last import came to, when there's something to say of it
+/// (`TicketView::fetch_note`).
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only sandboxed sessions note it, on Linux; tested everywhere")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetch {
+    /// Nothing came across.
+    NotFetched,
+    /// Its commits came, and its branch didn't follow them.
+    Kept,
+    /// Its branch came and followed, but the session's clone wasn't on it: what it committed
+    /// there didn't come.
+    OffBranch,
+}
+
 pub struct TicketView {
     pub t: Ticket,
     pub session: Option<Session>,
@@ -54,9 +71,9 @@ pub struct TicketView {
     /// (`limits::file`).
     pub(super) limits_stamp: Option<SystemTime>,
     /// A sandboxed session's note that its branch wasn't brought in at its last import, or
-    /// didn't follow, or that an import was cut short (`App::read_imports`): whether nothing came
-    /// across, and why, as shown.
-    pub fetch_note: Option<(bool, String)>,
+    /// didn't follow, or that the session was off it, or that an import was cut short
+    /// (`App::read_imports`): which, and why, as shown.
+    pub fetch_note: Option<(Fetch, String)>,
     /// The known entries of Claude Code's folder that weren't there at its sandboxed session's
     /// start (`sandbox::Policy::absent`): while that session runs, they rest on Claude Code's
     /// rules alone for it, and its project's Sandbox row says so (`App::config_absent`).

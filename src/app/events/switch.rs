@@ -222,6 +222,58 @@ fn a_ticket_whose_clone_wasnt_made_goes_back_to_its_branch() {
     assert!(pending.adopt && pending.error.is_none());
 }
 
+/// A ticket added before its project was sandboxed, which never got a clone, restarts normally
+/// where it is: its worktree, its branch and its conversation stay its own, and nothing new is
+/// made.
+#[test]
+fn a_sandboxed_ticket_with_no_clone_restarts_normally_where_it_is() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let i = index(&app, "ENG-52");
+    let t = &mut app.tickets[i].t;
+    (t.sandboxed, t.session_id) = (true, Some("a1b2c3d4".into()));
+    let before = t.clone();
+    assert!(before.cwd != before.repo && before.branch.is_some());
+    press_switch(&mut app, "ENG-52");
+    let Mode::ConfirmSwitch(ask) = &app.mode else { panic!("not asked: {:?}", toast(&app)) };
+    assert!(ask.says[0].contains("where it is, not sandboxed"), "{:?}", ask.says);
+    assert!(!ask.says.iter().any(|s| s.contains("starts fresh")), "{:?}", ask.says);
+    app.on_key(key(KeyCode::Enter));
+    let t = saved().tickets.into_iter().find(|t| t.key == "ENG-52").unwrap();
+    assert!(!t.sandboxed && !t.review && t.pending_worktree.is_none(), "{:?}", toast(&app));
+    assert_eq!((&t.cwd, &t.branch), (&before.cwd, &before.branch));
+    assert_eq!(t.created_worktree, before.created_worktree);
+    assert_eq!(t.session_id.as_deref(), Some("a1b2c3d4"));
+}
+
+/// A ticket whose clone's record is gone restarts normally on the branch the clone worked on, and
+/// waits for the user, as that branch may have its commits; the clone's folder is said to stay.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_ticket_whose_clones_record_is_gone_keeps_its_branch() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let i = index(&app, "ENG-52");
+    let t = &mut app.tickets[i].t;
+    (t.sandboxed, t.clone_id) = (true, Some("0123456789abcdef".into()));
+    (t.cwd, t.branch) = ("/c/ENG-52".into(), Some("eng-52-work".into()));
+    press_switch(&mut app, "ENG-52");
+    let Mode::ConfirmSwitch(ask) = &app.mode else { panic!("not asked: {:?}", toast(&app)) };
+    assert!(ask.says[0].contains("a worktree on eng-52-work"), "{:?}", ask.says);
+    assert!(ask.says[1].contains("/c/ENG-52 stays as it is"), "{:?}", ask.says);
+    app.on_key(key(KeyCode::Enter));
+    let t = &app.tickets[i].t;
+    assert!(!t.sandboxed && t.clone_id.is_none());
+    let pending = t.pending_worktree.clone().unwrap();
+    assert_eq!(pending.branch.as_deref(), Some("eng-52-work"));
+    assert!(pending.review && !pending.adopt);
+    let said = toast(&app).unwrap_or_default();
+    assert!(
+        said.contains("/c/ENG-52 stays as it is") && said.contains("waits for Enter"),
+        "{said}"
+    );
+}
+
 /// A ticket whose worktree wasn't made yet restarts sandboxed on the branch it was to have,
 /// not a new one; not while its clone is still on its last fetch, which that worktree waits for.
 #[cfg(target_os = "linux")]

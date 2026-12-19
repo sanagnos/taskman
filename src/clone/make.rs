@@ -5,6 +5,7 @@
 
 use super::Record;
 use super::refs::{self, Op};
+use crate::git::NO_UPKEEP;
 use crate::jail::Host;
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -442,10 +443,11 @@ pub const NO_PUSH: &str = "/sandboxed-sessions-cannot-push/push-from-your-own-ch
 /// into the prepared `.git`, origin set to the user's repository (its branches as `origin/*`, and
 /// its copy of its remote's as `upstream/*`, which the session updates with `git fetch origin`),
 /// the fetch, and the record's branch checked out at its `start`, tracking origin's. With no
-/// configuration of the user's or the system's, none of the repository's hooks or filters, and
-/// every object checked as it comes. It's the only git that ever runs there on the host, before
-/// any session has. Some when the branch moved in the user's repository meanwhile: the clone
-/// starts at `start` all the same, where its work is followed from.
+/// configuration of the user's or the system's, none of the repository's hooks or filters, every
+/// object checked as it comes, and no git left running in the clone after it (`NO_UPKEEP`). It's
+/// the only git that ever runs there on the host, before any session has. Some when the branch
+/// moved in the user's repository meanwhile: the clone starts at `start` all the same, where its
+/// work is followed from.
 pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<String>, String> {
     let start = record.start.as_deref().ok_or("the clone's starting commit wasn't saved")?;
     let _working = super::folder::working(record, "making the repository in")?;
@@ -459,6 +461,7 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
         cmd.env("LC_ALL", "C");
         cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true"]);
         cmd.args(["-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false"]);
+        cmd.args(NO_UPKEEP);
         cmd.arg("-C").arg(clone);
         cmd
     };
@@ -551,7 +554,8 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::clone::{At, Stage, folder};
+    use crate::clone::folder::{self, Gone};
+    use crate::clone::{At, Stage};
     use std::path::PathBuf;
 
     thread_local! {
@@ -570,7 +574,8 @@ pub(crate) mod tests {
 
     pub(crate) fn git(host: &Host, dir: &Path, args: &[&str]) -> String {
         let mut cmd = host.own_git();
-        cmd.arg("-C").arg(dir).args(args);
+        // No git left running after it, which a test's deletion of its folder would race.
+        cmd.args(NO_UPKEEP).arg("-C").arg(dir).args(args);
         cmd.env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@e");
         cmd.env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@e");
         let o = crate::proc::run(&mut cmd, Duration::from_secs(20)).unwrap();
@@ -931,7 +936,7 @@ pub(crate) mod tests {
         std::fs::write(r.path.join(".vscode/launch.json"), "{}").unwrap();
         let untracked = git(&host, &r.path, &["status", "--porcelain", "-uall"]);
         assert_eq!(untracked, "?? .vscode/launch.json\n?? sub/.bashrc");
-        assert!(folder::delete(&r, At::Path, true).is_ok());
+        assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
     }
 
     /// A project whose `.git` is a file is cloned when it's a linked worktree, from the
@@ -967,7 +972,7 @@ pub(crate) mod tests {
                 let common = std::fs::canonicalize(main.join(".git")).unwrap();
                 assert_eq!(PathBuf::from(origin), common);
             }
-            assert!(folder::delete(&r, At::Path, true).is_ok());
+            assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
         }
     }
 
@@ -985,7 +990,7 @@ pub(crate) mod tests {
         let note = repository(&host, &repo, &r).unwrap().unwrap();
         assert!(note.contains("moved"), "{note}");
         assert_eq!(git(&host, &r.path, &["rev-parse", "HEAD"]), r.start.clone().unwrap());
-        assert!(folder::delete(&r, At::Path, true).is_ok());
+        assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
     }
 
     /// No hook of the user's repository runs for the branch, and none in the clone runs for its
@@ -1015,7 +1020,7 @@ pub(crate) mod tests {
         assert!(!clone_marker.exists(), "a hook in the clone ran");
         git(&host, &r.path, &["checkout", "-q", "-b", "probe"]);
         assert!(clone_marker.exists(), "the planted post-checkout hook didn't run");
-        assert!(folder::delete(&r, At::Path, true).is_ok());
+        assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
     }
 
     /// No git a clone's making runs reads the user's or the system's configuration: a trace
@@ -1041,7 +1046,32 @@ pub(crate) mod tests {
         repository(&host, &repo, &r).unwrap();
         undo_branch(&host, &repo, &r).unwrap();
         assert!(!trace.exists(), "a git read the user's configuration");
-        assert!(folder::delete(&r, At::Path, true).is_ok());
+        assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
+    }
+
+    /// No git a clone's making runs starts automatic gc or maintenance, which git 2.47 and later
+    /// leave running in the clone after the command has ended: a git tracing each command it runs
+    /// shows none.
+    #[test]
+    fn leaves_no_git_running_in_the_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut host, repo, mut r) = setup("upkeep");
+        let root = repo.parent().unwrap().to_path_buf();
+        let trace = root.join("trace");
+        let traced = root.join("traced/git");
+        std::fs::create_dir_all(traced.parent().unwrap()).unwrap();
+        let (to, real) = (trace.display(), host.programs.git.display());
+        std::fs::write(&traced, format!("#!/bin/sh\nGIT_TRACE='{to}' exec '{real}' \"$@\"\n"))
+            .unwrap();
+        std::fs::set_permissions(&traced, std::fs::Permissions::from_mode(0o755)).unwrap();
+        branch(&host, &repo, &r, false).unwrap();
+        r.identity = Some(folder::make(&r).unwrap());
+        host.programs.git = traced;
+        assert_eq!(repository(&host, &repo, &r), Ok(None));
+        let ran = std::fs::read_to_string(&trace).unwrap();
+        assert!(ran.contains("git fetch"), "nothing traced: {ran}");
+        assert!(!ran.contains("maintenance") && !ran.contains(" gc "), "{ran}");
+        assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
     }
 
     /// A clone that fails to build says why, at the step that failed; what it made is the
@@ -1054,7 +1084,7 @@ pub(crate) mod tests {
         r.start = Some("0".repeat(40));
         let why = repository(&host, &repo, &r).unwrap_err();
         assert!(why.contains("fetching the repository into the clone failed"), "{why}");
-        assert!(folder::delete(&r, At::Path, true).is_ok());
+        assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
         // Fetched, but a file in the way of the checkout.
         let (host, repo, mut r) = setup("fail-checkout");
         branch(&host, &repo, &r, false).unwrap();
@@ -1062,7 +1092,7 @@ pub(crate) mod tests {
         std::fs::write(r.path.join("README"), "in the way").unwrap();
         let why = repository(&host, &repo, &r).unwrap_err();
         assert!(why.starts_with("checking out the clone failed"), "{why}");
-        assert!(folder::delete(&r, At::Path, true).is_ok());
+        assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
     }
 
     /// No git on the host runs in a clone's repository for a project whose `.git` came to lead
@@ -1125,7 +1155,7 @@ pub(crate) mod tests {
         std::fs::write(repo.join(".git"), format!("gitdir: {}\nX\n", real.display())).unwrap();
         let why = undo_branch(&host, &repo, &r).unwrap_err();
         assert!(why.contains("names no folder git and taskman read alike"), "{why}");
-        assert!(folder::delete(&r, At::Path, true).is_ok());
+        assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
         crate::clone::forget_guard();
     }
 
@@ -1144,7 +1174,7 @@ pub(crate) mod tests {
         r.identity = Some(folder::make(&r).unwrap());
         assert_eq!(repository(&host, &repo, &r), Ok(None));
         assert_eq!(git(&host, &r.path, &["rev-parse", "HEAD"]), r.start.clone().unwrap());
-        assert!(folder::delete(&r, At::Path, true).is_ok());
+        assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
     }
 
     /// git in the user's repository finds nothing for itself: its git and common folders are
@@ -1194,7 +1224,7 @@ pub(crate) mod tests {
         r.identity = Some(folder::make(&r).unwrap());
         let why = repository(&host, &repo, &r).unwrap_err();
         assert!(why.contains("git's check of each object"), "{why}");
-        assert!(folder::delete(&r, At::Path, true).is_ok());
+        assert_eq!(folder::delete(&r, At::Path, true), Ok(Gone::Removed));
         assert!(fsck_refused("fatal: fsck error in packed object"));
         assert!(fsck_refused("error in object: unshallow"));
         assert!(!fsck_refused(

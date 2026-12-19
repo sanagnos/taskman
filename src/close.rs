@@ -244,6 +244,9 @@ pub enum Worktree {
     /// A sandboxed session's clone, which a close keeps once its work is fetched when it was
     /// ready (true), and otherwise takes away, as it holds no work.
     Clone(PathBuf, bool),
+    /// A sandboxed session's clone whose record is gone: nothing takes it away, fetches it or
+    /// closes it off, so its folder stays as it is.
+    Unrecorded(PathBuf),
     /// `--keep-worktree`.
     Asked(PathBuf),
     /// Kept, and why: the removal check found work in it, or it changed meanwhile.
@@ -356,6 +359,12 @@ pub fn line(name: &str, project: &str, o: &Outcome) -> Line {
                  was made of it is taken away",
                 untrusted::path(p)
             ),
+            Worktree::Unrecorded(p) => format!(
+                "Closed {name}. Its sandboxed clone's record is gone, so its folder at {} stays \
+                 as it is, not closed off, and may hold work that wasn't fetched: copy out what \
+                 you want and delete it, then add the ticket again",
+                untrusted::path(p)
+            ),
             Worktree::Asked(p) => kept(p, " (--keep-worktree)"),
             Worktree::Kept(p, why) => kept(p, &format!(": {why}")),
             Worktree::Removed(done) => format!("Closed {name}. {done}"),
@@ -384,6 +393,11 @@ pub fn toast(from: Option<&str>, done: &[(String, Outcome)]) -> Option<String> {
         .iter()
         .filter_map(|(n, o)| match o {
             Outcome::Closed(Worktree::Kept(_, why)) => Some(format!("{n}'s worktree ({why})")),
+            Outcome::Closed(Worktree::Unrecorded(p)) => Some(format!(
+                "{n}'s sandboxed clone at {} as it is (its record is gone; copy out what you want \
+                 and delete it)",
+                untrusted::path(p)
+            )),
             _ => None,
         })
         .collect();
@@ -714,6 +728,10 @@ mod tests {
             text(Outcome::Closed(Worktree::Asked(wt.clone()))),
             Line::ok("Closed ENG-52. Kept ~/taskman-ENG-52 (--keep-worktree)")
         );
+        let said = text(Outcome::Closed(Worktree::Unrecorded(wt.clone())));
+        assert!(said.ok, "{said:?}");
+        assert!(said.text.contains("its folder at ~/taskman-ENG-52 stays as it is"), "{said:?}");
+        assert!(!said.text.contains("taken away"), "{said:?}");
         assert_eq!(
             text(Outcome::Closed(Worktree::NotOurs(wt))),
             Line::ok("Closed ENG-52. Kept ~/taskman-ENG-52: taskman didn't create it")
@@ -740,6 +758,9 @@ mod tests {
             )
         );
         assert_eq!(toast(None, &done[..1]).as_deref(), Some("Closed ENG-52"));
+        let gone = [("ENG-55".to_string(), Outcome::Closed(Worktree::Unrecorded("/w/c".into())))];
+        let said = toast(None, &gone).unwrap();
+        assert!(said.contains("kept ENG-55's sandboxed clone at /w/c as it is"), "{said}");
         assert_eq!(toast(None, &done[2..]), None);
     }
 }

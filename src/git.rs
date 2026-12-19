@@ -33,6 +33,18 @@ const LOCATION_VARS: [&str; 7] = [
 /// every file itself: the same answer, as slowly as with no monitor.
 const OVERRIDES: [&str; 2] = ["core.fsmonitor=false", "log.showSignature=false"];
 
+/// No automatic gc or maintenance, for git on a repository taskman makes or fetches into for
+/// itself, and a test's: a fetch or a commit starts `git maintenance run --auto`, which since git
+/// 2.47 carries on in the background once the command has ended, holding a lock in
+/// `.git/objects` and perhaps writing packs, so a folder deleted soon after (a clone whose making
+/// failed past its fetch, a test's scratch folder) would be written into as it's removed, and its
+/// deletion fail. git that taskman runs in a user's repository for them keeps the user's.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only clones use it, on Linux; tests use it everywhere")
+)]
+pub(crate) const NO_UPKEEP: [&str; 4] = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
+
 /// How long git gets to say whether it trusts a repository (`trusted`), where the caller has no
 /// limit of its own.
 const ASK_LIMIT: Duration = Duration::from_secs(10);

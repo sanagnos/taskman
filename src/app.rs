@@ -85,7 +85,7 @@ pub use poll::{AgentState, Status};
 pub use reorder::Piece;
 pub use settings::{Settings, SettingsItem};
 pub use sync::Remote;
-pub use ticket::{Away, Blocked, New, TicketView};
+pub use ticket::{Away, Blocked, Fetch, New, TicketView};
 
 /// Stops a Claude background session by its id.
 type Stopper = dyn Fn(&str) -> Result<(), String> + Send + Sync;

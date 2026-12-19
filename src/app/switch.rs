@@ -66,6 +66,16 @@ pub(super) fn free_folder(base: PathBuf, taken: &[PathBuf]) -> PathBuf {
         .unwrap_or(base)
 }
 
+/// What's said of a session that a normal restart leaves waiting (`Ticket::review`).
+const WAITS: &str = "its session waits for Enter, so you can look at its branch first";
+
+/// Whether a sandboxed `t` restarted normally stays in the folder it has, on its conversation: an
+/// agent, or a ticket added before its project was sandboxed, which never left its worktree or the
+/// main checkout (`store::chosen`).
+fn stays(t: &store::Ticket) -> bool {
+    t.agent.is_some() || (t.clone_id.is_none() && t.pending_worktree.is_none())
+}
+
 impl App {
     /// `prefix S` on the selected session: says why it can't switch, or asks, its worktree
     /// checked on a thread first when it's leaving one.
@@ -179,7 +189,7 @@ impl App {
         #[cfg(not(target_os = "linux"))]
         let record: Option<&crate::clone::Record> = None;
         let ready = record.filter(|r| r.stage == crate::clone::Stage::Ready);
-        match (sandboxed, branch) {
+        match (sandboxed, &branch) {
             (true, Some(b)) if t.cwd != t.repo => {
                 says.push(format!(
                     "Its worktree {} is removed, its branch {b} kept, and a clone of its own is \
@@ -226,14 +236,33 @@ impl App {
                         "The clone is kept at {}, closed off, with anything not committed in it.",
                         untrusted::path(&r.path)
                     ));
+                    // Its session off its branch, say: what that fetch won't bring.
+                    if let Some((_, why)) = &self.tickets[i].fetch_note {
+                        says.push(format!("At its last fetch: {why}."));
+                    }
                     says.push(
                         "Its session then waits for Enter: look at the clone's commits first, as \
                          it would run them unsandboxed (CLAUDE.md, .claude settings, hooks)."
                             .into(),
                     );
                 }
-                None if t.agent.is_some() => {
-                    says.push(format!("It starts in {}, not sandboxed.", store::tilde(&t.repo)));
+                None if stays(t) => {
+                    says.push(format!(
+                        "It starts in {}, where it is, not sandboxed.",
+                        untrusted::path(&t.cwd)
+                    ));
+                }
+                // Its record gone, nothing fetches its clone's work or closes it off.
+                None if t.clone_id.is_some() && record.is_none() => {
+                    says.push(match branch {
+                        Some(b) => format!("It gets a worktree on {b}, not sandboxed."),
+                        None => "It gets a worktree, not sandboxed.".into(),
+                    });
+                    says.push(format!(
+                        "Its sandboxed clone's record is gone, so its folder at {} stays as it is, \
+                         not closed off, and may hold work that wasn't fetched.",
+                        untrusted::path(&t.cwd)
+                    ));
                 }
                 None => {
                     let carried = (record.map(|r| r.branch.as_str()))
@@ -247,7 +276,7 @@ impl App {
                 }
             },
         }
-        if t.agent.is_none() {
+        if t.agent.is_none() && (sandboxed || !stays(t)) {
             says.push("Its conversation starts fresh, in the new folder.".into());
         }
         says
@@ -388,6 +417,15 @@ impl App {
     fn make_normal(&mut self, i: usize) {
         self.tickets[i].stop_session();
         let before = self.tickets[i].t.clone();
+        if stays(&before) {
+            let review = self.clone_worked(&before);
+            let t = &mut self.tickets[i].t;
+            t.sandboxed = false;
+            t.review |= review;
+            let held = if review { format!("; {WAITS}") } else { String::new() };
+            let said = format!("restarts normally, where it is{held}");
+            return self.switched(i, before, None, &said);
+        }
         let clones = self.clones.clone();
         let t = &self.tickets[i].t;
         #[cfg(target_os = "linux")]
@@ -398,7 +436,10 @@ impl App {
         // The branch it was to work on when its clone isn't made (yet): the one carried over to
         // it, or its record's.
         let branch = (record.as_ref().map(|r| r.branch.clone()))
-            .or_else(|| t.pending_worktree.as_ref().and_then(|w| w.branch.clone()));
+            .or_else(|| t.pending_worktree.as_ref().and_then(|w| w.branch.clone()))
+            // Its clone's record gone, the branch it worked on.
+            .or_else(|| t.clone_id.as_ref().and(t.branch.clone()));
+        let unrecorded = (t.clone_id.is_some() && record.is_none()).then(|| t.cwd.clone());
         // Its record's, or what was carried over to a clone that wasn't made.
         let carried = t.pending_worktree.as_ref().is_some_and(|w| w.adopt);
         let adopted = record.as_ref().map_or(carried, |r| r.adopted);
@@ -409,21 +450,22 @@ impl App {
                 worktree::folder_path(self.projects[p].worktrees.folder_format(), &t.repo, &t.key);
             free_folder(base, &self.clone_paths())
         });
-        let pending = t.agent.is_none().then(|| PendingWorktree {
+        let pending = PendingWorktree {
             branch: branch.clone(),
             folder,
             adopt: adopted,
             set_ref,
-            review: self.clone_worked(t),
+            // With its record gone, its branch may still have what its clone's session committed.
+            review: self.clone_worked(t) || unrecorded.is_some(),
             ..Default::default()
-        });
+        };
         #[cfg(target_os = "linux")]
         self.close_clone(&before);
         let t = &mut self.tickets[i].t;
         t.sandboxed = false;
         t.clone_id = None;
-        let held = pending.as_ref().is_some_and(|w| w.review);
-        t.pending_worktree = pending;
+        let held = pending.review;
+        t.pending_worktree = Some(pending);
         let said = match (&ready, &branch) {
             (Some(r), Some(b)) => format!(
                 "restarts normally, in a worktree on {} once its clone's work is fetched; the \
@@ -433,17 +475,20 @@ impl App {
             ),
             _ => "restarts normally".into(),
         };
-        let said = if held {
-            format!("{said}; its session waits for Enter, so you can look at its branch first")
-        } else {
-            said
+        let said = match unrecorded {
+            Some(path) => format!(
+                "{said}; its clone's record is gone, so its folder at {} stays as it is, not \
+                 closed off, and may hold work that wasn't fetched",
+                untrusted::path(&path)
+            ),
+            None => said,
         };
+        let said = if held { format!("{said}; {WAITS}") } else { said };
         self.moved(i, before, Some(clones), &said);
     }
 
     /// Ticket `i`'s new folder settled: in the main checkout until the pending one is made, with
-    /// a fresh conversation for a ticket, as a new folder starts one. Saved, or put back as it
-    /// was (`before`, and the clones' records), and the session asked for.
+    /// a fresh conversation for a ticket, as a new folder starts one (then `switched`).
     fn moved(
         &mut self,
         i: usize,
@@ -454,10 +499,20 @@ impl App {
         let t = &mut self.tickets[i].t;
         t.cwd = t.repo.clone();
         t.created_worktree = false;
-        if t.agent.is_none() {
-            (t.session_id, t.fork, t.prompt_snapshot_off) = (None, None, false);
-        }
-        let name = untrusted::line(t.display()).to_string();
+        (t.session_id, t.fork, t.prompt_snapshot_off) = (None, None, false);
+        self.switched(i, before, clones, said);
+    }
+
+    /// Ticket `i`, restarted as it was asked: saved, or put back as it was (`before`, and the
+    /// clones' records), and its session asked for.
+    fn switched(
+        &mut self,
+        i: usize,
+        before: store::Ticket,
+        clones: Option<Vec<crate::clone::Record>>,
+        said: &str,
+    ) {
+        let name = untrusted::line(self.tickets[i].t.display()).to_string();
         if let Err(e) = self.try_save() {
             self.tickets[i].t = before;
             if let Some(clones) = clones {
@@ -469,6 +524,8 @@ impl App {
         // why it waits (`Ticket::review`).
         self.tickets[i].end = None;
         self.tickets[i].status.state = super::AgentState::NotStarted;
+        // What its clone's last fetch came to, which a worktree has none of.
+        self.tickets[i].fetch_note = None;
         // The user's own ask for its session, at its CLI's usage limit too.
         self.ask_for(i);
         self.toast(format!("{name} {said}"));

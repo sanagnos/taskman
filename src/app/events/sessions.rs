@@ -1170,7 +1170,7 @@ fn a_sandboxed_project_starts_nothing_off_linux() {
     (tv.t.cwd, tv.status.state, tv.end) = (folder, AgentState::NotStarted, None);
     app.select(i);
     app.ensure_selected_session();
-    let said = "Sandboxed sessions are Linux only for now: turn Sandbox off for this project";
+    let said = "Sandboxed sessions are Linux only for now: run the session normally";
     let end = &app.tickets[i].end;
     assert!(matches!(end, Some(crate::session::End::StartFailed(w)) if w == said), "{end:?}");
     assert!(app.tickets[i].session.is_none() && app.spawned.is_empty());

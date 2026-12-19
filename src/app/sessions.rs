@@ -368,8 +368,7 @@ impl App {
                 drop(hold);
                 let tv = &mut self.tickets[i];
                 tv.end = Some(End::StartFailed(
-                    "Sandboxed sessions are Linux only for now: turn Sandbox off for this project"
-                        .into(),
+                    "Sandboxed sessions are Linux only for now: run the session normally".into(),
                 ));
                 tv.status.state = AgentState::Exited;
             }

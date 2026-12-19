@@ -6,7 +6,7 @@
 
 use super::sync::Sender;
 use super::toasts::Level;
-use super::{App, Id, Msg, TicketView};
+use super::{App, Fetch, Id, Msg, TicketView};
 use crate::clone::{self, Action, At, Found, Record, Seen, Stage, folder, make};
 use crate::jail::Host;
 use crate::store;
@@ -99,8 +99,8 @@ pub(in crate::app) struct Retry {
     pub(in crate::app) g: u64,
     tries: u32,
     pub(in crate::app) next: Instant,
-    /// What its note says: whether nothing came across, and why.
-    note: (bool, String),
+    /// What its note says: what came across, and why.
+    note: (Fetch, String),
 }
 
 /// How often kept records' folders are looked at again (`look_at_kept`).
@@ -118,22 +118,39 @@ pub(in crate::app) fn retry_wait(first: Duration, tries: u32) -> Duration {
 }
 
 /// What a ticket's note says of an import's outcome `p` (`TicketView::fetch_note`): none when its
-/// branch came across and followed.
-fn note_of(p: &clone::import::Published) -> Option<(bool, String)> {
+/// branch came across and followed, and the session was on it.
+fn note_of(p: &clone::import::Published) -> Option<(Fetch, String)> {
     use clone::import::State;
     let why = crate::untrusted::line(&p.why);
     match p.state {
-        State::Fetched => None,
-        State::Kept => Some((false, why)),
-        State::None => Some((true, why)),
+        State::Fetched if p.why.is_empty() => None,
+        State::Fetched => Some((Fetch::OffBranch, why)),
+        State::Kept => Some((Fetch::Kept, why)),
+        State::None => Some((Fetch::NotFetched, why)),
+    }
+}
+
+/// Whether record `r`'s last work may be only in its clone, for deleting its project: Closing
+/// with a close that hasn't fetched it (`close`: whether its last try brought nothing, None before
+/// any); or Kept without its last published outcome proving it was (fetched, or kept at
+/// `import` with a commit), such as one whose close found its branch gone (`import::settled`), or
+/// one recovery kept, or whose outcome can't be read.
+fn work_unfetched(r: &Record, close: Option<bool>) -> bool {
+    use clone::import::State;
+    match r.stage {
+        Stage::Closing => close.is_none_or(|unfetched| unfetched),
+        Stage::Kept => !clone::import::published(&store::state_dir(), &r.id).is_some_and(|p| {
+            p.state == State::Fetched || (p.state == State::Kept && p.commit.is_some())
+        }),
+        _ => false,
     }
 }
 
 /// What a toast says of ticket `name`'s import's `note` (`TicketView::fetch_note`).
-fn fetch_toast(name: &str, (none, why): &(bool, String)) -> String {
-    match none {
-        true => format!("{name}'s branch wasn't fetched: {why}"),
-        false => format!("{name}: {why}"),
+fn fetch_toast(name: &str, (fetch, why): &(Fetch, String)) -> String {
+    match fetch {
+        Fetch::NotFetched => format!("{name}'s branch wasn't fetched: {why}"),
+        Fetch::Kept | Fetch::OffBranch => format!("{name}: {why}"),
     }
 }
 
@@ -829,7 +846,7 @@ impl App {
                 && clone::import::interrupted(m)
         });
         let note = match (imports.interrupted, &imports.retry) {
-            (true, _) => Some((true, CUT_SHORT.to_string())),
+            (true, _) => Some((Fetch::NotFetched, CUT_SHORT.to_string())),
             (false, Some(r)) => Some(r.note.clone()),
             (false, None) => published.as_ref().and_then(note_of),
         };
@@ -919,13 +936,15 @@ impl App {
             }
             // A newer one's outcome stands.
             Ran::Unpublished(_, None) => None,
-            Ran::Unpublished(Ok(_), Some(why)) => Some((false, why)),
-            Ran::Unpublished(Err(_), Some(why)) | Ran::NotRun(why) => Some((true, why)),
+            Ran::Unpublished(Ok(_), Some(why)) => Some((Fetch::Kept, why)),
+            Ran::Unpublished(Err(_), Some(why)) | Ran::NotRun(why) => {
+                Some((Fetch::NotFetched, why))
+            }
         };
         let failing = failed.is_some();
-        if let Some((none, why)) = failed {
+        if let Some((fetch, why)) = failed {
             let tries = imports.retry.as_ref().filter(|r| r.g == g).map_or(0, |r| r.tries) + 1;
-            let note = (none, format!("{}; it's tried again", crate::untrusted::line(why)));
+            let note = (fetch, format!("{}; it's tried again", crate::untrusted::line(why)));
             let next = Instant::now() + retry_wait(first, tries);
             imports.retry = Some(Retry { g, tries, next, note });
         }
@@ -1055,32 +1074,43 @@ impl App {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Closing record `id`'s final import published `p`, which brought its work: it's Kept, said
-    /// with its path and how to look inside or delete it, and closed off, as a session's files
-    /// may make tools that read them run code (git's settings, say).
+    /// Closing record `id`'s final import published `p`, which brought its work, or found its
+    /// branch gone: it's Kept, said with its path and how to look inside or delete it, and closed
+    /// off, as a session's files may make tools that read them run code (git's settings, say).
     fn closed(&mut self, id: &str, p: &clone::import::Published) {
         let Some(r) = self.record(id) else { return };
         self.clones[r].stage = Stage::Kept;
         if let Err(e) = self.try_save() {
             // Closing still, as saved: its close runs again, for another generation.
             self.clones[r].stage = Stage::Closing;
-            let said = format!("its work was fetched, but couldn't save that it's kept: {e}");
-            return self.close_failed(id, &said, false, true);
+            let done = match p.commit {
+                Some(_) => "its work was fetched",
+                None => "its branch is gone from its clone",
+            };
+            let said = format!("{done}, but couldn't save that it's kept: {e}");
+            return self.close_failed(id, &said, p.commit.is_none(), true);
         }
         self.imports(id).close = None;
         let record = &self.clones[r];
         let (key, path) = (record.owner.key.clone(), crate::untrusted::path(&record.path));
+        let branch = crate::untrusted::line(&record.branch);
         let brought = match p.state {
             clone::import::State::Kept => crate::untrusted::line(&p.why),
-            _ => format!("its work is on {}", crate::untrusted::line(&record.branch)),
+            _ if p.why.is_empty() => format!("its work is on {branch}"),
+            // Fetched, but the session wasn't on its branch (`import::settled`).
+            _ => format!("its work on {branch} is fetched, but {}", crate::untrusted::line(&p.why)),
         };
-        // A ticket waiting on this close for its new folder, on a branch that hasn't these commits.
-        if p.state == clone::import::State::Kept {
+        // A ticket waiting on this close for its new folder, on a branch that hasn't all its work:
+        // the branch didn't move, or the session committed off it.
+        if p.state == clone::import::State::Kept || !p.why.is_empty() {
             let owner = &record.owner;
-            let left = format!(
-                "its last clone's commits aren't on {}: {brought}; that clone is kept at {path}",
-                crate::untrusted::line(&record.branch)
-            );
+            let left = match p.state {
+                clone::import::State::Kept => {
+                    format!("its last clone's commits aren't on {branch}: {brought}")
+                }
+                _ => format!("its last clone: {brought}"),
+            };
+            let left = format!("{left}; that clone is kept at {path}");
             let waiting = self.tickets.iter_mut().filter(|tv| tv.t.agent.is_none());
             for tv in waiting.filter(|tv| tv.t.is(&owner.repo, &owner.key)) {
                 if let Some(w) = &mut tv.t.pending_worktree {
@@ -1129,7 +1159,7 @@ impl App {
             .filter(|r| r.owner.repo == repo && self.let_go_with_project(r))
             .map(|r| {
                 let close = self.imports.get(&r.id).and_then(|i| i.close.as_ref());
-                let unfetched = r.stage == Stage::Closing && close.is_none_or(|c| c.unfetched);
+                let unfetched = work_unfetched(r, close.map(|c| c.unfetched));
                 forgotten(&r.owner.key, &crate::untrusted::path(&r.path), unfetched, Ok(()))
             })
             .collect()
@@ -1153,7 +1183,7 @@ impl App {
         let said: Vec<(Record, bool)> = (records.into_iter())
             .map(|r| {
                 let close = self.imports.remove(&r.id).and_then(|i| i.close);
-                let unfetched = r.stage == Stage::Closing && close.is_none_or(|c| c.unfetched);
+                let unfetched = work_unfetched(&r, close.map(|c| c.unfetched));
                 (r, unfetched)
             })
             .collect();

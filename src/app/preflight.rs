@@ -157,6 +157,7 @@ impl App {
             cwd: t.cwd.clone(),
             clone_id: t.clone_id.clone(),
             record: record.cloned(),
+            held: self.held_why(t),
             clones,
             others,
             projects: (self.projects.iter())
@@ -370,7 +371,7 @@ mod tests {
         assert!(!policy.toolchains.contains(&p("/opt")), "{:?}", policy.toolchains);
         // Named, with what to do.
         let why = "it holds or is inside project ops's checkout (/opt/ops): move that project \
-                   elsewhere to have it shown, or turn Sandbox off";
+                   elsewhere to have it shown";
         assert!(policy.left_out.contains(&(p("/opt"), why.into())), "{:?}", policy.left_out);
         s.readable = vec!["/opt/ops/docs".into()];
         let refused = crate::sandbox::preflight::judge_machine(&s, &look).unwrap_err();
@@ -404,7 +405,7 @@ mod tests {
         let policy = judge_machine(&s, &look).unwrap();
         assert!(!policy.toolchains.contains(&p("/opt")), "{:?}", policy.toolchains);
         let why = "it holds or is inside project ops's git folder (/opt/repos/ops.git): move that \
-                   repository elsewhere to have it shown, or turn Sandbox off";
+                   repository elsewhere to have it shown";
         assert!(policy.left_out.contains(&(p("/opt"), why.into())), "{:?}", policy.left_out);
         for (readable, ok) in
             [("/opt/tools", true), ("/opt/repos", false), ("/opt/repos/ops.git/objects", false)]

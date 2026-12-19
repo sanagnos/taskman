@@ -294,11 +294,14 @@ impl App {
             let plan = if tv.t.agent.is_some() || path == repo {
                 Plan::Done(close::Outcome::Closed(close::Worktree::None))
             } else if let Some(id) = &tv.t.clone_id {
-                let ready = self
-                    .clones
-                    .iter()
-                    .any(|r| &r.id == id && r.stage == crate::clone::Stage::Ready);
-                Plan::Done(close::Outcome::Closed(close::Worktree::Clone(path, ready)))
+                let stage = self.clones.iter().find(|r| &r.id == id).map(|r| r.stage);
+                Plan::Done(close::Outcome::Closed(match stage {
+                    // Nothing of taskman's knows it now: `close_clone` leaves it.
+                    None => close::Worktree::Unrecorded(path),
+                    Some(stage) => {
+                        close::Worktree::Clone(path, stage == crate::clone::Stage::Ready)
+                    }
+                }))
             } else if !own_worktree(tv) {
                 Plan::Done(close::Outcome::Closed(close::Worktree::NotOurs(path)))
             } else if close.keep_worktree {

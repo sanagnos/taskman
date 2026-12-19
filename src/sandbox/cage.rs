@@ -160,8 +160,7 @@ pub fn config_layout(
                 return Err(format!(
                     "{} isn't a plain file, as Claude Code writes it: a sandboxed session could \
                      have made it a link, which your other sessions would write your login \
-                     through. Remove it and run /login in Claude Code, or turn Sandbox off for \
-                     this project",
+                     through. Remove it and run /login in Claude Code, or run the session normally",
                     shown(&at)
                 ));
             }
@@ -202,7 +201,7 @@ pub fn config_layout(
             if real.starts_with(&real_cfg) || real.starts_with(cfg) {
                 return Err(format!(
                     "{} leads into Claude Code's folder, which sandboxed sessions can write: \
-                     replace it with what it leads to, or turn Sandbox off for this project",
+                     replace it with what it leads to, or run the session normally",
                     shown(&at)
                 ));
             }
@@ -235,7 +234,7 @@ pub fn config_layout(
 fn not_plain(at: &Path) -> String {
     format!(
         "{} is neither a file nor a folder, which a sandboxed session could have made to stop the \
-         next one: remove it, or turn Sandbox off for this project",
+         next one: remove it, or run the session normally",
         crate::untrusted::path(at)
     )
 }
@@ -601,7 +600,7 @@ pub fn build(inputs: &CageInputs) -> Result<Cage, String> {
     if let Some(s) = i.look.shown.iter().find(|s| kept.iter().any(|k| k.starts_with(s))) {
         return Err(format!(
             "{} holds your home folder, the config folder or the clone, which the sandbox keeps \
-             apart: take it out of Also readable, or turn Sandbox off for this project",
+             apart: take it out of Also readable, or run the session normally",
             crate::untrusted::path(s)
         ));
     }
@@ -738,8 +737,7 @@ fn environment(i: &CageInputs) -> Result<Vec<(OsString, OsString)>, String> {
             if v.as_encoded_bytes().contains(&b'@') {
                 return Err(format!(
                     "{k} holds a user name or password, which a sandboxed session would be given: \
-                     use a proxy without credentials in the URL, or turn Sandbox off for this \
-                     project"
+                     use a proxy without credentials in the URL, or run the session normally"
                 ));
             }
             env.push((k.into(), v));
