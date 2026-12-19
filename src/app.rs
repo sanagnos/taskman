@@ -185,6 +185,8 @@ pub struct Seen {
     width: u16,
     /// The last frame had no room to show a row between its edge rows.
     short: bool,
+    /// Since when the frames have said that Enter keeps the links, rather than shows more.
+    offered: Option<Instant>,
 }
 
 #[cfg(target_os = "linux")]
@@ -198,7 +200,7 @@ impl Seen {
         if drawn.start <= self.rows {
             self.rows = self.rows.max(drawn.end);
         }
-        self.short = height < 3 && height < total;
+        self.short = width == 0 || height < 3 && height < total;
     }
 
     /// Whether every row has been drawn; false before the first frame.
@@ -213,6 +215,24 @@ impl ConfigOffer {
     /// Enter shows more, and keeps them only once all has.
     pub fn unseen(&self) -> bool {
         self.first && !self.links.is_empty() && !self.seen.all()
+    }
+
+    /// Notes that a frame said Enter keeps the links, or (`more`) shows more of them; true when
+    /// what it drew changes that, so another frame is due to say so.
+    pub fn said(&mut self, more: bool) -> bool {
+        match more || self.unseen() {
+            true => self.seen.offered = None,
+            false => _ = self.seen.offered.get_or_insert_with(Instant::now),
+        }
+        more != self.unseen()
+    }
+
+    /// Whether Enter answers: for a session's links, only once a frame has said for `ASK_ARMS` that
+    /// it keeps them, so an Enter held or pressed again to see more doesn't.
+    fn answers(&self) -> bool {
+        !self.first
+            || self.links.is_empty()
+            || self.seen.offered.is_some_and(|at| at.elapsed() >= ASK_ARMS)
     }
 
     /// Scrolls to the first row not seen yet, under the edge row; false when the screen is too

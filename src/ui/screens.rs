@@ -851,6 +851,11 @@ fn sandbox_config_offer() {
     // For a session of a project whose default is off: kept on a yes only.
     let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
     (offer.first, offer.links) = (true, vec![("skills".into(), "../dotfiles/skills".into())]);
+    offer.seen = Default::default();
+    // The frame that first shows them all asks for the one that says Enter keeps them.
+    app.take_redraw();
+    assert!(draw(&mut app, 100, 30).contains("Enter more"));
+    assert!(app.dirty.load(std::sync::atomic::Ordering::Relaxed));
     assert_snapshot!("sandbox_config_offer_for_a_session", draw(&mut app, 100, 30));
 }
 

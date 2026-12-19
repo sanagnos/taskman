@@ -273,8 +273,9 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
 fn draw_config_offer(f: &mut Frame, app: &mut App) {
     let Mode::OfferConfig(offer) = &mut app.mode else { return };
     let folder = crate::store::tilde(&offer.cfg);
+    let more = offer.unseen();
     let keys: &[(&str, &str)] = match (offer.first, offer.links.is_empty()) {
-        _ if offer.unseen() => &[("Enter", "more"), ("Esc", "don't keep")],
+        _ if more => &[("Enter", "more"), ("Esc", "don't keep")],
         (true, false) if offer.absent.is_empty() => {
             &[("Enter", "keep as mine"), ("Esc", "don't keep")]
         }
@@ -372,6 +373,9 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
     };
     let drawn = draw_ask(f, &question, body, note, keys, &mut offer.view);
     offer.seen.drew(drawn.width, drawn.rows, drawn.total, drawn.height);
+    if offer.said(more) {
+        app.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The ticket's links, then the session's newest first (`prefix l`): the text each showed, its URL
@@ -1577,7 +1581,9 @@ fn draw_scrolled(f: &mut Frame, area: Rect, text: &Scrolled, view: &mut Scroll) 
         let x = (area.x + col).min(area.right().saturating_sub(1));
         f.set_cursor_position((x, at_row(row_of[line])));
     }
-    Drawn { rows: first..end, total, width, height: view_h }
+    // With no column to draw in, no row was.
+    let rows = if area.width == 0 { 0..0 } else { first..end };
+    Drawn { rows, total, width: area.width, height: view_h }
 }
 
 /// Narrower than its labels and this, a form puts each field's value and hint under its label

@@ -158,6 +158,11 @@ impl App {
                     "Kept {kept} {links} as yours, but not all made: taskman {why}"
                 ));
             }
+            (Err(why), _) if offer.first && kept > 0 => self.error(format!(
+                "Couldn't save that the {links} in {folder} {} yours, so a sandboxed start refuses \
+                 at one; and not all made: taskman {why}",
+                if kept == 1 { "is" } else { "are" }
+            )),
             (Err(why), _) => self.error(format!("Not all made: taskman {why}")),
             (Ok(()), false) if offer.first && kept > 0 => self.warn(format!(
                 "Not kept as yours: {kept} {links} in {folder}. A sandboxed start refuses at one \

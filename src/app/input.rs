@@ -319,6 +319,9 @@ impl App {
                     }
                     return;
                 }
+                if key.code == KeyCode::Enter && !offer.answers() {
+                    return;
+                }
                 let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)
                 else {
                     unreachable!()

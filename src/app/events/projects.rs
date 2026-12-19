@@ -817,6 +817,13 @@ fn the_sandbox_row_names_what_claudes_folder_lacks_from_the_start() {
     assert_eq!(app.config_absent(&repo), ["ide"]);
 }
 
+/// As if the frames had said for `ASK_ARMS` that Enter keeps the links, if the last one did.
+#[cfg(target_os = "linux")]
+fn arm_offer(app: &mut App) {
+    let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(app)) };
+    offer.seen.offered = offer.seen.offered.and(ago(crate::app::ASK_ARMS.as_secs_f32()));
+}
+
 /// Restarts `ticket`, put in the main checkout, sandboxed.
 #[cfg(target_os = "linux")]
 fn goes_sandboxed(app: &mut App, ticket: &str) {
@@ -847,6 +854,8 @@ fn a_session_chosen_sandboxed_asks_about_links_not_kept() {
         let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(app)) };
         offer.shown -= crate::app::ASK_ARMS;
         draw(app, 120, 40);
+        draw(app, 120, 40);
+        arm_offer(app);
         app.on_key(key(code));
         assert!(matches!(app.mode, Mode::Normal), "Settings opened");
     };
@@ -912,6 +921,7 @@ fn a_sessions_links_are_kept_only_once_seen() {
     draw(&mut app, 80, 24);
     app.on_key(key(KeyCode::End));
     draw(&mut app, 80, 24);
+    arm_offer(&mut app);
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept unseen");
     for _ in 0..60 {
@@ -920,17 +930,35 @@ fn a_sessions_links_are_kept_only_once_seen() {
     }
     assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept with no room");
     assert!(toast(&app).unwrap_or_default().contains("taller"), "{:?}", toast(&app));
-    // Opened again, with a frame for each Enter.
+    // Opened again, with a frame for each Enter; a resize part-way starts over, as its rows wrap
+    // otherwise.
     let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
     (offer.view, offer.seen) = Default::default();
     let mut seen = String::new();
+    let mut resized = false;
     for _ in 0..20 {
-        seen.push_str(&draw(&mut app, 80, 24));
-        let Mode::OfferConfig(offer) = &app.mode else { break };
-        let last = !offer.unseen();
+        let screen = draw(&mut app, 80, 24);
+        seen.push_str(&screen);
+        let Mode::OfferConfig(offer) = &app.mode else { unreachable!() };
+        if !offer.unseen() {
+            if std::mem::replace(&mut resized, true) {
+                // The frame that shows the last row still says Enter shows more, so Enter there
+                // keeps nothing; nor does one on the next, pressed too soon to have read it.
+                assert!(screen.contains("Enter more"), "{screen}");
+                break;
+            }
+            draw(&mut app, 60, 24);
+            let Mode::OfferConfig(offer) = &app.mode else { unreachable!() };
+            assert!(offer.unseen(), "rows wrapped otherwise taken as seen");
+        }
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(last, matches!(app.mode, Mode::Normal), "answered unseen, or not at the end");
     }
+    app.on_key(key(KeyCode::Enter));
+    assert!(draw(&mut app, 80, 24).contains("Enter make and keep"));
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept too soon");
+    arm_offer(&mut app);
+    app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::Normal), "never answered");
     for n in 0..20 {
         assert!(seen.contains(&format!("a{n:02} → ../dotfiles/{n}")), "a{n:02} never in view");
@@ -942,6 +970,27 @@ fn a_sessions_links_are_kept_only_once_seen() {
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains("Kept 21 links") && said.contains("empty there"), "{said}");
     assert!(cfg.join("ide").is_dir(), "nothing made");
+}
+
+/// Links kept when not all the folder lacks could be made: the toast says both.
+#[cfg(target_os = "linux")]
+#[test]
+fn links_kept_with_not_all_made_says_both() {
+    let mut app = acme_app();
+    let offer = crate::app::ConfigOffer {
+        repo: app.projects[0].repo.clone(),
+        cfg: store::Cli::Claude.home().join("missing"),
+        absent: vec!["ide"],
+        links: vec![("skills".into(), "../dotfiles/skills".into())],
+        first: true,
+        shown: std::time::Instant::now(),
+        view: Default::default(),
+        seen: Default::default(),
+    };
+    app.answer_offer(offer, true);
+    assert_eq!(saved().projects[0].sandbox_links.len(), 1);
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("Kept 1 link as yours, but not all made"), "{said}");
 }
 
 /// With a project's agent running, its ticket sessions start by themselves, but for a sandboxed one
