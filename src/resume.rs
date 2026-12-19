@@ -560,11 +560,17 @@ fn resume(args: &[String]) -> Result<i32, String> {
         Ok(_) => return Err(format!("{name} changed in taskman just now; try again")),
         Err(e) => return Err(e),
     };
-    // Read under the claim, as the setting may have changed meanwhile.
-    let sandboxed = saved.projects.iter().any(|p| p.repo == t.repo && p.sandboxed);
-    if sandboxed || t.clone_id.is_some() {
+    // Read under the claim, as a restart the other way may have changed it meanwhile.
+    if t.sandboxed || t.clone_id.is_some() {
         return Err(format!(
             "{name} is sandboxed, and a sandboxed session can't be resumed outside taskman yet: \
+             start it in taskman"
+        ));
+    }
+    // Nor one that waits for the user to look at what its sandboxed session committed.
+    if t.review {
+        return Err(format!(
+            "{name} has what its sandboxed session committed on its branch: look at that, then \
              start it in taskman"
         ));
     }

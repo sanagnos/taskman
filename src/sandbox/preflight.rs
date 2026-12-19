@@ -268,22 +268,20 @@ fn git_dir(repo: &Path) -> Result<(), String> {
     if repo.is_dir() && !any(".git") && !any("HEAD") {
         let shown = crate::untrusted::path(repo);
         return Err(format!(
-            "{shown} isn't a git repository: turn Sandbox off for this project; it needs a git \
+            "{shown} isn't a git repository: run the session normally; it needs a git \
              repository"
         ));
     }
     Err(e.to_string())
 }
 
-/// Why a ticket with no clone doesn't start: added before Sandbox was turned on, it never got
-/// one, and none is made for an open ticket. Added again, it gets one from its branch, where its
-/// worktree was: so only once that's gone, which a close keeps while it holds work nothing else
-/// does (`worktree::removal_check`).
-pub const NO_CLONE: &str = "it has no clone, as it was added before Sandbox was on: turn Sandbox \
-                            off for this project to work on it, or close it and add it again \
-                            once its worktree is gone (a close keeps one with unpushed commits, \
-                            or uncommitted or ignored files: push its branch and move those out \
-                            first)";
+/// Why a sandboxed ticket with no clone doesn't start: added before its project was sandboxed, when
+/// the project chose for all its sessions, it never got one (`store::chosen`). Run normally it
+/// carries on in the folder it has (`App::make_normal`), and sandboxed again from there it gets a
+/// clone on its branch.
+pub const NO_CLONE: &str = "it has no clone, as it was added before Sandbox was on: run the \
+                            session normally, in the folder it has; restarted sandboxed from \
+                            there, it gets a clone on its branch";
 
 /// The record of the clone `s`'s ticket points to: Err with why when it has none, or its record
 /// is gone or can't be used.
@@ -338,8 +336,8 @@ fn judge_clone(
     if glob(&record.path) || glob(&record.real) {
         return Err(format!(
             "its clone's path, {shown}, holds a character the sandbox's rules read as a pattern \
-             (* ? [ ] {{ }}): move the project to a folder whose path has none, or turn Sandbox \
-             off for this project"
+             (* ? [ ] {{ }}): move the project to a folder whose path has none, or run \
+             the session normally"
         ));
     }
     if resolved != Some(record.real.as_path()) {
@@ -688,7 +686,7 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
             continue;
         };
         return Err(format!(
-            "{name} {why}; change it where taskman starts, or turn Sandbox off for this project"
+            "{name} {why}; change it where taskman starts, or run the session normally"
         ));
     }
     // A login other than the config folder's, which a sandboxed session uses alone.
@@ -697,13 +695,13 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
         return Err(format!(
             "{name} is set where taskman starts, a login other than a Claude account's or \
              another place to send it, and sandboxed sessions use only the login in Claude Code's folder: unset it and run \
-             /login with a Claude account, or turn Sandbox off for this project"
+             /login with a Claude account, or run the session normally"
         ));
     }
     let mut changes = Vec::new();
     for (name, value) in &s.env {
         let judged = env::judge(name, value, &look.seen, &writable).map_err(|why| {
-            format!("{why}; change it where taskman starts, or turn Sandbox off for this project")
+            format!("{why}; change it where taskman starts, or run the session normally")
         })?;
         if let Some(f) = judged {
             changes.push((name.clone(), Some(f.value)));
@@ -730,7 +728,7 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
     if let Some(file) = look.managed_mcp.first() {
         return Err(format!(
             "{} gives every Claude session MCP servers, which would run outside the sandbox: ask \
-             your administrator, or turn Sandbox off for this project",
+             your administrator, or run the session normally",
             crate::untrusted::path(file)
         ));
     }
@@ -828,8 +826,7 @@ pub fn judge_machine(s: &Snapshot, look: &MachineLook) -> Result<Policy, String>
 fn unheld(p: &Path) -> String {
     format!(
         "{} isn't a full path, or has a character the sandbox's settings can't hold \
-         (* ? [ ] {{ }} \\ or a line break): rename or move it, or turn Sandbox off for this \
-         project",
+         (* ? [ ] {{ }} \\ or a line break): rename or move it, or run the session normally",
         crate::untrusted::path(p)
     )
 }
@@ -860,9 +857,9 @@ fn userns_off() -> Option<UsernsOff> {
 }
 
 /// Why a start is refused when taskman's jail doesn't run here (`jail::missing`), with what to do:
-/// a newer bubblewrap, or Sandbox off. When namespaces are what's missing, what's off (`userns`),
-/// and never a machine-wide switch to turn: that's for whoever runs the machine. Where Ubuntu's
-/// AppArmor is why, the guide's profile for bubblewrap.
+/// a newer bubblewrap, or the session run normally. When namespaces are what's missing, what's off
+/// (`userns`), and never a machine-wide switch to turn: that's for whoever runs the machine. Where
+/// Ubuntu's AppArmor is why, the guide's profile for bubblewrap.
 fn jail_refusal(why: &str, userns: Option<UsernsOff>) -> String {
     let what = match why.contains("namespace") && !why.contains("shares taskman's") {
         false => "",
@@ -884,8 +881,8 @@ fn jail_refusal(why: &str, userns: Option<UsernsOff>) -> String {
         },
     };
     format!(
-        "sandboxed sessions run in taskman's jail, which doesn't run here: {why}{what}; or turn \
-         Sandbox off for this project"
+        "sandboxed sessions run in taskman's jail, which doesn't run here: {why}{what}; or run \
+         the session normally"
     )
 }
 
@@ -894,7 +891,7 @@ fn cli(cli: Cli, version: Option<&str>) -> Result<(), String> {
     if cli != Cli::Claude {
         return Err(format!(
             "sandboxed sessions run Claude Code, not {}: choose Claude Code for this project, or \
-             turn Sandbox off",
+             run the session normally",
             cli.label()
         ));
     }

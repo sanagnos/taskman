@@ -50,6 +50,10 @@ pub(super) fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Magenta),
         ));
     }
+    // Chosen when it was added, so each session says which it is; a normal one says nothing.
+    if app.sandboxed(&tv.t) {
+        spans.push(Span::styled(" sandboxed", Style::new().fg(accent())));
+    }
     // Its branch wasn't brought in at its last fetch, or didn't follow, or the session was off
     // it; the toast said why.
     if let Some((fetch, _)) = &tv.fetch_note {
@@ -334,7 +338,12 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                 Line::from(""),
                 Line::from("Press Enter to try again once it's fixed."),
             ];
-            if !sandboxed {
+            if sandboxed {
+                text.push(Line::from(Span::styled(
+                    format!("Or {} S to run it normally, in a worktree.", prefix()),
+                    dim(),
+                )));
+            } else {
                 text.push(Line::from(Span::styled(
                     format!(
                         "Or {} M to run the {} session in the main checkout {}, shared with other sessions.",
@@ -351,14 +360,28 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             );
         }
         (None, None) if tv.waiting() => {
+            let name = tv.t.display();
+            #[cfg(target_os = "linux")]
+            let fetching = app.clone_closing(&tv.t) && !tv.creating;
+            #[cfg(not(target_os = "linux"))]
+            let fetching = false;
+            let (doing, then) = if tv.switching {
+                (format!("Removing {name}'s worktree…"), "Its clone is made next".to_string())
+            } else if fetching {
+                let next = if app.sandboxed(&tv.t) { "new clone" } else { "worktree" };
+                (
+                    format!("Fetching {name}'s work from its last clone…"),
+                    format!("Its {next} is made next"),
+                )
+            } else {
+                (format!("Creating a worktree for {name}…"), "Once git is done".into())
+            };
             let text = vec![
                 Line::from(""),
-                Line::from(
-                    format!("{} Creating a worktree for {}…", spinner(), tv.t.display()).bold(),
-                ),
+                Line::from(format!("{} {doing}", spinner()).bold()),
                 Line::from(""),
                 Line::from(Span::styled(
-                    format!("The {} session starts in it once git is done.", tv.t.cli.label()),
+                    format!("{then}, the {} session starts in it.", tv.t.cli.label()),
                     dim(),
                 )),
             ];
@@ -426,6 +449,10 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             let (cli, name) = (tv.t.cli.label(), tv.t.display());
             let text = match &tv.end {
                 Some(End::StartFailed(e)) => {
+                    // The hold's reason on screen, not under a dialog: its Enter may clear it.
+                    if tv.t.review && matches!(app.mode, Mode::Normal) {
+                        tv.review_shown.set(true);
+                    }
                     let mut text = vec![
                         Line::from(""),
                         Line::from(format!("The {cli} session for {name} didn't start.").bold()),
@@ -436,8 +463,13 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                         Line::from(Span::styled(l.to_string(), Style::new().fg(Color::Red)))
                     }));
                     text.push(Line::from(""));
+                    // What a sandboxed start's refusal offers besides a fix; an agent's names it.
+                    let normally = match app.sandboxed(&tv.t) && tv.t.agent.is_none() {
+                        true => format!(", {} S to run it normally", prefix()),
+                        false => String::new(),
+                    };
                     text.push(Line::from(format!(
-                        "Press Enter to try again, or {}.",
+                        "Press Enter to try again{normally}, or {}.",
                         close_hint(tv)
                     )));
                     text
@@ -892,7 +924,13 @@ pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool) {
         ("Open", &[("o", "ticket"), ("p", "PR"), ("l", "links")]),
         (
             "Session",
-            &[("R", "restart"), ("t", "to a terminal"), ("f", "fork"), ("W", "answer waiting")],
+            &[
+                ("R", "restart"),
+                ("S", "sandbox / normal"),
+                ("t", "to a terminal"),
+                ("f", "fork"),
+                ("W", "answer waiting"),
+            ],
         ),
         ("Look back", &[("d", "what it did"), ("v", "history in $EDITOR"), ("PgUp", "scroll")]),
         (

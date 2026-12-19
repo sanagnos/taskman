@@ -16,7 +16,7 @@ use std::time::Duration;
 const GIT_LIMIT: Duration = Duration::from_secs(30);
 
 /// What a repository taskman can't clone for a sandboxed session says to do.
-const FULL_SHA1: &str = "turn Sandbox off; sandboxed sessions need a full SHA-1 repository";
+const FULL_SHA1: &str = "run the session normally; sandboxed sessions need a full SHA-1 repository";
 
 /// What a project's `.git` is.
 #[derive(Debug, PartialEq)]
@@ -63,12 +63,12 @@ pub fn kind_refusal(repo: &Path, kind: &Kind) -> Option<String> {
         Kind::Separate(git_dir) => Some(format!(
             "{shown}'s .git names a separate git folder, {}, which sandboxed sessions' clones \
              can't be kept beside: add the checkout that holds the git folder as the project, or \
-             turn Sandbox off",
+             run the session normally",
             untrusted::path(git_dir)
         )),
         Kind::Submodule => Some(format!(
             "{shown} is a submodule of another repository: add the outer repository as the \
-             project, or turn Sandbox off"
+             project, or run the session normally"
         )),
     }
 }
@@ -142,8 +142,8 @@ fn read_config(
     cmd.args(["--get-regexp", pattern]);
     let couldnt = |why: String| {
         format!(
-            "taskman couldn't read {}'s settings in {} ({why}): fix that file, or turn Sandbox \
-             off for this project",
+            "taskman couldn't read {}'s settings in {} ({why}): fix that file, or run \
+             the session normally",
             untrusted::path(repo),
             untrusted::path(&file)
         )
@@ -236,8 +236,8 @@ pub fn refusal(host: &Host, repo: &Path, id: &str) -> Option<String> {
     if let Err(e) = moves(&objects, &format!("{}{id}-{random}", crate::clone::fetch::INCOMING)) {
         return Some(format!(
             "{shown}'s objects, in {}, are on a drive where taskman can't move a file in without \
-             perhaps replacing one ({e}): move the project to a local Linux filesystem, or turn \
-             Sandbox off",
+             perhaps replacing one ({e}): move the project to a local Linux filesystem, or run \
+             the session normally",
             untrusted::path(&objects)
         ));
     }

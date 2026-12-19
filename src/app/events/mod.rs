@@ -35,6 +35,7 @@ mod reorder;
 mod sessions;
 mod settings;
 mod sleep;
+mod switch;
 mod sync;
 mod tickets;
 mod tiles;

@@ -117,6 +117,10 @@ pub(super) enum Msg {
     /// ticket, and the base it was asked to start from.
     Worktree(u64, Id, Result<worktree::Created, String>, Option<Base>),
     Removed(Result<String, String>),
+    /// `prefix S`'s check of a ticket's worktree, for its dialog.
+    SwitchCheck(u64, Box<Result<worktree::RemoveCheck, String>>),
+    /// `prefix S` removed a ticket's worktree, or didn't, to make its clone.
+    Switched(Id, Result<String, String>),
     /// A `taskman close` request's PR lookups finished: it can close (`close_next`).
     Close(String, add::Request),
     /// A `taskman close` request finished; the toast.
@@ -425,7 +429,19 @@ impl App {
                             // taskman had started it there: someone else's, which closing the
                             // ticket must leave.
                             tv.t.created_worktree = c.made;
-                            tv.t.pending_worktree = None;
+                            let pending = tv.t.pending_worktree.take().unwrap_or_default();
+                            // The kept clone's last commits that its branch didn't take: where.
+                            let (level, msg) = match &pending.left {
+                                Some(left) => (Level::Warn, format!("{msg}; {left}")),
+                                None => (level, msg),
+                            };
+                            let ours = c.branch_made || pending.adopt;
+                            tv.t.made_branch = ours.then(|| tv.t.branch.clone()).flatten();
+                            // A new hold, which the pane has yet to say.
+                            if pending.review && !tv.t.review {
+                                tv.review_shown.set(false);
+                            }
+                            tv.t.review |= pending.review;
                             (level, msg)
                         }
                         // The session waits rather than editing the shared checkout; see
@@ -450,6 +466,8 @@ impl App {
                         Err(e) => (Level::Warn, format!("Kept the worktree: {e}")),
                     });
                 }
+                Msg::SwitchCheck(n, check) => self.switch_checked(n, *check),
+                Msg::Switched(id, res) => self.left_worktree(&id, res),
                 Msg::Close(id, req) => self.closing.push_back((id, req)),
                 Msg::Closed(text) => toasts.push((Level::Info, text)),
                 Msg::Created(id, req, made) => self.created(&id, &req, made),
@@ -590,7 +608,7 @@ impl App {
                 let shown = keeps_details(i == self.sel, tv.pr.loud)
                     .then(|| tv.pr.data.clone().flatten())
                     .flatten();
-                let own_branch = tv.t.clone_id.is_some();
+                let own_branch = tv.t.sandboxed || tv.t.clone_id.is_some();
                 wanted.push(github::Wanted {
                     key: tv.t.key.clone(),
                     branch,
@@ -707,16 +725,23 @@ impl App {
     /// Creates the ticket's pending worktree in the background; its session waits for it. The
     /// tracker fetch for the branch name fills the tracker panel too.
     pub(super) fn create_worktree(&mut self, p: usize, i: usize) {
-        if self.projects[p].sandboxed || self.tickets[i].t.clone_id.is_some() {
+        // Its last clone's final fetch first, which brings that clone's work to the branch the new
+        // folder is made on (`prefix S`, or the ticket closed sandboxed and added again): a new
+        // clone, or a worktree, never starts from the branch before it.
+        #[cfg(target_os = "linux")]
+        if self.clone_closing(&self.tickets[i].t) {
+            return;
+        }
+        if self.sandboxed(&self.tickets[i].t) {
             #[cfg(target_os = "linux")]
             return self.create_clone(p, i);
             #[cfg(not(target_os = "linux"))]
             {
                 let pending = self.tickets[i].t.pending_worktree.get_or_insert_default();
-                pending.error = Some(
-                    "sandboxed sessions are Linux only for now: turn Sandbox off for this project"
-                        .into(),
-                );
+                pending.error = Some(format!(
+                    "sandboxed sessions are Linux only for now: {} S restarts it normally",
+                    crate::keys::prefix()
+                ));
                 return;
             }
         }
@@ -742,6 +767,7 @@ impl App {
         let folder = (pending.folder.clone())
             .unwrap_or_else(|| worktree::folder_path(prefs.folder_format(), &repo, &key));
         let fixed_branch = pending.branch.clone();
+        let set_ref = pending.set_ref.clone().filter(|_| !pending.adopt);
         let base = pending.base.clone();
         let ours = pending.making.as_ref().is_some_and(|f| worktree::same_path(f, &folder));
         pending.making = Some(folder.clone());
@@ -786,7 +812,11 @@ impl App {
                     worktree::branch_name(&format, provider, &key, &title, &tracker_branch)
                 });
                 let base = base.as_ref().map(|b| b.branch.as_str());
-                worktree::create(&repo, &folder, &branch, base, ours)
+                let made = worktree::create(&repo, &folder, &branch, base, ours);
+                made.map(|mut c| {
+                    c.branch_made |= set_ref.is_some_and(|r| worktree::has_ref(&repo, &r));
+                    c
+                })
             });
             // A panic before the fetch replied would leave its spinner on.
             if let Err(e) = &res

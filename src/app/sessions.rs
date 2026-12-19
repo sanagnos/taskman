@@ -153,6 +153,10 @@ impl App {
         if area.width > 0
             && let Some(i) = (0..self.tickets.len()).find(|&i| {
                 let tv = &self.tickets[i];
+                #[cfg(target_os = "linux")]
+                if self.offering(&tv.t) {
+                    return false;
+                }
                 tv.t.agent.is_none()
                     && tv.t.cli.messages_agents()
                     && tv.session.is_none()
@@ -177,10 +181,13 @@ impl App {
         // either way: at once, so a wake that waits for it is told now, not that it's starting.
         // Nor while gh is asked for its token: it would hold up the rest until gh answers.
         if area.width > 0
-            && let Some(i) = self
-                .tickets
-                .iter()
-                .position(|tv| tv.start && !tv.gh_pending() && (!tv.reaping() || self.held(tv)))
+            && let Some(i) = self.tickets.iter().position(|tv| {
+                #[cfg(target_os = "linux")]
+                if self.offering(&tv.t) {
+                    return false;
+                }
+                tv.start && !tv.gh_pending() && (!tv.reaping() || self.held(tv))
+            })
         {
             self.tickets[i].start = false;
             // Not started yet, or asleep (`taskman wake`). Otherwise it started some other way
@@ -201,6 +208,31 @@ impl App {
         if self.tickets[i].waiting() || self.tickets[i].away.is_some() {
             self.tickets[i].woken = false;
             self.tickets[i].drop_gh_answer();
+            return;
+        }
+        // Nor, out of a sandboxed clone, before the user has asked: what the sandboxed session
+        // committed would run unsandboxed (`Ticket::review`). Its pane says so, and Enter starts.
+        if self.tickets[i].t.review {
+            let tv = &mut self.tickets[i];
+            // Drawn ahead of the hold's reason, which the user must see to clear it: a start
+            // that's refused here never reached the lock, nor looked for its folder.
+            (tv.lock_error, tv.gone) = (None, None);
+            tv.woken = false;
+            tv.drop_gh_answer();
+            tv.status.state = AgentState::Exited;
+            tv.end = Some(End::StartFailed(format!(
+                "its worktree has what its sandboxed session committed, which an unsandboxed \
+                 session runs as it starts (CLAUDE.md, .claude settings and hooks, .mcp.json): \
+                 look at {} first",
+                untrusted::line(tv.t.branch.as_deref().unwrap_or("its branch"))
+            )));
+            return;
+        }
+        // Nor, sandboxed, while its project's offer waits for an answer, which records what its
+        // start goes by: the start queue tries again once it's answered.
+        #[cfg(target_os = "linux")]
+        if self.offering(&self.tickets[i].t) {
+            self.tickets[i].start = true;
             return;
         }
         // Nor while its preflight runs: its reply starts it, or says why not.
@@ -323,6 +355,22 @@ impl App {
             }
         }
         let hold = hold.taskman();
+        // An agent chosen sandboxed (its project's default, from before agents could choose)
+        // doesn't start: agents work in the main checkout, never sandboxed yet.
+        if sandboxed && self.tickets[i].t.agent.is_some() {
+            drop(hold);
+            let why = format!(
+                "{} is sandboxed, and {}; {} S restarts it normally",
+                untrusted::line(self.tickets[i].t.display()),
+                super::tickets::AGENT_NOT_SANDBOXED,
+                crate::keys::prefix()
+            );
+            let tv = &mut self.tickets[i];
+            tv.end = Some(End::StartFailed(why.clone()));
+            tv.status.state = AgentState::Exited;
+            self.error(why);
+            return;
+        }
         // A sandboxed ticket's starts once its preflight passes, never in its clone, nor its
         // project's checkout, without the sandbox: it runs on a worker, with the claim held, and
         // its reply starts it (`preflown`).
@@ -334,8 +382,7 @@ impl App {
                 drop(hold);
                 let tv = &mut self.tickets[i];
                 tv.end = Some(End::StartFailed(
-                    "Sandboxed sessions are Linux only for now: turn Sandbox off for this project"
-                        .into(),
+                    "Sandboxed sessions are Linux only for now: run the session normally".into(),
                 ));
                 tv.status.state = AgentState::Exited;
             }
@@ -482,6 +529,10 @@ impl App {
         if let Some(tv) = self.tickets.get_mut(i) {
             tv.stop_session();
             tv.status.state = AgentState::NotStarted;
+            // The user's own ask, once a frame has shown them what it holds for (`review_shown`).
+            if tv.review_shown.take() && std::mem::take(&mut tv.t.review) {
+                self.save();
+            }
         }
     }
 
@@ -544,6 +595,7 @@ impl App {
             base: t.base.clone(),
             folder,
             branch: t.branch.clone(),
+            adopt: t.branch_is_ours(),
             ..Default::default()
         });
         self.create_worktree(p, i);

@@ -390,14 +390,14 @@ pub fn claude_json_refusal(
             return Some(format!(
                 "{shown} {why}, too big for taskman to check which MCP servers it gives the \
                  clone's folder: Claude Code keeps every folder's history there, so remove the \
-                 entries under \"projects\" for folders you no longer use, or turn Sandbox off for \
-                 this project"
+                 entries under \"projects\" for folders you no longer use, or run the session \
+                 normally"
             ));
         }
         Err(why) => {
             return Some(format!(
                 "{shown} can't be read ({why}), so taskman can't tell which MCP servers it gives \
-                 the clone's folder: make it a readable file, or turn Sandbox off for this project"
+                 the clone's folder: make it a readable file, or run the session normally"
             ));
         }
     };
@@ -406,15 +406,14 @@ pub fn claude_json_refusal(
         _ => {
             return Some(format!(
                 "{shown} isn't valid JSON, so taskman can't tell which MCP servers it gives the \
-                 clone's folder: fix or move it, or turn Sandbox off for this project"
+                 clone's folder: fix or move it, or run the session normally"
             ));
         }
     };
     if set(&v["primaryApiKey"]) {
         return Some(format!(
             "{shown} holds an API key (primaryApiKey), and sandboxed sessions use only a Claude \
-             account's login: run /login with a Claude account, or turn Sandbox off for this \
-             project"
+             account's login: run /login with a Claude account, or run the session normally"
         ));
     }
     let projects = v["projects"].as_object()?;
@@ -451,7 +450,7 @@ pub fn policy_folders(
             return Err(format!(
                 "{POLICY_VAR} is {}, which isn't an absolute path, so taskman can't tell which \
                  managed settings the CLI would read: unset it or make it absolute where taskman \
-                 starts, or turn Sandbox off for this project",
+                 starts, or run the session normally",
                 crate::untrusted::path(&dir)
             ));
         }
@@ -476,7 +475,7 @@ pub fn drop_ins(dir: &Path) -> Result<Vec<PathBuf>, String> {
 fn unlisted(dir: &Path, e: &std::io::Error) -> String {
     format!(
         "{} can't be listed ({e}), so taskman can't tell what managed settings say: ask whoever \
-         manages Claude Code on this computer, or turn Sandbox off for this project",
+         manages Claude Code on this computer, or run the session normally",
         crate::untrusted::path(dir)
     )
 }
@@ -519,8 +518,8 @@ pub fn refusal(files: &[File], seen: &Seen, writable: &Writable, given: &Given) 
             Err(why) if f.managed => {
                 return Some(format!(
                     "{shown} can't be read ({why}), so taskman can't tell what it lets a session \
-                     do: ask whoever manages Claude Code on this computer, or turn Sandbox off \
-                     for this project"
+                     do: ask whoever manages Claude Code on this computer, or run the session \
+                     normally"
                 ));
             }
             Err(why) => {
@@ -538,7 +537,7 @@ pub fn refusal(files: &[File], seen: &Seen, writable: &Writable, given: &Given) 
             };
             return Some(format!(
                 "{shown} {why}, and sandboxed sessions use only the login in Claude Code's folder: \
-                 {what}, or turn Sandbox off for this project"
+                 {what}, or run the session normally"
             ));
         }
         let why = (widening(&v, f.managed, given))
@@ -547,13 +546,13 @@ pub fn refusal(files: &[File], seen: &Seen, writable: &Writable, given: &Given) 
         Some(if f.managed {
             format!(
                 "{shown} {why}. It's managed settings, so sandboxed sessions can't start while \
-                 it's set: ask whoever manages Claude Code on this computer, or turn Sandbox off \
-                 for this project"
+                 it's set: ask whoever manages Claude Code on this computer, or run the session \
+                 normally"
             )
         } else {
             format!(
                 "{shown} {why}: take it out to start sandboxed (it applies to every Claude \
-                 session of yours), or turn Sandbox off for this project"
+                 session of yours), or run the session normally"
             )
         })
     })
@@ -1002,11 +1001,10 @@ mod tests {
                 let file = if managed { MANAGED_FILE } else { "~/.claude/settings.json" };
                 assert!(why.starts_with(&format!("{file} ")), "{why}");
                 let then = if managed {
-                    "ask whoever manages Claude Code on this computer, or turn Sandbox off for \
-                     this project"
+                    "ask whoever manages Claude Code on this computer, or run the session normally"
                 } else {
                     "take it out to start sandboxed (it applies to every Claude session of \
-                     yours), or turn Sandbox off for this project"
+                     yours), or run the session normally"
                 };
                 assert!(why.ends_with(then), "{why}");
                 assert_eq!(why.matches("to start sandboxed").count(), usize::from(!managed));
@@ -1201,8 +1199,7 @@ mod tests {
         assert!(why.starts_with(&said), "{why}");
         assert!(
             why.ends_with(
-                "ask whoever manages Claude Code on this computer, or turn Sandbox \
-                               off for this project"
+                "ask whoever manages Claude Code on this computer, or run the session normally"
             ),
             "{why}"
         );
@@ -1249,7 +1246,9 @@ mod tests {
         }
         assert_eq!(claude_json_refusal(path, &Ok(None), &clone), None);
         let why = claude_json_refusal(path, &Err("denied".into()), &clone).unwrap();
-        assert!(why.contains("can't be read (denied)") && why.ends_with("for this project"));
+        assert!(
+            why.contains("can't be read (denied)") && why.ends_with("run the session normally")
+        );
         let big = claude_json_refusal(path, &Err("it's over 64 MiB".into()), &clone).unwrap();
         assert!(big.contains("over 64 MiB, too big") && big.contains("\"projects\""), "{big}");
     }

@@ -130,6 +130,14 @@ pub fn branch(host: &Host, repo: &Path, record: &Record, track: bool) -> Result<
     match (found[0].clone(), found[1].clone()) {
         // This record's from an earlier try.
         (Some(tip), Some(_)) => tracked(tip),
+        // The ticket's own, which taskman made for its worktree: its `set` ref at the tip found,
+        // so its imports move it as they would a branch this record made. Taken as it is when
+        // that can't be written: its imports then wait at the `import` ref.
+        (Some(tip), None) if record.adopted => {
+            let adopt = [Op::Create { name: &set, new: &tip }];
+            let _ = refs::change(host, repo, &adopt, refs::by(GIT_LIMIT));
+            Ok(tip)
+        }
         // The user's branch: as it is now.
         (Some(tip), None) => Ok(tip),
         (None, Some(_)) => Err(format!(
@@ -218,10 +226,14 @@ fn no_such_remote(code: Option<i32>, stderr: &str) -> bool {
 /// Some when it's kept, saying why: a branch that's moved holds someone's work. A branch deleted
 /// already keeps its `set` ref, which says this record made it and it was deleted, so a later try
 /// doesn't make it again (`branch`). Checked as close to the deletion as can be; git has no such
-/// check inside a ref transaction.
+/// check inside a ref transaction. An adopted branch (`Record::adopted`) is never deleted, and
+/// that's not said: it was the ticket's before the record, and stays the ticket's.
 pub fn undo_branch(host: &Host, repo: &Path, record: &Record) -> Result<Option<String>, String> {
     let Some(start) = record.start.as_deref() else { return Ok(None) };
     let b = &record.branch;
+    if record.adopted {
+        return Ok(None);
+    }
     let heads = format!("refs/heads/{b}");
     let set = record.reference("set");
     let kept = |why: &str| Ok(Some(format!("the branch {b} is kept: {why}")));
@@ -423,6 +435,10 @@ fn fsck_refused(said: &str) -> bool {
     said.contains("fsck error") || said.contains("error in object")
 }
 
+/// Where a push from a clone goes: nowhere. A path, not a `name::` URL, which would have git look
+/// for a `git-remote-<name>` helper on the session's PATH.
+pub const NO_PUSH: &str = "/sandboxed-sessions-cannot-push/push-from-your-own-checkout";
+
 /// Builds the clone in the folder `folder::make` made, as `git clone` would but in place: `init`
 /// into the prepared `.git`, origin set to the user's repository (its branches as `origin/*`, and
 /// its copy of its remote's as `upstream/*`, which the session updates with `git fetch origin`),
@@ -482,6 +498,9 @@ pub fn repository(host: &Host, repo: &Path, record: &Record) -> Result<Option<St
     run(git().args(["remote", "add", "origin"]).arg(&folders.common), GIT_LIMIT, "git remote")?;
     let upstream = "+refs/remotes/origin/*:refs/remotes/upstream/*";
     run(git().args(["config", "--add", "remote.origin.fetch", upstream]), GIT_LIMIT, "git config")?;
+    // origin is the user's git folder, which the sandbox doesn't show, so a push from the clone
+    // fails anyway: this says why in git's own message. Read by the session's git only.
+    run(git().args(["config", "remote.origin.pushurl", NO_PUSH]), GIT_LIMIT, "git config")?;
     let fetching = "fetching the repository into the clone";
     run(&mut fetch(), CLONE_LIMIT, fetching)?;
     let found = |rev: &str| -> Result<Option<String>, String> {
@@ -624,6 +643,30 @@ pub(crate) mod tests {
         let theirs = Record { start: Some(tip.clone()), ..r.clone() };
         assert_eq!(undo_branch(&host, &repo, &theirs), Ok(None));
         assert_eq!(git(&host, &repo, &["rev-parse", "eng-52"]), tip);
+    }
+
+    /// An adopted branch, the ticket's own from its worktree, is taken at its tip with the
+    /// record's `set` ref put there, so imports move it, and it's never deleted, though `set` and
+    /// the branch are where they were put.
+    #[test]
+    fn adopts_the_tickets_branch_and_never_deletes_it() {
+        let (host, repo, r) = setup("adopt");
+        git(&host, &repo, &["branch", "eng-52", "main"]);
+        git(&host, &repo, &["commit", "-q", "--allow-empty", "-m", "past"]);
+        let tip = git(&host, &repo, &["rev-parse", "eng-52"]);
+        let r =
+            Record { adopted: true, start: Some(git(&host, &repo, &["rev-parse", "HEAD"])), ..r };
+        assert_eq!(branch(&host, &repo, &r, false), Ok(tip.clone()));
+        assert_eq!(git(&host, &repo, &["rev-parse", &r.reference("set")]), tip);
+        let r = Record { start: Some(tip.clone()), ..r };
+        assert_eq!(branch(&host, &repo, &r, false), Ok(tip.clone()), "again, as after a crash");
+        assert_eq!(undo_branch(&host, &repo, &r), Ok(None));
+        assert_eq!(git(&host, &repo, &["rev-parse", "eng-52"]), tip);
+        // Not adopted, the same record would have taken it as the user's, as it was.
+        let theirs = Record { adopted: false, ..r.clone() };
+        git(&host, &repo, &["update-ref", "-d", &r.reference("set")]);
+        assert_eq!(branch(&host, &repo, &theirs, false), Ok(tip));
+        assert!(!refs(&host, &repo).contains(&r.reference("set")));
     }
 
     /// A branch this record made that has moved since keeps its work: it isn't undone, and that's
@@ -875,6 +918,14 @@ pub(crate) mod tests {
             r.start.clone().unwrap()
         );
         assert!(r.path.join(".git").join(crate::clone::TOKEN_FILE).exists());
+        // A push says why it can't, and pushes nothing.
+        let mut push = host.own_git();
+        push.arg("-C").arg(&r.path).args(["push", "origin", "eng-52"]).env("LC_ALL", "C");
+        let o = crate::proc::run(&mut push, Duration::from_secs(20)).unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && said.contains(NO_PUSH), "{said}");
+        assert!(!git(&host, &repo, &["branch", "--list", "eng-52"]).is_empty());
+        assert_eq!(git(&host, &repo, &["rev-parse", "eng-52"]), r.start.clone().unwrap());
         // What the sandbox puts in the folder isn't work to commit; the same names deeper are, and
         // so is a new file in a folder the repository has, which the sandbox doesn't cover.
         std::fs::write(r.path.join(".bashrc"), "").unwrap();

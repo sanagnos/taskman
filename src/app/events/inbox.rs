@@ -724,7 +724,7 @@ fn a_ticket_added_again_has_no_title_of_its_own() {
 #[test]
 fn replies_name_a_sandboxed_tickets_clone() {
     let mut app = acme_app();
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     request(
         "0030",
         &serde_json::json!({

@@ -60,7 +60,7 @@ fn the_add_form_adds_an_agent() {
     // It opens on Type, set to Agent.
     assert_eq!(focused(&app), "Type");
     assert_eq!(field(&app, "Type"), "Agent");
-    // Its role, then its name, last as the ticket is.
+    // Its CLI, its role, then its name, last as the ticket is. Sandbox isn't offered to agents.
     app.on_key(key(KeyCode::Down));
     app.on_key(key(KeyCode::Down));
     assert_eq!(focused(&app), "Role");

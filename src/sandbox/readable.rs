@@ -150,15 +150,13 @@ pub fn toolchain(path: &Path, seen: &Seen, kept: &Kept) -> Result<Option<PathBuf
     judged(path, seen, kept).map_err(|why| {
         if let Why::Project(n) = why {
             return format!(
-                "it holds or is inside {}: move that project elsewhere to have it shown, or turn \
-                 Sandbox off",
+                "it holds or is inside {}: move that project elsewhere to have it shown",
                 project(&kept.projects[n])
             );
         }
         if let Why::Git(n) = why {
             return format!(
-                "it holds or is inside {}: move that repository elsewhere to have it shown, or \
-                 turn Sandbox off",
+                "it holds or is inside {}: move that repository elsewhere to have it shown",
                 git(&kept.gits[n])
             );
         }

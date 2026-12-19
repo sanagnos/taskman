@@ -469,12 +469,12 @@ fn each_machine_step_refuses_in_order() {
     refused(
         &c,
         &machine_look(),
-        "run Claude Code, not Codex: choose Claude Code for this project, or turn Sandbox off",
+        "run Claude Code, not Codex: choose Claude Code for this project, or run the session",
     );
     let mut l = machine_look();
     l.programs = Err("bubblewrap isn't installed: install a bubblewrap with --ro-bind-fd".into());
     refused(&s, &l, "bubblewrap isn't installed: install a bubblewrap with --ro-bind-fd");
-    refused(&s, &l, "or turn Sandbox off for this project");
+    refused(&s, &l, "or run the session normally");
     // The project's layout, as `layout::refusal` judged it, said as it is.
     let mut l = machine_look();
     l.layout = Some("/src/acme is a submodule of another repository: add the outer one".into());
@@ -483,7 +483,7 @@ fn each_machine_step_refuses_in_order() {
     let mut l = machine_look();
     l.jail = Some("bubblewrap here lacks --ro-bind-fd, which taskman's jail needs".into());
     refused(&s, &l, "taskman's jail, which doesn't run here: bubblewrap here lacks --ro-bind-fd");
-    refused(&s, &l, "or turn Sandbox off for this project");
+    refused(&s, &l, "or run the session normally");
     l.jail = Some(
         "bubblewrap couldn't start a jail: setting up uid map: Permission denied; no \
                    permission to create a new namespace"
@@ -512,7 +512,7 @@ fn each_machine_step_refuses_in_order() {
     let mut l = machine_look();
     l.managed_mcp = vec!["/etc/claude-code/managed-mcp.json".into()];
     refused(&s, &l, "/etc/claude-code/managed-mcp.json gives every Claude session MCP servers");
-    refused(&s, &l, "ask your administrator, or turn Sandbox off");
+    refused(&s, &l, "ask your administrator, or run the session normally");
     for name in settings::LOGIN_VARS {
         let mut k = snapshot();
         k.env.push((name.into(), "mock".into()));
@@ -534,7 +534,7 @@ fn each_machine_step_refuses_in_order() {
     let mut e = snapshot();
     e.env.push(("LD_PRELOAD".into(), "./x.so".into()));
     refused(&e, &machine_look(), "LD_PRELOAD names ./x.so");
-    refused(&e, &machine_look(), "; change it where taskman starts, or turn Sandbox off");
+    refused(&e, &machine_look(), "; change it where taskman starts, or run the session normally");
     let mut l = machine_look();
     l.probe = Ok(false);
     refused(&s, &l, "GIT_CONFIG_COUNT");
@@ -676,7 +676,7 @@ fn the_repository_check_says_what_it_found() {
     let why = git_dir(&dir).unwrap_err();
     assert!(
         why.ends_with(
-            "isn't a git repository: turn Sandbox off for this project; it needs a git repository"
+            "isn't a git repository: run the session normally; it needs a git repository"
         ),
         "{why}"
     );

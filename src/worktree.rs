@@ -115,6 +115,8 @@ pub struct Created {
     /// False when the folder already was the branch's worktree otherwise: someone else's, which
     /// closing the ticket must never remove.
     pub made: bool,
+    /// git made its branch now, new from the start point: taskman's, not one that was there.
+    pub branch_made: bool,
 }
 
 /// Creates the worktree at `folder` on `branch`: the branch if it exists locally or on origin,
@@ -131,8 +133,9 @@ pub fn create(
     base: Option<&str>,
     ours: bool,
 ) -> Result<Created, String> {
-    let done = |note, stacked, made| {
-        Ok(Created { path: folder.to_path_buf(), branch: branch.to_string(), note, stacked, made })
+    let done = |note, stacked, made, branch_made| {
+        let (path, branch) = (folder.to_path_buf(), branch.to_string());
+        Ok(Created { path, branch, note, stacked, made, branch_made })
     };
     // Where the worktree's folder is, before the fetch, which takes a while (`not_plain`).
     let led = folder.parent().map(leads_to);
@@ -166,7 +169,9 @@ pub fn create(
         match listed {
             // Left by a `git worktree add` that was killed or stopped at the time limit.
             Some(w) if w.unfinished() => remove_unfinished(repo, folder)?,
-            Some(w) if w.branch.as_deref() == Some(branch) => return done(None, false, ours),
+            Some(w) if w.branch.as_deref() == Some(branch) => {
+                return done(None, false, ours, false);
+            }
             _ => {
                 return Err(format!(
                     "{} already exists; move it, or change Folder in Project settings",
@@ -199,7 +204,9 @@ pub fn create(
         StartFrom::New(start) => add(repo, &["--no-track", "-b", branch, &f, start]),
     };
     let err = match out {
-        Ok(o) if o.status.success() => return done(note, stacked, true),
+        Ok(o) if o.status.success() => {
+            return done(note, stacked, true, matches!(from, StartFrom::New(_)));
+        }
         Ok(o) => git_error(&o),
         Err(e) => git::why(&e),
     };
@@ -210,6 +217,12 @@ pub fn create(
         let _ = remove_unfinished(repo, folder);
     }
     Err(err)
+}
+
+/// Whether `reference` names a commit in `repo`: a clone's `set` ref, there when its record
+/// made its branch (`clone::make::branch`).
+pub fn has_ref(repo: &Path, reference: &str) -> bool {
+    ok(&git(repo, &["rev-parse", "--verify", "--quiet", reference]))
 }
 
 /// Where a ticket's branch comes from (`start_of`).
@@ -433,9 +446,37 @@ pub struct RemoveCheck {
     /// (`tagged_cache`). Removal is offered only when empty, unless the user chooses to delete
     /// them.
     pub ignored: Vec<String>,
+    /// Its commits on no remote, the last of `problems`: kept when the branch is
+    /// (`keeping_branch`).
+    pub unpushed: bool,
+    /// The branch its HEAD names, None when detached or unread (`own_branch`).
+    pub on: Option<String>,
+    /// Removed with this branch kept, its commits too (`keeping_branch`): `remove` checks again
+    /// the same way.
+    pub keeps_branch: Option<String>,
 }
 
 impl RemoveCheck {
+    /// The check for removing the worktree and keeping branch `ours`, as a session restarted in
+    /// a clone on it does: its commits stay on that branch, so only what isn't committed is lost.
+    /// Unless the worktree isn't on it (detached, or on another branch): then its commits may be
+    /// on no branch that's kept, and count as before.
+    pub fn keeping_branch(mut self, ours: &str) -> Self {
+        if self.on.as_deref() == Some(ours) {
+            if std::mem::take(&mut self.unpushed) {
+                self.problems.pop();
+            }
+        } else {
+            let on =
+                self.on.as_deref().map_or("no branch".into(), |b| untrusted::line(b).to_string());
+            self.problems.push(format!("its checkout on {on}, not {}", untrusted::line(ours)));
+        }
+        self.branch = None;
+        self.kept_branch = None;
+        self.keeps_branch = Some(ours.to_string());
+        self
+    }
+
     /// The check for a ticket whose branch is `ours`, as taskman recorded it: the branch goes
     /// with the worktree only if it's that one, never another the session checked out there
     /// (main, say). Every removal of a ticket's worktree passes its check through this.
@@ -525,6 +566,7 @@ pub fn removal_check(
     let local = String::from_utf8_lossy(&remotes.stdout).trim().is_empty();
     let base = if local { checkout_branch(repo) } else { local_default_branch(repo) };
     let branch = own_branch(repo, path);
+    let on = branch.clone();
     let mut args = vec!["rev-list", "--count", head.as_str(), "--not"];
     let own = branch.as_ref().map(|b| format!("--exclude={b}"));
     match (local, &base) {
@@ -578,6 +620,9 @@ pub fn removal_check(
         kept_branch: None,
         head,
         ignored,
+        unpushed: unpushed > 0,
+        on,
+        keeps_branch: None,
     };
     Ok(Some(check))
 }
@@ -836,8 +881,11 @@ pub fn remove(
     hold: &Hold,
 ) -> Result<String, String> {
     let place = untrusted::path(&check.path);
-    let now = removal_check(repo, &check.path, merged)?
+    let mut now = removal_check(repo, &check.path, merged)?
         .ok_or_else(|| format!("{place} isn't a worktree any more"))?;
+    if let Some(ours) = &check.keeps_branch {
+        now = now.keeping_branch(ours);
+    }
     if !now.problems.is_empty() {
         return Err(format!("it has {} now", now.problems.join(", ")));
     }

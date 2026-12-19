@@ -37,12 +37,6 @@ pub(in crate::app) struct Reply {
     pub(in crate::app) checked: Result<Policy, String>,
 }
 
-/// Why a clone's ticket doesn't start once its project's Sandbox is off: its session runs only
-/// sandboxed, in its clone.
-const OFF_WITH_CLONE: &str = "Sandbox is off for its project, and its session works in a clone, \
-                              which runs only sandboxed: turn Sandbox back on, or close the \
-                              ticket (the clone's work is kept)";
-
 /// How long a preflight may take: one that hasn't answered by then, held up by a drive that doesn't
 /// answer or a command that hangs, refuses the start, never lets it through unchecked, and its
 /// answer is dropped.
@@ -109,13 +103,10 @@ impl App {
         let t = &self.tickets[i].t;
         let p = self.project_of(t).ok_or("its project is gone")?;
         let project = &self.projects[p];
-        if t.clone_id.is_some() && !project.sandboxed {
-            return Err(OFF_WITH_CLONE.into());
-        }
         if t.agent.is_some() {
             return Err(format!(
-                "agents don't run sandboxed: turn Sandbox off in the project's settings ({} ,) \
-                 to start it",
+                "{}; {} S restarts it normally",
+                super::tickets::AGENT_NOT_SANDBOXED,
                 crate::keys::prefix()
             ));
         }
@@ -287,26 +278,12 @@ impl App {
     }
 
     /// Drops the preflights under way for project `repo`'s tickets, whose settings changed: each
-    /// lets go of its claim, its reply is dropped, and its start is tried again, unless Sandbox was
-    /// turned off, which refuses it: the start was asked for sandboxed, and never goes on
-    /// unsandboxed.
+    /// lets go of its claim, its reply is dropped, and its start is tried again, sandboxed as it
+    /// was chosen (`Ticket::sandboxed`), which the project's default doesn't change.
     pub(in crate::app) fn drop_preflights(&mut self, repo: &std::path::Path) {
-        let on = self.projects.iter().any(|p| p.repo == repo && p.sandboxed);
-        for i in 0..self.tickets.len() {
-            let tv = &mut self.tickets[i];
-            if tv.t.repo != repo || tv.preflight.take().is_none() {
-                continue;
-            }
-            if on {
+        for tv in &mut self.tickets {
+            if tv.t.repo == repo && tv.preflight.take().is_some() {
                 tv.start = true;
-            } else if tv.t.clone_id.is_some() {
-                self.refuse_start(i, OFF_WITH_CLONE);
-            } else {
-                self.refuse_start(
-                    i,
-                    "Sandbox was turned off for its project while its start was checked: press \
-                     Enter to start it without",
-                );
             }
         }
     }
@@ -346,7 +323,7 @@ mod tests {
     /// which goes beside the checkout. Returns the App and sandboxed ENG-52.
     fn with_ops() -> (App, usize) {
         let mut app = acme_app();
-        app.projects[0].sandboxed = true;
+        crate::app::test_support::sandbox_all(&mut app, 0);
         let ops = serde_json::json!({ "name": "ops", "repo": "/opt/ops" });
         app.projects.push(serde_json::from_value(ops).unwrap());
         for (key, cwd, folder) in [
@@ -394,7 +371,7 @@ mod tests {
         assert!(!policy.toolchains.contains(&p("/opt")), "{:?}", policy.toolchains);
         // Named, with what to do.
         let why = "it holds or is inside project ops's checkout (/opt/ops): move that project \
-                   elsewhere to have it shown, or turn Sandbox off";
+                   elsewhere to have it shown";
         assert!(policy.left_out.contains(&(p("/opt"), why.into())), "{:?}", policy.left_out);
         s.readable = vec!["/opt/ops/docs".into()];
         let refused = crate::sandbox::preflight::judge_machine(&s, &look).unwrap_err();
@@ -428,7 +405,7 @@ mod tests {
         let policy = judge_machine(&s, &look).unwrap();
         assert!(!policy.toolchains.contains(&p("/opt")), "{:?}", policy.toolchains);
         let why = "it holds or is inside project ops's git folder (/opt/repos/ops.git): move that \
-                   repository elsewhere to have it shown, or turn Sandbox off";
+                   repository elsewhere to have it shown";
         assert!(policy.left_out.contains(&(p("/opt"), why.into())), "{:?}", policy.left_out);
         for (readable, ok) in
             [("/opt/tools", true), ("/opt/repos", false), ("/opt/repos/ops.git/objects", false)]
@@ -461,16 +438,15 @@ mod tests {
         assert_ne!(Basis::of(&app.snapshot(i).unwrap()), before);
     }
 
-    /// An agent of a sandboxed project is refused before anything runs, saying what to do.
+    /// An agent chosen sandboxed is refused before anything runs, saying how to switch it.
     #[test]
-    fn an_agent_of_a_sandboxed_project_is_told_to_turn_sandbox_off() {
+    fn a_sandboxed_agent_is_told_how_to_restart_it_normally() {
         let mut app = acme_app();
-        app.projects[0].sandboxed = true;
+        crate::app::test_support::sandbox_all(&mut app, 0);
         let i = app.tickets.iter().position(|tv| tv.t.agent.is_some()).unwrap();
         let why = app.snapshot(i).unwrap_err();
         let want = format!(
-            "agents don't run sandboxed: turn Sandbox off in the project's settings ({} ,) to \
-             start it",
+            "agents don't run sandboxed yet; {} S restarts it normally",
             crate::keys::prefix()
         );
         assert_eq!(why, want);

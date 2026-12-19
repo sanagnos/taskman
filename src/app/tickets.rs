@@ -50,6 +50,9 @@ fn closed_while_created(key: &str, w: &close::Worktree) -> String {
     }
 }
 
+/// Why an agent isn't added or started sandboxed yet: agents work in the main checkout.
+pub(super) const AGENT_NOT_SANDBOXED: &str = "agents don't run sandboxed yet";
+
 impl App {
     /// Where ticket `t` stands in its stack, when it's stacked. Whether the base merged is known
     /// while the base ticket is open; otherwise the PR's target tells.
@@ -153,10 +156,7 @@ impl App {
             .clone()
     }
 
-    /// Adds ticket `key` to project `p`, creating its worktree when `create` and it has none,
-    /// from `base`'s branch when given. `focus` selects it, as the Add form does; without it
-    /// (`taskman add`) the selection stays and the sidebar marks the ticket new.
-    /// Err while its worktree from an earlier close is still being removed.
+    /// `add_ticket_as`, sandboxed as its project's default says (`taskman add`).
     pub(super) fn add_ticket(
         &mut self,
         p: usize,
@@ -165,6 +165,25 @@ impl App {
         create: bool,
         base: Option<Base>,
         focus: bool,
+    ) -> Result<Added, String> {
+        let sandboxed = self.projects[p].sandboxed;
+        self.add_ticket_as(p, key, cli, create, base, focus, sandboxed)
+    }
+
+    /// Adds ticket `key` to project `p`, creating its worktree when `create` and it has none,
+    /// from `base`'s branch when given, or its clone when `sandboxed`. `focus` selects it, as the
+    /// Add form does; without it (`taskman add`) the selection stays and the sidebar marks the
+    /// ticket new. Err while its worktree from an earlier close is still being removed.
+    #[expect(clippy::too_many_arguments, reason = "each is one of the Add form's fields")]
+    pub(super) fn add_ticket_as(
+        &mut self,
+        p: usize,
+        key: String,
+        cli: Cli,
+        create: bool,
+        base: Option<Base>,
+        focus: bool,
+        sandboxed: bool,
     ) -> Result<Added, String> {
         let repo = self.projects[p].repo.clone();
         if let Some(i) = self.tickets.iter().position(|tv| tv.t.is(&repo, &key)) {
@@ -176,16 +195,17 @@ impl App {
         if resume::peek(&resume::owner_file(&repo, &key)) == resume::Owner::Closing {
             return Err(resume::closing(&key));
         }
-        // A sandboxed project's ticket works in a clone of its own, made for it: never the main
-        // checkout, nor a worktree git finds for its key, where its work would run unsandboxed.
-        let sandboxed = self.projects[p].sandboxed;
+        // A sandboxed ticket works in a clone of its own, made for it: never the main checkout,
+        // nor a worktree git finds for its key, where its work would run unsandboxed.
         if sandboxed && !create {
             return Err(format!(
-                "{} is sandboxed: each of its tickets works in a clone of its own, never in the \
-                 main checkout; add {} with a clone, or turn Sandbox off",
-                untrusted::line(&self.projects[p].name),
+                "{} would be sandboxed, and a sandboxed ticket works in a clone of its own, never \
+                 in the main checkout: add it with a clone",
                 untrusted::line(&key)
             ));
+        }
+        if let Some(why) = self.sandbox_refused(p, cli, sandboxed) {
+            return Err(why);
         }
         let found = if sandboxed { None } else { github::find_worktree(&repo, &key) };
         if let Some((path, _)) = &found
@@ -225,11 +245,16 @@ impl App {
             fork: None,
             clone_id: None,
             prompt_snapshot_off: false,
+            sandboxed,
+            made_branch: None,
+            review: false,
             extra: Default::default(),
         });
         if create {
             tv.t.pending_worktree = Some(store::PendingWorktree { base, ..Default::default() });
         }
+        // Added normal after closing sandboxed: its branch has what the clone's session committed.
+        tv.t.review = !sandboxed && self.clone_worked(&tv.t);
         // Closed a moment ago, its CLI may still be stopping: the new session waits for it.
         tv.reaper = self.take_reaper(&tv.t.repo, &tv.t.key);
         self.tickets.push(tv);
@@ -282,7 +307,10 @@ impl App {
             ));
             return;
         }
-        tv.t.pending_worktree = None;
+        // Its hold for a clone's commits stays: the main checkout may be on that branch too.
+        let p = tv.t.pending_worktree.take();
+        let left = p.as_ref().and_then(|p| p.left.clone());
+        tv.t.review |= p.is_some_and(|p| p.review);
         // One being made again in place of a worktree that's gone was in its own folder.
         tv.t.cwd = tv.t.repo.clone();
         tv.t.created_worktree = false;
@@ -290,12 +318,15 @@ impl App {
         // The user's own ask for its session, which starts there now.
         self.ask_for(self.sel);
         self.save();
-        self.toast(msg);
+        match left {
+            Some(left) => self.warn(format!("{msg}; {left}")),
+            None => self.toast(msg),
+        }
     }
 
-    /// Adds a project agent: a session in the repo's main checkout, with no ticket. `focus` as
-    /// for `add_ticket`. A `role` replaces the agent's, open or closed; its session picks it up
-    /// at its next start.
+    /// `add_agent_as`, normal whatever its project's default (`taskman add`, a fork): agents run
+    /// in the main checkout until they can have clones of their own, so one that coordinates
+    /// sandboxed tickets keeps working beside them.
     pub(super) fn add_agent(
         &mut self,
         p: usize,
@@ -303,6 +334,21 @@ impl App {
         cli: Cli,
         role: Option<String>,
         focus: bool,
+    ) -> Result<Added, String> {
+        self.add_agent_as(p, name, cli, role, focus, false)
+    }
+
+    /// Adds a project agent: a session in the repo's main checkout, with no ticket. `focus` as
+    /// for `add_ticket`. A `role` replaces the agent's, open or closed; its session picks it up
+    /// at its next start.
+    pub(super) fn add_agent_as(
+        &mut self,
+        p: usize,
+        name: &str,
+        cli: Cli,
+        role: Option<String>,
+        focus: bool,
+        sandboxed: bool,
     ) -> Result<Added, String> {
         let name = store::slug(name);
         if name.is_empty() {
@@ -320,14 +366,9 @@ impl App {
             }
             return Ok(Added::Open(i));
         }
-        // Agents work in the main checkout, which a sandboxed project's sessions never do.
-        if self.projects[p].sandboxed {
-            return Err(format!(
-                "{} is sandboxed, and agents don't run sandboxed: turn its Sandbox off in its \
-                 settings ({} ,) to add one",
-                untrusted::line(&self.projects[p].name),
-                keys::prefix()
-            ));
+        // Agents work in the main checkout, where a sandboxed session never runs.
+        if sandboxed {
+            return Err(format!("{AGENT_NOT_SANDBOXED}: add it with Sandbox off"));
         }
         let key = store::agent_key(&self.projects[p].name, &name);
         // An agent added before the project was renamed can have it: agent web-x of project
@@ -376,6 +417,9 @@ impl App {
             fork: None,
             clone_id: None,
             prompt_snapshot_off: prompt_snapshot_off.unwrap_or(false),
+            sandboxed,
+            made_branch: None,
+            review: false,
             extra: Default::default(),
         };
         self.prefs.codex_explained |= !cli.is_default();
@@ -385,6 +429,55 @@ impl App {
         tv.reaper = self.take_reaper(&tv.t.repo, &tv.t.key);
         self.tickets.push(tv);
         Ok(Added::New(self.show_added(p, focus)))
+    }
+
+    /// Whether a sandboxed session of ticket `t`'s ran in a clone (its record `Ready`, `Closing`
+    /// or `Kept`): its branch may have that session's commits, which an unsandboxed session would
+    /// run (`Ticket::review`).
+    pub(in crate::app) fn clone_worked(&self, t: &Ticket) -> bool {
+        use crate::clone::Stage;
+        let worked = |r: &&crate::clone::Record| {
+            matches!(r.stage, Stage::Ready | Stage::Closing | Stage::Kept)
+        };
+        self.clones.iter().filter(worked).any(|r| t.is(&r.owner.repo, &r.owner.key))
+    }
+
+    /// Why a session with `cli` can't be added to project `p` sandboxed, if it can't: Codex, a
+    /// folder that isn't a git repository, clones kept inside the checkout, or a system other than
+    /// Linux.
+    pub(super) fn sandbox_refused(&self, p: usize, cli: Cli, sandboxed: bool) -> Option<String> {
+        if !sandboxed {
+            return None;
+        }
+        if !cfg!(target_os = "linux") {
+            return Some(
+                "sandboxed sessions are Linux only for now: add it with Sandbox off".into(),
+            );
+        }
+        if cli != Cli::Claude {
+            return Some(format!(
+                "{} sessions don't run sandboxed: choose Claude, or Sandbox off",
+                cli.label()
+            ));
+        }
+        if self.gh(&self.projects[p].repo) == github::Gh::NotGit {
+            return Some(
+                "the project's folder isn't a git repository, so there's no clone to sandbox it \
+                 in: add it with Sandbox off"
+                    .into(),
+            );
+        }
+        if self.projects[p].worktrees.inside {
+            return Some(
+                "a sandboxed session's clone can't go inside the main checkout: set Folder to \
+                 beside it in Project settings, or add it with Sandbox off"
+                    .into(),
+            );
+        }
+        #[cfg(target_os = "linux")]
+        return self.sandbox_refusal(p).err();
+        #[cfg(not(target_os = "linux"))]
+        None
     }
 
     /// The worktree git finished for ticket `key` after the ticket closed. No session ran in it, so
@@ -507,6 +600,10 @@ impl App {
         }
         if self.close_refusal(i).is_some() {
             return Err(close::Outcome::Elsewhere);
+        }
+        if self.tickets[i].switching {
+            let why = "its worktree is being removed for its clone; close it once that's done";
+            return Err(close::Outcome::Unsaved(why.into()));
         }
         #[cfg(target_os = "linux")]
         if let Some(why) = self.clone_busy(i) {
@@ -796,6 +893,7 @@ mod tests {
             note: None,
             stacked: false,
             made,
+            branch_made: false,
         };
         let kept = "ENG-52 closed while its worktree was being created. Kept /src/acme-ENG-52";
         let repo = || PathBuf::from("/src/acme");

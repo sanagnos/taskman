@@ -695,7 +695,7 @@ fn prefix_menu_on_a_short_screen() {
 fn help() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 80, 74);
+    let screen = draw(&mut app, 80, 76);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -705,7 +705,7 @@ fn help() {
 fn help_on_a_wide_screen() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 120, 66);
+    let screen = draw(&mut app, 120, 68);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -772,6 +772,38 @@ fn restart_dialog_while_it_needs_you() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
+/// `prefix S` on a ticket in a worktree: what restarting it sandboxed does, held while its
+/// worktree has a file that isn't committed, said with what to do.
+#[test]
+fn switch_dialog_held_by_an_untracked_file() {
+    let mut app = acme_app();
+    let check = RemoveCheck {
+        path: "/src/acme-ENG-52".into(),
+        problems: vec!["1 untracked file".into()],
+        branch: None,
+        kept_branch: None,
+        head: "0123456".into(),
+        ignored: Vec::new(),
+        unpushed: false,
+        on: Some("eng-52-login".into()),
+        keeps_branch: Some("eng-52-login".into()),
+    };
+    app.mode = Mode::ConfirmSwitch(Box::new(crate::app::switch::SwitchAsk {
+        id: ("/src/acme".into(), "ENG-52".into()),
+        n: 1,
+        sandboxed: true,
+        check: Some(Ok(check)),
+        worktree: true,
+        says: vec![
+            "Its worktree /src/acme-ENG-52 is removed, its branch eng-52-login kept, and a clone \
+             of its own is made on eng-52-login."
+                .into(),
+            "Its conversation starts fresh, in the new folder.".into(),
+        ],
+    }));
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
 /// acme has tickets and agents both, counted apart.
 #[test]
 fn delete_project_dialog() {
@@ -806,14 +838,25 @@ fn sandbox_config_offer() {
                 // Not text, so it can't be kept.
                 ("agents".into(), odd.into()),
             ],
+            first: false,
             shown: std::time::Instant::now(),
             view: Default::default(),
+            seen: Default::default(),
         }))
     };
     app.mode = offer(vec!["CLAUDE.md", "agents", "keybindings.json", "ide"]);
     assert_snapshot!("sandbox_config_offer", draw(&mut app, 100, 30));
     app.mode = offer(Vec::new());
     assert_snapshot!("sandbox_config_offer_links_only", draw(&mut app, 100, 30));
+    // For a session of a project whose default is off: kept on a yes only.
+    let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
+    (offer.first, offer.links) = (true, vec![("skills".into(), "../dotfiles/skills".into())]);
+    offer.seen = Default::default();
+    // The frame that first shows them all asks for the one that says Enter keeps them.
+    app.take_redraw();
+    assert!(draw(&mut app, 100, 30).contains("Enter more"));
+    assert!(app.dirty.load(std::sync::atomic::Ordering::Relaxed));
+    assert_snapshot!("sandbox_config_offer_for_a_session", draw(&mut app, 100, 30));
 }
 
 /// On an 80x24 terminal, and on a shorter one with more links than fit, the offer's question,
@@ -829,8 +872,10 @@ fn sandbox_config_offer_on_small_terminals() {
             cfg: "/home/tester/.claude".into(),
             absent: vec!["CLAUDE.md", "agents", "keybindings.json", "ide"],
             links,
+            first: false,
             shown: std::time::Instant::now(),
             view: Default::default(),
+            seen: Default::default(),
         }))
     };
     let shows_all_but_the_list = |screen: &str| {
@@ -882,6 +927,9 @@ fn close_dialog_offering_to_remove_the_worktree() {
         kept_branch: None,
         head: "0123456".into(),
         ignored: Vec::new(),
+        unpushed: false,
+        on: None,
+        keeps_branch: None,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
@@ -897,6 +945,9 @@ fn close_dialog_offering_to_delete_ignored_files() {
         kept_branch: None,
         head: "0123456".into(),
         ignored: [".env", "data.db", "notes/", "uploads/"].map(String::from).to_vec(),
+        unpushed: false,
+        on: None,
+        keeps_branch: None,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
@@ -964,6 +1015,9 @@ fn close_dialog_keeping_the_worktree() {
         kept_branch: None,
         head: "0123456".into(),
         ignored: vec![".env".into()],
+        unpushed: false,
+        on: None,
+        keeps_branch: None,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
@@ -1182,8 +1236,10 @@ fn add_form_editing_a_role() {
     let mut app = acme_app();
     app.on_key(crate::app::test_support::ctrl('a'));
     app.on_key(key(KeyCode::Char('n')));
-    app.on_key(key(KeyCode::Down));
-    app.on_key(key(KeyCode::Down));
+    // Past CLI to Role.
+    for _ in 0..2 {
+        app.on_key(key(KeyCode::Down));
+    }
     let role = "Review every pull request on the acme web app for missing tests and unclear names, \
         and say what to change in a comment";
     role.chars().for_each(|c| app.on_key(key(KeyCode::Char(c))));
@@ -1253,7 +1309,7 @@ fn project_settings_gh_account() {
 #[test]
 fn project_settings_sandboxed() {
     let mut app = acme_app();
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     app.projects[0].sandbox_readable = vec!["~/notes".into()];
     app.projects[0].sandbox_hosts = vec!["git.example.com:8443".into(), "10.0.0.2".into()];
     app.open_settings(SettingsItem::Project(0), true);
@@ -1594,7 +1650,7 @@ fn add_form_listing_open_issues() {
     app.on_key(key(KeyCode::Char('n')));
     // Opens on Type, as an Agent; the list is under the Ticket field.
     app.on_key(key(KeyCode::Left));
-    for _ in 0..4 {
+    for _ in 0..5 {
         app.on_key(key(KeyCode::Tab));
     }
     assert_snapshot!(draw(&mut app, 80, 30));
@@ -1619,7 +1675,7 @@ fn add_form_picking_an_open_issue() {
     app.on_key(key(KeyCode::Char('n')));
     // Opens on Type, as an Agent; the list is under the Ticket field.
     app.on_key(key(KeyCode::Left));
-    for _ in 0..4 {
+    for _ in 0..5 {
         app.on_key(key(KeyCode::Tab));
     }
     for _ in 0..6 {
@@ -2397,7 +2453,7 @@ fn a_turn_opened() {
 #[test]
 fn a_sandboxed_clone_that_failed() {
     let mut app = acme_app();
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     select(&mut app, "ENG-53");
     let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-53").unwrap();
     let pending = app.tickets[i].t.pending_worktree.get_or_insert_default();

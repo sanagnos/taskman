@@ -8,15 +8,17 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 /// The built-in tools a sandboxed session has (`--tools`): the file tools, the shell, search,
-/// subagents, skills, MCP resources, waiting for its own background work and the tools sessions
-/// message each other with. A list of what stays, so a tool a later CLI adds is off until it's
-/// named here. Left off on purpose: the tools that act on the user's account or beyond this
-/// machine (cloud agents, notifications, published pages), scheduling, plan mode and the question
-/// dialog, which would wait on the user (a question is refused, not asked); LSP, whose servers
-/// run the project's code outside the sandbox; and WebFetch, which fetches from the CLI's own
-/// process, not through the sandbox's proxy. Both names of the subagent tool, as the CLI has used
-/// each. MCP tools aren't built in: they stay behind permission.
-pub const TOOLS: [&str; 22] = [
+/// subagents, skills, MCP resources and waiting for its own background work. A list of what
+/// stays, so a tool a later CLI adds is off until it's named here. Left off on purpose: the tools
+/// that act on the user's account or beyond this machine (cloud agents, notifications, published
+/// pages), scheduling, plan mode and the question dialog, which would wait on the user (a
+/// question is refused, not asked); LSP, whose servers run the project's code outside the
+/// sandbox; WebFetch, which fetches from the CLI's own process, not through the sandbox's proxy;
+/// and ListAgents, as the cage keeps the session's registry and socket its own, so no other
+/// session is there to list (SendMessage stays, for its own subagents, and reaches no other
+/// session). Both names of the subagent tool, as the CLI has used each. MCP tools aren't built in:
+/// they stay behind permission.
+pub const TOOLS: [&str; 21] = [
     "Read",
     "Edit",
     "Write",
@@ -37,7 +39,6 @@ pub const TOOLS: [&str; 22] = [
     "ReadMcpResourceTool",
     "ReadMcpResourceDirTool",
     "McpTaskCheck",
-    "ListAgents",
     "SendMessage",
 ];
 
@@ -147,14 +148,16 @@ pub fn brief(p: &Policy) -> String {
     };
     format!(
         " This session runs sandboxed, in its own clone of the repository, {}, on {branch}: commit \
-         your work there. Its commands and file tools write only this folder, the session's own \
-         /tmp and its tool caches; the project's checkout and most of your home folder are \
-         hidden, and hosts outside the sandbox's list are refused. What is refused stays refused: \
-         nobody is asked, so don't try another way round, and say at the end what the work still \
-         needs. There is no question dialog or plan mode: put a question to the user in your \
-         reply. taskman's commands (taskman status and the rest) aren't available here. The \
-         repository's CLAUDE.md files and .claude folder aren't loaded for you: read CLAUDE.md, \
-         and any it points to, before you start.",
+         your work there, and taskman brings it to the user's repository. It can't push: the user \
+         pushes from their own checkout. Its commands and file tools write only this folder, the \
+         session's own /tmp and its tool caches; the project's checkout and most of your home \
+         folder are hidden, and hosts outside the sandbox's list are refused. What is refused \
+         stays refused: nobody is asked, so don't try another way round, and say at the end what \
+         the work still needs. There is no question dialog or plan mode: put a question to the \
+         user in your reply. taskman's commands (taskman status and the rest) aren't available \
+         here, and this session can't message other sessions, nor they it. The repository's \
+         CLAUDE.md files and .claude folder aren't loaded for you: read CLAUDE.md, and any it \
+         points to, before you start.",
         crate::untrusted::path(&p.folder)
     )
 }
