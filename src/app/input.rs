@@ -461,7 +461,7 @@ impl App {
             // Its yes to what a sandboxed session committed, once its pane has said it: the
             // worktree is made, or the session starts.
             _ if key.code == KeyCode::Enter && tv.t.held() && tv.away.is_none() => {
-                self.restart_session(self.sel)
+                self.restart_session(self.sel);
             }
             _ if key.code == KeyCode::Enter && tv.t.pending_worktree.is_some() => {
                 if let Some(p) = &mut tv.t.pending_worktree {

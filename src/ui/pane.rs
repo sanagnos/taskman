@@ -366,16 +366,17 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
         (None, None) if tv.waiting() => {
             let name = tv.t.display();
             #[cfg(target_os = "linux")]
-            let fetching = app.clone_closing(&tv.t) && !tv.creating;
+            let (fetching, failed) =
+                (app.clone_closing(&tv.t) && !tv.creating, app.clone_closing_why(&tv.t));
             #[cfg(not(target_os = "linux"))]
-            let fetching = false;
+            let (fetching, failed) = (false, None::<&str>);
             let (doing, then) = if tv.switching {
                 (format!("Removing {name}'s worktree…"), "Its clone is made next".to_string())
             } else if fetching {
                 let next = if app.sandboxed(&tv.t) { "new clone" } else { "worktree" };
                 (
                     format!("Fetching {name}'s work from its last clone…"),
-                    match app.clone_closing_why(&tv.t) {
+                    match failed {
                         Some(why) => format!(
                             "The last try failed: {}. It's tried again, and the {next} is made \
                              once it works",
