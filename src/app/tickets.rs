@@ -53,6 +53,19 @@ fn closed_while_created(key: &str, w: &close::Worktree) -> String {
 /// Why an agent isn't added or started sandboxed yet: agents work in the main checkout.
 pub(super) const AGENT_NOT_SANDBOXED: &str = "agents don't run sandboxed yet";
 
+/// Whether ticket `t` would work on or start from `w`'s branch: it's that clone's own ticket, added
+/// again say, or its branch or its base's is that one, made already or still to make.
+fn on_worked(t: &Ticket, w: &store::Worked) -> bool {
+    let pending = t.pending_worktree.as_ref();
+    let branches = [
+        t.branch.as_ref(),
+        t.base.as_ref().map(|b| &b.branch),
+        pending.and_then(|p| p.branch.as_ref()),
+        pending.and_then(|p| p.base.as_ref()).map(|b| &b.branch),
+    ];
+    w.repo == t.repo && (w.key == t.key || branches.into_iter().flatten().any(|b| *b == w.branch))
+}
+
 impl App {
     /// Where ticket `t` stands in its stack, when it's stacked. Whether the base merged is known
     /// while the base ticket is open; otherwise the PR's target tells.
@@ -253,8 +266,13 @@ impl App {
         if create {
             tv.t.pending_worktree = Some(store::PendingWorktree { base, ..Default::default() });
         }
-        // Added normal after closing sandboxed: its branch has what the clone's session committed.
-        tv.t.review = !sandboxed && self.clone_worked(&tv.t);
+        // Added normal after closing sandboxed, or on a branch a sandboxed session worked on: it
+        // has what that session committed.
+        let held = !sandboxed && self.clone_worked(&tv.t);
+        match &mut tv.t.pending_worktree {
+            Some(pending) => pending.review = held,
+            None => tv.t.review = held,
+        }
         // Closed a moment ago, its CLI may still be stopping: the new session waits for it.
         tv.reaper = self.take_reaper(&tv.t.repo, &tv.t.key);
         self.tickets.push(tv);
@@ -431,15 +449,69 @@ impl App {
         Ok(Added::New(self.show_added(p, focus)))
     }
 
-    /// Whether a sandboxed session of ticket `t`'s ran in a clone (its record `Ready`, `Closing`
-    /// or `Kept`): its branch may have that session's commits, which an unsandboxed session would
-    /// run (`Ticket::review`).
+    /// Whether a normal ticket `t` would run what a sandboxed session committed, which the user
+    /// hasn't said yes to (`worked_branches`): it's held until they do (`Ticket::held`).
     pub(in crate::app) fn clone_worked(&self, t: &Ticket) -> bool {
-        use crate::clone::Stage;
-        let worked = |r: &&crate::clone::Record| {
-            matches!(r.stage, Stage::Ready | Stage::Closing | Stage::Kept)
-        };
-        self.clones.iter().filter(worked).any(|r| t.is(&r.owner.repo, &r.owner.key))
+        !self.worked_branches(t).is_empty()
+    }
+
+    /// The branches with sandboxed sessions' commits that ticket `t` would work on or start from:
+    /// its own clones', and those its branch or its base's is (`App::worked`), with its base's when
+    /// that ticket is held itself.
+    pub fn worked_branches(&self, t: &Ticket) -> Vec<String> {
+        let held_base =
+            [t.base.as_ref(), t.pending_worktree.as_ref().and_then(|w| w.base.as_ref())]
+                .into_iter()
+                .flatten()
+                .filter(|b| self.tickets.iter().any(|tv| tv.t.is(&t.repo, &b.key) && tv.t.held()))
+                .map(|b| b.branch.clone());
+        let mut names: Vec<String> =
+            self.worked.iter().filter(|w| on_worked(t, w)).map(|w| w.branch.clone()).collect();
+        names.extend(held_base);
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Whether ticket or agent `t`'s session can be messaged, from a project's agent or another
+    /// session: one in a CLI that takes messages, and not sandboxed, as nothing reaches into its
+    /// cage.
+    pub fn messageable(&self, t: &Ticket) -> bool {
+        t.cli.messages_agents() && !self.sandboxed(t)
+    }
+
+    /// Whether `tv` waits for the user to look at what a sandboxed session committed, all of it on
+    /// its branch by now: its pane says so, and Enter is the yes (`looked`).
+    pub fn waits_for_look(&self, tv: &TicketView) -> bool {
+        // Its clone's last fetch brings commits still: its worktree waits for that first.
+        #[cfg(target_os = "linux")]
+        if tv.t.pending_worktree.is_some() && self.clone_closing(&tv.t) {
+            return false;
+        }
+        let here = tv.session.is_none() && tv.away.is_none() && !tv.switching;
+        here && tv.t.held() && !self.sandboxed(&tv.t)
+    }
+
+    /// The user's yes to ticket `i`'s hold, its pane having said what it's for: its worktree is
+    /// made, or its session starts. The branches it named hold no other ticket from now on, but
+    /// for one a clone still works on, which can get more commits.
+    pub(super) fn looked(&mut self, i: usize) {
+        let Some(tv) = self.tickets.get_mut(i) else { return };
+        tv.review_shown.set(false);
+        tv.t.review = false;
+        if let Some(pending) = &mut tv.t.pending_worktree {
+            pending.review = false;
+        }
+        let (t, clones) = (&self.tickets[i].t, &self.clones);
+        self.worked.retain(|w| {
+            let at_work = clones.iter().any(|r| {
+                r.stage != crate::clone::Stage::Kept
+                    && r.owner.repo == w.repo
+                    && r.branch == w.branch
+            });
+            at_work || !on_worked(t, w)
+        });
+        self.save();
     }
 
     /// Why a session with `cli` can't be added to project `p` sandboxed, if it can't: Codex, a

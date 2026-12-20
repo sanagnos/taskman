@@ -42,16 +42,22 @@ impl SwitchAsk {
 
 /// What removing the worktree `c` checked, its branch kept, would lose: said with what to do.
 fn lost(c: &worktree::RemoveCheck) -> Option<String> {
-    let mut what = c.problems.clone();
-    if !c.ignored.is_empty() {
-        what.push(format!("ignored files ({})", worktree::some_of(&c.ignored)));
-    }
-    (!what.is_empty()).then(|| {
-        format!(
-            "Its worktree has {}: commit what's there, or move it out of {}, then try again",
-            what.join(", "),
-            untrusted::path(&c.path)
-        )
+    let path = untrusted::path(&c.path);
+    let ignored = (!c.ignored.is_empty())
+        .then(|| format!("ignored files ({})", worktree::some_of(&c.ignored)));
+    let what = c.problems.join(", ");
+    Some(match (c.problems.is_empty(), ignored) {
+        (true, None) => return None,
+        (true, Some(ignored)) => format!(
+            "Its worktree has {ignored}: delete them or move them out of {path}, then try again"
+        ),
+        (false, None) => format!(
+            "Its worktree has {what}: commit what's there, or move it out of {path}, then try again"
+        ),
+        (false, Some(ignored)) => format!(
+            "Its worktree has {what}: commit that, or move it out of {path}. It has {ignored} \
+             too: delete them or move them out. Then try again"
+        ),
     })
 }
 
@@ -67,8 +73,14 @@ pub(super) fn free_folder(base: PathBuf, taken: &[PathBuf]) -> PathBuf {
         .unwrap_or(base)
 }
 
-/// What's said of a session that a normal restart leaves waiting (`Ticket::review`).
-const WAITS: &str = "its session waits for Enter, so you can look at its branch first";
+/// What's said of a ticket that a normal restart leaves waiting (`Ticket::held`).
+const WAITS: &str = "it waits for Enter, so you can look at its branch first";
+
+/// `, stacked on ENG-60` for a folder still to make on another ticket's branch.
+fn stacked(pending: Option<&PendingWorktree>) -> String {
+    let base = pending.and_then(|w| w.base.as_ref());
+    base.map(|b| format!(", stacked on {}", untrusted::line(&b.key))).unwrap_or_default()
+}
 
 /// Whether a sandboxed `t` restarted normally stays in the folder it has, on its conversation: an
 /// agent, or a ticket added before its project was sandboxed, which never left its worktree or the
@@ -214,30 +226,32 @@ impl App {
                     format!("The session's commits come back to {b}, as a sandboxed ticket's do.")
                 } else {
                     format!(
-                        "taskman didn't make {b}, so the session's commits don't move it: they're \
-                         fetched to a ref of their own, which taskman names."
+                        "taskman has no record of making {b}, so the session's commits don't \
+                         move it: they're fetched to a ref of their own, which taskman names."
                     )
                 });
             }
             (true, _) => {
-                let carried = t.pending_worktree.as_ref().and_then(|w| w.branch.as_deref());
-                says.push(match carried {
+                let pending = t.pending_worktree.as_ref();
+                let stacked = stacked(pending);
+                says.push(match pending.and_then(|w| w.branch.as_deref()) {
                     Some(b) => format!(
                         "It moves to a clone of its own on {}, the branch its worktree was to \
-                         have; the main checkout stays as it is.",
+                         have{stacked}; the main checkout stays as it is.",
                         untrusted::line(b)
                     ),
-                    None => "It moves to a clone of its own, on a branch of its own; the main \
-                             checkout stays as it is."
-                        .into(),
+                    None => format!(
+                        "It moves to a clone of its own, on a branch of its own{stacked}; the \
+                         main checkout stays as it is."
+                    ),
                 });
             }
             (false, _) => match ready {
                 Some(r) => {
                     let b = untrusted::line(&r.branch);
                     says.push(format!(
-                        "Its clone's work is fetched to {b} one last time, then a worktree is made \
-                         on {b}."
+                        "Its clone's work is fetched to {b} one last time, and a worktree made on \
+                         {b} once you press Enter in its pane."
                     ));
                     says.push(format!(
                         "The clone is kept at {}, closed off, with anything not committed in it.",
@@ -248,8 +262,8 @@ impl App {
                         says.push(format!("At its last fetch: {why}."));
                     }
                     says.push(
-                        "Its session then waits for Enter: look at the clone's commits first, as \
-                         it would run them unsandboxed (CLAUDE.md, .claude settings, hooks)."
+                        "Look at the clone's commits before that: what's in them runs outside the \
+                         sandbox from then on (git hooks, CLAUDE.md, .claude settings)."
                             .into(),
                     );
                 }
@@ -272,23 +286,22 @@ impl App {
                     ));
                 }
                 None => {
+                    let pending = t.pending_worktree.as_ref();
                     let carried = (record.map(|r| r.branch.as_str()))
-                        .or(t.pending_worktree.as_ref().and_then(|w| w.branch.as_deref()));
-                    says.push(match carried {
-                        Some(b) => {
-                            format!("It gets a worktree on {}, not sandboxed.", untrusted::line(b))
-                        }
-                        None => "It gets a worktree, not sandboxed.".into(),
-                    });
+                        .or(pending.and_then(|w| w.branch.as_deref()));
+                    let on = carried.map(|b| format!(" on {}", untrusted::line(b)));
+                    says.push(format!(
+                        "It gets a worktree{}{}, not sandboxed.",
+                        on.unwrap_or_default(),
+                        stacked(pending)
+                    ));
                 }
             },
         }
         // As `make_normal` holds it; one out of a Ready clone has its own words above.
         let unrecorded = t.clone_id.is_some() && record.is_none() && t.cwd != t.repo;
         if !sandboxed && ready.is_none() && (self.clone_worked(t) || unrecorded) {
-            says.push(
-                "Its session then waits for Enter, so you can look at its branch first.".into(),
-            );
+            says.push("It then waits for Enter, so you can look at its branch first.".into());
         }
         if t.agent.is_none() && (sandboxed || !stays(t)) {
             says.push("Its conversation starts fresh, in the new folder.".into());
@@ -393,7 +406,8 @@ impl App {
 
     /// Ticket `i`, its session stopped and out of any worktree, made sandboxed: its clone is made
     /// on the branch it had there, which the clone's record takes over when taskman made it for
-    /// the worktree (`PendingWorktree::adopt`), and its session starts in it.
+    /// the worktree (`PendingWorktree::adopt`), and its session starts in it. One whose worktree
+    /// wasn't made yet keeps what that was to start from.
     fn make_sandboxed(&mut self, i: usize) {
         let before = self.tickets[i].t.clone();
         let t = &self.tickets[i].t;
@@ -405,8 +419,9 @@ impl App {
             (pending.and_then(|w| w.branch.clone()), pending.is_some_and(|w| w.adopt))
         };
         let adopt = adopt && branch.is_some();
-        // Where its last clone's commits are, still to say when the new clone is made.
-        let left = pending.and_then(|w| w.left.clone());
+        // Where its last clone's commits are, still to say when the new clone is made; and what
+        // the branch starts from, and whose it is, when its worktree wasn't made.
+        let carried = pending.cloned().unwrap_or_default();
         let base = worktree::folder_path(worktree::BESIDE, &t.repo, &t.key);
         let folder = free_folder(base, &self.clone_paths());
         let t = &mut self.tickets[i].t;
@@ -414,7 +429,9 @@ impl App {
             branch: branch.clone(),
             adopt,
             folder: Some(folder),
-            left,
+            base: carried.base,
+            set_ref: carried.set_ref,
+            left: carried.left,
             ..Default::default()
         });
         t.sandboxed = true;
@@ -432,8 +449,8 @@ impl App {
 
     /// Ticket `i` going normal: its session stops, and its clone closes as a closed ticket's does
     /// (`close_clone`: one last fetch of its work, then kept, closed off). Its worktree is made on
-    /// the clone's branch once that's done (`create_worktree` waits for it); an agent starts in
-    /// the main checkout.
+    /// the clone's branch once that's done and the user has said yes to what's on it
+    /// (`create_worktree` waits for both); an agent starts in the main checkout.
     fn make_normal(&mut self, i: usize) {
         self.tickets[i].stop_session();
         let before = self.tickets[i].t.clone();
@@ -462,9 +479,9 @@ impl App {
         let unrecorded =
             (t.clone_id.is_some() && record.is_none() && t.cwd != t.repo).then(|| t.cwd.clone());
         // Its record's, or what was carried over to a clone that wasn't made.
-        let carried = t.pending_worktree.as_ref().is_some_and(|w| w.adopt);
-        let adopted = record.as_ref().map_or(carried, |r| r.adopted);
-        let set_ref = record.as_ref().map(|r| r.reference("set"));
+        let carried = t.pending_worktree.clone().unwrap_or_default();
+        let adopted = record.as_ref().map_or(carried.adopt, |r| r.adopted);
+        let set_ref = record.as_ref().map(|r| r.reference("set")).or(carried.set_ref);
         let ready = record.filter(|r| r.stage == crate::clone::Stage::Ready);
         let folder = self.project_of(t).map(|p| {
             let base =
@@ -474,12 +491,13 @@ impl App {
         let pending = PendingWorktree {
             branch: branch.clone(),
             folder,
+            base: carried.base,
             adopt: adopted,
             set_ref,
             // With its record gone, its branch may still have what its clone's session committed.
             review: self.clone_worked(t) || unrecorded.is_some(),
             // Where its last clone's commits are, still to say when the worktree is made.
-            left: t.pending_worktree.as_ref().and_then(|w| w.left.clone()),
+            left: carried.left,
             ..Default::default()
         };
         #[cfg(target_os = "linux")]
@@ -491,8 +509,8 @@ impl App {
         t.pending_worktree = Some(pending);
         let said = match (&ready, &branch) {
             (Some(r), Some(b)) => format!(
-                "restarts normally, in a worktree on {} once its clone's work is fetched; the \
-                 clone is kept at {}, closed off",
+                "restarts normally, in a worktree on {} once its clone's work is fetched and you \
+                 press Enter; the clone is kept at {}, closed off",
                 untrusted::line(b),
                 untrusted::path(&r.path)
             ),
@@ -506,7 +524,10 @@ impl App {
             ),
             None => said,
         };
-        let said = if held { format!("{said}; {WAITS}") } else { said };
+        let said = match held && ready.is_none() {
+            true => format!("{said}; {WAITS}"),
+            false => said,
+        };
         self.moved(i, before, Some(clones), &said);
     }
 
@@ -544,8 +565,9 @@ impl App {
             return self.error(format!("{name} wasn't restarted: couldn't save the change: {e}"));
         }
         // A new start, whatever its last session's state was: `start_session` decides, and says
-        // why it waits (`Ticket::review`).
+        // why it waits (`Ticket::held`).
         self.tickets[i].end = None;
+        self.tickets[i].review_shown.set(false);
         self.tickets[i].status.state = super::AgentState::NotStarted;
         // What its clone's last fetch came to, which a worktree has none of.
         self.tickets[i].fetch_note = None;

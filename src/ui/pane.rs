@@ -294,6 +294,9 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
+    if app.waits_for_look(tv) {
+        return draw_held(f, app, tv, area);
+    }
     // Down for its CLI's usage limit, with no screen to show: not started since taskman did.
     // Nothing starts it but the user, here. One stopped at the limit keeps its last screen, and
     // the notice goes with that (`draw_session`).
@@ -449,10 +452,6 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             let (cli, name) = (tv.t.cli.label(), tv.t.display());
             let text = match &tv.end {
                 Some(End::StartFailed(e)) => {
-                    // The hold's reason on screen, not under a dialog: its Enter may clear it.
-                    if tv.t.review && matches!(app.mode, Mode::Normal) {
-                        tv.review_shown.set(true);
-                    }
                     let mut text = vec![
                         Line::from(""),
                         Line::from(format!("The {cli} session for {name} didn't start.").bold()),
@@ -487,6 +486,55 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             );
         }
     }
+}
+
+/// The pane of ticket `tv`, which waits for the user to say yes to what a sandboxed session
+/// committed on the branches it starts from (`Ticket::held`): what would run, and what Enter does.
+fn draw_held(f: &mut Frame, app: &App, tv: &TicketView, area: Rect) {
+    // On screen, not under a dialog: its Enter is the yes.
+    if matches!(app.mode, Mode::Normal) {
+        tv.review_shown.set(true);
+    }
+    let pending = tv.t.pending_worktree.as_ref();
+    let mut on = app.worked_branches(&tv.t);
+    // Its clone's record gone, say: the branch it worked on.
+    if on.is_empty() {
+        on.extend(tv.t.branch.clone().or_else(|| pending.and_then(|w| w.branch.clone())));
+    }
+    let on = match &on[..] {
+        [] => "its branch".to_string(),
+        names => names.iter().map(|b| untrusted::line(b)).collect::<Vec<_>>().join(" and "),
+    };
+    let mut text = vec![
+        Line::from(""),
+        Line::from(format!("{} waits for you to look at {on}.", tv.t.display()).bold()),
+        Line::from(""),
+        Line::from(format!(
+            "A sandboxed session committed there. Started normally, this ticket runs what's on it \
+             outside the sandbox, with your access: files the repository's git hooks run, and \
+             what {} loads as it starts (CLAUDE.md, .claude settings and hooks, .mcp.json).",
+            tv.t.cli.label()
+        )),
+    ];
+    // Where its last clone's commits are, when they aren't on the branch.
+    if let Some(left) = pending.and_then(|w| w.left.as_deref()) {
+        text.push(Line::from(format!("Also, {}.", untrusted::line(left))));
+    }
+    text.push(Line::from(""));
+    let starts = match pending {
+        Some(_) => "make its worktree and start it",
+        None => "start it",
+    };
+    text.push(Line::from(format!("Once you've looked, press Enter to {starts}.")));
+    let mut or = close_hint(tv);
+    if tv.t.agent.is_none() && tv.t.cli.is_default() {
+        or = format!("{} S to run it sandboxed, or {or}", prefix());
+    }
+    text.push(Line::from(Span::styled(format!("Or {or}."), dim())));
+    f.render_widget(
+        Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+        margins(area),
+    );
 }
 
 /// The pane less two columns each side, so centred text that wraps doesn't run into its edges;

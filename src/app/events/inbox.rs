@@ -735,6 +735,32 @@ fn replies_name_a_sandboxed_tickets_clone() {
     app.take_inbox();
     let lines = reply("0030");
     assert_eq!(lines[0].text, "Added ENG-90 to acme; making its sandboxed clone /src/acme-ENG-90");
+    // With an agent running, which would message it: it can't.
+    let lead = index(&app, "acme-lead");
+    app.tickets[lead].t.sandboxed = false;
+    attach(&mut app, "acme-lead", SCREEN);
+    let add = |id: &str, key: &str| {
+        let items = serde_json::json!([{ "kind": "ticket", "key": key }]);
+        let by = crate::util::now() + 60;
+        request(id, &serde_json::json!({ "repo": "/src/acme", "reply_by": by, "items": items }));
+    };
+    add("0033", "ENG-92");
+    app.take_inbox();
+    let said = reply("0033")[0].text.clone();
+    assert!(said.ends_with("It runs sandboxed, so it can't be messaged"), "{said}");
+    // One held for what a sandboxed session committed isn't being made, nor starting.
+    app.projects[0].sandboxed = false;
+    app.worked.push(store::Worked {
+        repo: "/src/acme".into(),
+        key: "ENG-93".into(),
+        branch: "eng-93-work".into(),
+        extra: Default::default(),
+    });
+    add("0034", "ENG-93");
+    app.take_inbox();
+    let said = reply("0034")[0].text.clone();
+    assert!(said.contains("its worktree is made once the user has looked"), "{said}");
+    assert!(said.ends_with("Its session starts once the user has said so in taskman"), "{said}");
     for (stage, id, said) in [
         (
             crate::clone::Stage::Ready,

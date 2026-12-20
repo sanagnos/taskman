@@ -352,6 +352,9 @@ pub struct App {
     /// Clone records it can't use, kept as they were and written back unchanged
     /// (`clone::Held`): their folders guarded, their tickets' clones left alone.
     pub held: Vec<crate::clone::Held>,
+    /// Branches with what sandboxed sessions committed that the user hasn't said yes to, as saved
+    /// (`store::Worked`): a normal ticket on one is held (`clone_worked`, `looked`).
+    pub worked: Vec<store::Worked>,
     pub config: Config,
     /// The accounts' tokens, the tracker clients built from them, and Local files boards' listings.
     trackers: tracker::Clients,
@@ -665,6 +668,7 @@ impl App {
             mode: Mode::Normal,
             projects: saved.projects,
             clones: saved.clones.ok,
+            worked: saved.worked,
             held: saved.clones.held,
             config,
             trackers: Default::default(),
@@ -807,12 +811,10 @@ impl App {
             },
             format: store::Format::default(),
             clones,
+            worked: self.worked.clone(),
             extra: self.unknown.clone(),
         };
-        let saved = Saved {
-            format: store::Format::of(&saved.projects, &saved.tickets, &saved.clones),
-            ..saved
-        };
+        let saved = Saved { format: store::Format::of(&saved), ..saved };
         let path = store::state_dir().join("tickets.json");
         let res = store::save(&saved);
         if res.is_ok() {

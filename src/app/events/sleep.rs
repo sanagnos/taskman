@@ -174,7 +174,8 @@ fn past_the_cap_the_longest_unselected_go_to_sleep() {
 }
 
 /// A project agent running starts its tickets' sessions so they can be messaged, but not
-/// the ones put to sleep: waking them would undo what sleeping saved.
+/// the ones put to sleep: waking them would undo what sleeping saved. Nor a sandboxed one, which
+/// can't be messaged: it starts when it's selected.
 #[test]
 fn an_agents_auto_start_leaves_sleeping_sessions_alone() {
     let mut app = acme_app();
@@ -186,6 +187,14 @@ fn an_agents_auto_start_leaves_sleeping_sessions_alone() {
     let outside = held_outside("ENG-53");
     let tv = &mut app.tickets[sleeping];
     (tv.status.state, tv.asleep) = (AgentState::NotStarted, true);
+    app.tickets[awake].t.sandboxed = true;
+    for _ in 0..3 {
+        app.ensure_selected_session();
+    }
+    let tv = &app.tickets[awake];
+    let started = tv.away.is_some() || tv.end.is_some() || tv.lock_error.is_some();
+    assert!(!started && tv.status.state == AgentState::NotStarted, "a sandboxed one was started");
+    app.tickets[awake].t.sandboxed = false;
     for _ in 0..3 {
         app.ensure_selected_session();
     }

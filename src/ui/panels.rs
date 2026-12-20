@@ -558,11 +558,12 @@ pub(super) fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
             Span::raw("  "),
             state_badge(tv),
         ];
-        if sel_cli.messages_agents() && !tv.t.cli.messages_agents() {
-            head.push(Span::styled(
-                format!("  {} · can't message", tv.t.cli.label().to_lowercase()),
-                dim(),
-            ));
+        if sel_cli.messages_agents() && !app.messageable(&tv.t) {
+            let why = match tv.t.cli.messages_agents() {
+                true => "sandboxed".to_string(),
+                false => tv.t.cli.label().to_lowercase(),
+            };
+            head.push(Span::styled(format!("  {why} · can't message"), dim()));
         }
         let used: usize = head.iter().map(|s| width(&s.content)).sum();
         let new = |n: String| Span::styled(n, Style::new().fg(yellow()).bold());

@@ -310,6 +310,41 @@ fn agents_board() {
 }
 
 /// A dismissed review reads as one on the agents' board, as in the PR panel, not as a comment.
+/// The board marks a sandboxed ticket as one the agent can't message, as it does a Codex one.
+#[test]
+fn a_sandboxed_ticket_on_the_board() {
+    let mut app = acme_app();
+    app.select(app.tickets.iter().position(|tv| tv.t.key == "acme-lead").unwrap());
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-53").unwrap();
+    assert!(!draw(&mut app, 160, 40).contains("sandboxed · can't message"));
+    app.tickets[i].t.sandboxed = true;
+    let screen = draw(&mut app, 160, 40);
+    assert!(screen.contains("sandboxed · can't message"), "{screen}");
+}
+
+/// A ticket whose worktree waits for the user's yes to what a sandboxed session committed on the
+/// branch it starts from: a wait, with what would run and the key that says yes.
+#[test]
+fn a_ticket_waits_for_a_look_at_a_sandboxes_commits() {
+    let mut app = acme_app();
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-70").unwrap();
+    let t = &mut app.tickets[i].t;
+    (t.cwd, t.branch, t.created_worktree) = (t.repo.clone(), None, false);
+    t.pending_worktree = Some(crate::store::PendingWorktree {
+        branch: Some("eng-70-work".into()),
+        review: true,
+        ..Default::default()
+    });
+    app.worked.push(crate::store::Worked {
+        repo: "/src/acme".into(),
+        key: "ENG-70".into(),
+        branch: "eng-70-work".into(),
+        extra: Default::default(),
+    });
+    app.select(i);
+    assert_snapshot!("held_for_a_look", draw(&mut app, 80, 24));
+}
+
 #[test]
 fn a_dismissed_review_on_the_board() {
     use crate::github::ReviewState;

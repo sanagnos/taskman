@@ -159,7 +159,8 @@ fn a_ticket_leaves_its_worktree_for_a_clone_on_its_branch() {
 }
 
 /// Commits that aren't on the ticket's branch (a detached HEAD, another branch) would go with
-/// the worktree: they hold it, and say so. A branch taskman didn't make isn't taken over.
+/// the worktree: they hold it, and say so. A branch taskman has no record of making isn't
+/// taken over.
 #[cfg(target_os = "linux")]
 #[test]
 fn commits_off_the_branch_hold_the_worktree() {
@@ -191,7 +192,7 @@ fn commits_off_the_branch_hold_the_worktree() {
     ask(&mut app);
     let Mode::ConfirmSwitch(a) = &app.mode else { unreachable!() };
     assert!(a.held().is_none(), "{:?}", a.held());
-    assert!(a.says.iter().any(|s| s.contains("taskman didn't make")), "{:?}", a.says);
+    assert!(a.says.iter().any(|s| s.contains("taskman has no record of making")), "{:?}", a.says);
     app.on_key(key(KeyCode::Enter));
     settle_until(&mut app, |app| !app.tickets[i].switching);
     let t = &app.tickets[i].t;
@@ -340,7 +341,8 @@ fn a_ticket_out_of_its_clone_waits_for_the_user_to_start_it() {
     app.select(index(&app, "ENG-52"));
     app.tickets[i].start = true;
     app.ensure_selected_session();
-    assert!(app.tickets[i].session.is_none() && app.tickets[i].end.is_some());
+    assert!(app.tickets[i].session.is_none());
+    assert_eq!(app.tickets[i].status.state, AgentState::Exited);
     app.restart_session(i);
     assert!(app.tickets[i].t.review, "cleared unseen");
     // Refused again in the background, then selected: an Enter ahead of the frame doesn't clear
@@ -348,7 +350,6 @@ fn a_ticket_out_of_its_clone_waits_for_the_user_to_start_it() {
     app.tickets[i].start = true;
     app.ensure_selected_session();
     app.select(i);
-    assert!(app.tickets[i].end.is_some());
     app.restart_session(i);
     assert!(app.tickets[i].t.review, "cleared before it was drawn");
     app.ensure_selected_session();
@@ -363,11 +364,12 @@ fn a_ticket_out_of_its_clone_waits_for_the_user_to_start_it() {
     app.ensure_selected_session();
     let tv = &app.tickets[i];
     assert!(tv.session.is_none() && tv.status.state == AgentState::Exited);
-    let end = &tv.end;
-    let held = matches!(end, Some(crate::session::End::StartFailed(e)) if e.contains("look at"));
-    assert!(held, "{end:?}");
+    // It reads as a wait, not as a failure: what would run, and that Enter starts it.
     let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("waits for you to look at"), "{screen}");
     assert!(screen.contains("sandboxed session committed"), "{screen}");
+    assert!(screen.contains("press Enter to start it"), "{screen}");
+    assert!(!screen.contains("didn't start"), "{screen}");
     app.restart_session(i);
     assert!(!app.tickets[i].t.review);
     assert!(saved().tickets.iter().any(|t| t.key == "ENG-61" && !t.review));
@@ -404,6 +406,7 @@ fn a_ticket_added_normal_after_its_clone_waits_for_the_user() {
     let at = dir.join("ENG-90");
     let mut r = crate::clone::Record::reserve(owner, &at, "eng-90-work", "main").unwrap();
     r.stage = crate::clone::Stage::Kept;
+    app.worked.push(store::Worked::of(&r));
     app.clones.push(r);
     let added = app.add_ticket(p, "ENG-90".into(), store::Cli::Claude, false, None, false);
     assert!(added.is_ok(), "{:?}", added.err());
@@ -428,4 +431,118 @@ fn a_ticket_added_normal_after_its_clone_waits_for_the_user() {
     let t = &app.tickets[i].t;
     assert!(!t.sandboxed, "{:?}", toast(&app));
     assert!(t.pending_worktree.as_ref().unwrap().review);
+}
+
+/// What a sandboxed session committed holds every normal ticket that would run it, whatever is left
+/// of its clone: its own, added again once the kept clone is forgotten or with its project deleted
+/// and added again, and one stacked on its branch, or on a held ticket's. No worktree is made
+/// before the user's yes, which is asked once for a branch.
+#[test]
+fn what_a_sandboxed_session_committed_holds_every_ticket_on_it() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let repo = app.projects[0].repo.clone();
+    // No clone's record is left to go by.
+    assert!(app.clones.is_empty());
+    let worked = |key: &str, branch: &str| store::Worked {
+        repo: repo.clone(),
+        key: key.into(),
+        branch: branch.into(),
+        extra: Default::default(),
+    };
+    app.worked = vec![worked("ENG-90", "eng-90-work"), worked("ENG-52", "eng-52-work")];
+    // Nor the project: deleted, it leaves them, and they're saved.
+    let project = app.projects[0].clone();
+    app.delete_project(0);
+    app.save();
+    assert_eq!(saved().worked.len(), 2);
+    app.projects.insert(0, project);
+    let base = |key: &str, branch: &str| store::Base {
+        key: key.into(),
+        branch: branch.into(),
+        extra: Default::default(),
+    };
+    let add = |app: &mut App, key: &str, base: Option<store::Base>| {
+        let added = app.add_ticket(0, key.into(), store::Cli::Claude, true, base, true);
+        assert!(added.is_ok(), "{:?}", added.err());
+        app.resume_worktrees();
+        let tv = &app.tickets[index(app, key)];
+        (tv.t.held(), tv.creating)
+    };
+    assert_eq!(add(&mut app, "ENG-90", None), (true, false));
+    assert_eq!(add(&mut app, "ENG-91", Some(base("ENG-52", "eng-52-work"))), (true, false));
+    // On a held ticket's own branch, whatever its name.
+    assert_eq!(add(&mut app, "ENG-92", Some(base("ENG-90", "eng-90-v2"))), (true, false));
+    // Each is saved so, in a format older builds refuse.
+    let held = |key: &str| saved().tickets.iter().any(|t| t.key == key && t.held());
+    assert!(held("ENG-90") && held("ENG-91") && held("ENG-92"));
+    // ENG-91's pane names the branch it starts from, and what a yes does.
+    app.select(index(&app, "ENG-91"));
+    app.on_key(key(KeyCode::Enter));
+    assert!(held("ENG-91"), "cleared before its pane said why");
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("ENG-91 waits for you to look at eng-52-work"), "{screen}");
+    app.on_key(key(KeyCode::Enter));
+    assert!(!held("ENG-91") && held("ENG-90") && held("ENG-92"));
+    // Looked at: nothing else waits for that branch, and the other still holds.
+    assert_eq!(saved().worked, [worked("ENG-90", "eng-90-work")]);
+    let t = store::Ticket {
+        base: Some(base("ENG-52", "eng-52-work")),
+        key: "ENG-93".into(),
+        branch: None,
+        ..app.tickets[index(&app, "ENG-91")].t.clone()
+    };
+    assert!(!app.clone_worked(&t));
+}
+
+/// A yes to a branch a clone still works on is for that ticket alone: more can be committed there.
+#[test]
+fn a_branch_a_clone_still_works_on_stays_unseen() {
+    let mut app = acme_app();
+    let repo = app.projects[0].repo.clone();
+    let owner = crate::clone::Owner { repo, key: "ENG-90".into(), extra: Default::default() };
+    let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+    r.owner = owner;
+    app.worked.push(store::Worked::of(&r));
+    let i = index(&app, "ENG-61");
+    app.tickets[i].t.review = true;
+    app.tickets[i].t.branch = Some(r.branch.clone());
+    app.clones.push(r);
+    app.looked(i);
+    assert!(!app.tickets[i].t.held() && app.worked.len() == 1);
+    app.clones[0].stage = crate::clone::Stage::Kept;
+    app.looked(i);
+    assert!(app.worked.is_empty());
+}
+
+/// A ticket whose worktree wasn't made yet keeps the branch it's stacked on, both ways, and the
+/// dialog says so.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_ticket_not_made_yet_keeps_its_base() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let i = index(&app, "ENG-70");
+    let t = &mut app.tickets[i].t;
+    (t.cwd, t.created_worktree) = (t.repo.clone(), false);
+    let base =
+        store::Base { key: "ENG-52".into(), branch: "eng-52-x".into(), extra: Default::default() };
+    t.pending_worktree = Some(store::PendingWorktree {
+        base: Some(base.clone()),
+        error: Some("git failed".into()),
+        ..Default::default()
+    });
+    for sandboxed in [true, false] {
+        press_switch(&mut app, "ENG-70");
+        let Mode::ConfirmSwitch(ask) = &app.mode else { panic!("not asked: {:?}", toast(&app)) };
+        assert!(ask.says[0].contains("stacked on ENG-52"), "{:?}", ask.says);
+        app.on_key(key(KeyCode::Enter));
+        if let Mode::OfferConfig(_) = &app.mode {
+            app.mode = Mode::Normal;
+        }
+        let t = &app.tickets[i].t;
+        assert_eq!(t.sandboxed, sandboxed, "{:?}", toast(&app));
+        assert_eq!(t.pending_worktree.as_ref().unwrap().base.as_ref(), Some(&base));
+        app.tickets[i].creating = false;
+    }
 }

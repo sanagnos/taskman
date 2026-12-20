@@ -158,7 +158,7 @@ impl App {
                     return false;
                 }
                 tv.t.agent.is_none()
-                    && tv.t.cli.messages_agents()
+                    && self.messageable(&tv.t)
                     && tv.session.is_none()
                     && tv.status.state == AgentState::NotStarted
                     && !tv.asleep
@@ -168,7 +168,7 @@ impl App {
                     && !self.held(tv)
                     && self.tickets.iter().any(|a| {
                         a.t.agent.is_some()
-                            && a.t.cli.messages_agents()
+                            && self.messageable(&a.t)
                             && a.t.repo == tv.t.repo
                             && a.session.as_ref().is_some_and(|s| !s.exited())
                     })
@@ -210,8 +210,8 @@ impl App {
             self.tickets[i].drop_gh_answer();
             return;
         }
-        // Nor, out of a sandboxed clone, before the user has asked: what the sandboxed session
-        // committed would run unsandboxed (`Ticket::review`). Its pane says so, and Enter starts.
+        // Nor before the user has said yes to what a sandboxed session committed on its branch,
+        // which would run unsandboxed (`Ticket::review`). Its pane says so, and Enter starts it.
         if self.tickets[i].t.review {
             let tv = &mut self.tickets[i];
             // Drawn ahead of the hold's reason, which the user must see to clear it: a start
@@ -220,12 +220,6 @@ impl App {
             tv.woken = false;
             tv.drop_gh_answer();
             tv.status.state = AgentState::Exited;
-            tv.end = Some(End::StartFailed(format!(
-                "its worktree has what its sandboxed session committed, which an unsandboxed \
-                 session runs as it starts (CLAUDE.md, .claude settings and hooks, .mcp.json): \
-                 look at {} first",
-                untrusted::line(tv.t.branch.as_deref().unwrap_or("its branch"))
-            )));
             return;
         }
         // Nor, sandboxed, while its project's offer waits for an answer, which records what its
@@ -529,9 +523,9 @@ impl App {
         if let Some(tv) = self.tickets.get_mut(i) {
             tv.stop_session();
             tv.status.state = AgentState::NotStarted;
-            // The user's own ask, once a frame has shown them what it holds for (`review_shown`).
-            if tv.review_shown.take() && std::mem::take(&mut tv.t.review) {
-                self.save();
+            // The user's yes, once a frame has shown them what it holds for (`review_shown`).
+            if tv.review_shown.take() && tv.t.held() {
+                self.looked(i);
             }
         }
     }

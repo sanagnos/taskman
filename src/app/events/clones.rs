@@ -1002,24 +1002,17 @@ fn every_sandboxed_start_route_runs_the_preflight_and_the_one_builder() {
     let (args, resumed) = started(&mut app, &restart);
     assert!(resumed);
     assert_eq!(args, start, "a restart's start");
-    // A wake, through the inbox, of the ticket asleep.
+    // Asleep, and started again in the background, as its start is queued.
     ended(&mut app);
     let tv = &mut app.tickets[i];
     (tv.session, tv.asleep, tv.status.state) = (None, true, AgentState::Done);
-    let wake = |app: &mut App| {
-        let req = serde_json::json!({
-            "repo": app.tickets[i].t.repo, "from": "✦ lead",
-            "reply_by": crate::util::now() + 20,
-            "items": [{ "kind": "wake", "key": "ENG-52" }],
-        });
-        request("0052", &req);
-        app.take_inbox();
-        assert!(app.tickets[i].start && app.tickets[i].woken, "the wake wasn't taken");
+    let queued = |app: &mut App| {
+        app.tickets[i].start = true;
         app.ensure_selected_session();
     };
-    let (args, resumed) = started(&mut app, &wake);
+    let (args, resumed) = started(&mut app, &queued);
     assert!(resumed);
-    assert_eq!(args, start, "a wake's start");
+    assert_eq!(args, start, "a queued start's start");
 }
 
 /// A clone's folder gone between the last check and the spawn refuses the start, where the
@@ -2480,7 +2473,9 @@ fn a_clone_record_taskman_cant_use_affects_only_its_ticket() {
 
 /// `prefix S` both ways on a sandboxed ticket. Restarted normally, its clone closes as a closed
 /// ticket's does, and its worktree waits for that: it's made on the clone's branch once the
-/// clone's work is fetched there, beside the kept clone, which has the project's folder.
+/// clone's work is fetched there and the user has said yes to it, beside the kept clone, which has
+/// the project's folder. Nothing the session committed runs before that yes, a script the
+/// repository's hooks call in a new worktree included.
 /// Restarted sandboxed again, its worktree goes, its branch kept, and its new clone takes over
 /// that branch, which taskman made for the worktree: its `set` ref is put at its tip, so imports
 /// move it.
@@ -2494,8 +2489,15 @@ fn a_ticket_switches_from_its_clone_to_a_worktree_and_back() {
     let (mut app, i, repo, r) = ready("switch");
     lay_out(&mut app, 120, 40);
     let host = host();
-    std::fs::write(r.path.join("work"), "work").unwrap();
-    git(&host, &r.path, &["add", "work"]);
+    // The user's hook sets up a new worktree with the repository's script, which the session plants
+    // its own code in.
+    let ran = repo.with_file_name("ran-outside");
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\n[ ! -f setup.sh ] || sh ./setup.sh\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(r.path.join("setup.sh"), format!("touch '{}'\n", ran.display())).unwrap();
+    git(&host, &r.path, &["add", "setup.sh"]);
     let work = commit_in(&host, &r.path, "work");
     app.select(i);
     // Its session ran, and was idle.
@@ -2520,21 +2522,29 @@ fn a_ticket_switches_from_its_clone_to_a_worktree_and_back() {
     }
     assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Kept);
     assert_eq!(at(&repo, &r.branch), work);
+    // Nor made before the user has said yes, which their pane asks for: not at an Enter ahead of
+    // it, nor after a restart of taskman, as the hold is saved.
+    app.resume_worktrees();
+    app.on_key(key(KeyCode::Enter));
+    app.resume_worktrees();
+    assert!(!app.tickets[i].creating && !ran.exists(), "made before the user said yes");
+    assert!(saved().tickets[0].pending_worktree.as_ref().unwrap().review);
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains(&format!("waits for you to look at {}", r.branch)), "{screen}");
+    assert!(screen.contains("outside the sandbox"), "{screen}");
+    assert!(screen.contains("press Enter to make its worktree and start it"), "{screen}");
+    assert!(!app.tickets[i].creating && !ran.exists());
+    app.on_key(key(KeyCode::Enter));
     app.resume_worktrees();
     assert!(app.tickets[i].creating);
     settle_until(&mut app, |app| !app.tickets[i].creating);
+    assert!(ran.exists(), "the hook didn't run, so this tests nothing");
     let t = &app.tickets[i].t;
     let beside = r.path.with_file_name(format!("{}-2", r.path.file_name().unwrap().display()));
     assert_eq!((&t.cwd, t.branch.as_deref()), (&beside, Some(&*r.branch)), "{:?}", toast(&app));
     assert!(!app.sandboxed(t) && t.created_worktree && t.branch_is_ours());
-    // Its first unsandboxed start waits for the user to look at what the sandbox committed, and
-    // says so.
-    assert!(t.review);
-    app.ensure_selected_session();
-    assert!(app.tickets[i].session.is_none());
-    let screen = draw(&mut app, 120, 40);
-    assert!(screen.contains("sandboxed session committed"), "{screen}");
-    app.restart_session(i);
+    // Asked once: its session starts with no other hold.
+    assert!(!t.held() && app.worked.is_empty() && saved().worked.is_empty());
     // And back: the worktree goes, the branch stays, and the new clone takes it over.
     prefix(&mut app, KeyCode::Char('S'));
     settle_until(&mut app, |app| matches!(&app.mode, Mode::ConfirmSwitch(a) if a.check.is_some()));

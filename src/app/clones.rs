@@ -351,6 +351,7 @@ impl App {
             .unwrap_or_else(|| worktree::folder_path(worktree::BESIDE, &repo, &key));
         let fixed_branch = retry.as_ref().map(|r| r.branch.clone()).or(pending.branch.clone());
         let adopt = pending.adopt && pending.branch.is_some();
+        let set_ref = pending.set_ref.clone();
         let base = pending.base.clone();
         // Its spinner only for a fetch that runs: none with the branch known already.
         let started = match &access {
@@ -403,7 +404,7 @@ impl App {
                         Record { token: fresh_token()?, identity: None, start: None, ..r }
                     }
                     None => Record {
-                        adopted: adopt,
+                        adopted: worktree::still_ours(&repo, &branch, set_ref.as_deref(), adopt),
                         ..Record::reserve(owner, &folder, &branch, &default)?
                     },
                 };
@@ -655,6 +656,12 @@ impl App {
     /// next start's recovery deletes and makes again, and the ticket says so.
     fn ready(&mut self, r: usize, owner: Option<usize>, note: Option<String>) {
         let before = (self.clones[r].clone(), owner.map(|i| self.tickets[i].t.clone()));
+        // From now on its session can commit to its branch.
+        let worked = store::Worked::of(&self.clones[r]);
+        let new = !self.worked.contains(&worked);
+        if new {
+            self.worked.push(worked);
+        }
         let record = &mut self.clones[r];
         record.stage = Stage::Ready;
         let (path, branch) = (record.path.clone(), record.branch.clone());
@@ -668,6 +675,9 @@ impl App {
         }
         if let Err(e) = self.try_save() {
             self.clones[r] = before.0;
+            if new {
+                self.worked.pop();
+            }
             let key = self.clones[r].owner.key.clone();
             let why = format!("it's made, but {e}; taskman makes it again at its next start");
             if let (Some(i), Some(t)) = (owner, before.1) {

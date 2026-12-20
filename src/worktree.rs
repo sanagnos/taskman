@@ -219,10 +219,18 @@ pub fn create(
     Err(err)
 }
 
-/// Whether `reference` names a commit in `repo`: a clone's `set` ref, there when its record
-/// made its branch (`clone::make::branch`).
-pub fn has_ref(repo: &Path, reference: &str) -> bool {
-    ok(&git(repo, &["rev-parse", "--verify", "--quiet", reference]))
+/// Whether `branch` is still taskman's for its ticket, out of a clone whose `set` ref is `set`
+/// (`clone::make::branch`): only where that says taskman last put it, as one moved since is the
+/// user's. With no such ref, `known` says: what was carried over to a clone that never had one.
+pub fn still_ours(repo: &Path, branch: &str, set: Option<&str>, known: bool) -> bool {
+    let at = |name: &str| {
+        let out = git(repo, &["rev-parse", "--verify", "--quiet", name]).ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    match set.and_then(at) {
+        Some(set) => at(&format!("refs/heads/{branch}")) == Some(set),
+        None => known,
+    }
 }
 
 /// Where a ticket's branch comes from (`start_of`).
@@ -1281,6 +1289,28 @@ mod tests {
             ),
         );
         (root, repo)
+    }
+
+    /// Out of a clone, a branch is taskman's only where the clone's `set` ref says taskman last put
+    /// it: one the user moved meanwhile stays theirs, so no later clone's imports move it.
+    #[test]
+    fn a_branch_moved_since_taskman_set_it_is_the_users() {
+        let (_, repo) = scratch_repo("still-ours");
+        let set = "refs/taskman/0123/set";
+        let run = |args: &[&str]| assert!(ok(&git(&repo, args)), "{args:?}");
+        // No such ref: what was known before stands.
+        assert!(still_ours(&repo, "eng-7-old", Some(set), true));
+        assert!(!still_ours(&repo, "eng-7-old", Some(set), false));
+        assert!(still_ours(&repo, "eng-7-old", None, true));
+        run(&["update-ref", set, "eng-7-old"]);
+        assert!(still_ours(&repo, "eng-7-old", Some(set), false));
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        run(&[&id[..], &["commit", "-q", "--allow-empty", "-m", "mine"]].concat());
+        run(&["branch", "-f", "eng-7-old", "HEAD"]);
+        assert!(!still_ours(&repo, "eng-7-old", Some(set), true));
+        // Nor one that's gone.
+        run(&["branch", "-D", "eng-7-old"]);
+        assert!(!still_ours(&repo, "eng-7-old", Some(set), true));
     }
 
     /// A clone's branch starts where a worktree's would: a local branch at its tip, origin's

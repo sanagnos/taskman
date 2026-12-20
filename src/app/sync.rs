@@ -435,13 +435,7 @@ impl App {
                                 Some(left) => (Level::Warn, format!("{msg}; {left}")),
                                 None => (level, msg),
                             };
-                            let ours = c.branch_made || pending.adopt;
-                            tv.t.made_branch = ours.then(|| tv.t.branch.clone()).flatten();
-                            // A new hold, which the pane has yet to say.
-                            if pending.review && !tv.t.review {
-                                tv.review_shown.set(false);
-                            }
-                            tv.t.review |= pending.review;
+                            tv.t.made_branch = c.branch_made.then(|| tv.t.branch.clone()).flatten();
                             (level, msg)
                         }
                         // The session waits rather than editing the shared checkout; see
@@ -745,6 +739,11 @@ impl App {
                 return;
             }
         }
+        // Not on what a sandboxed session committed before the user has said yes, in its pane
+        // (`App::looked`): git runs the repository's hooks on the files it checks out.
+        if self.tickets[i].t.pending_worktree.as_ref().is_some_and(|w| w.review) {
+            return;
+        }
         let access = self.access(&self.tickets[i].t);
         let later = match access {
             Access::Reading => self.trackers.access_later(&self.config, &self.projects[p]),
@@ -767,7 +766,7 @@ impl App {
         let folder = (pending.folder.clone())
             .unwrap_or_else(|| worktree::folder_path(prefs.folder_format(), &repo, &key));
         let fixed_branch = pending.branch.clone();
-        let set_ref = pending.set_ref.clone().filter(|_| !pending.adopt);
+        let (set_ref, adopt) = (pending.set_ref.clone(), pending.adopt);
         let base = pending.base.clone();
         let ours = pending.making.as_ref().is_some_and(|f| worktree::same_path(f, &folder));
         pending.making = Some(folder.clone());
@@ -814,7 +813,8 @@ impl App {
                 let base = base.as_ref().map(|b| b.branch.as_str());
                 let made = worktree::create(&repo, &folder, &branch, base, ours);
                 made.map(|mut c| {
-                    c.branch_made |= set_ref.is_some_and(|r| worktree::has_ref(&repo, &r));
+                    c.branch_made |=
+                        worktree::still_ours(&repo, &c.branch, set_ref.as_deref(), adopt);
                     c
                 })
             });
