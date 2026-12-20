@@ -76,7 +76,7 @@ pub(super) fn free_folder(base: PathBuf, taken: &[PathBuf]) -> PathBuf {
 }
 
 /// What's said of a ticket that a normal restart leaves waiting (`Ticket::held`).
-pub(super) const WAITS: &str = "waits for Enter, so you can look at its branch first";
+pub(super) const WAITS: &str = "waits for Enter, so you can look at what was committed first";
 
 /// `, stacked on ENG-60` for a folder still to make on another ticket's branch.
 fn stacked(pending: Option<&PendingWorktree>) -> String {

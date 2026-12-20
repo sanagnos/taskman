@@ -340,7 +340,11 @@ impl App {
         // One being made again in place of a worktree that's gone was in its own folder.
         tv.t.cwd = tv.t.repo.clone();
         tv.t.created_worktree = false;
-        let msg = format!("{} runs in the main checkout {}", tv.t.key, store::tilde(&tv.t.repo));
+        let mut msg =
+            format!("{} runs in the main checkout {}", tv.t.key, store::tilde(&tv.t.repo));
+        if tv.t.review {
+            msg.push_str(&format!("; it {}", super::switch::WAITS));
+        }
         // The user's own ask for its session, which starts there now.
         self.ask_for(self.sel);
         self.save();

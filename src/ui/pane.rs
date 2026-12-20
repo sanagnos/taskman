@@ -371,7 +371,7 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             #[cfg(not(target_os = "linux"))]
             let (fetching, failed) = (false, None::<&str>);
             let (doing, then) = if tv.switching {
-                (format!("Removing {name}'s worktree…"), "Its clone is made next,".to_string())
+                (format!("Removing {name}'s worktree…"), "Its clone is made next, and".to_string())
             } else if fetching {
                 // Held, its worktree isn't made until the user has looked at what came.
                 let next = match app.sandboxed(&tv.t) {
@@ -524,6 +524,10 @@ fn draw_held(f: &mut Frame, app: &App, tv: &TicketView, area: Rect) {
         on.extend(own.or_else(|| base().map(|b| b.branch.clone())));
     }
     let on = match &on[..] {
+        // In the main checkout (`prefix M`), on whatever that has checked out.
+        [] if tv.t.cwd == tv.t.repo && pending.is_none() => {
+            format!("what's checked out in {}", tilde(&tv.t.repo))
+        }
         [] => "its branch".to_string(),
         names => names.iter().map(|b| untrusted::line(b)).collect::<Vec<_>>().join(" and "),
     };

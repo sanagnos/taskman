@@ -616,6 +616,9 @@ fn a_worktree_tried_again_waits_for_a_look() {
     prefix(&mut app, KeyCode::Char('M'));
     let t = &app.tickets[i].t;
     assert!(t.pending_worktree.is_none() && t.review, "its session starts there unasked");
+    assert!(toast(&app).unwrap_or_default().contains("it waits for Enter"), "{:?}", toast(&app));
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("waits for you to look at what's checked out"), "{screen}");
 }
 
 /// A ticket still held once another's yes took its base's branch off the list names that branch.
