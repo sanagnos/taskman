@@ -41,6 +41,8 @@ pub enum Fetch {
     NotFetched,
     /// Its commits came, and its branch didn't follow them.
     Kept,
+    /// Its branch came and followed, off commits it had before its session was sandboxed.
+    Dropped,
     /// Its branch came and followed, but the session's clone wasn't on it: what it committed
     /// there didn't come.
     OffBranch,

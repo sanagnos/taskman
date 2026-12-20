@@ -124,6 +124,7 @@ fn note_of(p: &clone::import::Published) -> Option<(Fetch, String)> {
     let why = crate::untrusted::line(&p.why);
     match p.state {
         State::Fetched if p.why.is_empty() => None,
+        State::Fetched if p.dropped => Some((Fetch::Dropped, why)),
         State::Fetched => Some((Fetch::OffBranch, why)),
         State::Kept => Some((Fetch::Kept, why)),
         State::None => Some((Fetch::NotFetched, why)),
@@ -150,7 +151,7 @@ fn work_unfetched(r: &Record, close: Option<bool>) -> bool {
 fn fetch_toast(name: &str, (fetch, why): &(Fetch, String)) -> String {
     match fetch {
         Fetch::NotFetched => format!("{name}'s branch wasn't fetched: {why}"),
-        Fetch::Kept | Fetch::OffBranch => format!("{name}: {why}"),
+        Fetch::Kept | Fetch::Dropped | Fetch::OffBranch => format!("{name}: {why}"),
     }
 }
 
@@ -1107,7 +1108,8 @@ impl App {
         let brought = match p.state {
             clone::import::State::Kept => crate::untrusted::line(&p.why),
             _ if p.why.is_empty() => format!("its work is on {branch}"),
-            // Fetched, but the session wasn't on its branch (`import::settled`).
+            // Fetched, but the session wasn't on its branch, or dropped commits from it
+            // (`import::settled`).
             _ => format!("its work on {branch} is fetched, but {}", crate::untrusted::line(&p.why)),
         };
         // A ticket waiting on this close for its new folder, on a branch that hasn't all its work:

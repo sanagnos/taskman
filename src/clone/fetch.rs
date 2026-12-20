@@ -87,11 +87,13 @@ pub enum Why {
 }
 
 /// What a fetch brought: the commit the clone's branch was at, now at the record's `import` ref,
-/// and why the user's branch didn't follow it, if it didn't (`follow`).
+/// and why the user's branch didn't follow it, if it didn't (`follow`); or, when it did, what it
+/// had before the clone that's no longer on it (`dropped`).
 #[derive(Debug, PartialEq)]
 pub struct Fetched {
     pub commit: String,
     pub kept: Option<String>,
+    pub dropped: Option<String>,
 }
 
 /// Fetches `record`'s branch from its clone into its project's repository, within `limit` (each
@@ -361,7 +363,28 @@ pub(super) fn bring(
     let kept = follow(host, record, &commit, until);
     #[cfg(test)]
     tests::dies_at(Step::Followed);
-    Ok(Fetched { commit, kept })
+    let dropped = if kept.is_none() { dropped(host, record, &commit, until) } else { None };
+    Ok(Fetched { commit, kept, dropped })
+}
+
+/// Says so when `commit`, which `record`'s adopted branch is now at, doesn't hold all the branch
+/// had when the clone took it over: the session reset or rebased it, say, and those commits,
+/// perhaps the user's own and nowhere else, are at the record's `before` ref (`make::branch`).
+/// None where there's no such ref, or git can't tell in time.
+fn dropped(host: &Host, record: &Record, commit: &str, until: Instant) -> Option<String> {
+    let (repo, before) = (&record.owner.repo, record.reference("before"));
+    let had = refs::read(host, repo, &[&before], until).ok()?[0].clone()?;
+    let mut cmd = super::make::user_git(host, repo).ok()?;
+    cmd.args(["merge-base", "--is-ancestor", &had, commit]);
+    let o = super::make::ran(&mut cmd, None, until.saturating_duration_since(Instant::now()));
+    // 1 is git's no; any other failure isn't an answer.
+    (o.ok()?.status.code() == Some(1)).then(|| {
+        format!(
+            "{} no longer has all the commits it had before its session was sandboxed; they're at \
+             {before}",
+            record.branch
+        )
+    })
 }
 
 /// The most files a reservation names; past it, settling it counts its bytes whatever's in.
@@ -1894,14 +1917,41 @@ pub(crate) mod tests {
     fn the_sessions_commits_come_across_and_the_branch_follows() {
         let Some((host, repo, r, work)) = ready("follows") else { return };
         let got = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
-        assert_eq!(got, Fetched { commit: work.clone(), kept: None });
+        assert_eq!(got, Fetched { commit: work.clone(), kept: None, dropped: None });
         assert_eq!(rev(&host, &repo, &r.reference("import")).as_ref(), Some(&work));
         assert_eq!(rev(&host, &repo, "refs/heads/eng-52").as_ref(), Some(&work));
         assert_eq!(rev(&host, &repo, &r.reference("set")).as_ref(), Some(&work));
         assert_eq!(rev(&host, &repo, "refs/heads/main"), r.start, "the default branch stays");
         assert!(quarantines(&repo).is_empty());
         let again = fetch(&host, &r, Why::Turn, FETCH_LIMIT).unwrap();
-        assert_eq!(again, Fetched { commit: work, kept: None });
+        assert_eq!(again, Fetched { commit: work, kept: None, dropped: None });
+    }
+
+    /// A branch the clone took over keeps what it had: where the session's history drops commits
+    /// from it, they stay at the record's `before` ref, and the fetch says so.
+    #[test]
+    fn commits_a_session_drops_from_an_adopted_branch_are_kept_and_said() {
+        let Some((host, repo, r, work)) = ready("drops") else { return };
+        let start = r.start.clone().unwrap();
+        // The user's own commit, pushed nowhere, that the branch had as the clone took it over.
+        let mine = git(
+            &host,
+            &repo,
+            &["commit-tree", &format!("{start}^{{tree}}"), "-p", &start, "-m", "m"],
+        );
+        let before = r.reference("before");
+        for name in ["refs/heads/eng-52", &r.reference("set"), &before] {
+            git(&host, &repo, &["update-ref", name, &mine]);
+        }
+        let got = fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap();
+        assert_eq!((&got.commit, &got.kept), (&work, &None));
+        assert_eq!(rev(&host, &repo, "refs/heads/eng-52").as_ref(), Some(&work));
+        let said = got.dropped.unwrap();
+        assert!(said.contains("no longer has all the commits") && said.contains(&before), "{said}");
+        assert_eq!(rev(&host, &repo, &before), Some(mine));
+        // Nothing to say where they're all still on it.
+        git(&host, &repo, &["update-ref", &before, &start]);
+        assert_eq!(fetch(&host, &r, Why::Asked, FETCH_LIMIT).unwrap().dropped, None);
     }
 
     /// The branch stays where the user left it, and says why, when it isn't taskman's to move:

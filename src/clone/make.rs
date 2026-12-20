@@ -131,10 +131,14 @@ pub fn branch(host: &Host, repo: &Path, record: &Record, track: bool) -> Result<
         // This record's from an earlier try.
         (Some(tip), Some(_)) => tracked(tip),
         // The ticket's own, which taskman made for its worktree: its `set` ref at the tip found,
-        // so its imports move it as they would a branch this record made. Taken as it is when
-        // that can't be written: its imports then wait at the `import` ref.
+        // so its imports move it as they would a branch this record made, and a `before` ref that
+        // stays there, as the branch may have commits that are nowhere else and the session can
+        // move it off them (`fetch::dropped`). Taken as it is when they can't be written: its
+        // imports then wait at the `import` ref.
         (Some(tip), None) if record.adopted => {
-            let adopt = [Op::Create { name: &set, new: &tip }];
+            let before = record.reference("before");
+            let adopt =
+                [Op::Create { name: &set, new: &tip }, Op::Create { name: &before, new: &tip }];
             let _ = refs::change(host, repo, &adopt, refs::by(GIT_LIMIT));
             Ok(tip)
         }
@@ -658,6 +662,7 @@ pub(crate) mod tests {
             Record { adopted: true, start: Some(git(&host, &repo, &["rev-parse", "HEAD"])), ..r };
         assert_eq!(branch(&host, &repo, &r, false), Ok(tip.clone()));
         assert_eq!(git(&host, &repo, &["rev-parse", &r.reference("set")]), tip);
+        assert_eq!(git(&host, &repo, &["rev-parse", &r.reference("before")]), tip);
         let r = Record { start: Some(tip.clone()), ..r };
         assert_eq!(branch(&host, &repo, &r, false), Ok(tip.clone()), "again, as after a crash");
         assert_eq!(undo_branch(&host, &repo, &r), Ok(None));

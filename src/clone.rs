@@ -38,7 +38,8 @@ pub mod refs;
 pub const TOKEN_FILE: &str = "taskman-token";
 
 /// Where a clone's refs live in the user's repository: `refs/taskman/<id>/import` and
-/// `refs/taskman/<id>/set`.
+/// `refs/taskman/<id>/set`, and for a branch it took over from the ticket's worktree,
+/// `refs/taskman/<id>/before`.
 pub const REFS: &str = "refs/taskman/";
 
 /// One clone, as `tickets.json` saves it.

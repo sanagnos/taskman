@@ -60,6 +60,7 @@ pub(super) fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         let badge = match fetch {
             crate::app::Fetch::NotFetched => " not fetched",
             crate::app::Fetch::Kept => " branch kept",
+            crate::app::Fetch::Dropped => " commits dropped",
             crate::app::Fetch::OffBranch => " off its branch",
         };
         spans.push(Span::styled(badge, Style::new().fg(Color::Yellow)));

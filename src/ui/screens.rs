@@ -2593,6 +2593,7 @@ fn tiles_session_says_its_branch_wasnt_fetched() {
     for (fetch, badge) in [
         (Fetch::NotFetched, " not fetched"),
         (Fetch::Kept, " branch kept"),
+        (Fetch::Dropped, " commits dropped"),
         (Fetch::OffBranch, " off its branch"),
     ] {
         app.tickets[i].fetch_note = Some((fetch, "its clone is on feature/x".into()));

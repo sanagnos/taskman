@@ -1386,7 +1386,8 @@ fn sandboxed_eng_52() -> (App, usize) {
 /// times.
 fn published(id: &str, g: u64, state: crate::clone::import::State, why: &str) {
     use crate::clone::import::{Published, VERSION, result_path};
-    let p = Published { v: VERSION, g, at: 0, state, why: why.into(), commit: None, on: None };
+    let (why, dropped) = (why.into(), false);
+    let p = Published { v: VERSION, g, at: 0, state, why, commit: None, on: None, dropped };
     let path = result_path(&store::state_dir(), id);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, serde_json::to_vec(&p).unwrap()).unwrap();
@@ -1485,7 +1486,8 @@ fn a_refreshs_import_says_what_came_across() {
     assert_eq!(app.imports[&id].wanted, 2);
     let outcome = |g, state, why: &str| {
         published(&id, g, state, why);
-        let p = Published { v: VERSION, g, at: 0, state, why: why.into(), commit: None, on: None };
+        let (why, dropped) = (why.into(), false);
+        let p = Published { v: VERSION, g, at: 0, state, why, commit: None, on: None, dropped };
         Reply::Imported { record: id.clone(), g, ran: Ran::Published(p) }
     };
     app.on_clone(outcome(2, State::None, "its clone is gone"));
@@ -1502,7 +1504,8 @@ fn a_refreshs_import_says_what_came_across() {
     // An outcome that couldn't be saved is said, a turn's as a refresh's.
     app.fetching.insert(id.clone());
     app.want_import(i, false);
-    let fetched = crate::clone::fetch::Fetched { commit: "a".repeat(40), kept: None };
+    let fetched =
+        crate::clone::fetch::Fetched { commit: "a".repeat(40), kept: None, dropped: None };
     let why = "couldn't publish what its import came to: Permission denied".to_string();
     let ran = Ran::Unpublished(Ok(fetched), Some(why));
     app.on_clone(Reply::Imported { record: id.clone(), g: 4, ran });
@@ -2087,7 +2090,8 @@ fn a_close_whose_branch_is_gone_and_cant_be_saved_says_nothing_was_fetched() {
     std::fs::create_dir_all(&state).unwrap();
     app.save();
     let why = "its clone has no branch eng-52 any more, so nothing more was fetched".to_string();
-    let p = Published { v: VERSION, g: 1, at: 0, state: State::Kept, why, commit: None, on: None };
+    let (commit, on, dropped) = (None, None, false);
+    let p = Published { v: VERSION, g: 1, at: 0, state: State::Kept, why, commit, on, dropped };
     let closed = shut(&state);
     app.on_clone(Reply::Imported { record: id.clone(), g: 1, ran: Ran::Published(p) });
     drop(closed);
