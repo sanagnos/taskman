@@ -305,17 +305,31 @@ impl App {
             #[cfg(target_os = "linux")]
             Mode::OfferConfig(offer) => {
                 // A list that doesn't fit scrolls at once, as scrolling answers nothing.
-                if offer.view.key(key.code)
-                    || !matches!(key.code, KeyCode::Enter | KeyCode::Esc)
-                    || offer.shown.elapsed() < ASK_ARMS
-                {
+                if offer.view.key(key.code) || offer.shown.elapsed() < ASK_ARMS {
                     return;
                 }
+                // Links, which may be a session's, are kept by a key nothing else takes, once
+                // they've all been on screen; Enter only shows more of them.
+                let links = !offer.links.is_empty();
+                let yes = match key.code {
+                    KeyCode::Esc => false,
+                    KeyCode::Char('y') | KeyCode::Enter if offer.unseen() => {
+                        if !offer.show_unseen() {
+                            self.warn(
+                                "Make the terminal larger to see the links before you keep them",
+                            );
+                        }
+                        return;
+                    }
+                    KeyCode::Char('y') if links => true,
+                    KeyCode::Enter if !links => true,
+                    _ => return,
+                };
                 let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)
                 else {
                     unreachable!()
                 };
-                self.answer_offer(*offer, key.code == KeyCode::Enter);
+                self.answer_offer(*offer, yes);
                 return;
             }
             Mode::OfferTmux(_) if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) => return,
@@ -392,6 +406,24 @@ impl App {
                 }
                 return;
             }
+            Mode::ConfirmSwitch(ask) => {
+                if ask.view.key(key.code) || !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                    return;
+                }
+                // Enter while its worktree is checked says so, and the dialog stays.
+                if key.code == KeyCode::Enter && ask.check.is_none() && ask.worktree {
+                    self.toast("Still checking its worktree");
+                    return;
+                }
+                let Mode::ConfirmSwitch(ask) = std::mem::replace(&mut self.mode, Mode::Normal)
+                else {
+                    unreachable!()
+                };
+                if key.code == KeyCode::Enter {
+                    self.switch(*ask);
+                }
+                return;
+            }
         }
 
         let is_prefix = keys::prefix().matches(&key);
@@ -426,6 +458,11 @@ impl App {
         }
         let tv = &mut self.tickets[self.sel];
         match &tv.session {
+            // Its yes to what a sandboxed session committed, once its pane has said it: the
+            // worktree is made, or the session starts.
+            _ if key.code == KeyCode::Enter && tv.t.held() && tv.away.is_none() => {
+                self.restart_session(self.sel);
+            }
             _ if key.code == KeyCode::Enter && tv.t.pending_worktree.is_some() => {
                 if let Some(p) = &mut tv.t.pending_worktree {
                     p.error = None;
@@ -653,6 +690,7 @@ impl App {
                     None => self.restart_with_toast(self.sel),
                 }
             }
+            KeyCode::Char('S') if !self.tickets.is_empty() => self.ask_switch(),
             KeyCode::Char('t') if !self.tickets.is_empty() => self.hand_off(),
             KeyCode::Char('f') if !self.tickets.is_empty() => self.open_fork_form(),
             #[cfg(target_os = "linux")]

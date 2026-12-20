@@ -83,6 +83,10 @@ pub struct Published {
     /// Where the clone's HEAD was, the session's word for it; None when it couldn't be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<On>,
+    /// The branch follows the clone's and no longer has all it had before (`Fetched::dropped`):
+    /// `why` says where that is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped: bool,
 }
 
 /// Where a clone's HEAD was at an import (`fetch::head`).
@@ -101,6 +105,7 @@ struct Outcome {
     why: String,
     commit: Option<String>,
     on: Option<On>,
+    dropped: bool,
 }
 
 /// What `outcome`, of an import for `why`, is published as, given where the clone's HEAD was
@@ -118,9 +123,10 @@ fn settled(outcome: &Result<Fetched, String>, branch: &str, on: Option<On>, why:
         _ => None,
     };
     let (state, why, commit) = match outcome {
-        Ok(Fetched { commit, kept }) => {
+        Ok(Fetched { commit, kept, dropped }) => {
             let state = if kept.is_some() { State::Kept } else { State::Fetched };
-            let why = [kept.clone(), left].into_iter().flatten().collect::<Vec<_>>().join("; ");
+            let whys = [kept.clone(), dropped.clone(), left];
+            let why = whys.into_iter().flatten().collect::<Vec<_>>().join("; ");
             (state, why, Some(commit.clone()))
         }
         Err(e) if e.starts_with(fetch::NO_BRANCH) => {
@@ -146,7 +152,8 @@ fn settled(outcome: &Result<Fetched, String>, branch: &str, on: Option<On>, why:
             (State::None, why.join("; "), None)
         }
     };
-    Outcome { state, why, commit, on }
+    let dropped = matches!(outcome, Ok(Fetched { dropped: Some(_), .. }));
+    Outcome { state, why, commit, on, dropped }
 }
 
 /// An import under way, for `g`, in the process `pid` that started at `started` (clock ticks
@@ -201,8 +208,9 @@ fn publish(state: &Path, id: &str, g: u64, outcome: Outcome) -> Result<Option<Pu
         }
         _ => {}
     }
-    let Outcome { state: state_now, why, commit, on } = outcome;
-    let p = Published { v: VERSION, g, at: crate::util::now(), state: state_now, why, commit, on };
+    let Outcome { state: state_now, why, commit, on, dropped } = outcome;
+    let at = crate::util::now();
+    let p = Published { v: VERSION, g, at, state: state_now, why, commit, on, dropped };
     let bytes = serde_json::to_vec(&p).map_err(|e| e.to_string())?;
     crate::store::write_durable(&result_path(state, id), &bytes).map_err(|e| failed(&e))?;
     Ok(Some(p))

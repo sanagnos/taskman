@@ -2,6 +2,7 @@
 //! an open issue picked with ↑/↓ (on a Local files board, a title is a new ticket instead), or an
 //! agent; its CLI, and the worktree and base it starts from.
 
+use super::projects::{SANDBOX_OFF, SANDBOX_ON};
 use super::sync::Msg;
 use super::ticket::Added;
 use super::{App, Field, Form, FormKind, List, Mode, SettingsItem};
@@ -143,6 +144,7 @@ impl App {
                     Cli::default().label(),
                     "",
                 ),
+                Field::choice("Sandbox", vec![SANDBOX_ON.into(), SANDBOX_OFF.into()], "", ""),
                 Field::choice("Worktree", vec![], "", ""),
                 Field::choice("Base", vec![], "", ""),
                 // Last, with its open issues under it: a long list has nothing below it to get
@@ -415,8 +417,51 @@ impl App {
     /// The Add form's Worktree field: create one for the ticket or not, with where it would go;
     /// or the worktree the ticket already has. `reset` sets the choice to the project's default.
     pub(super) fn update_worktree_field(&self, form: &mut Form, reset: bool) {
+        self.update_sandbox_field(form, reset);
         self.update_worktree_choice(form, reset);
         self.update_base_field(form);
+    }
+
+    /// The Add form's Sandbox field: whether the session runs sandboxed, the project's default
+    /// (`Project::sandboxed`) until changed, and `reset` to it with each new project. Hidden, and
+    /// off, where a session can't be sandboxed at all: a folder that isn't a git repository, or a
+    /// system other than Linux. Shown in every unit test, as the settings' is, so the screens draw
+    /// the same on any system.
+    fn update_sandbox_field(&self, form: &mut Form, reset: bool) {
+        let Some(p) = self.projects.iter().position(|p| p.name == form.value("Project")) else {
+            return;
+        };
+        let proj = &self.projects[p];
+        let possible =
+            (cfg!(target_os = "linux") || cfg!(test)) && self.gh(&proj.repo) != github::Gh::NotGit;
+        let cli = Cli::from_label(&form.value("CLI"));
+        let agent = form.value("Type") == "Agent";
+        let Some(f) = form.field_mut("Sandbox") else { return };
+        if !possible {
+            (f.hidden, f.value) = (true, SANDBOX_OFF.into());
+            return;
+        }
+        if reset || f.value.is_empty() {
+            f.value = if proj.sandboxed { SANDBOX_ON } else { SANDBOX_OFF }.into();
+        }
+        // Agents run normally until they can have clones of their own: not offered, and kept
+        // for when Type is Ticket again.
+        f.hidden = agent;
+        if f.hidden {
+            return;
+        }
+        f.hint = if f.value != SANDBOX_ON {
+            format!("runs as your {} settings allow", cli.label())
+        } else if cli != Cli::Claude {
+            format!("{} sessions don't run sandboxed: choose Claude, or Off", cli.label())
+        } else {
+            "in a clone of its own, and can't reach outside it".into()
+        };
+    }
+
+    /// Whether the Add form asks for its session sandboxed.
+    fn sandbox_chosen(form: &Form) -> bool {
+        form.field("Sandbox").is_some_and(|f| !f.hidden && f.value == SANDBOX_ON)
     }
 
     /// The Add form's Base field: the default branch, or another ticket of the project whose
@@ -459,8 +504,8 @@ impl App {
             return;
         };
         let proj = &self.projects[p];
-        // Its own clone, made for it: there's nothing to choose (`add_ticket`).
-        if proj.sandboxed {
+        // Its own clone, made for it: there's nothing to choose (`add_ticket_as`).
+        if Self::sandbox_chosen(form) {
             let f = &mut form.fields[i];
             (f.choices, f.value) = (vec![CREATE.into()], CREATE.into());
             f.hint = "sandboxed: it works in a clone of its own, made for it".into();
@@ -661,7 +706,7 @@ impl App {
             } else {
                 String::new()
             };
-            match self.add_agent(p, name, cli, role, true)? {
+            match self.add_agent_as(p, name, cli, role, true, Self::sandbox_chosen(form))? {
                 Added::Open(_) => self.toast(format!(
                     "✦ {} is already open in {}; switched to it{new_role}",
                     store::slug(name),
@@ -693,9 +738,24 @@ impl App {
             b if !create || b == "—" || b == self.default_branch(&self.projects[p].repo) => None,
             b => Some(self.base_named(p, &b)?),
         };
-        match self.add_ticket(p, key.clone(), cli, create, base, true)? {
+        let sandboxed = Self::sandbox_chosen(form);
+        match self.add_ticket_as(p, key.clone(), cli, create, base, true, sandboxed)? {
+            // Sandbox On in the form doesn't change a session that's there.
+            Added::Open(i) if sandboxed && !self.tickets[i].t.sandboxed => self.warn(format!(
+                "{key} is already open as a normal session, not sandboxed; switched to it. {} S \
+                 restarts it sandboxed",
+                keys::prefix()
+            )),
             Added::Open(_) => self.toast(format!("{key} is already open; switched to it")),
-            Added::New(i) => self.ask_for(i),
+            Added::New(i) => {
+                self.ask_for(i);
+                self.mode = Mode::Normal;
+                #[cfg(target_os = "linux")]
+                if sandboxed {
+                    self.offer_first(i);
+                }
+                return Ok(());
+            }
         }
         self.mode = Mode::Normal;
         Ok(())
@@ -742,7 +802,8 @@ mod tests {
         let Mode::Form(mut form) = std::mem::replace(&mut app.mode, Mode::Normal) else {
             panic!("no form")
         };
-        let labels = |f: &Form| f.fields.iter().map(|x| x.label).collect::<Vec<_>>();
+        let labels =
+            |f: &Form| f.fields.iter().filter(|x| !x.hidden).map(|x| x.label).collect::<Vec<_>>();
         // It opens on Type, set to Agent: Worktree and Base give way to its role.
         assert_eq!(labels(&form), ["Project", "Type", "CLI", "Role", "Name"]);
         assert_eq!(form.fields[form.focus].label, "Type");

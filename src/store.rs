@@ -101,9 +101,10 @@ pub struct Project {
     /// active account. The host is each call's own: the remote's, or GitHub Issues' repository's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_account: Option<String>,
-    /// Its tickets' sessions run sandboxed, each in a clone of its own (`clone::Record`). Saved
-    /// as `sandboxed`, never `sandbox`, which an earlier development build wrote
-    /// (`old_sandbox_state`); a state with it on is written in format 2 (`Format::of`).
+    /// New sessions run sandboxed by default: the Add form's and `taskman add`'s choice for each
+    /// ticket and agent (`Ticket::sandboxed`), which decides, so changing it changes no session.
+    /// Saved as `sandboxed`, never `sandbox`, which an earlier development build wrote
+    /// (`old_sandbox_state`); a state with it on is written in format 3 (`Format::of`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sandboxed: bool,
     /// Folders its sandboxed sessions may also read ("Also readable"), as typed (`~/path` or
@@ -114,9 +115,10 @@ pub struct Project {
     /// given (`sandbox::host`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_hosts: Vec<String>,
-    /// The links in Claude Code's folder the user had when Sandbox was last turned on for it,
-    /// each by its name and what it says (`sandbox::offer`): its sandboxed starts mount those
-    /// where they lead, and refuse at any other (`cage::config_layout`).
+    /// The links in Claude Code's folder the user has kept as theirs, asked as Sandbox was turned
+    /// on or as a session was chosen sandboxed (`App::answer_offer`), each by its name and what it
+    /// says (`sandbox::offer`): its sandboxed starts mount those where they lead, and refuse at any
+    /// other (`cage::config_layout`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_links: Vec<(String, String)>,
     #[serde(flatten)]
@@ -259,6 +261,25 @@ pub struct Ticket {
     /// own brief, so each of its starts turns recording off (`Cli::no_prompt_snapshot`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prompt_snapshot_off: bool,
+    /// Its session runs sandboxed, in a clone of its own (`clone_id`, once made): chosen when it
+    /// was added, from its project's default (`Project::sandboxed`), and changed only by a restart
+    /// the other way. A state written before the choice existed (format 2 or older) has none, and
+    /// takes its project's setting as it was then (`load`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandboxed: bool,
+    /// The branch taskman made for it: new, for its worktree, or one a clone of its had made or
+    /// taken over. A clone `prefix S` makes on it takes it over too (`Ticket::branch_is_ours`),
+    /// as long as it's still `branch`; any other branch is the user's, which a clone's imports
+    /// never move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_branch: Option<String>,
+    /// Its folder may have what a sandboxed session committed, and the user hasn't said yes to
+    /// that yet (`App::clone_worked`): its session doesn't start until they do, once its pane has
+    /// said why (`App::looked`), so nothing from it runs on the host before. For a worktree still
+    /// to make, see `PendingWorktree::review`. Saved, so a restart of taskman, an agent or a wake
+    /// doesn't start it either. Going sandboxed again clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -298,6 +319,27 @@ pub struct PendingWorktree {
     pub folder: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// `branch` is taskman's for the ticket (`Ticket::branch_is_ours`): a clone made on it takes
+    /// it over (`Record::adopted`), and a worktree made on it keeps that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopt: bool,
+    /// It would be made on what a sandboxed session committed (`App::clone_worked`): not until
+    /// the user has said yes in its pane (`App::looked`), as `git worktree add` runs the
+    /// repository's hooks on the files it checks out. Its session then starts with no other hold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review: bool,
+    /// The user just said that yes, for the next try only: one after it asks again if a sandboxed
+    /// session has worked there since (`App::create_worktree`).
+    #[serde(skip)]
+    pub looked: bool,
+    /// The `set` ref of the clone it comes from: when it's there, `branch` is taskman's only
+    /// while it's still where that says (`worktree::still_ours`), whatever `adopt` says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_ref: Option<String>,
+    /// The ticket's last clone's final fetch didn't move `branch` (the user moved it, say): where
+    /// its commits are, said when the folder is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -312,7 +354,43 @@ pub struct Base {
     pub extra: Extra,
 }
 
+/// A branch a sandboxed session worked on in a clone, for ticket `key` of the project at `repo`,
+/// whose commits the user hasn't said yes to running on the host (`App::clone_worked`,
+/// `App::looked`). Kept apart from the clone's record, which goes when its kept folder is deleted,
+/// and from the project, which can be deleted and added again.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Worked {
+    pub repo: PathBuf,
+    pub key: String,
+    pub branch: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Worked {
+    /// What clone `r`'s session may have committed.
+    pub fn of(r: &crate::clone::Record) -> Worked {
+        Worked {
+            repo: r.owner.repo.clone(),
+            key: r.owner.key.clone(),
+            branch: r.branch.clone(),
+            extra: Extra::new(),
+        }
+    }
+}
+
 impl Ticket {
+    /// Whether its session, or its worktree, waits for the user to say yes to what a sandboxed
+    /// session committed (`review`, `PendingWorktree::review`).
+    pub fn held(&self) -> bool {
+        self.review || self.pending_worktree.as_ref().is_some_and(|w| w.review)
+    }
+
+    /// Whether its branch is the one taskman made for it (`made_branch`).
+    pub fn branch_is_ours(&self) -> bool {
+        self.made_branch.is_some() && self.made_branch == self.branch
+    }
+
     /// What the sidebar and headers call it: the agent's name or the ticket key.
     pub fn display(&self) -> &str {
         self.agent.as_deref().unwrap_or(&self.key)
@@ -483,10 +561,15 @@ impl Default for UiPrefs {
 /// The newest format of tickets.json this build reads: a file of a newer format is refused
 /// (`read_json`) rather than misread, and one with none is format 1. A new field doesn't raise it,
 /// since builds that don't know a field keep it (`Extra`); a change older builds would misread
-/// does. Format 2 is written only for a state that uses sandboxed sessions (`Format::of`), which
-/// older builds must refuse rather than run a clone unsandboxed: every other state is still
-/// written in format 1, so the raise breaks only a downgrade after opting in.
-pub const TICKETS_FORMAT: u64 = 2;
+/// does. Format 3 is written only for a state that uses sandboxed sessions (`Format::of`), which
+/// older builds must refuse rather than run a session unsandboxed: every other state is still
+/// written in format 1, so the raise breaks only a downgrade after opting in. Format 2 was the same
+/// before each ticket chose (`Ticket::sandboxed`): a build that read 3 as 2 would run a ticket
+/// chosen sandboxed, in a project whose default isn't, unsandboxed until its clone was made.
+pub const TICKETS_FORMAT: u64 = 3;
+
+/// The first format in which each ticket says whether it's sandboxed (`Ticket::sandboxed`).
+const CHOSEN_FORMAT: u64 = 3;
 
 /// The same for config.json, which has a ceiling of its own: one file's raise lets this build read
 /// no newer form of the other.
@@ -524,10 +607,15 @@ impl Default for Format {
 }
 
 impl Format {
-    /// tickets.json's format for a state with `projects` and `clones`: 2 while any project is
-    /// sandboxed or any clone has a record, else 1.
-    pub fn of(projects: &[Project], clones: &crate::clone::Records) -> Format {
-        Format(if clones.is_empty() && !projects.iter().any(|p| p.sandboxed) { 1 } else { 2 })
+    /// tickets.json's format for the state `saved`: 3 while any project is sandboxed by default,
+    /// any ticket or agent is sandboxed or held for what a sandboxed session committed, any branch
+    /// has such commits the user hasn't said yes to, or any clone has a record, else 1.
+    pub fn of(saved: &Saved) -> Format {
+        let used = !saved.clones.is_empty()
+            || !saved.worked.is_empty()
+            || saved.projects.iter().any(|p| p.sandboxed)
+            || saved.tickets.iter().any(|t| t.sandboxed || t.held());
+        Format(if used { CHOSEN_FORMAT } else { 1 })
     }
 }
 
@@ -581,6 +669,9 @@ pub struct Saved {
     /// used are kept as written (`clone::Held`).
     #[serde(default, skip_serializing_if = "crate::clone::Records::is_empty")]
     pub clones: crate::clone::Records,
+    /// Branches with what sandboxed sessions committed, until the user says yes to each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worked: Vec<Worked>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -959,9 +1050,29 @@ fn repo_hash(repo: &Path) -> String {
 
 pub fn load() -> Result<Saved, String> {
     let path = state_dir().join("tickets.json");
-    let saved: Saved = read_json(&path)?;
+    let mut saved: Saved = read_json(&path)?;
     (saved.clones.check()).map_err(|why| format!("couldn't read {}: {why}", tilde(&path)))?;
+    chosen(&mut saved);
     Ok(saved)
+}
+
+/// Gives each ticket and agent of a state written before each chose (`Ticket::sandboxed`) the
+/// choice it ran by then: sandboxed when it has a clone or its project was sandboxed, which ran
+/// all its sessions so (agents were refused). And each branch its clones worked on is one the
+/// user hasn't said yes to (`Saved::worked`). A state of format 3 or newer says both itself.
+pub(crate) fn chosen(saved: &mut Saved) {
+    if saved.format.0 >= CHOSEN_FORMAT {
+        return;
+    }
+    let sandboxed: Vec<&Path> =
+        saved.projects.iter().filter(|p| p.sandboxed).map(|p| p.repo.as_path()).collect();
+    for t in &mut saved.tickets {
+        t.sandboxed = t.clone_id.is_some() || sandboxed.contains(&t.repo.as_path());
+    }
+    use crate::clone::Stage;
+    let ran =
+        |r: &&crate::clone::Record| matches!(r.stage, Stage::Ready | Stage::Closing | Stage::Kept);
+    saved.worked.extend(saved.clones.ok.iter().filter(ran).map(Worked::of));
 }
 
 /// What marks a state an earlier development build of sandboxed sessions wrote
@@ -1953,11 +2064,11 @@ pub(crate) mod tests {
     #[test]
     fn refuses_a_newer_format_and_leaves_the_file() {
         // Read first, whatever else in the file this build can't read either.
-        let newer = r#"{"format": 3, "projects": [{"name": "acme", "repo": "/src/acme", "tracker": {"provider": "youtrack", "site": "acme"}}]}"#;
+        let newer = r#"{"format": 4, "projects": [{"name": "acme", "repo": "/src/acme", "tracker": {"provider": "youtrack", "site": "acme"}}]}"#;
         let (res, kept) = read::<Saved>("format", newer);
         let e = res.unwrap_err();
         assert!(
-            e.contains("format 3") && e.contains("newer taskman wrote it, run that one"),
+            e.contains("format 4") && e.contains("newer taskman wrote it, run that one"),
             "{e}"
         );
         assert!(kept);
@@ -2018,14 +2129,14 @@ pub(crate) mod tests {
     }
 
     /// A state with no clones is written as before, in format 1 with no `clones` or `clone`; one
-    /// with a clone in format 2, which reads back the same.
+    /// with a clone, read from format 2, in format 3, which reads back the same.
     #[test]
-    fn only_a_state_with_clones_is_written_in_format_2() {
+    fn only_a_state_with_clones_is_written_in_a_sandbox_format() {
         let plain =
             r#"{"projects":[],"tickets":[{"key":"ENG-52","repo":"/src/acme","cwd":"/src/acme"}]}"#;
         let (saved, _) = read::<Saved>("format-plain", plain);
         let mut saved = saved.unwrap();
-        saved.format = Format::of(&saved.projects, &saved.clones);
+        saved.format = Format::of(&saved);
         let text = serde_json::to_string(&saved).unwrap();
         assert!(text.starts_with(r#"{"format":1,"#), "{text}");
         assert!(!text.contains("clone"), "{text}");
@@ -2037,9 +2148,9 @@ pub(crate) mod tests {
         let mut saved = saved.unwrap();
         assert_eq!(saved.clones[0].stage, crate::clone::Stage::Ready);
         assert_eq!(saved.tickets[0].clone_id.as_deref(), Some("0123456789abcdef"));
-        saved.format = Format::of(&saved.projects, &saved.clones);
+        saved.format = Format::of(&saved);
         let again = serde_json::to_value(&saved).unwrap();
-        assert_eq!(again["format"], 2);
+        assert_eq!(again["format"], 3);
         assert_eq!(again["clones"][0], serde_json::from_str::<serde_json::Value>(record).unwrap());
     }
 
@@ -2110,23 +2221,72 @@ pub(crate) mod tests {
         assert!(text.starts_with(r#"{"format":1,"#), "{text}");
     }
 
-    /// A state is written in format 2 while a clone has a record, used or held.
+    /// A state is written in format 3 while a clone has a record, used or held, a project is
+    /// sandboxed by default, a ticket or agent is sandboxed, with no clone yet, or what a sandboxed
+    /// session committed waits for the user's yes, its clone's record gone.
     #[test]
-    fn a_clone_raises_the_format() {
+    fn a_sandbox_raises_the_format() {
         use crate::clone::Records;
-        let none = Records::default();
-        assert_eq!(Format::of(&[], &none), Format(1));
+        let clones = |clones| Format::of(&Saved { clones, ..Saved::default() });
+        let ticket = |json: &str| {
+            let t: Ticket = serde_json::from_str(json).unwrap();
+            Format::of(&Saved { tickets: vec![t], ..Saved::default() })
+        };
+        assert_eq!(clones(Records::default()), Format(1));
         let r = crate::clone::tests::record(crate::clone::Stage::Ready);
         let mut value = serde_json::to_value(&r).unwrap();
-        assert_eq!(Format::of(&[], &Records { ok: vec![r], ..none.clone() }), Format(2));
+        let worked = vec![Worked::of(&r)];
+        assert_eq!(clones(Records { ok: vec![r], ..Records::default() }), Format(3));
         value["token"] = "short".into();
         let held: Records = serde_json::from_value(serde_json::json!([value])).unwrap();
-        assert_eq!((held.ok.len(), Format::of(&[], &held)), (0, Format(2)));
+        assert_eq!((held.ok.len(), clones(held)), (0, Format(3)));
         // So does a sandboxed project, with no clone yet.
         let mut project = project("acme", "/src/acme");
-        assert_eq!(Format::of(std::slice::from_ref(&project), &none), Format(1));
+        let mut saved = Saved { projects: vec![project.clone()], ..Saved::default() };
+        assert_eq!(Format::of(&saved), Format(1));
         project.sandboxed = true;
-        assert_eq!(Format::of(&[project], &none), Format(2));
+        saved.projects = vec![project];
+        assert_eq!(Format::of(&saved), Format(3));
+        // And a ticket chosen sandboxed in a project whose default isn't: format 2 would let
+        // v0.1.62 make it a worktree and run it unsandboxed.
+        let with = |more: &str| {
+            ticket(&format!(r#"{{"key":"ENG-52","repo":"/src/acme","cwd":"/src/acme"{more}}}"#))
+        };
+        assert_eq!(with(""), Format(1));
+        assert_eq!(with(r#","sandboxed":true"#), Format(3));
+        // And one held for the user's yes, which an older build would start without it; and what
+        // a later ticket would be held for.
+        assert_eq!(with(r#","review":true"#), Format(3));
+        assert_eq!(with(r#","pending_worktree":{"review":true}"#), Format(3));
+        assert_eq!(Format::of(&Saved { worked, ..Saved::default() }), Format(3));
+        const { assert!(TICKETS_FORMAT == CHOSEN_FORMAT) };
+    }
+
+    /// A state written before each session chose (format 2) gives each ticket and agent what it
+    /// ran by: sandboxed with a clone or in a sandboxed project, agents included. A state of
+    /// format 3 is read as it says, a missing field being normal.
+    #[test]
+    fn a_state_from_before_the_choice_takes_its_projects_setting() {
+        let path = state_dir().join("tickets.json");
+        std::fs::create_dir_all(state_dir()).unwrap();
+        let record = r#"{"id":"0123456789abcdef","owner":{"repo":"/src/notes","key":"NOTE-1"},"path":"/c/NOTE-1","real":"/c/NOTE-1","token":"fedcba9876543210","branch":"note-1","default":"main","stage":"ready"}"#;
+        let state = |format: u64| {
+            format!(
+                r#"{{"format":{format},"projects":[{{"name":"acme","repo":"/src/acme","sandboxed":true}},{{"name":"notes","repo":"/src/notes"}}],"tickets":[{{"key":"ENG-52","repo":"/src/acme","cwd":"/src/acme"}},{{"key":"acme-lead","repo":"/src/acme","cwd":"/src/acme","agent":"lead"}},{{"key":"NOTE-1","repo":"/src/notes","cwd":"/c/NOTE-1","clone":"0123456789abcdef"}},{{"key":"NOTE-2","repo":"/src/notes","cwd":"/src/notes"}}],"clones":[{record}]}}"#
+            )
+        };
+        let chosen =
+            |saved: &Saved| -> Vec<bool> { saved.tickets.iter().map(|t| t.sandboxed).collect() };
+        std::fs::write(&path, state(2)).unwrap();
+        assert_eq!(chosen(&load().unwrap()), [true, true, true, false]);
+        std::fs::write(&path, state(3)).unwrap();
+        assert_eq!(chosen(&load().unwrap()), [false, false, false, false]);
+        // Written again, each says it, and reads back the same.
+        std::fs::write(&path, state(2)).unwrap();
+        let mut saved = load().unwrap();
+        saved.format = Format::of(&saved);
+        save(&saved).unwrap();
+        assert_eq!(chosen(&load().unwrap()), [true, true, true, false]);
     }
 
     /// tickets.json and config.json with a field this build doesn't know in each struct, as a

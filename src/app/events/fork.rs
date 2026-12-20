@@ -312,7 +312,7 @@ fn a_sandboxed_session_is_not_forked() {
         has_conversation(&mut app, "ENG-52", "sid-52");
         let i = index(&app, "ENG-52");
         if project_on {
-            app.projects[0].sandboxed = true;
+            crate::app::test_support::sandbox_all(&mut app, 0);
         } else {
             app.tickets[i].t.clone_id = Some("0123456789abcdef".into());
         }

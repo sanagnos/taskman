@@ -357,6 +357,16 @@ pub(crate) fn pr(number: u64, branch: &str) -> Pr {
     }
 }
 
+/// Project `p` sandboxed as a state from before each session chose loads it (`store::chosen`):
+/// the default for new sessions, and each of its tickets and agents sandboxed.
+pub(crate) fn sandbox_all(app: &mut App, p: usize) {
+    app.projects[p].sandboxed = true;
+    let repo = app.projects[p].repo.clone();
+    for tv in app.tickets.iter_mut().filter(|tv| tv.t.repo == repo) {
+        tv.t.sandboxed = true;
+    }
+}
+
 /// Lays the App out on a screen `w` by `h`, as `tick` does without its other work.
 pub(crate) fn lay_out(app: &mut App, w: u16, h: u16) {
     app.lay_out(Rect::new(0, 0, w, h));

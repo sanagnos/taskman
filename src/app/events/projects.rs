@@ -570,9 +570,10 @@ fn a_project_through_a_link_into_a_clone_is_refused() {
 
 // ---- the Sessions section: Sandbox and what a sandboxed session may also reach ---------------
 
-/// Sandbox shows for a project with git and a tracker; what it may also reach, only while it's
-/// on, and the toolchain folders its last sandboxed start left out, with why. A sandboxed
-/// project's tracker isn't taken away: it would start nothing, with no row to turn Sandbox off.
+/// Sandbox shows for a project with git and a tracker; what its sandboxed sessions may also reach,
+/// while it's on or the project has one; and the toolchain folders the last sandboxed start left
+/// out, with why. A sandboxed project's tracker isn't taken away: there'd be no row to turn
+/// Sandbox off.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_sandbox_row_shows_with_git_and_a_tracker() {
@@ -582,9 +583,15 @@ fn the_sandbox_row_shows_with_git_and_a_tracker() {
     app.open_settings(crate::app::SettingsItem::Project(0), true);
     let rows = shown(&app);
     assert!(rows.contains(&"Sandbox") && !rows.contains(&"Also readable"), "{rows:?}");
-    assert!(!hint_of(&app, "Sandbox").contains("Not shown"), "said while off");
-    choose(&mut app, "Sandbox", "On");
+    let i = index(&app, "ENG-70");
+    app.tickets[i].t.sandboxed = true;
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
+    assert!(shown(&app).contains(&"Also readable"), "{:?}", shown(&app));
+    app.tickets[i].t.sandboxed = false;
+    app.open_settings(crate::app::SettingsItem::Project(0), true);
     let said = format!("Not shown to its sessions: /opt, as {why}");
+    assert!(hint_of(&app, "Sandbox").contains(&said), "{}", hint_of(&app, "Sandbox"));
+    choose(&mut app, "Sandbox", "On");
     assert!(hint_of(&app, "Sandbox").contains(&said), "{}", hint_of(&app, "Sandbox"));
     let rows = shown(&app);
     assert!(rows.contains(&"Also readable") && rows.contains(&"Also reachable"), "{rows:?}");
@@ -603,12 +610,13 @@ fn the_sandbox_row_shows_with_git_and_a_tracker() {
     assert!(app.projects[0].tracker.is_some() && app.projects[0].sandboxed);
 }
 
-/// Turning Sandbox on is saved before anything goes by it, and refused while a session of the
-/// project runs, with Folder inside the checkout, or when it can't be saved. Agents, and tickets
-/// added before, which have no clone, are said not to start.
+/// Turning Sandbox on is saved before anything goes by it, and refused with Folder inside the
+/// checkout, on a Windows drive, or when it can't be saved. It's the default for new sessions
+/// only, so a session running, in the pane or through `taskman resume`, doesn't refuse it, and
+/// every session stays as it was chosen.
 #[cfg(target_os = "linux")]
 #[test]
-fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
+fn turning_the_sandbox_on_is_saved_first_and_changes_no_session() {
     let mut app = acme_app();
     let on = |app: &mut App| {
         app.open_settings(crate::app::SettingsItem::Project(0), true);
@@ -617,23 +625,11 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
         submit(app);
     };
     attach(&mut app, "ENG-52", "");
-    on(&mut app);
-    let why = form_error(&app).unwrap_or_default();
-    assert!(why.contains("stop its sessions first (ENG-52)"), "{why}");
-    assert!(!app.projects[0].sandboxed);
-    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
-    // Ended, it doesn't count: none starts again once Sandbox is saved on.
-    app.tickets[i].session.as_mut().unwrap().exit(0);
+    let outside = held_outside("ENG-61");
     app.projects[0].worktrees.inside = true;
     on(&mut app);
     assert!(form_error(&app).unwrap_or_default().starts_with("Folder:"));
     app.projects[0].worktrees.inside = false;
-    // A session `taskman resume` runs.
-    let outside = held_outside("ENG-61");
-    on(&mut app);
-    let why = form_error(&app).unwrap_or_default();
-    assert!(why.contains("stop its sessions first (ENG-61)"), "{why}");
-    drop(outside);
     // A checkout on a Windows drive.
     let drives = Some(vec![std::path::PathBuf::from("/src")]);
     crate::sandbox::tests::DRIVES.set(drives);
@@ -651,40 +647,24 @@ fn turning_the_sandbox_on_is_saved_first_and_refused_while_sessions_run() {
         drop(closed);
         assert!(form_error(&app).unwrap_or_default().starts_with("Not saved:"));
         assert!(!app.projects[0].sandboxed);
-        // And lets go of the claims it took to save, so no start is left waiting on them.
-        let owner = crate::resume::owner_file("/src/acme".as_ref(), "ENG-61");
-        assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "still claimed");
     }
     // Claude Code's folder, which the offer looks at once it's saved.
     std::fs::create_dir_all(store::Cli::Claude.home()).unwrap();
-    // Every ticket but one with its worktree still to be made, which gets a clone on Enter.
-    let older: Vec<usize> = (0..app.tickets.len())
-        .filter(|&i| {
-            app.tickets[i].t.repo == app.projects[0].repo && app.tickets[i].t.agent.is_none()
-        })
-        .collect();
-    let (&last, rest) = older.split_last().unwrap();
-    for &i in rest {
-        app.tickets[i].t.pending_worktree.get_or_insert_default();
-    }
     on(&mut app);
     assert!(matches!(app.mode, Mode::OfferConfig(_)), "no offer made");
     assert!(app.projects[0].sandboxed && saved().projects[0].sandboxed);
-    // The sessions' claims, held while it was saved, are let go.
-    let owner = crate::resume::owner_file("/src/acme".as_ref(), "ENG-61");
-    assert!(matches!(crate::resume::take(&owner), Ok(Ok(_))), "still claimed");
+    // Its sessions, running or not, stay unsandboxed, and none was claimed.
+    assert!(app.tickets.iter().all(|tv| !app.sandboxed(&tv.t)));
+    assert!(saved().tickets.iter().all(|t| !t.sandboxed));
+    drop(outside);
     let file = std::fs::read_to_string(store::state_dir().join("tickets.json")).unwrap();
-    assert!(file.starts_with(r#"{"format":2"#) || file.contains(r#""format": 2"#), "{file}");
-    let said = toast(&app).unwrap_or_default();
-    assert!(said.contains("2 agents in this project won't start while Sandbox is on"), "{said}");
-    let named = format!("1 ticket added before ({})", app.tickets[last].t.display());
-    assert!(said.contains(&named) && said.contains("need a clone"), "{said}");
+    assert!(file.starts_with(r#"{"format":3"#) || file.contains(r#""format": 3"#), "{file}");
 }
 
-/// Turning Sandbox on offers to make what Claude Code's folder lacks. Esc makes nothing, records
-/// its links all the same, and the Sandbox row says what the sessions' starts don't cover; a
-/// stray key answers nothing. It's asked again each time Sandbox is turned on, and Enter then
-/// makes exactly those, leaving what's there as it was, and the row lists nothing.
+/// Turning Sandbox on offers to make what Claude Code's folder lacks and to keep its links. Esc
+/// does neither, and the Sandbox row says what the sessions' starts don't cover; a stray key
+/// answers nothing. It's asked again as Sandbox is turned on again, and `y` then makes exactly
+/// those, leaving what's there as it was, and keeps the links, and the row lists nothing.
 #[cfg(target_os = "linux")]
 #[test]
 fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
@@ -708,46 +688,67 @@ fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
     app.on_key(key(KeyCode::Enter));
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("answered as it opened") };
     offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
-    app.on_key(key(KeyCode::Char('y')));
-    assert!(matches!(app.mode, Mode::OfferConfig(_)), "a stray key answered it");
+    draw(&mut app, 120, 40);
+    // Nor do other keys, an Enter over links included: keeping them has a key of its own.
+    for code in [KeyCode::Char('x'), KeyCode::Enter] {
+        app.on_key(key(code));
+        assert!(matches!(app.mode, Mode::OfferConfig(_)), "a stray key answered it");
+    }
     app.on_key(key(KeyCode::Esc));
     assert_eq!(crate::sandbox::offer::absent(&cfg).unwrap(), absent, "something was made");
     let links = vec![("skills".to_string(), "../dotfiles/skills".to_string())];
-    assert_eq!(app.projects[0].sandbox_links, links);
-    assert_eq!(saved().projects[0].sandbox_links, links);
+    assert!(app.projects[0].sandbox_links.is_empty(), "kept on a no");
+    assert!(saved().projects[0].sandbox_links.is_empty(), "kept on a no");
     assert!(matches!(app.mode, Mode::Settings(_)));
     let hint = hint_of(&app, "Sandbox");
     assert!(hint.contains("Not in ") && hint.contains("CLAUDE.md, "), "{hint}");
     assert!(hint.contains("ide/") && hint.contains("under Claude Code's rules alone"), "{hint}");
-    assert!(toast(&app).unwrap_or_default().starts_with("Nothing made in "));
-    // Off: no offer. On again: asked again, and Enter makes them.
+    assert!(toast(&app).unwrap_or_default().starts_with("Not kept as yours: 1 link in "));
+    // Off: no offer. On again: asked again, and y makes them.
     turn(&mut app, "Off");
     assert!(matches!(app.mode, Mode::Settings(_)));
     turn(&mut app, "On");
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("not asked again") };
     offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
-    app.on_key(key(KeyCode::Enter));
+    draw(&mut app, 120, 40);
+    app.on_key(key(KeyCode::Char('y')));
     assert_eq!(crate::sandbox::offer::absent(&cfg).unwrap(), Vec::<&str>::new());
     assert_eq!(std::fs::read_to_string(cfg.join("settings.json")).unwrap(), "{\"model\":\"opus\"}");
     assert_eq!(std::fs::read_to_string(cfg.join("CLAUDE.md")).unwrap(), "");
     assert!(cfg.join("ide").is_dir() && cfg.join("todos").is_dir());
-    let said = format!("Made {} empty entries in ", absent.len());
-    assert!(toast(&app).unwrap_or_default().starts_with(&said), "{:?}", toast(&app));
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.starts_with("Kept 1 link in "), "{said}");
+    assert!(said.contains(&format!("made {} empty there", absent.len())), "{said}");
+    assert_eq!(app.projects[0].sandbox_links, links);
     assert!(!hint_of(&app, "Sandbox").contains("Not in "));
-    // Nothing lacking now: only the link is listed, and OK keeps it, with nothing said made.
+    // Nothing lacking now, and the link kept: nothing to ask. One that says something else is
+    // asked about, and kept in its place.
+    turn(&mut app, "Off");
+    turn(&mut app, "On");
+    assert!(matches!(app.mode, Mode::Settings(_)), "asked about nothing new");
+    std::fs::remove_file(cfg.join("skills")).unwrap();
+    std::os::unix::fs::symlink("../.ssh", cfg.join("skills")).unwrap();
     turn(&mut app, "Off");
     turn(&mut app, "On");
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer of the links") };
     assert!(offer.absent.is_empty());
     offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
-    app.on_key(key(KeyCode::Enter));
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("skills → ../.ssh (was ../dotfiles/skills)"), "{screen}");
+    app.on_key(key(KeyCode::Char('y')));
     let said = toast(&app).unwrap_or_default();
-    assert!(said.starts_with("Kept 1 link in ") && !said.contains("Made"), "{said}");
-    assert_eq!(app.projects[0].sandbox_links, links);
+    assert!(said.starts_with("Kept 1 link in ") && !said.contains("made"), "{said}");
+    assert_eq!(app.projects[0].sandbox_links, [("skills".to_string(), "../.ssh".to_string())]);
+    // One the user has removed since is kept no more: made again, by a session say, it's asked
+    // about.
+    std::fs::remove_file(cfg.join("skills")).unwrap();
+    turn(&mut app, "Off");
+    turn(&mut app, "On");
+    assert!(saved().projects[0].sandbox_links.is_empty(), "a link that's gone is still kept");
 }
 
 /// An offer whose list doesn't fit the screen scrolls with the arrow and paging keys, which
-/// answer nothing, even once it's armed; Enter still answers it.
+/// answer nothing, even once it's armed; `y` still answers it, once all of it has been in view.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_sandbox_offer_scrolls_a_list_that_doesnt_fit() {
@@ -759,8 +760,10 @@ fn the_sandbox_offer_scrolls_a_list_that_doesnt_fit() {
         cfg: store::Cli::Claude.home(),
         absent: Vec::new(),
         links,
+        first: false,
         shown: ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap(),
         view: crate::app::Scroll::default(),
+        seen: Default::default(),
     }));
     draw(&mut app, 80, 16);
     let view = |app: &App| match &app.mode {
@@ -774,8 +777,15 @@ fn the_sandbox_offer_scrolls_a_list_that_doesnt_fit() {
     assert_eq!(view(&app).top, view(&app).max);
     app.on_key(key(KeyCode::PageUp));
     assert!(view(&app).top < view(&app).max);
-    app.on_key(key(KeyCode::Enter));
-    assert!(!matches!(app.mode, Mode::OfferConfig(_)), "Enter didn't answer it");
+    for _ in 0..20 {
+        draw(&mut app, 80, 16);
+        app.on_key(key(KeyCode::Char('y')));
+        if !matches!(app.mode, Mode::OfferConfig(_)) {
+            break;
+        }
+        assert!(app.projects[0].sandbox_links.is_empty());
+    }
+    assert!(!matches!(app.mode, Mode::OfferConfig(_)), "y didn't answer it");
     assert_eq!(app.projects[0].sandbox_links.len(), 20);
 }
 
@@ -828,11 +838,235 @@ fn the_sandbox_row_names_what_claudes_folder_lacks_from_the_start() {
     assert!(others.iter().all(|r| !app.offer_absent.contains_key(r)));
     app.open_settings(crate::app::SettingsItem::Project(0), true);
     let said = hint_of(&app, "Sandbox");
-    assert!(said.contains("when taskman started or Sandbox was turned on"), "{said}");
+    assert!(said.contains("when taskman started or last asked about it"), "{said}");
     // An answer meanwhile is newer than what the start found.
     app.offer_absent.insert(repo.clone(), vec!["ide".into()]);
     app.config_looked_at(&["CLAUDE.md".into()]);
     assert_eq!(app.config_absent(&repo), ["ide"]);
+}
+
+/// Restarts `ticket`, put in the main checkout, sandboxed.
+#[cfg(target_os = "linux")]
+fn goes_sandboxed(app: &mut App, ticket: &str) {
+    let i = index(app, ticket);
+    let t = &mut app.tickets[i].t;
+    t.cli = store::Cli::Claude;
+    (t.cwd, t.created_worktree) = (t.repo.clone(), false);
+    app.select(i);
+    prefix(app, KeyCode::Char('S'));
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.tickets[i].t.sandboxed, "{:?}", toast(app));
+}
+
+/// A project whose default is off asks about the links in Claude Code's folder as a session is
+/// chosen sandboxed, as a start refuses at one that isn't kept. A sandboxed session could have made
+/// one, so the dialog says so and Esc keeps none; asked again for the next, `y` keeps them; then
+/// only a new one is asked about.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_chosen_sandboxed_asks_about_links_not_kept() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let cfg = store::Cli::Claude.home();
+    std::fs::create_dir_all(&cfg).unwrap();
+    let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, cfg.join(name)).unwrap();
+    link("../dotfiles/CLAUDE.md", "CLAUDE.md");
+    let answer = |app: &mut App, code| {
+        let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(app)) };
+        offer.shown -= crate::app::ASK_ARMS;
+        draw(app, 120, 40);
+        app.on_key(key(code));
+        assert!(matches!(app.mode, Mode::Normal), "Settings opened");
+    };
+    goes_sandboxed(&mut app, "ENG-70");
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("only if you made them"), "{screen}");
+    answer(&mut app, KeyCode::Esc);
+    assert!(app.projects[0].sandbox_links.is_empty(), "kept on a no");
+    assert!(toast(&app).unwrap_or_default().contains("Not kept"), "{:?}", toast(&app));
+
+    goes_sandboxed(&mut app, "ENG-61");
+    let Mode::OfferConfig(offer) = &app.mode else { panic!("not asked again") };
+    assert!(offer.absent.is_empty(), "what it lacks is offered for the first session only");
+    answer(&mut app, KeyCode::Char('y'));
+    let claude = ("CLAUDE.md".to_string(), "../dotfiles/CLAUDE.md".to_string());
+    assert_eq!(saved().projects[0].sandbox_links, std::slice::from_ref(&claude));
+    assert!(!app.projects[0].sandboxed, "the default changed");
+
+    // A new one: it alone is listed, and kept with the other.
+    link("../.ssh", "skills");
+    app.offer_first(index(&app, "ENG-61"));
+    let Mode::OfferConfig(offer) = &app.mode else { panic!("not asked about a new one") };
+    assert_eq!(offer.links, [("skills".into(), "../.ssh".into())]);
+    answer(&mut app, KeyCode::Char('y'));
+    let ssh = ("skills".to_string(), "../.ssh".to_string());
+    assert_eq!(saved().projects[0].sandbox_links, [claude, ssh]);
+    app.offer_first(index(&app, "ENG-61"));
+    assert!(matches!(app.mode, Mode::Normal), "asked about links it keeps");
+}
+
+/// A session's links are kept only once they've all been in view: on a terminal too short for them,
+/// Enter and `y` show more first, so one a session made can't hide below those before it. One kept
+/// before that says something else now is marked. `y` then makes what the folder lacks too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sessions_links_are_kept_only_once_seen() {
+    let mut app = acme_app();
+    lay_out(&mut app, 80, 24);
+    let cfg = store::Cli::Claude.home();
+    std::fs::create_dir_all(&cfg).unwrap();
+    for n in 0..20 {
+        let name = cfg.join(format!("a{n:02}"));
+        std::os::unix::fs::symlink(format!("../dotfiles/{n}"), name).unwrap();
+    }
+    std::os::unix::fs::symlink("../.ssh", cfg.join("skills")).unwrap();
+    app.projects[0].sandbox_links = vec![("skills".into(), "../dotfiles/skills".into())];
+    goes_sandboxed(&mut app, "ENG-70");
+    let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(&app)) };
+    assert!(!offer.absent.is_empty());
+    offer.shown -= crate::app::ASK_ARMS;
+    let links = |app: &App| app.projects[0].sandbox_links.len();
+    // Nothing drawn yet, then End, several keys before a frame, and a screen with no room for a
+    // row: none shows them all, so none keeps them.
+    app.on_key(key(KeyCode::Char('y')));
+    draw(&mut app, 80, 24);
+    for code in [KeyCode::End, KeyCode::Char('y')] {
+        app.on_key(key(code));
+    }
+    draw(&mut app, 80, 24);
+    for _ in 0..30 {
+        app.on_key(key(KeyCode::Char('y')));
+    }
+    draw(&mut app, 80, 24);
+    app.on_key(key(KeyCode::End));
+    draw(&mut app, 80, 24);
+    app.on_key(key(KeyCode::Char('y')));
+    assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept unseen");
+    for _ in 0..60 {
+        draw(&mut app, 80, 11);
+        app.on_key(key(KeyCode::Char('y')));
+    }
+    assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept with no room");
+    assert!(toast(&app).unwrap_or_default().contains("larger"), "{:?}", toast(&app));
+    // Opened again, with a frame for each Enter; a resize part-way starts over, as its rows wrap
+    // otherwise.
+    let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
+    (offer.view, offer.seen) = Default::default();
+    let mut seen = String::new();
+    let mut resized = false;
+    for _ in 0..20 {
+        let screen = draw(&mut app, 80, 24);
+        seen.push_str(&screen);
+        let Mode::OfferConfig(offer) = &app.mode else { unreachable!() };
+        if !offer.unseen() {
+            if std::mem::replace(&mut resized, true) {
+                break;
+            }
+            draw(&mut app, 60, 24);
+            let Mode::OfferConfig(offer) = &app.mode else { unreachable!() };
+            assert!(offer.unseen(), "rows wrapped otherwise taken as seen");
+        }
+        app.on_key(key(KeyCode::Enter));
+    }
+    assert!(draw(&mut app, 80, 24).contains("y make and keep"));
+    // However often Enter is pressed, it keeps none.
+    for _ in 0..3 {
+        app.on_key(key(KeyCode::Enter));
+        draw(&mut app, 80, 24);
+    }
+    assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept by Enter");
+    app.on_key(key(KeyCode::Char('y')));
+    assert!(matches!(app.mode, Mode::Normal), "never answered");
+    for n in 0..20 {
+        assert!(seen.contains(&format!("a{n:02} → ../dotfiles/{n}")), "a{n:02} never in view");
+    }
+    assert!(seen.contains("skills → ../.ssh (was ../dotfiles/skills)"), "{seen}");
+    let links = &saved().projects[0].sandbox_links;
+    assert_eq!(links.len(), 21);
+    assert!(links.contains(&("skills".into(), "../.ssh".into())));
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("Kept 21 links") && said.contains("empty there"), "{said}");
+    assert!(cfg.join("ide").is_dir(), "nothing made");
+}
+
+/// Links kept when not all the folder lacks could be made: the toast says both.
+#[cfg(target_os = "linux")]
+#[test]
+fn links_kept_with_not_all_made_says_both() {
+    let mut app = acme_app();
+    let offer = crate::app::ConfigOffer {
+        repo: app.projects[0].repo.clone(),
+        cfg: store::Cli::Claude.home().join("missing"),
+        absent: vec!["ide"],
+        links: vec![("skills".into(), "../dotfiles/skills".into())],
+        first: true,
+        shown: std::time::Instant::now(),
+        view: Default::default(),
+        seen: Default::default(),
+    };
+    app.answer_offer(offer, true);
+    assert_eq!(saved().projects[0].sandbox_links.len(), 1);
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.contains("Kept 1 link as yours, but not all made"), "{said}");
+}
+
+/// With a project's agent running, its ticket sessions start by themselves, but for a sandboxed one
+/// waiting for the offer's answer, which doesn't hold up the others.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_waiting_for_the_offer_holds_up_no_other() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    attach(&mut app, "acme-lead", "");
+    app.select(index(&app, "acme-lead"));
+    let repo = app.projects[0].repo.clone();
+    let keys = ["ENG-52", "ENG-70"].map(|k| index(&app, k));
+    for tv in app.tickets.iter_mut().filter(|tv| tv.t.agent.is_none()) {
+        tv.status.state = AgentState::Exited;
+    }
+    let (held, other) = (keys[0].min(keys[1]), keys[0].max(keys[1]));
+    for i in [held, other] {
+        let tv = &mut app.tickets[i];
+        (tv.t.cli, tv.status.state) = (store::Cli::Claude, AgentState::NotStarted);
+        (tv.session, tv.end) = (None, None);
+    }
+    app.tickets[held].t.sandboxed = true;
+    let cfg = store::Cli::Claude.home();
+    let (absent, links) = (vec!["ide"], Vec::new());
+    let shown = std::time::Instant::now();
+    let (view, seen) = Default::default();
+    let offer =
+        crate::app::ConfigOffer { repo, cfg, absent, links, first: true, shown, view, seen };
+    app.mode = Mode::OfferConfig(Box::new(offer));
+    app.ensure_selected_session();
+    let tv = &app.tickets[held];
+    assert!(tv.status.state == AgentState::NotStarted && tv.end.is_none(), "started unanswered");
+    // Tried: its folder isn't there in a test, which it says.
+    let tv = &app.tickets[other];
+    assert!(tv.gone.is_some() || tv.end.is_some(), "held up: {:?}", tv.status.state);
+}
+
+/// With Sandbox off, what a project's sandboxed sessions may also reach is still its to set, and
+/// checked as it's saved.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_sandboxed_sessions_reach_is_set_with_the_default_off() {
+    let mut app = acme_app();
+    let i = index(&app, "ENG-70");
+    app.tickets[i].t.sandboxed = true;
+    let save = |app: &mut App, hosts: &str| {
+        app.open_settings(crate::app::SettingsItem::Project(0), true);
+        answer_choices(app, Ok(&[("ENG", "Engineering")]));
+        let Mode::Settings(s) = &mut app.mode else { panic!("not in settings") };
+        s.form.set("Also reachable", hosts);
+        submit(app);
+    };
+    save(&mut app, "http://example.com/x");
+    assert!(form_error(&app).unwrap_or_default().starts_with("Also reachable:"));
+    save(&mut app, "registry.example.com");
+    let p = &saved().projects[0];
+    assert!(!p.sandboxed, "{:?}", toast(&app));
+    assert_eq!(p.sandbox_hosts, ["registry.example.com"]);
 }
 
 /// A Claude Code folder that isn't there yet makes no offer, and says what to do.
@@ -847,27 +1081,6 @@ fn turning_the_sandbox_on_before_claude_has_a_folder_says_so() {
     assert!(app.projects[0].sandboxed && matches!(app.mode, Mode::Settings(_)));
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains("isn't there yet: start Claude Code once"), "{said}");
-}
-
-/// Every ticket of the project with no live session is claimed while Sandbox is saved on, one
-/// whose pane session has ended included, so `taskman resume` can't take one meanwhile; they're
-/// let go after.
-#[cfg(target_os = "linux")]
-#[test]
-fn turning_the_sandbox_on_claims_every_session_not_running() {
-    let mut app = acme_app();
-    attach(&mut app, "ENG-52", "");
-    let i = index(&app, "ENG-52");
-    app.tickets[i].session.as_mut().unwrap().exit(0);
-    app.tickets[i].hold = None;
-    let owner = |key: &str| crate::resume::owner_file("/src/acme".as_ref(), key);
-    let claims = app.sandbox_refusal(0).unwrap();
-    for key in ["ENG-52", "ENG-61"] {
-        let taken = crate::resume::take(&owner(key)).unwrap();
-        assert!(taken.is_err(), "taskman resume could take {key}");
-    }
-    drop(claims);
-    assert!(crate::resume::take(&owner("ENG-52")).unwrap().is_ok(), "still claimed");
 }
 
 /// What a sandboxed session may also reach: exact hosts, a port allowed, and folders outside
@@ -896,15 +1109,18 @@ fn a_sandboxed_project_takes_exact_hosts_and_folders_outside_its_checkout() {
     assert_eq!(acme.sandbox_readable, ["~/notes", "/opt/docs"]);
 }
 
-/// A sandboxed project takes no agent, and nothing stacks on a sandboxed ticket.
+/// A project sandboxed by default takes its agents normal, and nothing stacks on a sandboxed
+/// ticket.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_sandboxed_project_takes_no_agent_and_no_stack() {
+fn a_sandboxed_project_takes_normal_agents_and_no_stack() {
     let mut app = acme_app();
     assert!(!app.base_candidates(0, None).is_empty());
-    app.projects[0].sandboxed = true;
-    let why = app.add_agent(0, "helper", crate::store::Cli::Claude, None, false).err();
-    assert!(why.unwrap_or_default().contains("agents don't run sandboxed"));
+    crate::app::test_support::sandbox_all(&mut app, 0);
+    let added = app.add_agent(0, "helper", crate::store::Cli::Claude, None, false);
+    assert!(added.is_ok(), "{:?}", added.err());
+    let agent = app.tickets.iter().find(|tv| tv.t.agent.as_deref() == Some("helper")).unwrap();
+    assert!(!app.sandboxed(&agent.t));
     assert!(app.base_candidates(0, None).is_empty());
     let why = app.base_named(0, "ENG-52").unwrap_err();
     assert!(why.contains("nothing stacks on it"), "{why}");

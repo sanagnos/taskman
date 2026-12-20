@@ -1162,7 +1162,7 @@ fn a_sandboxed_project_starts_nothing_off_linux() {
     lay_out(&mut app, 80, 24);
     let i = index(&app, "ENG-52");
     let p = app.project_of(&app.tickets[i].t).unwrap();
-    app.projects[p].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, p);
     // Never started, in a folder that's there: what's left to stop its start is the sandbox.
     let folder = crate::store::scratch::dir().join("ENG-52");
     std::fs::create_dir_all(&folder).unwrap();
@@ -1170,11 +1170,15 @@ fn a_sandboxed_project_starts_nothing_off_linux() {
     (tv.t.cwd, tv.status.state, tv.end) = (folder, AgentState::NotStarted, None);
     app.select(i);
     app.ensure_selected_session();
-    let said = "Sandboxed sessions are Linux only for now: turn Sandbox off for this project";
+    let said = "Sandboxed sessions are Linux only for now: run the session normally";
     let end = &app.tickets[i].end;
     assert!(matches!(end, Some(crate::session::End::StartFailed(w)) if w == said), "{end:?}");
     assert!(app.tickets[i].session.is_none() && app.spawned.is_empty());
     app.create_worktree(p, i);
     let pending = app.tickets[i].t.pending_worktree.as_ref().and_then(|w| w.error.as_deref());
-    assert_eq!(pending, Some(&*said.replacen('S', "s", 1)));
+    let said = format!(
+        "sandboxed sessions are Linux only for now: {} S restarts it normally",
+        crate::keys::prefix()
+    );
+    assert_eq!(pending, Some(&*said));
 }

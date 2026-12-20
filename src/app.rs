@@ -68,6 +68,7 @@ mod reorder;
 mod sessions;
 mod settings;
 mod sleep;
+pub(crate) mod switch;
 mod sync;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -124,6 +125,8 @@ pub enum Mode {
     ConfirmQuit,
     /// `prefix R` on a session that's working or needs the user, which restarting interrupts.
     ConfirmRestart(Id),
+    /// `prefix S`: restart a session sandboxed, or normally.
+    ConfirmSwitch(Box<switch::SwitchAsk>),
     /// A `taskman add` that adds a project agent, sets an agent's role or, from a session, creates
     /// a ticket, waiting for the user.
     ConfirmAgent(Box<AgentAsk>),
@@ -143,28 +146,81 @@ pub enum Mode {
     Move(Box<reorder::Moving>),
     /// Every toast shown (`prefix ~`), newest first.
     Log(Scroll),
-    /// Sandbox just turned on for a project: make the entries Claude Code's folder lacks, so each
-    /// sandboxed start covers them (`sandbox::offer`)?
+    /// Sandbox just turned on for a project, or chosen for a session of one: make the entries
+    /// Claude Code's folder lacks, so each sandboxed start covers them (`sandbox::offer`)?
     #[cfg(target_os = "linux")]
     OfferConfig(Box<ConfigOffer>),
     /// What a session's turns did (`prefix d`), newest first.
     Turns(Box<turns::Turns>),
 }
 
-/// The offer made as Sandbox is turned on for project `repo` (`App::offer_config`): the known
-/// entries absent from Claude Code's folder `cfg`, and the links it holds, by name and what each
-/// says, which are recorded as the user's whatever the answer.
+/// The offer made as Sandbox is turned on for project `repo` (`App::offer_config`), or as a session
+/// is chosen sandboxed there with the setting off (`App::offer_first`): the known entries absent
+/// from Claude Code's folder `cfg`, and the links it holds that aren't kept as the user's, by name
+/// and what each says. Only a yes makes or keeps any; with links, that's a key of its own (`y`).
 #[cfg(target_os = "linux")]
 pub struct ConfigOffer {
     pub repo: PathBuf,
     pub cfg: PathBuf,
     pub absent: Vec<&'static str>,
     pub links: Vec<(std::ffi::OsString, PathBuf)>,
+    /// Made for a session, not from the project's settings, which show again after it.
+    pub first: bool,
     /// When it opened: keys are ignored for `ASK_ARMS`, so an Enter held or typed ahead on the
     /// form that opened it doesn't make anything unseen.
     pub shown: Instant,
     /// The list, scrolled when it doesn't fit between the question and the keys.
     pub view: Scroll,
+    pub seen: Seen,
+}
+
+/// How much of a dialog's body has been drawn, whatever the keys scrolled past meanwhile: several
+/// can come between two frames, and End skips what's between.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Seen {
+    /// The rows drawn so far, from the first with none left out, of `total`, at this width.
+    rows: usize,
+    total: usize,
+    width: u16,
+    /// The last frame had no room to show a row between its edge rows.
+    short: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Seen {
+    /// A frame `width` wide drew rows `drawn` of `total`, in a view `height` rows tall.
+    pub fn drew(&mut self, width: u16, drawn: std::ops::Range<usize>, total: usize, height: usize) {
+        // Wrapped otherwise, its rows are others.
+        if (self.width, self.total) != (width, total) {
+            *self = Seen { width, total, ..Seen::default() };
+        }
+        if drawn.start <= self.rows {
+            self.rows = self.rows.max(drawn.end);
+        }
+        self.short = width == 0 || height < 3 && height < total;
+    }
+
+    /// Whether every row has been drawn; false before the first frame.
+    fn all(&self) -> bool {
+        self.total > 0 && self.rows >= self.total
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ConfigOffer {
+    /// Whether some of an offer of links hasn't been on screen: one may be a session's, so they're
+    /// kept only once all have.
+    pub fn unseen(&self) -> bool {
+        !self.links.is_empty() && !self.seen.all()
+    }
+
+    /// Scrolls to the first row not seen yet, under the edge row; false when the screen is too
+    /// short to show any.
+    fn show_unseen(&mut self) -> bool {
+        self.view.top = self.seen.rows.saturating_sub(1).min(self.view.max);
+        !self.seen.short
+    }
 }
 
 pub struct LinkList {
@@ -276,6 +332,9 @@ pub struct App {
     /// Clone records it can't use, kept as they were and written back unchanged
     /// (`clone::Held`): their folders guarded, their tickets' clones left alone.
     pub held: Vec<crate::clone::Held>,
+    /// Branches with what sandboxed sessions committed that the user hasn't said yes to, as saved
+    /// (`store::Worked`): a normal ticket on one is held (`clone_worked`, `looked`).
+    pub worked: Vec<store::Worked>,
     pub config: Config,
     /// The accounts' tokens, the tracker clients built from them, and Local files boards' listings.
     trackers: tracker::Clients,
@@ -589,6 +648,7 @@ impl App {
             mode: Mode::Normal,
             projects: saved.projects,
             clones: saved.clones.ok,
+            worked: saved.worked,
             held: saved.clones.held,
             config,
             trackers: Default::default(),
@@ -729,10 +789,12 @@ impl App {
                     .collect(),
                 ..self.prefs.clone()
             },
-            format: store::Format::of(&self.projects, &clones),
+            format: store::Format::default(),
             clones,
+            worked: self.worked.clone(),
             extra: self.unknown.clone(),
         };
+        let saved = Saved { format: store::Format::of(&saved), ..saved };
         let path = store::state_dir().join("tickets.json");
         let res = store::save(&saved);
         if res.is_ok() {
@@ -948,9 +1010,10 @@ impl App {
         self.projects.iter().position(|p| p.repo == t.repo)
     }
 
-    /// Whether `t`'s session is a sandboxed one: it has a clone, or its project is sandboxed.
+    /// Whether `t`'s session is a sandboxed one: chosen so (`Ticket::sandboxed`), or it has a
+    /// clone, which only a sandboxed session works in.
     pub fn sandboxed(&self, t: &Ticket) -> bool {
-        t.clone_id.is_some() || self.project_of(t).is_some_and(|p| self.projects[p].sandboxed)
+        t.sandboxed || t.clone_id.is_some()
     }
 
     /// The issue the ticket's PR closes, when its tracker is the repository's own issues.
@@ -1400,10 +1463,10 @@ mod tests {
         }
     }
 
-    /// A save writes format 2 while a clone has a record, and a state without one exactly as
-    /// it did before there were records.
+    /// A save writes format 3 while a clone has a record or a session is sandboxed, and a state
+    /// with neither exactly as it did before there were records.
     #[test]
-    fn a_save_writes_format_2_only_with_a_clone() {
+    fn a_save_writes_format_3_only_with_a_sandbox() {
         let mut app = crate::app::test_support::acme_app();
         let path = store::state_dir().join("tickets.json");
         app.try_save().unwrap();
@@ -1416,11 +1479,18 @@ mod tests {
         let with = read(&std::fs::read(&path).unwrap());
         assert_eq!(
             (with["format"].as_u64(), with["clones"].as_array().map(Vec::len)),
-            (Some(2), Some(1))
+            (Some(3), Some(1))
         );
         app.clones.clear();
         app.try_save().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), before);
+        app.tickets[0].t.sandboxed = true;
+        app.try_save().unwrap();
+        let with = read(&std::fs::read(&path).unwrap());
+        assert_eq!(
+            (with["format"].as_u64(), &with["tickets"][0]["sandboxed"]),
+            (Some(3), &true.into())
+        );
     }
 
     #[test]

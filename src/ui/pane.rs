@@ -50,12 +50,17 @@ pub(super) fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Magenta),
         ));
     }
+    // Chosen when it was added, so each session says which it is; a normal one says nothing.
+    if app.sandboxed(&tv.t) {
+        spans.push(Span::styled(" sandboxed", Style::new().fg(accent())));
+    }
     // Its branch wasn't brought in at its last fetch, or didn't follow, or the session was off
     // it; the toast said why.
     if let Some((fetch, _)) = &tv.fetch_note {
         let badge = match fetch {
             crate::app::Fetch::NotFetched => " not fetched",
             crate::app::Fetch::Kept => " branch kept",
+            crate::app::Fetch::Dropped => " commits dropped",
             crate::app::Fetch::OffBranch => " off its branch",
         };
         spans.push(Span::styled(badge, Style::new().fg(Color::Yellow)));
@@ -290,6 +295,9 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
+    if app.waits_for_look(tv) {
+        return draw_held(f, app, tv, area);
+    }
     // Down for its CLI's usage limit, with no screen to show: not started since taskman did.
     // Nothing starts it but the user, here. One stopped at the limit keeps its last screen, and
     // the notice goes with that (`draw_session`).
@@ -334,7 +342,12 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                 Line::from(""),
                 Line::from("Press Enter to try again once it's fixed."),
             ];
-            if !sandboxed {
+            if sandboxed {
+                text.push(Line::from(Span::styled(
+                    format!("Or {} S to run it normally, in a worktree.", prefix()),
+                    dim(),
+                )));
+            } else {
                 text.push(Line::from(Span::styled(
                     format!(
                         "Or {} M to run the {} session in the main checkout {}, shared with other sessions.",
@@ -351,18 +364,50 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             );
         }
         (None, None) if tv.waiting() => {
+            let name = tv.t.display();
+            #[cfg(target_os = "linux")]
+            let (fetching, failed) =
+                (app.clone_closing(&tv.t) && !tv.creating, app.clone_closing_why(&tv.t));
+            #[cfg(not(target_os = "linux"))]
+            let (fetching, failed) = (false, None::<&str>);
+            let (doing, then) = if tv.switching {
+                (format!("Removing {name}'s worktree…"), "Its clone is made next, and".to_string())
+            } else if fetching {
+                // Held, its worktree isn't made until the user has looked at what came.
+                let next = match app.sandboxed(&tv.t) {
+                    true => "its new clone is made,",
+                    false if tv.t.held() => {
+                        "you've looked at its branch and pressed Enter, its worktree is made and"
+                    }
+                    false => "its worktree is made,",
+                };
+                let tried = failed.map(|why| {
+                    let why = untrusted::line(why);
+                    format!(
+                        "The last try failed: {}. It's tried again. ",
+                        why.trim_end_matches('.')
+                    )
+                });
+                (
+                    format!("Fetching {name}'s work from its last clone…"),
+                    format!("{}Once that's done and {next}", tried.unwrap_or_default()),
+                )
+            } else {
+                (format!("Creating a worktree for {name}…"), "Once git is done,".into())
+            };
             let text = vec![
                 Line::from(""),
-                Line::from(
-                    format!("{} Creating a worktree for {}…", spinner(), tv.t.display()).bold(),
-                ),
+                Line::from(format!("{} {doing}", spinner()).bold()),
                 Line::from(""),
                 Line::from(Span::styled(
-                    format!("The {} session starts in it once git is done.", tv.t.cli.label()),
+                    format!("{then} the {} session starts in it.", tv.t.cli.label()),
                     dim(),
                 )),
             ];
-            f.render_widget(Paragraph::new(text).alignment(Alignment::Center), area);
+            f.render_widget(
+                Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+                area,
+            );
         }
         (None, None) if tv.gh_pending() => {
             let login = untrusted::line(tv.gh_pending_login().unwrap_or_default());
@@ -436,8 +481,13 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                         Line::from(Span::styled(l.to_string(), Style::new().fg(Color::Red)))
                     }));
                     text.push(Line::from(""));
+                    // What a sandboxed start's refusal offers besides a fix; an agent's names it.
+                    let normally = match app.sandboxed(&tv.t) && tv.t.agent.is_none() {
+                        true => format!(", {} S to run it normally", prefix()),
+                        false => String::new(),
+                    };
                     text.push(Line::from(format!(
-                        "Press Enter to try again, or {}.",
+                        "Press Enter to try again{normally}, or {}.",
                         close_hint(tv)
                     )));
                     text
@@ -455,6 +505,62 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             );
         }
     }
+}
+
+/// The pane of ticket `tv`, which waits for the user to say yes to what a sandboxed session
+/// committed on the branches it starts from (`Ticket::held`): what would run, and what Enter does.
+fn draw_held(f: &mut Frame, app: &App, tv: &TicketView, area: Rect) {
+    // On screen, not under a dialog: its Enter is the yes.
+    if matches!(app.mode, Mode::Normal) {
+        tv.review_shown.set(true);
+    }
+    let pending = tv.t.pending_worktree.as_ref();
+    let mut on = app.worked_branches(&tv.t);
+    // Its clone's record gone, or the branch looked at for another ticket since: the one it works
+    // on, or starts from.
+    if on.is_empty() {
+        let base = || pending.and_then(|w| w.base.as_ref()).or(tv.t.base.as_ref());
+        let own = tv.t.branch.clone().or_else(|| pending.and_then(|w| w.branch.clone()));
+        on.extend(own.or_else(|| base().map(|b| b.branch.clone())));
+    }
+    let on = match &on[..] {
+        // In the main checkout (`prefix M`), on whatever that has checked out.
+        [] if tv.t.cwd == tv.t.repo && pending.is_none() => {
+            format!("what's checked out in {}", tilde(&tv.t.repo))
+        }
+        [] => "its branch".to_string(),
+        names => names.iter().map(|b| untrusted::line(b)).collect::<Vec<_>>().join(" and "),
+    };
+    let mut text = vec![
+        Line::from(""),
+        Line::from(format!("{} waits for you to look at {on}.", tv.t.display()).bold()),
+        Line::from(""),
+        Line::from(format!(
+            "A sandboxed session committed there. Started normally, this ticket runs what's on it \
+             outside the sandbox, with your access: files the repository's git hooks run, and \
+             what {} loads as it starts (CLAUDE.md, .claude settings and hooks, .mcp.json).",
+            tv.t.cli.label()
+        )),
+    ];
+    // Where its last clone's commits are, when they aren't on the branch.
+    if let Some(left) = pending.and_then(|w| w.left.as_deref()) {
+        text.push(Line::from(format!("Also, {}.", untrusted::line(left))));
+    }
+    text.push(Line::from(""));
+    let starts = match pending {
+        Some(_) => "make its worktree and start it",
+        None => "start it",
+    };
+    text.push(Line::from(format!("Once you've looked, press Enter to {starts}.")));
+    let mut or = close_hint(tv);
+    if tv.t.agent.is_none() && tv.t.cli.is_default() {
+        or = format!("{} S to run it sandboxed, or {or}", prefix());
+    }
+    text.push(Line::from(Span::styled(format!("Or {or}."), dim())));
+    f.render_widget(
+        Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+        margins(area),
+    );
 }
 
 /// The pane less two columns each side, so centred text that wraps doesn't run into its edges;
@@ -873,7 +979,7 @@ fn mode_keys<'a>(
 
 /// The everyday commands after the prefix, shown while it waits for its key: a row for each kind,
 /// by what the keys act on, in Help's order. Help lists every key; the footer names it and Esc.
-pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool) {
+pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool, sandbox: bool) {
     let again = format!("{} tab", prefix().short());
     // The quit dialog offers detach there.
     let quit = if in_service { "quit / detach" } else { "quit" };
@@ -892,7 +998,13 @@ pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool) {
         ("Open", &[("o", "ticket"), ("p", "PR"), ("l", "links")]),
         (
             "Session",
-            &[("R", "restart"), ("t", "to a terminal"), ("f", "fork"), ("W", "answer waiting")],
+            &[
+                ("R", "restart"),
+                ("S", "sandbox / normal"),
+                ("t", "to a terminal"),
+                ("f", "fork"),
+                ("W", "answer waiting"),
+            ],
         ),
         ("Look back", &[("d", "what it did"), ("v", "history in $EDITOR"), ("PgUp", "scroll")]),
         (
@@ -922,7 +1034,7 @@ pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool) {
         let title = format!(" {title:<title_w$}");
         let mut v = vec![Span::styled(title, Style::new().bold())];
         let mut used = indent;
-        for (k, what) in items {
+        for (k, what) in items.iter().filter(|(k, _)| sandbox || *k != "S") {
             let w = width(k) + 1 + width(what);
             if used > indent && used + GAP + w > room {
                 lines.push(Line::from(std::mem::take(&mut v)));

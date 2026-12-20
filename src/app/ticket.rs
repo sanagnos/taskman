@@ -41,6 +41,8 @@ pub enum Fetch {
     NotFetched,
     /// Its commits came, and its branch didn't follow them.
     Kept,
+    /// Its branch came and followed, off commits it had before its session was sandboxed.
+    Dropped,
     /// Its branch came and followed, but the session's clone wasn't on it: what it committed
     /// there didn't come.
     OffBranch,
@@ -89,6 +91,13 @@ pub struct TicketView {
     pub local_file: Option<(PathBuf, Option<SystemTime>)>,
     /// Its worktree is being created; the session starts once it's there.
     pub creating: bool,
+    /// `prefix S` is moving it out of its worktree (`App::leave_worktree`): no session starts,
+    /// and it can't close, until that's done.
+    pub switching: bool,
+    /// Its pane has drawn why it waits (`Ticket::held`), set by the drawing itself: Enter then
+    /// clears the hold (`App::looked`), as the user has seen it, and not before, whether the start
+    /// was refused in the background or a key came ahead of the frame.
+    pub review_shown: std::cell::Cell<bool>,
     /// The thread creating it.
     pub(super) creation: Option<std::thread::JoinHandle<()>>,
     /// The creation's id, which its result carries (`Msg::Worktree`): a result for an earlier
@@ -224,6 +233,8 @@ impl TicketView {
             outbox_spend: Default::default(),
             local_file: None,
             creating: false,
+            switching: false,
+            review_shown: Default::default(),
             creation: None,
             creation_id: 0,
             #[cfg(target_os = "linux")]
@@ -257,7 +268,7 @@ impl TicketView {
     /// Its session waits for a worktree: being created, or failed until the user retries or
     /// chooses the main checkout.
     pub fn waiting(&self) -> bool {
-        self.creating || self.t.pending_worktree.is_some()
+        self.creating || self.switching || self.t.pending_worktree.is_some()
     }
 
     /// Stops its session, if it has one: the CLI is hung up and reaped on a thread
@@ -538,10 +549,10 @@ impl TicketView {
         worktree: Option<(PathBuf, String)>,
     ) -> bool {
         let mut changed = false;
-        // A clone ticket keeps its folder and its branch, its record's, whatever's found, so its
-        // session's work never runs outside the sandbox: neither a PR's branch nor a worktree is
-        // taken.
-        let own = self.t.clone_id.is_some();
+        // A sandboxed ticket keeps its folder and its branch, its record's, whatever's found, so
+        // its session's work never runs outside the sandbox: neither a PR's branch nor a worktree
+        // is taken.
+        let own = self.t.sandboxed || self.t.clone_id.is_some();
         let worktree = worktree.filter(|_| !own);
         let res = res.map(|found| {
             self.feed_pr(&found);

@@ -175,7 +175,7 @@ impl App {
                 let branch = tv.t.branch.clone();
                 // Fetched in full, whatever the panel shows: the PR decides `--merged`.
                 let shown = None;
-                let own_branch = tv.t.clone_id.is_some();
+                let own_branch = tv.t.sandboxed || tv.t.clone_id.is_some();
                 wanted.push(github::Wanted {
                     key: tv.t.key.clone(),
                     branch,
@@ -722,7 +722,13 @@ impl App {
             pending
                 .unwrap_or_else(|| worktree::folder_path(worktree::BESIDE, &proj.repo, &tv.t.key))
         };
-        let place = if tv.creating && proj.sandboxed {
+        // What a sandboxed session committed on its branch waits for the user first.
+        let held = tv.t.held() && !self.sandboxed(&tv.t);
+        let place = if held && tv.t.pending_worktree.is_some() {
+            "its worktree is made once the user has looked at what a sandboxed session committed \
+             on its branch, and said yes in taskman"
+                .into()
+        } else if tv.creating && self.sandboxed(&tv.t) {
             format!("making its sandboxed clone {}", untrusted::path(&folder()))
         } else if tv.creating {
             format!(
@@ -741,7 +747,7 @@ impl App {
         let mut line =
             format!("Added {}{title} to {}; {place}", tv.t.key, untrusted::line(&proj.name));
         if let Some(b) = base {
-            line += &match tv.creating {
+            line += &match tv.creating || held && tv.t.pending_worktree.is_some() {
                 true => {
                     format!(", stacked on {} from its branch {}", b.key, untrusted::line(&b.branch))
                 }
@@ -751,11 +757,15 @@ impl App {
         // Its session starts now, so the project's agents can reach it.
         let agent_runs = self.tickets.iter().any(|a| {
             a.t.agent.is_some()
-                && a.t.cli.messages_agents()
+                && self.messageable(&a.t)
                 && a.t.repo == proj.repo
                 && a.session.as_ref().is_some_and(|s| !s.exited())
         });
-        if agent_runs && tv.t.cli.messages_agents() {
+        if agent_runs && self.sandboxed(&tv.t) {
+            line += ". It runs sandboxed, so it can't be messaged";
+        } else if agent_runs && held {
+            line += ". Its session starts once the user has said so in taskman";
+        } else if agent_runs && self.messageable(&tv.t) {
             // At its CLI's usage limit it isn't starting, unless the user approved the request.
             line += &match self.held(tv) {
                 true => format!(". {}", waits_for_user(&self.limit_refusal(tv.t.cli))),

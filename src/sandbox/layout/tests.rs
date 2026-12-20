@@ -63,9 +63,9 @@ fn a_projects_layout_is_taken_or_refused_with_what_to_do() {
     }
     for (name, said) in [
         ("apart", "names a separate git folder"),
-        ("apart", "add the checkout that holds the git folder as the project, or turn Sandbox off"),
+        ("apart", "add the checkout that holds the git folder as the project, or run the session"),
         ("super/sub", "is a submodule of another repository"),
-        ("super/sub", "add the outer repository as the project, or turn Sandbox off"),
+        ("super/sub", "add the outer repository as the project, or run the session normally"),
         ("shallow", "is shallow (.git/shallow)"),
         ("sha256", "keeps its objects as sha256 (extensions.objectFormat)"),
         ("partial", "is a partial clone (extensions.partialClone)"),

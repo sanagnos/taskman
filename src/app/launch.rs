@@ -796,6 +796,23 @@ impl App {
         if project.is_some_and(|p| p.tracker.is_some()) {
             lines.push(file_changes(t.cli));
         }
+        // Said only where there are such tickets, or new ones are by default.
+        let default = project.is_some_and(|p| p.sandboxed);
+        if t.cli.messages_agents()
+            && (default || tickets.iter().any(|&i| self.sandboxed(&self.tickets[i].t)))
+        {
+            let new = if default {
+                " A ticket you add with `taskman add` runs sandboxed here."
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "Tickets marked sandboxed run in a sandbox of their own, so they can't be \
+                 messaged, whatever is said of messaging tickets above, and `taskman wake` doesn't \
+                 start them: follow one by its branch, its PR and `taskman status`, and ask the \
+                 user to talk to it in taskman.{new}"
+            ));
+        }
         if has_tickets && tickets.is_empty() {
             lines.push("The project has no ticket sessions yet.".into());
         }
@@ -803,11 +820,14 @@ impl App {
             let tv = &self.tickets[i];
             let mut parts = vec![tv.t.key.clone()];
             let name = self.session_name(i);
-            if t.cli.messages_agents() && tv.t.cli.messages_agents() && name != tv.t.key {
+            if t.cli.messages_agents() && self.messageable(&tv.t) && name != tv.t.key {
                 parts[0] += &format!(" (session {name})");
             }
             if t.cli.messages_agents() && !tv.t.cli.messages_agents() {
                 parts.push(tv.t.cli.label().to_string());
+            }
+            if self.sandboxed(&tv.t) {
+                parts.push("sandboxed".into());
             }
             parts.push(format!("worktree {}", untrusted::path(&tv.t.cwd)));
             if let Some(b) = &tv.t.branch {
@@ -1758,6 +1778,24 @@ pub(in crate::app) mod tests {
         assert!(b.contains("which you can't message from here"), "{b}");
         assert!(b.contains(SANDBOX_STATUS_NOTE));
         assert!(!b.contains("(session ") && !b.contains(" · Codex"), "{b}");
+    }
+
+    /// Sandboxed tickets are marked, and the brief says they can't be messaged; nothing of that
+    /// where no ticket is sandboxed and none would be.
+    #[test]
+    fn an_agents_brief_says_which_tickets_are_sandboxed() {
+        let mut app = acme_app();
+        assert!(!brief(&launch_of(&app, "acme-lead")).contains("marked sandboxed"));
+        let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-53").unwrap();
+        app.tickets[i].t.sandboxed = true;
+        let b = brief(&launch_of(&app, "acme-lead"));
+        assert!(b.contains("\n- ENG-53 · sandboxed · worktree"), "{b}");
+        assert!(b.contains("so they can't be messaged"), "{b}");
+        assert!(!b.contains("runs sandboxed here"), "{b}");
+        app.tickets[i].t.sandboxed = false;
+        app.projects[0].sandboxed = true;
+        let b = brief(&launch_of(&app, "acme-lead"));
+        assert!(b.contains("A ticket you add with `taskman add` runs sandboxed here."), "{b}");
     }
 
     #[test]

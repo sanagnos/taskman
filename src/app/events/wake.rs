@@ -283,28 +283,19 @@ fn a_session_a_wake_found_awake_is_kept_awake_under_the_cap() {
     assert!(app.tickets[z].session.is_some());
 }
 
-/// A sandboxed ticket's start runs its preflight first, which can take seconds: a wake waits it
-/// out rather than call the start failed, and says so if the preflight refuses.
-#[cfg(target_os = "linux")]
+/// A sandboxed session can't be messaged, so a wake of one, asleep or running, is refused, saying
+/// so, and starts nothing.
 #[test]
-fn a_wake_waits_out_a_sandboxed_starts_preflight() {
-    let (go, wait) = std::sync::mpsc::channel::<()>();
-    let wait = std::sync::Mutex::new(wait);
-    let (mut app, i, _) = super::clones::preflown_app(move || {
-        let _ = wait.lock().unwrap().recv();
-        Err("its clone isn't ready".into())
-    });
+fn a_wake_of_a_sandboxed_session_is_refused() {
+    let mut app = acme_app();
+    let i = index(&app, "ENG-52");
+    app.tickets[i].t.sandboxed = true;
     asleep(&mut app, "ENG-52");
     wake("0001", "ENG-52", 20);
     app.take_inbox();
-    app.ensure_selected_session();
-    assert!(app.tickets[i].preflighting());
-    app.take_inbox();
-    assert!(!replied("0001"), "answered mid-preflight: {:?}", reply("0001"));
-    go.send(()).unwrap();
-    settle(&mut app);
-    app.take_inbox();
-    assert!(reply("0001")[0].text.contains("couldn't start"));
+    let said = reply("0001")[0].clone();
+    assert!(!said.ok && said.text.contains("can't be messaged"), "{said:?}");
+    assert!(!app.tickets[i].start && app.waking.is_empty());
 }
 
 /// The deadline for "still starting" is on the monotonic clock, taken once: the wall clock, which

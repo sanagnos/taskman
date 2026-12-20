@@ -52,7 +52,7 @@ fn the_generation_wanted_is_kept() {
 fn only_a_newer_generation_is_published() {
     let state = crate::store::scratch::dir().join("results");
     let id = "0123456789abcdef";
-    let fetched = |c: &str| of(&Ok(Fetched { commit: c.repeat(40), kept: None }));
+    let fetched = |c: &str| of(&Ok(Fetched { commit: c.repeat(40), kept: None, dropped: None }));
     assert!(publish(&state, id, 2, fetched("b")).unwrap().is_some());
     let two = std::fs::read(result_path(&state, id)).unwrap();
     assert_eq!(publish(&state, id, 1, fetched("a")), Ok(None));
@@ -67,7 +67,16 @@ fn only_a_newer_generation_is_published() {
     assert!(publish(&state, id, 3, of(&Err("timed out".into()))).unwrap().is_some());
     let p = published(&state, id).unwrap();
     assert_eq!((p.g, p.state, p.why.as_str(), p.commit), (3, State::None, "timed out", None));
-    let kept = of(&Ok(Fetched { commit: "c".repeat(40), kept: Some("it moved".into()) }));
+    let kept =
+        of(&Ok(Fetched { commit: "c".repeat(40), kept: Some("it moved".into()), dropped: None }));
+    // The branch followed, off commits it had: said, as fetched.
+    let dropped = of(&Ok(Fetched {
+        commit: "c".repeat(40),
+        kept: None,
+        dropped: Some("they're at before".into()),
+    }));
+    assert_eq!((dropped.state, &*dropped.why), (State::Fetched, "they're at before"));
+    assert!(dropped.dropped && !kept.dropped);
     assert!(publish(&state, id, 4, kept).unwrap().is_some());
     assert_eq!(published(&state, id).unwrap().state, State::Kept);
     std::fs::write(result_path(&state, id), r#"{"v":2,"g":9,"at":0,"state":"fetched"}"#).unwrap();
@@ -292,7 +301,7 @@ fn an_outcome_that_cant_be_published_is_said() {
 #[test]
 fn an_import_says_where_the_session_left_its_branch() {
     let branch = "eng-52";
-    let fetched = Ok(Fetched { commit: "a".repeat(40), kept: None });
+    let fetched = Ok(Fetched { commit: "a".repeat(40), kept: None, dropped: None });
     let other = || Some(On::Branch("feature/x".into()));
     let o = settled(&fetched, branch, Some(On::Branch(branch.into())), Why::Turn);
     assert_eq!((o.state, o.why.as_str(), o.commit.is_some()), (State::Fetched, "", true));
@@ -308,7 +317,8 @@ fn an_import_says_where_the_session_left_its_branch() {
     assert_eq!(o.state, State::Fetched);
     assert!(o.why.starts_with("its clone's HEAD is detached, not on eng-52"), "{}", o.why);
     // Kept already: both are said.
-    let kept = Ok(Fetched { commit: "a".repeat(40), kept: Some("eng-52 moved".into()) });
+    let kept =
+        Ok(Fetched { commit: "a".repeat(40), kept: Some("eng-52 moved".into()), dropped: None });
     let o = settled(&kept, branch, other(), Why::Turn);
     assert_eq!(o.state, State::Kept);
     assert!(o.why.starts_with("eng-52 moved; its clone is on feature/x"), "{}", o.why);

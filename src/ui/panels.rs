@@ -544,7 +544,8 @@ pub(super) fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
     let indent = || Span::raw("  ");
     if tickets.is_empty() {
         lines.push(Line::from("No tickets in this project yet.".bold()));
-        let hint = if sel_cli.messages_agents() {
+        // A new one is sandboxed by default there, so it can't be messaged.
+        let hint = if sel_cli.messages_agents() && !app.projects[p].sandboxed {
             format!("Add one with {} n; this agent can then message it by its key.", prefix())
         } else {
             format!("Add one with {} n.", prefix())
@@ -558,11 +559,12 @@ pub(super) fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
             Span::raw("  "),
             state_badge(tv),
         ];
-        if sel_cli.messages_agents() && !tv.t.cli.messages_agents() {
-            head.push(Span::styled(
-                format!("  {} · can't message", tv.t.cli.label().to_lowercase()),
-                dim(),
-            ));
+        if sel_cli.messages_agents() && !app.messageable(&tv.t) {
+            let why = match tv.t.cli.messages_agents() {
+                true => "sandboxed".to_string(),
+                false => tv.t.cli.label().to_lowercase(),
+            };
+            head.push(Span::styled(format!("  {why} · can't message"), dim()));
         }
         let used: usize = head.iter().map(|s| width(&s.content)).sum();
         let new = |n: String| Span::styled(n, Style::new().fg(yellow()).bold());

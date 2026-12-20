@@ -1,7 +1,7 @@
 //! What draws over the screen: confirm dialogs, links, forms, settings and help.
 
 use super::sidebar::{Mark, more_line, scroll_to_show, shown_rows};
-use super::{accent, asleep, badge, dim, selection_bg, spinner};
+use super::{accent, asleep, badge, dim, selection_bg, spinner, yellow};
 use crate::app::{
     AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, toasts,
 };
@@ -26,7 +26,7 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
         // The find box is otherwise the sidebar's own top row; move mode and the needs-you view
         // show in the sidebar and footer.
         Mode::Normal | Mode::Find(_) | Mode::Move(_) | Mode::Answer(_) => {}
-        Mode::Help(_) => draw_help(f, app),
+        Mode::Help(_) => draw_help(f, app, app.shows_sandbox_key()),
         Mode::Links(_) => draw_links(f, app),
         Mode::Queue(_) => draw_queue(f, app),
         Mode::Log(_) => draw_log(f, app),
@@ -221,6 +221,7 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 &format!("{lost} The conversation resumes."),
             );
         }
+        Mode::ConfirmSwitch(_) => draw_switch_ask(f, app),
         Mode::ConfirmAgent(ask) if !ask.req.new_tickets().is_empty() => draw_new_ask(f, app),
         Mode::ConfirmAgent(_) => draw_agent_ask(f, app),
         #[cfg(target_os = "linux")]
@@ -245,18 +246,22 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
     }
 }
 
-/// The offer made as Sandbox is turned on (`App::offer_config`): what Claude Code's folder lacks,
-/// which a yes makes, and the links it holds, recorded as the user's either way. The question,
-/// the note and the keys stay on screen, and the list between them scrolls (`draw_ask`), so a
-/// short terminal or many links never hides what Enter does or anything it covers.
+/// The offer made as Sandbox is turned on, or for a session chosen sandboxed (`App::offer_config`,
+/// `App::offer_first`): what Claude Code's folder lacks, which a yes makes, and the links it
+/// holds that aren't kept as the user's, which a yes keeps, with a key of its own, once they've all
+/// been in view (`ConfigOffer::unseen`). The question, the note and the keys stay on screen,
+/// and the list between them scrolls (`draw_ask`), so a short terminal or many links never hides
+/// what Enter does or anything it covers.
 #[cfg(target_os = "linux")]
 fn draw_config_offer(f: &mut Frame, app: &mut App) {
     let Mode::OfferConfig(offer) = &mut app.mode else { return };
     let folder = crate::store::tilde(&offer.cfg);
-    let keys: &[(&str, &str)] = if offer.absent.is_empty() {
-        &[("Enter", "OK")]
-    } else {
-        &[("Enter", "make them"), ("Esc", "not now")]
+    let more = offer.unseen();
+    let keys: &[(&str, &str)] = match (offer.links.is_empty(), offer.absent.is_empty()) {
+        _ if more => &[("Enter", "more"), ("Esc", "don't keep")],
+        (false, true) => &[("y", "keep as mine"), ("Esc", "don't keep")],
+        (false, false) => &[("y", "make and keep"), ("Esc", "neither")],
+        (true, _) => &[("Enter", "make them"), ("Esc", "not now")],
     };
     let width = usize::from(ask_width(f, keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
     let prose = |text: &str, body: &mut Vec<Line<'static>>| {
@@ -268,59 +273,63 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
             body.push(Line::from(Span::styled(format!("  {row}"), Style::new().fg(accent()))));
         }
     };
-    let mut body = Vec::new();
+    let mut lacks = Vec::new();
     if !offer.absent.is_empty() {
-        // What Enter makes comes first, so it's in view however short the screen.
         let names: Vec<String> =
             offer.absent.iter().map(|n| crate::sandbox::offer::shown(n)).collect();
-        entry(&names.join(", "), &mut body);
-        body.push(Line::default());
+        entry(&names.join(", "), &mut lacks);
+        lacks.push(Line::default());
         prose(
             &format!(
                 "Sandboxed sessions see {folder} as it is at each start. What isn't there, a \
                  session could make in your folder, under Claude Code's own rules alone, as could \
                  an IDE (ide/). Make each now, empty, so every start covers it."
             ),
-            &mut body,
+            &mut lacks,
         );
     }
+    let mut held = Vec::new();
     if !offer.links.is_empty() {
-        if !body.is_empty() {
-            body.push(Line::default());
-        }
-        // A name or target that isn't text can't be saved in the project's state.
-        let text = |(n, t): &&(std::ffi::OsString, std::path::PathBuf)| {
-            n.to_str().is_some() && t.to_str().is_some()
-        };
-        let (kept, odd): (Vec<_>, Vec<_>) = offer.links.iter().partition(text);
-        let link = |(name, said): &(std::ffi::OsString, std::path::PathBuf)| {
-            let name = crate::untrusted::path(std::path::Path::new(name));
-            format!("{name} → {}", crate::untrusted::path(said))
-        };
-        if !kept.is_empty() {
-            prose(
-                "Its links are kept as yours: each start shows what they lead to, and refuses at \
-                 any other link there, or one that leads nowhere.",
-                &mut body,
-            );
-            kept.into_iter().for_each(|l| entry(&link(l), &mut body));
-        }
-        if !odd.is_empty() {
-            prose(
-                "These can't be kept, as a name or target isn't text, and each start refuses at \
-                 them: rename them, or replace them with what they lead to.",
-                &mut body,
-            );
-            odd.into_iter().for_each(|l| entry(&link(l), &mut body));
+        // One kept before that now says something else: what it said, as that's the surest sign.
+        let before = (app.projects.iter().find(|p| p.repo == offer.repo))
+            .map_or(&[][..], |p| &p.sandbox_links);
+        prose(
+            "Keep these links only if you made them. Each sandboxed start here would show its \
+             session what they lead to, and any project's sandboxed session could have made one, \
+             to show the next a folder of yours. Not kept, a start refuses at them.",
+            &mut held,
+        );
+        for (name, said) in &offer.links {
+            let old = before.iter().find(|(n, _)| name.to_str() == Some(n));
+            let was = old.map(|(_, t)| format!(" (was {})", crate::untrusted::line(t)));
+            let shown = crate::untrusted::path(std::path::Path::new(name));
+            let said = crate::untrusted::path(said);
+            entry(&format!("{shown} → {said}{}", was.unwrap_or_default()), &mut held);
         }
     }
-    let question = if offer.absent.is_empty() {
-        format!("Links in {folder}")
-    } else {
-        format!("Make what {folder} lacks?")
+    // The links first, which the user must look at.
+    let mut body = held;
+    if !body.is_empty() && !lacks.is_empty() {
+        body.push(Line::default());
+    }
+    body.extend(lacks);
+    let question = match (offer.links.is_empty(), offer.absent.is_empty()) {
+        (false, true) => format!("Keep the links in {folder} as yours?"),
+        (false, false) => format!("Make what {folder} lacks, and keep its links?"),
+        (true, _) => format!("Make what {folder} lacks?"),
     };
-    let note = "Nothing there is changed or replaced. Turning Sandbox on again asks again.";
-    draw_ask(f, &question, body, note, keys, &mut offer.view);
+    let note = match offer.first {
+        true => {
+            "The sandboxed session waits for your answer. Nothing there is changed or replaced."
+        }
+        false => "Nothing there is changed or replaced. Turning Sandbox on again asks again.",
+    };
+    let drawn = draw_ask(f, &question, body, note, keys, &mut offer.view);
+    offer.seen.drew(drawn.width, drawn.rows, drawn.total, drawn.height);
+    // The frame that shows the last of them says what Enter did before it.
+    if more != offer.unseen() {
+        app.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The ticket's links, then the session's newest first (`prefix l`): the text each showed, its URL
@@ -891,6 +900,33 @@ const FROM_SHOWN: usize = 40;
 const AGENT_ASK_NOTE: &str = "Sessions run taskman add without asking you, and text they read, such as an issue or \
      a PR comment, can tell them to. Approve it only if you expect it.";
 
+/// `prefix S`'s dialog: why it's held, first, so it shows however short the screen is, then what
+/// the restart does.
+fn draw_switch_ask(f: &mut Frame, app: &mut App) {
+    let Mode::ConfirmSwitch(ask) = &mut app.mode else { return };
+    let Some(tv) = app.tickets.iter().find(|tv| tv.t.is(&ask.id.0, &ask.id.1)) else { return };
+    let how = if ask.sandboxed { "sandboxed" } else { "normally" };
+    let question = format!("Restart {} {how}?", tv.t.display());
+    let (held, checking) = (ask.held(), ask.worktree && ask.check.is_none());
+    let keys = if held.is_some() && !checking { OK_ONLY } else { YES_NO };
+    let inner = usize::from(ask_width(f, keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
+    let rows = |text: &str, style: Style| -> Vec<Line<'static>> {
+        wrap_words(text, inner).into_iter().map(|l| Line::from(Span::styled(l, style))).collect()
+    };
+    let mut body = Vec::new();
+    let mut note = "";
+    match &held {
+        Some(why) if checking => note = why,
+        Some(why) => {
+            body.extend(rows(why, Style::new().fg(yellow())));
+            body.push(Line::default());
+        }
+        None => {}
+    }
+    body.extend(ask.says.iter().flat_map(|l| rows(l, dim())));
+    draw_ask(f, &question, body, note, keys, &mut ask.view);
+}
+
 /// The dialog for an agent `taskman add` asked for: who asks, the agent, and its role in full
 /// (up to `ROLE_SHOWN`), since the role goes into the agent's system prompt.
 fn draw_agent_ask(f: &mut Frame, app: &mut App) {
@@ -977,7 +1013,7 @@ fn ask_width(f: &Frame, keys: &[(&str, &str)]) -> u16 {
 /// `note` on what answering does and the keys stay on screen, and the body between them, in rows
 /// already wrapped to the dialog's width (`ask_width`), scrolls when the screen can't fit it, an
 /// edge row saying how many rows are hidden past it (`draw_scrolled`). On a screen too short for
-/// that, the note goes first.
+/// that, the note goes first. Returns what of the body it drew.
 fn draw_ask(
     f: &mut Frame,
     question: &str,
@@ -985,13 +1021,15 @@ fn draw_ask(
     note: &str,
     keys: &[(&str, &str)],
     view: &mut Scroll,
-) {
+) -> Drawn {
     let w = ask_width(f, keys);
     let inner = usize::from(w.saturating_sub(2 + DIALOG_PAD_W)).max(1);
     let head: Vec<Line> =
         wrap_words(question, inner).into_iter().map(|l| Line::from(l.bold())).collect();
     let mut note: Vec<Line> =
         wrap_words(note, inner).into_iter().map(|l| Line::from(Span::styled(l, dim()))).collect();
+    // Nothing to note takes no row.
+    note.retain(|l| util::line_width(l) > 0);
     // Rows inside the border and padding, with a row of the screen left above and below.
     let room = usize::from(f.area().height.saturating_sub(2 + 2 + DIALOG_PAD_H));
     // The question, the note and the keys, each with a blank row after the one before.
@@ -1028,7 +1066,7 @@ fn draw_ask(
     let mut text = Scrolled { foot, ..Scrolled::default() };
     body.into_iter().for_each(|l| text.body.push(l));
     let below = Rect { y: area.y + head_h, height: area.height - head_h, ..area };
-    draw_scrolled(f, below, &text, view);
+    draw_scrolled(f, below, &text, view)
 }
 
 /// The most of a new ticket's title or description the dialog shows: far more than a ticket
@@ -1116,6 +1154,7 @@ const DIALOG_PAD_W: u16 = 4;
 const DIALOG_PAD_H: u16 = 2;
 
 const YES_NO: &[(&str, &str)] = &[("Enter", "yes"), ("Esc", "cancel")];
+const OK_ONLY: &[(&str, &str)] = &[("Esc", "close")];
 /// The close dialog's keys while it checks the worktree.
 const CLOSE_KEYS: &[(&str, &str)] = &[("Enter", "close, keep the worktree"), ("Esc", "cancel")];
 /// The close dialog's keys when removing the worktree loses nothing.
@@ -1440,12 +1479,24 @@ struct Focus {
     at: usize,
 }
 
+/// What `draw_scrolled` drew of a body: its `rows` of `total`, at `width`, in a view `height` tall.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "only the links offer reads it, which is Linux's")
+)]
+struct Drawn {
+    rows: std::ops::Range<usize>,
+    total: usize,
+    width: u16,
+    height: usize,
+}
+
 /// Draws `text`'s body wrapped in `area` from `view.top`, and its foot under it: right under it
 /// while it fits, and pinned to the bottom of `area` when it doesn't, the body scrolling above it
 /// with an edge row where it goes on. Scrolls to its focus first, if any, and sets `view.max`
 /// and `view.page` for the keys that scroll it. Puts the text cursor on the cursor's line when
 /// that's shown.
-fn draw_scrolled(f: &mut Frame, area: Rect, text: &Scrolled, view: &mut Scroll) {
+fn draw_scrolled(f: &mut Frame, area: Rect, text: &Scrolled, view: &mut Scroll) -> Drawn {
     let width = area.width.max(1);
     let body = &text.body;
     // The row each line starts on, and after the last the rows they all take.
@@ -1513,6 +1564,9 @@ fn draw_scrolled(f: &mut Frame, area: Rect, text: &Scrolled, view: &mut Scroll) 
         let x = (area.x + col).min(area.right().saturating_sub(1));
         f.set_cursor_position((x, at_row(row_of[line])));
     }
+    // With no column to draw in, no row was.
+    let rows = if area.width == 0 { 0..0 } else { first..end };
+    Drawn { rows, total, width: area.width, height: view_h }
 }
 
 /// Narrower than its labels and this, a form puts each field's value and hint under its label
@@ -1962,7 +2016,7 @@ fn settings_keys(s: &Settings, editing: Option<usize>) -> Vec<(&'static str, &'s
 /// Help's widest text, inside its border and padding: wider than this, lines wrap.
 const HELP_W: usize = 78;
 
-fn draw_help(f: &mut Frame, app: &mut App) {
+pub(super) fn draw_help(f: &mut Frame, app: &mut App, sandbox: bool) {
     // The quit dialog offers detach in the background service.
     let quit = if app.in_service { "quit, or detach (taskman keeps running)" } else { "quit" };
     let tiled = app.tiled();
@@ -2009,6 +2063,11 @@ fn draw_help(f: &mut Frame, app: &mut App) {
             "Session",
             &[
                 ("R", "restart the session"),
+                (
+                    "S",
+                    "restart sandboxed, or normally: a fresh conversation in a new folder, \
+                     branch carried over",
+                ),
                 ("t", "to a terminal: continue the session in another"),
                 ("f", "fork into a new agent, conversation and all"),
             ],
@@ -2047,7 +2106,8 @@ fn draw_help(f: &mut Frame, app: &mut App) {
             ],
         ),
     ];
-    let keys = || groups.iter().flat_map(|(_, keys)| keys.iter());
+    let shown = |(k, _): &&(&str, &str)| sandbox || *k != "S";
+    let keys = || groups.iter().flat_map(|(_, keys)| keys.iter()).filter(shown);
     // The legend, drawn with the sidebar's own badges.
     let legend = [
         (badge(AgentState::Needs, false, false), "asking you something"),
@@ -2091,7 +2151,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
     let stacked = inner < indent + key_w + 20;
     for (title, keys) in groups {
         text.push(Line::from(title.bold()));
-        for (k, what) in keys {
+        for (k, what) in keys.iter().filter(shown) {
             let key = format!("{p} {k}");
             if stacked {
                 text.push(Line::from(Span::styled(format!("{:indent$}{key}", ""), key_style)));

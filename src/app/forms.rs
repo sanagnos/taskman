@@ -481,7 +481,10 @@ impl App {
         let project_form = matches!(form.kind, FormKind::Project | FormKind::ProjectSettings(_));
         let typed = form.field("Name").map(|f| &f.value) != name.as_ref();
         if ticket_form
-            && matches!(label, "Project" | "Type" | "CLI" | "Ticket" | "Name" | "Worktree" | "Base")
+            && matches!(
+                label,
+                "Project" | "Type" | "CLI" | "Sandbox" | "Ticket" | "Name" | "Worktree" | "Base"
+            )
         {
             let mut f = std::mem::replace(form, Box::new(Form::new(FormKind::Ticket, "", vec![])));
             if label == "Project"
@@ -493,7 +496,9 @@ impl App {
                 self.name_typed(&mut f);
             }
             self.update_ticket_hint(&mut f);
-            self.update_worktree_field(&mut f, label == "Project");
+            // A new project takes its defaults; tabbing past Project keeps what was chosen.
+            let moved = f.value("Project") != values[before];
+            self.update_worktree_field(&mut f, label == "Project" && moved);
             self.put_form(f);
         } else if project_form {
             let mut f = std::mem::replace(form, Box::new(Form::new(FormKind::Ticket, "", vec![])));

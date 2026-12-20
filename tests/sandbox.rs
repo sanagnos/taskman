@@ -328,7 +328,7 @@ fn a_bubblewrap_without_what_the_cage_needs_refuses_the_start() {
     tui.wait_text("ENG-1");
     tui.wait_text("Sandbox: sandboxed sessions run in taskman's jail");
     tui.wait_text("bubblewrap here lacks --ro-bind-fd");
-    tui.wait_text("or turn Sandbox off for this project");
+    tui.wait_text("or run the session normally");
     assert_eq!(std::fs::read_to_string(&runs).unwrap(), "ran\n", "the CLI ran");
     tui.quit();
 }

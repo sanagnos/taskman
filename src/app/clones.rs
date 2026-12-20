@@ -124,6 +124,7 @@ fn note_of(p: &clone::import::Published) -> Option<(Fetch, String)> {
     let why = crate::untrusted::line(&p.why);
     match p.state {
         State::Fetched if p.why.is_empty() => None,
+        State::Fetched if p.dropped => Some((Fetch::Dropped, why)),
         State::Fetched => Some((Fetch::OffBranch, why)),
         State::Kept => Some((Fetch::Kept, why)),
         State::None => Some((Fetch::NotFetched, why)),
@@ -150,7 +151,7 @@ fn work_unfetched(r: &Record, close: Option<bool>) -> bool {
 fn fetch_toast(name: &str, (fetch, why): &(Fetch, String)) -> String {
     match fetch {
         Fetch::NotFetched => format!("{name}'s branch wasn't fetched: {why}"),
-        Fetch::Kept | Fetch::OffBranch => format!("{name}: {why}"),
+        Fetch::Kept | Fetch::Dropped | Fetch::OffBranch => format!("{name}: {why}"),
     }
 }
 
@@ -246,7 +247,7 @@ fn owner_of(tickets: &[TicketView], r: &Record) -> Option<usize> {
 }
 
 impl App {
-    fn record(&self, id: &str) -> Option<usize> {
+    pub(in crate::app) fn record(&self, id: &str) -> Option<usize> {
         self.clones.iter().position(|r| r.id == id)
     }
 
@@ -328,9 +329,11 @@ impl App {
         let records = self.guards();
         let writable = crate::sandbox::WriteList::new(&records);
         let projects: Vec<PathBuf> = self.projects.iter().map(|p| p.repo.clone()).collect();
-        // Worktrees, and those being made, whose folders aren't the guard's to know yet.
-        let worktrees: Vec<PathBuf> = (self.tickets.iter())
-            .filter(|tv| tv.t.clone_id.is_none())
+        // Worktrees, and those being made, whose folders aren't the guard's to know yet: other
+        // tickets', as this one's pending folder is where its clone goes (`prefix S`).
+        let worktrees: Vec<PathBuf> = (self.tickets.iter().enumerate())
+            .filter(|&(j, tv)| j != i && tv.t.clone_id.is_none())
+            .map(|(_, tv)| tv)
             .flat_map(|tv| {
                 let made = (tv.t.cwd != tv.t.repo).then(|| tv.t.cwd.clone());
                 let pending = tv.t.pending_worktree.as_ref().and_then(|w| w.folder.clone());
@@ -348,6 +351,8 @@ impl App {
         let folder = (pending.folder.clone())
             .unwrap_or_else(|| worktree::folder_path(worktree::BESIDE, &repo, &key));
         let fixed_branch = retry.as_ref().map(|r| r.branch.clone()).or(pending.branch.clone());
+        let adopt = pending.adopt && pending.branch.is_some();
+        let set_ref = pending.set_ref.clone();
         let base = pending.base.clone();
         // Its spinner only for a fetch that runs: none with the branch known already.
         let started = match &access {
@@ -397,9 +402,15 @@ impl App {
                 let mut record = match retry {
                     Some(r) => {
                         leftovers(&r, &writable.look())?;
-                        Record { token: fresh_token()?, identity: None, start: None, ..r }
+                        // The user may have moved the branch since the last try.
+                        let adopted = r.adopted
+                            && worktree::still_ours(&repo, &r.branch, set_ref.as_deref(), true);
+                        Record { token: fresh_token()?, identity: None, start: None, adopted, ..r }
                     }
-                    None => Record::reserve(owner, &folder, &branch, &default)?,
+                    None => Record {
+                        adopted: worktree::still_ours(&repo, &branch, set_ref.as_deref(), adopt),
+                        ..Record::reserve(owner, &folder, &branch, &default)?
+                    },
                 };
                 let common = |p: &std::path::Path| {
                     crate::git::common_folder(p).ok().and_then(|c| std::fs::canonicalize(c).ok())
@@ -519,7 +530,10 @@ impl App {
                 || r.holds(&record.real)
                 || record.holds(&r.path)
                 || record.holds(&r.real)
-                || (same_repo.contains(&r.owner.repo) && r.branch == record.branch)
+                // A kept clone's is shared: it never fetches again (`prefix S` back to a clone).
+                || (same_repo.contains(&r.owner.repo)
+                    && r.branch == record.branch
+                    && r.stage != Stage::Kept)
         });
         if let Some(r) = taken {
             let why = format!(
@@ -646,9 +660,18 @@ impl App {
     /// next start's recovery deletes and makes again, and the ticket says so.
     fn ready(&mut self, r: usize, owner: Option<usize>, note: Option<String>) {
         let before = (self.clones[r].clone(), owner.map(|i| self.tickets[i].t.clone()));
+        // From now on its session can commit to its branch.
+        let worked = store::Worked::of(&self.clones[r]);
+        let new = !self.worked.contains(&worked);
+        if new {
+            self.worked.push(worked);
+        }
         let record = &mut self.clones[r];
         record.stage = Stage::Ready;
         let (path, branch) = (record.path.clone(), record.branch.clone());
+        // Where its last clone's commits are, when that clone's final fetch left them off the
+        // branch.
+        let left = owner.and_then(|i| self.tickets[i].t.pending_worktree.as_ref()?.left.clone());
         if let Some(i) = owner {
             let t = &mut self.tickets[i].t;
             (t.cwd, t.branch) = (path.clone(), Some(branch.clone()));
@@ -656,6 +679,9 @@ impl App {
         }
         if let Err(e) = self.try_save() {
             self.clones[r] = before.0;
+            if new {
+                self.worked.pop();
+            }
             let key = self.clones[r].owner.key.clone();
             let why = format!("it's made, but {e}; taskman makes it again at its next start");
             if let (Some(i), Some(t)) = (owner, before.1) {
@@ -669,7 +695,7 @@ impl App {
         }
         if let Some(i) = owner {
             let key = self.qualified(&self.tickets[i].t);
-            let note = note.map(|n| format!("; {n}")).unwrap_or_default();
+            let note = note.into_iter().chain(left).map(|n| format!("; {n}")).collect::<String>();
             let msg = format!(
                 "{key} works in its sandboxed clone {} on {branch}{note}",
                 store::tilde(&path)
@@ -692,6 +718,22 @@ impl App {
             }
             Some(why) => format!("{}'s clone is left alone {why}", t.display()),
         })
+    }
+
+    /// Whether a clone of ticket `t`'s, closed, is still on its last fetch: its work isn't on its
+    /// branch yet.
+    pub(crate) fn clone_closing(&self, t: &store::Ticket) -> bool {
+        self.closing_clones(t).next().is_some()
+    }
+
+    /// Why that fetch hasn't worked yet, once a try of it came to nothing.
+    pub(crate) fn clone_closing_why(&self, t: &store::Ticket) -> Option<&str> {
+        self.closing_clones(t).find_map(|r| self.close_why(&r.id))
+    }
+
+    fn closing_clones<'a>(&'a self, t: &'a store::Ticket) -> impl Iterator<Item = &'a Record> {
+        (self.clones.iter())
+            .filter(|r| r.stage == Stage::Closing && r.owner.repo == t.repo && r.owner.key == t.key)
     }
 
     /// What closing ticket `t` does to its clone's record, in the same save as the close: a
@@ -1078,11 +1120,36 @@ impl App {
         let brought = match p.state {
             clone::import::State::Kept => crate::untrusted::line(&p.why),
             _ if p.why.is_empty() => format!("its work is on {branch}"),
-            // Fetched, but the session wasn't on its branch (`import::settled`).
+            // Fetched, but the session wasn't on its branch, or dropped commits from it
+            // (`import::settled`).
             _ => format!("its work on {branch} is fetched, but {}", crate::untrusted::line(&p.why)),
         };
+        // A ticket waiting on this close for its new folder, on a branch that hasn't all its work:
+        // the branch didn't move, or the session committed off it.
+        if p.state == clone::import::State::Kept || !p.why.is_empty() {
+            let owner = &record.owner;
+            let left = match p.commit {
+                Some(_) if p.state == clone::import::State::Kept => {
+                    format!("its last clone's commits aren't on {branch}: {brought}")
+                }
+                _ => format!("its last clone: {brought}"),
+            };
+            let left = format!("{left}; that clone is kept at {path}");
+            let waiting = self.tickets.iter_mut().filter(|tv| tv.t.agent.is_none());
+            for tv in waiting.filter(|tv| tv.t.is(&owner.repo, &owner.key)) {
+                if let Some(w) = &mut tv.t.pending_worktree {
+                    w.left = Some(left.clone());
+                }
+            }
+        }
         // Said once it's closed off, or couldn't be (`recovered`).
-        self.imports(id).kept_said = Some(format!("{key}'s clone is kept at {path}: {brought}"));
+        let mut said = format!("{key}'s clone is kept at {path}: {brought}");
+        let repo = &self.clones[r].owner.repo;
+        let waits = |tv: &TicketView| tv.t.is(repo, &key) && tv.t.held() && !tv.t.sandboxed;
+        if self.tickets.iter().any(waits) {
+            said.push_str(&format!("; {key} {}", super::switch::WAITS));
+        }
+        self.imports(id).kept_said = Some(said);
         self.recover_step(r, Step::Seal(At::Path));
     }
 
@@ -1381,7 +1448,17 @@ impl App {
 
     /// Runs recovery's `step` for record `r` on a worker.
     fn recover_step(&mut self, r: usize, step: Step) {
-        let record = self.clones[r].clone();
+        let mut record = self.clones[r].clone();
+        // A kept clone's branch that a later clone of the ticket's took over (`prefix S`) is that
+        // one's now: forgetting this record leaves it, as it would an adopted branch.
+        let common = |repo: &Path| self.commons.get(repo).cloned();
+        let shared = |o: &Record| {
+            o.id != record.id
+                && o.branch == record.branch
+                && (o.owner.repo == record.owner.repo
+                    || common(&o.owner.repo).is_some_and(|c| Some(c) == common(&record.owner.repo)))
+        };
+        record.adopted |= self.clones.iter().any(shared);
         let writable = crate::sandbox::WriteList::new(&self.guards());
         let tx = self.tx.clone();
         let report = self.reporter();
@@ -1434,7 +1511,7 @@ impl App {
                 let said =
                     self.imports.get_mut(id).and_then(|i| i.kept_said.take()).unwrap_or_default();
                 self.warn(format!(
-                    "{said}, but couldn't be closed off: {why}. {}",
+                    "{said}. The clone couldn't be closed off: {why}. {}",
                     kept_how(false)
                 ));
             }

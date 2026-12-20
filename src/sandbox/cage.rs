@@ -65,7 +65,7 @@ const HISTORY: &str = "history.jsonl";
 
 /// The login, left live: a token refresh in the cage rotates the one login that the host and the
 /// other sessions share, as a copy would log them out.
-const CREDENTIALS: &str = ".credentials.json";
+pub const CREDENTIALS: &str = ".credentials.json";
 
 /// The CLI's own state file, which is given the seeded copy (`prepare`).
 const CLAUDE_JSON: &str = ".claude.json";
@@ -125,7 +125,7 @@ pub enum Mount {
 ///
 /// An entry that isn't there gets nothing. Nor is a link followed: any session can write the
 /// folder, so one there may be a session's, made to have a later start show some other folder of
-/// the host's. One the user had when Sandbox was turned on (`links`, each name and what it says)
+/// the host's. One recorded as the user's (`links`, each name and what it says)
 /// is taken: the mount goes where it leads in the cage, and from what it leads to on the host,
 /// which mustn't be in the folder itself. Any other link refuses the start. This is the one place
 /// that decides the config folder's mounts: anything made in the folder before it's called is
@@ -160,8 +160,7 @@ pub fn config_layout(
                 return Err(format!(
                     "{} isn't a plain file, as Claude Code writes it: a sandboxed session could \
                      have made it a link, which your other sessions would write your login \
-                     through. Remove it and run /login in Claude Code, or turn Sandbox off for \
-                     this project",
+                     through. Remove it and run /login in Claude Code, or run the session normally",
                     shown(&at)
                 ));
             }
@@ -180,11 +179,11 @@ pub fn config_layout(
             }
             if !links.iter().any(|(n, t)| *n == name && *t == said) {
                 return Err(format!(
-                    "{} is a link that wasn't there, or said something else, when Sandbox was \
-                     turned on, which a sandboxed session could have made to show another of your \
-                     folders to the next one, so taskman doesn't follow it: if it's yours, turn \
-                     Sandbox off and on again for this project to keep it, or replace it with what \
-                     it leads to",
+                    "{} is a link that isn't kept as yours, or says something else than the one \
+                     that is, which a sandboxed session could have made to show another of your \
+                     folders to the next one, so taskman doesn't follow it: if you made it, turn \
+                     Sandbox on in the project's settings (off first, if it's on), which asks \
+                     whether to keep it, or replace it with what it leads to",
                     shown(&at)
                 ));
             }
@@ -202,7 +201,7 @@ pub fn config_layout(
             if real.starts_with(&real_cfg) || real.starts_with(cfg) {
                 return Err(format!(
                     "{} leads into Claude Code's folder, which sandboxed sessions can write: \
-                     replace it with what it leads to, or turn Sandbox off for this project",
+                     replace it with what it leads to, or run the session normally",
                     shown(&at)
                 ));
             }
@@ -235,7 +234,7 @@ pub fn config_layout(
 fn not_plain(at: &Path) -> String {
     format!(
         "{} is neither a file nor a folder, which a sandboxed session could have made to stop the \
-         next one: remove it, or turn Sandbox off for this project",
+         next one: remove it, or run the session normally",
         crate::untrusted::path(at)
     )
 }
@@ -601,7 +600,7 @@ pub fn build(inputs: &CageInputs) -> Result<Cage, String> {
     if let Some(s) = i.look.shown.iter().find(|s| kept.iter().any(|k| k.starts_with(s))) {
         return Err(format!(
             "{} holds your home folder, the config folder or the clone, which the sandbox keeps \
-             apart: take it out of Also readable, or turn Sandbox off for this project",
+             apart: take it out of Also readable, or run the session normally",
             crate::untrusted::path(s)
         ));
     }
@@ -738,8 +737,7 @@ fn environment(i: &CageInputs) -> Result<Vec<(OsString, OsString)>, String> {
             if v.as_encoded_bytes().contains(&b'@') {
                 return Err(format!(
                     "{k} holds a user name or password, which a sandboxed session would be given: \
-                     use a proxy without credentials in the URL, or turn Sandbox off for this \
-                     project"
+                     use a proxy without credentials in the URL, or run the session normally"
                 ));
             }
             env.push((k.into(), v));

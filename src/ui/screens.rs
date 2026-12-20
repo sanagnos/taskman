@@ -309,6 +309,69 @@ fn agents_board() {
     assert_snapshot!(draw(&mut app, 160, 40));
 }
 
+/// The board marks a sandboxed ticket as one the agent can't message, as it does a Codex one.
+#[test]
+fn a_sandboxed_ticket_on_the_board() {
+    let mut app = acme_app();
+    app.select(app.tickets.iter().position(|tv| tv.t.key == "acme-lead").unwrap());
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-53").unwrap();
+    assert!(!draw(&mut app, 160, 40).contains("sandboxed · can't message"));
+    app.tickets[i].t.sandboxed = true;
+    let screen = draw(&mut app, 160, 40);
+    assert!(screen.contains("sandboxed · can't message"), "{screen}");
+    // With no tickets yet, it promises messages only where a new one would get them.
+    app.tickets.retain(|tv| tv.t.agent.is_some());
+    app.select(app.tickets.iter().position(|tv| tv.t.key == "acme-lead").unwrap());
+    let screen = draw(&mut app, 160, 40);
+    assert!(screen.contains("No tickets in this project yet."), "{screen}");
+    assert!(screen.contains("this agent can"), "{screen}");
+    app.projects[0].sandboxed = true;
+    assert!(!draw(&mut app, 160, 40).contains("this agent can"));
+}
+
+/// Where `prefix S` can do nothing, neither the menu nor Help lists it.
+#[test]
+fn the_sandbox_key_is_listed_only_where_it_works() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = acme_app();
+    app.mode = Mode::Help(Default::default());
+    for sandbox in [true, false] {
+        let mut t = Terminal::new(TestBackend::new(120, 90)).unwrap();
+        let footer = ratatui::layout::Rect::new(0, 89, 120, 1);
+        t.draw(|f| super::pane::draw_prefix_menu(f, footer, false, sandbox)).unwrap();
+        let menu = t.backend().to_string();
+        assert!(menu.contains("restart"), "{menu}");
+        assert_eq!(menu.contains("sandbox / normal"), sandbox, "{menu}");
+        t.draw(|f| super::dialogs::draw_help(f, &mut app, sandbox)).unwrap();
+        let help = t.backend().to_string();
+        assert!(help.contains("restart the session"), "{help}");
+        assert_eq!(help.contains("restart sandboxed, or normally"), sandbox, "{help}");
+    }
+}
+
+/// A ticket whose worktree waits for the user's yes to what a sandboxed session committed on the
+/// branch it starts from: a wait, with what would run and the key that says yes.
+#[test]
+fn a_ticket_waits_for_a_look_at_a_sandboxes_commits() {
+    let mut app = acme_app();
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-70").unwrap();
+    let t = &mut app.tickets[i].t;
+    (t.cwd, t.branch, t.created_worktree) = (t.repo.clone(), None, false);
+    t.pending_worktree = Some(crate::store::PendingWorktree {
+        branch: Some("eng-70-work".into()),
+        review: true,
+        ..Default::default()
+    });
+    app.worked.push(crate::store::Worked {
+        repo: "/src/acme".into(),
+        key: "ENG-70".into(),
+        branch: "eng-70-work".into(),
+        extra: Default::default(),
+    });
+    app.select(i);
+    assert_snapshot!("held_for_a_look", draw(&mut app, 80, 24));
+}
+
 /// A dismissed review reads as one on the agents' board, as in the PR panel, not as a comment.
 #[test]
 fn a_dismissed_review_on_the_board() {
@@ -695,7 +758,7 @@ fn prefix_menu_on_a_short_screen() {
 fn help() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 80, 74);
+    let screen = draw(&mut app, 80, 76);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -705,7 +768,7 @@ fn help() {
 fn help_on_a_wide_screen() {
     let mut app = acme_app();
     app.mode = Mode::Help(Default::default());
-    let screen = draw(&mut app, 120, 66);
+    let screen = draw(&mut app, 120, 68);
     assert!(screen.contains("Press any key to close."), "{screen}");
     assert_snapshot!(screen);
 }
@@ -772,6 +835,39 @@ fn restart_dialog_while_it_needs_you() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
+/// `prefix S` on a ticket in a worktree: what restarting it sandboxed does, held while its
+/// worktree has a file that isn't committed, said with what to do.
+#[test]
+fn switch_dialog_held_by_an_untracked_file() {
+    let mut app = acme_app();
+    let check = RemoveCheck {
+        path: "/src/acme-ENG-52".into(),
+        problems: vec!["1 untracked file".into()],
+        branch: None,
+        kept_branch: None,
+        head: "0123456".into(),
+        ignored: Vec::new(),
+        unpushed: false,
+        on: Some("eng-52-login".into()),
+        keeps_branch: Some("eng-52-login".into()),
+    };
+    app.mode = Mode::ConfirmSwitch(Box::new(crate::app::switch::SwitchAsk {
+        id: ("/src/acme".into(), "ENG-52".into()),
+        n: 1,
+        sandboxed: true,
+        check: Some(Ok(check)),
+        worktree: true,
+        says: vec![
+            "Its worktree /src/acme-ENG-52 is removed, its branch eng-52-login kept, and a clone \
+             of its own is made on eng-52-login."
+                .into(),
+            "Its conversation starts fresh, in the new folder.".into(),
+        ],
+        view: Default::default(),
+    }));
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
 /// acme has tickets and agents both, counted apart.
 #[test]
 fn delete_project_dialog() {
@@ -788,32 +884,42 @@ fn tmux_offer() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
-/// Turning Sandbox on offers to make what Claude Code's folder lacks, and lists its links, which
-/// are kept as the user's; with nothing lacking, only the links, and only OK.
+/// Turning Sandbox on, or choosing a session sandboxed, offers to make what Claude Code's folder
+/// lacks and to keep its links, which have a key of their own; or the one, when that's all there
+/// is.
 #[cfg(target_os = "linux")]
 #[test]
 fn sandbox_config_offer() {
-    use std::os::unix::ffi::OsStrExt;
     let mut app = acme_app();
-    let odd = std::ffi::OsStr::from_bytes(b"../dotfiles/ag\xffents");
-    let offer = |absent: Vec<&'static str>| {
+    let offer = |absent: Vec<&'static str>, links: &[(&str, &str)]| {
         Mode::OfferConfig(Box::new(crate::app::ConfigOffer {
             repo: "/src/acme".into(),
             cfg: "/home/tester/.claude".into(),
             absent,
-            links: vec![
-                ("skills".into(), "../dotfiles/skills".into()),
-                // Not text, so it can't be kept.
-                ("agents".into(), odd.into()),
-            ],
+            links: links.iter().map(|(n, t)| (n.into(), t.into())).collect(),
+            first: false,
             shown: std::time::Instant::now(),
             view: Default::default(),
+            seen: Default::default(),
         }))
     };
-    app.mode = offer(vec!["CLAUDE.md", "agents", "keybindings.json", "ide"]);
-    assert_snapshot!("sandbox_config_offer", draw(&mut app, 100, 30));
-    app.mode = offer(Vec::new());
-    assert_snapshot!("sandbox_config_offer_links_only", draw(&mut app, 100, 30));
+    let lacks = vec!["CLAUDE.md", "agents", "keybindings.json", "ide"];
+    let links = [("skills", "../dotfiles/skills"), ("agents", "../dotfiles/agents")];
+    app.mode = offer(lacks.clone(), &links);
+    // The frame that first shows them all asks for the one that says y keeps them.
+    app.take_redraw();
+    assert!(draw(&mut app, 100, 40).contains("Enter more"));
+    assert!(app.dirty.load(std::sync::atomic::Ordering::Relaxed));
+    assert_snapshot!("sandbox_config_offer", draw(&mut app, 100, 40));
+    app.mode = offer(lacks, &[]);
+    assert_snapshot!("sandbox_config_offer_no_links", draw(&mut app, 100, 30));
+    // For a session of a project whose default is off: one kept before says something else now.
+    app.projects[0].sandbox_links = vec![("skills".into(), "../dotfiles/old".into())];
+    app.mode = offer(Vec::new(), &links[..1]);
+    let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
+    offer.first = true;
+    draw(&mut app, 100, 30);
+    assert_snapshot!("sandbox_config_offer_for_a_session", draw(&mut app, 100, 30));
 }
 
 /// On an 80x24 terminal, and on a shorter one with more links than fit, the offer's question,
@@ -821,7 +927,6 @@ fn sandbox_config_offer() {
 #[cfg(target_os = "linux")]
 #[test]
 fn sandbox_config_offer_on_small_terminals() {
-    use std::os::unix::ffi::OsStrExt;
     let mut app = acme_app();
     let offer = |links: Vec<(std::ffi::OsString, std::path::PathBuf)>| {
         Mode::OfferConfig(Box::new(crate::app::ConfigOffer {
@@ -829,20 +934,21 @@ fn sandbox_config_offer_on_small_terminals() {
             cfg: "/home/tester/.claude".into(),
             absent: vec!["CLAUDE.md", "agents", "keybindings.json", "ide"],
             links,
+            first: false,
             shown: std::time::Instant::now(),
             view: Default::default(),
+            seen: Default::default(),
         }))
     };
     let shows_all_but_the_list = |screen: &str| {
-        assert!(screen.contains("Make what ~/.claude lacks?"), "{screen}");
-        assert!(screen.contains("CLAUDE.md, agents/, keybindings.json, ide/"), "{screen}");
-        assert!(screen.contains("Enter make them   Esc not now"), "{screen}");
+        assert!(screen.contains("Make what ~/.claude lacks, and keep its links?"), "{screen}");
+        assert!(screen.contains("Keep these links only if you made them."), "{screen}");
+        assert!(screen.contains("Enter more   Esc don't keep"), "{screen}");
         assert!(screen.contains("Nothing there is changed or replaced."), "{screen}");
     };
     // `sandbox_config_offer`'s, which takes more rows than 80x24 has.
-    let odd = std::ffi::OsStr::from_bytes(b"../dotfiles/ag\xffents");
-    app.mode =
-        offer(vec![("skills".into(), "../dotfiles/skills".into()), ("agents".into(), odd.into())]);
+    let links = ["skills", "agents"].map(|n| (n.into(), format!("../dotfiles/{n}").into()));
+    app.mode = offer(links.into());
     let screen = draw(&mut app, 80, 24);
     shows_all_but_the_list(&screen);
     assert!(screen.contains("more lines"), "{screen}");
@@ -882,6 +988,9 @@ fn close_dialog_offering_to_remove_the_worktree() {
         kept_branch: None,
         head: "0123456".into(),
         ignored: Vec::new(),
+        unpushed: false,
+        on: None,
+        keeps_branch: None,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
@@ -897,6 +1006,9 @@ fn close_dialog_offering_to_delete_ignored_files() {
         kept_branch: None,
         head: "0123456".into(),
         ignored: [".env", "data.db", "notes/", "uploads/"].map(String::from).to_vec(),
+        unpushed: false,
+        on: None,
+        keeps_branch: None,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
@@ -964,6 +1076,9 @@ fn close_dialog_keeping_the_worktree() {
         kept_branch: None,
         head: "0123456".into(),
         ignored: vec![".env".into()],
+        unpushed: false,
+        on: None,
+        keeps_branch: None,
     });
     app.mode = Mode::ConfirmClose;
     assert_snapshot!(draw(&mut app, 80, 24));
@@ -1182,8 +1297,10 @@ fn add_form_editing_a_role() {
     let mut app = acme_app();
     app.on_key(crate::app::test_support::ctrl('a'));
     app.on_key(key(KeyCode::Char('n')));
-    app.on_key(key(KeyCode::Down));
-    app.on_key(key(KeyCode::Down));
+    // Past CLI to Role.
+    for _ in 0..2 {
+        app.on_key(key(KeyCode::Down));
+    }
     let role = "Review every pull request on the acme web app for missing tests and unclear names, \
         and say what to change in a comment";
     role.chars().for_each(|c| app.on_key(key(KeyCode::Char(c))));
@@ -1253,7 +1370,7 @@ fn project_settings_gh_account() {
 #[test]
 fn project_settings_sandboxed() {
     let mut app = acme_app();
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     app.projects[0].sandbox_readable = vec!["~/notes".into()];
     app.projects[0].sandbox_hosts = vec!["git.example.com:8443".into(), "10.0.0.2".into()];
     app.open_settings(SettingsItem::Project(0), true);
@@ -1594,7 +1711,7 @@ fn add_form_listing_open_issues() {
     app.on_key(key(KeyCode::Char('n')));
     // Opens on Type, as an Agent; the list is under the Ticket field.
     app.on_key(key(KeyCode::Left));
-    for _ in 0..4 {
+    for _ in 0..5 {
         app.on_key(key(KeyCode::Tab));
     }
     assert_snapshot!(draw(&mut app, 80, 30));
@@ -1619,7 +1736,7 @@ fn add_form_picking_an_open_issue() {
     app.on_key(key(KeyCode::Char('n')));
     // Opens on Type, as an Agent; the list is under the Ticket field.
     app.on_key(key(KeyCode::Left));
-    for _ in 0..4 {
+    for _ in 0..5 {
         app.on_key(key(KeyCode::Tab));
     }
     for _ in 0..6 {
@@ -2397,7 +2514,7 @@ fn a_turn_opened() {
 #[test]
 fn a_sandboxed_clone_that_failed() {
     let mut app = acme_app();
-    app.projects[0].sandboxed = true;
+    crate::app::test_support::sandbox_all(&mut app, 0);
     select(&mut app, "ENG-53");
     let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-53").unwrap();
     let pending = app.tickets[i].t.pending_worktree.get_or_insert_default();
@@ -2502,6 +2619,7 @@ fn tiles_session_says_its_branch_wasnt_fetched() {
     for (fetch, badge) in [
         (Fetch::NotFetched, " not fetched"),
         (Fetch::Kept, " branch kept"),
+        (Fetch::Dropped, " commits dropped"),
         (Fetch::OffBranch, " off its branch"),
     ] {
         app.tickets[i].fetch_note = Some((fetch, "its clone is on feature/x".into()));

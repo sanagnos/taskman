@@ -43,9 +43,9 @@ pub(super) enum Wake {
     Awake,
 }
 
-/// What a wake does with `tv`, or why it doesn't: by the session's state alone. A start is then
-/// refused at its CLI's usage limit (`App::wake_requested`).
-pub(super) fn wake_answer(tv: &TicketView) -> Result<Wake, String> {
+/// What a wake does with `tv`, whose session is `sandboxed` or not, or why it doesn't: by the
+/// session's state alone. A start is then refused at its CLI's usage limit (`App::wake_requested`).
+pub(super) fn wake_answer(tv: &TicketView, sandboxed: bool) -> Result<Wake, String> {
     if tv.t.agent.is_some() {
         return Err(AGENT.into());
     }
@@ -58,9 +58,20 @@ pub(super) fn wake_answer(tv: &TicketView) -> Result<Wake, String> {
         let cli = tv.t.cli.label();
         return Err(format!("it runs in {cli}, whose sessions can't be messaged"));
     }
+    // As `App::messageable`.
+    if sandboxed {
+        return Err("it runs sandboxed, and a sandboxed session can't be messaged; the user \
+                    starts it in taskman"
+            .into());
+    }
     let running = tv.session.as_ref().is_some_and(|s| !s.exited());
     if running {
         return Ok(Wake::Awake);
+    }
+    if tv.t.held() {
+        return Err("what a sandboxed session committed on its branch would run outside the \
+                    sandbox, so the user looks at it first, then starts it in taskman"
+            .into());
     }
     // Ended, or couldn't start: the pane says why, which the user should see before it runs again.
     let ended = tv.session.is_some()
@@ -112,7 +123,7 @@ impl App {
         let now = Instant::now();
         let left = req.reply_by.saturating_sub(util::now()).saturating_sub(MARGIN).max(0);
         let until = now + Duration::from_secs(left.unsigned_abs());
-        match wake_answer(tv) {
+        match wake_answer(tv, self.sandboxed(&tv.t)) {
             Err(e) => add::reply(&id, &req, &[Line::err(format!("{shown} wasn't woken: {e}"))]),
             // At its CLI's usage limit nothing starts but what the user asks for.
             Ok(Wake::Start) if self.held(tv) => {
@@ -198,7 +209,7 @@ impl App {
                 let why = self.limit_refusal(tv.t.cli);
                 return Some(Line::err(format!("{shown} wasn't woken: {why}")));
             }
-            // A sandboxed start's preflight, which runs before the session, isn't over yet.
+            // Restarted sandboxed since, its preflight runs before its session.
             let waits = tv.dormant() || tv.reaping() || tv.preflighting();
             if !(tv.session.is_none() && waits) {
                 return Some(Line::err(format!(
@@ -237,21 +248,28 @@ mod tests {
     #[test]
     fn starts_only_a_dormant_ticket_a_session_can_message() {
         // Not started since taskman did, or asleep: started.
-        assert_eq!(wake_answer(&view(ticket())), Ok(Wake::Start));
+        assert_eq!(wake_answer(&view(ticket()), false), Ok(Wake::Start));
         let mut asleep = view(ticket());
         (asleep.asleep, asleep.status.state) = (true, AgentState::Done);
-        assert_eq!(wake_answer(&asleep), Ok(Wake::Start));
+        assert_eq!(wake_answer(&asleep, false), Ok(Wake::Start));
         // Running: nothing to do.
         let mut running = view(ticket());
         running.session = Some(Session::fake(24, 80).0);
-        assert_eq!(wake_answer(&running), Ok(Wake::Awake));
+        assert_eq!(wake_answer(&running, false), Ok(Wake::Awake));
 
         let refused = |tv: &TicketView, why: &str| {
-            let e = wake_answer(tv).unwrap_err();
+            let e = wake_answer(tv, false).unwrap_err();
             assert!(e.contains(why), "{e}");
         };
         refused(&view(Ticket { agent: Some("lead".into()), ..ticket() }), "wake takes a ticket");
         refused(&view(Ticket { cli: Cli::Codex, ..ticket() }), "can't be messaged");
+        // Sandboxed, waking it would come to nothing either; one held names what the user does.
+        let e = wake_answer(&view(ticket()), true).unwrap_err();
+        assert!(e.contains("sandboxed") && e.contains("can't be messaged"), "{e}");
+        let pending = crate::store::PendingWorktree { review: true, ..Default::default() };
+        refused(&view(Ticket { review: true, ..ticket() }), "the user looks at it first");
+        let t = Ticket { pending_worktree: Some(pending), ..ticket() };
+        refused(&view(t), "the user looks at it first");
         for away in [Away::HandedOff, Away::Outside, Away::Back] {
             let mut tv = view(ticket());
             (tv.asleep, tv.away) = (true, Some(away));
