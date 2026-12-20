@@ -115,8 +115,8 @@ pub struct Project {
     /// given (`sandbox::host`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_hosts: Vec<String>,
-    /// The links in Claude Code's folder the user has kept as theirs, asked as Sandbox was turned on
-    /// or as a session was chosen sandboxed (`App::answer_offer`), each by its name and what it
+    /// The links in Claude Code's folder the user has kept as theirs, asked as Sandbox was turned
+    /// on or as a session was chosen sandboxed (`App::answer_offer`), each by its name and what it
     /// says (`sandbox::offer`): its sandboxed starts mount those where they lead, and refuse at any
     /// other (`cage::config_layout`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

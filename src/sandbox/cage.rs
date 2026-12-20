@@ -180,10 +180,10 @@ pub fn config_layout(
             if !links.iter().any(|(n, t)| *n == name && *t == said) {
                 return Err(format!(
                     "{} is a link that isn't kept as yours, or says something else than the one \
-                     that is, which a sandboxed session could have made to show another of your folders \
-                     to the next one, so taskman doesn't follow it: if you made it, turn Sandbox on \
-                     in the project's settings (off first, if it's on), which asks whether to keep \
-                     it, or replace it with what it leads to",
+                     that is, which a sandboxed session could have made to show another of your \
+                     folders to the next one, so taskman doesn't follow it: if you made it, turn \
+                     Sandbox on in the project's settings (off first, if it's on), which asks \
+                     whether to keep it, or replace it with what it leads to",
                     shown(&at)
                 ));
             }

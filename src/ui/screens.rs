@@ -857,7 +857,8 @@ fn tmux_offer() {
 }
 
 /// Turning Sandbox on, or choosing a session sandboxed, offers to make what Claude Code's folder
-/// lacks and to keep its links, which have a key of their own; or the one, when that's all there is.
+/// lacks and to keep its links, which have a key of their own; or the one, when that's all there
+/// is.
 #[cfg(target_os = "linux")]
 #[test]
 fn sandbox_config_offer() {
