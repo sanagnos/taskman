@@ -323,6 +323,8 @@ impl App {
             ));
             return;
         }
+        // A session may have worked there since its worktree failed.
+        let worked = self.tickets.get(self.sel).is_some_and(|tv| self.clone_worked(&tv.t));
         let Some(tv) = self.tickets.get_mut(self.sel) else { return };
         if tv.creating || tv.t.pending_worktree.as_ref().is_none_or(|w| w.error.is_none()) {
             self.warn(format!(
@@ -334,7 +336,7 @@ impl App {
         // Its hold for a clone's commits stays: the main checkout may be on that branch too.
         let p = tv.t.pending_worktree.take();
         let left = p.as_ref().and_then(|p| p.left.clone());
-        tv.t.review |= p.is_some_and(|p| p.review);
+        tv.t.review |= worked || p.is_some_and(|p| p.review);
         // One being made again in place of a worktree that's gone was in its own folder.
         tv.t.cwd = tv.t.repo.clone();
         tv.t.created_worktree = false;

@@ -2525,6 +2525,8 @@ fn a_ticket_switches_from_its_clone_to_a_worktree_and_back() {
     // The worktree waits for the clone's last fetch.
     app.resume_worktrees();
     assert!(!app.tickets[i].creating, "made before the clone's work came");
+    let screen = draw(&mut app, 200, 40);
+    assert!(screen.contains("pressed Enter, its worktree is made and the Claude"), "{screen}");
     for _ in 0..20 {
         app.advance_closes();
         if record(&app, &r.id).is_some_and(|r| r.stage == Stage::Kept && r.sealed) {
@@ -2534,6 +2536,13 @@ fn a_ticket_switches_from_its_clone_to_a_worktree_and_back() {
     }
     assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Kept);
     assert_eq!(at(&repo, &r.branch), work);
+    assert!(
+        app.toast_log
+            .iter()
+            .any(|l| l.msg.contains("kept at") && l.msg.contains("waits for Enter")),
+        "{:?}",
+        toast(&app)
+    );
     // Nor made before the user has said yes, which their pane asks for: not at an Enter ahead of
     // it, nor after a restart of taskman, as the hold is saved.
     app.resume_worktrees();

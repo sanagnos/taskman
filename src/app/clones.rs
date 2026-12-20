@@ -1511,7 +1511,7 @@ impl App {
                 let said =
                     self.imports.get_mut(id).and_then(|i| i.kept_said.take()).unwrap_or_default();
                 self.warn(format!(
-                    "{said}, but couldn't be closed off: {why}. {}",
+                    "{said}. The clone couldn't be closed off: {why}. {}",
                     kept_how(false)
                 ));
             }

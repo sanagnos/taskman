@@ -371,13 +371,15 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             #[cfg(not(target_os = "linux"))]
             let (fetching, failed) = (false, None::<&str>);
             let (doing, then) = if tv.switching {
-                (format!("Removing {name}'s worktree…"), "Its clone is made next".to_string())
+                (format!("Removing {name}'s worktree…"), "Its clone is made next,".to_string())
             } else if fetching {
                 // Held, its worktree isn't made until the user has looked at what came.
                 let next = match app.sandboxed(&tv.t) {
-                    true => "its new clone is made",
-                    false if tv.t.held() => "you look at its branch and press Enter",
-                    false => "its worktree is made",
+                    true => "its new clone is made,",
+                    false if tv.t.held() => {
+                        "you've looked at its branch and pressed Enter, its worktree is made and"
+                    }
+                    false => "its worktree is made,",
                 };
                 let tried = failed.map(|why| {
                     let why = untrusted::line(why);
@@ -391,14 +393,14 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                     format!("{}Once that's done and {next}", tried.unwrap_or_default()),
                 )
             } else {
-                (format!("Creating a worktree for {name}…"), "Once git is done".into())
+                (format!("Creating a worktree for {name}…"), "Once git is done,".into())
             };
             let text = vec![
                 Line::from(""),
                 Line::from(format!("{} {doing}", spinner()).bold()),
                 Line::from(""),
                 Line::from(Span::styled(
-                    format!("{then}, the {} session starts in it.", tv.t.cli.label()),
+                    format!("{then} the {} session starts in it.", tv.t.cli.label()),
                     dim(),
                 )),
             ];

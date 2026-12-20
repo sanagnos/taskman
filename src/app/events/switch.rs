@@ -568,8 +568,8 @@ fn what_a_sandboxed_session_committed_holds_every_ticket_on_it() {
 }
 
 /// A worktree that failed before a sandboxed session worked on the branch it starts from waits for
-/// the yes as it's tried again, and so does one made again after its folder went: the yes is for
-/// the one try, as a clone still works there.
+/// the yes as it's tried again, after a yes too, as a clone still works there; and so does its
+/// session run in the main checkout instead.
 #[test]
 fn a_worktree_tried_again_waits_for_a_look() {
     let mut app = acme_app();
@@ -611,6 +611,30 @@ fn a_worktree_tried_again_waits_for_a_look() {
     app.tickets[i].creating = false;
     app.tickets[i].t.pending_worktree.as_mut().unwrap().error = None;
     waits(&mut app);
+    let pending = app.tickets[i].t.pending_worktree.as_mut().unwrap();
+    (pending.review, pending.error) = (false, Some("its folder exists".into()));
+    prefix(&mut app, KeyCode::Char('M'));
+    let t = &app.tickets[i].t;
+    assert!(t.pending_worktree.is_none() && t.review, "its session starts there unasked");
+}
+
+/// A ticket still held once another's yes took its base's branch off the list names that branch.
+#[test]
+fn a_held_ticket_names_its_base() {
+    let mut app = acme_app();
+    let i = index(&app, "ENG-61");
+    let t = &mut app.tickets[i].t;
+    (t.cwd, t.branch, t.created_worktree) = (t.repo.clone(), None, false);
+    let (key, branch) = ("ENG-52".into(), "eng-52-work".into());
+    t.pending_worktree = Some(store::PendingWorktree {
+        base: Some(store::Base { key, branch, extra: Default::default() }),
+        review: true,
+        ..Default::default()
+    });
+    assert!(app.worked.is_empty());
+    app.select(i);
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("ENG-61 waits for you to look at eng-52-work"), "{screen}");
 }
 
 /// A yes to a branch a clone still works on is for that ticket alone: more can be committed there.
