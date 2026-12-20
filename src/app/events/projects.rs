@@ -661,10 +661,10 @@ fn turning_the_sandbox_on_is_saved_first_and_changes_no_session() {
     assert!(file.starts_with(r#"{"format":3"#) || file.contains(r#""format": 3"#), "{file}");
 }
 
-/// Turning Sandbox on offers to make what Claude Code's folder lacks. Esc makes nothing, records
-/// its links all the same, and the Sandbox row says what the sessions' starts don't cover; a
-/// stray key answers nothing. It's asked again each time Sandbox is turned on, and Enter then
-/// makes exactly those, leaving what's there as it was, and the row lists nothing.
+/// Turning Sandbox on offers to make what Claude Code's folder lacks and to keep its links. Esc
+/// does neither, and the Sandbox row says what the sessions' starts don't cover; a stray key
+/// answers nothing. It's asked again as Sandbox is turned on again, and `y` then makes exactly
+/// those, leaving what's there as it was, and keeps the links, and the row lists nothing.
 #[cfg(target_os = "linux")]
 #[test]
 fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
@@ -688,46 +688,61 @@ fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
     app.on_key(key(KeyCode::Enter));
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("answered as it opened") };
     offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
-    app.on_key(key(KeyCode::Char('y')));
-    assert!(matches!(app.mode, Mode::OfferConfig(_)), "a stray key answered it");
+    draw(&mut app, 120, 40);
+    // Nor do other keys, an Enter over links included: keeping them has a key of its own.
+    for code in [KeyCode::Char('x'), KeyCode::Enter] {
+        app.on_key(key(code));
+        assert!(matches!(app.mode, Mode::OfferConfig(_)), "a stray key answered it");
+    }
     app.on_key(key(KeyCode::Esc));
     assert_eq!(crate::sandbox::offer::absent(&cfg).unwrap(), absent, "something was made");
     let links = vec![("skills".to_string(), "../dotfiles/skills".to_string())];
-    assert_eq!(app.projects[0].sandbox_links, links);
-    assert_eq!(saved().projects[0].sandbox_links, links);
+    assert!(app.projects[0].sandbox_links.is_empty(), "kept on a no");
+    assert!(saved().projects[0].sandbox_links.is_empty(), "kept on a no");
     assert!(matches!(app.mode, Mode::Settings(_)));
     let hint = hint_of(&app, "Sandbox");
     assert!(hint.contains("Not in ") && hint.contains("CLAUDE.md, "), "{hint}");
     assert!(hint.contains("ide/") && hint.contains("under Claude Code's rules alone"), "{hint}");
-    assert!(toast(&app).unwrap_or_default().starts_with("Nothing made in "));
-    // Off: no offer. On again: asked again, and Enter makes them.
+    assert!(toast(&app).unwrap_or_default().starts_with("Not kept as yours: 1 link in "));
+    // Off: no offer. On again: asked again, and y makes them.
     turn(&mut app, "Off");
     assert!(matches!(app.mode, Mode::Settings(_)));
     turn(&mut app, "On");
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("not asked again") };
     offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
-    app.on_key(key(KeyCode::Enter));
+    draw(&mut app, 120, 40);
+    app.on_key(key(KeyCode::Char('y')));
     assert_eq!(crate::sandbox::offer::absent(&cfg).unwrap(), Vec::<&str>::new());
     assert_eq!(std::fs::read_to_string(cfg.join("settings.json")).unwrap(), "{\"model\":\"opus\"}");
     assert_eq!(std::fs::read_to_string(cfg.join("CLAUDE.md")).unwrap(), "");
     assert!(cfg.join("ide").is_dir() && cfg.join("todos").is_dir());
-    let said = format!("Made {} empty entries in ", absent.len());
-    assert!(toast(&app).unwrap_or_default().starts_with(&said), "{:?}", toast(&app));
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.starts_with("Kept 1 link in "), "{said}");
+    assert!(said.contains(&format!("made {} empty there", absent.len())), "{said}");
+    assert_eq!(app.projects[0].sandbox_links, links);
     assert!(!hint_of(&app, "Sandbox").contains("Not in "));
-    // Nothing lacking now: only the link is listed, and OK keeps it, with nothing said made.
+    // Nothing lacking now, and the link kept: nothing to ask. One that says something else is
+    // asked about, and kept in its place.
+    turn(&mut app, "Off");
+    turn(&mut app, "On");
+    assert!(matches!(app.mode, Mode::Settings(_)), "asked about nothing new");
+    std::fs::remove_file(cfg.join("skills")).unwrap();
+    std::os::unix::fs::symlink("../.ssh", cfg.join("skills")).unwrap();
     turn(&mut app, "Off");
     turn(&mut app, "On");
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer of the links") };
     assert!(offer.absent.is_empty());
     offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
-    app.on_key(key(KeyCode::Enter));
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("skills → ../.ssh (was ../dotfiles/skills)"), "{screen}");
+    app.on_key(key(KeyCode::Char('y')));
     let said = toast(&app).unwrap_or_default();
-    assert!(said.starts_with("Kept 1 link in ") && !said.contains("Made"), "{said}");
-    assert_eq!(app.projects[0].sandbox_links, links);
+    assert!(said.starts_with("Kept 1 link in ") && !said.contains("made"), "{said}");
+    assert_eq!(app.projects[0].sandbox_links, [("skills".to_string(), "../.ssh".to_string())]);
 }
 
 /// An offer whose list doesn't fit the screen scrolls with the arrow and paging keys, which
-/// answer nothing, even once it's armed; Enter still answers it.
+/// answer nothing, even once it's armed; `y` still answers it, once all of it has been in view.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_sandbox_offer_scrolls_a_list_that_doesnt_fit() {
@@ -756,8 +771,15 @@ fn the_sandbox_offer_scrolls_a_list_that_doesnt_fit() {
     assert_eq!(view(&app).top, view(&app).max);
     app.on_key(key(KeyCode::PageUp));
     assert!(view(&app).top < view(&app).max);
-    app.on_key(key(KeyCode::Enter));
-    assert!(!matches!(app.mode, Mode::OfferConfig(_)), "Enter didn't answer it");
+    for _ in 0..20 {
+        draw(&mut app, 80, 16);
+        app.on_key(key(KeyCode::Char('y')));
+        if !matches!(app.mode, Mode::OfferConfig(_)) {
+            break;
+        }
+        assert!(app.projects[0].sandbox_links.is_empty());
+    }
+    assert!(!matches!(app.mode, Mode::OfferConfig(_)), "y didn't answer it");
     assert_eq!(app.projects[0].sandbox_links.len(), 20);
 }
 
@@ -817,13 +839,6 @@ fn the_sandbox_row_names_what_claudes_folder_lacks_from_the_start() {
     assert_eq!(app.config_absent(&repo), ["ide"]);
 }
 
-/// As if the frames had said for `ASK_ARMS` that Enter keeps the links, if the last one did.
-#[cfg(target_os = "linux")]
-fn arm_offer(app: &mut App) {
-    let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(app)) };
-    offer.seen.offered = offer.seen.offered.and(ago(crate::app::ASK_ARMS.as_secs_f32()));
-}
-
 /// Restarts `ticket`, put in the main checkout, sandboxed.
 #[cfg(target_os = "linux")]
 fn goes_sandboxed(app: &mut App, ticket: &str) {
@@ -839,7 +854,7 @@ fn goes_sandboxed(app: &mut App, ticket: &str) {
 
 /// A project whose default is off asks about the links in Claude Code's folder as a session is
 /// chosen sandboxed, as a start refuses at one that isn't kept. A sandboxed session could have made
-/// one, so the dialog says so and Esc keeps none; asked again for the next, Enter keeps them; then
+/// one, so the dialog says so and Esc keeps none; asked again for the next, `y` keeps them; then
 /// only a new one is asked about.
 #[cfg(target_os = "linux")]
 #[test]
@@ -854,8 +869,6 @@ fn a_session_chosen_sandboxed_asks_about_links_not_kept() {
         let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(app)) };
         offer.shown -= crate::app::ASK_ARMS;
         draw(app, 120, 40);
-        draw(app, 120, 40);
-        arm_offer(app);
         app.on_key(key(code));
         assert!(matches!(app.mode, Mode::Normal), "Settings opened");
     };
@@ -869,7 +882,7 @@ fn a_session_chosen_sandboxed_asks_about_links_not_kept() {
     goes_sandboxed(&mut app, "ENG-61");
     let Mode::OfferConfig(offer) = &app.mode else { panic!("not asked again") };
     assert!(offer.absent.is_empty(), "what it lacks is offered for the first session only");
-    answer(&mut app, KeyCode::Enter);
+    answer(&mut app, KeyCode::Char('y'));
     let claude = ("CLAUDE.md".to_string(), "../dotfiles/CLAUDE.md".to_string());
     assert_eq!(saved().projects[0].sandbox_links, std::slice::from_ref(&claude));
     assert!(!app.projects[0].sandboxed, "the default changed");
@@ -879,7 +892,7 @@ fn a_session_chosen_sandboxed_asks_about_links_not_kept() {
     app.offer_first(index(&app, "ENG-61"));
     let Mode::OfferConfig(offer) = &app.mode else { panic!("not asked about a new one") };
     assert_eq!(offer.links, [("skills".into(), "../.ssh".into())]);
-    answer(&mut app, KeyCode::Enter);
+    answer(&mut app, KeyCode::Char('y'));
     let ssh = ("skills".to_string(), "../.ssh".to_string());
     assert_eq!(saved().projects[0].sandbox_links, [claude, ssh]);
     app.offer_first(index(&app, "ENG-61"));
@@ -887,8 +900,8 @@ fn a_session_chosen_sandboxed_asks_about_links_not_kept() {
 }
 
 /// A session's links are kept only once they've all been in view: on a terminal too short for them,
-/// Enter shows more first, so one a session made can't hide below those before it. One kept before
-/// that says something else now is marked. Enter then makes what the folder lacks too.
+/// Enter and `y` show more first, so one a session made can't hide below those before it. One kept
+/// before that says something else now is marked. `y` then makes what the folder lacks too.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sessions_links_are_kept_only_once_seen() {
@@ -909,24 +922,23 @@ fn a_sessions_links_are_kept_only_once_seen() {
     let links = |app: &App| app.projects[0].sandbox_links.len();
     // Nothing drawn yet, then End, several keys before a frame, and a screen with no room for a
     // row: none shows them all, so none keeps them.
-    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Char('y')));
     draw(&mut app, 80, 24);
-    for code in [KeyCode::End, KeyCode::Enter] {
+    for code in [KeyCode::End, KeyCode::Char('y')] {
         app.on_key(key(code));
     }
     draw(&mut app, 80, 24);
     for _ in 0..30 {
-        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Char('y')));
     }
     draw(&mut app, 80, 24);
     app.on_key(key(KeyCode::End));
     draw(&mut app, 80, 24);
-    arm_offer(&mut app);
-    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Char('y')));
     assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept unseen");
     for _ in 0..60 {
         draw(&mut app, 80, 11);
-        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Char('y')));
     }
     assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept with no room");
     assert!(toast(&app).unwrap_or_default().contains("larger"), "{:?}", toast(&app));
@@ -942,9 +954,6 @@ fn a_sessions_links_are_kept_only_once_seen() {
         let Mode::OfferConfig(offer) = &app.mode else { unreachable!() };
         if !offer.unseen() {
             if std::mem::replace(&mut resized, true) {
-                // The frame that shows the last row still says Enter shows more, so Enter there
-                // keeps nothing; nor does one on the next, pressed too soon to have read it.
-                assert!(screen.contains("Enter more"), "{screen}");
                 break;
             }
             draw(&mut app, 60, 24);
@@ -953,18 +962,14 @@ fn a_sessions_links_are_kept_only_once_seen() {
         }
         app.on_key(key(KeyCode::Enter));
     }
-    app.on_key(key(KeyCode::Enter));
-    assert!(draw(&mut app, 80, 24).contains("Enter make and keep"));
-    // Nor does one held since: each starts the wait again.
-    let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
-    let nearly = ago(crate::app::ASK_ARMS.as_secs_f32() / 2.0);
-    offer.seen.offered = nearly;
-    app.on_key(key(KeyCode::Enter));
-    let Mode::OfferConfig(offer) = &app.mode else { panic!("kept too soon") };
-    assert!(offer.seen.offered > nearly, "a held Enter didn't start the wait again");
-    assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept too soon");
-    arm_offer(&mut app);
-    app.on_key(key(KeyCode::Enter));
+    assert!(draw(&mut app, 80, 24).contains("y make and keep"));
+    // However often Enter is pressed, it keeps none.
+    for _ in 0..3 {
+        app.on_key(key(KeyCode::Enter));
+        draw(&mut app, 80, 24);
+    }
+    assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept by Enter");
+    app.on_key(key(KeyCode::Char('y')));
     assert!(matches!(app.mode, Mode::Normal), "never answered");
     for n in 0..20 {
         assert!(seen.contains(&format!("a{n:02} → ../dotfiles/{n}")), "a{n:02} never in view");

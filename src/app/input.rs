@@ -306,29 +306,31 @@ impl App {
             #[cfg(target_os = "linux")]
             Mode::OfferConfig(offer) => {
                 // A list that doesn't fit scrolls at once, as scrolling answers nothing.
-                if offer.view.key(key.code)
-                    || !matches!(key.code, KeyCode::Enter | KeyCode::Esc)
-                    || offer.shown.elapsed() < ASK_ARMS
-                {
+                if offer.view.key(key.code) || offer.shown.elapsed() < ASK_ARMS {
                     return;
                 }
-                // Links that may be a session's are kept only once they've all been on screen.
-                if key.code == KeyCode::Enter && offer.unseen() {
-                    if !offer.show_unseen() {
-                        self.warn("Make the terminal larger to see the links before you keep them");
+                // Links, which may be a session's, are kept by a key nothing else takes, once
+                // they've all been on screen; Enter only shows more of them.
+                let links = !offer.links.is_empty();
+                let yes = match key.code {
+                    KeyCode::Esc => false,
+                    KeyCode::Char('y') | KeyCode::Enter if offer.unseen() => {
+                        if !offer.show_unseen() {
+                            self.warn(
+                                "Make the terminal larger to see the links before you keep them",
+                            );
+                        }
+                        return;
                     }
-                    return;
-                }
-                if key.code == KeyCode::Enter && !offer.answers() {
-                    // Held, it waits until it's let go.
-                    offer.seen.offered = offer.seen.offered.map(|_| std::time::Instant::now());
-                    return;
-                }
+                    KeyCode::Char('y') if links => true,
+                    KeyCode::Enter if !links => true,
+                    _ => return,
+                };
                 let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)
                 else {
                     unreachable!()
                 };
-                self.answer_offer(*offer, key.code == KeyCode::Enter);
+                self.answer_offer(*offer, yes);
                 return;
             }
             Mode::OfferTmux(_) if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) => return,

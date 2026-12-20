@@ -77,7 +77,7 @@ fn a_link_in_the_config_folder_is_the_users_or_refuses() {
     assert!(why.contains("skills") && why.contains("is a link"), "{why}");
     assert!(
         why.contains(
-            "turn Sandbox on in the project's settings (off first, if it's on) to keep it"
+            "turn Sandbox on in the project's settings (off first, if it's on), which asks"
         ),
         "{why}"
     );

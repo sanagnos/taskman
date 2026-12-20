@@ -156,15 +156,15 @@ pub enum Mode {
 
 /// The offer made as Sandbox is turned on for project `repo` (`App::offer_config`), or as a session
 /// is chosen sandboxed there with the setting off (`App::offer_first`): the known entries absent
-/// from Claude Code's folder `cfg`, and the links it holds, by name and what each says, which are
-/// recorded as the user's whatever the answer, or for a session on a yes alone.
+/// from Claude Code's folder `cfg`, and the links it holds that aren't kept as the user's, by name
+/// and what each says. Only a yes makes or keeps any; with links, that's a key of its own (`y`).
 #[cfg(target_os = "linux")]
 pub struct ConfigOffer {
     pub repo: PathBuf,
     pub cfg: PathBuf,
     pub absent: Vec<&'static str>,
     pub links: Vec<(std::ffi::OsString, PathBuf)>,
-    /// Made for a session, not from the project's settings: `links` are those not kept yet.
+    /// Made for a session, not from the project's settings, which show again after it.
     pub first: bool,
     /// When it opened: keys are ignored for `ASK_ARMS`, so an Enter held or typed ahead on the
     /// form that opened it doesn't make anything unseen.
@@ -185,8 +185,6 @@ pub struct Seen {
     width: u16,
     /// The last frame had no room to show a row between its edge rows.
     short: bool,
-    /// Since when the frames have said that Enter keeps the links, rather than shows more.
-    offered: Option<Instant>,
 }
 
 #[cfg(target_os = "linux")]
@@ -211,28 +209,10 @@ impl Seen {
 
 #[cfg(target_os = "linux")]
 impl ConfigOffer {
-    /// Whether some of a session's offer of links hasn't been on screen: one may be a session's, so
-    /// Enter shows more, and keeps them only once all has.
+    /// Whether some of an offer of links hasn't been on screen: one may be a session's, so they're
+    /// kept only once all have.
     pub fn unseen(&self) -> bool {
-        self.first && !self.links.is_empty() && !self.seen.all()
-    }
-
-    /// Notes that a frame said Enter keeps the links, or (`more`) shows more of them; true when
-    /// what it drew changes that, so another frame is due to say so.
-    pub fn said(&mut self, more: bool) -> bool {
-        match more || self.unseen() {
-            true => self.seen.offered = None,
-            false => _ = self.seen.offered.get_or_insert_with(Instant::now),
-        }
-        more != self.unseen()
-    }
-
-    /// Whether Enter answers: for a session's links, only once a frame has said for `ASK_ARMS` that
-    /// it keeps them, so an Enter held or pressed again to see more doesn't.
-    fn answers(&self) -> bool {
-        !self.first
-            || self.links.is_empty()
-            || self.seen.offered.is_some_and(|at| at.elapsed() >= ASK_ARMS)
+        !self.links.is_empty() && !self.seen.all()
     }
 
     /// Scrolls to the first row not seen yet, under the edge row; false when the screen is too

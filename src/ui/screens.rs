@@ -855,42 +855,40 @@ fn tmux_offer() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
-/// Turning Sandbox on offers to make what Claude Code's folder lacks, and lists its links, which
-/// are kept as the user's; with nothing lacking, only the links, and only OK.
+/// Turning Sandbox on, or choosing a session sandboxed, offers to make what Claude Code's folder
+/// lacks and to keep its links, which have a key of their own; or the one, when that's all there is.
 #[cfg(target_os = "linux")]
 #[test]
 fn sandbox_config_offer() {
-    use std::os::unix::ffi::OsStrExt;
     let mut app = acme_app();
-    let odd = std::ffi::OsStr::from_bytes(b"../dotfiles/ag\xffents");
-    let offer = |absent: Vec<&'static str>| {
+    let offer = |absent: Vec<&'static str>, links: &[(&str, &str)]| {
         Mode::OfferConfig(Box::new(crate::app::ConfigOffer {
             repo: "/src/acme".into(),
             cfg: "/home/tester/.claude".into(),
             absent,
-            links: vec![
-                ("skills".into(), "../dotfiles/skills".into()),
-                // Not text, so it can't be kept.
-                ("agents".into(), odd.into()),
-            ],
+            links: links.iter().map(|(n, t)| (n.into(), t.into())).collect(),
             first: false,
             shown: std::time::Instant::now(),
             view: Default::default(),
             seen: Default::default(),
         }))
     };
-    app.mode = offer(vec!["CLAUDE.md", "agents", "keybindings.json", "ide"]);
-    assert_snapshot!("sandbox_config_offer", draw(&mut app, 100, 30));
-    app.mode = offer(Vec::new());
-    assert_snapshot!("sandbox_config_offer_links_only", draw(&mut app, 100, 30));
-    // For a session of a project whose default is off: kept on a yes only.
-    let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
-    (offer.first, offer.links) = (true, vec![("skills".into(), "../dotfiles/skills".into())]);
-    offer.seen = Default::default();
-    // The frame that first shows them all asks for the one that says Enter keeps them.
+    let lacks = vec!["CLAUDE.md", "agents", "keybindings.json", "ide"];
+    let links = [("skills", "../dotfiles/skills"), ("agents", "../dotfiles/agents")];
+    app.mode = offer(lacks.clone(), &links);
+    // The frame that first shows them all asks for the one that says y keeps them.
     app.take_redraw();
-    assert!(draw(&mut app, 100, 30).contains("Enter more"));
+    assert!(draw(&mut app, 100, 40).contains("Enter more"));
     assert!(app.dirty.load(std::sync::atomic::Ordering::Relaxed));
+    assert_snapshot!("sandbox_config_offer", draw(&mut app, 100, 40));
+    app.mode = offer(lacks, &[]);
+    assert_snapshot!("sandbox_config_offer_no_links", draw(&mut app, 100, 30));
+    // For a session of a project whose default is off: one kept before says something else now.
+    app.projects[0].sandbox_links = vec![("skills".into(), "../dotfiles/old".into())];
+    app.mode = offer(Vec::new(), &links[..1]);
+    let Mode::OfferConfig(offer) = &mut app.mode else { unreachable!() };
+    offer.first = true;
+    draw(&mut app, 100, 30);
     assert_snapshot!("sandbox_config_offer_for_a_session", draw(&mut app, 100, 30));
 }
 
@@ -899,7 +897,6 @@ fn sandbox_config_offer() {
 #[cfg(target_os = "linux")]
 #[test]
 fn sandbox_config_offer_on_small_terminals() {
-    use std::os::unix::ffi::OsStrExt;
     let mut app = acme_app();
     let offer = |links: Vec<(std::ffi::OsString, std::path::PathBuf)>| {
         Mode::OfferConfig(Box::new(crate::app::ConfigOffer {
@@ -914,15 +911,14 @@ fn sandbox_config_offer_on_small_terminals() {
         }))
     };
     let shows_all_but_the_list = |screen: &str| {
-        assert!(screen.contains("Make what ~/.claude lacks?"), "{screen}");
-        assert!(screen.contains("CLAUDE.md, agents/, keybindings.json, ide/"), "{screen}");
-        assert!(screen.contains("Enter make them   Esc not now"), "{screen}");
+        assert!(screen.contains("Make what ~/.claude lacks, and keep its links?"), "{screen}");
+        assert!(screen.contains("Keep these links only if you made them."), "{screen}");
+        assert!(screen.contains("Enter more   Esc don't keep"), "{screen}");
         assert!(screen.contains("Nothing there is changed or replaced."), "{screen}");
     };
     // `sandbox_config_offer`'s, which takes more rows than 80x24 has.
-    let odd = std::ffi::OsStr::from_bytes(b"../dotfiles/ag\xffents");
-    app.mode =
-        offer(vec![("skills".into(), "../dotfiles/skills".into()), ("agents".into(), odd.into())]);
+    let links = ["skills", "agents"].map(|n| (n.into(), format!("../dotfiles/{n}").into()));
+    app.mode = offer(links.into());
     let screen = draw(&mut app, 80, 24);
     shows_all_but_the_list(&screen);
     assert!(screen.contains("more lines"), "{screen}");

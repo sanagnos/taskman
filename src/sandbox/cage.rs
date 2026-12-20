@@ -181,9 +181,9 @@ pub fn config_layout(
                 return Err(format!(
                     "{} is a link that isn't kept as yours, or says something else than the one \
                      that is, which a sandboxed session could have made to show another of your folders \
-                     to the next one, so taskman doesn't follow it: if it's yours, turn Sandbox on \
-                     in the project's settings (off first, if it's on) to keep it, or replace it \
-                     with what it leads to",
+                     to the next one, so taskman doesn't follow it: if you made it, turn Sandbox on \
+                     in the project's settings (off first, if it's on), which asks whether to keep \
+                     it, or replace it with what it leads to",
                     shown(&at)
                 ));
             }
