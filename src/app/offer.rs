@@ -39,6 +39,14 @@ impl App {
         mut links: Vec<(OsString, PathBuf)>,
         first: bool,
     ) {
+        // One kept before that's gone isn't the user's any more: a session could make it again.
+        if let Some(p) = self.projects.iter_mut().find(|p| p.repo == repo) {
+            let before = p.sandbox_links.len();
+            p.sandbox_links.retain(|(n, _)| links.iter().any(|(now, _)| now.to_str() == Some(n)));
+            if p.sandbox_links.len() != before {
+                self.save();
+            }
+        }
         let kept = (self.projects.iter().find(|p| p.repo == repo)).map(|p| &p.sandbox_links);
         links.retain(|(n, t)| match (n.to_str(), t.to_str()) {
             // Refused as a link whatever it says: its start says what to do.

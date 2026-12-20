@@ -209,7 +209,7 @@ impl App {
                 let why = self.limit_refusal(tv.t.cli);
                 return Some(Line::err(format!("{shown} wasn't woken: {why}")));
             }
-            // A sandboxed start's preflight, which runs before the session, isn't over yet.
+            // Restarted sandboxed since, its preflight runs before its session.
             let waits = tv.dormant() || tv.reaping() || tv.preflighting();
             if !(tv.session.is_none() && waits) {
                 return Some(Line::err(format!(

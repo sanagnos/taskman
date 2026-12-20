@@ -373,17 +373,22 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             let (doing, then) = if tv.switching {
                 (format!("Removing {name}'s worktree…"), "Its clone is made next".to_string())
             } else if fetching {
-                let next = if app.sandboxed(&tv.t) { "new clone" } else { "worktree" };
+                // Held, its worktree isn't made until the user has looked at what came.
+                let next = match app.sandboxed(&tv.t) {
+                    true => "its new clone is made",
+                    false if tv.t.held() => "you look at its branch and press Enter",
+                    false => "its worktree is made",
+                };
+                let tried = failed.map(|why| {
+                    let why = untrusted::line(why);
+                    format!(
+                        "The last try failed: {}. It's tried again. ",
+                        why.trim_end_matches('.')
+                    )
+                });
                 (
                     format!("Fetching {name}'s work from its last clone…"),
-                    match failed {
-                        Some(why) => format!(
-                            "The last try failed: {}. It's tried again, and the {next} is made \
-                             once it works",
-                            untrusted::line(why).trim_end_matches('.')
-                        ),
-                        None => format!("Its {next} is made next"),
-                    },
+                    format!("{}Once that's done and {next}", tried.unwrap_or_default()),
                 )
             } else {
                 (format!("Creating a worktree for {name}…"), "Once git is done".into())
@@ -509,9 +514,12 @@ fn draw_held(f: &mut Frame, app: &App, tv: &TicketView, area: Rect) {
     }
     let pending = tv.t.pending_worktree.as_ref();
     let mut on = app.worked_branches(&tv.t);
-    // Its clone's record gone, say: the branch it worked on.
+    // Its clone's record gone, or the branch looked at for another ticket since: the one it works
+    // on, or starts from.
     if on.is_empty() {
-        on.extend(tv.t.branch.clone().or_else(|| pending.and_then(|w| w.branch.clone())));
+        let base = || pending.and_then(|w| w.base.as_ref()).or(tv.t.base.as_ref());
+        let own = tv.t.branch.clone().or_else(|| pending.and_then(|w| w.branch.clone()));
+        on.extend(own.or_else(|| base().map(|b| b.branch.clone())));
     }
     let on = match &on[..] {
         [] => "its branch".to_string(),

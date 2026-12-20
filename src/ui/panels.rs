@@ -544,7 +544,8 @@ pub(super) fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
     let indent = || Span::raw("  ");
     if tickets.is_empty() {
         lines.push(Line::from("No tickets in this project yet.".bold()));
-        let hint = if sel_cli.messages_agents() {
+        // A new one is sandboxed by default there, so it can't be messaged.
+        let hint = if sel_cli.messages_agents() && !app.projects[p].sandboxed {
             format!("Add one with {} n; this agent can then message it by its key.", prefix())
         } else {
             format!("Add one with {} n.", prefix())

@@ -741,8 +741,16 @@ impl App {
         }
         // Not on what a sandboxed session committed before the user has said yes, in its pane
         // (`App::looked`): git runs the repository's hooks on the files it checks out.
-        if self.tickets[i].t.pending_worktree.as_ref().is_some_and(|w| w.review) {
+        // Asked at every try, not only as the ticket was added: a session may have worked there
+        // since, while this one waited for a retry, say.
+        let pending = self.tickets[i].t.pending_worktree.get_or_insert_default();
+        if pending.review {
             return;
+        }
+        if !std::mem::take(&mut pending.looked) && self.clone_worked(&self.tickets[i].t) {
+            self.tickets[i].t.pending_worktree.get_or_insert_default().review = true;
+            self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            return self.save();
         }
         let access = self.access(&self.tickets[i].t);
         let later = match access {

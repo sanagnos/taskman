@@ -63,8 +63,8 @@ fn a_refusal_to_sandbox_fits_who_asked() {
         app.add_ticket_as(0, key, cli, true, None, focus, true).err().unwrap_or_default()
     };
     let (form, command) = (add(&mut app, true), add(&mut app, false));
-    assert!(form.ends_with("don't run sandboxed; or add it with Sandbox off"), "{form}");
-    assert!(command.contains("ask the user to add it with Sandbox off"), "{command}");
+    assert!(form.ends_with("don't run sandboxed. To add it normally, turn Sandbox off"), "{form}");
+    assert!(command.contains("the user turns Sandbox off in the Add form"), "{command}");
 }
 
 /// What holds the restart shows first, with the keys, on a screen too short for all the dialog
@@ -247,9 +247,18 @@ fn commits_off_the_branch_hold_the_worktree() {
     assert!(held.contains("its checkout on no branch"), "{held}");
     app.on_key(key(KeyCode::Enter));
     assert!(!app.sandboxed(&app.tickets[i].t) && folder.exists());
-    // Back on its branch, it goes; as the user's branch, kept as it is.
+    // Nor do ignored files alone go with it: said as files to delete or move, not to commit.
     let branch = app.tickets[i].t.branch.clone().unwrap();
     sh(&folder, &format!("git checkout -q {branch}"));
+    sh(&folder, "echo .env >> \"$(git rev-parse --git-path info/exclude)\" && touch .env");
+    ask(&mut app);
+    let Mode::ConfirmSwitch(a) = &app.mode else { unreachable!() };
+    let held = a.held().unwrap_or_default();
+    assert!(held.contains("ignored files (.env): delete them or move them out of"), "{held}");
+    assert!(!held.contains("commit what's there"), "{held}");
+    app.on_key(key(KeyCode::Esc));
+    // With those gone, it goes; as the user's branch, kept as it is.
+    std::fs::remove_file(folder.join(".env")).unwrap();
     app.tickets[i].t.made_branch = None;
     ask(&mut app);
     let Mode::ConfirmSwitch(a) = &app.mode else { unreachable!() };
@@ -556,6 +565,52 @@ fn what_a_sandboxed_session_committed_holds_every_ticket_on_it() {
         ..app.tickets[index(&app, "ENG-91")].t.clone()
     };
     assert!(!app.clone_worked(&t));
+}
+
+/// A worktree that failed before a sandboxed session worked on the branch it starts from waits for
+/// the yes as it's tried again, and so does one made again after its folder went: the yes is for
+/// the one try, as a clone still works there.
+#[test]
+fn a_worktree_tried_again_waits_for_a_look() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let repo = app.projects[0].repo.clone();
+    let i = index(&app, "ENG-61");
+    let t = &mut app.tickets[i].t;
+    (t.cwd, t.branch, t.created_worktree) = (repo.clone(), None, false);
+    t.pending_worktree = Some(store::PendingWorktree {
+        base: Some(store::Base {
+            key: "ENG-52".into(),
+            branch: "eng-52-work".into(),
+            extra: Default::default(),
+        }),
+        error: Some("its folder exists".into()),
+        ..Default::default()
+    });
+    assert!(!app.clone_worked(&app.tickets[i].t));
+    let mut r = crate::clone::tests::record(crate::clone::Stage::Ready);
+    (r.owner.repo, r.owner.key, r.branch) = (repo, "ENG-52".into(), "eng-52-work".into());
+    app.worked.push(store::Worked::of(&r));
+    app.clones.push(r);
+    app.select(i);
+    draw(&mut app, 120, 40);
+    let waits = |app: &mut App| {
+        app.resume_worktrees();
+        let tv = &app.tickets[i];
+        assert!(tv.t.held() && !tv.creating, "made before the yes");
+        assert!(saved().tickets.iter().any(|t| t.key == "ENG-61" && t.held()));
+        let screen = draw(app, 120, 40);
+        assert!(screen.contains("ENG-61 waits for you to look at eng-52-work"), "{screen}");
+    };
+    app.on_key(key(KeyCode::Enter));
+    waits(&mut app);
+    app.on_key(key(KeyCode::Enter));
+    app.resume_worktrees();
+    assert!(app.tickets[i].creating, "the yes made nothing");
+    // That try came to nothing, and the clone may have committed more since.
+    app.tickets[i].creating = false;
+    app.tickets[i].t.pending_worktree.as_mut().unwrap().error = None;
+    waits(&mut app);
 }
 
 /// A yes to a branch a clone still works on is for that ticket alone: more can be committed there.

@@ -328,6 +328,10 @@ pub struct PendingWorktree {
     /// repository's hooks on the files it checks out. Its session then starts with no other hold.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review: bool,
+    /// The user just said that yes, for the next try only: one after it asks again if a sandboxed
+    /// session has worked there since (`App::create_worktree`).
+    #[serde(skip)]
+    pub looked: bool,
     /// The `set` ref of the clone it comes from: when it's there, `branch` is taskman's only
     /// while it's still where that says (`worktree::still_ours`), whatever `adopt` says.
     #[serde(default, skip_serializing_if = "Option::is_none")]

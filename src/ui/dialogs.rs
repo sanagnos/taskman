@@ -26,7 +26,7 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
         // The find box is otherwise the sidebar's own top row; move mode and the needs-you view
         // show in the sidebar and footer.
         Mode::Normal | Mode::Find(_) | Mode::Move(_) | Mode::Answer(_) => {}
-        Mode::Help(_) => draw_help(f, app),
+        Mode::Help(_) => draw_help(f, app, app.shows_sandbox_key()),
         Mode::Links(_) => draw_links(f, app),
         Mode::Queue(_) => draw_queue(f, app),
         Mode::Log(_) => draw_log(f, app),
@@ -2016,10 +2016,10 @@ fn settings_keys(s: &Settings, editing: Option<usize>) -> Vec<(&'static str, &'s
 /// Help's widest text, inside its border and padding: wider than this, lines wrap.
 const HELP_W: usize = 78;
 
-fn draw_help(f: &mut Frame, app: &mut App) {
+pub(super) fn draw_help(f: &mut Frame, app: &mut App, sandbox: bool) {
     // The quit dialog offers detach in the background service.
     let quit = if app.in_service { "quit, or detach (taskman keeps running)" } else { "quit" };
-    let (tiled, sandbox) = (app.tiled(), app.shows_sandbox_key());
+    let tiled = app.tiled();
     let Mode::Help(view) = &mut app.mode else { return };
     let p = prefix();
     let (again, send) = (p.to_string(), format!("send {p} itself to the session"));

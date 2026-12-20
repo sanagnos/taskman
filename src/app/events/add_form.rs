@@ -868,7 +868,7 @@ fn a_normal_agent_is_added_beside_sandboxed_tickets() {
     assert_eq!(field(&app, "Sandbox"), "On");
     app.on_key(key(KeyCode::Enter));
     let why = add_error(&app).unwrap_or_default();
-    assert!(why.contains("Codex sessions don't run sandboxed; or add it with"), "{why}");
+    assert!(why.contains("Codex sessions don't run sandboxed. To add it normally"), "{why}");
     assert!(!app.tickets.iter().any(|tv| tv.t.key == "ENG-99"));
 }
 

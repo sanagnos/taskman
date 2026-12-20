@@ -402,7 +402,10 @@ impl App {
                 let mut record = match retry {
                     Some(r) => {
                         leftovers(&r, &writable.look())?;
-                        Record { token: fresh_token()?, identity: None, start: None, ..r }
+                        // The user may have moved the branch since the last try.
+                        let adopted = r.adopted
+                            && worktree::still_ours(&repo, &r.branch, set_ref.as_deref(), true);
+                        Record { token: fresh_token()?, identity: None, start: None, adopted, ..r }
                     }
                     None => Record {
                         adopted: worktree::still_ours(&repo, &branch, set_ref.as_deref(), adopt),
@@ -1140,7 +1143,13 @@ impl App {
             }
         }
         // Said once it's closed off, or couldn't be (`recovered`).
-        self.imports(id).kept_said = Some(format!("{key}'s clone is kept at {path}: {brought}"));
+        let mut said = format!("{key}'s clone is kept at {path}: {brought}");
+        let repo = &self.clones[r].owner.repo;
+        let waits = |tv: &TicketView| tv.t.is(repo, &key) && tv.t.held() && !tv.t.sandboxed;
+        if self.tickets.iter().any(waits) {
+            said.push_str(&format!("; {key} {}", super::switch::WAITS));
+        }
+        self.imports(id).kept_said = Some(said);
         self.recover_step(r, Step::Seal(At::Path));
     }
 

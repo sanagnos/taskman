@@ -76,7 +76,7 @@ pub(super) fn free_folder(base: PathBuf, taken: &[PathBuf]) -> PathBuf {
 }
 
 /// What's said of a ticket that a normal restart leaves waiting (`Ticket::held`).
-const WAITS: &str = "it waits for Enter, so you can look at its branch first";
+pub(super) const WAITS: &str = "waits for Enter, so you can look at its branch first";
 
 /// `, stacked on ENG-60` for a folder still to make on another ticket's branch.
 fn stacked(pending: Option<&PendingWorktree>) -> String {
@@ -471,7 +471,7 @@ impl App {
             let t = &mut self.tickets[i].t;
             t.sandboxed = false;
             t.review |= review;
-            let held = if review { format!("; {WAITS}") } else { String::new() };
+            let held = if review { format!("; it {WAITS}") } else { String::new() };
             let said = format!("restarts normally, where it is{held}");
             return self.switched(i, before, None, &said);
         }
@@ -537,7 +537,7 @@ impl App {
             None => said,
         };
         let said = match held && ready.is_none() {
-            true => format!("{said}; {WAITS}"),
+            true => format!("{said}; it {WAITS}"),
             false => said,
         };
         self.moved(i, before, Some(clones), &said);

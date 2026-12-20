@@ -739,6 +739,12 @@ fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
     let said = toast(&app).unwrap_or_default();
     assert!(said.starts_with("Kept 1 link in ") && !said.contains("made"), "{said}");
     assert_eq!(app.projects[0].sandbox_links, [("skills".to_string(), "../.ssh".to_string())]);
+    // One the user has removed since is kept no more: made again, by a session say, it's asked
+    // about.
+    std::fs::remove_file(cfg.join("skills")).unwrap();
+    turn(&mut app, "Off");
+    turn(&mut app, "On");
+    assert!(saved().projects[0].sandbox_links.is_empty(), "a link that's gone is still kept");
 }
 
 /// An offer whose list doesn't fit the screen scrolls with the arrow and paging keys, which

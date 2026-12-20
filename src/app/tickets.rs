@@ -219,9 +219,11 @@ impl App {
         }
         if let Some(why) = self.sandbox_refused(p, cli, sandboxed) {
             return Err(match focus {
-                true => format!("{why}; or add it with Sandbox off"),
+                true => format!("{why}. To add it normally, turn Sandbox off"),
                 // `taskman add` goes by the project's default and has no option for it.
-                false => format!("{why}; or ask the user to add it with Sandbox off"),
+                false => {
+                    format!("{why}. To add it normally, the user turns Sandbox off in the Add form")
+                }
             });
         }
         let found = if sandboxed { None } else { github::find_worktree(&repo, &key) };
@@ -497,14 +499,14 @@ impl App {
     }
 
     /// The user's yes to ticket `i`'s hold, its pane having said what it's for: its worktree is
-    /// made, or its session starts. The branches it named hold no other ticket from now on, but
-    /// for one a clone still works on, which can get more commits.
+    /// made, or its session starts. The branches it named hold no ticket from now on, but for one a
+    /// clone still works on, which can get more commits; a ticket held already still asks.
     pub(super) fn looked(&mut self, i: usize) {
         let Some(tv) = self.tickets.get_mut(i) else { return };
         tv.review_shown.set(false);
         tv.t.review = false;
         if let Some(pending) = &mut tv.t.pending_worktree {
-            pending.review = false;
+            (pending.review, pending.looked) = (false, true);
         }
         let (t, clones) = (&self.tickets[i].t, &self.clones);
         self.worked.retain(|w| {

@@ -309,7 +309,6 @@ fn agents_board() {
     assert_snapshot!(draw(&mut app, 160, 40));
 }
 
-/// A dismissed review reads as one on the agents' board, as in the PR panel, not as a comment.
 /// The board marks a sandboxed ticket as one the agent can't message, as it does a Codex one.
 #[test]
 fn a_sandboxed_ticket_on_the_board() {
@@ -320,6 +319,34 @@ fn a_sandboxed_ticket_on_the_board() {
     app.tickets[i].t.sandboxed = true;
     let screen = draw(&mut app, 160, 40);
     assert!(screen.contains("sandboxed · can't message"), "{screen}");
+    // With no tickets yet, it promises messages only where a new one would get them.
+    app.tickets.retain(|tv| tv.t.agent.is_some());
+    app.select(app.tickets.iter().position(|tv| tv.t.key == "acme-lead").unwrap());
+    let screen = draw(&mut app, 160, 40);
+    assert!(screen.contains("No tickets in this project yet."), "{screen}");
+    assert!(screen.contains("this agent can"), "{screen}");
+    app.projects[0].sandboxed = true;
+    assert!(!draw(&mut app, 160, 40).contains("this agent can"));
+}
+
+/// Where `prefix S` can do nothing, neither the menu nor Help lists it.
+#[test]
+fn the_sandbox_key_is_listed_only_where_it_works() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = acme_app();
+    app.mode = Mode::Help(Default::default());
+    for sandbox in [true, false] {
+        let mut t = Terminal::new(TestBackend::new(120, 90)).unwrap();
+        let footer = ratatui::layout::Rect::new(0, 89, 120, 1);
+        t.draw(|f| super::pane::draw_prefix_menu(f, footer, false, sandbox)).unwrap();
+        let menu = t.backend().to_string();
+        assert!(menu.contains("restart"), "{menu}");
+        assert_eq!(menu.contains("sandbox / normal"), sandbox, "{menu}");
+        t.draw(|f| super::dialogs::draw_help(f, &mut app, sandbox)).unwrap();
+        let help = t.backend().to_string();
+        assert!(help.contains("restart the session"), "{help}");
+        assert_eq!(help.contains("restart sandboxed, or normally"), sandbox, "{help}");
+    }
 }
 
 /// A ticket whose worktree waits for the user's yes to what a sandboxed session committed on the
@@ -345,6 +372,7 @@ fn a_ticket_waits_for_a_look_at_a_sandboxes_commits() {
     assert_snapshot!("held_for_a_look", draw(&mut app, 80, 24));
 }
 
+/// A dismissed review reads as one on the agents' board, as in the PR panel, not as a comment.
 #[test]
 fn a_dismissed_review_on_the_board() {
     use crate::github::ReviewState;
