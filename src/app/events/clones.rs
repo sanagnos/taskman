@@ -1929,6 +1929,14 @@ fn kept(app: &mut App, id: &str) {
     panic!("not kept: {:?}", record(app, id));
 }
 
+/// Waits until ticket `i`'s stopped session's CLI is gone: its clone's close doesn't go on before
+/// (`advance_closes`), and a test that calls that once gets no message to wait for.
+fn gone(app: &mut App, i: usize) {
+    if let Some(reaper) = app.tickets[i].take_reaper() {
+        reaper.wait();
+    }
+}
+
 /// The mode of the folder at `path`.
 fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
@@ -2040,12 +2048,57 @@ fn a_worktree_hears_what_a_session_off_its_branch_left() {
     assert!(ask.says.iter().any(|s| s.contains("At its last fetch: it's on feature/x")));
     app.on_key(key(KeyCode::Enter));
     assert!(!app.tickets[i].t.sandboxed && app.tickets[i].fetch_note.is_none());
+    gone(&mut app, i);
     app.advance_closes();
     kept(&mut app, &r.id);
     let pending = app.tickets[i].t.pending_worktree.as_ref().expect("no worktree to make");
     let left = pending.left.clone().unwrap_or_default();
     assert!(left.contains("its clone is on feature/x"), "{left}");
     assert!(left.contains(&format!("kept at {}", r.path.display())), "{left}");
+}
+
+/// A branch the user moved while its ticket waited for their look is theirs from then on: the
+/// worktree is made on it as it is, and a clone made back on it doesn't take it over.
+#[test]
+fn a_branch_the_user_moved_between_switches_stays_theirs() {
+    if no_jail() {
+        return;
+    }
+    let (mut app, i, repo, r) = ready("moved");
+    lay_out(&mut app, 120, 40);
+    app.select(i);
+    app.tickets[i].status.state = AgentState::Idle;
+    prefix(&mut app, KeyCode::Char('S'));
+    app.on_key(key(KeyCode::Enter));
+    gone(&mut app, i);
+    app.advance_closes();
+    kept(&mut app, &r.id);
+    let b = &r.branch;
+    let set = r.reference("set");
+    assert_eq!(at(&repo, b), at(&repo, &set), "the branch wasn't taskman's to begin with");
+    sh(
+        &repo,
+        &format!("git update-ref refs/heads/{b} $(git commit-tree -p {b} -m mine {b}^{{tree}})"),
+    );
+    let mine = at(&repo, b);
+    assert_ne!(mine, at(&repo, &set));
+    draw(&mut app, 120, 40);
+    app.on_key(key(KeyCode::Enter));
+    app.resume_worktrees();
+    settle_until(&mut app, |app| !app.tickets[i].creating);
+    let t = &app.tickets[i].t;
+    assert!(t.created_worktree && t.branch.as_ref() == Some(b), "{:?}", toast(&app));
+    assert!(!t.branch_is_ours(), "taken for taskman's");
+    prefix(&mut app, KeyCode::Char('S'));
+    settle_until(&mut app, |app| matches!(&app.mode, Mode::ConfirmSwitch(a) if a.check.is_some()));
+    app.on_key(key(KeyCode::Enter));
+    settle_until(&mut app, |app| !app.tickets[i].switching);
+    app.resume_worktrees();
+    let again = made(&mut app, i);
+    assert!(again.id != r.id && again.branch == *b && !again.adopted, "{again:?}");
+    let set = again.reference("set");
+    assert!(!refs(&repo).contains(&set), "its imports would move the user's branch");
+    assert_eq!(at(&repo, b), mine);
 }
 
 /// Closing a ticket whose session renamed its branch away: there's nothing to fetch and no try
