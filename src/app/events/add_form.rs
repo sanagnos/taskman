@@ -689,6 +689,27 @@ fn a_sandboxed_projects_add_form_offers_a_clone_only() {
     assert!(wt.hint.contains("sandboxed"), "{}", wt.hint);
 }
 
+/// A ticket open as normal, added again with Sandbox On, stays normal, and the toast says so and
+/// how to restart it sandboxed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_ticket_open_as_normal_added_sandboxed_says_so() {
+    let mut app = acme_app();
+    for (sandbox, says) in [("On", true), ("Off", false)] {
+        open_ticket_form_on_ticket(&mut app, 0);
+        pick(&mut app, "Sandbox", sandbox);
+        let Mode::Form(f) = &mut app.mode else { panic!("no form open") };
+        f.set("Ticket", "52");
+        app.on_key(key(KeyCode::Enter));
+        let tv = app.tickets.iter().find(|tv| tv.t.key == "ENG-52").unwrap();
+        assert!(!tv.t.sandboxed);
+        let said = toast(&app).unwrap_or_default();
+        assert!(said.starts_with("ENG-52 is already open"), "{said}");
+        let how = said.contains("not sandboxed") && said.contains("ctrl+a S restarts it sandboxed");
+        assert_eq!(how, says, "{said}");
+    }
+}
+
 /// A ticket added sandboxed in a project whose default is off asks about the links in Claude
 /// Code's folder, as a start refuses at one that isn't kept; one added normal doesn't.
 #[cfg(target_os = "linux")]
@@ -847,7 +868,7 @@ fn a_normal_agent_is_added_beside_sandboxed_tickets() {
     assert_eq!(field(&app, "Sandbox"), "On");
     app.on_key(key(KeyCode::Enter));
     let why = add_error(&app).unwrap_or_default();
-    assert!(why.contains("Codex sessions don't run sandboxed: choose Claude"), "{why}");
+    assert!(why.contains("Codex sessions don't run sandboxed; or add it with"), "{why}");
     assert!(!app.tickets.iter().any(|tv| tv.t.key == "ENG-99"));
 }
 

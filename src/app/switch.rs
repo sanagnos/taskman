@@ -23,6 +23,8 @@ pub struct SwitchAsk {
     pub worktree: bool,
     /// What happens, a line each.
     pub says: Vec<String>,
+    /// Scrolled, where the screen can't fit it all.
+    pub view: super::Scroll,
 }
 
 impl SwitchAsk {
@@ -89,7 +91,20 @@ fn stays(t: &store::Ticket) -> bool {
     t.agent.is_some() || (t.clone_id.is_none() && t.pending_worktree.is_none())
 }
 
+/// Whether `prefix S` can do anything: on Linux, or for a ticket sandboxed there, in a state
+/// carried to another system, which it restarts normally.
+fn key_works(linux: bool, mut tickets: impl Iterator<Item = bool>) -> bool {
+    linux || tickets.any(|sandboxed| sandboxed)
+}
+
 impl App {
+    /// Whether the menu and Help list `prefix S`. A unit test always draws it, so the snapshots
+    /// are the same on any system.
+    pub fn shows_sandbox_key(&self) -> bool {
+        let linux = cfg!(any(target_os = "linux", test));
+        key_works(linux, self.tickets.iter().map(|tv| tv.t.sandboxed))
+    }
+
     /// `prefix S` on the selected session: says why it can't switch, or asks, its worktree
     /// checked on a thread first when it's leaving one.
     pub(super) fn ask_switch(&mut self) {
@@ -122,7 +137,8 @@ impl App {
             );
         }
         let says = self.switch_says(i, sandboxed);
-        let ask = SwitchAsk { id, n, sandboxed, check: None, worktree, says };
+        let ask =
+            SwitchAsk { id, n, sandboxed, check: None, worktree, says, view: Default::default() };
         self.mode = Mode::ConfirmSwitch(Box::new(ask));
     }
 
@@ -132,6 +148,8 @@ impl App {
             && ask.n == n
         {
             ask.check = Some(check);
+            // What holds it is said first.
+            ask.view.top = 0;
         }
     }
 
@@ -172,12 +190,6 @@ impl App {
             return Err(format!("{name}: {AGENT_NOT_SANDBOXED}"));
         }
         let p = self.project_of(&tv.t).ok_or("its project is gone")?;
-        // `sandbox_refused` says how to add it instead, and it's there.
-        if !cfg!(target_os = "linux") {
-            return Err(format!(
-                "{name} can't run sandboxed: sandboxed sessions are Linux only for now"
-            ));
-        }
         if let Some(why) = self.sandbox_refused(p, tv.t.cli, true) {
             return Err(format!("{name} can't run sandboxed: {why}"));
         }
@@ -588,6 +600,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Listed on Linux, and elsewhere only with a ticket it can restart normally.
+    #[test]
+    fn the_key_is_listed_where_it_works() {
+        assert!(key_works(true, [].into_iter()));
+        assert!(!key_works(false, [false].into_iter()));
+        assert!(key_works(false, [false, true].into_iter()));
+    }
 
     /// The project's folder when it's free; the next numbered one when a kept clone or anything
     /// on disk has it.

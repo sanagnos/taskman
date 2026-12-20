@@ -740,6 +740,12 @@ impl App {
         };
         let sandboxed = Self::sandbox_chosen(form);
         match self.add_ticket_as(p, key.clone(), cli, create, base, true, sandboxed)? {
+            // Sandbox On in the form doesn't change a session that's there.
+            Added::Open(i) if sandboxed && !self.tickets[i].t.sandboxed => self.warn(format!(
+                "{key} is already open as a normal session, not sandboxed; switched to it. {} S \
+                 restarts it sandboxed",
+                keys::prefix()
+            )),
             Added::Open(_) => self.toast(format!("{key} is already open; switched to it")),
             Added::New(i) => {
                 self.ask_for(i);

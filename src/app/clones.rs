@@ -720,8 +720,17 @@ impl App {
     /// Whether a clone of ticket `t`'s, closed, is still on its last fetch: its work isn't on its
     /// branch yet.
     pub(crate) fn clone_closing(&self, t: &store::Ticket) -> bool {
+        self.closing_clones(t).next().is_some()
+    }
+
+    /// Why that fetch hasn't worked yet, once a try of it came to nothing.
+    pub(crate) fn clone_closing_why(&self, t: &store::Ticket) -> Option<&str> {
+        self.closing_clones(t).find_map(|r| self.close_why(&r.id))
+    }
+
+    fn closing_clones<'a>(&'a self, t: &'a store::Ticket) -> impl Iterator<Item = &'a Record> {
         (self.clones.iter())
-            .any(|r| r.stage == Stage::Closing && r.owner.repo == t.repo && r.owner.key == t.key)
+            .filter(|r| r.stage == Stage::Closing && r.owner.repo == t.repo && r.owner.key == t.key)
     }
 
     /// What closing ticket `t` does to its clone's record, in the same save as the close: a

@@ -375,7 +375,14 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                 let next = if app.sandboxed(&tv.t) { "new clone" } else { "worktree" };
                 (
                     format!("Fetching {name}'s work from its last clone…"),
-                    format!("Its {next} is made next"),
+                    match app.clone_closing_why(&tv.t) {
+                        Some(why) => format!(
+                            "The last try failed: {}. It's tried again, and the {next} is made \
+                             once it works",
+                            untrusted::line(why).trim_end_matches('.')
+                        ),
+                        None => format!("Its {next} is made next"),
+                    },
                 )
             } else {
                 (format!("Creating a worktree for {name}…"), "Once git is done".into())
@@ -389,7 +396,10 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                     dim(),
                 )),
             ];
-            f.render_widget(Paragraph::new(text).alignment(Alignment::Center), area);
+            f.render_widget(
+                Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+                area,
+            );
         }
         (None, None) if tv.gh_pending() => {
             let login = untrusted::line(tv.gh_pending_login().unwrap_or_default());
@@ -954,7 +964,7 @@ fn mode_keys<'a>(
 
 /// The everyday commands after the prefix, shown while it waits for its key: a row for each kind,
 /// by what the keys act on, in Help's order. Help lists every key; the footer names it and Esc.
-pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool) {
+pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool, sandbox: bool) {
     let again = format!("{} tab", prefix().short());
     // The quit dialog offers detach there.
     let quit = if in_service { "quit / detach" } else { "quit" };
@@ -1009,7 +1019,7 @@ pub(super) fn draw_prefix_menu(f: &mut Frame, footer: Rect, in_service: bool) {
         let title = format!(" {title:<title_w$}");
         let mut v = vec![Span::styled(title, Style::new().bold())];
         let mut used = indent;
-        for (k, what) in items {
+        for (k, what) in items.iter().filter(|(k, _)| sandbox || *k != "S") {
             let w = width(k) + 1 + width(what);
             if used > indent && used + GAP + w > room {
                 lines.push(Line::from(std::mem::take(&mut v)));

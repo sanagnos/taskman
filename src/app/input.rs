@@ -259,7 +259,6 @@ impl App {
             | Mode::ConfirmDeleteAccount(_)
             | Mode::ConfirmQuit
             | Mode::ConfirmRestart(_)
-            | Mode::ConfirmSwitch(_)
                 if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) =>
             {
                 return;
@@ -407,14 +406,15 @@ impl App {
                 }
                 return;
             }
-            // Enter while its worktree is checked says so, and the dialog stays.
-            Mode::ConfirmSwitch(ask)
-                if key.code == KeyCode::Enter && ask.check.is_none() && ask.worktree =>
-            {
-                self.toast("Still checking its worktree");
-                return;
-            }
-            Mode::ConfirmSwitch(_) => {
+            Mode::ConfirmSwitch(ask) => {
+                if ask.view.key(key.code) || !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                    return;
+                }
+                // Enter while its worktree is checked says so, and the dialog stays.
+                if key.code == KeyCode::Enter && ask.check.is_none() && ask.worktree {
+                    self.toast("Still checking its worktree");
+                    return;
+                }
                 let Mode::ConfirmSwitch(ask) = std::mem::replace(&mut self.mode, Mode::Normal)
                 else {
                     unreachable!()

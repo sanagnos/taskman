@@ -835,6 +835,7 @@ fn switch_dialog_held_by_an_untracked_file() {
                 .into(),
             "Its conversation starts fresh, in the new folder.".into(),
         ],
+        view: Default::default(),
     }));
     assert_snapshot!(draw(&mut app, 80, 24));
 }

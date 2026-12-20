@@ -218,7 +218,11 @@ impl App {
             ));
         }
         if let Some(why) = self.sandbox_refused(p, cli, sandboxed) {
-            return Err(why);
+            return Err(match focus {
+                true => format!("{why}; or add it with Sandbox off"),
+                // `taskman add` goes by the project's default and has no option for it.
+                false => format!("{why}; or ask the user to add it with Sandbox off"),
+            });
         }
         let found = if sandboxed { None } else { github::find_worktree(&repo, &key) };
         if let Some((path, _)) = &found
@@ -514,35 +518,29 @@ impl App {
         self.save();
     }
 
-    /// Why a session with `cli` can't be added to project `p` sandboxed, if it can't: Codex, a
-    /// folder that isn't a git repository, clones kept inside the checkout, or a system other than
-    /// Linux.
+    /// Why a session with `cli` can't run sandboxed in project `p`, if it can't: Codex, a folder
+    /// that isn't a git repository, clones kept inside the checkout, or a system other than Linux.
+    /// Said of a ticket being added and of one already there, so how to add it is the caller's.
     pub(super) fn sandbox_refused(&self, p: usize, cli: Cli, sandboxed: bool) -> Option<String> {
         if !sandboxed {
             return None;
         }
         if !cfg!(target_os = "linux") {
-            return Some(
-                "sandboxed sessions are Linux only for now: add it with Sandbox off".into(),
-            );
+            return Some("sandboxed sessions are Linux only for now".into());
         }
         if cli != Cli::Claude {
-            return Some(format!(
-                "{} sessions don't run sandboxed: choose Claude, or Sandbox off",
-                cli.label()
-            ));
+            return Some(format!("{} sessions don't run sandboxed", cli.label()));
         }
         if self.gh(&self.projects[p].repo) == github::Gh::NotGit {
             return Some(
-                "the project's folder isn't a git repository, so there's no clone to sandbox it \
-                 in: add it with Sandbox off"
+                "the project's folder isn't a git repository, so there's no clone to sandbox it in"
                     .into(),
             );
         }
         if self.projects[p].worktrees.inside {
             return Some(
                 "a sandboxed session's clone can't go inside the main checkout: set Folder to \
-                 beside it in Project settings, or add it with Sandbox off"
+                 beside it in Project settings"
                     .into(),
             );
         }

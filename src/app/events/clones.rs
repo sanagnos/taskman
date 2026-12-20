@@ -2101,6 +2101,14 @@ fn a_close_whose_branch_is_gone_and_cant_be_saved_says_nothing_was_fetched() {
     assert!(!why.contains("work was fetched"), "{why}");
     let forgotten = app.forgotten_clones(&app.clones[r].owner.repo.clone());
     assert!(forgotten.iter().any(|f| f.contains("last work wasn't fetched")), "{forgotten:?}");
+    // A worktree waiting for that fetch says why it hasn't come, for as long as it waits.
+    let t = &mut app.tickets[i].t;
+    (t.sandboxed, t.clone_id) = (false, None);
+    t.pending_worktree = Some(store::PendingWorktree::default());
+    app.tickets[i].creating = false;
+    app.select(i);
+    let screen = draw(&mut app, 160, 40);
+    assert!(screen.contains("The last try failed: its branch is gone from its clone"), "{screen}");
 }
 
 /// An import under way as the ticket closes publishes its own generation, fetched, and the close

@@ -269,7 +269,7 @@ fn draw_rest(f: &mut Frame, app: &mut App) {
     app.apply_selection(f.buffer_mut());
     draw_selecting(f, app);
     if app.prefix && matches!(app.mode, Mode::Normal) {
-        draw_prefix_menu(f, footer, app.in_service);
+        draw_prefix_menu(f, footer, app.in_service, app.shows_sandbox_key());
     }
     dialogs::draw_dialog(f, app);
 }

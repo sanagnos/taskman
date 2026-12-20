@@ -221,24 +221,7 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 &format!("{lost} The conversation resumes."),
             );
         }
-        Mode::ConfirmSwitch(ask) => {
-            let Some(tv) = app.tickets.iter().find(|tv| tv.t.is(&ask.id.0, &ask.id.1)) else {
-                return;
-            };
-            let how = if ask.sandboxed { "sandboxed" } else { "normally" };
-            let mut body: Vec<Line> =
-                ask.says.iter().map(|l| Line::from(Span::styled(l.clone(), dim()))).collect();
-            let keys = match ask.held() {
-                Some(why) => {
-                    body.push(Line::from(""));
-                    let style = if ask.check.is_none() { dim() } else { Style::new().fg(yellow()) };
-                    body.push(Line::from(Span::styled(why, style)));
-                    if ask.check.is_none() { YES_NO } else { OK_ONLY }
-                }
-                None => YES_NO,
-            };
-            draw_confirm_lines(f, &format!("Restart {} {how}?", tv.t.display()), body, keys);
-        }
+        Mode::ConfirmSwitch(_) => draw_switch_ask(f, app),
         Mode::ConfirmAgent(ask) if !ask.req.new_tickets().is_empty() => draw_new_ask(f, app),
         Mode::ConfirmAgent(_) => draw_agent_ask(f, app),
         #[cfg(target_os = "linux")]
@@ -917,6 +900,33 @@ const FROM_SHOWN: usize = 40;
 const AGENT_ASK_NOTE: &str = "Sessions run taskman add without asking you, and text they read, such as an issue or \
      a PR comment, can tell them to. Approve it only if you expect it.";
 
+/// `prefix S`'s dialog: why it's held, first, so it shows however short the screen is, then what
+/// the restart does.
+fn draw_switch_ask(f: &mut Frame, app: &mut App) {
+    let Mode::ConfirmSwitch(ask) = &mut app.mode else { return };
+    let Some(tv) = app.tickets.iter().find(|tv| tv.t.is(&ask.id.0, &ask.id.1)) else { return };
+    let how = if ask.sandboxed { "sandboxed" } else { "normally" };
+    let question = format!("Restart {} {how}?", tv.t.display());
+    let (held, checking) = (ask.held(), ask.worktree && ask.check.is_none());
+    let keys = if held.is_some() && !checking { OK_ONLY } else { YES_NO };
+    let inner = usize::from(ask_width(f, keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
+    let rows = |text: &str, style: Style| -> Vec<Line<'static>> {
+        wrap_words(text, inner).into_iter().map(|l| Line::from(Span::styled(l, style))).collect()
+    };
+    let mut body = Vec::new();
+    let mut note = "";
+    match &held {
+        Some(why) if checking => note = why,
+        Some(why) => {
+            body.extend(rows(why, Style::new().fg(yellow())));
+            body.push(Line::default());
+        }
+        None => {}
+    }
+    body.extend(ask.says.iter().flat_map(|l| rows(l, dim())));
+    draw_ask(f, &question, body, note, keys, &mut ask.view);
+}
+
 /// The dialog for an agent `taskman add` asked for: who asks, the agent, and its role in full
 /// (up to `ROLE_SHOWN`), since the role goes into the agent's system prompt.
 fn draw_agent_ask(f: &mut Frame, app: &mut App) {
@@ -1018,6 +1028,8 @@ fn draw_ask(
         wrap_words(question, inner).into_iter().map(|l| Line::from(l.bold())).collect();
     let mut note: Vec<Line> =
         wrap_words(note, inner).into_iter().map(|l| Line::from(Span::styled(l, dim()))).collect();
+    // Nothing to note takes no row.
+    note.retain(|l| util::line_width(l) > 0);
     // Rows inside the border and padding, with a row of the screen left above and below.
     let room = usize::from(f.area().height.saturating_sub(2 + 2 + DIALOG_PAD_H));
     // The question, the note and the keys, each with a blank row after the one before.
@@ -2007,7 +2019,7 @@ const HELP_W: usize = 78;
 fn draw_help(f: &mut Frame, app: &mut App) {
     // The quit dialog offers detach in the background service.
     let quit = if app.in_service { "quit, or detach (taskman keeps running)" } else { "quit" };
-    let tiled = app.tiled();
+    let (tiled, sandbox) = (app.tiled(), app.shows_sandbox_key());
     let Mode::Help(view) = &mut app.mode else { return };
     let p = prefix();
     let (again, send) = (p.to_string(), format!("send {p} itself to the session"));
@@ -2094,7 +2106,8 @@ fn draw_help(f: &mut Frame, app: &mut App) {
             ],
         ),
     ];
-    let keys = || groups.iter().flat_map(|(_, keys)| keys.iter());
+    let shown = |(k, _): &&(&str, &str)| sandbox || *k != "S";
+    let keys = || groups.iter().flat_map(|(_, keys)| keys.iter()).filter(shown);
     // The legend, drawn with the sidebar's own badges.
     let legend = [
         (badge(AgentState::Needs, false, false), "asking you something"),
@@ -2138,7 +2151,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
     let stacked = inner < indent + key_w + 20;
     for (title, keys) in groups {
         text.push(Line::from(title.bold()));
-        for (k, what) in keys {
+        for (k, what) in keys.iter().filter(shown) {
             let key = format!("{p} {k}");
             if stacked {
                 text.push(Line::from(Span::styled(format!("{:indent$}{key}", ""), key_style)));

@@ -43,6 +43,68 @@ fn a_session_that_cant_switch_says_why() {
     refused(&mut app, "ENG-70", why);
 }
 
+/// A ticket that's there is told why it can't run sandboxed, not how to add one; a ticket being
+/// added is, with words for who adds it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_to_sandbox_fits_who_asked() {
+    let mut app = acme_app();
+    lay_out(&mut app, 120, 40);
+    let i = index(&app, "ENG-61");
+    app.tickets[i].t.cli = store::Cli::Codex;
+    press_switch(&mut app, "ENG-61");
+    let said = toast(&app).unwrap_or_default();
+    assert!(
+        said.ends_with("ENG-61 can't run sandboxed: Codex sessions don't run sandboxed"),
+        "{said}"
+    );
+    let add = |app: &mut App, focus| {
+        let (key, cli) = ("ENG-99".to_string(), store::Cli::Codex);
+        app.add_ticket_as(0, key, cli, true, None, focus, true).err().unwrap_or_default()
+    };
+    let (form, command) = (add(&mut app, true), add(&mut app, false));
+    assert!(form.ends_with("don't run sandboxed; or add it with Sandbox off"), "{form}");
+    assert!(command.contains("ask the user to add it with Sandbox off"), "{command}");
+}
+
+/// What holds the restart shows first, with the keys, on a screen too short for all the dialog
+/// says; the rest scrolls, which answers nothing.
+#[test]
+fn a_held_switch_shows_why_on_a_short_screen() {
+    let mut app = acme_app();
+    let check = crate::worktree::RemoveCheck {
+        path: "/src/acme-ENG-70".into(),
+        problems: vec!["1 untracked file".into()],
+        branch: None,
+        kept_branch: None,
+        head: "0123456".into(),
+        ignored: (0..4).map(|n| format!("build/a-folder-with-a-long-name-{n}/")).collect(),
+        unpushed: false,
+        on: Some("eng-70-work".into()),
+        keeps_branch: Some("eng-70-work".into()),
+    };
+    let says = (0..8).map(|n| format!("Line {n}: {}", "what it does ".repeat(12))).collect();
+    app.mode = Mode::ConfirmSwitch(Box::new(crate::app::switch::SwitchAsk {
+        id: ("/src/acme".into(), "ENG-70".into()),
+        n: 1,
+        sandboxed: true,
+        check: Some(Ok(check)),
+        worktree: true,
+        says,
+        view: Default::default(),
+    }));
+    let screen = draw(&mut app, 80, 24);
+    assert!(screen.contains("Its worktree has 1 untracked file"), "{screen}");
+    assert!(screen.contains("Then try again"), "{screen}");
+    assert!(screen.contains("Esc close") && screen.contains("more lines"), "{screen}");
+    app.on_key(key(KeyCode::End));
+    assert!(matches!(app.mode, Mode::ConfirmSwitch(_)), "a key that scrolls answered it");
+    let screen = draw(&mut app, 80, 24);
+    assert!(screen.contains("Line 7") && screen.contains("Esc close"), "{screen}");
+    app.on_key(key(KeyCode::Esc));
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
 /// Each session's choice and its folder, as `prefix S` would change them.
 fn chosen(app: &App) -> Vec<String> {
     let t = app.tickets.iter().map(|tv| &tv.t);
@@ -317,6 +379,7 @@ fn a_switch_dialog_takes_only_its_own_check() {
         check: None,
         worktree: true,
         says: Vec::new(),
+        view: Default::default(),
     }));
     app.switch_checked(1, Err("an earlier check".into()));
     let Mode::ConfirmSwitch(ask) = &app.mode else { unreachable!() };
