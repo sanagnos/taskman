@@ -95,6 +95,7 @@ fn logged_in(name: &str, url: &str) -> common::Scratch {
         "access_token": "secret_a",
         "refresh_token": "secret_r",
         "expires_at": now.as_secs() + 3600,
+        "service": url,
     });
     let file = remote.join("remote");
     std::fs::write(&file, tokens.to_string()).unwrap();

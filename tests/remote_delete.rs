@@ -103,7 +103,7 @@ fn prints_the_link_waits_for_the_confirm_and_forgets_the_box() {
     std::fs::write(remote.join("login.json"), note.to_string()).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
     let tokens = serde_json::json!({"access_token": "secret_a", "refresh_token": "secret_r",
-        "expires_at": now.as_secs() + 3600});
+        "expires_at": now.as_secs() + 3600, "service": url});
     write_private(&remote.join("remote"), &tokens.to_string());
     let of_the_box = ["id_ed25519-cert.pub", "known_hosts", "ssh_config"];
     for f in of_the_box.iter().chain(&["id_ed25519"]) {

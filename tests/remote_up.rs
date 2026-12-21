@@ -83,7 +83,7 @@ fn logged_in(name: &str, url: &str) -> common::Scratch {
     std::fs::set_permissions(&remote, std::fs::Permissions::from_mode(0o700)).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
     let tokens = serde_json::json!({"access_token": "secret_a", "refresh_token": "secret_r",
-        "expires_at": now.as_secs() + 3600});
+        "expires_at": now.as_secs() + 3600, "service": url});
     let note = serde_json::json!({"tokens": "file", "service": url});
     for (file, text) in [("login.json", note), ("remote", tokens)] {
         std::fs::write(remote.join(file), text.to_string()).unwrap();
