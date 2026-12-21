@@ -319,7 +319,16 @@ pub fn hides(s: &str) -> bool {
 /// give the same one look the same.
 pub fn seen(s: &str) -> String {
     let shows = |g: &&str| crate::util::width(g) > 0;
-    s.graphemes(true).filter(shows).flat_map(str::chars).filter(|&c| !unseen(c)).collect()
+    let mut s = s.to_string();
+    loop {
+        let left: String =
+            s.graphemes(true).filter(shows).flat_map(str::chars).filter(|&c| !unseen(c)).collect();
+        if left == s {
+            return s;
+        }
+        // What's left may have had its column from what went: a jamo vowel from its filler.
+        s = left;
+    }
 }
 
 /// Whether `s`, a file's name, shows on a line as it is: nothing in it is dropped (`clean`) or
@@ -765,6 +774,12 @@ mod tests {
             (seen("web\u{11a8}\u{200e}").as_str(), seen("café 한").as_str()),
             ("web", "café 한")
         );
+        // A filler gives the vowel after it a column, and takes it along as it goes: `path`
+        // would escape the vowel left alone.
+        assert_eq!(seen("web\u{115f}\u{1161}"), "web");
+        assert!(hides("web\u{115f}\u{1161}") && hides("web\u{1161}"));
+        let filled = std::path::Path::new("/src/web\u{115f}\u{1161}");
+        assert_eq!(full_path(filled), "/src/web\\u{115f}\u{1161}");
     }
 
     #[test]
