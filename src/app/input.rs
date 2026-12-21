@@ -2,7 +2,6 @@
 //! form or list (`Mode`), or while text is selected. The prefix commands, the links list
 //! (`prefix l`) and opening the session's history (`prefix v`).
 
-use super::forms::paste_into;
 use super::sync::Msg;
 use super::ticket::merged_head;
 use super::tickets::{Closed, left_open};
@@ -895,8 +894,8 @@ impl App {
             Mode::Form(form) if matches!(form.kind, FormKind::Ticket) => {
                 self.paste_into_add_form(text);
             }
-            Mode::Form(form) => paste_into(form, text),
-            Mode::Settings(s) if s.editing => paste_into(&mut s.form, text),
+            Mode::Form(_) => self.paste_into_form(text),
+            Mode::Settings(s) if s.editing => self.paste_into_form(text),
             // No session is shown on the tiles to take it.
             Mode::Normal if hidden => {}
             // Pasted at the tiles, before the session opened.

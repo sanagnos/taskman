@@ -1,0 +1,24 @@
+---
+source: src/ui/screens.rs
+expression: last
+---
+" taskman    │                                               "
+" ╭ Settings ──────────────────────────────────────────────╮ "
+" │ GENERAL                  │ New project                 │ "
+" │  General                 │ ↑ 8 more                    │ "
+" │                          │   projects this account can │ "
+" │ PROJECTS                 │   see, or type to narrow    │ "
+" │▸ + new project           │   MOB   Mobile apps         │ "
+" │                          │   OPS   Operations          │ "
+" │ ACCOUNTS                 │   QA    Quality             │ "
+" │  + new account           │   SEC   Security            │ "
+" │                          │   WEB   Website             │ "
+" │ HELP                     │   ↑ 2 more; type to narrow  │ "
+" │  Help & feedback         │                             │ "
+" │                          │                             │ "
+" │                          │                             │ "
+" │                          │ ↑/↓ choose   Enter save     │ "
+" │                          │ Tab next field              │ "
+" │                          │ Esc back to list            │ "
+" ╰────────────────────────────────────────────────────────╯ "
+" ^a menu · ^a ^a next waiting · ^a ? help                   "

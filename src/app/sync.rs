@@ -147,6 +147,9 @@ pub(super) enum Msg {
     /// What a project form's account can see to pick the ticket prefix from: the listing's id
     /// (`Choices`), and the list.
     Choices(u64, Result<Vec<crate::tracker::Choice>, String>),
+    /// The folders in one, for the new project form's Path (`App::list_folders`): which was read,
+    /// what's in it so far, and whether that's all, as the read is over.
+    Folders(PathBuf, Result<super::folders::Listing, String>, bool),
     /// The accounts gh is logged into on a host, for a project's GitHub account picker.
     GhAccounts(String, Result<Vec<crate::gh_auth::Account>, String>),
     /// The token of a project's own GitHub account, for one start of a session: the read's id
@@ -526,6 +529,7 @@ impl App {
                 }
                 Msg::OpenIssues(listing, res) => self.open_issues_listed(listing, res),
                 Msg::Choices(id, got) => self.choices_listed(id, got),
+                Msg::Folders(dir, got, over) => self.folders_read(&dir, got, over),
                 Msg::GhAccounts(host, got) => self.gh_accounts_listed(&host, got),
                 Msg::GhToken(id, got) => self.gh_token_read(id, got),
                 Msg::CloseChecked(id, ticket, check) => self.close_checked(id, &ticket, check),

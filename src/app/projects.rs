@@ -6,6 +6,7 @@
 
 use super::accounts::{account_defaults, not_saved, offers_file, stored_error, takes_pasted};
 use super::add_form::{NO_WORKTREE, example_key};
+use super::folders;
 use super::forms::{Check, List};
 use super::sync::Msg;
 use super::{App, Field, Form, FormKind, Mode, Remote, SettingsItem};
@@ -275,23 +276,10 @@ fn choice_rows(form: &mut Form, signs_in: bool) {
                 found.len().min(CHOICES_SHOWN) + usize::from(found.len() > CHOICES_SHOWN);
             if focused && !found.is_empty() {
                 let key_w = found.iter().map(|c| util::width(&c.key)).max().unwrap_or(0);
-                list.picks = found.len();
-                list.at = list.at.filter(|&a| a < found.len());
-                list.scroll(CHOICES_SHOWN);
-                let window = &found[list.top..(list.top + CHOICES_SHOWN).min(found.len())];
-                list.lines = window
-                    .iter()
-                    .map(|c| format!("{}  {}", util::pad(&c.key, key_w), untrusted::line(&c.name)))
-                    .collect();
-                let below = found.len() - list.top - window.len();
-                let more: Vec<String> = [("↑", list.top), ("↓", below)]
-                    .iter()
-                    .filter(|(_, n)| *n > 0)
-                    .map(|(arrow, n)| format!("{arrow} {n} more"))
-                    .collect();
-                if !more.is_empty() {
-                    list.lines.push(format!("{}; type to narrow", more.join(" · ")));
-                }
+                list.window(found.len(), CHOICES_SHOWN, |i| {
+                    let c = found[i];
+                    format!("{}  {}", util::pad(&c.key, key_w), untrusted::line(&c.name))
+                });
             }
             // The same focused or not, so a long name doesn't wrap onto another row as the focus
             // comes; the keys say ↑/↓ picks another.
@@ -566,8 +554,7 @@ impl App {
             .filter(|r| !self.projects.iter().any(|p| &p.repo == r))
             .map(|p| store::tilde(&p))
             .unwrap_or_default();
-        let mut fields =
-            vec![Field::text("Path", repo, "the folder you work in: a repository, or any folder")];
+        let mut fields = vec![folders::field(repo)];
         fields.extend(tracker_fields(self));
         let mut form = Form::new(FormKind::Project, "New project", fields);
         self.refresh_accounts(&mut form, None);
@@ -740,10 +727,11 @@ impl App {
         self.list_choices(form);
         let signs_in = self.sign_in(form).is_some();
         choice_rows(form, signs_in);
+        self.list_folders(form);
     }
 
     /// The active project form, once keys go to it: lists what its account can see, if it can
-    /// sign in already (a saved account's).
+    /// sign in already (a saved account's), and a new project's folders to pick from.
     pub(super) fn project_form_opened(&mut self) {
         let form = match &mut self.mode {
             Mode::Settings(s) => &mut s.form,
@@ -757,6 +745,7 @@ impl App {
         self.list_choices(&mut f);
         let signs_in = self.sign_in(&f).is_some();
         choice_rows(&mut f, signs_in);
+        self.list_folders(&mut f);
         match &mut self.mode {
             Mode::Settings(s) => s.form = f,
             Mode::Form(x) => *x = f,
@@ -820,10 +809,9 @@ impl App {
     fn list_choices(&mut self, form: &mut Form) {
         let wanted = self.sign_in(form);
         if form.choices.as_ref().is_some_and(|c| Some(&c.asked) != wanted.as_ref()) {
-            form.choices = None;
-            if let Some(f) =
-                form.fields.iter_mut().find(|f| f.list.picks > 0 && f.presets.is_empty())
-            {
+            let dropped = form.choices.take();
+            let label = dropped.map(|c| c.asked.provider.prefix_field());
+            if let Some(f) = form.fields.iter_mut().find(|f| Some(f.label) == label) {
                 f.list = List::default();
             }
         }
