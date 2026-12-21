@@ -10,7 +10,8 @@
 use super::sync::Msg;
 use super::{App, Id, Mode};
 use crate::events_log::{self, Entry, Message};
-use crate::{markdown, store, untrusted};
+use crate::store::{self, Cli};
+use crate::{markdown, untrusted};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -141,10 +142,10 @@ fn stamp(path: &PathBuf) -> Option<SystemTime> {
 }
 
 /// `entries`, each with the line the overlay shows for it, cleaned for the screen: worked out here,
-/// in the thread that reads them, rather than with every frame. Message rows only for a CLI whose
-/// sessions message each other, so text that merely looks like one can't show on another's list.
-fn with_headlines(mut entries: Vec<Entry>, messages: bool) -> Vec<Entry> {
-    entries.retain(|e| messages || matches!(e, Entry::Turn(_)));
+/// in the thread that reads them, rather than with every frame. Only the messages a session in
+/// `cli` can have had (`Message::is_for`).
+fn with_headlines(mut entries: Vec<Entry>, cli: Cli) -> Vec<Entry> {
+    entries.retain(|e| !matches!(e, Entry::Message(m) if !m.is_for(cli)));
     for e in &mut entries {
         match e {
             Entry::Turn(t) => {
@@ -177,10 +178,10 @@ impl App {
     fn read_turns(&self, id: Id, path: PathBuf) {
         let failed_id = id.clone();
         let session = self.tickets.iter().find(|tv| tv.t.is(&id.0, &id.1));
-        let messages = session.is_none_or(|tv| tv.t.cli.messages_agents());
+        let cli = session.map_or(Cli::Claude, |tv| tv.t.cli);
         self.reporter().spawn(
             format!("reading {}", path.display()),
-            move || Msg::Turns(id, with_headlines(events_log::read_entries(&path), messages)),
+            move || Msg::Turns(id, with_headlines(events_log::read_entries(&path), cli)),
             move |_| Msg::Turns(failed_id, Vec::new()),
         );
     }
@@ -194,7 +195,7 @@ impl App {
         let mut changed = Vec::new();
         for i in self.members(p) {
             let tv = &mut self.tickets[i];
-            if tv.t.agent.is_some() || !tv.t.cli.messages_agents() {
+            if tv.t.agent.is_some() {
                 continue;
             }
             let id = (tv.t.repo.clone(), tv.t.key.clone());
@@ -202,7 +203,7 @@ impl App {
             let now = stamp(&path);
             if now != tv.log_stamp {
                 tv.log_stamp = now;
-                changed.push((id, now, path));
+                changed.push((id, now, path, tv.t.cli));
             }
         }
         if changed.is_empty() {
@@ -214,7 +215,7 @@ impl App {
                 Msg::LatestMessages(
                     changed
                         .into_iter()
-                        .map(|(id, at, path)| (id, at, events_log::latest_message(&path)))
+                        .map(|(id, at, path, cli)| (id, at, events_log::latest_message(&path, cli)))
                         .collect(),
                 )
             },

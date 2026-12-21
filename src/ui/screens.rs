@@ -268,7 +268,7 @@ fn ticket_title_form_saying_why_the_tracker_gave_none() {
 }
 
 /// The board with what each ticket's own log last saw go by, while it's recent: one it got, one it
-/// sent, and one from long ago that no longer shows. A Codex ticket has none.
+/// sent, one `taskman send` carried, and one from long ago that no longer shows.
 #[test]
 fn agents_board_with_messages() {
     use crate::app::test_support::settle_until;
@@ -308,15 +308,17 @@ fn agents_board_with_messages() {
             ..Message::default()
         },
     );
+    write("ENG-61", Message::carried(Direction::In, Some("lead"), "Rebase, please.", now - 90));
     select(&mut app, "acme-lead");
     draw(&mut app, 160, 40);
     app.poll_board();
     settle_until(&mut app, |a| {
-        a.tickets.iter().filter(|tv| tv.latest_message.is_some()).count() == 3
+        a.tickets.iter().filter(|tv| tv.latest_message.is_some()).count() == 4
     });
     let screen = draw(&mut app, 160, 40);
     assert!(screen.contains("← lead · 2m: Fix the lint failure"), "{screen}");
     assert!(screen.contains("→ lead · 5m: Is the API stable?"), "{screen}");
+    assert!(screen.contains("← lead · 1m: Rebase, please."), "{screen}");
     assert!(!screen.contains("An old question"), "{screen}");
     assert_snapshot!(screen);
 }
@@ -2604,12 +2606,12 @@ fn turns_and_messages_of_a_session() {
     assert_snapshot!(screen);
 }
 
-/// A Codex session's list says nothing of messages, and shows what its hooks can: turns, and git's
-/// word on origin.
+/// A Codex session's list: what its hooks can see, which is turns and git's word on origin, and the
+/// messages `taskman send` carried.
 #[test]
 fn turns_of_a_codex_session() {
     use crate::app::test_support::{ctrl, key, settle_until};
-    use crate::events_log::{self, Turn};
+    use crate::events_log::{self, Direction, Message, Turn};
     use crossterm::event::KeyCode;
     let mut app = acme_app();
     select(&mut app, "ENG-61");
@@ -2626,8 +2628,13 @@ fn turns_of_a_codex_session() {
     events_log::append(&log, &Turn::new("Read the export code.", vec![], vec![], now - 1800))
         .unwrap();
     events_log::append(&log, &reached).unwrap();
-    // Text that merely looks like a message, as a prompt quoting the wrapper could leave: a Codex
-    // session has no messages to show, whatever its log holds.
+    let carry = |dir, peer, text, ago| {
+        events_log::append_message(&log, &Message::carried(dir, peer, text, now - ago)).unwrap();
+    };
+    carry(Direction::In, Some("one"), "Is the API stable?\nIt broke once.", 270);
+    carry(Direction::Out, Some("one"), "Yes, since Monday.\x1b]52;c;ZXZpbA==\x07", 210);
+    carry(Direction::In, None, "Rebase, please.", 150);
+    // Text that merely looks like a message, as a prompt quoting the wrapper could leave.
     let looks_like = events_log::Message {
         dir: events_log::Direction::In,
         peer: Some("lead".into()),
@@ -2640,7 +2647,9 @@ fn turns_of_a_codex_session() {
     app.on_key(key(KeyCode::Char('d')));
     settle_until(&mut app, |a| matches!(&a.mode, Mode::Turns(t) if t.turns.is_some()));
     let screen = draw(&mut app, 100, 30);
-    assert!(screen.contains("on origin") && !screen.contains("messages"), "{screen}");
+    assert!(screen.contains("on origin") && screen.contains("← a command"), "{screen}");
+    assert!(screen.contains("← one") && screen.contains("→ one"), "{screen}");
+    assert!(!screen.contains('\x1b') && !screen.contains("It broke"), "{screen}");
     assert!(!screen.contains("← lead") && !screen.contains("Fix the lint"), "{screen}");
     assert_snapshot!(screen);
 }

@@ -17,8 +17,9 @@ use super::poll::AgentState;
 use super::sync::Msg;
 use super::{App, Id};
 use crate::add::{self, Item, Line, Request};
+use crate::events_log::{self, Direction, Message as Logged};
 use crate::message::{self, Message, State};
-use crate::store::{Cli, Ticket};
+use crate::store::{self, Cli, Ticket};
 use crate::{send, untrusted, util};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -366,8 +367,16 @@ impl App {
             ));
         }
         let last = self.messages.posts.iter().map(|p| p.m.id).max().unwrap_or(0);
-        let m = message::store(&req.repo, to, from.as_deref(), None, text, util::now(), last)
+        let by = from.as_deref().map(|key| (key, self.shown_name(&req.repo, key)));
+        let by = by.as_ref().map(|(key, name)| (*key, name.as_str()));
+        let m = message::store(&req.repo, to, by, None, text, util::now(), last)
             .map_err(|e| format!("the message couldn't be stored: {e}"))?;
+        // Its reader's log gets its own line, once it's read (`mcp`).
+        if let Some(from) = from {
+            let log = events_log::log_path(&store::status_file(&req.repo, from));
+            let sent = Logged::carried(Direction::Out, Some(&shown), text, m.sent);
+            let _ = events_log::append_message(&log, &sent);
+        }
         let id = m.id;
         self.messages.sent.push((req.repo.clone(), from.clone(), to.clone(), now));
         self.messages.posts.push(Post::new(req.repo.clone(), m));

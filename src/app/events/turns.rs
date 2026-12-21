@@ -336,11 +336,11 @@ fn the_board_reads_each_tickets_latest_message_while_it_shows() {
     let sent = Message { peer: Some("lead".into()), text: "Done.".into(), ..Message::default() };
     message("ENG-52", &sent);
     assert_eq!(on_board(&mut app, "ENG-52").as_deref(), Some("Done."));
-    // Nothing is read for a Codex ticket, so no thread starts for it.
+    // A Codex ticket's are what `taskman send` carried, whatever else its log holds.
+    let carried = Message::carried(events_log::Direction::In, Some("lead"), "Rebase.", 1);
+    message("ENG-61", &carried);
     message("ENG-61", &got("lead", "Not a real message."));
-    app.poll_board();
-    let i = index(&app, "ENG-61");
-    assert_eq!((app.tickets[i].log_stamp, app.tickets[i].latest_message.clone()), (None, None));
+    assert_eq!(on_board(&mut app, "ENG-61").as_deref(), Some("Rebase."));
 }
 
 #[test]

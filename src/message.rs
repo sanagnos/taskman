@@ -32,6 +32,9 @@ pub struct Message {
     /// The key of the session that sent it; None from a command outside taskman's sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// That session's name as it was then, for its reader's log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
     /// A note of taskman's own about message N, not the sender's words (`app::messages`). It
     /// never leads to another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,12 +97,12 @@ fn next_id(repo: &Path, key: &str, last: u64) -> Result<u64, String> {
     Ok(id)
 }
 
-/// Stores a message to `to`, the text first: one with no record is no message. Err when either
+/// Stores a message to `to` from a session, given as its key and name, the text first: one with no record is no message. Err when either
 /// can't be written, with nothing of it left. `last` as for `next_id`.
 pub fn store(
     repo: &Path,
     to: &str,
-    from: Option<&str>,
+    from: Option<(&str, &str)>,
     note: Option<u64>,
     body: &str,
     now: i64,
@@ -107,8 +110,8 @@ pub fn store(
 ) -> Result<Message, String> {
     store::private_dir(&root()).map_err(|e| format!("{}: {e}", store::tilde(&root())))?;
     let id = next_id(repo, to, last)?;
-    let (to_key, from) = (to.to_string(), from.map(Into::into));
-    let m = Message { id, to: to_key, from, note, sent: now, noted: false, wakes: 0 };
+    let (from, by) = from.map(|(key, name)| (key.to_string(), name.to_string())).unzip();
+    let m = Message { id, to: to.to_string(), from, by, note, sent: now, noted: false, wakes: 0 };
     let path = text(repo, to, id);
     store::write_atomic(&path, body.as_bytes())
         .map_err(|e| format!("{}: {e}", store::tilde(&path)))
@@ -137,12 +140,15 @@ pub struct Reading {
 impl Reading {
     /// Its session has the text: it goes, which tells taskman so. Renamed first, which a full
     /// disk or being killed can't leave half done.
-    pub fn done(self) {
+    /// False when it couldn't: the message is still to be read.
+    pub fn done(self) -> bool {
         let mark = self.path.with_extension("read");
-        if std::fs::rename(&self.path, &mark).is_ok() {
-            // taskman may have removed it by now: never made again.
-            let _ = std::fs::OpenOptions::new().write(true).truncate(true).open(&mark);
+        if std::fs::rename(&self.path, &mark).is_err() {
+            return false;
         }
+        // taskman may have removed it by now: never made again.
+        let _ = std::fs::OpenOptions::new().write(true).truncate(true).open(&mark);
+        true
     }
 }
 
@@ -302,7 +308,7 @@ mod tests {
     const REPO: &str = "/src/acme";
 
     fn send(to: &str, body: &str) -> Message {
-        store(REPO.as_ref(), to, Some("acme-lead"), None, body, 100, 0).unwrap()
+        store(REPO.as_ref(), to, Some(("acme-lead", "lead")), None, body, 100, 0).unwrap()
     }
 
     #[test]

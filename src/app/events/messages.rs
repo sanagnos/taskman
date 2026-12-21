@@ -637,6 +637,51 @@ fn two_sessions_answering_each_other_are_stopped() {
     }
 }
 
+/// The sender's log has a message once taskman has it, and once however often it's told: not one
+/// taskman refused, nor one from a shell, which has no log. The other session's log waits until
+/// it's read (`mcp`).
+#[test]
+fn a_sent_message_is_in_its_senders_log() {
+    use crate::events_log::{self, Direction, Entry};
+    let (mut app, queued) = app();
+    app.tickets.push(TicketView::new(agent("boss", Cli::Codex, None)));
+    conversation(&mut app, "ENG-61", "sid-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    send("0001", "acme-boss", "ENG-61", "Is the API stable?\nIt broke once.");
+    pass(&mut app);
+    send("0002", "ENG-52", "ENG-61", "Rebase, please.");
+    pass(&mut app);
+    send("0003", "acme-boss", "ENG-404", "Anyone?");
+    pass(&mut app);
+    request(
+        "0004",
+        &serde_json::json!({
+            "repo": REPO, "from": null, "reply_by": util::now() + 30,
+            "items": [{ "kind": "send", "to": "ENG-61", "text": "Hello.", "from": null }],
+        }),
+    );
+    pass(&mut app);
+    // Told again, by a new start of the session.
+    let told = queued.lock().unwrap().len();
+    app.tickets.iter_mut().for_each(|tv| tv.launch = Some("launch-2".into()));
+    pass(&mut app);
+    pass(&mut app);
+    assert!(queued.lock().unwrap().len() > told);
+    assert_eq!(waiting("ENG-61").len(), 3);
+    let rows = |key: &str| {
+        let log = events_log::log_path(&store::status_file(REPO.as_ref(), key));
+        let row = |e| match e {
+            Entry::Message(m) => (m.dir, m.label(), m.text),
+            Entry::Turn(t) => panic!("{t:?}"),
+        };
+        events_log::read_entries(&log).into_iter().map(row).collect::<Vec<_>>()
+    };
+    let sent = |text: &str| [(Direction::Out, "ENG-61".to_string(), text.to_string())];
+    assert_eq!(rows("acme-boss"), sent("Is the API stable?"));
+    assert_eq!(rows("ENG-52"), sent("Rebase, please."));
+    assert_eq!(rows("ENG-61"), []);
+}
+
 /// Two that take minutes over each answer never meet the limit for ten minutes, and stop at the
 /// day's. What the user sends from a shell doesn't count.
 #[test]

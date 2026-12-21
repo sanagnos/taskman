@@ -665,11 +665,11 @@ pub(super) fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
             )));
             lines.push(Line::from(row));
         }
-        // What its own log saw go by: `←` it got, `→` it sent. That's all it says: not that one
-        // was read, or led to anything.
+        // What its own log saw go by: `←` it got, `→` it sent. That's all it says: not that one it
+        // sent was read, or that any led to anything.
         if let Some(m) = tv.latest_message.as_ref().filter(|m| {
             let age = crate::util::now().saturating_sub(m.ts);
-            tv.t.cli.messages_agents() && (0..BOARD_MESSAGE_SECS).contains(&age)
+            (0..BOARD_MESSAGE_SECS).contains(&age)
         }) {
             // Cut here, as the panel wraps with no indent: a name with a word in it wider than the
             // panel would start a row like a ticket's, and leave no room for the text.
