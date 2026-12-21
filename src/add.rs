@@ -389,6 +389,13 @@ fn parse_alive(text: &str) -> Option<Alive> {
     serde_json::from_str(text).ok()
 }
 
+/// The version and process of the taskman that wrote the `alive` file `text`, for `taskman remote
+/// update`, which reads a box's.
+pub fn who_runs(text: &str) -> Option<(String, u32)> {
+    let alive = parse_alive(text)?;
+    Some((alive.version, alive.pid?))
+}
+
 /// The running TUI's `alive` file. One found empty or cut short is read again a few times, as
 /// an older build rewrites it in place; None when it stays so, or when the file is gone (the TUI
 /// stopped meanwhile): the command then sends the request rather than refuse it, and a TUI that
@@ -1708,6 +1715,18 @@ mod tests {
         assert_eq!((old.lock, old.pid, old.host.as_deref()), (false, None, None));
         let old = parse_alive(r#"{"version":"0.1.30","inbox":5,"lock":true,"pid":7}"#).unwrap();
         assert_eq!((old.pid, old.host.as_deref(), old.elsewhere()), (Some(7), None, false));
+    }
+
+    /// `taskman remote update` reads this file on a box whose taskman may be another version than
+    /// the one that asks, in the shell there too (its `LOOK`): `version` and `pid` have to stay,
+    /// written like this and on one line.
+    #[test]
+    fn the_alive_file_names_its_version_and_pid_the_same_way_in_every_release() {
+        let alive = Alive { host: Some("box".into()), pid: Some(77), ..alive("0.1.66", 9) };
+        let json = serde_json::to_string(&alive).unwrap();
+        assert_eq!(json, r#"{"version":"0.1.66","inbox":9,"lock":true,"pid":77,"host":"box"}"#);
+        assert_eq!(who_runs(&json), Some(("0.1.66".into(), 77)));
+        assert_eq!(who_runs(r#"{"version":"0.1.28","inbox":5}"#), None);
     }
 
     /// What a TUI of `version` that takes the lock writes, with no pid or host.

@@ -1,0 +1,1 @@
+- `taskman remote update`, run on your own PC, updates the taskman on your box: it installs the latest release there and restarts taskman into it, asking first when sessions are working or need you, and says which version runs afterwards. It works with boxes on an older taskman too.

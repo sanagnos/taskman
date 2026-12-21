@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 /// The repository, from Cargo.toml's `repository`: renaming it there renames it here.
-const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
+pub const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 /// How often a running TUI looks for a new release, in seconds. It also looks at every start.
 const CHECK_EVERY: i64 = 60 * 60;
 /// A check is one request: offline or stuck, give up soon and stay quiet.
@@ -185,13 +185,13 @@ pub fn parse(tag: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// Whether release `a` is newer than `b`; false when either isn't a version.
-fn newer(a: &str, b: &str) -> bool {
+pub fn newer(a: &str, b: &str) -> bool {
     matches!((parse(a), parse(b)), (Some(a), Some(b)) if a > b)
 }
 
 /// Whether releases `a` and `b` share their major and minor numbers: before 1.0 a new minor is a
 /// breaking release (CHANGELOG.md), which the TUI announces rather than installs.
-fn same_minor(a: &str, b: &str) -> bool {
+pub fn same_minor(a: &str, b: &str) -> bool {
     matches!((parse(a), parse(b)), (Some(a), Some(b)) if (a.0, a.1) == (b.0, b.1))
 }
 
@@ -282,7 +282,7 @@ fn latest_https(timeout: Duration) -> Result<String, String> {
     location.and_then(tag_from_location).ok_or_else(|| format!("{url} doesn't lead to a release"))
 }
 
-fn latest_release(timeout: Duration) -> Result<String, String> {
+pub fn latest_release(timeout: Duration) -> Result<String, String> {
     let gh = || {
         let tag = gh(
             &["release", "view", "-R", repo(), "--json", "tagName", "--jq", ".tagName"],

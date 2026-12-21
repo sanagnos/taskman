@@ -129,6 +129,8 @@ const ATTACH: Needs = Needs { name: "attach", up: "`taskman remote up`", then: "
 
 pub const RUN: Needs = Needs { name: "run", up: "`taskman remote up --no-attach`", then: "" };
 
+pub const UPDATE: Needs = Needs { name: "update", ..RUN };
+
 pub const SSH_CONFIG: Needs = Needs { name: "ssh-config", ..RUN };
 
 /// `b` if it's running; else what to run instead, with the exit code a script acts on.
