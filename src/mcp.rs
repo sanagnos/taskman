@@ -167,7 +167,8 @@ impl Server {
     }
 
     /// Marks the message read, and adds it to the session's log: once, as only the mark ends a
-    /// message's reads. Not one of taskman's own notes, which no session sent.
+    /// message's reads. Not one of taskman's own notes, which no session sent, nor in the log of a
+    /// session closed or renamed meanwhile, which that removed.
     fn finish(&self, reading: Reading) {
         let m = &reading.m;
         let from = m.by.as_deref().or(m.from.as_deref());
@@ -175,6 +176,7 @@ impl Server {
             .then(|| Logged::carried(Direction::In, from, &reading.text, util::now()));
         if reading.done()
             && let Some(line) = line
+            && store::load().map_or(true, |s| s.tickets.iter().any(|t| t.is(&self.repo, &self.key)))
         {
             let log = events_log::log_path(&store::status_file(&self.repo, &self.key));
             let _ = events_log::append_message(&log, &line);
@@ -491,6 +493,11 @@ mod tests {
     /// Taskman's own notes aren't a session's words, so they aren't there.
     #[test]
     fn a_read_message_is_logged_once() {
+        let open = |key: &str| {
+            let t = store::Ticket { key: key.into(), ..crate::app::test_support::ticket() };
+            store::save(&Saved { tickets: vec![t], ..Saved::default() }).unwrap();
+        };
+        open("ENG-61");
         let store = |from, note, text| {
             let now = util::now();
             message::store(REPO.as_ref(), "ENG-61", from, note, text, now, 0).unwrap().id
@@ -504,6 +511,11 @@ mod tests {
         }
         let row = |who: &str, text: &str| (Direction::In, who.to_string(), text.to_string());
         assert_eq!(logged(), [row("one", "Is the API stable?"), row("a command", "Hello.")]);
+        // Closed or renamed as it was read: its log isn't made again.
+        let late = store(None, None, "Too late.");
+        open("ENG-70");
+        talk(&server(), call(&json!(late)).as_bytes());
+        assert_eq!(logged().len(), 2);
     }
 
     /// An answer that can't be written leaves the message to be read.

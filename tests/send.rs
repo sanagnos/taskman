@@ -166,6 +166,7 @@ fn a_session_messages_a_codex_ticket() {
     std::fs::write(dir.join("codex.refuse"), "").unwrap();
     let (ok, said) = send(&dir, &repo, &["ENG-2", "hello"]);
     assert!(!ok && said.contains("Codex refused it: Error: no rollout found"), "{said}");
+    assert_eq!(logged("ENG-1").len(), 2, "it wasn't sent");
 
     tui.step("a Claude session, and nothing with taskman closed");
     let (ok, said) = send(&dir, &repo, &["ENG-3", "hello"]);

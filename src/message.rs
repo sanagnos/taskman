@@ -97,8 +97,9 @@ fn next_id(repo: &Path, key: &str, last: u64) -> Result<u64, String> {
     Ok(id)
 }
 
-/// Stores a message to `to` from a session, given as its key and name, the text first: one with no record is no message. Err when either
-/// can't be written, with nothing of it left. `last` as for `next_id`.
+/// Stores a message to `to` from a session, given as its key and name, the text first: one with no
+/// record is no message. Err when either can't be written, with nothing of it left. `last` as for
+/// `next_id`.
 pub fn store(
     repo: &Path,
     to: &str,
@@ -139,8 +140,8 @@ pub struct Reading {
 
 impl Reading {
     /// Its session has the text: it goes, which tells taskman so. Renamed first, which a full
-    /// disk or being killed can't leave half done.
-    /// False when it couldn't: the message is still to be read.
+    /// disk or being killed can't leave half done. False when it couldn't: the message is still to
+    /// be read.
     pub fn done(self) -> bool {
         let mark = self.path.with_extension("read");
         if std::fs::rename(&self.path, &mark).is_err() {

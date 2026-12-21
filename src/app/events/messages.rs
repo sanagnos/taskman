@@ -2,6 +2,7 @@ use super::*;
 use crate::app::TicketView;
 use crate::app::messages::Opening;
 use crate::app::test_support::{agent, settle_until, toast};
+use crate::events_log::{self, Direction, Entry};
 use crate::message;
 use crate::store::Cli;
 use crate::util;
@@ -66,6 +67,21 @@ fn read(key: &str, id: u64) -> String {
     let text = r.text.clone();
     r.done();
     text
+}
+
+/// The messages in `key`'s log, newest first: which way, who with and the text.
+fn rows(key: &str) -> Vec<(Direction, String, String)> {
+    let log = events_log::log_path(&store::status_file(REPO.as_ref(), key));
+    let row = |e| match e {
+        Entry::Message(m) => (m.dir, m.label(), m.text),
+        Entry::Turn(t) => panic!("{t:?}"),
+    };
+    events_log::read_entries(&log).into_iter().map(row).collect()
+}
+
+/// The one row of a message sent to ENG-61.
+fn sent(text: &str) -> [(Direction, String, String); 1] {
+    [(Direction::Out, "ENG-61".into(), text.into())]
 }
 
 /// A Codex conversation `sid` its CLI has a transcript of, as ticket `key`'s.
@@ -268,6 +284,14 @@ fn a_failure_reaches_the_sender() {
     let (ok, text) = answer("0001");
     assert!(!ok && text.contains("ENG-61 wasn't messaged: Codex refused it: no rollout"), "{text}");
     assert_eq!((*tries.lock().unwrap(), waiting("ENG-61").len()), (3, 0));
+    assert_eq!(rows("acme-lead"), [], "it wasn't sent");
+    // Sent again, and taken: one row, of the one that was.
+    app.messages.queue = Arc::new(|_, _, _| Ok(()));
+    send("0002", "acme-lead", "ENG-61", "hello again");
+    for _ in 0..3 {
+        pass(&mut app);
+    }
+    assert_eq!(rows("acme-lead"), sent("hello again"));
 }
 
 /// A failure after the sender heard that the message is kept keeps it, and it's tried again.
@@ -286,6 +310,7 @@ fn a_late_failure_loses_no_message() {
     send("0001", "acme-lead", "ENG-61", "hello");
     pass(&mut app);
     assert!(answer("0001").1.contains("stays there until it's read"));
+    assert_eq!(rows("acme-lead"), sent("hello"), "its sender was told it's kept");
     hook(&mut app, "ENG-61", crate::status_file::HookState::Working, "sid-61");
     for _ in 0..4 {
         pass(&mut app);
@@ -295,7 +320,9 @@ fn a_late_failure_loses_no_message() {
     assert_eq!(waiting("ENG-61")[0].wakes, 0);
     *works.lock().unwrap() = true;
     pass(&mut app);
+    pass(&mut app);
     assert_eq!(waiting("ENG-61")[0].wakes, 1);
+    assert_eq!(rows("acme-lead"), sent("hello"));
 }
 
 /// Told of but not read, it's told again after whatever took the wake-up away: taskman starting
@@ -642,7 +669,6 @@ fn two_sessions_answering_each_other_are_stopped() {
 /// it's read (`mcp`).
 #[test]
 fn a_sent_message_is_in_its_senders_log() {
-    use crate::events_log::{self, Direction, Entry};
     let (mut app, queued) = app();
     app.tickets.push(TicketView::new(agent("boss", Cli::Codex, None)));
     conversation(&mut app, "ENG-61", "sid-61");
@@ -668,15 +694,6 @@ fn a_sent_message_is_in_its_senders_log() {
     pass(&mut app);
     assert!(queued.lock().unwrap().len() > told);
     assert_eq!(waiting("ENG-61").len(), 3);
-    let rows = |key: &str| {
-        let log = events_log::log_path(&store::status_file(REPO.as_ref(), key));
-        let row = |e| match e {
-            Entry::Message(m) => (m.dir, m.label(), m.text),
-            Entry::Turn(t) => panic!("{t:?}"),
-        };
-        events_log::read_entries(&log).into_iter().map(row).collect::<Vec<_>>()
-    };
-    let sent = |text: &str| [(Direction::Out, "ENG-61".to_string(), text.to_string())];
     assert_eq!(rows("acme-boss"), sent("Is the API stable?"));
     assert_eq!(rows("ENG-52"), sent("Rebase, please."));
     assert_eq!(rows("ENG-61"), []);

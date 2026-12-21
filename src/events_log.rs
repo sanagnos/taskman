@@ -455,12 +455,17 @@ pub fn latest_message(path: &Path, cli: Cli) -> Option<Message> {
 
 /// Adds `turn` to the end of the log at `path`.
 pub fn append(path: &Path, turn: &Turn) -> io::Result<()> {
-    append_line(path, &turn.line())
+    append_line(path, &turn.line(), TURN_TRIES)
 }
 
 /// Adds `message` to the end of the log at `path`.
 pub fn append_message(path: &Path, message: &Message) -> io::Result<()> {
-    append_line(path, &message.line())
+    append_line(path, &message.line(), TURN_TRIES)
+}
+
+/// As `append_message`, for the UI thread: it doesn't wait for another writer.
+pub fn append_message_at_once(path: &Path, message: &Message) -> io::Result<()> {
+    append_line(path, &message.line(), 1)
 }
 
 /// The lines to write `lines` again with, when they've outgrown what a log keeps: once it holds
@@ -498,16 +503,16 @@ const TURN_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Waits for the other processes writing a log in `dir`, so a line added between a rewrite's read
 /// and its rename isn't lost, and has them wait until what it returns is dropped. The lock is on
-/// the folder, as a rewrite replaces the log. Err after a fifth of a second, or where folders
-/// can't be locked: the line is written all the same, as no hook, nor the TUI, hangs on this.
-fn turn_to_write(dir: &Path) -> io::Result<Turned> {
+/// the folder, as a rewrite replaces the log. Err after `most` tries, or where folders can't be
+/// locked: the line is written all the same, as no hook, nor the TUI, hangs on this.
+fn turn_to_write(dir: &Path, most: u32) -> io::Result<Turned> {
     let dir = std::fs::File::open(dir)?;
     let mut tries = 0;
     // SAFETY: flock on a descriptor this function owns; it reads or writes no memory.
     while unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = io::Error::last_os_error();
         tries += 1;
-        if e.kind() != io::ErrorKind::WouldBlock || tries >= TURN_TRIES {
+        if e.kind() != io::ErrorKind::WouldBlock || tries >= most {
             return Err(e);
         }
         std::thread::sleep(TURN_RETRY);
@@ -527,11 +532,13 @@ impl Drop for Turned {
 
 /// Adds `line` to the end of the log at `path`, and writes the log again when it's outgrown what
 /// it keeps (`rotated`). Hooks can fire at once, as a subagent's send during the turn's end, and
-/// the TUI and `taskman mcp` write here too: each waits for the one before (`turn_to_write`).
-fn append_line(path: &Path, new: &str) -> io::Result<()> {
+/// the TUI and `taskman mcp` write here too: each waits for the one before, up to `tries` times
+/// (`turn_to_write`). One that gave up only appends, and leaves the rewrite to a later write.
+fn append_line(path: &Path, new: &str, tries: u32) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let _turn = turn_to_write(dir);
+    let turn = turn_to_write(dir, tries);
+    let writes_on = matches!(&turn, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
     let mut file = std::fs::OpenOptions::new().create(true).append(true).read(true).open(path)?;
     // A line an earlier hook left without its end, when it was stopped part-way, gets one, so
     // this line isn't run into it.
@@ -543,6 +550,9 @@ fn append_line(path: &Path, new: &str) -> io::Result<()> {
     let line = format!("{}{new}\n", if ended { "" } else { "\n" });
     file.write_all(line.as_bytes())?;
     drop(file);
+    if writes_on {
+        return Ok(());
+    }
     let text = read_text(path)?;
     let lines: Vec<&str> = text.lines().collect();
     if let Some(kept) = rotated(&lines) {
@@ -987,12 +997,34 @@ mod tests {
     fn writers_take_turns() {
         let path = scratch("turns-taken.events.jsonl");
         let dir = path.parent().unwrap();
-        let turn = turn_to_write(dir).unwrap();
-        assert!(turn_to_write(dir).is_err());
+        let turn = turn_to_write(dir, 1).unwrap();
+        assert!(turn_to_write(dir, 1).is_err());
         append_message(&path, &message(1)).unwrap();
-        assert_eq!(read_entries(&path).len(), 1);
+        append_message_at_once(&path, &message(2)).unwrap();
+        assert_eq!(read_entries(&path).len(), 2);
         drop(turn);
-        assert!(turn_to_write(dir).is_ok());
+        assert!(turn_to_write(dir, 1).is_ok());
+    }
+
+    /// A line another process adds while the log is written again is still there after it.
+    #[test]
+    fn a_line_added_during_a_rewrite_survives() {
+        let path = scratch("rewrite.events.jsonl");
+        append_message(&path, &message(1)).unwrap();
+        let turn = turn_to_write(path.parent().unwrap(), 1).unwrap();
+        let read = std::fs::read(&path).unwrap();
+        let writer = {
+            let path = path.clone();
+            std::thread::spawn(move || append_line(&path, &message(2).line(), 3000))
+        };
+        // Long enough for a writer that doesn't wait to have written.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, read).unwrap();
+        std::fs::rename(tmp, &path).unwrap();
+        drop(turn);
+        writer.join().unwrap().unwrap();
+        assert_eq!(read_entries(&path), [message(2), message(1)].map(Entry::Message));
     }
 
     #[test]

@@ -110,6 +110,8 @@ struct Post {
     since: Instant,
     /// What the user was last told of why it isn't read.
     warned: Option<Stuck>,
+    /// The line for its sender's log, until that's written (`App::log_sent`).
+    row: Option<Logged>,
 }
 
 /// Why a message isn't read, when only the user can do something about it.
@@ -172,6 +174,7 @@ impl Post {
             read: false,
             since: Instant::now(),
             warned: None,
+            row: None,
         }
     }
 
@@ -371,15 +374,11 @@ impl App {
         let by = by.as_ref().map(|(key, name)| (*key, name.as_str()));
         let m = message::store(&req.repo, to, by, None, text, util::now(), last)
             .map_err(|e| format!("the message couldn't be stored: {e}"))?;
-        // Its reader's log gets its own line, once it's read (`mcp`).
-        if let Some(from) = from {
-            let log = events_log::log_path(&store::status_file(&req.repo, from));
-            let sent = Logged::carried(Direction::Out, Some(&shown), text, m.sent);
-            let _ = events_log::append_message(&log, &sent);
-        }
         let id = m.id;
+        let row = Logged::carried(Direction::Out, Some(&shown), text, m.sent);
         self.messages.sent.push((req.repo.clone(), from.clone(), to.clone(), now));
-        self.messages.posts.push(Post::new(req.repo.clone(), m));
+        let row = from.is_some().then_some(row);
+        self.messages.posts.push(Post { row, ..Post::new(req.repo.clone(), m) });
         // A reply to what this session has read from that one: neither needs a note.
         for p in &mut self.messages.posts {
             if p.repo == req.repo && Some(&p.m.to) == from.as_ref() {
@@ -532,6 +531,25 @@ impl App {
             }
         }
         self.answer_sends(now);
+        self.log_sent();
+    }
+
+    /// Adds each message to its sender's log once it can't end in the sender being told that it
+    /// wasn't sent: its session was told of it or read it, or its sender was told that it's kept.
+    /// Its reader's log gets its own line, as it's read (`mcp`).
+    fn log_sent(&mut self) {
+        for p in &mut self.messages.posts {
+            let waited_for = self.messages.sending.iter().any(|s| s.message == p.m.id);
+            if p.m.wakes == 0 && !p.read && waited_for {
+                continue;
+            }
+            let Some((row, from)) = p.row.take().zip(p.m.from.as_ref()) else { continue };
+            // Closed since, its log is gone.
+            if self.tickets.iter().any(|tv| tv.t.is(&p.repo, from)) {
+                let log = events_log::log_path(&store::status_file(&p.repo, from));
+                let _ = events_log::append_message_at_once(&log, &row);
+            }
+        }
     }
 
     /// Asks for ticket `i`'s session, which is down, as a wake does: `ensure_selected_session`
@@ -772,7 +790,11 @@ impl App {
             message::remove(&p.repo, &p.m);
             // Read, it stays for the note its sender may be due.
             p.read = line.ok;
-            if !line.ok || p.m.noted || self.noted_to(&self.messages.posts[n]).is_none() {
+            self.log_sent();
+            if !line.ok
+                || self.messages.posts[n].m.noted
+                || self.noted_to(&self.messages.posts[n]).is_none()
+            {
                 self.messages.posts.remove(n);
             }
         }
@@ -886,6 +908,7 @@ impl App {
     /// still due a note about one get it, and the user hears of those unread, as other senders have
     /// no way to.
     pub(super) fn drop_messages(&mut self, t: &Ticket) {
+        self.log_sent();
         let due = |p: &&Post| p.is_for(t) && t.agent.is_none() && !p.m.noted;
         let lost: Vec<(usize, u64)> = (self.messages.posts.iter().filter(due))
             .filter_map(|p| Some((self.agent_behind(p)?, p.m.id)))
@@ -955,5 +978,6 @@ impl App {
             ));
             add::reply(&s.id, &s.req, &[line]);
         }
+        self.log_sent();
     }
 }
