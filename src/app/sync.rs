@@ -527,8 +527,17 @@ impl App {
                 // alone, as a host taskman changes comes with a save, which checks again.
                 Msg::Gh(repo, login, ..) if login != self.github_login(&repo) => {}
                 Msg::Gh(repo, _, hosts, gh) => {
-                    if let Some(check) = self.gh_checks.get_mut(&repo) {
-                        check.hosts = hosts;
+                    let known = (self.gh_checks.get_mut(&repo))
+                        .and_then(|c| std::mem::replace(&mut c.hosts, hosts.clone()));
+                    // "No GitHub remote" was said of other remotes: with gh not answering for
+                    // these, that's what there is to say, not the old answer.
+                    let outdated = match self.github.get(&repo) {
+                        Some(github::Gh::NotGit) => hosts.is_some(),
+                        Some(github::Gh::NoRemote) => known.is_some() && known != hosts,
+                        _ => false,
+                    };
+                    if gh == github::Gh::Unanswered && outdated {
+                        self.github.remove(&repo);
                     }
                     changed |= self.gh_checked(repo, gh);
                 }
@@ -1109,6 +1118,36 @@ mod tests {
         app.drain_messages();
         assert_eq!(app.remote_look_due(), Some(acme.clone()));
         assert!(new_hosts(&github(), &app.gh_checks[&acme].hosts));
+    }
+
+    #[test]
+    fn a_gh_that_doesnt_answer_for_a_new_remote_says_so() {
+        use github::Gh;
+        let acme = PathBuf::from("/src/acme");
+        let hosts = |h: &str| Some(vec![h.to_string()]);
+        // What was known and the hosts it went by, those gh now doesn't answer for, and what's
+        // known then.
+        for (was, known, now, then) in [
+            (Gh::NoRemote, Some(vec![]), "github.com", Gh::Unanswered),
+            (Gh::NotGit, None, "github.com", Gh::Unanswered),
+            // The same remotes, or the first check since the start: the answer stands.
+            (Gh::NoRemote, hosts("gitlab.com"), "gitlab.com", Gh::NoRemote),
+            (Gh::NoRemote, None, "gitlab.com", Gh::NoRemote),
+            (Gh::Ready, hosts("github.com"), "github.example.com", Gh::Ready),
+        ] {
+            let mut app = crate::app::test_support::acme_app();
+            app.github.insert(acme.clone(), was);
+            drop(checked(&mut app, 61.0));
+            app.gh_checks.get_mut(&acme).unwrap().hosts = known;
+            app.tx.send(Msg::Gh(acme.clone(), None, hosts(now), Gh::Unanswered)).unwrap();
+            app.drain_messages();
+            assert_eq!(app.gh(&acme), then, "{was:?}, {now}");
+            // Never asked again on the timer, for the remotes it didn't answer for.
+            assert!(!new_hosts(&hosts(now), &app.gh_checks[&acme].hosts));
+            if then == Gh::Unanswered {
+                assert_eq!(app.remote_look_due(), None);
+            }
+        }
     }
 
     #[test]

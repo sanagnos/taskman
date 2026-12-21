@@ -504,11 +504,15 @@ fn readiness(
     folders.iter().map(|(f, login)| f.as_deref().map_or(Gh::NotGit, |f| one(f, login))).collect()
 }
 
-/// The hosts of `git remote -v`'s URLs, each once.
+/// The hosts of `git remote -v`'s URLs, each once. Only of those that name a repository, as the PR
+/// lookup needs one (`remotes`): with a gist's host counted, the check would say the folder can
+/// show PRs and the lookup that it can't, in turn.
 fn remote_hosts(text: &str) -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
-    for h in text.lines().filter_map(|l| remote_host(l.split_whitespace().nth(1)?)) {
-        if !hosts.contains(&h) {
+    for url in text.lines().filter_map(|l| l.split_whitespace().nth(1)) {
+        if let Some(h) = remote_repo(url).and(remote_host(url))
+            && !hosts.contains(&h)
+        {
             hosts.push(h);
         }
     }
@@ -1738,8 +1742,11 @@ mod tests {
     fn reads_remote_hosts() {
         let text = "origin\thttps://github.com/acme/web.git (fetch)\norigin\thttps://github.com/acme/web.git (push)\n\
                     work\tgit@github.com-work:acme/web.git (fetch)\nmirror\tssh://git@GitLab.example.com:2222/acme/web (fetch)\n\
-                    local\t/srv/git/web.git (fetch)\nfile\tfile:///srv/git/web.git (fetch)\n";
-        assert_eq!(remote_hosts(text), ["github.com", "github.com-work", "gitlab.example.com"]);
+                    local\t/srv/git/web.git (fetch)\nfile\tfile:///srv/git/web.git (fetch)\n\
+                    ghes\thttps://git.acme.test/acme/web.git/ (fetch)\n\
+                    gist\thttps://gist.github.com/0123456789abcdef.git (fetch)\n";
+        let hosts = ["github.com", "github.com-work", "gitlab.example.com", "git.acme.test"];
+        assert_eq!(remote_hosts(text), hosts, "every host but the gist's, which has no PRs");
         assert_eq!(
             remote_host("https://user@github.example.com/acme/web"),
             Some("github.example.com".into())
