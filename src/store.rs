@@ -1794,7 +1794,8 @@ pub struct Config {
     /// 31, a shorter month's last day. None is the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_cap_day: Option<serde_json::Value>,
-    /// The address of the hosting service `taskman remote` drives; there's no default.
+    /// The address of the hosting service `taskman remote` drives: saved by `taskman remote login`,
+    /// which asks for it, or by hand. The TUI only keeps the file's (`App::save_config`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
     #[serde(flatten)]

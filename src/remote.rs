@@ -1,7 +1,8 @@
 //! `taskman remote`: a box on a hosting service that runs taskman for you, driven from this PC.
 //! The service is reached over a small HTTP API at the address `remote_url` in config.json names
-//! (`api`); there is no default.
+//! (`api`); with none set, `login` asks for it (`address`).
 
+mod address;
 mod api;
 mod attach;
 mod auth;
@@ -45,7 +46,7 @@ pub fn folder_is_anothers() -> bool {
     filled
         && !auth::been_in(&dir)
         && !ssh::has_key(&dir)
-        && store::load_config().is_ok_and(|c| c.remote_url.is_none_or(|u| u.trim().is_empty()))
+        && store::load_config().is_ok_and(|c| set_url(&c).is_none())
 }
 
 /// The client's own files in its folder `dir` that are there: what `taskman uninstall --purge`
@@ -86,7 +87,9 @@ stand and what to run next.
   delete          delete the box and everything on it, once you confirm in a browser through the
                   link it prints; this PC stays logged in
   status          the box's state, its deadline, this month's use and new logins (--json)
-  login           sign this PC in, through a code you confirm in a browser (--name NAME)
+  login           sign this PC in, through a code you confirm in a browser (--name NAME). With no
+                  remote_url set, it asks for the service's address first, or takes --url ADDRESS,
+                  and saves it once you're logged in
   logout          sign this PC out, and delete its ssh key and certificate
   ssh-config      write an ssh config for your running box, and print a command each for ssh, scp
                   and a port forward that uses it; never touches ~/.ssh/config or starts the box.
@@ -177,16 +180,30 @@ fn remote(args: &[String]) -> Result<i32, Failure> {
     };
     match command {
         Some("login") => {
-            let mut name = None;
+            let (mut name, mut url) = (None, None);
             while let Some(arg) = lex.next().map_err(usage)? {
                 match arg {
                     Arg::Option("--name") => name = Some(lex.value().map_err(usage)?),
+                    Arg::Option("--url") => url = Some(lex.value().map_err(usage)?),
                     other => return Err(unexpected(&lex, &other)),
                 }
             }
-            let base = base_url(&store::load_config()?)?;
-            let pause = &mut |d| std::thread::sleep(d);
-            login::login(&client::Client::to(&base), &base, &auth::dir(), name, pause)
+            if let Some(name) = name {
+                login::check_name(name)?;
+            }
+            let (config, dir) = (store::load_config()?, auth::dir());
+            let ask = &mut |question: &str| {
+                ask_line(question).map_or(address::Typed::NoTerminal, address::Typed::Line)
+            };
+            let chosen = address::choose(&config, url, &dir, run::by_agent(), ask)?;
+            if !chosen.logged_in {
+                let service = &chosen.service;
+                let pause = &mut |d| std::thread::sleep(d);
+                login::login(&client::Client::to(service), service, &dir, name, pause)
+                    .map_err(|f| chosen.not_saved(f))?;
+            }
+            chosen.save()?;
+            Ok(0)
         }
         Some("logout") => {
             no_more(&mut lex)?;
@@ -293,7 +310,18 @@ fn usage(message: String) -> Failure {
 /// Asks `question` on the terminal: whether the answer was yes. None when there's no terminal to
 /// ask on, as for a script.
 fn ask(question: &str) -> Option<bool> {
+    ask_line(question).map(|answer| says_yes(&answer))
+}
+
+/// Asks `question` on the terminal: the line typed, with its line end if it was ended with Enter,
+/// and empty when it couldn't be read. None when there's no terminal to ask on, and always in unit
+/// tests: `cargo test` leaves them the terminal it's run in, where a question would wait, unseen,
+/// and Enter answer it.
+fn ask_line(question: &str) -> Option<String> {
     use std::io::{BufRead, IsTerminal, Write};
+    if cfg!(test) {
+        return None;
+    }
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return None;
     }
@@ -301,7 +329,14 @@ fn ask(question: &str) -> Option<bool> {
     let _ = std::io::stderr().flush();
     let mut answer = String::new();
     let read = std::io::stdin().lock().read_line(&mut answer);
-    Some(read.is_ok() && says_yes(&answer))
+    if read.is_err() {
+        answer.clear();
+    }
+    // The cursor is still on the question's line, where the next message would start.
+    if !answer.ends_with('\n') {
+        eprintln!();
+    }
+    Some(answer)
 }
 
 /// Whether `line`, as read at a question, is a yes. Only a line ended with Enter is an answer: what
@@ -340,36 +375,39 @@ impl Service {
     /// Where a browser can open a page of the service's, as a message says it: only on this PC,
     /// for one that runs here.
     pub fn opens(&self) -> &'static str {
-        let host = client::host(&self.url);
-        let number = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
-        let host = host.rsplit_once(':').filter(|(_, p)| number(p)).map_or(host, |(h, _)| h);
-        if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
-            "on this PC"
-        } else {
-            "on any device"
-        }
+        if on_this_pc(&self.url) { "on this PC" } else { "on any device" }
     }
+}
+
+/// Whether the service at `url` runs on this PC.
+fn on_this_pc(url: &str) -> bool {
+    let host = client::host(url);
+    let number = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    let host = host.rsplit_once(':').filter(|(_, p)| number(p)).map_or(host, |(h, _)| h);
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// `config`'s `remote_url`, as written; none when it's missing or empty.
+fn set_url(config: &store::Config) -> Option<&str> {
+    config.remote_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
 }
 
 /// The service config.json's `remote_url` names.
 pub fn base_url(config: &store::Config) -> Result<Service, Failure> {
-    let Some(url) = config.remote_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
-        return Err(format!(
-            "no service is set: add \"remote_url\" to {}",
-            untrusted::path(&store::config_path())
-        )
-        .into());
+    let Some(url) = set_url(config) else {
+        return Err(format!("no service is set{}", auth::LOG_IN).into());
     };
-    checked_url(url).map_err(Failure::from)
+    checked("remote_url", url).map_err(Failure::from)
 }
 
 /// `url` if it's one the client may send a token to: https, or plain http to this machine only (a
 /// local test server). Decided on the parsed URL, so nothing before an `@` passes for the host: a
-/// URL with a user name is refused outright, as it would be sent as a password.
-fn checked_url(url: &str) -> Result<Service, String> {
+/// URL with a user name is refused outright, as it would be sent as a password. `what` is what gave
+/// it, for the message.
+fn checked(what: &str, url: &str) -> Result<Service, String> {
     let refused = || {
         format!(
-            "remote_url must be an https:// address, or http:// to this machine (127.0.0.1, \
+            "{what} must be an https:// address, or http:// to this machine (127.0.0.1, \
              localhost or [::1]), with no user name, query or fragment: {}",
             untrusted::line(url)
         )
@@ -410,6 +448,10 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(ToString::to_string).collect()
+    }
+
+    fn checked_url(u: &str) -> Result<Service, String> {
+        checked("remote_url", u)
     }
 
     fn url(u: &str) -> Result<String, String> {
@@ -495,11 +537,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_url_says_where_to_set_it() {
+    fn an_unset_url_points_to_login() {
         let config: store::Config = serde_json::from_str("{}").unwrap();
         let e = base_url(&config).unwrap_err();
         assert_eq!(e.code, exit::FAILED);
-        assert!(e.message.contains("\"remote_url\""), "{}", e.message);
+        assert_eq!(e.message, "no service is set: run `taskman remote login`");
         let config: store::Config =
             serde_json::from_str(r#"{"remote_url": " https://api.example.com/ "}"#).unwrap();
         assert_eq!(base_url(&config).unwrap().url, "https://api.example.com");
@@ -521,12 +563,13 @@ mod tests {
         let e = remote(&args(&["up", "--type", "../x"])).unwrap_err();
         assert_eq!(e.code, exit::USAGE, "{}", e.message);
         assert!(e.message.contains("--type takes a box type's id"), "{}", e.message);
+        // `login` too: no question is put to the terminal the tests run in (`ask_line`).
         for c in ["up", "login", "status"] {
             let e = remote(&args(&[c])).unwrap_err();
             assert_eq!(e.code, exit::FAILED, "{c}");
-            assert!(e.message.contains("remote_url"), "{c}: {}", e.message);
+            assert!(e.message.contains("no service is set"), "{c}: {}", e.message);
         }
-        assert!(remote(&[]).unwrap_err().message.contains("remote_url"));
+        assert!(remote(&[]).unwrap_err().message.contains("no service is set"));
         // But a logout needs none: what's on this PC goes all the same.
         assert_eq!(remote(&args(&["logout"])), Ok(0));
     }

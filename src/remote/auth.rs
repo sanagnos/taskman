@@ -28,9 +28,12 @@ pub const ITEM: &str = "remote";
 /// which is what it says to run (`without_advice`).
 pub const AGAIN: &str = ": run `taskman remote logout`, then log in again";
 
-/// `message` without `AGAIN`, for a logout.
+/// What to do with no login, or no service set.
+pub const LOG_IN: &str = ": run `taskman remote login`";
+
+/// `message` without `AGAIN` or `LOG_IN`, for a logout.
 pub fn without_advice(message: &str) -> &str {
-    message.strip_suffix(AGAIN).unwrap_or(message)
+    message.strip_suffix(AGAIN).or_else(|| message.strip_suffix(LOG_IN)).unwrap_or(message)
 }
 
 /// The keychain item the login of the client's folder `dir` keeps its tokens in: `remote-` and 12
@@ -134,7 +137,7 @@ pub fn not_ours(dir: &Path) -> Option<Failure> {
 }
 
 pub fn not_logged_in() -> Failure {
-    Failure::new(exit::NOT_LOGGED_IN, "this PC isn't logged in: run `taskman remote login`")
+    Failure::new(exit::NOT_LOGGED_IN, format!("this PC isn't logged in{LOG_IN}"))
 }
 
 /// The tokens as kept: both, and when the access token runs out (unix seconds).
@@ -187,6 +190,10 @@ struct LoginFile {
     /// are sent to. Without one, only a logout uses the login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     service: Option<String>,
+    /// The service's whole address, for `login` to offer when config.json has lost it; none when
+    /// it's the same as `service`, having no path. For that only: `service` is what's checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
 }
 
 /// This PC's login, as far as the client's folder `dir` holds one.
@@ -194,6 +201,7 @@ pub struct Login {
     dir: PathBuf,
     kept: Kept,
     service: Option<String>,
+    url: Option<String>,
     keychain: Keychain,
 }
 
@@ -208,7 +216,7 @@ impl Login {
         };
         let file: LoginFile = serde_json::from_str(&text)
             .map_err(|_| format!("couldn't read {}{AGAIN}", store::tilde(&path)))?;
-        Ok(Some(Self { service: file.service, ..Self::new(dir, file.tokens) }))
+        Ok(Some(Self { service: file.service, url: file.url, ..Self::new(dir, file.tokens) }))
     }
 
     /// The login noted in `dir`, if there is one, for calls to the service at `address` (`check`).
@@ -246,12 +254,25 @@ impl Login {
 
     /// A login in `dir` keeping its tokens as `kept`, not yet saved.
     pub fn new(dir: &Path, kept: Kept) -> Self {
-        Self { dir: dir.to_path_buf(), kept, service: None, keychain: Keychain::os() }
+        Self { dir: dir.to_path_buf(), kept, service: None, url: None, keychain: Keychain::os() }
     }
 
     /// This login as one to the service at `address`.
     pub fn at(self, address: &str) -> Self {
         Self { service: Some(address.to_string()), ..self }
+    }
+
+    /// This login as one whose service is reached at `url`, its path with it.
+    pub fn reached_at(self, url: &str) -> Self {
+        let url = Some(url.to_string()).filter(|u| self.service.as_ref() != Some(u));
+        Self { url, ..self }
+    }
+
+    /// The service's whole address, if it's noted: `service`'s with its path.
+    pub fn url(&self) -> Option<String> {
+        let own = self.service()?;
+        let url = self.url.as_deref().map(untrusted::line);
+        Some(url.filter(|u| super::login::address(u) == own).unwrap_or(own))
     }
 
     /// Where a new login on this PC keeps its tokens: the keychain if there's one. Runs a
@@ -291,7 +312,8 @@ impl Login {
         if before {
             self.forget_files().map_err(|f| unsaved(f.message))?;
         }
-        let note = LoginFile { tokens: self.kept, service: self.service.clone() };
+        let note =
+            LoginFile { tokens: self.kept, service: self.service.clone(), url: self.url.clone() };
         let note = serde_json::to_vec(&note).unwrap_or_default();
         store::write_atomic(&self.dir.join(LOGIN_FILE), &note)
             .map_err(|e| unsaved(e.to_string()))?;
@@ -383,6 +405,12 @@ impl Login {
                 self.place()
             ))
         })
+    }
+
+    /// Why the login's tokens can't be read, if they can't: a save stopped part-way leaves a note
+    /// without any.
+    pub fn unread(&self) -> Option<Failure> {
+        self.load().err()
     }
 
     /// Whether a load that found no tokens means none are saved (`Keychain::none_is_sure`).
