@@ -1372,7 +1372,11 @@ fn editing_keys(focused: &crate::app::Field) -> Vec<(&'static str, &'static str)
     } else {
         ("Enter", "save")
     };
-    let mut keys = vec![enter, ("Tab", "next field")];
+    let mut keys = match (focused.list.enter_fills, focused.list.tab_fills) {
+        (true, _) => vec![("Enter/Tab", "fill in")],
+        (false, true) => vec![enter, ("Tab", "fill in")],
+        (false, false) => vec![enter, ("Tab", "next field")],
+    };
     // A list shown only while focused counts before it's shown, so the keys a field will take
     // are known while another is focused (`keys_height`).
     if focused.list.picks > 0 || focused.list.focused_lines > 0 {
@@ -1758,7 +1762,8 @@ fn form_lines(
     // Room for the longest list a field shows only while it's focused, less what's listed now.
     let lists = || form.fields.iter().filter(|f| !f.hidden).map(|f| f.list.focused_lines);
     let most = lists().max().unwrap_or(0);
-    let shown = form.fields.get(form.focus).map_or(0, |f| f.list.focused_lines);
+    let shown =
+        form.fields.get(form.focus).map_or(0, |f| f.list.focused_lines.min(f.list.lines.len()));
     let slack = most.saturating_sub(shown) as u16;
     Scrolled { body, foot, cursor, focus, starts: Some(starts), slack }
 }

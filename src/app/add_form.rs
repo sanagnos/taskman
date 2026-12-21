@@ -350,26 +350,12 @@ impl App {
             }
         };
         let provider = self.projects[p].tracker.as_ref().map(|t| t.provider);
-        let line = |i: &Listed| {
+        list.window(found.len(), OPEN_ISSUES_SHOWN, |n| {
+            let i = found[n];
             let key = provider.map_or(i.key.clone(), |pr| pr.written_key(&i.key));
             let mine = if i.mine { " · assigned to you" } else { "" };
             format!("{key} {}{mine}", untrusted::line(&i.title))
-        };
-        list.picks = found.len();
-        list.at = list.at.filter(|&a| a < found.len());
-        list.scroll(OPEN_ISSUES_SHOWN);
-        let window = &found[list.top..(list.top + OPEN_ISSUES_SHOWN).min(found.len())];
-        list.lines = window.iter().map(|i| line(i)).collect();
-        if found.len() > OPEN_ISSUES_SHOWN {
-            let below = found.len() - list.top - window.len();
-            let more = [("↑", list.top), ("↓", below)]
-                .iter()
-                .filter(|(_, n)| *n > 0)
-                .map(|(arrow, n)| format!("{arrow} {n} more"))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            list.lines.push(format!("{more}; type to narrow"));
-        }
+        });
     }
 
     /// The key of the open issue highlighted under the Add form's Ticket field, in project `p`.

@@ -4,6 +4,7 @@
 
 use super::accounts::{account_defaults, account_rows, form_provider};
 use super::add_form;
+use super::folders::{self, Folders};
 use super::line_edit::{self, Edit};
 use super::projects::Choices;
 use super::settings::prefix_hint;
@@ -68,9 +69,31 @@ pub struct List {
     /// How many of the lines it lists only while its field is focused, focused now or not: forms
     /// keep room for the most any field lists, so they don't grow as the focus moves.
     pub focused_lines: usize,
+    /// Tab, and Enter too, puts something of the list's in the field, instead of moving on and
+    /// saving: a folder under Path (`folders::fills`).
+    pub tab_fills: bool,
+    pub enter_fills: bool,
 }
 
 impl List {
+    /// Lists `n` entries, each drawn by `row`: a window of `shown` of them around the highlight,
+    /// and a line saying how many more there are when they don't all fit.
+    pub(super) fn window(&mut self, n: usize, shown: usize, row: impl Fn(usize) -> String) {
+        self.picks = n;
+        self.at = self.at.filter(|&a| a < n);
+        self.scroll(shown);
+        let end = (self.top + shown).min(n);
+        self.lines = (self.top..end).map(row).collect();
+        let more: Vec<String> = [("↑", self.top), ("↓", n - end)]
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(arrow, n)| format!("{arrow} {n} more"))
+            .collect();
+        if !more.is_empty() {
+            self.lines.push(format!("{}; type to narrow", more.join(" · ")));
+        }
+    }
+
     /// The line highlighted.
     pub fn highlighted(&self) -> Option<usize> {
         self.at.and_then(|a| a.checked_sub(self.top))
@@ -96,7 +119,7 @@ impl List {
     }
 
     /// Scrolls the window of `shown` issues to keep the highlight in it.
-    pub(super) fn scroll(&mut self, shown: usize) {
+    fn scroll(&mut self, shown: usize) {
         if let Some(a) = self.at {
             self.top = self.top.min(a).max((a + 1).saturating_sub(shown));
         }
@@ -186,7 +209,13 @@ impl Field {
         let at = self.list.at.filter(|_| focused);
         let n = self.presets.len();
         self.list = match focused {
-            true => List { lines: self.presets.clone(), picks: n, at, top: 0, focused_lines: n },
+            true => List {
+                lines: self.presets.clone(),
+                picks: n,
+                at,
+                focused_lines: n,
+                ..List::default()
+            },
             false => List { focused_lines: n, ..List::default() },
         };
     }
@@ -262,6 +291,8 @@ pub struct Form {
     pub(super) stored: Option<String>,
     /// A project form's list of what its account can see, to pick the ticket prefix from.
     pub(super) choices: Option<Box<Choices>>,
+    /// A new project's form: the folders listed under Path, while it's focused.
+    pub(super) folders: Option<Box<Folders>>,
     /// The ticket prefix a project form filled in itself, which it may change again until the user
     /// types another.
     pub(super) suggested: Option<String>,
@@ -292,6 +323,7 @@ impl Form {
             checked: None,
             stored: None,
             choices: None,
+            folders: None,
             suggested: None,
             gh_host: None,
             spent: None,
@@ -374,6 +406,23 @@ pub(super) fn paste_into(form: &mut Form, text: &str) {
 }
 
 impl App {
+    /// Pastes into the active form, other than the Add form (`paste_into_add_form`). In a project
+    /// form what's pasted is looked at as what's typed is, so its lists follow it.
+    pub(super) fn paste_into_form(&mut self, text: &str) {
+        let form = match &mut self.mode {
+            Mode::Form(f) => f,
+            Mode::Settings(s) => &mut s.form,
+            _ => return,
+        };
+        paste_into(form, text);
+        if matches!(form.kind, FormKind::Project | FormKind::ProjectSettings(_)) {
+            let (label, at) = (form.fields[form.focus].label, form.focus);
+            let mut f = std::mem::replace(form, Box::new(Form::new(FormKind::Ticket, "", vec![])));
+            self.project_form_changed(&mut f, label, at);
+            self.put_form(f);
+        }
+    }
+
     pub(super) fn form_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let form = match &mut self.mode {
@@ -386,6 +435,7 @@ impl App {
         let ticket_form = matches!(form.kind, FormKind::Ticket);
         let url = form.fields[form.focus].url.clone();
         let preset = form.fields[form.focus].highlighted_preset();
+        let folder = folders::fills(form, key.code);
         let values: Vec<String> = form.fields.iter().map(|f| f.value.clone()).collect();
         let name = form.field("Name").map(|f| f.value.clone());
         match key.code {
@@ -403,9 +453,14 @@ impl App {
             KeyCode::Enter if preset.is_some() => {
                 form.fields[form.focus].value = preset.unwrap_or_default();
             }
+            // A folder listed under Path goes into it, and the next Enter adds what it shows.
+            KeyCode::Enter | KeyCode::Tab if folder.is_some() => {
+                form.fields[form.focus].value = folder.unwrap_or_default();
+                form.error = None;
+            }
             // ↑/↓ pick from the focused field's list, if it has one, and past its ends move between
             // fields, as they do otherwise, but never round from the last to the first. Tab
-            // always moves.
+            // always moves, but for a folder it fills in (above).
             KeyCode::Down | KeyCode::Up if form.fields[form.focus].list.picks > 0 => {
                 let down = key.code == KeyCode::Down;
                 let step = if down { 1 } else { -1 };

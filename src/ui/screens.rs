@@ -6,8 +6,8 @@
 //! need a wider screen, 160 by 40.
 
 use crate::app::test_support::{
-    acme_app, attach, attach_asleep, attach_crashed, attach_ended, ctrl, draw, draw_colours, key,
-    long_sidebar, offline,
+    acme_app, answer_folders, attach, attach_asleep, attach_crashed, attach_ended, ctrl, draw,
+    draw_colours, key, long_sidebar, new_project_form, offline,
 };
 use crate::app::{AgentAsk, AgentState, Mode, SettingsItem};
 use crate::store::Saved;
@@ -1436,6 +1436,43 @@ const PROJECTS: [(&str, &str); 7] = [
     ("SEC", "Security"),
     ("WEB", "Website"),
 ];
+
+/// The home folder on the new project screens: more folders than the list shows at once.
+const HOME: [&str; 9] =
+    ["*acme", "*tools", "Desktop", "Documents", "Downloads", "Music", "Pictures", "src", ".config"];
+
+/// The new project form as Path is typed: `typed` in the folder `dir`, which has `folders`.
+fn typing_a_path(typed: &str, dir: &str, folders: &[&str]) -> crate::app::App {
+    let mut app = first_run(true);
+    new_project_form(&mut app);
+    typed.chars().for_each(|c| app.on_key(key(KeyCode::Char(c))));
+    answer_folders(&mut app, dir, Ok(folders));
+    app
+}
+
+/// Nothing typed: the home folder's folders, repositories first.
+#[test]
+fn new_project_lists_the_home_folder() {
+    let mut app = typing_a_path("", "~", &HOME);
+    assert_snapshot!("new_project_at_80x24", draw(&mut app, 80, 24));
+    assert_snapshot!("new_project_at_60x20", draw(&mut app, 60, 20));
+}
+
+/// A few letters narrow the list, and ↓ highlights a folder to fill in.
+#[test]
+fn new_project_narrowed_by_a_few_letters() {
+    let mut app = typing_a_path("~/src/ac", "~/src", &["*acme", "*acme-web", "accounts", "web"]);
+    app.on_key(key(KeyCode::Down));
+    assert_snapshot!("new_project_narrowed_at_80x24", draw(&mut app, 80, 24));
+    assert_snapshot!("new_project_narrowed_at_60x20", draw(&mut app, 60, 20));
+}
+
+#[test]
+fn new_project_with_nothing_matching() {
+    let mut app = typing_a_path("~/src/xyz", "~/src", &["*acme", "web"]);
+    assert_snapshot!("new_project_nothing_matching_at_80x24", draw(&mut app, 80, 24));
+    assert_snapshot!("new_project_nothing_matching_at_60x20", draw(&mut app, 60, 20));
+}
 
 /// Jira picked: its site, then a new account's fields in the same form, the token to paste last.
 #[test]
