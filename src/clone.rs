@@ -290,6 +290,25 @@ pub fn check_path(
     check_path_with(path, real, records, &near, drives, safe_path)
 }
 
+/// What a project at `repo` means for sandboxed tickets when it's the user's home folder, or a
+/// folder around it, for the user to read: None when it's neither. Every project under home has
+/// its clones there too, beside it, and none goes in a project's folder (`check_path`).
+pub fn around_home(repo: &Path) -> Option<String> {
+    let home = crate::store::home();
+    let real = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    let what = if repo == home || repo == real {
+        "~ is your whole home folder".to_string()
+    } else if home.starts_with(repo) || real.starts_with(repo) {
+        format!("{} holds your whole home folder", crate::untrusted::path(repo))
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{what}, so while it's a project, no project inside it has a place for a sandboxed \
+         ticket's copy"
+    ))
+}
+
 /// The folders a clone must stay apart from, besides other clones (`check_path`).
 struct Near<'a> {
     projects: &'a [PathBuf],
@@ -337,6 +356,17 @@ fn check_path_with(
     }
     for repo in near.projects {
         let mut folders = with_real(repo);
+        // Said apart from the rest, with what to do: nothing on screen tells that a project
+        // elsewhere keeps this ticket's clone from being made.
+        if folders.iter().any(|f| path.starts_with(f) || real.starts_with(f)) {
+            let why = around_home(repo).unwrap_or_else(|| {
+                format!("it's inside the project at {}", crate::untrusted::path(repo))
+            });
+            return Err(format!(
+                "{shown} can't hold a clone: {why}. Delete that project in Settings to use \
+                 sandboxed tickets here, or start this one as a normal session"
+            ));
+        }
         folders.extend(with_real(&repo.join(".git")));
         // A project whose git folders can't be found could have them anywhere: no clone goes
         // anywhere until they can. A folder seen to hold no git at all (an agent's folder-only
@@ -1714,7 +1744,27 @@ pub(crate) mod tests {
         (other.path, other.real) = (path.join("inner"), path.join("inner"));
         assert!(check(&path, &[other], &project, &[]).unwrap_err().contains("taken"));
         let inside = root.join("project/clone");
-        assert!(check(&inside, &[], &project, &[]).unwrap_err().contains("project"));
+        let why = check(&inside, &[], &project, &[]).unwrap_err();
+        assert!(why.contains("inside the project at") && why.contains("Delete that"), "{why}");
+        // The home folder, or one around it, as a project leaves no place under home: it says so.
+        let in_home = crate::store::home().join("src/acme-ENG-52");
+        for (project, what) in [
+            (crate::store::home(), "~ is your whole home folder, so"),
+            (PathBuf::from("/home"), "/home holds your whole home folder, so"),
+        ] {
+            let why = check_path_with(
+                &in_home,
+                &in_home,
+                &[],
+                &Near { projects: &[project], worktrees: &[], private: &[] },
+                &[],
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert!(why.contains(what) && why.contains("as a normal session"), "{why}");
+        }
+        assert_eq!(around_home(&crate::store::home().join("src")), None);
+        assert_eq!(around_home(Path::new("/srv")), None);
         assert!(check(&root, &[], &project, &[]).unwrap_err().contains("project"));
         let drive = [root.join("clones")];
         assert!(check(&path, &[], &[], &drive).unwrap_err().contains("Windows"));
@@ -1745,7 +1795,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(plain.join("notes")).unwrap();
         assert_eq!(check(&path, &[], std::slice::from_ref(&plain), &[]), Ok(()));
         let why = check(&plain.join("clone"), &[], std::slice::from_ref(&plain), &[]).unwrap_err();
-        assert!(why.contains("in or around the project"), "{why}");
+        assert!(why.contains("inside the project at"), "{why}");
         // What git could take for a repository refuses: a `.git`, or a `HEAD` with `refs` or a
         // `commondir`, which names where its objects and refs are. Any one of a git folder's
         // entries alone doesn't.
