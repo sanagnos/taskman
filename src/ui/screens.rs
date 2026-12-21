@@ -1467,6 +1467,36 @@ fn new_project_narrowed_by_a_few_letters() {
     assert_snapshot!("new_project_narrowed_at_60x20", draw(&mut app, 60, 20));
 }
 
+/// Where the list doesn't fit under what's typed, the form scrolls to what Enter would take, in
+/// this list and in the tracker's.
+#[test]
+fn a_small_screen_shows_the_highlighted_row() {
+    let check = |app: &mut crate::app::App, label: &str, rows: usize| {
+        for n in 0..rows {
+            app.on_key(key(KeyCode::Down));
+            let screen = draw(app, 60, 20);
+            let Mode::Settings(s) = &app.mode else { panic!("Settings closed") };
+            let list = &s.form.fields.iter().find(|f| f.label == label).unwrap().list;
+            let row = list.lines[list.highlighted().expect("nothing highlighted")].trim_end();
+            assert!(screen.contains(row), "{label}'s row {n}, {row:?}:\n{screen}");
+        }
+        draw(app, 60, 20)
+    };
+    let mut app = typing_a_path("", "~", &HOME);
+    let last = check(&mut app, "Path", HOME.len() - 1);
+    assert_snapshot!("new_project_last_folder_at_60x20", last);
+    // Typing goes back to the field.
+    app.on_key(key(KeyCode::Char('d')));
+    assert!(draw(&mut app, 60, 20).contains("  d "));
+    let mut app = first_run(true);
+    new_jira_project(&mut app);
+    type_into(&mut app, "Token", "ATATT-mock-token");
+    app.on_key(key(KeyCode::Tab));
+    crate::app::test_support::answer_choices(&mut app, Ok(&PROJECTS));
+    let last = check(&mut app, "Project", PROJECTS.len());
+    assert_snapshot!("first_run_3_last_project_at_60x20", last);
+}
+
 #[test]
 fn new_project_with_nothing_matching() {
     let mut app = typing_a_path("~/src/xyz", "~/src", &["*acme", "web"]);

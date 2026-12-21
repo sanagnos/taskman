@@ -1734,7 +1734,9 @@ fn form_lines(
             }
         }));
         if focused {
-            if let Some((line, _)) = cursor {
+            // The highlight rather than the cursor, when a small screen has no room for both: it's
+            // what Enter takes.
+            if let Some((line, _)) = cursor.filter(|_| highlighted.is_none()) {
                 at = line;
             }
             focus = Some(Focus { lines: start..text.len(), header, at });

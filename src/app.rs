@@ -579,7 +579,7 @@ pub struct App {
     checks: u64,
     /// The folders being read for the new project form (`App::list_folders`). The App's rather
     /// than the form's, so opening the form again doesn't start more beside those that hang.
-    folder_reads: Vec<PathBuf>,
+    folder_reads: Vec<folders::Read>,
     /// The OS keychain the account form can save a token to, once found (`Keychain::probe`); None
     /// where there's none, as on WSL or a server, and until the check at start is done.
     pub keychain: Option<crate::keychain::Keychain>,

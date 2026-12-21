@@ -45,15 +45,26 @@ pub(super) struct Folders {
     shown: Vec<String>,
 }
 
+/// A folder being read (`App::folder_reads`).
+pub(super) struct Read {
+    pub(super) dir: PathBuf,
+    /// What it has said so far. Kept here as the form drops what it lists, and a read that hangs
+    /// after the names has nothing more to say to the form that asks for the folder next.
+    so_far: Option<Listing>,
+}
+
 /// The folders in a folder, as far as it was read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Listing {
     /// Repositories first, then by name.
     folders: Vec<Folder>,
-    /// Links are among them, once looked at: until then a name typed in full may be one's.
-    links: bool,
-    /// The read stopped before the end, so there may be more.
+    /// The read is over. Until then repositories may be unmarked and links aren't listed, so a
+    /// name typed in full may be one's.
+    over: bool,
+    /// The read stopped before it had them all, so there may be more.
     cut: bool,
+    /// It stopped before it had looked into them all, so repositories may be unmarked.
+    unmarked: bool,
     /// Folders left out because the field couldn't hold their names, or show them as they are: not
     /// UTF-8, or with characters that act on a terminal or draw as nothing.
     unnamed: usize,
@@ -145,7 +156,7 @@ pub(super) fn fills(form: &Form, key: KeyCode) -> Option<String> {
         return fill(typed.start);
     }
     match found[..] {
-        [only] if tab && listing.links && !listing.cut => {
+        [only] if tab && listing.over && !listing.cut => {
             let whole = only.name.to_lowercase() == typed.start.to_lowercase();
             if whole && !typed.bare { None } else { fill(&only.name) }
         }
@@ -179,7 +190,19 @@ fn folder_rows(form: &mut Form) {
                     format!("{}  {}", if f.repo { "repo" } else { "    " }, f.name)
                 });
                 shown = found.iter().map(|f| f.name.clone()).collect();
-                hint = said(&typed, field.value.trim().is_empty(), &found, listing);
+                if listing.over || !found.is_empty() {
+                    let empty = field.value.trim().is_empty();
+                    hint = said(&typed, empty, list.at.is_some(), &found, listing);
+                }
+                // On the last line when that says how many more there are, so there's never a line
+                // more than the form keeps room for.
+                if !listing.over {
+                    let reading = format!("Reading {}…", written(&folders.dir));
+                    match list.lines.get_mut(SHOWN) {
+                        Some(more) => *more = more.replace("type to narrow", "still reading…"),
+                        None => list.lines.push(reading),
+                    }
+                }
             }
         }
     }
@@ -199,11 +222,20 @@ pub(super) fn left(form: &mut Form) {
     folder_rows(form);
 }
 
-/// What the hint says of the folders `found` for what's `typed` (nothing at all, when `empty`).
-fn said(typed: &Typed, empty: bool, found: &[&Folder], listing: &Listing) -> String {
+/// What the hint says of the folders `found` for what's `typed` (nothing at all, when `empty`), one
+/// of them `highlighted` or none.
+fn said(
+    typed: &Typed,
+    empty: bool,
+    highlighted: bool,
+    found: &[&Folder],
+    listing: &Listing,
+) -> String {
     let dir = written(&typed.dir);
     let exact = found.iter().any(|f| f.name == typed.start);
-    let mut said = if empty {
+    let mut said = if highlighted {
+        "Enter or Tab fills in the highlighted folder".to_string()
+    } else if empty {
         match found {
             [] => "a repository or any folder: type its path".into(),
             _ => {
@@ -212,9 +244,12 @@ fn said(typed: &Typed, empty: bool, found: &[&Folder], listing: &Listing) -> Str
         }
     } else if typed.start.is_empty() {
         match found {
-            [] => "Enter adds this folder; it has none in it to choose".to_string(),
+            [] if listing.cut => "Enter adds this folder".into(),
+            [] => "Enter adds this folder; it has none in it to choose".into(),
             _ => "Enter adds this folder, or ↑/↓ to choose one in it".into(),
         }
+    } else if found.is_empty() && listing.cut {
+        format!("no folder read in {dir} starts with {}", untrusted::line(typed.start))
     } else if found.is_empty() {
         format!("no folder in {dir} starts with {}", untrusted::line(typed.start))
     } else if exact && typed.bare {
@@ -226,10 +261,15 @@ fn said(typed: &Typed, empty: bool, found: &[&Folder], listing: &Listing) -> Str
     } else {
         "↑/↓ to choose, or keep typing".into()
     };
-    if listing.cut {
-        // Typing more doesn't find those: only the ones read are matched.
-        said.push_str(". There may be more than these: type the name in full if it isn't listed");
-    }
+    // Typing more doesn't find those missing, as only the ones read are matched.
+    said.push_str(match (listing.cut, listing.unmarked) {
+        (true, true) => {
+            ". Some may not be listed or marked: type the name in full if it isn't here"
+        }
+        (true, false) => ". Some may not be listed: type the name in full if it isn't here",
+        (false, true) => ". Some repositories may not be marked",
+        (false, false) => "",
+    });
     match listing.unnamed {
         0 => {}
         1 => said.push_str(". One more isn't listed: its name has characters that can't be shown"),
@@ -256,7 +296,10 @@ impl App {
             Some(field) => {
                 let dir = typed(&field.value).dir;
                 if form.folders.as_ref().is_none_or(|f| f.dir != dir) {
-                    form.folders = Some(Box::new(Folders { dir, got: None, shown: Vec::new() }));
+                    // Still being read for an earlier form, or since the path was last here.
+                    let read = self.folder_reads.iter().find(|r| r.dir == dir);
+                    let got = read.and_then(|r| r.so_far.clone()).map(Ok);
+                    form.folders = Some(Box::new(Folders { dir, got, shown: Vec::new() }));
                 }
                 self.read_folders(form);
             }
@@ -271,11 +314,11 @@ impl App {
     /// typed.
     fn read_folders(&mut self, form: &Form) {
         let Some(f) = form.folders.as_ref().filter(|f| f.got.is_none()) else { return };
-        if self.folder_reads.len() >= READS || self.folder_reads.contains(&f.dir) {
+        if self.folder_reads.len() >= READS || self.folder_reads.iter().any(|r| r.dir == f.dir) {
             return;
         }
         let dir = f.dir.clone();
-        self.folder_reads.push(dir.clone());
+        self.folder_reads.push(Read { dir: dir.clone(), so_far: None });
         // Unit tests answer with `Msg::Folders` themselves: what they type names folders of the
         // machine they run on.
         if cfg!(test) {
@@ -287,7 +330,9 @@ impl App {
             let so_far = |l: &Listing| {
                 reporter.send(Msg::Folders(dir.clone(), Ok(l.clone()), false));
             };
-            let got = read(&dir, &store::home(), cfg!(target_os = "macos"), LIMIT, so_far);
+            let until = Instant::now() + LIMIT;
+            let late = || Instant::now() >= until;
+            let got = read(&dir, &store::home(), cfg!(target_os = "macos"), late, so_far);
             Msg::Folders(dir, got, true)
         };
         self.reporter().spawn(what, work, move |e| Msg::Folders(failed, Err(e), true));
@@ -297,7 +342,9 @@ impl App {
     /// it's still the folder typed, whichever form asked.
     pub(super) fn folders_read(&mut self, dir: &Path, got: Result<Listing, String>, over: bool) {
         if over {
-            self.folder_reads.retain(|d| d != dir);
+            self.folder_reads.retain(|r| r.dir != dir);
+        } else if let Some(read) = self.folder_reads.iter_mut().find(|r| r.dir == dir) {
+            read.so_far = got.as_ref().ok().cloned();
         }
         let form = match &mut self.mode {
             Mode::Settings(s) => &mut s.form,
@@ -320,7 +367,7 @@ impl App {
     }
 }
 
-/// The folders in `dir`, looked at for `limit` at most. `so_far` gets the names as soon as they're
+/// The folders in `dir`, looked at until it's `late`. `so_far` gets the names as soon as they're
 /// read, and again with the repositories marked, before a next step that could hang: looking into
 /// a folder can wait on a mount whose server is gone, and following a link can lead to one. Only
 /// this one folder is read, so links that loop only fail to resolve. `mac` leaves alone the folders
@@ -329,11 +376,9 @@ fn read(
     dir: &Path,
     home: &Path,
     mac: bool,
-    limit: Duration,
+    late: impl Fn() -> bool,
     so_far: impl Fn(&Listing),
 ) -> Result<Listing, String> {
-    let until = Instant::now() + limit;
-    let late = || Instant::now() >= until;
     let entries = std::fs::read_dir(dir).map_err(|e| {
         let dir = written(dir);
         match e.kind() {
@@ -370,6 +415,7 @@ fn read(
     let marked = |folder: &Path| !(mac && asks(folder, dir, home)) && repository(folder);
     for f in &mut listing.folders {
         if late() {
+            listing.unmarked = true;
             break;
         }
         f.repo = marked(&dir.join(&f.name));
@@ -383,12 +429,18 @@ fn read(
             listing.cut = true;
             break;
         }
-        let Ok(folder) = std::fs::canonicalize(dir.join(&name)) else { continue };
+        let link = dir.join(&name);
+        // On its word that it's a folder: following it is what could have macOS ask.
+        if mac && std::fs::read_link(&link).is_ok_and(|to| asks(&dir.join(to), dir, home)) {
+            listing.folders.push(Folder { name, repo: false });
+            continue;
+        }
+        let Ok(folder) = std::fs::canonicalize(link) else { continue };
         if folder.is_dir() {
             listing.folders.push(Folder { name, repo: marked(&folder) });
         }
     }
-    listing.links = true;
+    listing.over = true;
     listing.sort();
     Ok(listing)
 }
@@ -406,16 +458,27 @@ fn repository(folder: &Path) -> bool {
 /// folders, and drives. Only once the path typed goes into one is it read, as the user asked.
 fn asks(folder: &Path, dir: &Path, home: &Path) -> bool {
     const HOME: [&str; 7] =
-        ["Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures"];
+        ["desktop", "documents", "downloads", "library", "movies", "music", "pictures"];
+    // Compared in lower case, as macOS takes a path in any, and with a link's `..` followed.
+    let plain = |p: &Path| {
+        let lower = PathBuf::from(p.to_string_lossy().to_lowercase());
+        lower.components().fold(PathBuf::new(), |mut path, c| {
+            match c {
+                Component::ParentDir => _ = path.pop(),
+                c => path.push(c),
+            }
+            path
+        })
+    };
+    let home = plain(home);
     let place = |p: &Path| -> Option<PathBuf> {
-        let (root, drive) = match p.strip_prefix(home) {
-            Ok(_) => (home, false),
-            Err(_) => (Path::new("/Volumes"), true),
+        let p = plain(p);
+        let (root, drive) = match p.starts_with(&home) {
+            true => (home.as_path(), false),
+            false => (Path::new("/volumes"), true),
         };
-        let Component::Normal(name) = p.strip_prefix(root).ok()?.components().next()? else {
-            return None;
-        };
-        (drive || HOME.iter().any(|h| name.eq_ignore_ascii_case(h))).then(|| root.join(name))
+        let name = p.strip_prefix(root).ok()?.components().next()?;
+        (drive || HOME.iter().any(|h| name.as_os_str() == *h)).then(|| root.join(name))
     };
     place(folder).is_some_and(|p| place(dir) != Some(p))
 }
@@ -428,16 +491,21 @@ pub(crate) fn listing(names: &[&str]) -> Listing {
         None => Folder { name: name.to_string(), repo: false },
     };
     let mut listing =
-        Listing { folders: names.iter().map(folder).collect(), links: true, ..Listing::default() };
+        Listing { folders: names.iter().map(folder).collect(), over: true, ..Listing::default() };
     listing.sort();
     listing
 }
 
 #[cfg(test)]
 impl Listing {
-    /// As it is before the links are looked at.
-    pub(crate) fn before_links(self) -> Self {
-        Listing { links: false, ..self }
+    /// As it is while the read goes on.
+    pub(crate) fn so_far(self) -> Self {
+        Listing { over: false, ..self }
+    }
+
+    /// As it is when the read stopped before it had them all, or before it had looked into them.
+    pub(crate) fn stopped(self, cut: bool, unmarked: bool) -> Self {
+        Listing { cut, unmarked, ..self }
     }
 }
 
@@ -484,9 +552,10 @@ mod tests {
     }
 
     /// What `read` finds in `dir`, and what it said on the way.
-    fn reads(dir: &Path, limit: Duration) -> (Result<Listing, String>, Vec<Listing>) {
+    fn reads(dir: &Path, late: bool) -> (Result<Listing, String>, Vec<Listing>) {
         let so_far = RefCell::new(Vec::new());
-        let got = read(dir, &store::home(), false, limit, |l| so_far.borrow_mut().push(l.clone()));
+        let got =
+            read(dir, &store::home(), false, || late, |l| so_far.borrow_mut().push(l.clone()));
         (got, so_far.into_inner())
     }
 
@@ -495,8 +564,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
-
-    const LONG: Duration = Duration::from_secs(60);
 
     #[test]
     fn reads_the_names_first_then_the_marks_then_where_links_lead() {
@@ -513,12 +580,12 @@ mod tests {
         symlink("loop-b", dir.join("loop-a")).unwrap();
         symlink("loop-a", dir.join("loop-b")).unwrap();
         symlink(".", dir.join("to-itself")).unwrap();
-        let (got, so_far) = reads(&dir, LONG);
+        let (got, so_far) = reads(&dir, false);
         let folders = ["*acme", "*elsewhere", "*linked-git", "notes", "worktree"];
         assert_eq!(so_far.len(), 2);
         let plain: Vec<&str> = folders.iter().map(|f| f.trim_start_matches('*')).collect();
-        assert_eq!(so_far[0], Listing { links: false, ..listing(&plain) });
-        assert_eq!(so_far[1], Listing { links: false, ..listing(&folders) });
+        assert_eq!(so_far[0], listing(&plain).so_far());
+        assert_eq!(so_far[1], listing(&folders).so_far());
         assert_eq!(got, Ok(listing(&[&folders[..], &["*to-a-repo", "to-itself"]].concat())));
     }
 
@@ -526,34 +593,43 @@ mod tests {
     fn a_read_stops_at_its_limits_and_says_so() {
         let dir = scratch("cut");
         std::fs::create_dir(dir.join("acme")).unwrap();
-        let (got, _) = reads(&dir, Duration::ZERO);
+        let (got, _) = reads(&dir, true);
         assert!(got.unwrap().cut);
+        // Out of time once the names are read: not all marked, and a link not followed.
+        let stops = || {
+            let late = std::cell::Cell::new(false);
+            read(&dir, &store::home(), false, || late.get(), |_| late.set(true))
+        };
+        assert_eq!(stops(), Ok(listing(&["acme"]).stopped(false, true)));
+        symlink("acme", dir.join("link")).unwrap();
+        assert_eq!(stops(), Ok(listing(&["acme"]).stopped(true, true)));
+        std::fs::remove_file(dir.join("link")).unwrap();
         for n in 0..=MOST {
             std::fs::write(dir.join(n.to_string()), "").unwrap();
         }
-        let (got, _) = reads(&dir, LONG);
+        let (got, _) = reads(&dir, false);
         assert!(got.unwrap().cut);
         for n in 0..10 {
             std::fs::remove_file(dir.join(n.to_string())).unwrap();
         }
-        let (got, _) = reads(&dir, LONG);
+        let (got, _) = reads(&dir, false);
         assert_eq!(got, Ok(listing(&["acme"])));
     }
 
     #[test]
     fn says_why_a_folder_cannot_be_read() {
         let dir = scratch("errors");
-        let (got, _) = reads(&dir.join("gone"), LONG);
+        let (got, _) = reads(&dir.join("gone"), false);
         assert_eq!(got, Err(format!("{} isn't there", dir.join("gone").display())));
         std::fs::write(dir.join("file"), "").unwrap();
-        let (got, _) = reads(&dir.join("file"), LONG);
+        let (got, _) = reads(&dir.join("file"), false);
         assert_eq!(got, Err(format!("{} isn't a folder", dir.join("file").display())));
         let shut = dir.join("shut");
         std::fs::create_dir(&shut).unwrap();
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
         // Root reads it all the same.
         if std::fs::read_dir(&shut).is_err() {
-            let (got, _) = reads(&shut, LONG);
+            let (got, _) = reads(&shut, false);
             assert!(
                 got.unwrap_err().ends_with("can't be read (no permission): type the path in full")
             );
@@ -575,7 +651,7 @@ mod tests {
         }
         // macOS's file system takes no such name.
         let latin1 = std::fs::create_dir(dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9"))).is_ok();
-        let (got, _) = reads(&dir, LONG);
+        let (got, _) = reads(&dir, false);
         let got = got.unwrap();
         assert_eq!(got.unnamed, odd.len() + usize::from(latin1));
         assert_eq!(got.folders.len(), 6);
@@ -600,6 +676,19 @@ mod tests {
         }
     }
 
+    /// Listed on its word: nothing is there, which following it would have found.
+    #[test]
+    fn a_link_into_a_folder_macos_asks_about_is_not_followed() {
+        let home = scratch("mac-home");
+        std::fs::create_dir_all(home.join("Documents/.git")).unwrap();
+        std::fs::create_dir_all(home.join("src/.git")).unwrap();
+        symlink("Documents/gone", home.join("docs")).unwrap();
+        symlink("src/gone", home.join("gone")).unwrap();
+        let on = |mac| read(&home, &home, mac, || false, |_| {});
+        assert_eq!(on(true), Ok(listing(&["*src", "docs", "Documents"])));
+        assert_eq!(on(false), Ok(listing(&["*src", "*Documents"])));
+    }
+
     #[test]
     fn leaves_alone_the_folders_macos_asks_about_until_the_path_goes_in() {
         let home = Path::new("/Users/tester");
@@ -610,6 +699,9 @@ mod tests {
         assert!(check("/Users/tester/Documents/acme", "/Users/tester"));
         assert!(check("/Users/tester/Documents/acme", "/Users/tester/Desktop"));
         assert!(!check("/Users/tester/Documents/acme", "/Users/tester/Documents"));
+        // The path typed in another case, and a link's target as it's written.
+        assert!(check("/users/TESTER/documents", "/users/TESTER"));
+        assert!(check("/Users/tester/src/../Documents/acme", "/Users/tester/src"));
         assert!(!check("/Users/tester/src", "/Users/tester"));
         assert!(!check("/Users/tester", "/Users"));
         // Each drive is asked about on its own.

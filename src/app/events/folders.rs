@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::folders::listing;
 use std::path::{Path, PathBuf};
 
 // ---- the folders listed under a new project's Path ------------------------------------------
@@ -30,8 +31,11 @@ fn press(app: &mut App, code: KeyCode) {
     app.on_key(key(code));
 }
 
-fn home(path: &str) -> PathBuf {
-    store::home().join(path)
+/// The names in the home folder's `path` come in, and the read goes on.
+fn so_far(app: &mut App, path: &str, names: &[&str]) {
+    let dir = store::home().join(path).components().collect();
+    app.tx.send(Msg::Folders(dir, Ok(listing(names).so_far()), false)).unwrap();
+    app.drain_messages();
 }
 
 #[test]
@@ -178,12 +182,9 @@ fn leaving_the_list_with_a_folder_highlighted_changes_nothing() {
 /// The names come before the marks and the links, which can move and add to them.
 #[test]
 fn the_highlight_stays_on_its_folder_as_the_rest_comes_in() {
-    use crate::app::folders::listing;
     let mut app = open();
     type_text(&mut app, "~/s");
-    let names = || Ok(listing(&["scratch", "sites", "src"]).before_links());
-    app.tx.send(Msg::Folders(home(""), names(), false)).unwrap();
-    app.drain_messages();
+    so_far(&mut app, "", &["scratch", "sites", "src"]);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     assert_eq!(highlighted(&app).as_deref(), Some("sites"));
@@ -196,8 +197,7 @@ fn the_highlight_stays_on_its_folder_as_the_rest_comes_in() {
     // Until the links are in, the only match isn't known to be: `~/s` may be a link itself.
     let mut app = open();
     type_text(&mut app, "~/s");
-    app.tx.send(Msg::Folders(home(""), Ok(listing(&["src"]).before_links()), false)).unwrap();
-    app.drain_messages();
+    so_far(&mut app, "", &["src"]);
     press(&mut app, KeyCode::Tab);
     assert_eq!((field(&app, "Path").as_str(), focused(&app)), ("~/s", "Tracker"));
 }
@@ -224,7 +224,9 @@ fn a_folder_no_longer_typed_is_not_listed_when_it_answers() {
 fn folders_that_hang_hold_up_neither_typing_nor_more_than_a_few_reads() {
     let mut app = open();
     type_text(&mut app, "/a/b/c/d/e");
-    let hung: Vec<PathBuf> = app.folder_reads.clone();
+    let reading =
+        |app: &App| -> Vec<PathBuf> { app.folder_reads.iter().map(|r| r.dir.clone()).collect() };
+    let hung = reading(&app);
     assert_eq!(hung.len(), 3);
     assert_eq!(rows(&app), ["Reading /a/b/c/d…"]);
     // The same folder again, and the form again: none are added.
@@ -232,13 +234,79 @@ fn folders_that_hang_hold_up_neither_typing_nor_more_than_a_few_reads() {
     press(&mut app, KeyCode::Esc);
     new_project_form(&mut app);
     type_text(&mut app, "/a/b/c/d/e");
-    assert_eq!(app.folder_reads, hung);
+    assert_eq!(reading(&app), hung);
     let first = hung[0].display().to_string();
     answer_folders(&mut app, &first, Ok(&["x"]));
     assert_eq!(app.folder_reads.len(), 3);
-    assert_eq!(app.folder_reads.last().map(PathBuf::as_path), Some(Path::new("/a/b/c/d")));
+    assert_eq!(app.folder_reads.last().map(|r| r.dir.as_path()), Some(Path::new("/a/b/c/d")));
     answer_folders(&mut app, "/a/b/c/d", Ok(&["east", "west"]));
     assert_eq!(rows(&app), ["east"]);
+}
+
+/// A mount in the folder whose server is gone: the read hangs looking into it, after the names.
+#[test]
+fn a_folder_whose_read_hangs_after_the_names_is_listed_each_time_it_is_typed() {
+    let mut app = open();
+    app.on_key(ctrl('u'));
+    so_far(&mut app, "", &["acme", "nas", "src"]);
+    let listed = ["acme", "nas", "src", "Reading ~…"];
+    assert_eq!(rows(&app), listed);
+    // Focus leaves Path and comes back.
+    press(&mut app, KeyCode::Tab);
+    assert!(rows(&app).is_empty());
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(rows(&app), listed);
+    // Another folder is typed, then this one again.
+    type_text(&mut app, "~/src/");
+    answer_folders(&mut app, "~/src", Ok(&["web"]));
+    assert_eq!(rows(&app), ["web"]);
+    app.on_key(ctrl('u'));
+    assert_eq!(rows(&app), listed);
+    // The form is closed and opened.
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    new_project_form(&mut app);
+    assert_eq!(rows(&app), listed);
+    let home = store::home();
+    assert_eq!(app.folder_reads.iter().filter(|r| r.dir == home).count(), 1);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(field(&app, "Path"), "~/acme/");
+}
+
+/// What isn't known is never said: a link typed may not be listed yet, nor a folder past where the
+/// read stopped.
+#[test]
+fn a_list_in_part_says_so() {
+    let mut app = open();
+    type_text(&mut app, "~/x");
+    so_far(&mut app, "", &["acme"]);
+    assert_eq!(rows(&app), ["Reading ~…"]);
+    assert_eq!(hint(&app), "the folder you work in: a repository, or any folder");
+    let stops = |app: &mut App, cut, unmarked| {
+        let got = listing(&["acme", "web"]).stopped(cut, unmarked);
+        app.tx.send(Msg::Folders(store::home(), Ok(got), true)).unwrap();
+        app.drain_messages();
+    };
+    stops(&mut app, true, false);
+    assert_eq!(
+        hint(&app),
+        "no folder read in ~ starts with x. Some may not be listed: type the name in full if it isn't here"
+    );
+    app.on_key(ctrl('u'));
+    type_text(&mut app, "~/");
+    stops(&mut app, false, true);
+    assert_eq!(
+        hint(&app),
+        "Enter adds this folder, or ↑/↓ to choose one in it. Some repositories may not be marked"
+    );
+    press(&mut app, KeyCode::Down);
+    assert!(hint(&app).starts_with("Enter or Tab fills in the highlighted folder."));
+    // The line that says how many more there are says it's still reading, not one under it.
+    let mut app = open();
+    app.on_key(ctrl('u'));
+    so_far(&mut app, "", &["a", "b", "c", "d", "e", "f", "g"]);
+    assert_eq!(rows(&app), ["a", "b", "c", "d", "e", "↓ 2 more; still reading…"]);
 }
 
 #[test]

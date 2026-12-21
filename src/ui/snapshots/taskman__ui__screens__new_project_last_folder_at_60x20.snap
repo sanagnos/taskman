@@ -1,0 +1,24 @@
+---
+source: src/ui/screens.rs
+expression: last
+---
+" taskman    │                                               "
+" ╭ Settings ──────────────────────────────────────────────╮ "
+" │ GENERAL                  │ New project                 │ "
+" │  General                 │ ↑ 1 more                    │ "
+" │                          │   Enter or Tab fills in the │ "
+" │ PROJECTS                 │   highlighted folder        │ "
+" │▸ + new project           │         Documents           │ "
+" │                          │         Downloads           │ "
+" │ ACCOUNTS                 │         Music               │ "
+" │  + new account           │         Pictures            │ "
+" │                          │         src                 │ "
+" │ HELP                     │ ↓ 1 more                    │ "
+" │  Help & feedback         │                             │ "
+" │                          │                             │ "
+" │                          │                             │ "
+" │                          │ ↑/↓ choose                  │ "
+" │                          │ Enter/Tab fill in           │ "
+" │                          │ Esc back to list            │ "
+" ╰────────────────────────────────────────────────────────╯ "
+" ^a menu · ^a ^a next waiting · ^a ? help                   "
