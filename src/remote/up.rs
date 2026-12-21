@@ -1,10 +1,11 @@
 //! `taskman remote up`: creates the box the first time, once its price is agreed to, starts it when
-//! it's stopped, waits for it and attaches. A box that's stopping is waited on, then started; one
-//! starting already is joined.
-//! When the service has no room for the box's type, a faster type it offers can be taken for this
-//! one start, at the prompt or with `--type`.
+//! it's stopped, brings it back when it's parked, waits for it and attaches. A box that's stopping
+//! is waited on, then started; one starting already is joined. One being parked, or parked while
+//! `up` waited, is left alone: a park is undone only by an `up` run after it. When the service has
+//! no room for the box's type, a faster type it offers can be taken for this one start, at the
+//! prompt or with `--type`.
 
-use super::api::{BoxType, BoxWithTimer, Operation, RemoteBox};
+use super::api::{BoxType, BoxWithTimer, Operation, Problem, RemoteBox};
 use super::attach::{self, the_box};
 use super::auth::Session;
 use super::client::{self, Body, Client, Request};
@@ -41,14 +42,22 @@ const ROUNDS: usize = 7;
 /// stopping, or a create of this `up`'s own still being made.
 const AGAIN: Duration = Duration::from_secs(2);
 
-/// How long `up` waits: on a create, and on anything else.
+/// The least `up` waits on a parked box coming back, however long ago the clocks say it began.
+const LEAST_RESTORE: Duration = Duration::from_secs(60);
+
+/// How long `up` waits: on a create, on a parked box coming back, and on anything else.
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub create: Duration,
+    pub restore: Duration,
     pub start: Duration,
 }
 
-pub const LIMITS: Limits = Limits { create: operation::CREATE_LIMIT, start: operation::LIMIT };
+pub const LIMITS: Limits = Limits {
+    create: operation::CREATE_LIMIT,
+    restore: operation::RESTORE_LIMIT,
+    start: operation::LIMIT,
+};
 
 pub fn up(
     client: &Client,
@@ -74,16 +83,20 @@ pub fn up(
     let mut key = None;
     let mut no_room_last = None;
     let mut seen = false;
+    let mut read = None;
     let mut agreed = None;
-    for _ in 0..ROUNDS {
+    for n in 0..ROUNDS {
         let mut start = Start {
             type_id: type_id.as_deref(),
             key: &mut key,
             seen: &mut seen,
+            first: n == 0,
+            read: &mut read,
             create: up.create,
             agreed: &mut agreed,
             by: began + limits.start,
             create_by: began + limits.create,
+            restore: limits.restore,
             pause: &mut *pause,
             confirm: &mut *confirm,
         };
@@ -99,7 +112,16 @@ pub fn up(
                 // A create it joined takes its box away as it fails, and this `up` creates none
                 // in its place (`Start::seen`): a yes would come to nothing.
                 let joined_create = seen && creating;
-                if joined_create || !offer(&t, creating) {
+                // A yes is a command of its own, about the box as the failed start left it: read
+                // before the question, or not asked.
+                let left = if creating {
+                    None
+                } else {
+                    let by = Some(Instant::now() + client::BRIEF);
+                    the_box(&session, by).ok().flatten().map(|b| Seen::of(&b))
+                };
+                let unread = !creating && left.is_none();
+                if joined_create || unread || !offer(&t, creating) {
                     let id = untrusted::line(&t.id);
                     let rate = status::rate(&t).map(|r| format!(", at {r}")).unwrap_or_default();
                     let create = if up.create { " --create" } else { "" };
@@ -117,6 +139,7 @@ pub fn up(
                     let failed = operation::failure(&op, what(&op)).message;
                     return Err(Failure::new(exit::NO_CAPACITY, format!("{failed} ({how})")));
                 }
+                read = left;
                 asked.push(t.id.clone());
                 type_id = Some(t.id);
                 began = Instant::now();
@@ -154,6 +177,11 @@ struct Start<'a> {
     /// Whether the account had a box at an earlier look, or a create that ended as cancelled. A box
     /// that's gone since was deleted, and a new one costs money, so this `up` creates none.
     seen: &'a mut bool,
+    /// The first look of this `up`. A box parked since is left alone.
+    first: bool,
+    /// The box as this command first read it, sent with every try to start it, so the service
+    /// refuses one that would undo a stop or a park asked for since.
+    read: &'a mut Option<Seen>,
     /// Create without asking.
     create: bool,
     /// The type of the box the user agreed to create, none when the service names none: that very
@@ -163,8 +191,28 @@ struct Start<'a> {
     by: Instant,
     /// The same once what's waited on turns out to be a create, this `up`'s own or one it joins.
     create_by: Instant,
+    /// How long a parked box may take to come back, from when the service began it.
+    restore: Duration,
     pause: Pause<'a>,
     confirm: Confirm<'a>,
+}
+
+#[derive(PartialEq)]
+struct Seen {
+    state: String,
+    changed_at: Option<String>,
+    /// A stop queued behind the operation under way, which a start may cancel.
+    queued: Option<String>,
+}
+
+impl Seen {
+    fn of(b: &RemoteBox) -> Self {
+        Self {
+            state: b.state.clone(),
+            changed_at: b.state_changed_at.clone(),
+            queued: b.queued_operation_id.clone(),
+        }
+    }
 }
 
 impl Start<'_> {
@@ -190,11 +238,27 @@ fn round(session: &Session, s: &mut Start) -> Result<Round, Failure> {
         return create(session, s);
     };
     *s.seen = true;
+    let now = Seen::of(&b);
+    if b.state == "parked" {
+        if s.first {
+            eprintln!("{}", brings_back(&b, status::box_types(session).as_deref()));
+        // Unless its start found no room, and a faster type was taken.
+        } else if s.read.as_ref() != Some(&now) {
+            return Err(Failure::new(
+                exit::BOX_STOPPED,
+                "your box was parked while taskman waited, so it was left as it is: `taskman \
+                 remote up` again brings it back",
+            ));
+        }
+    }
+    s.read.get_or_insert(now);
     match b.state.as_str() {
         "stopping" => match b.operation_id.as_deref() {
             Some(id) => wait_out_stop(session, id, s),
             None => Ok(s.again()),
         },
+        // Not even asked for: the park may end before the start gets there, which would undo it.
+        "parking" => Err(being_parked()),
         "deleting" => Err("your box is being deleted, so it can't be started: `taskman remote \
                            status` says when it's gone"
             .into()),
@@ -202,10 +266,50 @@ fn round(session: &Session, s: &mut Start) -> Result<Round, Failure> {
     }
 }
 
-/// Waits on the stop `id` under way, so the box can be started once it has stopped.
+/// The failure for a box that's being parked: waiting to start it would undo the park.
+fn being_parked() -> Failure {
+    Failure::new(
+        exit::BOX_STOPPED,
+        "your box is being parked, so it wasn't started: once that's done, `taskman remote up` \
+         brings it back",
+    )
+}
+
+/// The failure for a start refused as the box was stopped or parked since it was read: the
+/// service's words, and why the start it names failed, if it names one.
+fn changed(session: &Session, p: Problem, by: Instant) -> Failure {
+    let by = by.min(Instant::now() + client::BRIEF);
+    let last = p.operation_id.as_deref().and_then(|id| operation::read(session, id, by).ok());
+    let why = last.and_then(|op| op.error).map(|e| untrusted::line(&e.detail));
+    let mut f = Failure::from(p);
+    if let Some(why) = why.filter(|w| !w.trim().is_empty()) {
+        f.message = format!("{} The last start: {why}", f.message);
+    }
+    f
+}
+
+/// What `up` says before it brings back the parked box `b`: that its drives cost again, and how
+/// much by the account's `types`, as a parked box's own type leaves that out.
+fn brings_back(b: &RemoteBox, types: Result<&[Option<BoxType>], &Failure>) -> String {
+    let own = b.box_type.as_ref().and_then(|own| {
+        types.ok()?.iter().flatten().find(|t| t.id == own.id).map(|t| t.storage_rate.as_ref())
+    });
+    let drives = match own.map(|rate| rate.map(status::monthly)) {
+        Some(None) => "The service gave no price for its drives".into(),
+        Some(Some(Some(price))) => format!("Its drives are charged for again: {price}"),
+        _ => "Its drives are charged for again, at a price taskman couldn't read".into(),
+    };
+    format!("This brings your parked box back from its copy. {drives}.")
+}
+
+/// Waits on the stop `id` under way, so the box can be asked to start once it has stopped: the
+/// service refuses when someone asked for that stop since this `up` read the box.
 fn wait_out_stop(session: &Session, id: &str, s: &mut Start) -> Result<Round, Failure> {
     let op = operation::read(session, id, s.by)?;
-    let line = "Your box is stopping; up starts it once it has stopped";
+    if op.kind == "park" {
+        return if op.ended() { Ok(s.again()) } else { Err(being_parked()) };
+    }
+    let line = "Your box is stopping; up goes on once it has stopped";
     eprintln!("{}:", operation::waiting(line, "stop"));
     if let Err(unfinished) = operation::wait(session, op, "stop", s.by, &mut *s.pause)? {
         return Err(still("stopping", &unfinished));
@@ -259,7 +363,7 @@ fn create(session: &Session, s: &mut Start) -> Result<Round, Failure> {
     let key = s.key.clone().unwrap_or_default();
     // A faster type taken since goes before the one agreed to.
     let agreed = s.agreed.as_ref().and_then(|id| id.as_deref());
-    let body = start_body(s.type_id.or(agreed));
+    let body = start_body(s.type_id.or(agreed), None);
     let headers = [("Idempotency-Key", key.as_str())];
     let answer = session.call(&Request {
         headers: &headers,
@@ -286,7 +390,7 @@ fn create(session: &Session, s: &mut Start) -> Result<Round, Failure> {
 /// Starts box `b`, or joins the start under way; for one running already, moves its deadline.
 fn start(session: &Session, b: &RemoteBox, s: &mut Start) -> Result<Round, Failure> {
     let type_id = s.type_id;
-    let body = start_body(type_id);
+    let body = start_body(type_id, s.read.as_ref());
     // A start of a box starting already joins that start, so sending it twice does no harm.
     let path = format!("/v1/boxes/{}/start", b.id);
     let answer = session.call(&Request {
@@ -316,10 +420,26 @@ fn start(session: &Session, b: &RemoteBox, s: &mut Start) -> Result<Round, Failu
                 None => Ok(s.again()),
             };
         }
+        409 if answer.problem().code == "state_changed" => {
+            return Err(changed(session, answer.problem(), s.by));
+        }
         _ => return Err(answer.problem().into()),
     }
     let op: Operation = answer.read()?;
-    let joined = b.state != "stopped";
+    // Not a stop queued behind the start, say, whose end would pass for the box running.
+    if !matches!(op.kind.as_str(), "create" | "start") {
+        return Ok(s.again());
+    }
+    if op.restores_copy_id.is_some() {
+        let began = op.created_at.as_deref().and_then(util::parse_ts);
+        // By the service's own clock when it says the time, as this PC's may be wrong.
+        let age = began.map_or(0, |t| answer.date.unwrap_or_else(util::now).saturating_sub(t));
+        let age = Duration::from_secs(u64::try_from(age).unwrap_or(0));
+        let left = s.restore.saturating_sub(age).max(LEAST_RESTORE.min(s.restore));
+        s.by = Instant::now() + left;
+    }
+    let restoring = op.restores_copy_id.is_some();
+    let joined = !matches!(b.state.as_str(), "stopped" | "parked");
     let creating = op.kind == "create";
     if joined && type_id.is_some() {
         eprintln!(
@@ -333,9 +453,21 @@ fn start(session: &Session, b: &RemoteBox, s: &mut Start) -> Result<Round, Failu
     }
     let line = match (creating, joined) {
         (true, _) => "Your box is being created, which can take a few minutes",
+        (false, true) if restoring => {
+            "Your box is being brought back from its copy, which can take some minutes"
+        }
+        (false, false) if restoring => {
+            "Bringing your box back from its copy, which can take some minutes"
+        }
         (false, true) => "Your box is starting",
         (false, false) => "Starting your box",
     };
+    // A stop asked for since the box was read stays queued behind the start this one joined.
+    let by = s.by.min(Instant::now() + client::BRIEF);
+    let now = the_box(session, Some(by)).ok().flatten();
+    if now.is_some_and(|now| now.id == b.id && now.queued_operation_id.is_some()) {
+        eprintln!("Your box was asked to stop meanwhile, so it stops again once it's up.");
+    }
     eprintln!("{}:", operation::waiting(line, what(&op)));
     wait(session, op, s)
 }
@@ -344,7 +476,12 @@ fn start(session: &Session, b: &RemoteBox, s: &mut Start) -> Result<Round, Failu
 /// operation's own kind: a start's request may have joined a create under way.
 fn wait(session: &Session, op: Operation, s: &mut Start) -> Result<Round, Failure> {
     let (what, creating) = (what(&op), op.kind == "create");
-    let (by, doing) = if creating { (s.create_by, "being created") } else { (s.by, "starting") };
+    let restoring = op.restores_copy_id.is_some();
+    let (by, doing) = match (creating, restoring) {
+        (true, _) => (s.create_by, "being created"),
+        (_, true) => (s.by, "being brought back from its copy"),
+        _ => (s.by, "starting"),
+    };
     let op = match operation::wait(session, op, what, by, &mut *s.pause)? {
         Ok(op) => op,
         Err(unfinished) if creating && unfinished.failing => {
@@ -357,6 +494,16 @@ fn wait(session: &Session, op: Operation, s: &mut Start) -> Result<Round, Failur
                 ),
             ));
         }
+        Err(unfinished) if restoring && unfinished.failing => {
+            return Err(Failure::new(
+                exit::TIMED_OUT,
+                unfinished.said(
+                    "a step of bringing your box back failed, and the service is still busy with \
+                     it: once `taskman remote status` shows the box parked, `taskman remote up` \
+                     tries again",
+                ),
+            ));
+        }
         Err(unfinished) => return Err(still(doing, &unfinished)),
     };
     match (op.status.as_str(), &op.error) {
@@ -366,9 +513,20 @@ fn wait(session: &Session, op: Operation, s: &mut Start) -> Result<Round, Failur
         // with no box left it isn't made again: that takes another yes.
         ("cancelled", _) if creating => {
             *s.seen = true;
+            // Nor is a box it left stopped started: the service refuses that for one read as this.
+            let creating = Seen { state: "creating".into(), changed_at: None, queued: None };
+            s.read.get_or_insert(creating);
             Ok(Round::Anew)
         }
-        ("cancelled", _) => Ok(Round::Again),
+        ("cancelled", _) if !restoring => Ok(Round::Again),
+        ("failed", Some(e)) if restoring && e.code == "restored" => {
+            let said = untrusted::line(&e.detail);
+            let said = said.trim().trim_end_matches('.');
+            let said = if said.is_empty() { String::new() } else { format!("{said}; ") };
+            Err(Failure::from(format!(
+                "{said}whether your box came back isn't known: `taskman remote status` shows it"
+            )))
+        }
         _ => Err(operation::failure(&op, what)),
     }
 }
@@ -406,11 +564,21 @@ pub fn offer_question(t: &BoxType, creating: bool) -> String {
     )
 }
 
-fn start_body(type_id: Option<&str>) -> serde_json::Value {
-    match type_id {
-        Some(id) => serde_json::json!({ "type_id": id }),
+/// The body of a create, or of a start of a box as it was `read`: with no queued stop said as
+/// none, since a start that leaves it out cancels any. A service from before these ignores them.
+fn start_body(type_id: Option<&str>, read: Option<&Seen>) -> serde_json::Value {
+    let mut body = match read {
+        Some(read) => serde_json::json!({
+            "expected_state": read.state,
+            "expected_state_changed_at": read.changed_at,
+            "expected_queued_operation_id": read.queued,
+        }),
         None => serde_json::json!({}),
+    };
+    if let Some(id) = type_id {
+        body["type_id"] = id.into();
     }
+    body
 }
 
 fn deadline_kept(b: &RemoteBox) -> String {
@@ -468,6 +636,33 @@ mod tests {
         Answer::new(200, json!({"boxes": [{"id": "box_a1", "state": state}]}).to_string())
     }
 
+    /// The box as `up` reads it once its start is under way.
+    fn under_way() -> Answer {
+        boxes("starting")
+    }
+
+    fn seen(state: &str, minute: u32) -> serde_json::Value {
+        json!({"id": "box_a1", "state": state, "operation_id": "op_a1", "type": type_a(),
+            "state_changed_at": format!("2026-12-06T09:{minute:02}:00Z")})
+    }
+
+    /// The list with the box in `state` since `minute` past nine, `op_a1` its operation if any.
+    fn since(state: &str, minute: u32) -> Answer {
+        Answer::new(200, json!({ "boxes": [seen(state, minute)] }).to_string())
+    }
+
+    /// What each start named of the box, and the type.
+    fn sent(got: &[replay::Request]) -> Vec<serde_json::Value> {
+        let starts = got.iter().filter(|r| r.line.starts_with(START));
+        starts.map(|r| serde_json::from_str(&r.body).unwrap()).collect()
+    }
+
+    /// A start's body, for a box read in `state` since `minute` past nine.
+    fn names(state: &str, minute: u32) -> serde_json::Value {
+        json!({"expected_state": state, "expected_queued_operation_id": null,
+            "expected_state_changed_at": format!("2026-12-06T09:{minute:02}:00Z")})
+    }
+
     fn no_box() -> Answer {
         Answer::new(200, r#"{"boxes": []}"#)
     }
@@ -507,6 +702,226 @@ mod tests {
             "deadline_at": "2026-12-06T21:40:00Z", "timer_failed": false
         });
         Answer::new(200, body.to_string())
+    }
+
+    const COPY: &str = "copy_a1";
+
+    /// A start that brings the box back, begun at 09:30.
+    fn restore(status: u16, state: &str, error: &serde_json::Value) -> Answer {
+        let mut op = op_body("start", state, error);
+        op["restores_copy_id"] = COPY.into();
+        Answer::new(status, op.to_string())
+    }
+
+    fn requests(ran: &Ran) -> Vec<&str> {
+        ran.got.iter().map(|r| r.line.trim_end_matches(" HTTP/1.1")).collect()
+    }
+
+    const LIST: &str = "GET /v1/boxes";
+    const START: &str = "POST /v1/boxes/box_a1/start";
+    const READ: &str = "GET /v1/operations/op_a1?wait_seconds=20";
+
+    #[test]
+    fn brings_a_parked_box_back() {
+        let dir = logged_in("up-parked");
+        let none = json!(null);
+        let parked = || vec![since("parked", 1), account(&json!([type_a()]))];
+        let mut answers = parked();
+        answers.extend([restore(202, "running", &none), under_way(), restore(200, "done", &none)]);
+        let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
+        assert_eq!(ran.result, Ok(0));
+        assert_eq!(requests(&ran), [LIST, "GET /v1/account", START, LIST, READ]);
+        // With no price to be had, it's brought back all the same.
+        let mut answers = vec![since("parked", 1), Answer::new(400, "{}")];
+        answers.extend([restore(202, "running", &none), under_way(), restore(200, "done", &none)]);
+        let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
+        assert_eq!(ran.result, Ok(0));
+        // No room: the faster type is taken, for the same copy.
+        let full = json!({"code": "no_capacity", "detail": "No room.", "offered_type": type_b()});
+        let mut answers = parked();
+        answers.extend([
+            restore(202, "running", &none),
+            under_way(),
+            restore(200, "failed", &full),
+            since("parked", 2),
+            since("parked", 2),
+            restore(202, "running", &none),
+            under_way(),
+            restore(200, "done", &none),
+        ]);
+        let ran = run(answers, &dir, only_start(None), operation::LIMIT, true);
+        assert_eq!((ran.result, ran.offered.len()), (Ok(0), 1));
+        let mut faster = names("parked", 2);
+        faster["type_id"] = "type_b".into();
+        assert_eq!(sent(&ran.got), [names("parked", 1), faster]);
+        // The ways it doesn't come back: never "stopped", nor started again by itself.
+        for (state, error, says) in [
+            (
+                "failed",
+                json!({"code": "restore_failed", "detail": "Parked again."}),
+                "Parked again",
+            ),
+            ("failed", json!({"code": "deadline_passed", "detail": "Cut short."}), "Cut short"),
+            ("failed", json!({"code": "restored", "detail": "Odd."}), "Odd; whether your box came"),
+            ("cancelled", json!(null), "the start was cancelled"),
+        ] {
+            let mut answers = parked();
+            answers.extend([
+                restore(202, "running", &none),
+                under_way(),
+                restore(200, state, &error),
+            ]);
+            let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
+            let e = ran.result.unwrap_err();
+            assert_eq!(e.code, exit::FAILED);
+            assert!(e.message.contains(says) && !e.message.contains("stopped"), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn never_undoes_a_park_that_came_while_it_ran() {
+        let dir = logged_in("up-parking");
+        let none = json!(null);
+        // Being parked: no start is sent, as the park could end before it got there.
+        let ran = run(vec![boxes("parking")], &dir, only_start(None), operation::LIMIT, false);
+        let e = ran.result.as_ref().unwrap_err();
+        assert_eq!((e.code, requests(&ran)), (exit::BOX_STOPPED, vec![LIST]));
+        // Since the list: the service's words, and no second try.
+        let detail = "Your box is being parked.";
+        let body = |code: &str| {
+            json!({"code": code, "detail": detail, "operation_id": "op_a1"}).to_string()
+        };
+        let answers = vec![boxes("stopped"), Answer::new(409, body("box_parking"))];
+        let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
+        assert_eq!(ran.result, Err(Failure::new(exit::BOX_STOPPED, detail)));
+        // Busy with a park, which isn't waited out as a stop is.
+        let answers = vec![
+            boxes("stopped"),
+            Answer::new(409, body("box_busy")),
+            op(200, "park", "running", &none),
+        ];
+        let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
+        assert_eq!((ran.result.unwrap_err().code, ran.got.len()), (exit::BOX_STOPPED, 3));
+        // Parked while a stop was waited out, while that park was read, and while a question
+        // stood, even for a box that was parked before and has been back since.
+        let mut stopping = json!({"boxes": [{"id": "box_a1", "state": "stopping"}]});
+        stopping["boxes"][0]["operation_id"] = "op_a1".into();
+        let full = json!({"code": "no_capacity", "detail": "No room.", "offered_type": type_b()});
+        for mut answers in [
+            vec![
+                Answer::new(200, stopping.to_string()),
+                op(200, "stop", "running", &none),
+                op(200, "stop", "done", &none),
+            ],
+            vec![
+                boxes("stopped"),
+                Answer::new(409, body("box_busy")),
+                op(200, "park", "done", &none),
+            ],
+            vec![
+                boxes("stopped"),
+                op(202, "start", "running", &none),
+                under_way(),
+                no_room(&type_b()),
+                boxes("stopped"),
+            ],
+            vec![
+                since("parked", 1),
+                account(&json!([])),
+                restore(202, "running", &none),
+                under_way(),
+                restore(200, "failed", &full),
+                since("parked", 2),
+            ],
+        ] {
+            answers.push(since("parked", 9));
+            let calls = answers.len();
+            let ran = run(answers, &dir, only_start(None), operation::LIMIT, true);
+            let e = ran.result.unwrap_err();
+            assert_eq!((e.code, ran.got.len()), (exit::BOX_STOPPED, calls), "{}", e.message);
+            assert!(e.message.contains("was parked while taskman waited"), "{}", e.message);
+        }
+        // Made and parked elsewhere while the question about a first box stood.
+        let answers = vec![no_box(), account(&json!([type_a()])), since("parked", 9)];
+        let (r, got, questions) = asked(&dir, answers, None, Some(true));
+        assert_eq!((r.unwrap_err().code, got.len()), (exit::BOX_STOPPED, 3));
+        assert_eq!(questions.len(), 1);
+    }
+
+    #[test]
+    fn waits_for_what_is_left_of_the_time_a_parked_box_takes() {
+        let dir = logged_in("up-restore-time");
+        let none = json!(null);
+        // One begun at 09:30, joined at `at` by the service's clock.
+        let waited = |at: &str, restore_limit: u64, answers: Vec<Answer>| {
+            let first = restore(202, "running", &none).header("Date", at);
+            let mut all = vec![since("starting", 1), first, under_way()];
+            all.extend(answers);
+            let server = replay::serve_answers(all);
+            let limits = Limits {
+                start: Duration::from_secs(4),
+                restore: Duration::from_secs(restore_limit),
+                ..LIMITS
+            };
+            let began = Instant::now();
+            let client = Client::without_waits(&server.url);
+            let (offer, ask) = (&mut |_: &BoxType, _: bool| false, &mut never);
+            let r = up(&client, &dir, only_start(None), limits, &mut |_| {}, offer, ask);
+            (r, began.elapsed(), server.requests())
+        };
+        let hang = || Answer::new(replay::HANG, "");
+        // Past a start's own limit, and no further than its own.
+        let (r, took, _) = waited("Sun, 06 Dec 2026 09:30:00 GMT", 8, vec![hang()]);
+        let e = r.unwrap_err();
+        assert_eq!(e.code, exit::TIMED_OUT);
+        assert!(e.message.contains("still being brought back from its copy"), "{}", e.message);
+        assert!(took >= Duration::from_secs(6) && took < Duration::from_secs(20), "{took:?}");
+        // Begun long ago, or not yet by a clock that's wrong: it still waits a while.
+        for at in ["Mon, 07 Dec 2026 09:30:00 GMT", "Sat, 05 Dec 2026 09:30:00 GMT"] {
+            let done = vec![restore(200, "done", &none)];
+            assert_eq!(waited(at, 960, done).0, Ok(0), "{at}");
+        }
+        // With a step failed, what's left is the service's clean-up.
+        let mut op = op_body("start", "running", &none);
+        op["restores_copy_id"] = COPY.into();
+        op["steps"][0]["status"] = "failed".into();
+        let failing = Answer::new(200, op.to_string());
+        let (r, ..) = waited("Sun, 06 Dec 2026 09:30:00 GMT", 8, vec![failing, hang()]);
+        let e = r.unwrap_err();
+        assert!(e.message.contains("a step of bringing your box back failed"), "{}", e.message);
+    }
+
+    #[test]
+    fn says_what_a_parked_box_costs_once_its_back() {
+        let b: RemoteBox = serde_json::from_value(
+            json!({"id": "box_a1", "state": "parked", "type": {"id": "type_a"}}),
+        )
+        .unwrap();
+        let said = |types: serde_json::Value| {
+            let types: crate::remote::api::Account =
+                serde_json::from_value(json!({ "box_types": types })).unwrap();
+            brings_back(&b, Ok(&types.box_types))
+        };
+        let start = "This brings your parked box back from its copy. ";
+        let mut own = type_a();
+        // Another type's price isn't its own.
+        let mut other = type_b();
+        other["storage_rate"] = json!({"per_month": "9", "currency": "XXX"});
+        assert_eq!(
+            said(json!([other, own])),
+            format!("{start}The service gave no price for its drives.")
+        );
+        own["storage_rate"] = json!({"per_month": "1.5", "currency": "XXX"});
+        assert_eq!(
+            said(json!([other, own])),
+            format!("{start}Its drives are charged for again: 1.5 XXX a month.")
+        );
+        let unread = "Its drives are charged for again, at a price taskman couldn't read.";
+        own["storage_rate"] = json!("odd");
+        assert_eq!(said(json!([other, own])), format!("{start}{unread}"));
+        assert_eq!(said(json!([other])), format!("{start}{unread}"));
+        let failed = Failure::from("Oops.");
+        assert_eq!(brings_back(&b, Err(&failed)), format!("{start}{unread}"));
     }
 
     /// What `up` did: its result, the requests, and the types it offered (each answered `yes`).
@@ -667,6 +1082,7 @@ mod tests {
             let answers = vec![
                 boxes(state),
                 op(202, kind, "running", &json!(null)),
+                under_way(),
                 op(200, kind, "done", &json!(null)),
             ];
             let (result, _, questions) = asked(&dir, answers, None, None);
@@ -678,6 +1094,7 @@ mod tests {
             account(&json!([type_a()])),
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            under_way(),
             op(200, "start", "done", &json!(null)),
         ];
         let (result, got, questions) = asked(&dir, answers, None, Some(true));
@@ -743,10 +1160,11 @@ mod tests {
             account(&both),
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            under_way(),
             op(200, "start", "done", &json!(null)),
         ];
         let (_, got, _) = asked(&dir, answers, None, Some(true));
-        assert_eq!(got[3].body, "{}");
+        assert!(!got[3].body.contains("type_id"));
     }
 
     #[test]
@@ -759,13 +1177,14 @@ mod tests {
             Answer::new(409, exists),
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            under_way(),
             op(200, "start", "done", &json!(null)),
         ];
         let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
         assert_eq!(ran.result.unwrap(), 0);
         assert_eq!(ran.got[4].line, "POST /v1/boxes/box_a1/start HTTP/1.1");
-        assert_eq!(ran.got[4].body, "{}");
-        assert_eq!(ran.got.len(), 6);
+        assert!(!ran.got[4].body.contains("type_id"));
+        assert_eq!(ran.got.len(), 7);
         // Running already: the start moves its deadline, and that's all.
         let running = json!({"id": "box_a1", "state": "running", "timer_failed": true});
         let answers = vec![boxes("running"), Answer::new(200, running.to_string())];
@@ -784,6 +1203,7 @@ mod tests {
             op(200, "stop", "done", &json!(null)),
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            under_way(),
             op(200, "start", "done", &json!(null)),
         ];
         let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
@@ -796,19 +1216,29 @@ mod tests {
     fn offers_the_faster_type_for_this_start_only() {
         let dir = logged_in("up-no-room");
         let failed_start = || {
-            vec![boxes("stopped"), op(202, "start", "running", &json!(null)), no_room(&type_b())]
+            vec![
+                since("stopped", 1),
+                op(202, "start", "running", &json!(null)),
+                under_way(),
+                no_room(&type_b()),
+                since("stopped", 2),
+            ]
         };
         // Taken: started again on it.
         let mut answers = failed_start();
+        // Read before the question: a stop since then is for the service to refuse.
         answers.extend([
-            boxes("stopped"),
+            since("stopped", 9),
             op(202, "start", "running", &json!(null)),
+            under_way(),
             op(200, "start", "done", &json!(null)),
         ]);
         let ran = run(answers, &dir, only_start(None), operation::LIMIT, true);
         assert_eq!(ran.result.unwrap(), 0);
         assert_eq!(ran.offered, ["type_b"]);
-        assert_eq!(ran.got[4].body, r#"{"type_id":"type_b"}"#);
+        let mut faster = names("stopped", 2);
+        faster["type_id"] = "type_b".into();
+        assert_eq!(sent(&ran.got), [names("stopped", 1), faster]);
         // Not taken: the way to take it later.
         let ran = run(failed_start(), &dir, only_start(None), operation::LIMIT, false);
         let e = ran.result.unwrap_err();
@@ -816,11 +1246,21 @@ mod tests {
         let hint =
             "(`taskman remote up --type type_b` starts it on the faster type, at 2 XXX an hour)";
         assert!(e.message.ends_with(hint), "{}", e.message);
+        // Nor asked about when the box can't be read, or is gone, after the failure.
+        for unread in [Answer::new(400, "{}"), no_box()] {
+            let mut answers = failed_start();
+            *answers.last_mut().unwrap() = unread;
+            let ran = run(answers, &dir, only_start(None), operation::LIMIT, true);
+            let e = ran.result.unwrap_err();
+            assert_eq!((e.code, ran.offered.len()), (exit::NO_CAPACITY, 0));
+            assert!(e.message.ends_with(hint), "{}", e.message);
+        }
         // Asked for already, or none offered: no question.
         for (type_id, offered) in [(Some("type_b"), type_b()), (None, json!(null))] {
             let answers = vec![
                 boxes("stopped"),
                 op(202, "start", "running", &json!(null)),
+                under_way(),
                 no_room(&offered),
             ];
             let ran = run(answers, &dir, only_start(type_id), operation::LIMIT, true);
@@ -833,8 +1273,12 @@ mod tests {
         // An offered id that can't go in a request isn't offered.
         let mut odd = type_b();
         odd["id"] = "../x".into();
-        let answers =
-            vec![boxes("stopped"), op(202, "start", "running", &json!(null)), no_room(&odd)];
+        let answers = vec![
+            boxes("stopped"),
+            op(202, "start", "running", &json!(null)),
+            under_way(),
+            no_room(&odd),
+        ];
         let ran = run(answers, &dir, only_start(None), operation::LIMIT, true);
         assert_eq!(ran.result.unwrap_err().code, exit::NO_CAPACITY);
         assert!(ran.offered.is_empty());
@@ -849,9 +1293,13 @@ mod tests {
             answers.extend([
                 boxes("stopped"),
                 op(202, "start", "running", &json!(null)),
+                under_way(),
                 no_room(&faster(offered)),
+                boxes("stopped"),
             ]);
         }
+        // The last is no question, so the box isn't read for one.
+        answers.pop();
         let ran = run(answers, &dir, only_start(None), operation::LIMIT, true);
         assert_eq!(ran.offered, ["type_b", "type_c"]);
         let e = ran.result.unwrap_err();
@@ -869,6 +1317,7 @@ mod tests {
             Answer::new(409, in_use),
             boxes("creating"),
             op(202, "create", "running", &json!(null)),
+            under_way(),
             op(200, "create", "done", &json!(null)),
         ];
         let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
@@ -900,12 +1349,116 @@ mod tests {
             op(200, "stop", "done", &json!(null)),
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            under_way(),
             op(200, "start", "done", &json!(null)),
         ];
         let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
         assert_eq!(ran.result.unwrap(), 0);
         assert_eq!(ran.got[2].line, "GET /v1/operations/op_a1 HTTP/1.1");
         assert_eq!(ran.got[5].line, "POST /v1/boxes/box_a1/start HTTP/1.1");
+    }
+
+    #[test]
+    fn every_try_names_the_box_as_first_read() {
+        let dir = logged_in("up-expected");
+        let null = json!(null);
+        let problem = |code: &str, detail: &str, op: Option<&str>| {
+            let body = json!({"code": code, "detail": detail, "operation_id": op});
+            Answer::new(409, body.to_string())
+        };
+        let start = || op(202, "start", "running", &null);
+        let done = || vec![start(), under_way(), op(200, "start", "done", &null)];
+        let mut queued = seen("starting", 1);
+        queued["queued_operation_id"] = "op_b2".into();
+        let queued = || Answer::new(200, json!({ "boxes": [queued.clone()] }).to_string());
+        let stop = || op(200, "stop", "done", &null);
+        for (mut answers, first, tries) in [
+            // Sent again after a lost answer, and a busy one.
+            (
+                vec![since("stopped", 1), Answer::new(replay::DROP, ""), Answer::new(503, "{}")],
+                names("stopped", 1),
+                3,
+            ),
+            // After the box was read again.
+            (
+                vec![since("running", 1), Answer::new(404, "{}"), since("starting", 2)],
+                names("running", 1),
+                2,
+            ),
+            // After a stop, there at the first look or begun since.
+            (vec![since("stopping", 1), stop(), since("stopped", 2)], names("stopping", 1), 1),
+            (
+                vec![
+                    since("running", 1),
+                    problem("box_busy", "Stopping.", Some("op_a1")),
+                    stop(),
+                    since("stopped", 2),
+                ],
+                names("running", 1),
+                2,
+            ),
+            // After a stop cancelled the start, or the operation named was that stop.
+            (
+                vec![
+                    since("stopped", 1),
+                    start(),
+                    under_way(),
+                    op(200, "start", "cancelled", &null),
+                    since("stopped", 3),
+                ],
+                names("stopped", 1),
+                2,
+            ),
+            (
+                vec![since("starting", 1), op(202, "stop", "running", &null), since("stopped", 3)],
+                names("starting", 1),
+                2,
+            ),
+        ] {
+            answers.extend(done());
+            let calls = answers.len();
+            let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
+            assert_eq!((&ran.result, ran.got.len()), (&Ok(0), calls), "{first}");
+            assert_eq!(sent(&ran.got), vec![first; tries]);
+        }
+        // A stop queued at the first look is named, and one queued since is only said.
+        let ran = run(
+            vec![queued(), start(), queued(), op(200, "start", "done", &null)],
+            &dir,
+            only_start(None),
+            operation::LIMIT,
+            false,
+        );
+        assert_eq!(ran.result, Ok(0));
+        assert_eq!(sent(&ran.got)[0]["expected_queued_operation_id"], "op_b2");
+        // Its own create, cancelled by a stop: no time, so the service refuses to start the box.
+        let ran = run(
+            vec![
+                no_box(),
+                account(&json!([type_a()])),
+                op(202, "create", "running", &null),
+                op(200, "create", "cancelled", &null),
+                since("stopped", 3),
+                problem("state_changed", "Stopped since.", None),
+            ],
+            &dir,
+            only_start(None),
+            operation::LIMIT,
+            false,
+        );
+        assert_eq!(ran.result, Err(Failure::new(exit::BOX_STOPPED, "Stopped since.")));
+        assert_eq!(sent(&ran.got)[0]["expected_state"], "creating");
+        // Refused: the service's words, no second try, and why the start it names failed.
+        let lost = || problem("state_changed", "Parked.", Some("op_a1"));
+        for (last, says) in [
+            (no_room(&type_b()), "Parked. The last start: No room just now."),
+            (Answer::new(400, "{}"), "Parked."),
+        ] {
+            let answers = vec![since("stopped", 1), lost(), last];
+            let ran = run(answers, &dir, only_start(None), operation::LIMIT, true);
+            assert_eq!(ran.result, Err(Failure::new(exit::BOX_STOPPED, says)));
+            assert!(ran.offered.is_empty());
+        }
     }
 
     #[test]
@@ -916,6 +1469,7 @@ mod tests {
         let server = replay::serve_answers(vec![
             boxes("creating"),
             op(202, "create", "running", &json!(null)),
+            under_way(),
             op(200, "create", "failed", &full),
         ]);
         let client = Client::without_waits(&server.url);
@@ -931,7 +1485,7 @@ mod tests {
             "{}",
             e.message
         );
-        assert_eq!(server.requests().len(), 3);
+        assert_eq!(server.requests().len(), 4);
     }
 
     #[test]
@@ -989,6 +1543,7 @@ mod tests {
         let answers = vec![
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            under_way(),
             op(200, "start", "failed", &error),
         ];
         let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
@@ -1002,9 +1557,10 @@ mod tests {
         let answers = vec![
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            under_way(),
             Answer::new(replay::HANG, ""),
         ];
-        let ran = run(answers, &dir, only_start(None), Duration::from_secs(1), false);
+        let ran = run(answers, &dir, only_start(None), Duration::from_secs(4), false);
         let e = ran.result.unwrap_err();
         assert_eq!(e.code, exit::TIMED_OUT);
         assert!(e.message.contains("run `taskman remote up` again"), "{}", e.message);
@@ -1018,7 +1574,7 @@ mod tests {
         let slow = || create(200, "done").after(Duration::from_secs(4));
         for (answers, calls) in [
             (vec![no_box(), account(&json!([type_a()])), create(202, "running"), slow()], 4),
-            (vec![boxes("creating"), create(202, "running"), slow()], 3),
+            (vec![boxes("creating"), create(202, "running"), under_way(), slow()], 4),
         ] {
             let ran = run(answers, &dir, only_start(None), Duration::from_secs(3), false);
             assert_eq!(ran.result.unwrap(), 0);
@@ -1029,9 +1585,11 @@ mod tests {
         let answers = vec![
             boxes("creating"),
             create(202, "running"),
+            under_way(),
             cancelled,
             boxes("stopped"),
             op(202, "start", "done", &json!(null)),
+            boxes("running"),
         ];
         let ran = run(answers, &dir, only_start(None), Duration::from_secs(3), false);
         assert_eq!(ran.result.unwrap(), 0);
@@ -1069,8 +1627,12 @@ mod tests {
     fn stops_waiting_on_a_create_without_calling_it_failed() {
         let dir = logged_in("up-create-late");
         let running = op(202, "create", "running", &json!(null));
-        let server =
-            replay::serve_answers(vec![boxes("creating"), running, Answer::new(replay::HANG, "")]);
+        let server = replay::serve_answers(vec![
+            boxes("creating"),
+            running,
+            under_way(),
+            Answer::new(replay::HANG, ""),
+        ]);
         let limits = Limits { create: Duration::from_secs(1), ..LIMITS };
         let client = Client::without_waits(&server.url);
         let up_ = only_start(None);
@@ -1085,6 +1647,7 @@ mod tests {
         let answers = vec![
             boxes("creating"),
             Answer::new(202, failing.to_string()),
+            under_way(),
             Answer::new(replay::HANG, ""),
         ];
         let client = Client::without_waits(&replay::serve_answers(answers).url);

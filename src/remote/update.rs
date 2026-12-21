@@ -146,8 +146,8 @@ struct There<'a> {
 }
 
 impl<'a> There<'a> {
-    fn reach(session: &'a Session<'a>, dir: &Path) -> Result<Self, Failure> {
-        let c = left_alone(session, dir, &ASKS)?;
+    fn reach(session: &'a Session<'a>, dir: &Path, asks: &Asks) -> Result<Self, Failure> {
+        let c = left_alone(session, dir, asks)?;
         let config = ssh::write(dir, &Target::read(&c)?, ssh::RUN)?;
         Ok(Self { session, config })
     }
@@ -295,6 +295,12 @@ impl<'a> There<'a> {
     }
 }
 
+/// The sessions at work on the running box, for a park, which ends them; none when it can't say.
+pub fn at_work(session: &Session, dir: &Path) -> Result<Option<Vec<String>>, Failure> {
+    let asks = Asks { needs: attach::PARK, undone: "your box wasn't asked about its sessions" };
+    Ok(There::reach(session, dir, &asks)?.busy())
+}
+
 /// Updates the running box's taskman. `latest` looks up the latest release from this PC, as an
 /// older box can't say what it would install.
 pub fn update(
@@ -305,7 +311,7 @@ pub fn update(
     confirm: Confirm,
 ) -> Result<i32, Failure> {
     let session = session(client, dir)?;
-    let mut there = There::reach(&session, dir)?;
+    let mut there = There::reach(&session, dir, &ASKS)?;
     let mut look = there.settled()?;
     match &look.running {
         Some((v, _)) if *v != look.installed => {
@@ -322,7 +328,7 @@ pub fn update(
         out!("{had} is the latest release: nothing to install.");
     } else if agreed(&had, &latest, asked, pending, confirm)? {
         // A question may have stood for longer than the certificate lasts.
-        there = There::reach(&session, dir)?;
+        there = There::reach(&session, dir, &ASKS)?;
         out!("Installing the latest release on your box...");
         look = there.install(&had)?;
         // Only to what was asked about: the box may have found a newer release than this PC did.
@@ -387,7 +393,7 @@ pub fn update(
                 return Ok(0);
             }
             // As above; and it may have been restarted meanwhile.
-            there = There::reach(&session, dir)?;
+            there = There::reach(&session, dir, &ASKS)?;
             look = there.settled()?;
             if look.running.as_ref().is_none_or(|(_, p)| *p != pid) {
                 out!("taskman was stopped or restarted on your box meanwhile: left as it is.");
@@ -440,15 +446,22 @@ fn agreed(
     }
 }
 
-/// What to ask before a restart with these sessions `busy`, to a version with breaking changes when
-/// `breaks` says so; none when there's nothing to ask.
-fn question(busy: Option<&[String]>, breaks: Option<&str>) -> Option<String> {
-    let who = match busy {
-        Some([]) if breaks.is_none() => return None,
+/// Which sessions the box says are at work.
+pub fn who(busy: Option<&[String]>) -> String {
+    match busy {
         Some([]) => "No session on your box is working, by what it says.".into(),
         Some(busy) => format!("On your box, {}.", busy.join(", ")),
         None => "Your box couldn't say which of its sessions are working.".into(),
-    };
+    }
+}
+
+/// What to ask before a restart with these sessions `busy`, to a version with breaking changes when
+/// `breaks` says so; none when there's nothing to ask.
+fn question(busy: Option<&[String]>, breaks: Option<&str>) -> Option<String> {
+    if breaks.is_none() && busy.is_some_and(<[String]>::is_empty) {
+        return None;
+    }
+    let who = who(busy);
     let breaks = breaks.map(|b| format!("The restart starts a new version: {b}.\n"));
     Some(format!(
         "{}{who}\nA restart stops every session and its background tasks. A turn that's cut off \

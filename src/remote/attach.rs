@@ -131,6 +131,8 @@ pub const RUN: Needs = Needs { name: "run", up: "`taskman remote up --no-attach`
 
 pub const UPDATE: Needs = Needs { name: "update", ..RUN };
 
+pub const PARK: Needs = Needs { name: "park", ..RUN };
+
 pub const SSH_CONFIG: Needs = Needs { name: "ssh-config", ..RUN };
 
 /// `b` if it's running; else what to run instead, with the exit code a script acts on.
@@ -154,6 +156,17 @@ pub fn running(b: Option<RemoteBox>, needs: &Needs) -> Result<RemoteBox, Failure
         "stopping" => Failure::new(
             exit::BOX_STOPPED,
             format!("your box is stopping: {up} starts it again once it has stopped"),
+        ),
+        "parked" => Failure::new(
+            exit::BOX_STOPPED,
+            format!(
+                "your box is parked: {up} brings it back from its copy{then}, which takes some \
+                 minutes"
+            ),
+        ),
+        "parking" => Failure::new(
+            exit::BOX_STOPPED,
+            format!("your box is being parked: once that's done, {up} brings it back"),
         ),
         "creating" | "starting" | "replacing" => {
             Failure::from(format!("your box is on its way up: {up} waits for it{then}"))
@@ -267,6 +280,8 @@ mod tests {
         for (state, code, says) in [
             ("stopped", exit::BOX_STOPPED, "`taskman remote up` starts it"),
             ("stopping", exit::BOX_STOPPED, "once it has stopped"),
+            ("parked", exit::BOX_STOPPED, "`taskman remote up` brings it back from its copy"),
+            ("parking", exit::BOX_STOPPED, "once that's done, `taskman remote up` brings it"),
             ("starting", exit::FAILED, "on its way up"),
             ("deleting", exit::FAILED, "being deleted"),
             ("hibernating\u{1b}[2J", exit::FAILED, "your box is hibernating"),

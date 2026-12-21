@@ -32,14 +32,17 @@ impl std::fmt::Debug for Secret {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct RemoteBox {
     pub id: String,
-    /// `creating`, `starting`, `running`, `replacing`, `stopping`, `stopped`, `deleting`, or one
-    /// added later.
+    /// `creating`, `starting`, `running`, `replacing`, `stopping`, `stopped`, `parking`, `parked`,
+    /// `deleting`, or one added later.
     pub state: String,
     #[serde(default)]
     pub state_changed_at: Option<String>,
     /// The operation under way.
     #[serde(default)]
     pub operation_id: Option<String>,
+    /// A stop to run after it.
+    #[serde(default)]
+    pub queued_operation_id: Option<String>,
     #[serde(default)]
     pub last_stop: Option<LastStop>,
     #[serde(default)]
@@ -50,6 +53,29 @@ pub struct RemoteBox {
     pub idle_rule: Option<Rule>,
     #[serde(default)]
     pub deadline_rule: Option<Rule>,
+    /// The copy of the home folder a park made. It can outlast the park, so it says nothing of the
+    /// state.
+    #[serde(default, deserialize_with = "parked_copy")]
+    pub parked_copy: Option<ParkedCopy>,
+}
+
+/// A parked box's copy, each part none when the service didn't send it in a way taskman can read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParkedCopy {
+    pub created_at: Option<String>,
+    pub size_bytes: Option<u64>,
+    /// What the copy costs, while the box is parked.
+    pub storage_rate: Option<StorageRate>,
+}
+
+/// Read field by field, so an odd one can't lose the box.
+fn parked_copy<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ParkedCopy>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.is_object().then(|| ParkedCopy {
+        created_at: field(&v, "created_at"),
+        size_bytes: v.get("size_bytes").and_then(serde_json::Value::as_u64),
+        storage_rate: v.get("storage_rate").and_then(StorageRate::read),
+    }))
 }
 
 /// A start's answer: the box, and whether its deadline failed to move.
@@ -90,7 +116,7 @@ pub struct BoxType {
     pub storage_rate: Option<StorageRate>,
 }
 
-/// A month's price for the box's drives, running or stopped.
+/// A month's price for the box's drives, running or stopped, or for a parked box's copy.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StorageRate {
     /// As the service writes it: a decimal string and its currency.
@@ -100,21 +126,26 @@ pub enum StorageRate {
 }
 
 fn storage_rate<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<StorageRate>, D::Error> {
-    let v = serde_json::Value::deserialize(d)?;
-    if v.is_null() {
-        return Ok(None);
+    serde_json::Value::deserialize(d).map(|v| StorageRate::read(&v))
+}
+
+impl StorageRate {
+    fn read(v: &serde_json::Value) -> Option<Self> {
+        if v.is_null() {
+            return None;
+        }
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let decimal = |s: &String| {
+            let (whole, part) = s.split_once('.').unwrap_or((s, "0"));
+            digits(whole) && digits(part)
+        };
+        let code = |s: &String| s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase());
+        let amount = field(v, "per_month").filter(decimal);
+        Some(match (amount, field(v, "currency").filter(code)) {
+            (Some(amount), Some(currency)) => Self::Month { amount, currency },
+            _ => Self::Unread,
+        })
     }
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let decimal = |s: &String| {
-        let (whole, part) = s.split_once('.').unwrap_or((s, "0"));
-        digits(whole) && digits(part)
-    };
-    let code = |s: &String| s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase());
-    let amount = field(&v, "per_month").filter(decimal);
-    Ok(Some(match (amount, field(&v, "currency").filter(code)) {
-        (Some(amount), Some(currency)) => StorageRate::Month { amount, currency },
-        _ => StorageRate::Unread,
-    }))
 }
 
 /// An hour's price, as the service writes it: a decimal string and its currency.
@@ -137,7 +168,7 @@ pub fn usable_id(id: &str) -> bool {
         && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
-/// A slow action: create, start, stop, delete.
+/// A slow action: create, start, stop, park, delete.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Operation {
     pub id: String,
@@ -146,16 +177,21 @@ pub struct Operation {
     /// The box it acts on.
     #[serde(default, deserialize_with = "text")]
     pub box_id: String,
-    /// `unconfirmed` (a delete only), `queued`, `running`, `done`, `failed`, `cancelled`, or one
-    /// added later.
+    /// `unconfirmed` (a park or a delete), `queued`, `running`, `done`, `failed`, `cancelled`, or
+    /// one added later.
     pub status: String,
     #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
     pub ended_at: Option<String>,
+    /// On a start that brings back a parked box, the copy it's made from.
+    #[serde(default)]
+    pub restores_copy_id: Option<String>,
     #[serde(default)]
     pub steps: Vec<Step>,
     #[serde(default)]
     pub error: Option<OperationError>,
-    /// Where a person confirms a delete, while nobody has.
+    /// Where a person confirms a park or a delete, while nobody has.
     #[serde(default)]
     pub confirmation: Option<Confirmation>,
 }
@@ -165,6 +201,17 @@ pub struct Confirmation {
     pub link: String,
     #[serde(default)]
     pub expires_at: Option<String>,
+    /// What's kept, what's lost and what it costs, in the service's words; empty when it doesn't
+    /// say.
+    #[serde(default, deserialize_with = "points")]
+    pub points: Vec<String>,
+}
+
+/// Those that are text: an odd one can't lose the link.
+fn points<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let points = v.as_array().into_iter().flatten().filter_map(|p| p.as_str());
+    Ok(points.map(String::from).collect())
 }
 
 impl Operation {
@@ -190,7 +237,8 @@ pub struct Step {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct OperationError {
     /// `no_capacity`, `timer_unavailable`, `host_keys_missing`, `restored`, `internal_error`, for
-    /// a delete `declined` or `not_confirmed`, or one added later.
+    /// a delete or a park `declined` or `not_confirmed`, `copy_failed`, `restore_failed`, or one
+    /// added later.
     pub code: String,
     #[serde(default, deserialize_with = "text")]
     pub detail: String,
@@ -372,7 +420,7 @@ impl Problem {
         match self.code.as_str() {
             "client_too_old" => exit::TOO_OLD,
             "token_invalid" => exit::NOT_LOGGED_IN,
-            "box_stopped" => exit::BOX_STOPPED,
+            "box_stopped" | "box_parking" | "state_changed" => exit::BOX_STOPPED,
             "cap_reached" | "payment_needed" => exit::CAP_REACHED,
             _ => exit::FAILED,
         }
@@ -436,6 +484,29 @@ mod tests {
         assert_eq!(b.box_type.unwrap().rate.unwrap().per_hour, "1");
         assert_eq!(b.deadline_rule.unwrap().summary, "The deadline rule.");
         assert_eq!(b.idle_rule.unwrap().summary, "The idle rule.");
+    }
+
+    #[test]
+    fn an_odd_copy_doesnt_lose_the_box() {
+        let read = |copy: serde_json::Value| -> Option<ParkedCopy> {
+            let mut v: serde_json::Value = serde_json::from_str(STOPPED).unwrap();
+            v["parked_copy"] = copy;
+            serde_json::from_value::<RemoteBox>(v).unwrap().parked_copy
+        };
+        let c = read(serde_json::json!({"id": "copy_a1", "created_at": "2026-12-05T13:20:03Z",
+            "size_bytes": 5, "storage_rate": {"per_month": "1.5", "currency": "XXX"}}));
+        let month = StorageRate::Month { amount: "1.5".into(), currency: "XXX".into() };
+        assert_eq!(c.unwrap().storage_rate, Some(month));
+        let odd = serde_json::json!({"created_at": 7, "size_bytes": "big", "storage_rate": 3});
+        let none = ParkedCopy {
+            created_at: None,
+            size_bytes: None,
+            storage_rate: Some(StorageRate::Unread),
+        };
+        assert_eq!(read(odd), Some(none));
+        for odd in [serde_json::json!(null), serde_json::json!("copy_a1"), serde_json::json!([])] {
+            assert_eq!(read(odd), None);
+        }
     }
 
     #[test]
