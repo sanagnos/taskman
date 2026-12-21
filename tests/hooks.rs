@@ -675,6 +675,9 @@ fn a_sessions_file_tools_keep_off_taskmans_files() {
         format!("Edit(/{d}/config.json)"),
         format!("Edit(/{d}/tokens/**)"),
         format!("Read(/{d}/tokens/**)"),
+        // `taskman remote`'s by name there: the folder may be the user's.
+        format!("Edit(/{d}/remote/id_ed25519)"),
+        format!("Read(/{d}/remote/id_ed25519)"),
     ] {
         assert!(deny.contains(&rule), "{rule} isn't in {deny:?}");
     }
@@ -700,6 +703,7 @@ fn a_sessions_file_tools_keep_off_taskmans_config_folder() {
         format!("Edit(/{}/state/taskman/**)", dir.display()),
         format!("Edit(/{c}/**)"),
         format!("Read(/{c}/tokens/**)"),
+        format!("Read(/{c}/remote/**)"),
     ] {
         assert!(deny.contains(&rule), "{rule} isn't in {deny:?}");
     }

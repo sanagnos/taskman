@@ -41,6 +41,17 @@ pub(crate) fn run(
     }
 }
 
+/// `run` for a command that exits 0 when `command` did all it was asked, and 1 otherwise: never
+/// another code, as `taskman remote run` passes these on beside codes of its own.
+pub(crate) fn done_or_failed(
+    name: &str,
+    usage: &str,
+    args: &[String],
+    command: impl FnOnce(&[String]) -> Result<bool, String>,
+) -> i32 {
+    run(name, usage, args, |args| command(args).map(|ok| i32::from(!ok)))
+}
+
 /// One of a command's arguments, as `Lexer` reads it.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Arg<'a> {

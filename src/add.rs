@@ -41,6 +41,10 @@ to a minute for the user's answer.
                   so far (a ticket's key or an agent's name, in the same project), in that
                   session's CLI. The other session carries on as it was; the new agent's first
                   message tells it who it is now
+  --asked-by-agent
+                  with --new or --agent, from a plain shell: an agent asks for it, not the user,
+                  so the new ticket too waits for the user to approve it. For programs that run
+                  taskman on an agent's behalf; a session's own commands need no telling
   --codex         run the session in Codex (default: Claude)
   --worktree, --no-worktree
                   create the ticket's worktree or not (default: the project's setting)
@@ -596,7 +600,7 @@ pub fn queued(req: &Request, now: i64) -> bool {
 // ---- the command ------------------------------------------------------------------------
 
 pub fn run(args: &[String]) -> i32 {
-    cli::run("add", USAGE, args, |args| add(args).map(|ok| i32::from(!ok)))
+    cli::done_or_failed("add", USAGE, args, add)
 }
 
 /// Prints a line per ticket; returns whether every one was added, queued or already open.
@@ -632,8 +636,8 @@ fn add(args: &[String]) -> Result<bool, String> {
     let mut items = Vec::new();
     // Tickets `--new` created, which must not be lost if the request then can't be sent.
     let mut created: Vec<String> = Vec::new();
-    // A session's `--new`: the TUI asks the user, as text the session read may be what asked for
-    // the ticket, and its description can carry anything the session can read.
+    // A session's `--new`, or another agent's: the TUI asks the user, as text the session read may
+    // be what asked for the ticket, and its description can carry anything the session can read.
     let mut asks = Vec::new();
     if let Some(name) = &a.agent {
         let name = store::slug(name);
@@ -674,7 +678,7 @@ fn add(args: &[String]) -> Result<bool, String> {
         }
         let client = Client::for_project(&store::load_config()?, project);
         let mut warned = false;
-        if !a.new.is_empty() && session_repo.is_some() {
+        if !a.new.is_empty() && (session_repo.is_some() || a.by_agent) {
             for title in &a.new {
                 if title.is_empty() {
                     return Err("give the new ticket a title".into());
@@ -763,7 +767,10 @@ fn add(args: &[String]) -> Result<bool, String> {
     let source_cli = a.fork.as_ref().and_then(|f| fork_source(f, p, &saved).ok()).map(|t| t.cli);
     let req = |items| Request {
         repo: project.repo.clone(),
-        from: session.as_deref().map(|s| from(s, me)),
+        from: session
+            .as_deref()
+            .map(|s| from(s, me))
+            .or_else(|| a.by_agent.then(|| AN_AGENT.to_string())),
         items,
         cli: source_cli.or(a.cli).unwrap_or_default(),
         worktree: a.worktree,
@@ -835,6 +842,9 @@ struct Args {
     new: Vec<String>,
     /// `--description`: the one new ticket's description.
     description: Option<String>,
+    /// `--asked-by-agent`: what's asked for is an agent's idea, though no session of taskman's
+    /// runs the command.
+    by_agent: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -855,6 +865,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             Arg::Option("--on") => a.on = Some(lex.value()?.to_string()),
             Arg::Option("--new") => a.new.push(lex.value()?.trim().to_string()),
             Arg::Option("--description") => a.description = Some(lex.value()?.to_string()),
+            Arg::Option("--asked-by-agent") => a.by_agent = true,
             Arg::Option(_) => return Err(lex.unknown()),
             Arg::Word(w) => a.inputs.push(w.to_string()),
         }
@@ -868,6 +879,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         } else {
             "--description is for one new ticket; create the others with another taskman add".into()
         });
+    }
+    if a.by_agent && a.agent.is_none() && a.new.is_empty() {
+        return Err("--asked-by-agent goes with --new or --agent".into());
     }
     if a.role.is_some() && a.agent.is_none() {
         return Err("--role is for agents: taskman add --agent NAME --role TEXT".into());
@@ -958,6 +972,9 @@ fn fork_source<'a>(input: &str, p: usize, saved: &'a Saved) -> Result<&'a Ticket
 fn is_open(saved: &Saved, repo: &Path, key: &str) -> bool {
     saved.tickets.iter().any(|t| t.repo == repo && t.key.eq_ignore_ascii_case(key))
 }
+
+/// How the dialog names an agent asking from outside taskman's sessions (`--asked-by-agent`).
+const AN_AGENT: &str = "an agent";
 
 /// How the toast names the session asking (`TASKMAN_TICKET`, which is `me`): an agent by its
 /// name, a ticket by its key.
@@ -1096,6 +1113,13 @@ mod tests {
         assert_eq!(args("52 --project"), Err("--project needs a value".into()));
         assert_eq!(args("52 --project="), Err("--project needs a value".into()));
         assert_eq!(args("52 --codex=no"), Err("--codex takes no value".into()));
+        assert!(args("--new x --asked-by-agent").unwrap().by_agent);
+        assert!(args("--asked-by-agent --agent reviewer").unwrap().by_agent);
+        assert!(args("52 --asked-by-agent").unwrap_err().contains("--new or --agent"));
+        assert_eq!(
+            args("--new x --asked-by-agent=no"),
+            Err("--asked-by-agent takes no value".into())
+        );
         assert!(args("--agent reviewer 52").is_err());
         assert!(args("--agent reviewer --no-worktree").is_err());
         // --on creates the worktree it stacks.

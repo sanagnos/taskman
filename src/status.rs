@@ -50,7 +50,7 @@ const COMMENTS: usize = 3;
 pub(crate) const CODEX_NO_NETWORK: &str = "CODEX_SANDBOX_NETWORK_DISABLED";
 
 pub fn run(args: &[String]) -> i32 {
-    cli::run("status", USAGE, args, |args| status(args).map(|ok| i32::from(!ok)))
+    cli::done_or_failed("status", USAGE, args, status)
 }
 
 /// Prints the report; returns whether every part of it could be fetched.

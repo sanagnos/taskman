@@ -28,6 +28,16 @@ pub enum Kind {
     SecretService,
 }
 
+/// Whether a keychain can be reached (`Keychain::reach`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reach {
+    Answers,
+    /// Its program runs, but no keychain answers it.
+    Silent,
+    /// Its program isn't installed.
+    Missing,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Keychain {
     kind: Kind,
@@ -52,6 +62,10 @@ pub fn is_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
+/// The longest line `security -i` reads whole, its newline and the C string's end included
+/// (`MAX_LINE_LEN` in Apple's security tool).
+const SECURITY_LINE: usize = 4096;
+
 /// What `check_token` says of an empty token.
 pub const NO_TOKEN: &str = "Paste the token into the Token field";
 
@@ -68,6 +82,17 @@ pub fn check_token(token: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// The command `security -i` saves item `name` by.
+fn security_line(name: &str, label: &str, token: &str) -> String {
+    format!(
+        "add-generic-password -U -s {} -a {} -l {} -w {}\n",
+        quote(SERVICE),
+        quote(name),
+        quote(label),
+        quote(token)
+    )
 }
 
 /// `s` in double quotes, as `security -i` splits its lines.
@@ -91,6 +116,14 @@ impl Keychain {
         Self { kind, program }
     }
 
+    /// The program it's reached through.
+    pub fn tool(&self) -> &'static str {
+        match self.kind {
+            Kind::MacOs => "security",
+            Kind::SecretService => "secret-tool",
+        }
+    }
+
     /// What the user calls it, after "your".
     pub fn label(&self) -> &'static str {
         match self.kind {
@@ -104,21 +137,35 @@ impl Keychain {
     /// stderr; an item that isn't there is only exit status 1. Asks for no unlocking. Runs a
     /// program, so not on the UI thread.
     pub fn probe(&self) -> bool {
+        self.reach() == Reach::Answers
+    }
+
+    /// `probe`, telling a keychain that doesn't answer from a program that isn't installed, where
+    /// no token can have been saved.
+    pub fn reach(&self) -> Reach {
         let out = match self.kind {
             Kind::MacOs => self.run(&["default-keychain"], None, PROBE_LIMIT),
             Kind::SecretService => {
                 self.run(&["lookup", "service", SERVICE, "account", "probe"], None, PROBE_LIMIT)
             }
         };
-        match out {
+        let answers = match out {
             Ok(o) if o.status.success() => true,
             Ok(o) => {
                 self.kind == Kind::SecretService
                     && o.status.code() == Some(1)
                     && o.stderr.is_empty()
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Reach::Missing,
             Err(_) => false,
-        }
+        };
+        if answers { Reach::Answers } else { Reach::Silent }
+    }
+
+    /// Whether `find` finding nothing means there's nothing: not with secret-tool, which says the
+    /// same when its unlock prompt is dismissed.
+    pub fn none_is_sure(&self) -> bool {
+        self.kind == Kind::MacOs
     }
 
     /// Saves `token` as item `name`, replacing one saved before, then reads it back to be sure the
@@ -134,13 +181,15 @@ impl Keychain {
             // `ps`; `security -i` reads the whole command from stdin instead. `-U` updates an item
             // saved before.
             Kind::MacOs => {
-                let line = format!(
-                    "add-generic-password -U -s {} -a {} -l {} -w {}\n",
-                    quote(SERVICE),
-                    quote(name),
-                    quote(&label),
-                    quote(token)
-                );
+                let line = security_line(name, &label, token);
+                // `security -i` reads a line into a buffer of this many bytes, its end included,
+                // and would split a longer one into two commands.
+                if line.len() >= SECURITY_LINE {
+                    return Err(format!(
+                        "couldn't save the token to your {}: it's too long for it",
+                        self.label()
+                    ));
+                }
                 self.run(&["-i"], Some(line.into_bytes()), LIMIT)
             }
             // Reads the secret from stdin when it isn't a terminal; an item with the same
@@ -158,16 +207,30 @@ impl Keychain {
             return Err(failed(&why));
         }
         // `security -i` may exit 0 when its command failed, so reading back is the test.
-        match self.read(name) {
-            Ok(read) if read == token => Ok(()),
+        match self.find(name) {
+            Ok(Some(read)) if read == token => Ok(()),
             _ if !why.is_empty() => Err(failed(&why)),
-            Ok(_) => Err(failed("it kept a different token")),
+            Ok(Some(_)) => Err(failed("it kept a different token")),
+            Ok(None) => Err(failed("it kept nothing")),
             Err(e) => Err(e),
         }
     }
 
     /// The token saved as item `name`.
     pub fn read(&self, name: &str) -> Result<String, String> {
+        self.find(name)?.ok_or_else(|| {
+            format!(
+                "no token saved as {SERVICE} {name} in your {}; paste it in the account's settings",
+                self.label()
+            )
+        })
+    }
+
+    /// The token saved as item `name`, or none if there's no such item. An error is a keychain
+    /// that couldn't be read: locked, its prompt cancelled, or not there. Linux's secret-tool
+    /// answers a locked keyring whose prompt was dismissed as it answers no item, so there that
+    /// reads as none.
+    pub fn find(&self, name: &str) -> Result<Option<String>, String> {
         if !is_name(name) {
             return Err(format!("{name} can't name a keychain item"));
         }
@@ -188,11 +251,8 @@ impl Keychain {
             Kind::SecretService => stderr.is_empty(),
         };
         match () {
-            _ if out.status.success() && !token.is_empty() => Ok(token),
-            _ if missing || out.status.success() => Err(format!(
-                "no token saved as {SERVICE} {name} in your {}; paste it in the account's settings",
-                self.label()
-            )),
+            _ if out.status.success() && !token.is_empty() => Ok(Some(token)),
+            _ if missing || out.status.success() => Ok(None),
             _ => Err(format!("couldn't read the token from your {}: {stderr}", self.label())),
         }
     }
@@ -317,6 +377,25 @@ mod tests {
             assert_eq!(name_of(bad), None, "{bad}");
         }
         assert!(!is_name(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn a_token_too_long_for_securitys_line_is_refused_there_only() {
+        let longest = "t".repeat(4096);
+        assert!(check_token(&longest).is_ok() && check_token(&format!("{longest}t")).is_err());
+        let (k, _) = stubbed(Kind::SecretService);
+        k.store("jira-1", &longest).unwrap();
+        assert_eq!(k.read("jira-1").unwrap(), longest);
+        // With `security -i`, the command around the token counts too.
+        let (k, dir) = stubbed(Kind::MacOs);
+        let around = security_line("jira-1", &format!("{SERVICE} jira-1"), "").len();
+        let fits = "t".repeat(SECURITY_LINE - around - 1);
+        k.store("jira-1", &fits).unwrap();
+        assert_eq!(k.read("jira-1").unwrap(), fits);
+        let _ = std::fs::remove_file(dir.join("calls"));
+        let e = k.store("jira-1", &format!("{fits}t")).unwrap_err();
+        assert!(e.contains("too long for it") && !e.contains("tttt"), "{e}");
+        assert!(!dir.join("calls").exists(), "nothing was run");
     }
 
     #[test]

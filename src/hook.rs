@@ -23,25 +23,57 @@ pub struct Guarded {
     /// Folders nothing under may be edited: the state folder, and the config folder when it's
     /// taskman's own.
     pub folders: Vec<PathBuf>,
-    /// Single files that may not be edited: config.json, when `TASKMAN_CONFIG` puts it in a
-    /// folder that may hold other things.
+    /// Single files that may not be edited: config.json and what `taskman remote` keeps, when
+    /// `TASKMAN_CONFIG` puts them in folders that may hold other things.
     pub files: Vec<PathBuf>,
-    /// Folders nothing under may be read either: the token files, which `folders` covers for
-    /// edits.
+    /// Folders nothing under may be read either: the token files and what `taskman remote` keeps
+    /// (its login, the box's ssh key), which `folders` covers for edits.
     pub secret: Vec<PathBuf>,
+    /// Single files that may not be read either, for the same reason as `files`, which covers
+    /// them for edits; and what a save of one that was interrupted left beside it, for both
+    /// (`token_file::is_temporary`).
+    pub secret_files: Vec<PathBuf>,
 }
 
 impl Guarded {
     /// taskman's files as it finds them itself: the state folder, and the config folder or, with
-    /// `TASKMAN_CONFIG`, the file and its tokens folder.
+    /// `TASKMAN_CONFIG`, the file, its tokens folder and `taskman remote`'s files.
     pub fn current() -> Self {
+        Self::of(
+            crate::store::own_config_dir(),
+            crate::remote::kept(),
+            crate::remote::folder_is_anothers,
+        )
+    }
+
+    /// `current`, with the config folder when it's taskman's `own`, the remote client's folder and
+    /// its files' names, and whether that folder is someone else's, asked only when the config
+    /// folder isn't taskman's.
+    fn of(
+        own: Option<PathBuf>,
+        (remote, names): (PathBuf, Vec<&str>),
+        anothers: impl FnOnce() -> bool,
+    ) -> Self {
         let mut g = Guarded::default();
         g.folders.extend(forms(&crate::store::state_dir()));
-        match crate::store::own_config_dir() {
-            Some(dir) => g.folders.extend(forms(&dir)),
+        match own {
+            Some(dir) => {
+                g.folders.extend(forms(&dir));
+                g.secret.extend(forms(&remote));
+            }
             None => {
                 g.files.extend(forms(&crate::store::config_path()));
                 g.folders.extend(forms(&crate::token_file::dir()));
+                // By name: a folder called `remote` beside the user's file may be their own, and
+                // then so may what's in it by such a name, so not there. Otherwise before the
+                // first login too, as a session keeps the rules it started with. The folder's
+                // forms, not each file's: a file's can't be told before login makes the folder.
+                if !anothers() {
+                    let folders = forms(&remote);
+                    let files = names.iter().flat_map(|n| folders.iter().map(move |f| f.join(n)));
+                    g.secret_files.extend(files);
+                    g.files.extend(g.secret_files.clone());
+                }
             }
         }
         g.secret.extend(forms(&crate::token_file::dir()));
@@ -56,12 +88,21 @@ impl Guarded {
     pub fn deny_rules(&self) -> Vec<String> {
         let folders = self.folders.iter().filter_map(|p| pattern(p, true));
         let files = self.files.iter().filter_map(|p| pattern(p, false));
-        let edit = folders.chain(files).map(|r| format!("Edit({r})"));
+        let left = || self.secret_files.iter().filter_map(|p| interrupted(p));
+        let edit = folders.chain(files).chain(left()).map(|r| format!("Edit({r})"));
         let secret = self.secret.iter().filter_map(|p| pattern(p, true));
+        let secret = secret.chain(self.secret_files.iter().filter_map(|p| pattern(p, false)));
+        let secret = secret.chain(left());
         let read = secret.map(|r| format!("Read({r})"));
         let mut seen = std::collections::HashSet::new();
         edit.chain(read).filter(|r| seen.insert(r.clone())).collect()
     }
+}
+
+/// As `pattern`, for what an interrupted save of `file` left beside it (`.NAME.PID-N.tmp`).
+fn interrupted(file: &Path) -> Option<String> {
+    let start = format!(".{}.", file.file_name()?.to_str()?);
+    Some(format!("{}*tmp", pattern(&file.with_file_name(start), false)?))
 }
 
 /// `p` made absolute against the folder taskman was started in, as taskman opens it, then also as
@@ -2061,6 +2102,7 @@ mod tests {
     #[test]
     fn denies_edits_to_taskmans_files_and_reads_of_its_tokens() {
         let guarded = Guarded {
+            secret_files: vec![],
             folders: vec!["/home/tester/.local/state/taskman".into(), "/srv/cfg/tokens".into()],
             files: vec!["/srv/cfg/config.json".into()],
             secret: vec!["/srv/cfg/tokens".into()],
@@ -2140,6 +2182,48 @@ mod tests {
         let g = Guarded::current();
         assert!(g.folders.contains(&crate::store::state_dir()), "{g:?}");
         assert!(g.secret.contains(&crate::token_file::dir()), "{g:?}");
+    }
+
+    #[test]
+    fn guards_what_the_remote_client_keeps() {
+        let config = crate::store::config_path().parent().unwrap().to_path_buf();
+        let remote = config.join("remote");
+        // In taskman's own config folder, the whole folder.
+        let kept = crate::remote::kept;
+        let g = Guarded::of(Some(config), kept(), || unreachable!());
+        assert!(g.secret.contains(&remote) && g.secret_files.is_empty(), "{g:?}");
+        // Beside a file `TASKMAN_CONFIG` names, the client's files only.
+        let g = Guarded::of(None, kept(), || false);
+        assert!(!g.secret.contains(&remote) && !g.folders.contains(&remote), "{g:?}");
+        let rules = g.deny_rules();
+        for name in ["login.json", "remote", "id_ed25519", "ssh_config"] {
+            let file = pattern(&remote.join(name), false).unwrap();
+            for tool in ["Edit", "Read"] {
+                assert!(rules.contains(&format!("{tool}({file})")), "{tool} {name}: {rules:?}");
+            }
+        }
+        // What an interrupted save left.
+        let left = format!("Read(/{}/.remote.*tmp)", remote.display());
+        assert!(rules.contains(&left), "{left}: {rules:?}");
+        // Not in someone else's folder: a file by such a name is theirs.
+        let g = Guarded::of(None, kept(), || true);
+        assert!(g.secret_files.is_empty() && g.files.len() == 1, "{g:?}");
+    }
+
+    #[test]
+    fn guards_the_remote_clients_files_at_a_linked_folders_real_path_before_login_makes_it() {
+        let root = crate::store::scratch::dir();
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let kept = (root.join("link/remote"), vec!["remote", "id_ed25519"]);
+        let g = Guarded::of(None, kept, || false);
+        for file in ["remote", "id_ed25519"] {
+            for folder in ["link/remote", "real/remote"] {
+                let file = root.join(folder).join(file);
+                assert!(g.secret_files.contains(&file), "{}: {g:?}", file.display());
+            }
+        }
     }
 
     /// What Claude makes of a rule's content before matching (Claude Code 2.1.330): `\\`, `\(`

@@ -65,12 +65,15 @@ pub fn name_of(source: &str) -> Option<&str> {
     (is_name(name) && self::source(name) == source).then_some(name)
 }
 
+/// What to do about a token file or folder that's refused, for the account form.
+const PASTE_AGAIN: &str = "delete it, then paste the token again";
+
 /// Why the folder or file at `path` (`meta`, read without following a link) can't hold a token of
-/// the user's, if it can't, and how to fix that.
-fn refused(path: &Path, meta: &Metadata, dir: bool) -> Option<String> {
+/// the user's, if it can't, and how to fix that (`again`, after "delete it" for one that can't be
+/// fixed in place).
+fn refused(path: &Path, meta: &Metadata, dir: bool, again: &str) -> Option<String> {
     let shown = crate::store::tilde(path);
     let what = if dir { "a folder" } else { "a file" };
-    let again = "delete it, then paste the token again";
     // SAFETY: geteuid takes nothing and can't fail; it reads or writes no memory of ours.
     let me = unsafe { libc::geteuid() };
     Some(match () {
@@ -101,15 +104,19 @@ pub fn store_in(dir: &Path, name: &str, token: &str) -> Result<(), String> {
     if !is_name(name) {
         return Err(format!("{name} can't name a token file"));
     }
-    make_dir(dir)?;
+    make_dir(dir, PASTE_AGAIN)?;
     let (path, shown) = (dir.join(name), crate::store::tilde(&dir.join(name)));
     match std::fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.is_file() => return Err(refused(&path, &meta, false).unwrap_or_default()),
+        Ok(meta) if !meta.is_file() => {
+            return Err(refused(&path, &meta, false, PASTE_AGAIN).unwrap_or_default());
+        }
         _ => {}
     }
-    let tmp = dir.join(format!(".{name}.tmp"));
-    // A file left by a save that stopped part-way; create_new won't take its place.
-    let _ = std::fs::remove_file(&tmp);
+    // A name of this save's own, so two saves at once don't write or remove each other's.
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}-{n}.tmp", std::process::id()));
+    sweep(dir, name);
     let written = (|| {
         let mut f = OpenOptions::new()
             .write(true)
@@ -139,9 +146,51 @@ pub fn store_in(dir: &Path, name: &str, token: &str) -> Result<(), String> {
     })
 }
 
+/// How old a save's temporary file must be to have been left by one that was stopped part-way:
+/// no save takes this long.
+const LEFT_BEHIND: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Removes the temporary files of `name` that saves stopped part-way left, holding a token.
+fn sweep(dir: &Path, name: &str) {
+    remove_temporary(dir, name, |age| age > LEFT_BEHIND);
+}
+
+/// Removes every temporary file of `name`, whatever its age: for a caller that knows no save is
+/// under way, as a logout holding the login's lock does.
+pub fn remove_leftovers(dir: &Path, name: &str) {
+    remove_temporary(dir, name, |_| true);
+}
+
+fn remove_temporary(dir: &Path, name: &str, old: impl Fn(std::time::Duration) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let aged = || {
+            let modified = entry.metadata().and_then(|m| m.modified());
+            modified.is_ok_and(|t| t.elapsed().is_ok_and(&old))
+        };
+        if is_temporary(&file.to_string_lossy(), name) && aged() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether `file` is a temporary file of a save of `name`: `.NAME.PID-N.tmp`, or `.NAME.tmp`
+/// from before saves had their own; never another name's, whatever dots the names hold.
+pub fn is_temporary(file: &str, name: &str) -> bool {
+    let Some(rest) = file.strip_prefix(&format!(".{name}.")) else { return false };
+    let Some(middle) = rest.strip_suffix("tmp") else { return false };
+    let numbers = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    middle.is_empty()
+        || middle
+            .strip_suffix('.')
+            .and_then(|m| m.split_once('-'))
+            .is_some_and(|(pid, n)| numbers(pid) && numbers(n))
+}
+
 /// Makes the folder, the user's alone from the start; one there already must be the user's alone
 /// too, and a folder rather than a link to one.
-fn make_dir(dir: &Path) -> Result<(), String> {
+pub fn make_dir(dir: &Path, again: &str) -> Result<(), String> {
     let failed = |d: &Path, e| format!("couldn't make {}: {e}", crate::store::tilde(d));
     if let Some(parent) = dir.parent() {
         // The config folder, made private as config.json's save makes it.
@@ -157,7 +206,17 @@ fn make_dir(dir: &Path) -> Result<(), String> {
         Err(e) => return Err(failed(dir, e)),
     }
     let meta = std::fs::symlink_metadata(dir).map_err(|e| failed(dir, e))?;
-    refused(dir, &meta, true).map_or(Ok(()), Err)
+    refused(dir, &meta, true, again).map_or(Ok(()), Err)
+}
+
+/// Whether `dir`, if it's there, is a private folder of the user's, as `make_dir` checks: never a
+/// link, so what's deleted in it is never somewhere else.
+pub fn check_dir(dir: &Path, again: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => refused(dir, &meta, true, again).map_or(Ok(()), Err),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("couldn't read {}: {e}", crate::store::tilde(dir))),
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +324,37 @@ mod tests {
         let names: Vec<_> =
             std::fs::read_dir(dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, ["jira-1"]);
+    }
+
+    #[test]
+    fn removes_what_a_save_stopped_part_way_left() {
+        store("jira-1", "ATATT-first").unwrap();
+        let left = |file: &str, minutes: u64| {
+            let f = std::fs::File::create(dir().join(file)).unwrap();
+            let then = std::time::SystemTime::now() - std::time::Duration::from_secs(minutes * 60);
+            f.set_modified(then).unwrap();
+        };
+        left(".jira-1.999-0.tmp", 20);
+        left(".jira-1.tmp", 20);
+        left(".jira-1.999-1.tmp", 1);
+        left(".jira-2.999-0.tmp", 20);
+        left(".jira-1.x.999-0.tmp", 20);
+        store("jira-1", "ATATT-second").unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        // Another save's may still be under way, and another token's isn't this one's.
+        assert_eq!(
+            names,
+            [".jira-1.999-1.tmp", ".jira-1.x.999-0.tmp", ".jira-2.999-0.tmp", "jira-1"]
+        );
+        // Whatever their age, when no save can be under way.
+        remove_leftovers(&dir(), "jira-1");
+        assert!(!dir().join(".jira-1.999-1.tmp").exists());
+        assert!(dir().join(".jira-2.999-0.tmp").exists());
+        assert!(dir().join(".jira-1.x.999-0.tmp").exists());
     }
 
     #[test]
