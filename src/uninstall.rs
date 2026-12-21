@@ -186,7 +186,8 @@ struct Plan {
     /// `taskman remote`'s folder beside a `TASKMAN_CONFIG` file, likewise.
     remote_dir: Option<PathBuf>,
     /// The user's own files there by names `taskman remote` uses, when nothing shows it has been
-    /// there (`remote::anothers_files`): then nothing in the folder is touched.
+    /// there (`remote::anothers_files`): then nothing in the folder is touched, and `look_for`'s
+    /// item is mentioned only if it's found.
     theirs: Vec<PathBuf>,
     /// The running program, removed last.
     program: Option<PathBuf>,
@@ -203,7 +204,12 @@ struct Plan {
 impl Plan {
     /// Whether there's data of the user's: what `--purge` removes.
     fn has_data(&self) -> bool {
-        !self.paths.is_empty() || !self.items.is_empty() || self.look_for.is_some()
+        !self.paths.is_empty() || !self.items.is_empty() || self.may_be_in_keychain().is_some()
+    }
+
+    /// `look_for`'s item, when something shows that `taskman remote` was used.
+    fn may_be_in_keychain(&self) -> Option<&(String, bool)> {
+        self.look_for.as_ref().filter(|_| self.theirs.is_empty())
     }
 }
 
@@ -462,7 +468,7 @@ fn print(plan: &Plan, keychain: &Keychain, purge: bool, service: Option<&service
                 plan.items.iter().map(|i| format!("{} {i}", keychain::SERVICE)).collect();
             out!("  - the tokens saved in your {}: {}", keychain.label(), items.join(", "));
         }
-        if let Some((name, _)) = &plan.look_for {
+        if let Some((name, _)) = plan.may_be_in_keychain() {
             out!(
                 "  - your login to a hosting service, if your {} has it: {} {name}",
                 keychain.label(),
@@ -636,7 +642,9 @@ fn remove(plan: &Plan, keychain: &Keychain, purge: bool) -> bool {
         }
     }
     let mut left = false;
-    if let Some((name, unsure)) = &data.look_for {
+    if let Some((name, unsure)) = &data.look_for
+        && (data.theirs.is_empty() || crate::remote::has_item(keychain, name))
+    {
         left = remote_item(keychain, name, *unsure, &mut failed);
     }
     for (path, _) in &data.paths {

@@ -1168,6 +1168,21 @@ fn adds_a_project_with_its_first_agent() {
     assert_eq!(app.tickets.len(), saved.tickets.len());
 }
 
+/// The path git gives for the repository is resolved, so one that's a link, as a path cut at a
+/// line break can be, is checked, shown and added as the folder it leads to.
+#[test]
+fn a_repository_reached_through_a_link_is_the_folder_it_leads_to() {
+    let (web, link) = (folder("web"), store::scratch::dir().join("link"));
+    std::os::unix::fs::symlink(&web, &link).unwrap();
+    let look = |main: &std::path::Path| {
+        crate::app::projects::look_at(&web, |_| Ok(Some(main.to_path_buf())))
+    };
+    assert_eq!(look(&web).unwrap().repo, web);
+    assert_eq!(look(&link).unwrap().repo, web);
+    let e = look(&web.join("gone")).unwrap_err();
+    assert!(e.starts_with("couldn't resolve"), "{e}");
+}
+
 #[test]
 fn a_project_that_cant_be_added_leaves_nothing_behind() {
     let mut app = acme_app();

@@ -21,7 +21,7 @@ use crate::cli::{self, Arg, Lexer};
 use crate::{store, untrusted};
 use std::path::{Path, PathBuf};
 
-pub use auth::{Found, PurgeItem, anothers_files, look_for};
+pub use auth::{Found, PurgeItem, anothers_files, has_item, look_for};
 
 /// What `taskman uninstall --purge` removes of the client: its folder, and what to do about the
 /// keychain item its login keeps its tokens in, if it may.

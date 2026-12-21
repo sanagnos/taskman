@@ -360,6 +360,13 @@ fn a_follow_that_ends_there_says_the_connection_ended() {
     assert_eq!(child.0.wait().unwrap().code(), Some(255));
     let said = stderr(&mut child);
     assert!(said.contains("`taskman remote status` says whether the box stopped"), "{said}");
+    // Killed, which bash there would say in words of its own, as macOS's does of any signal.
+    let (mut child, follow, _stdout) = following(&dir);
+    send(follow, libc::SIGKILL);
+    assert_eq!(child.0.wait().unwrap().code(), Some(255));
+    let said = stderr(&mut child);
+    assert!(said.starts_with("taskman remote: ") && !said.contains("Killed"), "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
     // The connection goes, ssh with it.
     let (mut child, follow, _stdout) = following(&dir);
     let pids = std::fs::read_to_string(dir.join("bin/ssh.pids")).unwrap();

@@ -2,7 +2,7 @@
 //! for, or given with `--url`, and saved there once the login has succeeded, so a typo doesn't
 //! stick.
 
-use super::auth::Login;
+use super::auth::{self, Login};
 use super::{Failure, Service, base_url, checked, exit, login, set_url, usage};
 use crate::{store, untrusted};
 use std::path::Path;
@@ -57,6 +57,9 @@ pub fn choose(
         }
         return Ok(Chosen { service, unsaved: None, logged_in: false });
     }
+    if let Some(f) = auth::not_ours(dir) {
+        return Err(f);
+    }
     let login = Login::read(dir)?;
     let own = login.as_ref().and_then(Login::service);
     if let Some(login) = &login
@@ -64,6 +67,24 @@ pub fn choose(
     {
         // One that doesn't say its service is refused, as everywhere.
         login.check("")?;
+    }
+    if let (Some(login), Some(own)) = (&login, &own)
+        && let Some(f) = login.unread()
+    {
+        // Not one to save an address for, nor to call logged in. Why comes first: a good login
+        // may only be out of reach, as its keychain is over ssh, and a logout would give it up.
+        let why = match auth::without_advice(&f.message) {
+            _ if f == auth::not_logged_in() => format!("there are none in {}", login.place()),
+            why => why.trim_end_matches("; otherwise run `taskman remote login`").to_string(),
+        };
+        return Err(Failure::new(
+            f.code,
+            format!(
+                "this PC has a login to {own}, but its tokens couldn't be read: {why}. Put that \
+                 right and try again, or if the login is gone, run `taskman remote logout`, then \
+                 `taskman remote login`"
+            ),
+        ));
     }
     let offered = login.and_then(|l| l.url()).unwrap_or_else(|| DEFAULT.to_string());
     let (service, address) = match given {
@@ -200,6 +221,7 @@ impl Chosen {
 
 #[cfg(test)]
 mod tests {
+    use super::super::auth::Kept;
     use super::*;
 
     const ONE: &str = "https://api.example.com";
@@ -212,10 +234,11 @@ mod tests {
     /// The client's folder, with a login to `service` noted in it if there's one.
     fn folder(name: &str, service: Option<&str>) -> std::path::PathBuf {
         let dir = store::scratch::dir().join(name);
-        std::fs::create_dir_all(&dir).unwrap();
         if let Some(service) = service {
-            let note = serde_json::json!({ "tokens": "file", "service": service });
-            std::fs::write(dir.join("login.json"), note.to_string()).unwrap();
+            let tokens = r#"{"access_token": "secret_a", "token_type": "Bearer",
+                             "expires_in": 3600, "refresh_token": "secret_r"}"#;
+            let login = Login::new(&dir, Kept::File).at(service);
+            login.save(&serde_json::from_str(tokens).unwrap()).unwrap();
         }
         dir
     }
@@ -332,10 +355,42 @@ mod tests {
             std::fs::write(dir.join("login.json"), note.to_string()).unwrap();
             assert_eq!(address(chosen(&dir, None, false, &["\n"]).0), offered);
         }
+        // A save stopped before the tokens left only its note: that's no login to go on with.
+        std::fs::remove_file(dir.join("remote")).unwrap();
+        for (url, typed) in [(None, &["\n"][..]), (Some(ONE), &[])] {
+            let (c, asked) = chosen(&dir, url, false, typed);
+            let e = c.unwrap_err();
+            assert_eq!((e.code, asked.len()), (exit::NOT_LOGGED_IN, 0));
+            assert!(e.message.contains("couldn't be read: there are none in "), "{}", e.message);
+        }
+        // Nor are tokens in a keychain that gives none now, whose own words say why.
+        let stub = crate::keychain::stub();
+        let note = serde_json::json!({ "tokens": "keychain", "service": ONE });
+        std::fs::write(dir.join("login.json"), note.to_string()).unwrap();
+        std::fs::write(stub.join("fail"), "No session bus.").unwrap();
+        let e = chosen(&dir, None, false, &["\n"]).0.unwrap_err();
+        assert!(e.message.contains("No session bus."), "{}", e.message);
+        std::fs::remove_file(stub.join("fail")).unwrap();
+        let e = chosen(&dir, None, false, &["\n"]).0.unwrap_err();
+        assert!(e.message.contains("no login found in your "), "{}", e.message);
+        assert_eq!(e.message.matches("run `taskman remote login`").count(), 0, "{}", e.message);
         // One that doesn't say its service is refused.
         std::fs::write(dir.join("login.json"), r#"{"tokens": "file"}"#).unwrap();
         let e = chosen(&dir, None, false, &["\n"]).0.unwrap_err();
         assert!(e.message.contains("doesn't say which service"), "{}", e.message);
+    }
+
+    #[test]
+    fn nothing_is_asked_where_the_folder_is_the_users_own() {
+        let dir = folder("address-others", None);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        std::fs::write(dir.join("login.json"), "mine").unwrap();
+        let (c, asked) = chosen(&dir, None, false, &["\n"]);
+        let e = c.unwrap_err();
+        assert!(e.message.contains("files that aren't taskman's"), "{}", e.message);
+        assert!(asked.is_empty());
     }
 
     #[test]
