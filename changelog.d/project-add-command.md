@@ -1,0 +1,1 @@
+- `taskman project add PATH` adds a folder as a project from a shell or a session, with its first agent if you name one (`--agent NAME --role TEXT`). A session's request waits for you: taskman shows who asks, the full path, the name and the agent, and adds it when you press Enter.

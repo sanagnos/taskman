@@ -529,7 +529,7 @@ fn github_site(repo: &Path) -> Result<String, String> {
 /// itself when it's a folder. `path` is resolved first, and never used as typed: git of
 /// taskman's runs only in folders whose paths are as resolved, which the guard on it compares as
 /// given (`clone::allowed`). Err, saying why, when it can't be resolved or isn't a folder.
-fn project_folder(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn project_folder(path: &Path) -> Result<PathBuf, String> {
     let shown = crate::untrusted::path(path);
     let path = std::fs::canonicalize(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => format!("{shown} isn't there"),
@@ -579,7 +579,7 @@ pub(super) struct FirstAgent<'a> {
 
 /// Why the folder `repo` can't be a project's, if so: it, or its git folders (which a `.git` link
 /// or file can put anywhere), are at, in or around a sandboxed session's clone.
-fn apart_from_clones(repo: &Path) -> Result<(), String> {
+pub(super) fn apart_from_clones(repo: &Path) -> Result<(), String> {
     crate::clone::apart(repo)?;
     for git in crate::git::project_git_folders(repo).unwrap_or_default() {
         crate::clone::apart(&crate::status::real(&git))?;

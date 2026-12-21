@@ -1,5 +1,6 @@
 //! The TUI's side of `taskman add`, `taskman close` and `taskman title`: requests taken from the
-//! inbox folder on each status poll, agents and sessions' new tickets waiting for the user's
+//! inbox folder on each status poll (`taskman project add`'s and `taskman wake`'s too, answered in
+//! `project_ask.rs` and `wake.rs`), agents and sessions' new tickets waiting for the user's
 //! approval, closes waiting until nothing refers to a ticket by its place in the list, and the
 //! replies (see `add.rs`, `close.rs` and `title.rs` for the commands).
 
@@ -112,6 +113,11 @@ impl App {
                     Ok(_) => self.asking.push_back((id, req, closed)),
                     Err(e) => add::reply(&id, &req, &[add::Line::err(e)]),
                 }
+                continue;
+            }
+            if req.project().is_some() {
+                self.project_requested(id, req, closed);
+                self.dirty.store(true, Ordering::Relaxed);
                 continue;
             }
             if let Err(e) = self.can_fork(&req) {
@@ -250,6 +256,7 @@ impl App {
                     add::Item::Title { key, .. } | add::Item::Wake { key } => {
                         (untrusted::line(key), None)
                     }
+                    add::Item::Project { .. } => (untrusted::path(&req.repo), None),
                 })
                 .collect()
         };
@@ -395,6 +402,15 @@ impl App {
             return;
         }
         let Some((id, req, closed)) = self.asking.pop_front() else { return };
+        // Checked again, as what was added since it came (the same project, asked for twice, say)
+        // or a change on disk can rule it out, or change the name it gets.
+        let project = match req.project().map(|_| self.project_asked(&req)).transpose() {
+            Ok(project) => project,
+            Err(e) => {
+                self.project_refused(&id, &req, e);
+                return;
+            }
+        };
         let open = self.agent_open(&req);
         self.selection = None;
         let shown = Instant::now();
@@ -404,6 +420,7 @@ impl App {
             open,
             shown,
             closed,
+            project,
             view: Scroll::default(),
         }));
         self.dirty.store(true, Ordering::Relaxed);
@@ -430,8 +447,10 @@ impl App {
     }
 
     /// The user's answer to what `taskman add` asked for.
-    pub(super) fn answer_ask(&mut self, ask: AgentAsk, yes: bool) {
-        if ask.req.new_tickets().is_empty() {
+    pub(super) fn answer_ask(&mut self, mut ask: AgentAsk, yes: bool) {
+        if let Some(shown) = ask.project.take() {
+            self.answer_project(ask, &shown, yes);
+        } else if ask.req.new_tickets().is_empty() {
             self.answer_agent(&ask, yes);
         } else {
             self.answer_new(ask.id, ask.req, yes);
@@ -665,15 +684,8 @@ impl App {
                                 self.ask_for(i);
                             }
                             self.tickets[i].start = true;
-                            let tv = &self.tickets[i];
-                            let held = self.held(tv).then(|| self.limit_refusal(tv.t.cli));
-                            added.push(format!("✦ {}", tv.t.display()));
-                            add::Line::ok(added_agent_line(
-                                &tv.t,
-                                &self.projects[p].name,
-                                &self.session_name(i),
-                                held,
-                            ))
+                            added.push(format!("✦ {}", self.tickets[i].t.display()));
+                            add::Line::ok(self.added_agent(i, &self.projects[p].name))
                         }
                         Err(e) => add::Line::err(e),
                     }
@@ -695,6 +707,10 @@ impl App {
                 add::Item::Wake { key } => {
                     add::Line::err(format!("{} wasn't woken", untrusted::line(key)))
                 }
+                // Likewise (`project_requested`).
+                add::Item::Project { .. } => {
+                    add::Line::err("the project wasn't added: a request adds one alone")
+                }
             });
         }
         let toast = (!added.is_empty()).then(|| {
@@ -706,6 +722,13 @@ impl App {
             format!("{who} {}{queued}", added.join(", "))
         });
         (lines, toast)
+    }
+
+    /// The reply for agent `i`, just added to `project` and about to start.
+    pub(super) fn added_agent(&self, i: usize, project: &str) -> String {
+        let tv = &self.tickets[i];
+        let held = self.held(tv).then(|| self.limit_refusal(tv.t.cli));
+        added_agent_line(&tv.t, project, &self.session_name(i), held)
     }
 
     /// The reply for ticket `i`, just added to project `p`: where it works, and for an agent

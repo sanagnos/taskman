@@ -63,6 +63,7 @@ mod offer;
 mod poll;
 #[cfg(target_os = "linux")]
 mod preflight;
+mod project_ask;
 mod projects;
 mod queue;
 mod reorder;
@@ -84,6 +85,8 @@ pub mod welcome;
 pub use forms::{Field, Form, FormKind, List};
 pub use launch::{Gone, NESTED_ENV, launch_id};
 pub use poll::{AgentState, Status};
+pub use project_ask::{ProjectAsk, check_project_name};
+pub(crate) use projects::project_folder;
 pub use reorder::Piece;
 pub use settings::{Settings, SettingsItem};
 pub use sync::Remote;
@@ -234,11 +237,12 @@ pub struct LinkList {
     pub top: usize,
 }
 
-/// An agent `taskman add` asked for, or a ticket a session's `taskman add --new` asked to create.
-/// A session can run `taskman add` without a prompt, and text it read (an issue, a PR comment) can
-/// tell it to, so an agent, which starts at once with its role in its system prompt, waits for the
-/// user; so does a new ticket, whose title and description go to the tracker under the user's
-/// account and can carry anything the session can read. See `take_inbox`.
+/// An agent `taskman add` asked for, a ticket a session's `taskman add --new` asked to create, or a
+/// project `taskman project add` asked for. A session can run these without a prompt, and text it
+/// read (an issue, a PR comment) can tell it to, so an agent, which starts at once with its role in
+/// its system prompt, waits for the user; so does a project, in whose folder sessions then work,
+/// and a new ticket, whose title and description go to the tracker under the user's account and
+/// can carry anything the session can read. See `take_inbox`.
 pub struct AgentAsk {
     /// The request's inbox id: a ticket to create is answered once the user has.
     pub id: String,
@@ -251,6 +255,8 @@ pub struct AgentAsk {
     /// Whether the request was queued while taskman was closed: decided as it was taken, since by
     /// the time the user answers, the command has usually stopped waiting either way.
     pub closed: bool,
+    /// The project to add, as checked when the dialog opened, which it shows and an approval adds.
+    pub project: Option<ProjectAsk>,
     /// How far the body (a role, or a new ticket's title and description) is scrolled, when the
     /// dialog doesn't fit it.
     pub view: Scroll,

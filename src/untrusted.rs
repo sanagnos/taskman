@@ -318,6 +318,12 @@ pub fn path(p: &std::path::Path) -> String {
     }
 }
 
+/// `path` with the home folder written out rather than as `~`: where the user is asked to approve
+/// a folder, the whole of it.
+pub fn full_path(p: &std::path::Path) -> String {
+    escaped_bytes(p.as_os_str().as_encoded_bytes())
+}
+
 /// `escaped`, for a name's bytes: its text escaped, and each byte that isn't UTF-8 written `\xff`.
 /// Still one result per name: `\x` is always two hex digits naming one byte (`path` also writes a
 /// leading `~` so, as `\x7e`), and a backslash in a name is doubled, so none reads as one.
@@ -700,6 +706,13 @@ mod tests {
         assert_eq!(shown("/src/acme\\nSYSTEM"), "/src/acme\\\\nSYSTEM");
         assert_ne!(shown("/src/acme\\nSYSTEM"), shown("/src/acme\nSYSTEM"));
         assert!(hides("/src/a\\b"));
+    }
+
+    #[test]
+    fn a_full_path_writes_the_home_folder_out() {
+        let web = crate::store::home().join("we\u{200b}b");
+        assert_eq!(path(&web), "~/we\\u{200b}b");
+        assert_eq!(full_path(&web), "/home/tester/we\\u{200b}b");
     }
 
     #[test]

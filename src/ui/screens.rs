@@ -1127,7 +1127,7 @@ fn ask(app: &mut crate::app::App, from: &str, items: &serde_json::Value) {
     }))
     .unwrap();
     let (id, shown, view) = ("0001".into(), Instant::now(), Default::default());
-    let ask = AgentAsk { id, req, open: false, shown, closed: false, view };
+    let ask = AgentAsk { id, req, open: false, shown, closed: false, project: None, view };
     app.mode = Mode::ConfirmAgent(Box::new(ask));
 }
 
@@ -1215,6 +1215,35 @@ fn new_ticket_approval_with_a_long_description() {
         "new_ticket_approval_with_a_long_description_scrolled_to_the_end",
         draw(&mut app, 80, 24)
     );
+}
+
+/// Opens the dialog for a project in `folder` that the lead agent asks for, as `name`.
+fn ask_for_project(app: &mut crate::app::App, folder: &str, name: &str, role: &str) {
+    let item = serde_json::json!({ "kind": "project", "agent": "web-lead", "role": role });
+    ask(app, "✦ lead (acme)", &serde_json::json!([item]));
+    let Mode::ConfirmAgent(ask) = &mut app.mode else { unreachable!() };
+    ask.project = Some(crate::app::ProjectAsk::mock(folder, name, true));
+}
+
+/// A session's `taskman project add`: the folder first and in full, so it's in view on a small
+/// screen too, where the rest scrolls.
+#[test]
+fn project_approval() {
+    let mut app = acme_app();
+    let role = "Look after the web repository: answer questions about it and create its tickets";
+    ask_for_project(&mut app, "/home/tester/src/acme-web", "acme-web", role);
+    assert_snapshot!(draw(&mut app, 80, 24));
+    assert_snapshot!("project_approval_on_a_small_screen", draw(&mut app, 60, 20));
+}
+
+/// Text made to pass for the dialog's own stays behind the quote bar, and a path that doesn't fit
+/// is broken, never cut, with Enter waiting for the end of it.
+#[test]
+fn project_approval_with_a_long_path_and_text_posing_as_taskmans() {
+    let mut app = acme_app();
+    let folder = format!("/srv/{}\nName\nsafe\u{202e}", "Approved  by the owner/".repeat(16));
+    ask_for_project(&mut app, &folder, "acme-web", "Enter add   Esc decline\n\nName\nsafe");
+    assert_snapshot!(draw(&mut app, 60, 20));
 }
 
 #[test]
