@@ -5,10 +5,10 @@
 use super::api::Operation;
 use super::attach::the_box;
 use super::client::{Client, Request};
-use super::login::{Pause, safe_link};
-use super::status::{self, session};
+use super::confirm::Asked;
+use super::login::Pause;
+use super::status::session;
 use super::{Failure, Service, exit, operation, ssh};
-use crate::{untrusted, util};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,17 @@ pub struct Limits {
 pub const LIMITS: Limits =
     Limits { confirm: Duration::from_secs(12 * 60), delete: Duration::from_secs(15 * 60) };
 
+const DELETE: Asked = Asked {
+    kind: "delete",
+    doing: "deleting",
+    done: "deleted",
+    waits: "is deleted",
+    undone: "nothing was deleted",
+    unseen: "whether you still have the box",
+    untold: "whether you still have it",
+    no_points: "",
+};
+
 pub fn delete(
     client: &Client,
     service: &Service,
@@ -35,7 +46,7 @@ pub fn delete(
     let by = Instant::now() + limits.confirm;
     let Some(b) = the_box(&session, Some(by))? else {
         // Left by a delete whose wait was cut off, or made from another PC.
-        forget_box(dir);
+        ssh::box_gone(dir);
         return Err(Failure::new(
             exit::BOX_STOPPED,
             "you have no box, so there's nothing to delete",
@@ -46,7 +57,8 @@ pub fn delete(
     let request = Request { by: Some(by), ..Request::repeatable("DELETE", &path) };
     // One under way already was confirmed.
     let under_way = b.state == "deleting";
-    let answer = session.call(&request).map_err(|f| if under_way { f } else { only_asked(&f) })?;
+    let answer =
+        session.call(&request).map_err(|f| if under_way { f } else { DELETE.only_asked(&f) })?;
     // A service that doesn't offer the call knows the box's address, but not for a delete.
     if answer.status == 405 {
         return Err("this service doesn't offer deleting a box, so nothing was deleted".into());
@@ -54,32 +66,12 @@ pub fn delete(
     // Gone since the list, as when a first answer was lost: the list has to agree.
     if answer.status == 404 && the_box(&session, Some(by))?.is_none() {
         eprintln!("Your box {} is gone already, so there's nothing left to delete.", b.id);
-        forget_box(dir);
+        ssh::box_gone(dir);
         return Ok(0);
     }
     let op: Operation = answer.read()?;
-    check(&op, &b.id)?;
-    let op = if op.status == "unconfirmed" {
-        eprintln!("{}", to_confirm(&op, &b.id, service)?);
-        let open = still_open(&op);
-        match operation::confirm(&session, op, &open, by, &mut *pause)? {
-            Ok(op) => op,
-            // Past the request's own time, and no read since then got through, or it would have
-            // shown how the request ended.
-            Err(unfinished) => {
-                return Err(Failure::new(
-                    exit::TIMED_OUT,
-                    unfinished.said(
-                        "taskman stopped waiting: the time to confirm the delete is over, and \
-                         whether anyone did isn't known. `taskman remote status` shows whether \
-                         you still have the box",
-                    ),
-                ));
-            }
-        }
-    } else {
-        op
-    };
+    DELETE.check(&op, &b.id)?;
+    let op = DELETE.confirmed(&session, op, &b.id, service, by, &mut *pause)?;
     if !op.ended() {
         eprintln!("{}:", operation::waiting("Deleting your box", "delete"));
     }
@@ -98,9 +90,9 @@ pub fn delete(
         }
     };
     if op.status != "done" {
-        return Err(not_deleted(&op));
+        return Err(DELETE.not_done(&op));
     }
-    forget_box(dir);
+    ssh::box_gone(dir);
     eprintln!(
         "Your box {} is deleted. This PC stays logged in; `taskman remote up` would create a new \
          box.",
@@ -109,102 +101,13 @@ pub fn delete(
     Ok(0)
 }
 
-/// Refuses `op` unless it's a delete of box `id`, before anything is said of it: the link would
-/// otherwise be printed, and the box said to be deleted, for something else.
-fn check(op: &Operation, id: &str) -> Result<(), Failure> {
-    if op.kind == "delete" && op.box_id == id && super::api::usable_id(&op.id) {
-        return Ok(());
-    }
-    Err(Failure::from(format!(
-        "the service answered about something other than deleting your box {id}, so taskman \
-         stopped there: `taskman remote status` shows your box as it is"
-    )))
-}
-
-/// What to do to confirm `op`, the delete of box `id`: the link, only when it's on the service's
-/// own address, and until when it works.
-fn to_confirm(op: &Operation, id: &str, service: &Service) -> Result<String, Failure> {
-    let Some(c) = op.confirmation.as_ref().filter(|c| safe_link(&c.link, service)) else {
-        return Err(Failure::from(format!(
-            "the service sent no link to confirm the delete with, or one that isn't on its own \
-             address: check remote_url; {}",
-            still_open(op)
-        )));
-    };
-    Ok(format!(
-        "To delete your box {id}, open this link in a browser, {}, and confirm there:\
-         \n\n  {}\n\nNothing is deleted until you confirm. ctrl+c only stops waiting here: {}.",
-        service.opens(),
-        untrusted::line(&c.link),
-        still_open(op)
-    ))
-}
-
-/// How `op`, a delete nobody has confirmed, stands whatever becomes of the wait.
-fn still_open(op: &Operation) -> String {
-    let until = op.confirmation.as_ref().and_then(|c| c.expires_at.as_deref());
-    let until = until.and_then(util::parse_ts).map(status::local_at).filter(|t| !t.is_empty());
-    let until = until.map(|t| format!(" until {t}")).unwrap_or_default();
-    format!(
-        "the request stays open{until} and can still be confirmed; nothing is deleted before that"
-    )
-}
-
-/// `f`, from asking for the delete: whether the service got that or not, it does nothing alone.
-fn only_asked(f: &Failure) -> Failure {
-    Failure::new(
-        f.code,
-        format!(
-            "{}; a delete does nothing until it's confirmed in a browser",
-            f.message.trim_end_matches('.')
-        ),
-    )
-}
-
-/// The failure for a delete that ended with the box not deleted, as far as the service knows.
-fn not_deleted(op: &Operation) -> Failure {
-    let code = op.error.as_ref().map(|e| e.code.as_str());
-    let (exit, unsaid) = match (op.status.as_str(), code) {
-        ("cancelled", Some("declined")) => {
-            (exit::DECLINED, "the delete was turned down, so nothing was deleted")
-        }
-        ("cancelled", Some("not_confirmed")) => {
-            (exit::NOT_CONFIRMED, "nobody confirmed the delete in time, so nothing was deleted")
-        }
-        ("cancelled", _) => (exit::FAILED, "the delete was cancelled, so nothing was deleted"),
-        ("failed", Some("restored")) => {
-            let said = detail(op).map(|d| format!("{}; ", d.trim_end_matches('.')));
-            return Failure::from(format!(
-                "{}whether your box was deleted isn't known: `taskman remote status` shows \
-                 whether you still have it",
-                said.unwrap_or_default()
-            ));
-        }
-        _ => return operation::failure(op, "delete"),
-    };
-    Failure::new(exit, detail(op).unwrap_or_else(|| unsaid.into()))
-}
-
-/// What the service says of why `op` ended as it did, on one line.
-fn detail(op: &Operation) -> Option<String> {
-    let said = op.error.as_ref().map(|e| untrusted::line(&e.detail))?;
-    (!said.trim().is_empty()).then_some(said)
-}
-
-/// Deletes what attaching kept for a box that's gone; the login and the key stay. The box is gone
-/// whatever comes of it, so a failure is only said.
-fn forget_box(dir: &Path) {
-    if let Err(f) = ssh::forget_box(dir) {
-        eprintln!("taskman remote: {}", untrusted::clean(&f.message));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::remote::auth::{Kept, Login};
+    use crate::remote::status;
     use crate::replay::{self, Answer, DROP, HANG};
-    use crate::store;
+    use crate::{store, util};
     use serde_json::{Value, json};
     use std::path::PathBuf;
 
@@ -328,7 +231,7 @@ mod tests {
     fn prints_a_link_only_on_the_services_own_address() {
         let service = Service { url: "http://127.0.0.1:4010".into(), localhost: false };
         let read = |link: &str| serde_json::from_value(to_be_confirmed(link)).unwrap();
-        let said = to_confirm(&read(PAGE), "box_a1", &service).unwrap();
+        let said = DELETE.to_confirm(&read(PAGE), "box_a1", &service).unwrap();
         let at = status::local_at(util::parse_ts("2026-12-06T09:50:00Z").unwrap());
         assert!(said.starts_with("To delete your box box_a1, open this link"), "{said}");
         assert!(said.contains(&format!("\n\n  {PAGE}\n\n")), "{said}");
@@ -336,7 +239,7 @@ mod tests {
         assert!(said.contains(&format!("stops waiting here: {open}")), "{said}");
         let mut none: Operation = read(PAGE);
         none.confirmation = None;
-        assert!(to_confirm(&none, "box_a1", &service).is_err());
+        assert!(DELETE.to_confirm(&none, "box_a1", &service).is_err());
         // Nor is it waited on, and nothing of this PC's goes.
         let dir = logged_in("delete-link");
         for link in ["https://elsewhere.example/page", "http://127.0.0.1:4011/page", "/page"] {
@@ -443,7 +346,7 @@ mod tests {
         ] {
             let service = Service { url: url.into(), localhost: false };
             let op = serde_json::from_value(to_be_confirmed(&format!("{url}/page"))).unwrap();
-            let said = to_confirm(&op, "box_a1", &service).unwrap();
+            let said = DELETE.to_confirm(&op, "box_a1", &service).unwrap();
             assert!(said.contains(&format!("in a browser, {opens}, and confirm")), "{said}");
         }
     }

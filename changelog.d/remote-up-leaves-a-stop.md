@@ -1,0 +1,1 @@
+- `taskman remote up` no longer undoes a stop someone asks for while it runs, from another PC say, on a hosting service that can tell such a stop from a box that stopped by itself. It says so and ends (exit 4; run it again to start the box), or, when the stop is waiting for the box to finish starting, says that the box stops again once it's up.

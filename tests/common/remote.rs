@@ -9,12 +9,15 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Answers the two calls `run` makes, on a port of its own: the running box, then its
-/// certificate with the deadline where it was, at another address when that wasn't asked for.
+/// certificate with the deadline where it was, at another address when that wasn't asked for. A
+/// park is noted in `dir/parks`, then waits to be confirmed, and is done at the next read,
+/// the box parked from then on.
 /// Also GitHub's redirect to the latest release, the one `dir/latest` names. Returns its address.
 fn service(dir: &Path) -> String {
     let latest = dir.join("latest");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let (parks, page) = (dir.join("parks"), format!("{url}/page?request=op_a1"));
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -53,9 +56,19 @@ fn service(dir: &Path) -> String {
             let stays = String::from_utf8_lossy(&asked).contains(r#""extend_deadline":false"#);
             let deadline = "2026-12-06T21:40:00Z";
             let body = if line.starts_with("GET /v1/boxes ") {
-                let b = serde_json::json!({"id": "box_a1", "state": "running",
-                    "deadline_at": deadline});
+                let b = serde_json::json!({"id": "box_a1", "deadline_at": deadline,
+                    "state": if parks.exists() { "parked" } else { "running" }});
                 serde_json::json!({ "boxes": [b] })
+            } else if line.contains("/park ") || line.starts_with("GET /v1/operations/op_a1?") {
+                let asked = line.contains("/park ");
+                if asked {
+                    std::fs::write(&parks, &line).unwrap();
+                }
+                let points = ["Kept: this.", "Lost: that."];
+                let confirmation = serde_json::json!({"link": page, "points": points});
+                serde_json::json!({"id": "op_a1", "kind": "park", "box_id": "box_a1",
+                    "status": if asked { "unconfirmed" } else { "done" }, "steps": [],
+                    "confirmation": asked.then_some(confirmation)})
             } else {
                 serde_json::json!({
                     "certificate": format!("ssh-ed25519-cert-v01@openssh.com {}", "A".repeat(60)),

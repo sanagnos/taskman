@@ -1,14 +1,17 @@
 //! `taskman remote status`, and `taskman remote` alone. Both read the box, the account, this
-//! month's usage and the logins; `status` prints them, and the bare command says where that
-//! leaves you and what to run next. The times are this PC's, and every word the service chose is
-//! printed on one line (`untrusted::line`), or in `--json` cleaned as `untrusted::json` does.
+//! month's usage and the logins, and `status` how far a park is; `status` prints them, and the bare
+//! command says where that leaves you and what to run next. The times are this PC's, and every word
+//! the service chose is printed on one line (`untrusted::line`), or in `--json` cleaned as
+//! `untrusted::json` does.
 
 use super::Failure;
 use super::api::{
-    Account, BoxList, BoxType, Device, DeviceList, RemoteBox, StorageRate, Usage, usable_id,
+    Account, BoxList, BoxType, Device, DeviceList, Operation, ParkedCopy, RemoteBox, StorageRate,
+    Usage, usable_id,
 };
 use super::auth::{self, Login, Session};
 use super::client::{self, Client, Request};
+use super::operation;
 use crate::spend::{self, Date};
 use crate::{cli, untrusted, util};
 use serde::de::DeserializeOwned;
@@ -23,6 +26,8 @@ pub struct Standing {
     pub account: Result<Account, Failure>,
     pub usage: Result<Usage, Failure>,
     pub devices: Result<Vec<Device>, Failure>,
+    /// The park under way, for a box being parked, when it was asked for (`parking`).
+    pub parking: Option<Result<Operation, Failure>>,
     /// The parts read, as the service sent them, for `--json`: `{account, boxes, devices, usage}`.
     raw: Value,
 }
@@ -66,8 +71,17 @@ pub fn fetch(session: &Session) -> Result<Standing, Failure> {
         account,
         usage,
         devices: devices.map(|d| d.devices),
+        parking: None,
         raw: Value::Object(raw),
     })
+}
+
+/// The park `s`'s box is in, read for how far it is; none for a box that isn't being parked, or
+/// whose operation the service didn't name.
+fn parking(session: &Session, s: &Standing) -> Option<Result<Operation, Failure>> {
+    let b = s.remote_box.as_ref().filter(|b| b.state == "parking")?;
+    let by = Instant::now() + client::BRIEF;
+    Some(operation::read(session, b.operation_id.as_deref()?, by))
 }
 
 /// `read`, its answer put in `raw` as `key` (the part `pick` takes) if it was read.
@@ -94,10 +108,12 @@ fn get<T: DeserializeOwned>(session: &Session, path: &str) -> Result<(Value, T),
 /// `taskman remote status`: the standing on stdout, as lines or (`json`) as the service sent it,
 /// cleaned. A part that couldn't be read is said on stderr, and its failure is the exit code.
 pub fn status(client: &Client, dir: &Path, json: bool) -> Result<i32, Failure> {
-    let standing = fetch(&session(client, dir)?)?;
+    let session = session(client, dir)?;
+    let mut standing = fetch(&session)?;
     if json {
         cli::out!("{}", untrusted::json(standing.raw.clone()));
     } else {
+        standing.parking = parking(&session, &standing);
         for line in report(&standing, util::now(), spend::local_time) {
             cli::out!("{line}");
         }
@@ -138,6 +154,7 @@ fn failures(s: &Standing) -> Vec<(&'static str, &Failure)> {
         ("the account", s.account.as_ref().err()),
         ("this month's usage", s.usage.as_ref().err()),
         ("the logins", s.devices.as_ref().err()),
+        ("how far the park is", s.parking.as_ref().and_then(|p| p.as_ref().err())),
     ]
     .into_iter()
     .filter_map(|(what, f)| Some((what, f?)))
@@ -179,8 +196,16 @@ pub fn report(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
                 state = format!("{state} since {} ({took})", at(t, now, clock));
             }
             line("State", state);
+            if let Some(p) = &s.parking {
+                line("Parking", p.as_ref().map_or(UNREAD.into(), how_far));
+            }
+            if b.state == "parked" {
+                let copy = b.parked_copy.as_ref();
+                line("Copy", copy.map_or(UNREAD.into(), |c| copied(c, now, clock)));
+            }
             if let Some(stop) = &b.last_stop
-                && matches!(b.state.as_str(), "stopped" | "stopping")
+                && (matches!(b.state.as_str(), "stopped" | "stopping")
+                    || b.state == "parked" && stop.reason == "start_failed")
             {
                 let when = stop.at.as_deref().and_then(util::parse_ts);
                 let when = when.map(|t| format!("{}: ", at(t, now, clock))).unwrap_or_default();
@@ -258,6 +283,18 @@ pub fn next(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
                 "Your box is stopping.".to_string(),
                 Step::Up("`taskman remote up` starts it again once it has stopped"),
             ),
+            "parked" => (
+                "Your box is parked.".to_string(),
+                Step::Up(if pay {
+                    "`taskman remote up`, which says what to do about the payment"
+                } else {
+                    "`taskman remote up` brings it back from its copy and attaches"
+                }),
+            ),
+            "parking" => (
+                "Your box is being parked.".to_string(),
+                Step::Other("`taskman remote status` says how far it is"),
+            ),
             "deleting" => {
                 ("Your box is being deleted.".to_string(), Step::Other("`taskman remote status`"))
             }
@@ -291,6 +328,52 @@ pub fn next(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
 /// Whether a box in `state` is up, or on its way up, and so has a deadline.
 fn runs(state: &str) -> bool {
     matches!(state, "creating" | "starting" | "running" | "replacing")
+}
+
+/// How far the park `op` is, by its steps, in the service's words.
+fn how_far(op: &Operation) -> String {
+    if op.ended() {
+        return "ended just now: `taskman remote status` again shows how".into();
+    }
+    match op.steps.iter().position(|s| s.status == "running") {
+        Some(i) => {
+            let summary = untrusted::line(&op.steps[i].summary);
+            format!("{summary} (step {} of {})", i + 1, op.steps.len())
+        }
+        None => "between two steps".into(),
+    }
+}
+
+/// A parked box's copy: when it was made, its size and its price, each said to be unknown when the
+/// service didn't say.
+fn copied(c: &ParkedCopy, now: i64, clock: Clock) -> String {
+    let made = c.created_at.as_deref().and_then(util::parse_ts).map(|t| at(t, now, clock));
+    let made = made.filter(|t| !t.is_empty()).map(|t| format!("made {t}"));
+    let price = match &c.storage_rate {
+        Some(rate) => monthly(rate).unwrap_or_else(|| "at a price taskman couldn't read".into()),
+        None => "with no price given".into(),
+    };
+    format!(
+        "{}, {}, {price}",
+        made.unwrap_or_else(|| "made at a time not given".into()),
+        c.size_bytes.map_or("of a size not given".into(), gib)
+    )
+}
+
+/// `bytes` as "12.5 GiB".
+fn gib(bytes: u64) -> String {
+    let tenths = u128::from(bytes) * 10 / (1 << 30);
+    if tenths == 0 {
+        "under 0.1 GiB".into()
+    } else {
+        format!("{}.{} GiB", tenths / 10, tenths % 10)
+    }
+}
+
+/// A month's price as "3.5 XXX a month"; none when taskman couldn't read it.
+pub(super) fn monthly(rate: &StorageRate) -> Option<String> {
+    let StorageRate::Month { amount, currency } = rate else { return None };
+    Some(format!("{} {} a month", untrusted::line(amount), untrusted::line(currency)))
 }
 
 fn box_name(b: &RemoteBox) -> String {
@@ -345,13 +428,10 @@ pub(super) const CHARGED: &str = "its running time is charged";
 /// one, charged as well for as long as the box exists. With none, nothing is said of the drives, as
 /// something else the service charges may cover them.
 pub(super) fn priced(t: &BoxType) -> String {
-    let drives = match &t.storage_rate {
+    let drives = match t.storage_rate.as_ref().map(monthly) {
         None => String::new(),
-        Some(StorageRate::Month { amount, currency }) => {
-            let (amount, currency) = (untrusted::line(amount), untrusted::line(currency));
-            format!(", plus {amount} {currency} a month for its drives, running or stopped")
-        }
-        Some(StorageRate::Unread) => ", plus its drives, whose price taskman couldn't read".into(),
+        Some(Some(price)) => format!(", plus {price} for its drives, running or stopped"),
+        Some(None) => ", plus its drives, whose price taskman couldn't read".into(),
     };
     let price = match rate(t) {
         Some(rate) => format!("at {rate} while it runs{drives}"),
@@ -373,6 +453,7 @@ pub(super) fn state_word(state: &str) -> String {
     match state {
         "creating" => "being created".into(),
         "replacing" => "being replaced".into(),
+        "parking" => "being parked".into(),
         "deleting" => "being deleted".into(),
         other => {
             let said = untrusted::line(other);
@@ -572,6 +653,7 @@ mod tests {
             account: Ok(serde_json::from_value(account).unwrap()),
             usage: Ok(serde_json::from_value(usage).unwrap()),
             devices: Ok(serde_json::from_value(devices).unwrap()),
+            parking: None,
             raw: Value::Null,
         }
     }
@@ -643,6 +725,65 @@ Logins      1 new in the last 7 days: desk pc from Place A, 2 Dec 09:30"
             next(&s, now(), utc).last().unwrap(),
             "Next: `taskman remote up` starts it and attaches."
         );
+    }
+
+    #[test]
+    fn a_parked_box_shows_its_copy_and_one_being_parked_how_far_it_is() {
+        let mut b = stopped();
+        b["state"] = "parked".into();
+        b["parked_copy"] = serde_json::json!({"id": "copy_a1", "size_bytes": 13_421_772_800_u64,
+            "created_at": "2026-12-05T14:21:00Z",
+            "storage_rate": {"per_month": "1.5", "currency": "XXX"}});
+        let show = |b: &Value| {
+            let s = standing(b.clone(), usage(0, 2000), Value::Array(vec![]), paid());
+            (report(&s, now(), utc).join("\n"), next(&s, now(), utc))
+        };
+        let (lines, next_up) = show(&b);
+        assert!(lines.contains("State       parked since yesterday 14:20 (1 day)"), "{lines}");
+        let copy = "Copy        made yesterday 14:21, 12.5 GiB, 1.5 XXX a month\n";
+        assert!(lines.contains(copy), "{lines}");
+        assert!(!lines.contains("Last stop"), "{lines}");
+        assert_eq!(next_up[0], "Your box is parked.");
+        assert!(next_up[1].contains("`taskman remote up` brings it back"), "{next_up:?}");
+        // One that couldn't be brought back says so.
+        b["last_stop"]["reason"] = "start_failed".into();
+        assert!(show(&b).0.contains("Last stop   yesterday 14:20: the start failed"));
+        // What the service leaves out is said to be unknown.
+        b["parked_copy"] = serde_json::json!({});
+        let unknown =
+            "Copy        made at a time not given, of a size not given, with no price given";
+        assert!(show(&b).0.contains(unknown));
+        b["parked_copy"] = Value::Null;
+        assert!(show(&b).0.contains("Copy        couldn't be read"));
+        // Brought back, the copy stays for a while and isn't shown.
+        let mut b = running();
+        b["parked_copy"] = serde_json::json!({"size_bytes": 1});
+        assert!(!show(&b).0.contains("Copy"));
+        // Being parked: an earlier copy isn't this park's.
+        b["state"] = "parking".into();
+        let mut s = standing(b, usage(0, 2000), Value::Array(vec![]), paid());
+        assert_eq!(
+            next(&s, now(), utc),
+            ["Your box is being parked.", "Next: `taskman remote status` says how far it is."]
+        );
+        let op = |status: &str, second: &str| {
+            let step = |s: &str| serde_json::json!({"summary": "Doing step\nA", "status": s});
+            serde_json::from_value(serde_json::json!({"id": "op_a1", "status": status,
+                "steps": [step("done"), step(second), step("queued")]}))
+            .unwrap()
+        };
+        for (parking, says) in [
+            (Ok(op("running", "running")), "Parking     Doing step A (step 2 of 3)\n"),
+            (Ok(op("running", "queued")), "Parking     between two steps\n"),
+            (Ok(op("done", "done")), "Parking     ended just now"),
+            (Err(Failure::from("Oops.")), "Parking     couldn't be read\n"),
+        ] {
+            s.parking = Some(parking);
+            let lines = report(&s, now(), utc).join("\n");
+            assert!(lines.contains("State       being parked since 12:40"), "{lines}");
+            assert!(lines.contains(says) && !lines.contains("Copy"), "{lines}");
+        }
+        assert_eq!(unread(&s), super::super::exit::FAILED);
     }
 
     #[test]
@@ -950,6 +1091,27 @@ Logins      1 new in the last 7 days: desk pc from Place A, 2 Dec 09:30"
         assert!(
             server.requests().iter().all(|r| r.header("authorization") == Some("Bearer secret_a"))
         );
+    }
+
+    #[test]
+    fn reads_how_far_a_park_is_and_keeps_what_the_service_sent_of_it() {
+        let dir = folder("status-park");
+        logged_in(&dir);
+        let mut b = running();
+        b["state"] = "parking".into();
+        b["operation_id"] = "op_a1".into();
+        b["parked_copy"] = serde_json::json!({"id": "copy_a1", "odd": [1]});
+        let boxes = serde_json::json!({ "boxes": [b] }).to_string();
+        let devices = serde_json::json!({ "devices": [] }).to_string();
+        let op = r#"{"id": "op_a1", "kind": "park", "status": "running", "steps": []}"#;
+        let answers = [boxes, paid().to_string(), usage(0, 2000).to_string(), devices, op.into()];
+        let server = replay::serve_answers(answers.map(|b| replay::Answer::new(200, b)).into());
+        let c = Client::without_waits(&server.url);
+        let session = session(&c, &dir).unwrap();
+        let s = fetch(&session).unwrap();
+        assert_eq!(s.raw["boxes"][0], b);
+        assert_eq!(parking(&session, &s).unwrap().unwrap().kind, "park");
+        assert_eq!(server.requests()[4].line, "GET /v1/operations/op_a1 HTTP/1.1");
     }
 
     #[test]

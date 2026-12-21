@@ -2,7 +2,7 @@
 //! A stop asked for while the box starts waits for the start to end; a later start cancels it, and
 //! after a start or a create that failed there may be nothing left to stop.
 
-use super::api::Operation;
+use super::api::{Operation, RemoteBox};
 use super::attach::the_box;
 use super::auth::Session;
 use super::client::{self, Client, Request};
@@ -24,12 +24,27 @@ pub fn stop(client: &Client, dir: &Path, limit: Duration, pause: Pause) -> Resul
         eprintln!("Your box is stopped already.");
         return Ok(0);
     }
+    if b.state == "parked" {
+        eprintln!("{PARKED}");
+        return Ok(0);
+    }
     // It names the end state, so sending it twice does no harm.
     let path = format!("/v1/boxes/{}/stop", b.id);
     let answer = session.call(&Request { by: Some(by), ..Request::repeatable("POST", &path) })?;
     match answer.status {
         200 => {
-            eprintln!("Your box is stopped already.");
+            let state = answer.read::<RemoteBox>().map(|b| b.state).unwrap_or_default();
+            let said = match state.as_str() {
+                "stopped" => "Your box is stopped already.",
+                "parked" => PARKED,
+                _ => {
+                    return Err(Failure::from(
+                        "the service has nothing to stop, but didn't say how your box is: \
+                         `taskman remote status` shows it",
+                    ));
+                }
+            };
+            eprintln!("{said}");
             return Ok(0);
         }
         202 => {}
@@ -61,8 +76,8 @@ pub fn stop(client: &Client, dir: &Path, limit: Duration, pause: Pause) -> Resul
         "done" => {}
         "cancelled" => {
             return Err(Failure::from(
-                "a later start cancelled the stop, so your box is running: run `taskman remote \
-                 stop` again to stop it",
+                "a later start cancelled the stop: `taskman remote status` shows how your box is, \
+                 and `taskman remote stop` again stops it",
             ));
         }
         _ => return Err(operation::failure(&op, "stop")),
@@ -75,9 +90,11 @@ pub fn stop(client: &Client, dir: &Path, limit: Duration, pause: Pause) -> Resul
 }
 
 const STOPPED: &str = "Your box is stopped. Its drives are kept.";
+const PARKED: &str = "Your box is parked, so there's nothing to stop.";
 
 /// What a stop that waited for another action left, read from the box: the stop is done too when
-/// that action failed and left nothing to stop, as a create does.
+/// that action failed and left nothing to stop: no box after a create, a parked one after a start
+/// that would have brought it back.
 fn left(session: &Session) -> Result<i32, Failure> {
     let b = the_box(session, Some(Instant::now() + client::BRIEF)).map_err(|f| {
         let why = f.message.trim_end_matches('.');
@@ -92,6 +109,7 @@ fn left(session: &Session) -> Result<i32, Failure> {
     match b.as_ref().map(|b| b.state.as_str()) {
         None => eprintln!("There's nothing left to stop: you have no box any more."),
         Some("stopped") => eprintln!("{STOPPED}"),
+        Some("parked") => eprintln!("{PARKED}"),
         Some(state) => {
             return Err(Failure::from(format!(
                 "the stop is done, but your box is {} now: `taskman remote status` says more",
@@ -634,7 +652,8 @@ mod tests {
     #[test]
     fn says_what_there_is_to_say_without_waiting() {
         let dir = logged_in("stop-nothing");
-        for (list, calls) in [(boxes("stopped"), 1), (r#"{"boxes": []}"#.to_string(), 1)] {
+        let none = r#"{"boxes": []}"#.to_string();
+        for (list, calls) in [(boxes("stopped"), 1), (boxes("parked"), 1), (none, 1)] {
             let (r, got) = run(vec![replay::Answer::new(200, list)], &dir, operation::LIMIT);
             assert_eq!((r.unwrap(), got.len()), (0, calls));
         }
@@ -643,6 +662,13 @@ mod tests {
         let answers =
             vec![replay::Answer::new(200, boxes("running")), replay::Answer::new(200, stopped)];
         assert_eq!(run(answers, &dir, operation::LIMIT).0.unwrap(), 0);
+        // An answer that doesn't say how the box is.
+        for odd in ["{}", r#"{"id": "box_a1", "state": "napping"}"#] {
+            let answers =
+                vec![replay::Answer::new(200, boxes("running")), replay::Answer::new(200, odd)];
+            let e = run(answers, &dir, operation::LIMIT).0.unwrap_err();
+            assert!(e.message.contains("didn't say how your box is"), "{}", e.message);
+        }
         let deleting = r#"{"code": "box_deleting", "detail": "The box is on its way out."}"#;
         let answers =
             vec![replay::Answer::new(200, boxes("running")), replay::Answer::new(409, deleting)];
@@ -671,6 +697,7 @@ mod tests {
             r
         };
         assert_eq!(after(replay::Answer::new(200, boxes("stopped"))), Ok(0));
+        assert_eq!(after(replay::Answer::new(200, boxes("parked"))), Ok(0));
         // The create failed, and took its box away.
         assert_eq!(after(replay::Answer::new(200, r#"{"boxes": []}"#)), Ok(0));
         let e = after(replay::Answer::new(200, boxes("running"))).unwrap_err();

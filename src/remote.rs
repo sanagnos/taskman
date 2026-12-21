@@ -7,9 +7,11 @@ mod api;
 mod attach;
 mod auth;
 mod client;
+mod confirm;
 mod delete;
 mod login;
 mod operation;
+mod park;
 mod run;
 mod ssh;
 mod ssh_config;
@@ -74,10 +76,10 @@ const USAGE: &str = "Usage: taskman remote [COMMAND]
 Drives your box on the hosting service set as remote_url in config.json. Alone, it says where you
 stand and what to run next.
 
-  up              create your box the first time, start it if it's stopped, then attach. Before it
-                  creates one, it shows the price and asks; --create creates it without asking.
-                  --type ID starts it on another type this once, --no-attach only starts it,
-                  --no-input never asks
+  up              create your box the first time, start it if it's stopped, bring it back if it's
+                  parked, then attach. Before it creates one, it shows the price and asks; --create
+                  creates it without asking. --type ID starts it on another type this once,
+                  --no-attach only starts it, --no-input never asks
   attach          go into taskman on your running box, over ssh; never starts a stopped box
   run -- COMMAND  run one of taskman's commands on your running box, with its output and exit code
                   here: status, events, add, close or wake, such as
@@ -89,9 +91,13 @@ stand and what to run next.
                   restarts it without asking, and --breaking installs a release with breaking
                   changes without asking; with no terminal neither is done without its option, and
                   an agent can do neither
-  stop            stop the box and wait until it has stopped
-  delete          delete the box and everything on it, once you confirm in a browser through the
-                  link it prints; this PC stays logged in
+  stop            stop the box and wait until it has stopped; everything on it is kept
+  park            keep only a copy of the box's home folder: the machine goes, with whatever is
+                  outside that folder, until `up` brings the box back. It names the sessions at work
+                  first, then prints a link: nothing changes until you confirm there in a browser.
+                  An agent can't run it
+  delete          delete the box and everything on it, a parked box's copy too, once you confirm in
+                  a browser through the link it prints; this PC stays logged in
   status          the box's state, its deadline, this month's use and new logins (--json)
   login           sign this PC in, through a code you confirm in a browser (--name NAME). With no
                   remote_url set, it asks for the service's address first, or takes --url ADDRESS,
@@ -101,9 +107,10 @@ stand and what to run next.
                   and a port forward that uses it; never touches ~/.ssh/config or starts the box.
                   It moves the box's deadline as attach does, unless an agent runs it
 
-Exit codes: 0 done, 1 any other failure, 2 bad usage, 3 not logged in, 4 box stopped or none, 5 cap
-reached or payment needed, 6 no room for the box's type, 7 gave up waiting, 8 client too old,
-10 the create or the delete was turned down, 11 nobody confirmed the delete in time.
+Exit codes: 0 done, 1 any other failure, 2 bad usage, 3 not logged in, 4 box stopped, parked
+or none, 5 cap reached or payment needed, 6 no room for the box's type, 7 gave up waiting, 8 client
+too old, 10 the create, the park or the delete was turned down, 11 nobody confirmed the park or the
+delete in time.
 `run` exits with the command's own code, and with one of these for its own failures, 9 for any
 other, 127 with no taskman on the box's PATH, or 255 when the connection to the box failed or ended";
 
@@ -113,7 +120,7 @@ pub mod exit {
     pub const FAILED: i32 = 1;
     pub const USAGE: i32 = 2;
     pub const NOT_LOGGED_IN: i32 = 3;
-    /// The box is stopped, or there's none.
+    /// The box is stopped, parked or being parked, or there's none.
     pub const BOX_STOPPED: i32 = 4;
     /// The month's cap is reached, or a start waits on a payment.
     pub const CAP_REACHED: i32 = 5;
@@ -122,9 +129,10 @@ pub mod exit {
     pub const TOO_OLD: i32 = 8;
     /// A failure of `run`'s with no code here, as 1 is the code of a command it ran.
     pub const NOT_RUN: i32 = 9;
-    /// Someone said no: to creating the box, or to its delete on the page that confirms it.
+    /// Someone said no: to creating or parking the box, or on the page that confirms its park or
+    /// delete.
     pub const DECLINED: i32 = 10;
-    /// The delete's request lapsed with nobody confirming it.
+    /// The park's or the delete's request lapsed with nobody confirming it.
     pub const NOT_CONFIRMED: i32 = 11;
     /// The box's shell found no taskman for `run`, as shells say it.
     pub const NOT_FOUND: i32 = 127;
@@ -270,6 +278,15 @@ fn remote(args: &[String]) -> Result<i32, Failure> {
             let service = base_url(&store::load_config()?)?;
             let pause = &mut |d| std::thread::sleep(d);
             stop::stop(&client::Client::to(&service), &auth::dir(), operation::LIMIT, pause)
+        }
+        Some("park") => {
+            no_more(&mut lex)?;
+            park::allowed(run::by_agent())?;
+            let service = base_url(&store::load_config()?)?;
+            let (client, dir) = (client::Client::to(&service), auth::dir());
+            let pause = &mut |d| std::thread::sleep(d);
+            let at_work = &mut |s: &auth::Session| update::at_work(s, &dir);
+            park::park(&client, &service, &dir, park::LIMITS, pause, at_work, &mut ask)
         }
         Some("delete") => {
             no_more(&mut lex)?;

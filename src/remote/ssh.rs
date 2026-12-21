@@ -602,6 +602,14 @@ pub fn forget_box(dir: &Path) -> Result<(), Failure> {
     remove(dir, &OF_THE_BOX)
 }
 
+/// `forget_box` once the box's machine is gone, which it is whatever comes of this: a failure is
+/// only said.
+pub fn box_gone(dir: &Path) {
+    if let Err(f) = forget_box(dir) {
+        eprintln!("taskman remote: {}", crate::untrusted::clean(&f.message));
+    }
+}
+
 fn remove(dir: &Path, files: &[&str]) -> Result<(), Failure> {
     crate::token_file::check_dir(dir, super::auth::MOVE_AWAY).map_err(Failure::from)?;
     for f in files {

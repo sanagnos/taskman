@@ -1,0 +1,1 @@
+- `taskman remote stop` no longer says that your box is running when someone started it again before the stop was done, as that start can still fail, nor that the box was stopped already when the service didn't say so. It points to `taskman remote status` instead.

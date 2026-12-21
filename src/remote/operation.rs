@@ -18,6 +18,9 @@ pub const LIMIT: Duration = Duration::from_secs(120);
 /// the service itself gives one, and its clean-up of one that failed, so its end is seen.
 pub const CREATE_LIMIT: Duration = Duration::from_secs(13 * 60);
 
+/// The same for a start that brings back a parked box, from when the service began it.
+pub const RESTORE_LIMIT: Duration = Duration::from_secs(16 * 60);
+
 /// How long a wait goes with nothing to say before it says it's still waiting.
 const STILL: Duration = Duration::from_secs(60);
 
@@ -43,18 +46,19 @@ pub fn wait(
     wait_saying(session, op, &w, deadline, pause, &mut |line| eprintln!("{line}"))
 }
 
-/// `wait`, for someone to confirm `op`, a delete, or for it to end without: the operation as it
-/// stands then. What has become of its steps by then is left for `wait` to say. A failure says
-/// `meanwhile` of the request, which outlasts the wait.
+/// `wait`, for someone to confirm `op`, the `what` ("delete"), or for it to end without: the
+/// operation as it stands then. What has become of its steps by then is left for `wait` to say. A
+/// failure says `meanwhile` of the request, which outlasts the wait.
 pub fn confirm(
     session: &Session,
     op: Operation,
+    what: &str,
     meanwhile: &str,
     deadline: Instant,
     pause: Pause,
 ) -> Result<Result<Operation, Unfinished>, Failure> {
     let w = Waiting {
-        action: "the delete".into(),
+        action: format!("the {what}"),
         meanwhile: meanwhile.into(),
         confirm: true,
         every: STILL,
@@ -403,6 +407,8 @@ pub fn failure(op: &Operation, what: &str) -> Failure {
         ("cancelled", _) => Failure::from(format!("the {what} was cancelled")),
         (_, Some(e)) => {
             if e.code == "deadline_passed"
+                // A parked box that couldn't be brought back is parked, not stopped.
+                && op.restores_copy_id.is_none()
                 && let Some(said) = deadline_passed(what)
             {
                 return Failure::from(said);
