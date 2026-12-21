@@ -325,6 +325,40 @@ fn a_late_failure_loses_no_message() {
     assert_eq!(rows("acme-lead"), sent("hello"));
 }
 
+/// One its session was told of is kept when a later wake-up is refused, as after Codex's `/new`,
+/// though its sender still waits: that hears that it's kept, and not that it wasn't sent.
+#[test]
+fn a_message_once_told_of_is_kept_when_the_next_wake_up_is_refused() {
+    let (mut app, _) = app();
+    let tries = Arc::new(Mutex::new(0));
+    let counted = tries.clone();
+    app.messages.queue = Arc::new(move |_, _, args| {
+        if args.iter().any(|a| a == "sid-61") {
+            return Ok(());
+        }
+        *counted.lock().unwrap() += 1;
+        Err("no rollout found".into())
+    });
+    let i = index(&app, "ENG-61");
+    conversation(&mut app, "ENG-61", "sid-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    send("0001", "acme-lead", "ENG-61", "hello");
+    pass(&mut app);
+    pass(&mut app);
+    assert_eq!((waiting("ENG-61")[0].wakes, rows("acme-lead").len()), (1, 1));
+    app.tickets[i].t.session_id = Some("sid-new".into());
+    for _ in 0..5 {
+        pass(&mut app);
+        app.messages.retry_now();
+    }
+    assert!(*tries.lock().unwrap() >= 3 && !replied("0001"));
+    app.messages.waited_long();
+    pass(&mut app);
+    let (ok, text) = answer("0001");
+    assert!(ok && text.contains("stays there until it's read"), "{text}");
+    assert_eq!((waiting("ENG-61").len(), rows("acme-lead")), (1, sent("hello").to_vec()));
+}
+
 /// Told of but not read, it's told again after whatever took the wake-up away: taskman starting
 /// again, the session started again, or its CLI on another conversation. Not without end.
 #[test]

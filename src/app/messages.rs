@@ -239,6 +239,11 @@ impl Messages {
     pub(super) fn retry_now(&mut self) {
         self.posts.iter_mut().for_each(|p| p.retry_at = None);
     }
+
+    /// As though every sender had waited for as long as its command does.
+    pub(super) fn waited_long(&mut self) {
+        self.sending.iter_mut().for_each(|s| s.until = Instant::now());
+    }
 }
 
 impl Default for Messages {
@@ -835,8 +840,10 @@ impl App {
             }
             let to = i.map_or_else(|| post.m.to.clone(), |i| self.tickets[i].t.display().into());
             let to = untrusted::line(&to);
-            // Dropped only with its sender there to hear it: any other was told that it's kept.
-            if self.messages.sending.iter().any(|s| s.message == id) {
+            // Dropped only with its sender there to hear it, as any other was told that it's kept,
+            // and only if its session was never told of it, in another conversation say.
+            let never_told = post.m.wakes == 0;
+            if never_told && self.messages.sending.iter().any(|s| s.message == id) {
                 self.finish_message(id, Line::err(format!("{to} wasn't messaged: {e}")));
             } else if failed == TRIES {
                 self.warn(format!("{to} couldn't be told of a message, which taskman keeps: {e}"));

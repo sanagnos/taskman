@@ -145,7 +145,7 @@ fn a_session_messages_a_codex_ticket() {
     let (failed, said) = tool_sends(&dir, &repo, "ENG-2");
     assert!(failed && said.contains("this session itself"), "{said}");
 
-    tui.step("each side's log has it: sent as taskman took it, received as it was read");
+    tui.step("each side's log has it: sent once its session was told, received as it was read");
     let status = std::fs::read_dir(state.join("status")).unwrap().next().unwrap().unwrap().path();
     let logged = |key: &str| -> Vec<String> {
         let log = std::fs::read_to_string(status.join(format!("{key}.events.jsonl")));
