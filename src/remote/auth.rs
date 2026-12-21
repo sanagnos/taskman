@@ -106,6 +106,29 @@ pub fn anothers_files(dir: &Path) -> Vec<PathBuf> {
     names.map(|f| dir.join(f)).filter(|p| std::fs::symlink_metadata(p).is_ok()).collect()
 }
 
+/// The names of the files in `dir` that are the user's own (`anothers_files`). None through a link,
+/// or in a folder of another user's: the locks refuse those, saying so.
+pub fn others_files(dir: &Path) -> Vec<String> {
+    if token_file::check_dir(dir, MOVE_AWAY).is_err() {
+        return Vec::new();
+    }
+    let name = |p: PathBuf| Some(p.file_name()?.to_string_lossy().into_owned());
+    anothers_files(dir).into_iter().filter_map(name).collect()
+}
+
+/// Why the client doesn't use `dir`, if files there are the user's own.
+pub fn not_ours(dir: &Path) -> Option<Failure> {
+    let others = others_files(dir);
+    (!others.is_empty()).then(|| {
+        Failure::from(format!(
+            "{} holds files that aren't taskman's, by names it would use: {}. Move them out of the \
+             way, then try again",
+            store::tilde(dir),
+            others.join(", ")
+        ))
+    })
+}
+
 pub fn not_logged_in() -> Failure {
     Failure::new(exit::NOT_LOGGED_IN, "this PC isn't logged in: run `taskman remote login`")
 }
@@ -186,7 +209,9 @@ impl Login {
 
     /// The login noted in `dir`, if there is one, for calls to the service at `address` (`check`).
     pub fn to(dir: &Path, address: &str) -> Result<Option<Self>, Failure> {
-        let Some(login) = Self::read(dir)? else { return Ok(None) };
+        // A file of the user's by the note's name isn't a login to log out of.
+        let read = Self::read(dir).map_err(|f| not_ours(dir).unwrap_or(f))?;
+        let Some(login) = read else { return Ok(None) };
         login.check(address)?;
         Ok(Some(login))
     }
@@ -231,7 +256,7 @@ impl Login {
         if Keychain::os().probe() { Kept::Keychain } else { Kept::File }
     }
 
-    /// Saves `tokens`, then notes where, under the lock (which makes the folder, the user's
+    /// Notes where `tokens` go, then saves them, under the lock (which makes the folder, the user's
     /// alone, whichever way the tokens are kept).
     #[cfg(test)]
     pub fn save(&self, tokens: &Tokens) -> Result<(), Failure> {
@@ -239,16 +264,43 @@ impl Login {
         self.save_locked(tokens, &lock)
     }
 
-    /// `save`, for a caller holding the lock (`hold`).
+    /// `save`, for a caller holding the lock (`hold`). The note goes first, so that wherever a save
+    /// stops, a logout and a purge find the tokens by it; and whatever was kept there goes before
+    /// it, so that it never vouches for another login's tokens.
     pub fn save_locked(&self, tokens: &Tokens, held: &RefreshLock) -> Result<(), Failure> {
         held.check(&self.dir);
-        self.store(&Stored::from(tokens, util::now()))?;
+        let unsaved = |e: String| Failure::from(format!("couldn't save the login: {e}"));
+        let before = match self.kept {
+            Kept::File => true,
+            // One that can't say may hold another login's, which this note would name as its own.
+            Kept::Keychain => self
+                .keychain
+                .find(&item_name(&self.dir)?)
+                .map_err(|e| {
+                    unsaved(format!(
+                        "{e}. Unlock your {}, then run `taskman remote login` again",
+                        self.keychain.label()
+                    ))
+                })?
+                .is_some(),
+        };
+        if before {
+            self.forget_files().map_err(|f| unsaved(f.message))?;
+        }
         let note = LoginFile { tokens: self.kept, service: self.service.clone() };
         let note = serde_json::to_vec(&note).unwrap_or_default();
-        store::write_atomic(&self.dir.join(LOGIN_FILE), &note).map_err(|e| {
-            // With no note, nothing would lead a logout to the tokens.
-            let _ = self.forget_files();
-            Failure::from(format!("couldn't save the login: {e}"))
+        store::write_atomic(&self.dir.join(LOGIN_FILE), &note)
+            .map_err(|e| unsaved(e.to_string()))?;
+        self.store(&Stored::from(tokens, util::now())).map_err(|f| match self.forget_tokens() {
+            Ok(()) => {
+                let _ = remove(&self.dir.join(LOGIN_FILE));
+                f
+            }
+            Err(_) => Failure::from(format!(
+                "{}. Part of it may be in {}: run `taskman remote logout` before you log in again",
+                f.message,
+                self.place()
+            )),
         })
     }
 
@@ -271,7 +323,14 @@ impl Login {
     }
 
     fn forget_files(&self) -> Result<(), Failure> {
-        let deleted = match self.kept {
+        let deleted = self.forget_tokens();
+        remove(&self.dir.join(LOGIN_FILE))?;
+        deleted
+    }
+
+    fn forget_tokens(&self) -> Result<(), Failure> {
+        token_file::remove_leftovers(&self.dir, ITEM);
+        match self.kept {
             Kept::Keychain => item_name(&self.dir).and_then(|item| {
                 self.keychain.delete(&item).map_err(|e| {
                     Failure::from(format!(
@@ -281,10 +340,7 @@ impl Login {
                 })
             }),
             Kept::File => remove(&self.dir.join(ITEM)),
-        };
-        token_file::remove_leftovers(&self.dir, ITEM);
-        remove(&self.dir.join(LOGIN_FILE))?;
-        deleted
+        }
     }
 
     /// Where the tokens are, for messages.
@@ -412,6 +468,28 @@ pub fn look_for(keychain: &Keychain, name: &str) -> Found {
         Ok(None) => Found::No,
         Ok(Some(_)) | Err(_) => Found::Yes,
     }
+}
+
+/// Whether `keychain` says it has item `name`. One that can't say has none, for a caller with
+/// nothing that points to a login there.
+pub fn has_item(keychain: &Keychain, name: &str) -> bool {
+    keychain.reach() == Reach::Answers && matches!(keychain.find(name), Ok(Some(_)))
+}
+
+/// Forgets tokens in `dir` that no note names: the token file and what a save left and, with this
+/// PC's key still there (a logout deletes it), the keychain's item. Whether there were any, and
+/// each failure.
+pub fn forget_unnoted(dir: &Path, held: &RefreshLock) -> (bool, Vec<Failure>) {
+    token_file::remove_leftovers(dir, ITEM);
+    let mut kept = Vec::new();
+    if std::fs::symlink_metadata(dir.join(ITEM)).is_ok() {
+        kept.push(Kept::File);
+    }
+    if super::ssh::has_key(dir) && item_name(dir).is_ok_and(|n| has_item(&Keychain::os(), &n)) {
+        kept.push(Kept::Keychain);
+    }
+    let forget = |k: &Kept| Login::new(dir, *k).forget_locked(held).err();
+    (!kept.is_empty(), kept.iter().filter_map(forget).collect())
 }
 
 /// Forgets whatever login `dir` may hold, when its note can't be read: the token file, the
@@ -818,8 +896,9 @@ impl<'a> Session<'a> {
     fn load(&self) -> Result<Stored, Called> {
         let stored = self.login.load().map_err(Called::Other)?;
         // Since this command began, the PC may have been logged out and in to another service.
-        // The note is read after the tokens, as a login saves them first and a logout leaves
-        // neither: tokens of a new login never pass for the old one's.
+        // The note is read after the tokens, as a login deletes the old ones, writes its note, then
+        // saves its own, and a logout leaves neither: tokens of a new login never pass for the old
+        // one's.
         let noted = Login::read(&self.login.dir).map_err(Called::Other)?;
         noted
             .ok_or_else(not_logged_in)
@@ -1333,6 +1412,48 @@ mod tests {
         assert!(!dir.path().join(ITEM).exists());
     }
 
+    /// The note goes first, so tokens never stay where nothing names them.
+    #[test]
+    fn a_save_that_fails_leaves_nothing_a_logout_cant_find() {
+        let stub = crate::keychain::stub();
+        let dir = tempdir::Dir::new();
+        let login = Login::new(dir.path(), Kept::Keychain).at(ONE);
+        let item = stub.join(format!("items/taskman-{}", {
+            drop(lock(dir.path()).unwrap());
+            item_name(dir.path()).unwrap()
+        }));
+        // The keychain's program stops working once it has the tokens, before they're read back.
+        let tool = stub.join(login.keychain.tool());
+        std::fs::rename(&tool, stub.join("real")).unwrap();
+        let program = "#!/bin/sh\ndir=$(dirname \"$0\")\n\
+             [ ! -e \"$dir/noted\" ] || { echo locked >&2; exit 1; }\n\
+             case \"$1\" in store | -i) [ ! -e \"$NOTE\" ] || : >\"$dir/noted\"; \
+             cat >\"$ITEM\" ;; default-keychain) ;; find-*) exit 44 ;; *) exit 1 ;; esac\n"
+            .replace("$NOTE", &dir.path().join(LOGIN_FILE).to_string_lossy())
+            .replace("$ITEM", &item.to_string_lossy());
+        crate::keychain::replace_stub(&tool, &program);
+        let e = login.save(&tokens("secret_a1", "secret_r1", 3600)).unwrap_err();
+        assert!(stub.join("noted").exists(), "the tokens went before their note");
+        assert!(e.message.contains("run `taskman remote logout` before"), "{}", e.message);
+        assert!(item.exists());
+        assert_eq!(Login::read(dir.path()).unwrap().unwrap().kept, Kept::Keychain);
+        // The keychain answers again: a logout deletes them.
+        std::fs::rename(stub.join("real"), &tool).unwrap();
+        Login::read(dir.path()).unwrap().unwrap().forget().unwrap();
+        assert!(!item.exists() && Login::read(dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_note_never_vouches_for_tokens_from_before_it() {
+        let (dir, _login) = logged_in(3600);
+        std::fs::remove_file(dir.path().join(LOGIN_FILE)).unwrap();
+        // In the note's place, where nothing can be renamed over it: the save stops there.
+        std::fs::create_dir_all(dir.path().join(LOGIN_FILE).join("x")).unwrap();
+        let login = Login::new(dir.path(), Kept::File).at(OTHER);
+        login.save(&tokens("secret_a2", "secret_r2", 3600)).unwrap_err();
+        assert!(!dir.path().join(ITEM).exists());
+    }
+
     /// A command that waits for minutes reads the tokens again at each call: by then they may be
     /// another service's.
     #[test]
@@ -1802,6 +1923,7 @@ mod tests {
         let dir = tempdir::Dir::new();
         let login = Login::new(dir.path(), Kept::Keychain);
         login.save(&tokens("secret_a1", "secret_r1", 3600)).unwrap();
+        std::fs::remove_file(stub.join("calls")).unwrap();
         std::fs::write(stub.join("fail"), "The keychain is locked.").unwrap();
         let server = serve(vec![]);
         let c = client(&server.url);
@@ -1814,7 +1936,7 @@ mod tests {
         // Read once: one unlock asked for, not two.
         let calls = std::fs::read_to_string(stub.join("calls")).unwrap();
         let reads = calls.lines().filter(|l| l.contains("lookup") || l.contains("find-")).count();
-        assert_eq!(reads, 2, "the save's read back, then sign_out's: {calls}");
+        assert_eq!(reads, 1, "{calls}");
     }
 
     #[test]

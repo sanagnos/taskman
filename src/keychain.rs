@@ -331,6 +331,18 @@ pub fn stub() -> PathBuf {
     k.program.parent().unwrap().to_path_buf()
 }
 
+/// Puts `script` in the place of the stub `program`, run by nothing half written.
+#[cfg(test)]
+pub fn replace_stub(program: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let text = program.with_extension("text");
+    std::fs::write(&text, script).unwrap();
+    // By cp, as `write_stub` does.
+    let copied = std::process::Command::new("cp").arg(&text).arg(program).status().unwrap();
+    assert!(copied.success());
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// A stub of the macOS Keychain, whatever the OS, for screens that name it.
 #[cfg(test)]
 pub fn macos_stub() -> Keychain {

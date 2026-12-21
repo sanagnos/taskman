@@ -33,10 +33,13 @@ const ABOUT_TO_STOP: i64 = 60;
 const ONCE: &str = "exec taskman \"$@\"";
 
 /// `ONCE` for a command that runs until it's stopped. With no terminal nothing there hears this
-/// end go, so it's stopped once its ssh's input closes, which happens however this end ends.
-const UNTIL_CLOSED: &str = "exec 3<&0; taskman \"$@\" 3<&- </dev/null & p=$!; \
-{ cat <&3 >/dev/null; kill $p; } 2>/dev/null & w=$!; \
-exec 3<&-; wait $p; s=$?; kill $w 2>/dev/null; exit $s";
+/// end go, so it's stopped once its ssh's input closes, which happens however this end ends. Only
+/// taskman there keeps the errors' output: some bashes (macOS's 3.2 is one) say on theirs that what
+/// they waited for was terminated.
+const UNTIL_CLOSED: &str = "exec 3<&0 4>&2 2>/dev/null; \
+taskman \"$@\" 2>&4 3<&- 4>&- </dev/null & p=$!; \
+{ cat <&3 >/dev/null; kill $p; } 4>&- & w=$!; \
+exec 3<&- 4>&-; wait $p; s=$?; kill $w; exit $s";
 
 /// How many times the certificate is asked for while each answer shows the deadline moved. `up` in
 /// another terminal moves it twice, its start and its attach.
@@ -521,7 +524,9 @@ mod tests {
         for c in COMMANDS {
             assert!(OnBox::read(&args(&[c]), false).is_ok(), "{c}");
         }
-        for c in ["resume", "update", "remote", "bash", "", "--json", "status;id", "Status"] {
+        for c in
+            ["resume", "update", "remote", "project", "bash", "", "--json", "status;id", "Status"]
+        {
             let e = OnBox::read(&args(&[c, "status"]), false).unwrap_err();
             assert_eq!(e.code, exit::USAGE, "{c}");
             assert!(e.message.contains("only status, events, add, close and wake"), "{e:?}");

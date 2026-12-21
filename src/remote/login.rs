@@ -44,14 +44,8 @@ pub fn login(
         check_name(name)?;
     }
     // Before the lock, whose file would make the folder the client's.
-    let others = others_files(dir);
-    if !others.is_empty() {
-        return Err(Failure::from(format!(
-            "{} holds files that aren't taskman's, by names it would use: {}. Move them out of the \
-             way, then try again",
-            store::tilde(dir),
-            others.join(", ")
-        )));
+    if let Some(f) = auth::not_ours(dir) {
+        return Err(f);
     }
     // Held to the save, so a second login, or a logout, says at once that this one is running;
     // the refresh lock only while the login is checked and saved, as approval can take minutes.
@@ -113,16 +107,6 @@ pub fn login(
     login.save_locked(&tokens, &held).map_err(unkept)?;
     eprintln!("Logged in. This PC's login is kept in {}.", login.place());
     Ok(0)
-}
-
-/// The names of the files in `dir` that are the user's own (`auth::anothers_files`). None through a
-/// link, or in a folder of another user's: the locks refuse those, saying so.
-fn others_files(dir: &Path) -> Vec<String> {
-    if crate::token_file::check_dir(dir, auth::MOVE_AWAY).is_err() {
-        return Vec::new();
-    }
-    let name = |p: std::path::PathBuf| Some(p.file_name()?.to_string_lossy().into_owned());
-    auth::anothers_files(dir).into_iter().filter_map(name).collect()
 }
 
 fn check_name(name: &str) -> Result<(), Failure> {
@@ -321,7 +305,7 @@ pub fn logout(client: Result<&Client, &Failure>, dir: &Path) -> Result<i32, Fail
         return Ok(0);
     }
     // Nor anything of the client's: what's there is the user's, and isn't deleted.
-    let others = others_files(dir);
+    let others = auth::others_files(dir);
     if !others.is_empty() {
         eprintln!(
             "This PC isn't logged in. These files in {} aren't taskman's, so they're left alone: {}.",
@@ -336,7 +320,20 @@ pub fn logout(client: Result<&Client, &Failure>, dir: &Path) -> Result<i32, Fail
     let held = auth::hold(dir)?;
     let mut failed: Vec<String> = Vec::new();
     let said = match Login::read(dir) {
-        Ok(None) => "This PC isn't logged in.".to_string(),
+        Ok(None) => {
+            let (any, not_deleted) = auth::forget_unnoted(dir, &held);
+            let deleted = if not_deleted.is_empty() { " They're deleted." } else { "" };
+            failed.extend(not_deleted.into_iter().map(|f| f.message));
+            if any {
+                format!(
+                    "This PC wasn't logged in, but tokens of a login were still here, with no note \
+                     of its service, which isn't told.{deleted} Log this PC out from the list of \
+                     logins of the service you logged in to."
+                )
+            } else {
+                "This PC isn't logged in.".to_string()
+            }
+        }
         // A note this taskman can't read mustn't keep the PC logged in: clear what it may be for.
         Err(e) => {
             failed.extend(auth::forget_whatever(dir, &held).into_iter().map(|f| f.message));
@@ -779,6 +776,101 @@ mod tests {
             assert!(Login::read(&dir).unwrap().is_none(), "{note}");
             assert!(!dir.join("remote").exists() && !dir.join("id_ed25519").exists(), "{note}");
         }
+    }
+
+    #[test]
+    fn a_logout_deletes_tokens_that_no_note_names() {
+        ssh::stub_keygen();
+        let stub = crate::keychain::stub();
+        let dir = folder("logout-unnoted");
+        let unset = || logout(Err(&Failure::from("no service is set")), &dir);
+        for in_keychain in [false, true] {
+            let server = serve(vec![(200, &code(LINK)), (200, TOKENS)]);
+            if !in_keychain {
+                std::fs::write(stub.join("fail"), "No keyring.").unwrap();
+            }
+            log_in(&server, &dir).unwrap();
+            let _ = std::fs::remove_file(stub.join("fail"));
+            std::fs::remove_file(dir.join("login.json")).unwrap();
+            let items = || std::fs::read_dir(stub.join("items")).unwrap().count();
+            assert_eq!((dir.join("remote").exists(), items()), (!in_keychain, in_keychain.into()));
+            assert_eq!(unset().unwrap(), 0);
+            assert!(!dir.join("remote").exists() && !dir.join("id_ed25519").exists());
+            assert_eq!(items(), 0);
+        }
+        // With none, a keychain that doesn't answer fails nothing.
+        ssh::public_key(&dir).unwrap();
+        std::fs::write(stub.join("fail"), "No keyring.").unwrap();
+        assert_eq!(unset().unwrap(), 0);
+    }
+
+    /// The keychain can hold an earlier login's tokens, for another service, that it won't show.
+    #[test]
+    fn a_locked_keychain_stops_a_login_before_its_note() {
+        ssh::stub_keygen();
+        let stub = crate::keychain::stub();
+        let dir = folder("login-locked");
+        let server = serve(vec![(200, &code(LINK)), (200, TOKENS)]);
+        log_in(&server, &dir).unwrap();
+        // What a logout leaves that couldn't reach them.
+        std::fs::remove_file(dir.join("login.json")).unwrap();
+        ssh::forget(&dir).unwrap();
+        // It answers whether it's there, and nothing else.
+        let tool = stub.join(crate::keychain::Keychain::os().tool());
+        std::fs::rename(&tool, stub.join("real")).unwrap();
+        crate::keychain::replace_stub(
+            &tool,
+            "#!/bin/sh\ncase \"$*\" in default-keychain) ;; *probe) exit 1 ;; \
+             *) echo locked >&2; exit 1 ;; esac\n",
+        );
+        let server = serve(vec![(200, &code(LINK)), (200, TOKENS)]);
+        let c = Client::without_waits(&server.url).for_service(OTHER);
+        let e = login(&c, &service(), &dir, None, &mut |_| {}).unwrap_err();
+        assert!(e.message.starts_with("couldn't save the login: "), "{}", e.message);
+        assert!(e.message.contains("locked. Unlock your "), "{}", e.message);
+        assert!(!dir.join("login.json").exists() && !dir.join("remote").exists());
+        // Unlocked, no command has a note to send them by; a logout deletes them.
+        std::fs::rename(stub.join("real"), &tool).unwrap();
+        let server = serve(vec![]);
+        let c = Client::without_waits(&server.url).for_service(OTHER);
+        let e = crate::remote::status::session(&c, &dir).err().unwrap();
+        assert_eq!(e.code, exit::NOT_LOGGED_IN);
+        assert_eq!(logout(Ok(&c), &dir).unwrap(), 0);
+        assert!(server.requests().is_empty());
+        assert_eq!(std::fs::read_dir(stub.join("items")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_login_with_no_keychain_answering_is_kept_in_a_file() {
+        ssh::stub_keygen();
+        for installed in [false, true] {
+            if installed {
+                // As secret-tool with no keyring behind it: a server, WSL.
+                let stub = crate::keychain::stub();
+                std::fs::write(stub.join("fail"), "Cannot autolaunch D-Bus").unwrap();
+            }
+            let dir = folder("login-no-keychain");
+            let server = serve(vec![(200, &code(LINK)), (200, TOKENS)]);
+            assert_eq!(log_in(&server, &dir).unwrap(), 0);
+            let note = std::fs::read_to_string(dir.join("login.json")).unwrap();
+            assert!(note.contains(r#""tokens":"file""#), "{note}");
+            assert!(dir.join("remote").exists());
+        }
+    }
+
+    #[test]
+    fn a_note_of_the_users_own_isnt_a_login_to_log_out_of() {
+        let dir = own_folder("status-own-note", &[("login.json", "mine")]);
+        let client = Client::without_waits("http://127.0.0.1:9");
+        // As a login says it, rather than to log out, which leaves the file alone.
+        let e = crate::remote::status::session(&client, &dir).err().unwrap();
+        assert!(e.message.contains("files that aren't taskman's"), "{}", e.message);
+        assert!(e.message.contains("login.json. Move them"), "{}", e.message);
+        assert!(!e.message.contains("logout"), "{}", e.message);
+        // Once something shows that it's the client's, a logout is what helps.
+        std::fs::write(dir.join("login.lock"), "").unwrap();
+        let e = crate::remote::status::session(&client, &dir).err().unwrap();
+        assert!(e.message.contains("run `taskman remote logout`"), "{}", e.message);
     }
 
     #[test]

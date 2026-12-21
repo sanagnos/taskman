@@ -529,6 +529,22 @@ fn purge_leaves_the_users_own_files_by_the_remote_clients_names() {
     assert!(gone(&dir.join("config.json")));
     assert!(!bin.join(format!("items/taskman-{item}")).exists());
 
+    // A keychain with no such item, or one that doesn't answer, is neither here nor there.
+    for fail in [false, true] {
+        config(&dir.join("config.json"), &[]);
+        if fail {
+            std::fs::write(bin.join("fail"), "Cannot autolaunch D-Bus").unwrap();
+        }
+        let out = run(dev_build(&dir), &["--yes", "--purge"]);
+        let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success() && gone(&dir.join("config.json")), "{said}");
+        assert!(!said.contains("hosting service") && !said.contains(&item), "{said}");
+        let out = run(dev_build(&dir), &["--yes", "--purge"]);
+        let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("Nothing of taskman's is left to remove."), "{said}");
+    }
+
     let t = installed("uninstall-remote-own-files-default");
     let remote = t.config_dir.join("remote");
     fill(&remote);
