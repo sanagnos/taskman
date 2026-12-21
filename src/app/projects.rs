@@ -558,16 +558,14 @@ pub(super) fn look_at(
     let main = main(&path)?;
     let git = main.is_some();
     let repo = match main {
-        // git gives a path with no links in it. One that has some, or leads nowhere, was cut at
-        // a line break (`main_checkout_within`), and could show one folder and be another.
-        Some(repo) if std::fs::canonicalize(&repo).ok().as_ref() != Some(&repo) => {
-            return Err(format!(
-                "git gives {} as the repository of {shown}, which is a link or isn't there; add \
-                 a folder whose path has no line break in it",
+        // Resolved again, so that what's checked and shown is the folder itself: a path cut at a
+        // line break (`main_checkout_within`) can be a link to another one.
+        Some(repo) => std::fs::canonicalize(&repo).map_err(|e| {
+            format!(
+                "couldn't resolve {}, where git says the repository of {shown} is: {e}",
                 crate::untrusted::path(&repo)
-            ));
-        }
-        Some(repo) => repo,
+            )
+        })?,
         None if path.is_dir() => path,
         None => return Err(format!("{shown} isn't a folder")),
     };

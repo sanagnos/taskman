@@ -1487,7 +1487,7 @@ pub fn main_checkout(path: &Path) -> Option<PathBuf> {
 /// [`main_checkout`], with `limit` for all of it. Err when git took longer: a repository's own
 /// configuration can hold git up for ever (an `include` of a named pipe), which doesn't make the
 /// folder one that's in no repository. git before 2.36 has no `-z`, so there a line break in the
-/// path cuts it: whoever acts on the answer checks where it leads (`app::look_at`).
+/// path cuts it: whoever acts on the answer resolves it first (`look_at` in `app/projects.rs`).
 pub fn main_checkout_within(path: &Path, limit: Duration) -> std::io::Result<Option<PathBuf>> {
     use std::os::unix::ffi::OsStrExt;
     /// What git exits with for an option it doesn't know.

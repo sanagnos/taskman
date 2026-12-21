@@ -358,6 +358,30 @@ fn a_line_break_in_a_repositorys_path_shows_no_other_folder() {
     assert!(asked(&mut app).contains("web\\ng"));
 }
 
+/// `look_within` with a git too old for `-z`, whose answer is cut to the link `web`.
+fn cut_to_a_link(
+    folder: &Path,
+    _: std::time::Duration,
+) -> Result<crate::app::projects::Looked, String> {
+    crate::app::projects::look_at(folder, |_| Ok(Some(store::scratch::dir().join("web"))))
+}
+
+/// The same where git can't print the path whole: the dialog shows, and warns about, the folder
+/// the link leads to, never the link.
+#[test]
+fn a_repositorys_path_cut_to_a_link_shows_the_folder_it_leads_to() {
+    let mut app = acme_app();
+    std::fs::create_dir_all(store::scratch::dir()).unwrap();
+    std::os::unix::fs::symlink("/", store::scratch::dir().join("web")).unwrap();
+    app.looks.look = cut_to_a_link;
+    wanted("0001", Path::new("/"), serde_json::json!({ "name": "web" }));
+    let screen = asked(&mut app);
+    assert!(screen.contains("A folder with your whole home folder in it"), "{screen}");
+    assert!(screen.contains("│ / ") && !screen.contains("/web"), "{screen}");
+    approve(&mut app);
+    assert!(is_project(&app, Path::new("/")));
+}
+
 /// A repository whose configuration holds git up for ever, which a session can make: the look
 /// ends at git's limit, off the UI thread, and it isn't taken for a plain folder.
 #[test]
