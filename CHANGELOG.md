@@ -2,6 +2,13 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.68 - 2026-12-22
+
+- `taskman remote park` puts away a box you won't need for a while, on a hosting service that offers it: the service keeps a copy of the box's home folder and removes the machine, and `taskman remote up` brings the box back from that copy. What's outside the home folder, such as packages you installed, is lost. It names the sessions still at work and asks first, then gives you a link: nothing happens until you confirm there, in a browser, with what's kept, what's lost and what it costs in the service's words. `taskman remote status` shows a parked box's copy.
+- `taskman remote delete` shows what the service says about the delete, when it says anything, beside the link you confirm it at.
+- `taskman remote stop` no longer says that your box is running when someone started it again before the stop was done, as that start can still fail, nor that the box was stopped already when the service didn't say so. It points to `taskman remote status` instead.
+- `taskman remote up` no longer undoes a stop someone asks for while it runs, from another PC say, on a hosting service that can tell such a stop from a box that stopped by itself. It says so and ends (exit 4; run it again to start the box), or, when the stop is waiting for the box to finish starting, says that the box stops again once it's up.
+
 ## 0.1.67 - 2026-12-21
 
 - The GitHub panel now comes up by itself when a project gets a GitHub remote after taskman started, within about a minute while one of its tickets is selected; before, it took `ctrl+a r`, opening Settings or a restart.
