@@ -47,6 +47,8 @@ mod outbox;
 mod proc;
 mod process;
 mod proctree;
+mod project;
+mod remote;
 #[cfg(test)]
 mod replay;
 mod resume;
@@ -421,6 +423,7 @@ fn taskman() -> anyhow::Result<()> {
         Some("status") => Some(status::run),
         Some("events") => Some(events::run),
         Some("add") => Some(add::run),
+        Some("project") => Some(project::run),
         Some("close") => Some(close::run),
         Some("move") => Some(local::run),
         Some("title") => Some(title::run),
@@ -431,6 +434,7 @@ fn taskman() -> anyhow::Result<()> {
         // Not the supervisor: it stops on a signal only once taskman has quit.
         Some("service") if args.get(2).is_none_or(|a| a != "run") => Some(service::run),
         Some("attach") => Some(service::attach),
+        Some("remote") => Some(remote::run),
         _ => None,
     };
     if let Some(run) = command {
@@ -524,6 +528,12 @@ fn taskman() -> anyhow::Result<()> {
                 "                            (--agent NAME, --codex, --no-worktree; --help for more)"
             );
             cli::out!(
+                "       taskman project add PATH  add a folder as a project; a session's waits for you to"
+            );
+            cli::out!(
+                "                            approve it (--name NAME, --agent NAME; --help for more)"
+            );
+            cli::out!(
                 "       taskman close KEY... close tickets, removing a worktree only if nothing would be lost;"
             );
             cli::out!(
@@ -570,6 +580,8 @@ fn taskman() -> anyhow::Result<()> {
                 "                            from boot: install, uninstall or status (--help for more)"
             );
             cli::out!("       taskman attach       attach to it, starting it if it's stopped");
+            cli::out!("       taskman remote CMD   your box on a hosting service: status,");
+            cli::out!("                            login, logout (--help for more)");
             cli::out!("       taskman --version    print the version");
             cli::out!(
                 "       taskman --licenses   print the licenses of the third-party code in the binary"

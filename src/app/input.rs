@@ -2,7 +2,6 @@
 //! form or list (`Mode`), or while text is selected. The prefix commands, the links list
 //! (`prefix l`) and opening the session's history (`prefix v`).
 
-use super::forms::paste_into;
 use super::sync::Msg;
 use super::ticket::merged_head;
 use super::tickets::{Closed, left_open};
@@ -136,6 +135,7 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        let meant = self.welcome_typed(key.code == KeyCode::Enter);
         self.dismiss_error();
         // After the error goes, which would have hidden the tip.
         self.say_how_to_detach();
@@ -268,6 +268,9 @@ impl App {
                 if ask.view.key(key.code)
                     || !matches!(key.code, KeyCode::Enter | KeyCode::Esc)
                     || ask.shown.elapsed() < ASK_ARMS
+                    // A project's folder is what's approved, so not before all of it has shown.
+                    || (key.code == KeyCode::Enter
+                        && ask.project.as_ref().is_some_and(|p| !p.seen))
                 {
                     return;
                 }
@@ -434,6 +437,10 @@ impl App {
         }
         if is_prefix {
             self.prefix = true;
+            return;
+        }
+        if key.code == KeyCode::Enter && self.welcoming() {
+            self.welcome_enter(&key, meant);
             return;
         }
         if self.session_hidden() {
@@ -887,6 +894,7 @@ impl App {
     }
 
     pub fn on_paste(&mut self, text: &str) {
+        self.welcome_typed(false);
         let hidden = self.session_hidden();
         // Asked only for a paste that would go to the session.
         let held =
@@ -895,8 +903,8 @@ impl App {
             Mode::Form(form) if matches!(form.kind, FormKind::Ticket) => {
                 self.paste_into_add_form(text);
             }
-            Mode::Form(form) => paste_into(form, text),
-            Mode::Settings(s) if s.editing => paste_into(&mut s.form, text),
+            Mode::Form(_) => self.paste_into_form(text),
+            Mode::Settings(s) if s.editing => self.paste_into_form(text),
             // No session is shown on the tiles to take it.
             Mode::Normal if hidden => {}
             // Pasted at the tiles, before the session opened.

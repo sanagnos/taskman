@@ -147,6 +147,9 @@ pub(super) enum Msg {
     /// What a project form's account can see to pick the ticket prefix from: the listing's id
     /// (`Choices`), and the list.
     Choices(u64, Result<Vec<crate::tracker::Choice>, String>),
+    /// The folders in one, for the new project form's Path (`App::list_folders`): which was read,
+    /// what's in it so far, and whether that's all, as the read is over.
+    Folders(PathBuf, Result<super::folders::Listing, String>, bool),
     /// The accounts gh is logged into on a host, for a project's GitHub account picker.
     GhAccounts(String, Result<Vec<crate::gh_auth::Account>, String>),
     /// The token of a project's own GitHub account, for one start of a session: the read's id
@@ -154,8 +157,13 @@ pub(super) enum Msg {
     GhToken(u64, Result<crate::gh_auth::Token, String>),
     /// A project's open issues, for the Add form: the request that listed them, and the list.
     OpenIssues(super::add_form::Listing, Result<Vec<crate::tracker::Listed>, String>),
+    /// The folder a `taskman project add` request names was looked at: the look's number
+    /// (`project_ask::Looks`), and what's there.
+    Looked(u64, Result<super::projects::Looked, String>),
     /// The multiplexer taskman runs in has the same prefix (`prefix_tip`).
     PrefixTip(String),
+    /// The CLI the welcome screen's Enter starts, or None: none is installed (`welcome.rs`).
+    CliFound(Option<store::Cli>),
     /// The OS keychain to save tokens to, or None: there's none.
     Keychain(Option<crate::keychain::Keychain>),
     /// What Claude Code's folder lacked at taskman's start, of what the offer makes
@@ -495,6 +503,8 @@ impl App {
                 Msg::Gh(repo, login, _) if login != self.github_login(&repo) => {}
                 Msg::Gh(repo, _, gh) => changed |= self.gh_checked(repo, gh),
                 Msg::Keychain(k) => self.keychain_probed(k),
+                Msg::CliFound(cli) => self.cli_found(cli),
+                Msg::Looked(n, found) => self.folder_looked_at(n, found),
                 #[cfg(target_os = "linux")]
                 Msg::ConfigAbsent(absent) => self.config_looked_at(&absent),
                 Msg::Machine(m) => self.machine_found(m),
@@ -526,6 +536,7 @@ impl App {
                 }
                 Msg::OpenIssues(listing, res) => self.open_issues_listed(listing, res),
                 Msg::Choices(id, got) => self.choices_listed(id, got),
+                Msg::Folders(dir, got, over) => self.folders_read(&dir, got, over),
                 Msg::GhAccounts(host, got) => self.gh_accounts_listed(&host, got),
                 Msg::GhToken(id, got) => self.gh_token_read(id, got),
                 Msg::CloseChecked(id, ticket, check) => self.close_checked(id, &ticket, check),

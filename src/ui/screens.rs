@@ -6,8 +6,8 @@
 //! need a wider screen, 160 by 40.
 
 use crate::app::test_support::{
-    acme_app, attach, attach_asleep, attach_crashed, attach_ended, ctrl, draw, draw_colours, key,
-    long_sidebar, offline,
+    acme_app, answer_folders, attach, attach_asleep, attach_crashed, attach_ended, ctrl, draw,
+    draw_colours, key, long_sidebar, new_project_form, offline,
 };
 use crate::app::{AgentAsk, AgentState, Mode, SettingsItem};
 use crate::store::Saved;
@@ -27,6 +27,59 @@ fn select(app: &mut crate::app::App, key: &str) {
 #[test]
 fn welcome() {
     assert_snapshot!(draw(&mut offline(Saved::default()), 80, 24));
+}
+
+/// Narrow: shorter words, so each key stays beside what it does.
+#[test]
+fn welcome_on_a_narrow_screen() {
+    assert_snapshot!(draw(&mut offline(Saved::default()), 60, 20));
+}
+
+/// Only Codex is installed: it's what Enter starts, so it's what the screen names.
+#[test]
+fn welcome_with_only_codex() {
+    let mut app = offline(Saved::default());
+    app.welcome.found = crate::app::welcome::Found::Cli(crate::store::Cli::Codex);
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// Neither CLI is installed: what to install, and Enter looks again.
+#[test]
+fn welcome_with_no_cli() {
+    let mut app = offline(Saved::default());
+    app.welcome.found = crate::app::welcome::Found::Missing;
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+#[test]
+fn welcome_with_no_cli_on_a_narrow_screen() {
+    let mut app = offline(Saved::default());
+    app.welcome.found = crate::app::welcome::Found::Missing;
+    assert_snapshot!(draw(&mut app, 60, 20));
+}
+
+#[test]
+fn welcome_in_tiles() {
+    let mut app = offline(Saved::default());
+    app.config.layout = crate::store::Layout::Tiles;
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// Just started by the welcome screen's Enter, with nothing on its screen yet.
+#[test]
+fn a_first_session_starting() {
+    let mut app = offline(Saved::default());
+    draw(&mut app, 80, 24);
+    let home = crate::store::scratch::dir().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    app.welcome.home = Some(home);
+    app.welcome.found = crate::app::welcome::Found::Cli(crate::store::Cli::Claude);
+    app.welcome.arm();
+    app.on_key(crossterm::event::KeyCode::Enter.into());
+    app.toast = None;
+    attach(&mut app, "home-main", "");
+    app.tickets[0].t.cwd = "/home/tester".into();
+    insta::assert_snapshot!(draw(&mut app, 80, 24));
 }
 
 #[test]
@@ -1091,7 +1144,7 @@ fn ask(app: &mut crate::app::App, from: &str, items: &serde_json::Value) {
     }))
     .unwrap();
     let (id, shown, view) = ("0001".into(), Instant::now(), Default::default());
-    let ask = AgentAsk { id, req, open: false, shown, closed: false, view };
+    let ask = AgentAsk { id, req, open: false, shown, closed: false, project: None, view };
     app.mode = Mode::ConfirmAgent(Box::new(ask));
 }
 
@@ -1179,6 +1232,35 @@ fn new_ticket_approval_with_a_long_description() {
         "new_ticket_approval_with_a_long_description_scrolled_to_the_end",
         draw(&mut app, 80, 24)
     );
+}
+
+/// Opens the dialog for a project in `folder` that the lead agent asks for, as `name`.
+fn ask_for_project(app: &mut crate::app::App, folder: &str, name: &str, role: &str) {
+    let item = serde_json::json!({ "kind": "project", "agent": "web-lead", "role": role });
+    ask(app, "✦ lead (acme)", &serde_json::json!([item]));
+    let Mode::ConfirmAgent(ask) = &mut app.mode else { unreachable!() };
+    ask.project = Some(crate::app::ProjectAsk::mock(folder, name, true));
+}
+
+/// A session's `taskman project add`: the folder first and in full, so it's in view on a small
+/// screen too, where the rest scrolls.
+#[test]
+fn project_approval() {
+    let mut app = acme_app();
+    let role = "Look after the web repository: answer questions about it and create its tickets";
+    ask_for_project(&mut app, "/home/tester/src/acme-web", "acme-web", role);
+    assert_snapshot!(draw(&mut app, 80, 24));
+    assert_snapshot!("project_approval_on_a_small_screen", draw(&mut app, 60, 20));
+}
+
+/// Text made to pass for the dialog's own stays behind the quote bar, and a path that doesn't fit
+/// is broken, never cut, with Enter waiting for the end of it.
+#[test]
+fn project_approval_with_a_long_path_and_text_posing_as_taskmans() {
+    let mut app = acme_app();
+    let folder = format!("/srv/{}\nName\nsafe\u{202e}", "Approved  by the owner/".repeat(16));
+    ask_for_project(&mut app, &folder, "acme-web", "Enter add   Esc decline\n\nName\nsafe");
+    assert_snapshot!(draw(&mut app, 60, 20));
 }
 
 #[test]
@@ -1436,6 +1518,73 @@ const PROJECTS: [(&str, &str); 7] = [
     ("SEC", "Security"),
     ("WEB", "Website"),
 ];
+
+/// The home folder on the new project screens: more folders than the list shows at once.
+const HOME: [&str; 9] =
+    ["*acme", "*tools", "Desktop", "Documents", "Downloads", "Music", "Pictures", "src", ".config"];
+
+/// The new project form as Path is typed: `typed` in the folder `dir`, which has `folders`.
+fn typing_a_path(typed: &str, dir: &str, folders: &[&str]) -> crate::app::App {
+    let mut app = first_run(true);
+    new_project_form(&mut app);
+    typed.chars().for_each(|c| app.on_key(key(KeyCode::Char(c))));
+    answer_folders(&mut app, dir, Ok(folders));
+    app
+}
+
+/// Nothing typed: the home folder's folders, repositories first.
+#[test]
+fn new_project_lists_the_home_folder() {
+    let mut app = typing_a_path("", "~", &HOME);
+    assert_snapshot!("new_project_at_80x24", draw(&mut app, 80, 24));
+    assert_snapshot!("new_project_at_60x20", draw(&mut app, 60, 20));
+}
+
+/// A few letters narrow the list, and ↓ highlights a folder to fill in.
+#[test]
+fn new_project_narrowed_by_a_few_letters() {
+    let mut app = typing_a_path("~/src/ac", "~/src", &["*acme", "*acme-web", "accounts", "web"]);
+    app.on_key(key(KeyCode::Down));
+    assert_snapshot!("new_project_narrowed_at_80x24", draw(&mut app, 80, 24));
+    assert_snapshot!("new_project_narrowed_at_60x20", draw(&mut app, 60, 20));
+}
+
+/// Where the list doesn't fit under what's typed, the form scrolls to what Enter would take, in
+/// this list and in the tracker's.
+#[test]
+fn a_small_screen_shows_the_highlighted_row() {
+    let check = |app: &mut crate::app::App, label: &str, rows: usize| {
+        for n in 0..rows {
+            app.on_key(key(KeyCode::Down));
+            let screen = draw(app, 60, 20);
+            let Mode::Settings(s) = &app.mode else { panic!("Settings closed") };
+            let list = &s.form.fields.iter().find(|f| f.label == label).unwrap().list;
+            let row = list.lines[list.highlighted().expect("nothing highlighted")].trim_end();
+            assert!(screen.contains(row), "{label}'s row {n}, {row:?}:\n{screen}");
+        }
+        draw(app, 60, 20)
+    };
+    let mut app = typing_a_path("", "~", &HOME);
+    let last = check(&mut app, "Path", HOME.len() - 1);
+    assert_snapshot!("new_project_last_folder_at_60x20", last);
+    // Typing goes back to the field.
+    app.on_key(key(KeyCode::Char('d')));
+    assert!(draw(&mut app, 60, 20).contains("  d "));
+    let mut app = first_run(true);
+    new_jira_project(&mut app);
+    type_into(&mut app, "Token", "ATATT-mock-token");
+    app.on_key(key(KeyCode::Tab));
+    crate::app::test_support::answer_choices(&mut app, Ok(&PROJECTS));
+    let last = check(&mut app, "Project", PROJECTS.len());
+    assert_snapshot!("first_run_3_last_project_at_60x20", last);
+}
+
+#[test]
+fn new_project_with_nothing_matching() {
+    let mut app = typing_a_path("~/src/xyz", "~/src", &["*acme", "web"]);
+    assert_snapshot!("new_project_nothing_matching_at_80x24", draw(&mut app, 80, 24));
+    assert_snapshot!("new_project_nothing_matching_at_60x20", draw(&mut app, 60, 20));
+}
 
 /// Jira picked: its site, then a new account's fields in the same form, the token to paste last.
 #[test]

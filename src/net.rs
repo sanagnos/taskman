@@ -1,6 +1,7 @@
-//! What every HTTP client shares (Jira, Linear, the updater): how an agent is built, the guard that
-//! keeps unit tests off the network, the certificates a tracker's connection trusts, and asking
-//! again when a connection drops. Each client keeps its own wording for errors.
+//! What every HTTP client shares (Jira, Linear, the updater, taskman remote): how an agent is
+//! built, the guard that keeps unit tests off the network, the certificates a tracker's and
+//! taskman remote's connections trust, and asking again when a connection drops. Each client keeps
+//! its own wording for errors.
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
@@ -64,10 +65,15 @@ impl TrackerAgent {
             if cfg!(test) {
                 return config.build().into();
             }
-            let tls = TlsConfig::builder().root_certs(trusted().roots.clone()).build();
-            config.tls_config(tls).build().into()
+            config.tls_config(tls_config()).build().into()
         })
     }
+}
+
+/// What a connection to a public service trusts: the system's certificates and the bundled ones,
+/// as a tracker's connection does (`trusted`).
+pub fn tls_config() -> TlsConfig {
+    TlsConfig::builder().root_certs(trusted().roots.clone()).build()
 }
 
 /// How long reading the system's certificates may take: every tracker request waits for it, before

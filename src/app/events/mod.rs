@@ -5,9 +5,9 @@
 
 use super::sessions::HAND_OFF_WAIT;
 use super::test_support::{
-    acme_app, ago, answer_choices, attach, attach_crashed, attach_ended, attach_slow, browser,
-    ctrl, draw, gh_lists, gh_lists_failed, in_service, key, lay_out, long_sidebar, offline,
-    panicking, reaped, sent, settle, settle_until, toast,
+    acme_app, ago, answer_choices, answer_folders, attach, attach_crashed, attach_ended,
+    attach_slow, browser, ctrl, draw, gh_lists, gh_lists_failed, in_service, key, lay_out,
+    long_sidebar, new_project_form, offline, panicking, reaped, sent, settle, settle_until, toast,
 };
 use super::{AgentState, App, Away, Gone, Hit, Mode, sync::Msg};
 use crate::store::{self, Saved};
@@ -21,6 +21,7 @@ mod answer;
 mod clones;
 mod feed;
 mod find;
+mod folders;
 mod fork;
 mod forms;
 mod help;
@@ -29,6 +30,7 @@ mod input;
 mod limit;
 mod mouse;
 mod poll;
+mod project_ask;
 mod projects;
 mod queue;
 mod reorder;
@@ -42,6 +44,7 @@ mod tiles;
 mod toasts;
 mod turns;
 mod wake;
+mod welcome;
 
 /// What a thread whose work panicked reports (`sync::Reporter`).
 const BUG: &str = "taskman hit a bug; details in ~/.local/state/taskman/panics.log";

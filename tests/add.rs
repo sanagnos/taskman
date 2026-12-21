@@ -197,5 +197,23 @@ fn a_sessions_new_ticket_waits_for_the_user() {
     assert!(stdout.contains("\nAdded ENG-1 \"Export to CSV\" to acme"), "{stdout}");
     let file = std::fs::read_to_string(repo.join("workplan/todo/ENG-1-export-to-csv.md")).unwrap();
     assert!(file.contains("API_KEY=sk-mock-123"), "{file}");
+
+    tui.step("one an agent asks for from a plain shell");
+    let asked = common::taskman(&dir)
+        .args(["add", "--asked-by-agent", "--new", "Sort the list", "--no-worktree"])
+        .current_dir(&repo)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tui.wait_text("an agent asks to create a ticket in Local files");
+    let shown = Instant::now();
+    tui.wait_text("Sort the list");
+    armed(&tui, shown);
+    tui.send(b"\x1b");
+    let out = asked.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    assert_eq!(board(&repo), ["ENG-1-export-to-csv.md"], "{}", said(&out));
     tui.quit();
 }

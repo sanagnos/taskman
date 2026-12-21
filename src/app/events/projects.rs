@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::projects::{FirstAgent, NotNew};
 
 // ---- the project forms: sign in, then pick the project or team -----------------------------
 
@@ -1124,4 +1125,84 @@ fn a_sandboxed_project_takes_normal_agents_and_no_stack() {
     assert!(app.base_candidates(0, None).is_empty());
     let why = app.base_named(0, "ENG-52").unwrap_err();
     assert!(why.contains("nothing stacks on it"), "{why}");
+}
+
+// ---- a project and its first agent, added in one go ---------------------------------------------
+
+/// A folder of the test's own, resolved as a project's is, with nothing in it.
+fn folder(name: &str) -> std::path::PathBuf {
+    let dir = store::scratch::dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::canonicalize(dir).unwrap()
+}
+
+fn first(name: &str) -> Option<FirstAgent<'_>> {
+    Some(FirstAgent { name, cli: store::Cli::Codex, role: Some("Review PRs".into()) })
+}
+
+#[test]
+fn adds_a_project_with_its_first_agent() {
+    let mut app = acme_app();
+    draw(&mut app, 80, 24);
+    let web = folder("web");
+    let new = app.check_new_project(&web, None).unwrap();
+    assert_eq!((new.repo.as_path(), new.name.as_str()), (web.as_path(), "web"));
+    // Checked, nothing is added yet; in the background, the selection stays.
+    assert_eq!(app.projects.len(), 2);
+    let i = app.add_new_project(new, first("Release Lead"), false).unwrap().unwrap();
+    assert_eq!(selected(&app), "ENG-52");
+    let t = &app.tickets[i].t;
+    assert_eq!((t.key.as_str(), t.agent.as_deref()), ("web-release-lead", Some("release-lead")));
+    assert_eq!((t.cli, t.role.as_deref()), (store::Cli::Codex, Some("Review PRs")));
+    assert_eq!((t.repo.as_path(), t.cwd.as_path(), t.sandboxed), (&*web, &*web, false));
+    // No form opens, and both are saved.
+    assert!(matches!(app.mode, Mode::Normal));
+    let saved = saved();
+    assert_eq!(saved.projects.last().unwrap().name, "web");
+    assert_eq!(saved.tickets.last().unwrap().key, "web-release-lead");
+
+    // Without an agent: the project alone.
+    let new = app.check_new_project(&folder("docs"), Some("handbook")).unwrap();
+    assert_eq!(app.add_new_project(new, None, true), Ok(None));
+    assert_eq!(app.projects.last().unwrap().name, "handbook");
+    assert_eq!(app.tickets.len(), saved.tickets.len());
+}
+
+/// The path git gives for the repository is resolved, so one that's a link, as a path cut at a
+/// line break can be, is checked, shown and added as the folder it leads to.
+#[test]
+fn a_repository_reached_through_a_link_is_the_folder_it_leads_to() {
+    let (web, link) = (folder("web"), store::scratch::dir().join("link"));
+    std::os::unix::fs::symlink(&web, &link).unwrap();
+    let look = |main: &std::path::Path| {
+        crate::app::projects::look_at(&web, |_| Ok(Some(main.to_path_buf())))
+    };
+    assert_eq!(look(&web).unwrap().repo, web);
+    assert_eq!(look(&link).unwrap().repo, web);
+    let e = look(&web.join("gone")).unwrap_err();
+    assert!(e.starts_with("couldn't resolve"), "{e}");
+}
+
+#[test]
+fn a_project_that_cant_be_added_leaves_nothing_behind() {
+    let mut app = acme_app();
+    let web = folder("web");
+    let new = app.check_new_project(&web, None).unwrap();
+    // The agent's name is looked at before the project is added.
+    let e = app.add_new_project(new.clone(), first("--"), true).unwrap_err();
+    assert_eq!(e, "Use letters or digits in the name");
+    assert_eq!((app.projects.len(), app.tickets.len()), (2, 7));
+
+    // Each reason apart, in the form's words.
+    let taken = app.check_new_project(&web, Some("acme")).unwrap_err();
+    assert_eq!(taken, NotNew::NameTaken("Another project is already called acme".into()));
+    let gone = app.check_new_project(&web.join("gone"), None).unwrap_err();
+    assert!(matches!(&gone, NotNew::Folder(e) if e.ends_with("isn't there")), "{gone}");
+    app.add_new_project(new.clone(), None, true).unwrap();
+    let again = app.check_new_project(&web, None).unwrap_err();
+    assert!(matches!(&again, NotNew::Already(e) if e.ends_with("(web)")), "{again}");
+    // Added meanwhile, by the form say: what was checked before is refused too.
+    let e = app.add_new_project(new, first("main"), true).unwrap_err();
+    assert!(e.contains("is already a project"), "{e}");
+    assert_eq!((app.projects.len(), app.tickets.len()), (3, 7));
 }

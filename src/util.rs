@@ -63,7 +63,8 @@ pub fn parse_ts(s: &str) -> Option<i64> {
     Some(days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se - offset)
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+/// The days from 1970-01-01 to a date of the proleptic Gregorian calendar.
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -178,6 +179,23 @@ pub fn wrap_words(s: &str, room: usize) -> Vec<String> {
         lines.push(line);
     }
     lines
+}
+
+/// `s` broken at the edge into rows of at most `room` columns, wherever its words end and with
+/// every space kept, as `wrap_words` doesn't: for a path, which is told from another by them.
+pub fn wrap_exact(s: &str, room: usize) -> Vec<String> {
+    let (mut rows, mut row, mut used) = (Vec::new(), String::new(), 0);
+    for g in s.graphemes(true) {
+        let w = grapheme_width(g);
+        if used + w > room.max(1) && !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push_str(g);
+        used += w;
+    }
+    rows.push(row);
+    rows
 }
 
 /// The columns `s` takes on screen, measured as ratatui draws it: grapheme by grapheme, so an
@@ -460,6 +478,13 @@ mod tests {
         assert_eq!(wrap_words("日本語", 5), ["日本", "語"]);
     }
 
+    #[test]
+    fn breaks_a_path_at_the_edge() {
+        assert_eq!(wrap_exact("/src/My  Projects", 9), ["/src/My  ", "Projects"]);
+        assert_eq!(wrap_exact("/日本語", 5), ["/日本", "語"]);
+        assert_eq!(wrap_exact("", 5), [""]);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(200))]
 
@@ -478,6 +503,16 @@ mod tests {
             let joined: String = lines.concat().split_whitespace().collect();
             let words: String = s.split_whitespace().collect();
             prop_assert_eq!(joined, words);
+        }
+
+        /// Every row fits, and together they are the text, each space of it.
+        #[test]
+        fn exact_rows_fit_and_are_the_text(s in tricky(), room in 2usize..30) {
+            let rows = wrap_exact(&s, room);
+            for r in &rows {
+                prop_assert!(width(r) <= room || r.graphemes(true).count() == 1, "{r:?}");
+            }
+            prop_assert_eq!(rows.concat(), s);
         }
     }
 

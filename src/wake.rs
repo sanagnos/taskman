@@ -28,7 +28,7 @@ which can't be messaged, aren't started.
 const WAIT: Duration = Duration::from_secs(20);
 
 pub fn run(args: &[String]) -> i32 {
-    cli::run("wake", USAGE, args, |args| wake(args).map(|ok| i32::from(!ok)))
+    cli::done_or_failed("wake", USAGE, args, wake)
 }
 
 /// Prints the TUI's reply; returns whether the session is up or starting.

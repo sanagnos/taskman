@@ -41,6 +41,10 @@ to a minute for the user's answer.
                   so far (a ticket's key or an agent's name, in the same project), in that
                   session's CLI. The other session carries on as it was; the new agent's first
                   message tells it who it is now
+  --asked-by-agent
+                  with --new or --agent, from a plain shell: an agent asks for it, not the user,
+                  so the new ticket too waits for the user to approve it. For programs that run
+                  taskman on an agent's behalf; a session's own commands need no telling
   --codex         run the session in Codex (default: Claude)
   --worktree, --no-worktree
                   create the ticket's worktree or not (default: the project's setting)
@@ -50,10 +54,10 @@ to a minute for the user's answer.
                   taskman started, only the session's own";
 
 /// How long the command waits for the TUI's reply.
-const WAIT: Duration = Duration::from_secs(5);
-/// How long a session's `--new` waits for the user to approve or decline the ticket: short of
-/// Claude Code's two minutes for a command, so the session hears the answer.
-const ASK_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const WAIT: Duration = Duration::from_secs(5);
+/// How long a session's `--new`, or `taskman project add`, waits for the user to approve or
+/// decline: short of Claude Code's two minutes for a command, so the session hears the answer.
+pub(crate) const ASK_WAIT: Duration = Duration::from_secs(60);
 /// The TUI rewrites the `alive` file once a second; one older than this means it isn't running.
 /// So does one further than this in the future: a killed TUI leaves the file, and after the clock
 /// steps back it would otherwise look alive until the clock caught up, refusing every start.
@@ -63,21 +67,26 @@ const ALIVE: Duration = Duration::from_secs(3);
 /// rather than renaming a new one over it, so a read can catch it between the two.
 const ALIVE_RETRY: Duration = Duration::from_millis(50);
 const ALIVE_RETRIES: u32 = 10;
+/// The most of a role the dialog that asks about it shows, which scrolls: far more than a role
+/// needs, but drawing stays quick whatever a request holds.
+pub(crate) const ROLE_SHOWN: usize = 20_000;
 /// Replies the command stopped waiting for are removed after this.
 const STALE_REPLY: Duration = Duration::from_secs(60);
 /// A request is a few lines; a file this big isn't one, and isn't read.
 const MAX_REQUEST: u64 = 1024 * 1024;
 /// What requests the TUI understands, written in the `alive` file so a command run after an
 /// update doesn't ask an older TUI for something it would drop. 2 added `base`, 3 an agent's
-/// `role`, 4 `close`, 5 `new` items, 6 an agent's `fork`, 7 `title` items, 8 `wake` items.
-const INBOX_FORMAT: u32 = 8;
+/// `role`, 4 `close`, 5 `new` items, 6 an agent's `fork`, 7 `title` items, 8 `wake` items,
+/// 9 `project` items.
+const INBOX_FORMAT: u32 = 9;
 
 /// What the command asks the TUI to add, all to one project. Unknown fields are refused rather
 /// than dropped, so a TUI older than the command says so instead of half doing it.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    /// The project's main checkout, which names it even if it's renamed meanwhile.
+    /// The project's main checkout, which names it even if it's renamed meanwhile. For a project
+    /// to add, the folder it's for, as `app::look_within` resolved it.
     pub repo: PathBuf,
     /// Who asked, for the toast: `✦ planner`, a ticket key, or None from a plain shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +154,26 @@ pub enum Item {
     },
     /// An open ticket whose session to start again in its pane (`taskman wake`).
     Wake { key: String },
+    /// A project to add for the folder `Request::repo` (`taskman project add`): alone in its
+    /// request, and waiting for the user's approval when `Request::asks_for_project` says so.
+    Project {
+        /// `--name`; None names it after its folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Its first agent, added and started with it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+}
+
+/// The project a request asks to add, as `Item::Project` holds it.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct Wanted<'a> {
+    pub name: Option<&'a str>,
+    pub agent: Option<&'a str>,
+    pub role: Option<&'a str>,
 }
 
 impl Request {
@@ -152,7 +181,11 @@ impl Request {
     pub fn agent(&self) -> Option<(&str, Option<&str>)> {
         self.items.iter().find_map(|i| match i {
             Item::Agent { name, role, .. } => Some((name.as_str(), role.as_deref())),
-            Item::Ticket { .. } | Item::New { .. } | Item::Title { .. } | Item::Wake { .. } => None,
+            Item::Ticket { .. }
+            | Item::New { .. }
+            | Item::Title { .. }
+            | Item::Wake { .. }
+            | Item::Project { .. } => None,
         })
     }
 
@@ -160,7 +193,11 @@ impl Request {
     pub fn fork(&self) -> Option<&str> {
         self.items.iter().find_map(|i| match i {
             Item::Agent { fork, .. } => fork.as_deref(),
-            Item::Ticket { .. } | Item::New { .. } | Item::Title { .. } | Item::Wake { .. } => None,
+            Item::Ticket { .. }
+            | Item::New { .. }
+            | Item::Title { .. }
+            | Item::Wake { .. }
+            | Item::Project { .. } => None,
         })
     }
 
@@ -174,9 +211,31 @@ impl Request {
         self.items.iter().any(|i| matches!(i, Item::Wake { .. }))
     }
 
+    /// The project it asks to add (`taskman project add`).
+    pub fn project(&self) -> Option<Wanted<'_>> {
+        self.items.iter().find_map(|i| match i {
+            Item::Project { name, agent, role } => Some(Wanted {
+                name: name.as_deref(),
+                agent: agent.as_deref(),
+                role: role.as_deref(),
+            }),
+            _ => None,
+        })
+    }
+
+    /// Whether the project it asks to add waits for the user's approval: a session's always, as
+    /// text it read may be what asked for it, and one with an agent whoever asks, as `taskman add
+    /// --agent` does, since the agent starts at once with its role in its system prompt. Only a
+    /// project alone from the user's own shell is added without asking.
+    pub fn asks_for_project(&self) -> bool {
+        self.project().is_some_and(|w| self.from.is_some() || w.agent.is_some())
+    }
+
     /// The command that left it, for a message that isn't an answer to its items.
     pub fn command(&self) -> &'static str {
-        if self.wakes() {
+        if self.project().is_some() {
+            "taskman project add"
+        } else if self.wakes() {
             "taskman wake"
         } else if self.titles() {
             "taskman title"
@@ -195,7 +254,8 @@ impl Request {
                 Item::Ticket { .. }
                 | Item::Agent { .. }
                 | Item::Title { .. }
-                | Item::Wake { .. } => None,
+                | Item::Wake { .. }
+                | Item::Project { .. } => None,
             })
             .collect()
     }
@@ -349,7 +409,9 @@ fn read_alive() -> Option<Alive> {
 /// Why the running TUI can't take this request, if it can't: it's older than the command.
 fn too_old(req: &Request, alive: &Alive) -> Option<String> {
     let role = req.items.iter().any(|i| matches!(i, Item::Agent { role: Some(_), .. }));
-    let (needs, flag) = if req.wakes() {
+    let (needs, flag) = if req.project().is_some() {
+        (9, "taskman project add")
+    } else if req.wakes() {
         (8, "taskman wake")
     } else if req.titles() {
         (7, "taskman title")
@@ -596,7 +658,7 @@ pub fn queued(req: &Request, now: i64) -> bool {
 // ---- the command ------------------------------------------------------------------------
 
 pub fn run(args: &[String]) -> i32 {
-    cli::run("add", USAGE, args, |args| add(args).map(|ok| i32::from(!ok)))
+    cli::done_or_failed("add", USAGE, args, add)
 }
 
 /// Prints a line per ticket; returns whether every one was added, queued or already open.
@@ -632,8 +694,8 @@ fn add(args: &[String]) -> Result<bool, String> {
     let mut items = Vec::new();
     // Tickets `--new` created, which must not be lost if the request then can't be sent.
     let mut created: Vec<String> = Vec::new();
-    // A session's `--new`: the TUI asks the user, as text the session read may be what asked for
-    // the ticket, and its description can carry anything the session can read.
+    // A session's `--new`, or another agent's: the TUI asks the user, as text the session read may
+    // be what asked for the ticket, and its description can carry anything the session can read.
     let mut asks = Vec::new();
     if let Some(name) = &a.agent {
         let name = store::slug(name);
@@ -674,7 +736,7 @@ fn add(args: &[String]) -> Result<bool, String> {
         }
         let client = Client::for_project(&store::load_config()?, project);
         let mut warned = false;
-        if !a.new.is_empty() && session_repo.is_some() {
+        if !a.new.is_empty() && (session_repo.is_some() || a.by_agent) {
             for title in &a.new {
                 if title.is_empty() {
                     return Err("give the new ticket a title".into());
@@ -763,7 +825,10 @@ fn add(args: &[String]) -> Result<bool, String> {
     let source_cli = a.fork.as_ref().and_then(|f| fork_source(f, p, &saved).ok()).map(|t| t.cli);
     let req = |items| Request {
         repo: project.repo.clone(),
-        from: session.as_deref().map(|s| from(s, me)),
+        from: session
+            .as_deref()
+            .map(|s| from(s, me))
+            .or_else(|| a.by_agent.then(|| AN_AGENT.to_string())),
         items,
         cli: source_cli.or(a.cli).unwrap_or_default(),
         worktree: a.worktree,
@@ -835,6 +900,9 @@ struct Args {
     new: Vec<String>,
     /// `--description`: the one new ticket's description.
     description: Option<String>,
+    /// `--asked-by-agent`: what's asked for is an agent's idea, though no session of taskman's
+    /// runs the command.
+    by_agent: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -855,6 +923,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             Arg::Option("--on") => a.on = Some(lex.value()?.to_string()),
             Arg::Option("--new") => a.new.push(lex.value()?.trim().to_string()),
             Arg::Option("--description") => a.description = Some(lex.value()?.to_string()),
+            Arg::Option("--asked-by-agent") => a.by_agent = true,
             Arg::Option(_) => return Err(lex.unknown()),
             Arg::Word(w) => a.inputs.push(w.to_string()),
         }
@@ -868,6 +937,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         } else {
             "--description is for one new ticket; create the others with another taskman add".into()
         });
+    }
+    if a.by_agent && a.agent.is_none() && a.new.is_empty() {
+        return Err("--asked-by-agent goes with --new or --agent".into());
     }
     if a.role.is_some() && a.agent.is_none() {
         return Err("--role is for agents: taskman add --agent NAME --role TEXT".into());
@@ -959,6 +1031,9 @@ fn is_open(saved: &Saved, repo: &Path, key: &str) -> bool {
     saved.tickets.iter().any(|t| t.repo == repo && t.key.eq_ignore_ascii_case(key))
 }
 
+/// How the dialog names an agent asking from outside taskman's sessions (`--asked-by-agent`).
+const AN_AGENT: &str = "an agent";
+
 /// How the toast names the session asking (`TASKMAN_TICKET`, which is `me`): an agent by its
 /// name, a ticket by its key.
 pub(crate) fn from(session: &str, me: Option<&Ticket>) -> String {
@@ -1026,6 +1101,7 @@ fn waiting_lines(req: &Request, alive: bool) -> Vec<Line> {
                     Item::Agent { name, .. } => format!("✦ {name}"),
                     Item::New { title, .. } => untrusted::line(title),
                     Item::Title { key, .. } | Item::Wake { key } => key.clone(),
+                    Item::Project { .. } => untrusted::path(&req.repo),
                 };
                 waits(if c.merged {
                     format!("{name} closes if its PR has merged")
@@ -1049,6 +1125,20 @@ fn waiting_lines(req: &Request, alive: bool) -> Vec<Line> {
                     "it asks the user to approve creating \"{}\"",
                     untrusted::line(title)
                 )),
+                Item::Project { agent, .. } if alive && req.asks_for_project() => {
+                    let what = if agent.is_some() { "it with its agent" } else { "it" };
+                    Line::ok(format!(
+                        "The user hasn't answered yet. If they approve the project in {}, taskman adds {what}, unless it closes first; don't ask again meanwhile.",
+                        untrusted::path(&req.repo)
+                    ))
+                }
+                Item::Project { .. } if req.asks_for_project() => waits(format!(
+                    "it asks the user to approve the project in {}",
+                    untrusted::path(&req.repo)
+                )),
+                Item::Project { .. } => {
+                    waits(format!("the project in {} is added", untrusted::path(&req.repo)))
+                }
                 Item::Title { key, text } if text.is_empty() => {
                     waits(format!("{key}'s title is cleared"))
                 }
@@ -1096,6 +1186,13 @@ mod tests {
         assert_eq!(args("52 --project"), Err("--project needs a value".into()));
         assert_eq!(args("52 --project="), Err("--project needs a value".into()));
         assert_eq!(args("52 --codex=no"), Err("--codex takes no value".into()));
+        assert!(args("--new x --asked-by-agent").unwrap().by_agent);
+        assert!(args("--asked-by-agent --agent reviewer").unwrap().by_agent);
+        assert!(args("52 --asked-by-agent").unwrap_err().contains("--new or --agent"));
+        assert_eq!(
+            args("--new x --asked-by-agent=no"),
+            Err("--asked-by-agent takes no value".into())
+        );
         assert!(args("--agent reviewer 52").is_err());
         assert!(args("--agent reviewer --no-worktree").is_err());
         // --on creates the worktree it stacks.
@@ -1557,6 +1654,45 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(reply_file("0004")).unwrap()).unwrap();
         assert!(reply[0].text.contains("far more than a request"), "{:?}", reply[0].text);
         assert!(!reply_file("0002").exists() && !reply_file("0003").exists());
+    }
+
+    /// A project goes to a taskman that knows the item, waits for the user unless their own shell
+    /// asks for it alone, and is said to wait when nobody has answered.
+    #[test]
+    fn a_project_waits_for_the_user_unless_their_shell_asks_for_it_alone() {
+        let req = |from: Option<&str>, agent: Option<&str>| Request {
+            repo: "/src/web".into(),
+            from: from.map(String::from),
+            items: vec![Item::Project { name: None, agent: agent.map(String::from), role: None }],
+            cli: Cli::Claude,
+            worktree: None,
+            base: None,
+            reply_by: 100,
+            close: None,
+        };
+        let (shell, session) = (req(None, None), req(Some("✦ lead (acme)"), None));
+        assert!(!shell.asks_for_project());
+        assert!(session.asks_for_project() && req(None, Some("lead")).asks_for_project());
+        assert_eq!(shell.agent(), None, "its agent isn't one for a project there is");
+        let json = serde_json::to_value(&session).unwrap();
+        assert_eq!(json["items"][0], serde_json::json!({ "kind": "project" }));
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), session);
+        assert!(too_old(&session, &alive("0.1.65", 8)).unwrap().starts_with(
+            "taskman 0.1.65 is running, which doesn't know taskman project add yet; restart it"
+        ));
+        assert_eq!(too_old(&session, &alive("0.1.66", INBOX_FORMAT)), None);
+
+        let says = |req: &Request, alive| waiting_lines(req, alive)[0].text.clone();
+        assert!(says(&session, true).starts_with("The user hasn't answered yet."));
+        assert_eq!(
+            says(&session, false),
+            "taskman isn't running; it asks the user to approve the project in /src/web when it starts."
+        );
+        assert_eq!(
+            says(&shell, false),
+            "taskman isn't running; the project in /src/web is added when it starts."
+        );
+        assert!(says(&shell, true).starts_with("taskman didn't answer in time;"));
     }
 
     #[test]

@@ -50,6 +50,9 @@ fn closed_while_created(key: &str, w: &close::Worktree) -> String {
     }
 }
 
+/// Why an agent isn't added, or a session renamed, by a name with nothing its key could use.
+pub(super) const NAMELESS: &str = "Use letters or digits in the name";
+
 /// Why an agent isn't added or started sandboxed yet: agents work in the main checkout.
 pub(super) const AGENT_NOT_SANDBOXED: &str = "agents don't run sandboxed yet";
 
@@ -382,7 +385,7 @@ impl App {
     ) -> Result<Added, String> {
         let name = store::slug(name);
         if name.is_empty() {
-            return Err("Use letters or digits in the name".into());
+            return Err(NAMELESS.into());
         }
         let role = role.map(|r| untrusted::clean(&r));
         let repo = &self.projects[p].repo;
@@ -844,7 +847,7 @@ impl App {
     pub(super) fn rename_agent(&mut self, i: usize, input: &str) -> Result<(), String> {
         let name = store::slug(input);
         if name.is_empty() {
-            return Err("Use letters or digits in the name".into());
+            return Err(NAMELESS.into());
         }
         let Some(p) = self.project_of(&self.tickets[i].t) else {
             return Err("This agent's project is gone".into());

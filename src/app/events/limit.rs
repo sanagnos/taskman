@@ -681,7 +681,12 @@ fn what_the_user_adds_at_the_limit_starts() {
         "repo": "/src/acme", "from": "✦ lead", "reply_by": 0,
         "items": [{ "kind": "agent", "name": "tester", "role": "Run the tests" }],
     });
-    app.asking.push_back(("0001".into(), serde_json::from_value(req).unwrap(), false));
+    app.asking.push_back(crate::app::Asking {
+        id: "0001".into(),
+        req: serde_json::from_value(req).unwrap(),
+        closed: false,
+        folder: None,
+    });
     app.ask_next();
     let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog") };
     ask.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();

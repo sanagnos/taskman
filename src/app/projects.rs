@@ -6,11 +6,13 @@
 
 use super::accounts::{account_defaults, not_saved, offers_file, stored_error, takes_pasted};
 use super::add_form::{NO_WORKTREE, example_key};
+use super::folders;
 use super::forms::{Check, List};
 use super::sync::Msg;
+use super::ticket::Added;
 use super::{App, Field, Form, FormKind, Mode, Remote, SettingsItem};
 use crate::keychain::{self, Keychain};
-use crate::store::{self, Account, Config, Project, Provider, Tracker, WorktreePrefs};
+use crate::store::{self, Account, Cli, Config, Project, Provider, Tracker, WorktreePrefs};
 use crate::tracker::{self, Choice, Client};
 use crate::{clone, gh_auth, github, local, ticket_key, untrusted, util, worktree};
 use std::path::{Path, PathBuf};
@@ -275,23 +277,10 @@ fn choice_rows(form: &mut Form, signs_in: bool) {
                 found.len().min(CHOICES_SHOWN) + usize::from(found.len() > CHOICES_SHOWN);
             if focused && !found.is_empty() {
                 let key_w = found.iter().map(|c| util::width(&c.key)).max().unwrap_or(0);
-                list.picks = found.len();
-                list.at = list.at.filter(|&a| a < found.len());
-                list.scroll(CHOICES_SHOWN);
-                let window = &found[list.top..(list.top + CHOICES_SHOWN).min(found.len())];
-                list.lines = window
-                    .iter()
-                    .map(|c| format!("{}  {}", util::pad(&c.key, key_w), untrusted::line(&c.name)))
-                    .collect();
-                let below = found.len() - list.top - window.len();
-                let more: Vec<String> = [("↑", list.top), ("↓", below)]
-                    .iter()
-                    .filter(|(_, n)| *n > 0)
-                    .map(|(arrow, n)| format!("{arrow} {n} more"))
-                    .collect();
-                if !more.is_empty() {
-                    list.lines.push(format!("{}; type to narrow", more.join(" · ")));
-                }
+                list.window(found.len(), CHOICES_SHOWN, |i| {
+                    let c = found[i];
+                    format!("{}  {}", util::pad(&c.key, key_w), untrusted::line(&c.name))
+                });
             }
             // The same focused or not, so a long name doesn't wrap onto another row as the focus
             // comes; the keys say ↑/↓ picks another.
@@ -524,34 +513,151 @@ fn github_site(repo: &Path) -> Result<String, String> {
     }
 }
 
-/// The folder a project is for: the main checkout of the repository `path` is in, else `path`
-/// itself when it's a folder. `path` is resolved first, and never used as typed: git of
-/// taskman's runs only in folders whose paths are as resolved, which the guard on it compares as
-/// given (`clone::allowed`). Err, saying why, when it can't be resolved or isn't a folder.
-fn project_folder(path: &Path) -> Result<PathBuf, String> {
+/// What the disk says of a folder asked for as a project (`look`), so that what needs only
+/// taskman's memory (`new_project`) can be told apart from what can hang.
+#[derive(Clone, Debug)]
+pub(crate) struct Looked {
+    /// The folder the project is for: the main checkout of the repository the folder is in, else
+    /// the folder itself. Resolved, and never as typed: git of taskman's runs only in folders
+    /// whose paths are as resolved, which the guard on it compares as they are (`clone::allowed`).
+    pub repo: PathBuf,
+    /// Whether it's a repository.
+    pub git: bool,
+    /// Its git folders, resolved, which a `.git` link or file can put anywhere.
+    git_folders: Vec<PathBuf>,
+}
+
+/// Looks at the folder `path`, as the project form does: a git that takes too long says the
+/// folder is in no repository. Runs git, and changes nothing.
+fn look(path: &Path) -> Result<Looked, String> {
+    look_at(path, |p| Ok(github::main_checkout(p)))
+}
+
+/// `look`, for a folder a request names: a git that isn't done within `limit` is an error. The
+/// rest of the look has no limit, as nothing can stop a call to a file system that hangs.
+pub(crate) fn look_within(path: &Path, limit: Duration) -> Result<Looked, String> {
+    look_at(path, |p| {
+        github::main_checkout_within(p, limit).map_err(|_| {
+            format!(
+                "git didn't answer in time about {}; check the repository's git config, or try again",
+                crate::untrusted::path(p)
+            )
+        })
+    })
+}
+
+pub(super) fn look_at(
+    path: &Path,
+    main: impl FnOnce(&Path) -> Result<Option<PathBuf>, String>,
+) -> Result<Looked, String> {
     let shown = crate::untrusted::path(path);
     let path = std::fs::canonicalize(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => format!("{shown} isn't there"),
         _ => format!("couldn't resolve {shown}: {e}"),
     })?;
-    match github::main_checkout(&path) {
-        Some(repo) => Ok(repo),
-        None if path.is_dir() => Ok(path),
-        None => Err(format!("{shown} isn't a folder")),
+    let main = main(&path)?;
+    let git = main.is_some();
+    let repo = match main {
+        // Resolved again, so that what's checked and shown is the folder itself: a path cut at a
+        // line break (`main_checkout_within`) can be a link to another one.
+        Some(repo) => std::fs::canonicalize(&repo).map_err(|e| {
+            format!(
+                "couldn't resolve {}, where git says the repository of {shown} is: {e}",
+                crate::untrusted::path(&repo)
+            )
+        })?,
+        None if path.is_dir() => path,
+        None => return Err(format!("{shown} isn't a folder")),
+    };
+    let git_folders = crate::git::project_git_folders(&repo).unwrap_or_default();
+    let git_folders = git_folders.iter().map(|f| crate::status::real(f)).collect();
+    Ok(Looked { repo, git, git_folders })
+}
+
+/// Whether the folder looked at can be a new project beside `projects`, called `name`, or after
+/// its folder when None: its folder and name. Looks at nothing on disk but taskman's own state.
+pub(super) fn new_project(
+    projects: &[Project],
+    at: &Looked,
+    name: Option<&str>,
+) -> Result<NewProject, NotNew> {
+    let repo = &at.repo;
+    for folder in std::iter::once(repo).chain(&at.git_folders) {
+        crate::clone::apart(folder).map_err(NotNew::Clone)?;
+    }
+    already_a_project(projects, repo)?;
+    let taken = |name: &str| projects.iter().any(|p| p.name == name);
+    let name = match name {
+        Some(name) if taken(name) => return Err(name_taken(name)),
+        Some(name) => name.to_string(),
+        None => {
+            let name = store::project_name(repo);
+            if taken(&name) {
+                format!("{name} ({})", store::tilde(repo.parent().unwrap_or(repo)))
+            } else {
+                name
+            }
+        }
+    };
+    Ok(NewProject { repo: repo.clone(), name })
+}
+
+fn already_a_project(projects: &[Project], repo: &Path) -> Result<(), NotNew> {
+    match projects.iter().find(|p| p.repo == repo) {
+        Some(p) => Err(NotNew::Already(format!(
+            "{} is already a project ({})",
+            store::tilde(repo),
+            p.name
+        ))),
+        None => Ok(()),
     }
 }
 
-/// Why the folder `repo` can't be a project's, if so: it, or its git folders (which a `.git` link
-/// or file can put anywhere), are at, in or around a sandboxed session's clone.
-fn apart_from_clones(repo: &Path) -> Result<(), String> {
-    crate::clone::apart(repo)?;
-    for git in crate::git::project_git_folders(repo).unwrap_or_default() {
-        crate::clone::apart(&crate::status::real(&git))?;
-    }
-    Ok(())
+/// A folder that passed the checks for a new project (`App::check_new_project`), and what the
+/// project will be called. Added as it is (`App::add_new_project`), so what was checked, or shown
+/// to the user, is what's added, whatever its path leads to by then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NewProject {
+    pub repo: PathBuf,
+    pub name: String,
 }
 
-pub(super) fn expand_tilde(s: &str) -> PathBuf {
+/// Why a folder can't be a new project, each saying it as the project form does. Apart, as
+/// `Already` names another project, which not everyone who asks may be told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NotNew {
+    /// The folder is a project already.
+    Already(String),
+    /// Another project has the name asked for.
+    NameTaken(String),
+    /// The folder isn't there, or isn't one.
+    Folder(String),
+    /// The folder, or its git folders, are at, in or around a sandboxed session's clone.
+    Clone(String),
+}
+
+impl std::fmt::Display for NotNew {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (NotNew::Already(why)
+        | NotNew::NameTaken(why)
+        | NotNew::Folder(why)
+        | NotNew::Clone(why)) = self;
+        f.write_str(why)
+    }
+}
+
+/// The agent a new project starts with (`App::add_new_project`).
+pub(super) struct FirstAgent<'a> {
+    pub name: &'a str,
+    pub cli: Cli,
+    pub role: Option<String>,
+}
+
+pub(super) fn name_taken(name: &str) -> NotNew {
+    NotNew::NameTaken(format!("Another project is already called {name}"))
+}
+
+pub(crate) fn expand_tilde(s: &str) -> PathBuf {
     match s.strip_prefix("~") {
         Some(rest) => store::home().join(rest.trim_start_matches('/')),
         None => PathBuf::from(s),
@@ -566,8 +672,7 @@ impl App {
             .filter(|r| !self.projects.iter().any(|p| &p.repo == r))
             .map(|p| store::tilde(&p))
             .unwrap_or_default();
-        let mut fields =
-            vec![Field::text("Path", repo, "the folder you work in: a repository, or any folder")];
+        let mut fields = vec![folders::field(repo)];
         fields.extend(tracker_fields(self));
         let mut form = Form::new(FormKind::Project, "New project", fields);
         self.refresh_accounts(&mut form, None);
@@ -679,7 +784,7 @@ impl App {
             _ => {
                 let path = expand_tilde(&form.value("Path"));
                 // Git looks at no folder as typed: one that can't be resolved has no remote.
-                let repo = project_folder(&path).ok();
+                let repo = look(&path).ok().map(|at| at.repo);
                 let name = store::project_name(repo.as_deref().unwrap_or(&path));
                 (repo, name)
             }
@@ -740,10 +845,11 @@ impl App {
         self.list_choices(form);
         let signs_in = self.sign_in(form).is_some();
         choice_rows(form, signs_in);
+        self.list_folders(form);
     }
 
     /// The active project form, once keys go to it: lists what its account can see, if it can
-    /// sign in already (a saved account's).
+    /// sign in already (a saved account's), and a new project's folders to pick from.
     pub(super) fn project_form_opened(&mut self) {
         let form = match &mut self.mode {
             Mode::Settings(s) => &mut s.form,
@@ -757,6 +863,7 @@ impl App {
         self.list_choices(&mut f);
         let signs_in = self.sign_in(&f).is_some();
         choice_rows(&mut f, signs_in);
+        self.list_folders(&mut f);
         match &mut self.mode {
             Mode::Settings(s) => s.form = f,
             Mode::Form(x) => *x = f,
@@ -820,10 +927,9 @@ impl App {
     fn list_choices(&mut self, form: &mut Form) {
         let wanted = self.sign_in(form);
         if form.choices.as_ref().is_some_and(|c| Some(&c.asked) != wanted.as_ref()) {
-            form.choices = None;
-            if let Some(f) =
-                form.fields.iter_mut().find(|f| f.list.picks > 0 && f.presets.is_empty())
-            {
+            let dropped = form.choices.take();
+            let label = dropped.map(|c| c.asked.provider.prefix_field());
+            if let Some(f) = form.fields.iter_mut().find(|f| Some(f.label) == label) {
                 f.list = List::default();
             }
         }
@@ -1069,6 +1175,56 @@ impl App {
         f.cut_middle = true;
     }
 
+    /// Whether `folder` can be a new project, called `name`, or after its folder when None: the
+    /// project's folder (`Looked::repo`) and name.
+    /// Runs git, and changes nothing.
+    pub(super) fn check_new_project(
+        &self,
+        folder: &Path,
+        name: Option<&str>,
+    ) -> Result<NewProject, NotNew> {
+        let at = look(folder).map_err(NotNew::Folder)?;
+        new_project(&self.projects, &at, name)
+    }
+
+    /// Adds `new`, with no tracker and as `check_new_project` found it, and its first agent if one
+    /// is given, whose session starts as any added does; `focus` as for `add_agent_as`. The agent's
+    /// index in `tickets`. Err leaves neither: what could have changed since the check, and the
+    /// agent's name, are looked at first. Asking for the session (`ask_for`) is the caller's.
+    pub(super) fn add_new_project(
+        &mut self,
+        new: NewProject,
+        agent: Option<FirstAgent>,
+        focus: bool,
+    ) -> Result<Option<usize>, String> {
+        already_a_project(&self.projects, &new.repo).map_err(|e| e.to_string())?;
+        if self.projects.iter().any(|p| p.name == new.name) {
+            return Err(name_taken(&new.name).to_string());
+        }
+        if agent.as_ref().is_some_and(|a| store::slug(a.name).is_empty()) {
+            return Err(super::tickets::NAMELESS.into());
+        }
+        let p = self.add_project(Project {
+            name: new.name,
+            repo: new.repo,
+            tracker: None,
+            collapsed: false,
+            closed_agents: Vec::new(),
+            worktrees: WorktreePrefs::default(),
+            github_account: None,
+            sandboxed: false,
+            sandbox_readable: Vec::new(),
+            sandbox_hosts: Vec::new(),
+            sandbox_links: Vec::new(),
+            extra: Default::default(),
+        });
+        let Some(a) = agent else { return Ok(None) };
+        // Normal: agents work in the main checkout, where a sandboxed session never runs.
+        let (Added::New(i) | Added::Open(i)) =
+            self.add_agent_as(p, a.name, a.cli, a.role, focus, false)?;
+        Ok(Some(i))
+    }
+
     /// Adds a project (`existing` None) or saves the settings of project `existing`. A new account
     /// filled in on the form is checked and saved with it.
     pub(super) fn submit_project(
@@ -1083,7 +1239,7 @@ impl App {
                     return Err("Enter a name".into());
                 }
                 if self.projects.iter().enumerate().any(|(i, x)| i != p && x.name == name) {
-                    return Err(format!("Another project is already called {name}"));
+                    return Err(name_taken(&name).to_string());
                 }
                 (self.projects[p].repo.clone(), name)
             }
@@ -1093,20 +1249,8 @@ impl App {
                     return Err("Enter the folder's path".into());
                 }
                 let path = expand_tilde(&input);
-                let repo = project_folder(&path)?;
-                apart_from_clones(&repo)?;
-                if let Some(p) = self.projects.iter().find(|p| p.repo == repo) {
-                    return Err(format!(
-                        "{} is already a project ({})",
-                        store::tilde(&repo),
-                        p.name
-                    ));
-                }
-                let mut name = store::project_name(&repo);
-                if self.projects.iter().any(|p| p.name == name) {
-                    name = format!("{name} ({})", store::tilde(repo.parent().unwrap_or(&repo)));
-                }
-                (repo, name)
+                let new = self.check_new_project(&path, None).map_err(|e| e.to_string())?;
+                (new.repo, new.name)
             }
         };
 
@@ -1229,7 +1373,10 @@ impl App {
         let repo = project.repo.clone();
         match existing {
             Some(p) => self.update_project(p, project),
-            None => self.add_project(project),
+            None => {
+                let p = self.add_project(project);
+                self.open_ticket_form(Some(p));
+            }
         }
         // A preflight under way judged the settings as they were.
         #[cfg(target_os = "linux")]
@@ -1439,14 +1586,15 @@ impl App {
         saved.map_err(|e| format!("Not saved: {e}"))
     }
 
-    pub(super) fn add_project(&mut self, project: Project) {
+    /// Adds `project`, checked; its index.
+    fn add_project(&mut self, project: Project) -> usize {
         self.check_github(vec![project.repo.clone()]);
         self.projects.push(project);
         self.save();
         self.rebuild_clients();
         let p = self.projects.len() - 1;
         self.toast(format!("Added project {}", self.projects[p].name));
-        self.open_ticket_form(Some(p));
+        p
     }
 
     pub(super) fn update_project(&mut self, p: usize, project: Project) {

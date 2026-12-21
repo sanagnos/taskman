@@ -220,6 +220,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     crate::theme::set_current(app.theme);
     // From the frame's own size: see `App::lay_out`.
     app.lay_out(f.area());
+    app.welcome_drawn();
     let a = app.areas;
     if let Some(r) = a.tiles {
         tiles::draw_tiles(f, app, r);
@@ -237,9 +238,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // The session the tiles hid is on screen, unless a dialog or the prefix's menu covers it (the
     // menu sits over the pane's foot, where a prompt is): keys typed from here on are meant for
     // it, once none has come for a moment (`App::tiles_holds_key`).
-    if matches!(app.mode, Mode::Normal) && !app.prefix && !app.tiles.hold_drawn {
-        app.tiles.hold_drawn = true;
-        app.tiles.hold.restart();
+    if matches!(app.mode, Mode::Normal) && !app.prefix {
+        app.session_drawn();
     }
     draw_claude(f, app, a.claude);
     if app.viewed().is_some_and(|tv| tv.t.agent.is_some()) {

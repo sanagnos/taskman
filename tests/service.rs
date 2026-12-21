@@ -23,7 +23,10 @@ use std::time::{Duration, Instant};
 /// to fail; `unclear-linger` for a loginctl whose answer isn't yes or no; `masked`, and `etc` for a
 /// taskman.service in /etc. Its tmux has the service's session once it starts (`session`), or
 /// after the number of looks in `session-after`, and says it's the version in `tmux-version`.
-/// Every call goes to `dir/calls`, a line each.
+/// Each start is a run of its own (`run`), and the unit is enabled but for what `enabled` says.
+/// `stops-attached` is how many attaches a stop ends, each recorded as the supervisor does, under
+/// the run it ended, or as `record` says (empty for no record); `start-stopped` has the next start
+/// stopped so before its session comes. Every call goes to `dir/calls`, a line each.
 fn fake_systemd(dir: &Path) -> PathBuf {
     let sd = dir.join("sd");
     let bin = dir.join("bin");
@@ -49,6 +52,7 @@ fi
 case "$*" in
   "--user show -P UnitPath")
     echo "{units}.control /run/user/1000/systemd/user.control {units} /etc/systemd/user" ;;
+  "--user show -P SystemState") cat '{sd}/manager' 2>/dev/null || echo running ;;
   "--user show taskman.service -p "*)
     if [ -e '{sd}/masked' ]; then
       printf 'LoadState=masked\nActiveState=inactive\nResult=success\n'
@@ -60,6 +64,8 @@ case "$*" in
         "$(cat '{sd}/result' 2>/dev/null || echo success)" \
         "$(cat '{sd}/restarts' 2>/dev/null || echo 0)"
       printf 'StartLimitBurst=5\nStartLimitIntervalUSec=10min\n'
+      echo "InvocationID=$(cat '{sd}/run' 2>/dev/null)"
+      echo "UnitFileState=$(cat '{sd}/enabled' 2>/dev/null || echo enabled)"
       echo "FragmentPath={unit}"
       # What the next look sees: the service ending, say.
       if [ -e '{sd}/active-next' ]; then mv '{sd}/active-next' '{sd}/active'; fi
@@ -76,6 +82,13 @@ case "$*" in
   "--user start taskman.service")
     if [ -e '{sd}/start-fails' ]; then
       echo "Job for taskman.service failed." >&2; exit 1
+    fi
+    if [ -e '{sd}/start-refused' ]; then cat '{sd}/start-refused' >&2; exit 1; fi
+    echo "x$(cat '{sd}/run' 2>/dev/null)" > '{sd}/run'
+    if [ -e '{sd}/start-stopped' ]; then
+      rm '{sd}/start-stopped'
+      mkdir -p '{state}'; cp '{sd}/run' '{state}/service-stopped-run'
+      echo inactive > '{sd}/active'; exit 0
     fi
     if [ -e '{sd}/start-stops' ]; then echo inactive > '{sd}/active'; exit 0; fi
     # Still starting at the next look, as after a crash, with RestartSec to wait out.
@@ -139,6 +152,18 @@ case "$*" in
     fi
     [ -e '{sd}/session' ] ;;
   "-N -S "*" attach-session -t taskman")
+    # The service is stopped as this attaches: tmux says so as it does for `attach-ends`, or on
+    # its error output (`stops-saying`), when the server ended just before it connected.
+    left=$(cat '{sd}/stops-attached' 2>/dev/null || echo 0)
+    if [ "$left" -gt 0 ]; then
+      echo $((left - 1)) > '{sd}/stops-attached'
+      rm -f '{sd}/session'
+      if [ -e '{sd}/record' ]; then cat '{sd}/record'; else cat '{sd}/run'; fi \
+        > '{state}/service-stopped-run'
+      echo deactivating > '{sd}/active'; echo inactive > '{sd}/active-next'
+      if [ -e '{sd}/stops-saying' ]; then cat '{sd}/stops-saying' >&2; exit 1; fi
+      echo "[server exited]"; exit 1
+    fi
     # The server ends while attached: a quit, say. tmux says so on its output.
     # The unit is as `attach-active` says then, and as `attach-active-next` says at the next
     # look; inactive, as after a quit, without them.
@@ -579,6 +604,12 @@ fn checked_taskman(dir: &Path) -> PathBuf {
     program
 }
 
+/// The supervisor's record of a stop, which names the start it ended (`supervisor`'s
+/// INVOCATION_ID).
+fn stop_record(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join("state/taskman/service-stopped-run")).ok()
+}
+
 /// The user bus the tests give the supervisor: one that isn't there, so tmux's systemd support
 /// never reaches the developer's own user manager, whatever the test does.
 const BUS: &str = "unix:path=/nonexistent/taskman-test-bus";
@@ -767,6 +798,8 @@ fn a_stop_has_taskman_save_and_quit() {
     assert_eq!(code, Some(0), "{err}");
     // It quit as on ctrl+a q, which removes the heartbeat; a kill leaves it.
     assert!(!alive(&dir).exists());
+    // But not by it, so attach may start it again.
+    assert_eq!(stop_record(&dir).as_deref(), Some("0123456789abcdef\n"));
     // Ended: a zombie until the server's end hands it to init to reap.
     wait_for(&dir, "taskman's process to end", || ended_process(pid));
     assert!(!tmux(&dir).args(["has-session"]).output().unwrap().status.success());
@@ -1238,6 +1271,7 @@ fn a_crash_ends_it_as_a_failure() {
     let (code, err) = ended(&dir, child);
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("taskman service: taskman crashed or was killed (a crash is"), "{err}");
+    assert_eq!(stop_record(&dir), None);
     assert!(!tmux(&dir).args(["has-session"]).output().unwrap().status.success());
 }
 
@@ -1411,6 +1445,7 @@ fn waits_for_a_killed_services_taskman_and_stops_when_asked() {
     let (code, err) = ended(&dir, child);
     assert_eq!(code, Some(0), "{err}");
     assert!(start.elapsed() < Duration::from_secs(25), "it waited for the lock");
+    assert_eq!(stop_record(&dir).as_deref(), Some("0123456789abcdef\n"));
     assert!(!tmux(&dir).args(["has-session"]).output().unwrap().status.success());
 
     // Otherwise it starts once that taskman has gone.
@@ -1431,8 +1466,12 @@ fn a_quit_ends_it_cleanly() {
         return;
     }
     let dir = scratch_dir("service-quit");
+    // A stop of an earlier start, forgotten as this one starts.
+    std::fs::create_dir_all(dir.join("state/taskman")).unwrap();
+    std::fs::write(dir.join("state/taskman/service-stopped-run"), "0123456789abcdef\n").unwrap();
     let (child, _server) = supervisor(&dir, &[]);
     let pid = pane_pid(&dir);
+    assert_eq!(stop_record(&dir), None);
     let screen =
         || stdout(&tmux(&dir).args(["capture-pane", "-p", "-t", "taskman"]).output().unwrap());
     // Once it draws, so the keys reach it rather than the terminal queries it starts with.
@@ -1446,6 +1485,8 @@ fn a_quit_ends_it_cleanly() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(err, "");
     assert!(!alive(&dir).exists());
+    // A quit is no stop: attach leaves it stopped.
+    assert_eq!(stop_record(&dir), None);
     wait_for(&dir, "taskman's process to end", || ended_process(pid));
 }
 
@@ -2500,6 +2541,167 @@ fn attach_ends_quietly_with_the_service() {
     let out = ends(Some("activating"), "start", Some("active"));
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(stderr(&out), "");
+}
+
+const RESET: &str = "systemctl --user reset-failed taskman.service";
+const START: &str = "systemctl --user start taskman.service";
+const ATTACH: &str = "tmux -N -S SOCK attach-session -t taskman";
+const STARTED: &str = "Started taskman in the background.\n";
+
+/// A stop as attach connects, whichever way tmux puts it: started again, once, and attached to.
+#[test]
+fn attach_starts_a_service_stopped_as_it_attaches() {
+    for saying in [None, Some("error connecting to /tmp/tmux-1000/taskman (No such file)\n")] {
+        let dir = scratch_dir("attach-stopped-under");
+        installed(&dir);
+        std::fs::write(dir.join("sd/stops-attached"), "1").unwrap();
+        if let Some(saying) = saying {
+            std::fs::write(dir.join("sd/stops-saying"), saying).unwrap();
+        }
+        let out = attach(&dir, &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let ended = if saying.is_some() { "" } else { "[server exited]\n" };
+        assert_eq!(stdout(&out), format!("{ended}{STARTED}attached; TMUX=unset\n"));
+        assert_eq!(stderr(&out), "");
+        assert_eq!(acts(&dir), [ATTACH, RESET, START, ATTACH]);
+    }
+}
+
+/// A service that keeps being stopped is started again once, then said to have ended as ever.
+#[test]
+fn attach_starts_a_stopped_service_again_only_once() {
+    let dir = scratch_dir("attach-stopped-twice");
+    installed(&dir);
+    std::fs::write(dir.join("sd/stops-attached"), "9").unwrap();
+    let out = attach(&dir, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), format!("[server exited]\n{STARTED}[server exited]\n"));
+    assert_eq!(acts(&dir), [ATTACH, RESET, START, ATTACH]);
+}
+
+/// Only a record of a stop of the start attached to has it started again: a quit leaves none, and
+/// one of an earlier start, or that can't be read, says nothing. Nor is a stop later on undone.
+#[test]
+fn attach_leaves_a_service_that_wasnt_stopped_under_it() {
+    let soon: &[(&str, &str)] = &[];
+    let later: &[(&str, &str)] = &[("TASKMAN_TEST_ATTACH_SOON_MS", "0")];
+    // The run install started is "x".
+    let records = [Some(&b""[..]), Some(b"earlier\n"), Some(b"\xff\xfe"), Some(b"\n"), None];
+    for (record, env) in records.map(|r| (r, if r.is_some() { soon } else { later })) {
+        let dir = scratch_dir("attach-not-stopped");
+        installed(&dir);
+        std::fs::write(dir.join("sd/stops-attached"), "1").unwrap();
+        if let Some(record) = record {
+            std::fs::write(dir.join("sd/record"), record).unwrap();
+        }
+        let out = attach(&dir, env);
+        assert_eq!(out.status.code(), Some(0), "{record:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "[server exited]\n", "{record:?}");
+        assert_eq!(acts(&dir), [ATTACH], "{record:?}");
+    }
+}
+
+/// uninstall disables the unit, then stops it: attach doesn't start what is being removed.
+#[test]
+fn attach_leaves_a_service_being_uninstalled() {
+    let dir = scratch_dir("attach-uninstalled-under");
+    installed(&dir);
+    std::fs::write(dir.join("sd/stops-attached"), "1").unwrap();
+    std::fs::write(dir.join("sd/enabled"), "disabled").unwrap();
+    let out = attach(&dir, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(acts(&dir), [ATTACH]);
+}
+
+/// Shutting down, systemd refuses the start: its reason, on one line, and no second try.
+#[test]
+fn attach_says_why_systemd_wont_start_the_service_again() {
+    let dir = scratch_dir("attach-refused");
+    installed(&dir);
+    std::fs::write(dir.join("sd/stops-attached"), "1").unwrap();
+    let refusal = "Failed to start taskman.service: Transaction is destructive.\nSee the logs.\n";
+    std::fs::write(dir.join("sd/start-refused"), refusal).unwrap();
+    let out = attach(&dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "taskman attach: Failed to start taskman.service: Transaction is destructive. See the \
+         logs.\n"
+    );
+    assert_eq!(acts(&dir), [ATTACH, RESET, START]);
+}
+
+/// The service stopping, its session still there. `then` runs once attach has looked at it a few
+/// times: what the stop's end leaves.
+fn attach_while_stopping(dir: &Path, then: impl FnOnce() + Send) -> Output {
+    std::fs::write(dir.join("sd/active"), "deactivating").unwrap();
+    std::thread::scope(|scope| {
+        let looks =
+            || calls(dir).iter().filter(|c| c.contains("show taskman.service")).count() >= 4;
+        scope.spawn(move || {
+            wait_for(dir, "attach to look at the service", looks);
+            std::fs::remove_file(dir.join("sd/session")).unwrap();
+            common::unserve(&dir.join("sd"));
+            then();
+            // Whole, as attach may be reading it.
+            std::fs::write(dir.join("sd/active-new"), "inactive").unwrap();
+            std::fs::rename(dir.join("sd/active-new"), dir.join("sd/active")).unwrap();
+        });
+        attach(dir, &[])
+    })
+}
+
+#[test]
+fn attach_waits_out_a_stop_then_starts_the_service() {
+    let dir = scratch_dir("attach-stopping");
+    installed(&dir);
+    let out = attach_while_stopping(&dir, || {});
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let waiting = "Waiting for taskman to stop, to start it again...\n";
+    assert_eq!(stdout(&out), format!("{waiting}{STARTED}attached; TMUX=unset\n"));
+    // Not attached to while it was stopping.
+    assert_eq!(acts(&dir), [RESET, START, ATTACH]);
+}
+
+#[test]
+fn attach_waits_out_an_uninstall() {
+    let dir = scratch_dir("attach-uninstalling");
+    installed(&dir);
+    std::fs::write(dir.join("sd/enabled"), "disabled").unwrap();
+    let unit = dir.join("home/.config/systemd/user/taskman.service");
+    let out = attach_while_stopping(&dir, || std::fs::remove_file(unit).unwrap());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("taskman doesn't run in the background here yet"));
+    assert!(acts(&dir).is_empty(), "{:?}", acts(&dir));
+}
+
+/// Stopping because the user's systemd is on its way out: said at once, the stop not waited for.
+#[test]
+fn attach_doesnt_wait_for_a_stop_at_shutdown() {
+    let dir = scratch_dir("attach-shutdown");
+    installed(&dir);
+    std::fs::write(dir.join("sd/active"), "deactivating").unwrap();
+    std::fs::write(dir.join("sd/manager"), "stopping").unwrap();
+    let out = attach(&dir, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("your user's systemd is shutting down"), "{}", stderr(&out));
+    assert!(acts(&dir).is_empty(), "{:?}", acts(&dir));
+}
+
+/// Stopped before its session came: started again, once.
+#[test]
+fn attach_starts_a_service_stopped_as_it_starts() {
+    let dir = scratch_dir("attach-stopped-starting");
+    installed(&dir);
+    std::fs::write(dir.join("sd/active"), "inactive").unwrap();
+    std::fs::remove_file(dir.join("sd/session")).unwrap();
+    std::fs::write(dir.join("sd/start-stopped"), "").unwrap();
+    // The one start again is spent by then: the stop as it attaches ends it.
+    std::fs::write(dir.join("sd/stops-attached"), "1").unwrap();
+    let out = attach(&dir, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), format!("{STARTED}{STARTED}[server exited]\n"));
+    assert_eq!(acts(&dir), [RESET, START, RESET, START, ATTACH]);
 }
 
 /// status says why it can't read taskman's own unit, rather than that taskman didn't make it.

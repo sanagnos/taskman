@@ -279,6 +279,7 @@ fn agent_brief_head(
                 }
                 + if t.cli.sandboxed() { SANDBOX_STATE_NOTE } else { "" },
         );
+        lines.push(add_project_line(t.cli));
         return lines;
     }
     lines.push(
@@ -328,7 +329,17 @@ fn agent_brief_head(
                says so, and `taskman status` lists the ticket once they approve."
             + if t.cli.sandboxed() { SANDBOX_STATE_NOTE } else { "" },
     );
+    lines.push(add_project_line(t.cli));
     lines
+}
+
+/// That an agent can set up another folder as a project. Agents only, not tickets' sessions: a
+/// project is the user's or an agent's to ask for, like a ticket.
+fn add_project_line(cli: Cli) -> String {
+    "To set up another folder in taskman, such as a repository you cloned for the user, `taskman project add PATH \
+     [--agent NAME [--role \"...\"]]` asks the user to approve it as a project of its own, each one."
+        .to_string()
+        + if cli.sandboxed() { SANDBOX_STATE_NOTE } else { "" }
 }
 
 /// How an agent hears of the changes in the project's tickets (`taskman events`): as they come,
@@ -1098,6 +1109,12 @@ pub(in crate::app) mod tests {
         let alone = agent_brief_head(&tester, "tester", "acme-tester", "acme", false);
         assert!(alone[0].contains("has no tracker"));
         assert!(alone.iter().any(|l| l.contains("taskman add --agent NAME --role")));
+        // Every agent learns it can ask for a project, and that the user approves each.
+        for lines in [&plain, &alone] {
+            let of = |l: &&String| l.contains("`taskman project add PATH");
+            let asks: Vec<&String> = lines.iter().filter(of).collect();
+            assert!(asks.len() == 1 && asks[0].contains("asks the user to approve"), "{asks:?}");
+        }
         assert!(!alone.iter().any(|l| l.contains("taskman add <KEY>") || l.contains("ticket key")));
     }
 
@@ -1258,6 +1275,7 @@ pub(in crate::app) mod tests {
                 "Bash(taskman status:*)",
                 "Bash(taskman events:*)",
                 "Bash(taskman add:*)",
+                "Bash(taskman project add:*)",
                 "Bash(taskman move:*)",
                 "Bash(taskman wake:*)"
             ]),

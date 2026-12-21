@@ -119,7 +119,7 @@ impl App {
         let i = self.fork_source(&ask.repo, &ask.source)?;
         let name = store::slug(&ask.name);
         if name.is_empty() {
-            return Err("Use letters or digits in the name".into());
+            return Err(super::tickets::NAMELESS.into());
         }
         if self.tickets.iter().any(|tv| tv.t.is_agent(&ask.repo, &name)) {
             return Err(format!("✦ {name} is already open: fork into another name"));

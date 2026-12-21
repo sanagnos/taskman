@@ -55,6 +55,7 @@ pub(crate) fn offline(saved: Saved) -> App {
     }
     app.probe_fork =
         Arc::new(|_| Ok(crate::coding_cli::ForkProbe { version: None, snapshot_off: true }));
+    app.welcome.find = Arc::new(|| Some(Cli::Claude));
     // As if the keychain check had found none; a test of the wait before it sets this back.
     app.keychain_probed = true;
     // As if the bug report's lookup had answered, so no test runs the CLIs.
@@ -584,6 +585,23 @@ pub(crate) fn answer_choices(app: &mut App, got: Result<&[(&str, &str)], &str>) 
         }
         before.push(msg);
     }
+}
+
+/// Opens the new project form (`prefix P`) with nothing in Path, as for a taskman started outside a
+/// repository: this one was started in taskman's own, or not, wherever the tests run.
+pub(crate) fn new_project_form(app: &mut App) {
+    app.on_key(ctrl('a'));
+    app.on_key(key(KeyCode::Char('P')));
+    app.on_key(ctrl('u'));
+}
+
+/// The read of the folders in `dir` ends with `got`: their names, a `*` before a repository's, or
+/// why it failed. No folder is read in unit tests for what's typed in a form.
+pub(crate) fn answer_folders(app: &mut App, dir: &str, got: Result<&[&str], &str>) {
+    let got = got.map(super::folders::listing).map_err(String::from);
+    let dir = super::projects::expand_tilde(dir).components().collect();
+    app.tx.send(super::sync::Msg::Folders(dir, got, true)).unwrap();
+    app.drain_messages();
 }
 
 /// gh's answer to the listing of its accounts on `host`, as its thread sends it: `logins`, the
