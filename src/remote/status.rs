@@ -369,7 +369,7 @@ pub(super) fn box_types(session: &Session) -> Result<Vec<Option<BoxType>>, Failu
 }
 
 /// A box's state in words; one this taskman doesn't know, as the service said it.
-fn state_word(state: &str) -> String {
+pub(super) fn state_word(state: &str) -> String {
     match state {
         "creating" => "being created".into(),
         "replacing" => "being replaced".into(),
