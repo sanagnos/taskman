@@ -146,6 +146,11 @@ impl Manager for Launchd {
         true
     }
 
+    /// attach doesn't start a service stopped under it again here: design.md says why.
+    fn run_id(&self) -> Option<String> {
+        None
+    }
+
     fn written(&self) -> Option<PathBuf> {
         User::me().ok().map(|user| agent_file(&user)).filter(|file| file.is_file())
     }
@@ -719,6 +724,23 @@ impl Found for Service {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// launchctl's exit status doesn't say; nor is the rest below used, as with `Manager::run_id`.
+    fn stopping(&self) -> bool {
+        false
+    }
+
+    fn wait_stopped(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn run(&self) -> Option<String> {
+        None
+    }
+
+    fn stopped(&self, _run: Option<&str>) -> Result<bool, String> {
+        Ok(false)
     }
 }
 
