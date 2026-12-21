@@ -560,11 +560,11 @@ pub(super) fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
             state_badge(tv),
         ];
         if sel_cli.messages_agents() && !app.messageable(&tv.t) {
-            let why = match tv.t.cli.messages_agents() {
-                true => "sandboxed".to_string(),
-                false => tv.t.cli.label().to_lowercase(),
+            let why = match app.sandboxed(&tv.t) {
+                true => "sandboxed · can't message".to_string(),
+                false => format!("{} · taskman send", tv.t.cli.label().to_lowercase()),
             };
-            head.push(Span::styled(format!("  {why} · can't message"), dim()));
+            head.push(Span::styled(format!("  {why}"), dim()));
         }
         let used: usize = head.iter().map(|s| width(&s.content)).sum();
         let new = |n: String| Span::styled(n, Style::new().fg(yellow()).bold());
@@ -704,7 +704,8 @@ pub(super) fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
         "This agent reaches Claude ticket sessions by key with ListAgents and SendMessage.".into()
     } else {
         format!(
-            "This {} agent can't message ticket sessions; it can read their worktrees and PRs.",
+            "This {0} agent messages {0} ticket sessions through taskman; it can read the others' \
+             worktrees and PRs.",
             sel_cli.label()
         )
     };

@@ -41,6 +41,7 @@ mod linear;
 mod links;
 mod local;
 mod markdown;
+mod mcp;
 mod message;
 mod net;
 mod notify;
@@ -431,6 +432,7 @@ fn taskman() -> anyhow::Result<()> {
         Some("title") => Some(title::run),
         Some("wake") => Some(wake::run),
         Some("send") => Some(send::run),
+        Some("mcp") => Some(mcp::run),
         Some("resume") => Some(resume::run),
         Some("update") => Some(update::run),
         Some("uninstall") => Some(uninstall::run),

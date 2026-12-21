@@ -9,6 +9,7 @@
 
 use crate::store;
 use serde::{Deserialize, Serialize};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,8 +32,15 @@ pub struct Message {
     /// The key of the session that sent it; None from a command outside taskman's sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// A note of taskman's own about message N, not the sender's words (`app::messages`). It
+    /// never leads to another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<u64>,
     /// When it was sent, Unix time.
     pub sent: i64,
+    /// Its sender has had its one note, or needs none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noted: bool,
     /// How many times its session's CLI has taken a wake-up for it (`MOST_WAKES`).
     #[serde(default)]
     pub wakes: u32,
@@ -86,6 +94,7 @@ pub fn store(
     repo: &Path,
     to: &str,
     from: Option<&str>,
+    note: Option<u64>,
     body: &str,
     now: i64,
     last: u64,
@@ -93,7 +102,7 @@ pub fn store(
     store::private_dir(&root()).map_err(|e| format!("{}: {e}", store::tilde(&root())))?;
     let id = next_id(repo, to, last)?;
     let (to_key, from) = (to.to_string(), from.map(Into::into));
-    let m = Message { id, to: to_key, from, sent: now, wakes: 0 };
+    let m = Message { id, to: to_key, from, note, sent: now, noted: false, wakes: 0 };
     let path = text(repo, to, id);
     store::write_atomic(&path, body.as_bytes())
         .map_err(|e| format!("{}: {e}", store::tilde(&path)))
@@ -107,6 +116,43 @@ pub fn save(repo: &Path, m: &Message) -> Result<(), String> {
     let path = record(repo, &m.to, m.id);
     let json = serde_json::to_vec(m).map_err(|e| e.to_string())?;
     store::write_atomic(&path, &json).map_err(|e| format!("{}: {e}", store::tilde(&path)))
+}
+
+/// A message being read, its text locked: two conversations of a session told of the same one
+/// (Codex's `/new`) don't both get it. The lock goes with this, or with a reader that's killed,
+/// and then the message still waits.
+pub struct Reading {
+    pub m: Message,
+    pub text: String,
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl Reading {
+    /// Its session has the text: it goes, which tells taskman so.
+    pub fn done(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Message `id` for the session `key`, while it waits to be read. Any other session's number
+/// finds nothing.
+pub fn open(repo: &Path, key: &str, id: u64) -> Option<Reading> {
+    let m: Message = serde_json::from_slice(&std::fs::read(record(repo, key, id)).ok()?).ok()?;
+    if m.to != key || m.id != id {
+        return None;
+    }
+    let path = text(repo, key, id);
+    let mut file = std::fs::File::open(&path).ok()?;
+    // SAFETY: flock on a descriptor this function owns; it reads or writes no memory.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return None;
+    }
+    // The one that held the lock before may have read it since the file was opened.
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    path.exists().then_some(Reading { m, text, path, _lock: file })
 }
 
 /// Whether `m` was read: its text is gone. A folder that can't be looked into says nothing.
@@ -180,7 +226,7 @@ mod tests {
     const REPO: &str = "/src/acme";
 
     fn send(to: &str, body: &str) -> Message {
-        store(REPO.as_ref(), to, Some("acme-lead"), body, 100, 0).unwrap()
+        store(REPO.as_ref(), to, Some("acme-lead"), None, body, 100, 0).unwrap()
     }
 
     #[test]
@@ -225,7 +271,7 @@ mod tests {
         std::fs::create_dir_all(folder(repo, "ENG-61").parent().unwrap()).unwrap();
         // A file where the session's folder goes.
         std::fs::write(folder(repo, "ENG-61"), "").unwrap();
-        assert!(store(repo, "ENG-61", None, "text", 100, 0).is_err());
+        assert!(store(repo, "ENG-61", None, None, "text", 100, 0).is_err());
         assert_eq!(saved(repo, "ENG-61"), []);
     }
 

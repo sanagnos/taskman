@@ -280,7 +280,7 @@ fn a_late_failure_loses_no_message() {
 #[test]
 fn a_session_is_told_again_until_it_reads() {
     let repo = std::path::Path::new(REPO);
-    let m = message::store(repo, "ENG-61", None, "hello", util::now(), 0).unwrap();
+    let m = message::store(repo, "ENG-61", None, None, "hello", util::now(), 0).unwrap();
     message::save(repo, &message::Message { wakes: 1, ..m.clone() }).unwrap();
     let (mut app, queued) = app();
     let i = index(&app, "ENG-61");
@@ -357,6 +357,61 @@ fn a_read_message_is_never_told_again() {
     assert!(!ok && said.ends_with("is gone: its session was closed"), "{said}");
 }
 
+/// An agent on Codex hears when a ticket closes without a reply, whether it had read the message
+/// or not, unless it had a note about it before.
+#[test]
+fn an_agent_hears_of_a_ticket_closed_without_a_reply() {
+    for (is_read, noted) in [(false, false), (true, false), (false, true)] {
+        let (mut app, _) = app();
+        app.tickets.push(TicketView::new(agent("boss", Cli::Codex, None)));
+        conversation(&mut app, "ENG-61", "sid-61");
+        runs(&mut app, "ENG-61", Opening::Resumed);
+        send("0001", "acme-boss", "ENG-61", "hello");
+        pass(&mut app);
+        let id = waiting("ENG-61")[0].id;
+        if is_read {
+            read("ENG-61", id);
+            pass(&mut app);
+        }
+        if noted {
+            hook(&mut app, "ENG-61", crate::status_file::HookState::Needs, "sid-61");
+            pass(&mut app);
+        }
+        let i = index(&app, "ENG-61");
+        let tv = app.tickets.remove(i);
+        app.drop_messages(&tv.t);
+        let [note] = &waiting("acme-boss")[..] else { panic!("one note") };
+        let text = message::open(REPO.as_ref(), "acme-boss", note.id).unwrap().text;
+        let closed = format!("ENG-61 was closed without a reply to message {id}.");
+        assert_eq!(text == closed, !noted, "{text}");
+        message::remove_all(REPO.as_ref(), "acme-boss");
+    }
+}
+
+/// A message told of in a long turn isn't called unread as that turn ends: only a session that
+/// has rested since without reading it is.
+#[test]
+fn a_long_turn_is_not_a_message_left_unread() {
+    use crate::status_file::HookState;
+    let (mut app, _) = app();
+    app.tickets.push(TicketView::new(agent("boss", Cli::Codex, None)));
+    conversation(&mut app, "ENG-61", "sid-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    hook(&mut app, "ENG-61", HookState::Working, "sid-61");
+    send("0001", "acme-boss", "ENG-61", "hello");
+    pass(&mut app);
+    app.messages.told_long_ago();
+    pass(&mut app);
+    hook(&mut app, "ENG-61", HookState::Done, "sid-61");
+    pass(&mut app);
+    assert_eq!(waiting("acme-boss"), []);
+    app.messages.told_long_ago();
+    pass(&mut app);
+    let [note] = &waiting("acme-boss")[..] else { panic!("one note") };
+    let text = message::open(REPO.as_ref(), "acme-boss", note.id).unwrap().text;
+    assert!(text.ends_with("and hasn't read it."), "{text}");
+}
+
 /// Two sessions that answer each other without end stop at the limit, and are told what to do.
 #[test]
 fn two_sessions_answering_each_other_are_stopped() {
@@ -425,4 +480,58 @@ fn refuses_what_it_cant_deliver() {
     let t = app.tickets[i].t.clone();
     app.remove_files(&t);
     assert_eq!(waiting("ENG-61"), []);
+}
+
+/// An agent on Codex hears once of a ticket that finished without a reply, needs the user or
+/// ended; not of one that replied, and a note never leads to another.
+#[test]
+fn an_agent_hears_once_of_a_message_with_no_reply() {
+    use crate::status_file::HookState;
+    for (state, replies, said) in [
+        (HookState::Done, false, Some("finished the turn")),
+        (HookState::Needs, false, Some("needs the user")),
+        (HookState::Ended, false, Some("session ended")),
+        (HookState::Done, true, None),
+    ] {
+        let (mut app, queued) = app();
+        app.tickets.push(TicketView::new(agent("boss", Cli::Codex, None)));
+        for (key, sid) in [("acme-boss", "sid-boss"), ("ENG-61", "sid-61")] {
+            conversation(&mut app, key, sid);
+            runs(&mut app, key, Opening::Resumed);
+        }
+        send("0001", "acme-boss", "ENG-61", "how is it going?");
+        pass(&mut app);
+        hook(&mut app, "ENG-61", HookState::Working, "sid-61");
+        read("ENG-61", waiting("ENG-61")[0].id);
+        pass(&mut app);
+        assert_eq!(waiting("acme-boss"), [], "{state:?}: its turn goes on");
+        if replies {
+            send("0002", "ENG-61", "acme-boss", "it's merged");
+            pass(&mut app);
+            read("acme-boss", waiting("acme-boss")[0].id);
+        }
+        if state == HookState::Ended {
+            let i = index(&app, "ENG-61");
+            app.tickets[i].session.as_mut().unwrap().exit(0);
+        }
+        hook(&mut app, "ENG-61", state, "sid-61");
+        for _ in 0..3 {
+            pass(&mut app);
+        }
+        let notes = waiting("acme-boss");
+        assert_eq!(notes.len(), usize::from(said.is_some()), "{state:?}");
+        let (Some(said), Some(note)) = (said, notes.first()) else { continue };
+        let text = message::open(REPO.as_ref(), "acme-boss", note.id).unwrap().text;
+        assert!(text.starts_with("ENG-61") && text.contains(said), "{text}");
+        assert!(note.note.is_some() && note.wakes == 1);
+        // Read, with the agent then finishing, needing the user or whatever else: silence.
+        read("acme-boss", note.id);
+        for state in [HookState::Done, HookState::Needs] {
+            hook(&mut app, "acme-boss", state, "sid-boss");
+            hook(&mut app, "ENG-61", state, "sid-61");
+            pass(&mut app);
+        }
+        assert_eq!((waiting("acme-boss"), waiting("ENG-61")), (vec![], vec![]), "{state:?}");
+        assert_eq!(queued.lock().unwrap().len(), 2, "{state:?}: the message and the note");
+    }
 }

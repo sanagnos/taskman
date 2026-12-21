@@ -410,10 +410,12 @@ pub fn branch(s: &str) -> Option<&str> {
 pub const BRANCH_LEFT_OUT: &str = "run `taskman status` for its branch";
 
 /// `s` cleaned and indented `width` columns, blank lines kept empty: a quoted description or
-/// comment. Every line is indented, so nothing in it can pass for a line of taskman's own.
+/// comment. Every line is indented, so nothing in it can pass for a line of taskman's own; the
+/// line and paragraph separators, which some readers break lines at, are line breaks here.
 pub fn block(s: &str, width: usize) -> String {
     let pad = " ".repeat(width);
     clean(s)
+        .replace(['\u{2028}', '\u{2029}'], "\n")
         .trim_start_matches('\n')
         .trim_end()
         .lines()
@@ -426,6 +428,11 @@ pub fn block(s: &str, width: usize) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn block_indents_what_follows_a_line_separator() {
+        assert_eq!(block("a\u{2028}b\u{2029}\u{2028}c", 2), "  a\n  b\n\n  c");
+    }
 
     #[test]
     fn strips_terminal_controls() {

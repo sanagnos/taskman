@@ -21,7 +21,7 @@ expression: screen
 "  ENG-61           ⠋ working │                                                                             │   ● dana-reyes · 50m: Rebased on main.            │"
 "  3 new comments · Rate-lim… │                                                                             │   → lead · 5m: Is the API stable?                 │"
 "  #137 ✗1 ✓2 ✎chg            │                                                                             │                                                   │"
-"                             │                                                                             │ ENG-61  ⠋ working  codex · can't message          │"
+"                             │                                                                             │ ENG-61  ⠋ working  codex · taskman send           │"
 "  ENG-70            ■ exited │                                                                             │   3 new PR comments                               │"
 "  2 new comments · Remove t… │                                                                             │   Rate-limit the export endpoint                  │"
 "  no PR yet                  │                                                                             │   eng-61-work                                     │"

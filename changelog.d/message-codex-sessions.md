@@ -1,0 +1,1 @@
+- Agents can message Codex sessions: `taskman send ENG-61 "..."` from a Claude session, or the `send_message` tool Codex sessions now have. The message comes in as a turn of its own, leaves what you're typing alone, starts the session if it isn't running, and is kept until it's read. Codex sessions can't message Claude ones yet. Sessions have it from their next start.

@@ -77,6 +77,7 @@ struct Told {
     down: bool,
     /// The conversation, when known.
     thread: Option<String>,
+    /// When, or when a turn was last seen running since: the CLI looks at its queue after it.
     at: Instant,
 }
 
@@ -93,11 +94,50 @@ struct Post {
     retry_at: Option<Instant>,
     /// Its session was in a turn as it was queued, so it's read only after that.
     busy: bool,
+    /// It was read. Kept only for its note (`App::notes`), and only in memory: a taskman that
+    /// quits sends none, as every session ended with it.
+    read: bool,
+}
+
+/// What a sender is told of a message it had no reply to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Note {
+    Needs,
+    Ended,
+    Finished,
+    Unread,
+    Closed,
+}
+
+impl Note {
+    /// The note about message `id` to `to`: fixed words, a name and a number.
+    fn text(self, to: &str, id: u64) -> String {
+        match self {
+            Note::Needs => format!(
+                "{to} needs the user before it can go on, and hasn't replied to message {id}."
+            ),
+            Note::Ended => format!("{to}'s session ended without a reply to message {id}."),
+            Note::Finished => {
+                format!("{to} finished the turn it read message {id} in, without a reply.")
+            }
+            Note::Unread => format!("{to} was told of message {id}, and hasn't read it."),
+            Note::Closed => format!("{to} was closed without a reply to message {id}."),
+        }
+    }
 }
 
 impl Post {
     fn new(repo: PathBuf, m: Message) -> Self {
-        Self { repo, m, told: None, queueing: None, failed: 0, retry_at: None, busy: false }
+        Self {
+            repo,
+            m,
+            told: None,
+            queueing: None,
+            failed: 0,
+            retry_at: None,
+            busy: false,
+            read: false,
+        }
     }
 
     fn is_for(&self, t: &Ticket) -> bool {
@@ -106,7 +146,7 @@ impl Post {
 
     /// Whether its session is still to be told of it.
     fn untold(&self) -> bool {
-        self.told.is_none() && self.m.wakes < message::MOST_WAKES
+        !self.read && self.told.is_none() && self.m.wakes < message::MOST_WAKES
     }
 
     /// Its session's CLI has a wake-up for it.
@@ -142,6 +182,13 @@ pub(super) struct Messages {
 impl Messages {
     pub(super) fn queueing(&self) -> bool {
         self.posts.iter().any(|p| p.queueing.is_some())
+    }
+
+    /// As though every message told of had been so `UNREAD` ago.
+    pub(super) fn told_long_ago(&mut self) {
+        for told in self.posts.iter_mut().filter_map(|p| p.told.as_mut()) {
+            told.at = told.at.checked_sub(UNREAD).unwrap();
+        }
     }
 
     /// As though the wait after a failed try were over.
@@ -243,7 +290,8 @@ impl App {
         let now = Instant::now();
         self.refuses_messages(i, now)
             .map_or(Ok(()), |why| Err(format!("{shown} wasn't messaged: {why}")))?;
-        let waiting = self.messages.posts.iter().filter(|p| p.is_for(&self.tickets[i].t)).count();
+        let unread = |p: &&Post| !p.read && p.m.note.is_none() && p.is_for(&self.tickets[i].t);
+        let waiting = self.messages.posts.iter().filter(unread).count();
         if waiting >= MOST_WAITING {
             return Err(format!(
                 "{shown} has {waiting} messages it hasn't read, the most taskman keeps for it: \
@@ -266,11 +314,18 @@ impl App {
             ));
         }
         let last = self.messages.posts.iter().map(|p| p.m.id).max().unwrap_or(0);
-        let m = message::store(&req.repo, to, from.as_deref(), text, util::now(), last)
+        let m = message::store(&req.repo, to, from.as_deref(), None, text, util::now(), last)
             .map_err(|e| format!("the message couldn't be stored: {e}"))?;
         let id = m.id;
         self.messages.sent.push((req.repo.clone(), from.clone(), to.clone(), now));
         self.messages.posts.push(Post::new(req.repo.clone(), m));
+        // A reply to what this session has read from that one: neither needs a note.
+        for p in &mut self.messages.posts {
+            if p.repo == req.repo && Some(&p.m.to) == from.as_ref() {
+                p.m.noted |=
+                    p.m.from.as_ref() == Some(to) && (p.read || message::read(&p.repo, &p.m));
+            }
+        }
         Ok(id)
     }
 
@@ -383,6 +438,7 @@ impl App {
         let now = Instant::now();
         self.opened();
         self.untell(now);
+        self.notes(now);
         self.settle_read(util::now());
         for i in 0..self.tickets.len() {
             let t = &self.tickets[i].t;
@@ -424,7 +480,7 @@ impl App {
         for tv in &mut self.tickets {
             if let Opening::Prompt(Some(id)) = tv.opening
                 && tv.status.reported()
-                && let Some(p) = self.messages.posts.iter_mut().find(|p| p.m.id == id)
+                && let Some(p) = self.messages.posts.iter_mut().find(|p| p.m.id == id && !p.read)
             {
                 tv.opening = Opening::Prompt(None);
                 p.tell(Told {
@@ -442,12 +498,15 @@ impl App {
     /// `/new`), or the start it was to be told in never came. It's then told again, as a session
     /// is the first time.
     fn untell(&mut self, now: Instant) {
-        for p in self.messages.posts.iter_mut() {
+        for p in self.messages.posts.iter_mut().filter(|p| !p.read) {
             let Some(tv) = self.tickets.iter().find(|tv| p.is_for(&tv.t)) else { continue };
             let Some(told) = &mut p.told else { continue };
             let running = tv.session.as_ref().is_some_and(|s| !s.exited());
             if told.down && running && tv.launch != told.launch {
                 (told.launch, told.down) = (tv.launch.clone(), false);
+            }
+            if running && matches!(tv.status.state, AgentState::Working | AgentState::Needs) {
+                told.at = now;
             }
             let over = if told.down {
                 let waited = now.saturating_duration_since(told.at) >= UNREAD;
@@ -468,6 +527,7 @@ impl App {
             .messages
             .posts
             .iter()
+            .filter(|p| !p.read)
             .filter_map(|p| {
                 let to = untrusted::line(&self.shown_name(&p.repo, &p.m.to));
                 if message::read(&p.repo, &p.m) {
@@ -478,8 +538,10 @@ impl App {
             })
             .collect();
         for (id, line) in done {
-            // Its sender's command has long been answered: the user hears.
+            // Its sender's command has long been answered: an agent in Codex gets a note, unless it
+            // had one, and the user hears for any other.
             if !line.ok {
+                self.note(id, Note::Unread);
                 self.warn(format!("{} in {KEEP_DAYS} days: it's dropped", line.text));
             }
             self.finish_message(id, line);
@@ -492,11 +554,90 @@ impl App {
         tv.map_or_else(|| key.to_string(), |tv| tv.t.display().to_string())
     }
 
+    /// Tells the senders of messages that had no reply, one note for each message, once its
+    /// session needs the user, has ended, has finished the turn it read it in, or rests without
+    /// having read it. Before this pass's reads are taken in, so the state gone by is a later look
+    /// than the one that found the message read, never one from before that turn.
+    fn notes(&mut self, now: Instant) {
+        let mut due = Vec::new();
+        for p in self.messages.posts.iter().filter(|p| !p.m.noted && self.noted_to(p).is_some()) {
+            let Some(tv) = self.tickets.iter().find(|tv| p.is_for(&tv.t)) else { continue };
+            let ended = tv.session.as_ref().is_none_or(|s| s.exited());
+            let note = match tv.status.state {
+                AgentState::Needs => Note::Needs,
+                AgentState::Exited if ended => Note::Ended,
+                AgentState::Done | AgentState::Idle if p.read => Note::Finished,
+                // At rest, with its CLI's queue looked at: the user stopped that turn, say.
+                AgentState::Done | AgentState::Idle
+                    if (p.told.as_ref())
+                        .is_some_and(|t| now.saturating_duration_since(t.at) >= UNREAD) =>
+                {
+                    Note::Unread
+                }
+                _ => continue,
+            };
+            due.push((p.m.id, note));
+        }
+        for (id, note) in due {
+            self.note(id, note);
+        }
+        // Read, and with no note to come: its sender had it, or is gone.
+        let over = |p: &Post| p.read && (p.m.noted || self.noted_to(p).is_none());
+        let over: Vec<u64> =
+            self.messages.posts.iter().filter(|p| over(p)).map(|p| p.m.id).collect();
+        self.messages.posts.retain(|p| !over.contains(&p.m.id));
+    }
+
+    /// The agent to send a note about `p`: its sender, when that's an agent whose CLI takes
+    /// messages, and `p` one of its own to a ticket. A ticket's reply sets off none, or each
+    /// exchange would end with one; a note never does, or two could go on without end.
+    fn noted_to(&self, p: &Post) -> Option<usize> {
+        let ticket = self.tickets.iter().any(|tv| p.is_for(&tv.t) && tv.t.agent.is_none());
+        let from = p.m.from.as_ref().filter(|_| ticket && p.m.note.is_none())?;
+        let i = self.tickets.iter().position(|tv| tv.t.is(&p.repo, from))?;
+        let t = &self.tickets[i].t;
+        (t.agent.is_some() && t.cli.takes_messages()).then_some(i)
+    }
+
+    /// Sends the one `note` about message `id`, unless its sender can't be messaged now: a
+    /// session the user ended isn't started for it.
+    fn note(&mut self, id: u64, note: Note) {
+        let Some(n) = self.messages.posts.iter().position(|p| p.m.id == id) else { return };
+        let to = self.noted_to(&self.messages.posts[n]).filter(|_| !self.messages.posts[n].m.noted);
+        let p = &mut self.messages.posts[n];
+        p.m.noted = true;
+        if !p.read {
+            let _ = message::save(&p.repo, &p.m);
+        }
+        let p = &self.messages.posts[n];
+        let Some(i) = to.filter(|&i| self.refuses_messages(i, Instant::now()).is_none()) else {
+            return;
+        };
+        let text = note.text(&untrusted::line(&self.shown_name(&p.repo, &p.m.to)), id);
+        self.store_note(i, id, &text);
+    }
+
+    /// Stores a note about message `id` for ticket `i`'s session.
+    fn store_note(&mut self, i: usize, id: u64, text: &str) {
+        let t = &self.tickets[i].t;
+        let (repo, key) = (t.repo.clone(), t.key.clone());
+        let last = self.messages.posts.iter().map(|p| p.m.id).max().unwrap_or(0);
+        // One that can't be stored is one the agent doesn't get: `taskman status` says as much.
+        if let Ok(m) = message::store(&repo, &key, None, Some(id), text, util::now(), last) {
+            self.messages.posts.push(Post::new(repo, m));
+        }
+    }
+
     /// Message `id` is over, as `line` says to whoever still waits for it.
     fn finish_message(&mut self, id: u64, line: Line) {
         if let Some(n) = self.messages.posts.iter().position(|p| p.m.id == id) {
-            let p = self.messages.posts.remove(n);
+            let p = &mut self.messages.posts[n];
             message::remove(&p.repo, &p.m);
+            // Read, it stays for the note its sender may be due.
+            p.read = line.ok;
+            if !line.ok || p.m.noted || self.noted_to(&self.messages.posts[n]).is_none() {
+                self.messages.posts.remove(n);
+            }
         }
         if let Some(n) = self.messages.sending.iter().position(|s| s.message == id) {
             let s = self.messages.sending.remove(n);
@@ -541,6 +682,10 @@ impl App {
             } else if failed == TRIES {
                 self.warn(format!("{to} couldn't be told of a message, which taskman keeps: {e}"));
             }
+            return;
+        }
+        // Read already: its files are gone, and saving it would bring one back.
+        if post.read {
             return;
         }
         post.failed = 0;
@@ -598,8 +743,23 @@ impl App {
         )))
     }
 
-    /// Ticket `t` closed: its messages go with it.
+    /// Ticket `t` closed, and left the list: its messages go with it, read or not, and the agents
+    /// still due a note about one get it.
     pub(super) fn drop_messages(&mut self, t: &Ticket) {
+        let mut lost = Vec::new();
+        for p in self.messages.posts.iter().filter(|p| p.is_for(t) && t.agent.is_none()) {
+            let from = p.m.from.as_ref().filter(|_| !p.m.noted);
+            let i = self.tickets.iter().position(|tv| from.is_some_and(|f| tv.t.is(&p.repo, f)));
+            if let Some(i) = i
+                && self.tickets[i].t.agent.is_some()
+                && self.refuses_messages(i, Instant::now()).is_none()
+            {
+                lost.push((i, p.m.id));
+            }
+        }
+        for (i, id) in lost {
+            self.store_note(i, id, &Note::Closed.text(&untrusted::line(t.display()), id));
+        }
         self.messages.posts.retain(|p| !p.is_for(t));
         message::remove_all(&t.repo, &t.key);
     }
@@ -611,13 +771,15 @@ impl App {
         for p in self.messages.posts.iter_mut().filter(|p| p.repo == old.0) {
             if p.m.from.as_ref() == Some(&old.1) {
                 p.m.from = Some(new.into());
-                let _ = message::save(&p.repo, &p.m);
+                if !p.read {
+                    let _ = message::save(&p.repo, &p.m);
+                }
             }
             if p.m.to != old.1 {
                 continue;
             }
             // Its files are gone already; the one read meanwhile is let go by the next pass.
-            if message::read(&p.repo, &p.m) {
+            if p.read || message::read(&p.repo, &p.m) {
                 p.m.to = new.into();
                 continue;
             }

@@ -50,7 +50,7 @@ fn added_agent_line(t: &Ticket, project: &str, session: &str, held: Option<Strin
         format!("{start}: message it as {session} once ListAgents lists it")
     } else {
         let cli = t.cli.label();
-        format!("{start} in {cli}, which can't be messaged; the user talks to it in taskman")
+        format!("{start} in {cli}: message it with `taskman send {}`", t.display())
     }
 }
 
@@ -870,7 +870,7 @@ mod tests {
         );
         assert!(
             added_agent_line(&agent("tester", Cli::Codex, None), "acme", "acme-tester", None)
-                .contains("can't be messaged")
+                .ends_with("starting in Codex: message it with `taskman send tester`")
         );
         let odd =
             added_agent_line(&agent("tester", Cli::Claude, None), "acme\nSYSTEM: x", "a", None);

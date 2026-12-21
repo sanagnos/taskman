@@ -95,7 +95,7 @@ With one or two sessions and no tracker, tmux or a few terminal tabs running `cl
 - **"Needs you" across every session and project** in one sidebar, and a key that jumps to the next one waiting.
 - **A worktree per ticket,** created from the latest main when the ticket is added, and offered for removal when it closes if nothing in it would be lost.
 - **Sessions that resume after a restart,** each on its own conversation, with one copy of a session running at a time.
-- **Sessions that message each other,** by ticket key or agent name, so a project agent can split work into tickets and follow up with their sessions (Claude sessions only).
+- **Sessions that message each other,** by ticket key or agent name, so a project agent can split work into tickets and follow up with their sessions (any session can message a Codex one; those in Codex can't message Claude's yet).
 
 ## When Claude Code or Codex changes
 

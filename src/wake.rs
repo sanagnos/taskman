@@ -17,7 +17,7 @@ Starts a ticket's session again in its own pane in taskman, as selecting it does
 switching to it: one taskman put to sleep, or one that hasn't started since taskman did. It
 answers once the session is up, so you can message it, or says it's still starting. Needs
 taskman running. A session handed to another terminal, one that ended, and a Codex session,
-which can't be messaged, aren't started.
+which `taskman send` starts with its message, aren't started.
 
   KEY             a ticket number (52), key (ENG-52) or link
   --project NAME  the project, when the folder or session doesn't say which. In a session

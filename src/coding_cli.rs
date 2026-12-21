@@ -318,7 +318,11 @@ impl Cli {
                 );
                 vec![hook::settings_json(exe, &hook::Guarded::current(), session, &line)]
             }
-            Cli::Codex => hook::codex_config(exe, session),
+            Cli::Codex => {
+                let mut config = hook::codex_config(exe, session);
+                config.extend(crate::mcp::codex_config(exe, session));
+                config
+            }
         }
     }
 
@@ -823,10 +827,12 @@ mod tests {
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         assert!(deny.iter().any(|r| *r == format!("Edit(/{state}/**)")), "{deny:?}");
         let codex = Cli::Codex.hooks(exe, &session(Cli::Codex));
-        assert_eq!(codex, hook::codex_config(exe, &session(Cli::Codex)));
+        let (server, hooks) = codex.split_last().unwrap();
+        assert_eq!(hooks, hook::codex_config(exe, &session(Cli::Codex)));
+        assert_eq!(Some(server), crate::mcp::codex_config(exe, &session(Cli::Codex)).as_ref());
         assert_eq!(Cli::Codex.limits_folder(), Some(Cli::Codex.home().join("sessions")));
         assert_eq!(Cli::Claude.limits_folder(), None);
-        assert!(codex.iter().all(|h| h.starts_with("hooks.")), "{codex:?}");
+        assert!(hooks.iter().all(|h| h.starts_with("hooks.")), "{codex:?}");
     }
 
     #[test]

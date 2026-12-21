@@ -72,10 +72,11 @@ Ideas discussed but not built yet, with the reasoning behind them, and what hasn
 Codex sessions are built (see design.md). Not built yet:
 
 - **A CLI default per project,** so a project worked in Codex doesn't need the choice on every ticket. The Add form defaults to Claude today.
-- **Codex agents messaging Codex tickets** with `codex queue --thread <id> --message …`, the id coming from the SessionStart hook. Tested: it delivers a turn to a running session, including one started with `-c`; names (`/rename`) only resolve after a session's first turn, so use the id. From inside a Codex session the sandbox blocks it until approved or allowed by a rule. There's no session list and no idle notification. Worth building only if whole projects run on Codex.
-- **Claude agents reaching Codex tickets** the same way, through Bash. Left out to keep one rule.
+- **Codex sessions messaging Claude sessions.** `taskman send` reaches Codex sessions only. For a Claude one the same stored message would do, with the fixed wake-up line typed into the pane when it's safe to, and the text read with a `taskman read`. A `taskman events --follow` under Claude's Monitor tool might deliver it with no typing at all: untried.
+- **Messages in the turns list** (`ctrl+a d`), as Claude's own are.
+- **Other ways to deliver to Codex,** untried: an app server for each session (`turn/start`), and the thread tools newer versions have built in.
 
-Things learnt about Codex 0.161 in a taskman pane: it renders, resizes and scrolls back fine (it drew inline then; 0.162 runs on the alternate screen, with mouse reporting, and keeps its history itself; see "Selecting a full-screen session's history"); its window title is "<thread name> | <folder>"; text followed at once by Enter counts as a paste and the Enter becomes a newline, which matters only if taskman ever types into a Codex pane.
+Things learnt about Codex 0.161 in a taskman pane: it renders, resizes and scrolls back fine (it drew inline then; 0.162 runs on the alternate screen, with mouse reporting, and keeps its history itself; see "Selecting a full-screen session's history"); its window title is "<thread name> | <folder>"; text followed at once by Enter counts as a paste and the Enter becomes a newline, which matters only if taskman ever types into a Codex pane (messages aren't typed).
 
 ## Worktrees: what's next
 
@@ -114,7 +115,7 @@ From the pre-open-source review; the install and integrity fixes, attestations, 
 ## Sandboxed sessions: what's next
 
 - **Sandboxed agents:** an agent with a clone of its own, on a branch of its own named from it (`agent/<name>`), its commits brought back as a ticket's are. Until then an agent is added normal, and one an older state left sandboxed says how to restart it normally.
-- **Messages to a sandboxed session:** a sandboxed CLI's session registry and socket are its cage's own (its config folder and its own `/tmp`), so no other session lists it or reaches it, and it lists none. Its CLI isn't given ListAgents (SendMessage stays, for its own subagents, and reaches no session outside), and its brief says it can't message other sessions. Sandboxed sessions are to be added as targets of the one message path planned for messaging Codex sessions, typed into the pane by the TUI, which reaches them without opening their cage.
+- **Messages to a sandboxed session:** a sandboxed CLI's session registry and socket are its cage's own (its config folder and its own `/tmp`), so no other session lists it or reaches it, and it lists none. Its CLI isn't given ListAgents (SendMessage stays, for its own subagents, and reaches no session outside), and its brief says it can't message other sessions. `taskman send` refuses them too: its messages could reach one without opening its cage, given a read-only folder of its own messages in there.
 - **Not verified by hand:** `ctrl+a S` both ways was checked in unit tests with real git and taskman's jail, not yet with a real Claude Code session in the TUI.
 
 ## Known gaps

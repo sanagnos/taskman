@@ -28,4 +28,4 @@ long_sidebar         bytes        188503
 long_sidebar         allocations  155221
 tiles                frames       24
 tiles                bytes        58837
-tiles                allocations  25092
+tiles                allocations  25096
