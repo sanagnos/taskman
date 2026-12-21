@@ -71,8 +71,16 @@ pub fn choose(
     if let (Some(login), Some(own)) = (&login, &own)
         && let Some(f) = login.unread()
     {
-        // Not one to save an address for, nor to call logged in. Why comes first: a good login
-        // may only be out of reach, as its keychain is over ssh, and a logout would give it up.
+        // Not one to save an address for, nor to call logged in. Tokens of another service's, or
+        // that aren't tokens, are read well enough: only a logout helps.
+        if let Some(why) = f.message.strip_suffix(auth::AGAIN) {
+            return Err(Failure::new(
+                f.code,
+                format!("this PC has a login to {own}, but {why}{}", auth::AGAIN),
+            ));
+        }
+        // Why comes first: a good login may only be out of reach, as its keychain is over ssh, and
+        // a logout would give it up.
         let why = match auth::without_advice(&f.message) {
             _ if f == auth::not_logged_in() => format!("there are none in {}", login.place()),
             why => why.trim_end_matches("; otherwise run `taskman remote login`").to_string(),
@@ -355,6 +363,28 @@ mod tests {
             std::fs::write(dir.join("login.json"), note.to_string()).unwrap();
             assert_eq!(address(chosen(&dir, None, false, &["\n"]).0), offered);
         }
+        // Tokens from another service, from one they don't name, or that aren't tokens: the note
+        // doesn't vouch for them, whichever way the address is given.
+        let kept = std::fs::read_to_string(dir.join("remote")).unwrap();
+        let mut tokens: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        tokens["service"] = OTHER.into();
+        let others = tokens.to_string();
+        tokens.as_object_mut().unwrap().remove("service");
+        for (text, says) in [
+            (others, " is to https://other.example.com: run "),
+            (tokens.to_string(), " doesn't say which service it's to: run "),
+            ("{}".to_string(), " isn't one taskman can read: run "),
+        ] {
+            std::fs::write(dir.join("remote"), text).unwrap();
+            for (url, typed) in [(None, &["\n"][..]), (Some(ONE), &[]), (Some(OTHER), &[])] {
+                let (c, asked) = chosen(&dir, url, false, typed);
+                let m = c.unwrap_err().message;
+                assert!(m.starts_with(&format!("this PC has a login to {ONE}, but ")), "{m}");
+                assert!(m.contains(says) && m.ends_with(auth::AGAIN), "{m}");
+                assert!(asked.is_empty(), "{asked:?}");
+            }
+        }
+        assert_eq!(store::load_config().unwrap().remote_url, None);
         // A save stopped before the tokens left only its note: that's no login to go on with.
         std::fs::remove_file(dir.join("remote")).unwrap();
         for (url, typed) in [(None, &["\n"][..]), (Some(ONE), &[])] {
