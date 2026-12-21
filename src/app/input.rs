@@ -268,6 +268,9 @@ impl App {
                 if ask.view.key(key.code)
                     || !matches!(key.code, KeyCode::Enter | KeyCode::Esc)
                     || ask.shown.elapsed() < ASK_ARMS
+                    // A project's folder is what's approved, so not before all of it has shown.
+                    || (key.code == KeyCode::Enter
+                        && ask.project.as_ref().is_some_and(|p| !p.seen))
                 {
                     return;
                 }

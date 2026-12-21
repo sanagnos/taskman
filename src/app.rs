@@ -64,6 +64,7 @@ mod offer;
 mod poll;
 #[cfg(target_os = "linux")]
 mod preflight;
+mod project_ask;
 mod projects;
 mod queue;
 mod reorder;
@@ -85,6 +86,9 @@ pub mod welcome;
 pub use forms::{Field, Form, FormKind, List};
 pub use launch::{Gone, NESTED_ENV, launch_id};
 pub use poll::{AgentState, Status};
+pub(crate) use project_ask::GIT_LIMIT as LOOK_LIMIT;
+pub use project_ask::{ProjectAsk, check_project, check_project_name, check_role};
+pub(crate) use projects::{expand_tilde, look_within};
 pub use reorder::Piece;
 pub use settings::{Settings, SettingsItem};
 pub use sync::Remote;
@@ -235,11 +239,24 @@ pub struct LinkList {
     pub top: usize,
 }
 
-/// An agent `taskman add` asked for, or a ticket a session's `taskman add --new` asked to create.
-/// A session can run `taskman add` without a prompt, and text it read (an issue, a PR comment) can
-/// tell it to, so an agent, which starts at once with its role in its system prompt, waits for the
-/// user; so does a new ticket, whose title and description go to the tracker under the user's
-/// account and can carry anything the session can read. See `take_inbox`.
+/// A request waiting for its dialog (`App::asking`).
+struct Asking {
+    /// Its inbox id.
+    id: String,
+    req: add::Request,
+    /// `AgentAsk::closed`.
+    closed: bool,
+    /// For a project, its folder as looked at when the request came: the dialog opens by it, and
+    /// an approval looks again.
+    folder: Option<projects::Looked>,
+}
+
+/// An agent `taskman add` asked for, a ticket a session's `taskman add --new` asked to create, or a
+/// project `taskman project add` asked for. A session can run these without a prompt, and text it
+/// read (an issue, a PR comment) can tell it to, so an agent, which starts at once with its role in
+/// its system prompt, waits for the user; so does a project, in whose folder sessions then work,
+/// and a new ticket, whose title and description go to the tracker under the user's account and
+/// can carry anything the session can read. See `take_inbox`.
 pub struct AgentAsk {
     /// The request's inbox id: a ticket to create is answered once the user has.
     pub id: String,
@@ -252,6 +269,8 @@ pub struct AgentAsk {
     /// Whether the request was queued while taskman was closed: decided as it was taken, since by
     /// the time the user answers, the command has usually stopped waiting either way.
     pub closed: bool,
+    /// The project to add, as the dialog shows it, which is what an approval adds.
+    pub project: Option<ProjectAsk>,
     /// How far the body (a role, or a new ticket's title and description) is scrolled, when the
     /// dialog doesn't fit it.
     pub view: Scroll,
@@ -497,9 +516,11 @@ pub struct App {
     /// While the close dialog waits for its worktree check (`confirm_close`): the check's id and
     /// the ticket it's for. Its answer counts only while both still match.
     pub close_checking: Option<(u64, Id)>,
-    /// Agents and new tickets `taskman add` asked for, by inbox id, oldest first, each waiting for
-    /// its dialog, with whether it was queued while taskman was closed (`AgentAsk::closed`).
-    asking: std::collections::VecDeque<(String, add::Request, bool)>,
+    /// Agents and new tickets `taskman add` asked for, and projects, oldest first, each waiting
+    /// for its dialog.
+    asking: std::collections::VecDeque<Asking>,
+    /// Looks at the folders `taskman project add` requests name (`project_ask`).
+    looks: project_ask::Looks,
     /// `taskman close` requests whose PRs were looked up, by inbox id, waiting until nothing
     /// refers to a ticket by its place in the list (`close_next`).
     closing: std::collections::VecDeque<(String, add::Request)>,
@@ -724,6 +745,7 @@ impl App {
             close_unchecked: None,
             close_checking: None,
             asking: Default::default(),
+            looks: Default::default(),
             closing: Default::default(),
             waking: Vec::new(),
             removing: Vec::new(),
@@ -1106,6 +1128,7 @@ impl App {
     /// still being reaped, so none runs on unattended.
     pub fn stop_sessions(&mut self) {
         self.end_wakes();
+        self.end_asks();
         let sessions = self.tickets.iter_mut().filter_map(|tv| tv.session.take()).collect();
         let reapers = self
             .tickets

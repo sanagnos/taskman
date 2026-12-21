@@ -181,6 +181,23 @@ pub fn wrap_words(s: &str, room: usize) -> Vec<String> {
     lines
 }
 
+/// `s` broken at the edge into rows of at most `room` columns, wherever its words end and with
+/// every space kept, as `wrap_words` doesn't: for a path, which is told from another by them.
+pub fn wrap_exact(s: &str, room: usize) -> Vec<String> {
+    let (mut rows, mut row, mut used) = (Vec::new(), String::new(), 0);
+    for g in s.graphemes(true) {
+        let w = grapheme_width(g);
+        if used + w > room.max(1) && !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push_str(g);
+        used += w;
+    }
+    rows.push(row);
+    rows
+}
+
 /// The columns `s` takes on screen, measured as ratatui draws it: grapheme by grapheme, so an
 /// emoji with U+FE0F (⚠️) counts two, a combining mark nothing, and a grapheme with a control
 /// character in it nothing, as ratatui leaves those out. Cut and pad with this, never
@@ -461,6 +478,13 @@ mod tests {
         assert_eq!(wrap_words("日本語", 5), ["日本", "語"]);
     }
 
+    #[test]
+    fn breaks_a_path_at_the_edge() {
+        assert_eq!(wrap_exact("/src/My  Projects", 9), ["/src/My  ", "Projects"]);
+        assert_eq!(wrap_exact("/日本語", 5), ["/日本", "語"]);
+        assert_eq!(wrap_exact("", 5), [""]);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(200))]
 
@@ -479,6 +503,16 @@ mod tests {
             let joined: String = lines.concat().split_whitespace().collect();
             let words: String = s.split_whitespace().collect();
             prop_assert_eq!(joined, words);
+        }
+
+        /// Every row fits, and together they are the text, each space of it.
+        #[test]
+        fn exact_rows_fit_and_are_the_text(s in tricky(), room in 2usize..30) {
+            let rows = wrap_exact(&s, room);
+            for r in &rows {
+                prop_assert!(width(r) <= room || r.graphemes(true).count() == 1, "{r:?}");
+            }
+            prop_assert_eq!(rows.concat(), s);
         }
     }
 
