@@ -1,0 +1,1 @@
+- `taskman add --asked-by-agent` says that an agent asks for a new ticket or agent though the command runs in a plain shell, so taskman shows it to you before creating it, as it does for a session's. It's for programs that run taskman on an agent's behalf.

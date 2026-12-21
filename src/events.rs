@@ -676,7 +676,7 @@ impl Tail {
 // ---- the command --------------------------------------------------------------------------------
 
 pub fn run(args: &[String]) -> i32 {
-    cli::run("events", USAGE, args, events)
+    cli::done_or_failed("events", USAGE, args, |args| events(args).map(|()| true))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -716,7 +716,7 @@ fn project(a: &Args, saved: &Saved, own: Option<usize>) -> Result<usize, String>
     Ok(p)
 }
 
-fn events(args: &[String]) -> Result<i32, String> {
+fn events(args: &[String]) -> Result<(), String> {
     let a = parse_args(args)?;
     // Before the load: a save in between then reads as a change, and its tickets are taken.
     let stamp = saved_at();
@@ -735,7 +735,7 @@ fn events(args: &[String]) -> Result<i32, String> {
         let parent = parent();
         let gone = || reader_gone(libc::STDOUT_FILENO) || self::parent() != parent;
         follow(&path, &mut |k| shown.takes(k), &mut out, add::tui_running, gone);
-        return Ok(0);
+        return Ok(());
     }
     let lines = recent(&path, &mut |k| shown.takes(k), RECENT);
     if lines.is_empty() && !a.json {
@@ -743,13 +743,13 @@ fn events(args: &[String]) -> Result<i32, String> {
     }
     for l in &lines {
         if out.recent(l).is_err() {
-            return Ok(0);
+            return Ok(());
         }
     }
     if !add::tui_running() {
         let _ = out.notice(Notice::NotRunning);
     }
-    Ok(0)
+    Ok(())
 }
 
 /// The tickets whose events the command prints: the project's as taskman has them, but the
@@ -928,7 +928,7 @@ fn parent() -> libc::pid_t {
 /// Linux's poll says so on the write end (POLLERR); macOS's doesn't, and kqueue's write filter
 /// does, setting EV_EOF "when the reader disconnects" (kqueue(2)).
 #[cfg(not(target_vendor = "apple"))]
-fn reader_gone(fd: std::os::fd::RawFd) -> bool {
+pub(crate) fn reader_gone(fd: std::os::fd::RawFd) -> bool {
     let mut fd = libc::pollfd { fd, events: 0, revents: 0 };
     // SAFETY: polls one descriptor in a struct this function owns, without waiting.
     let n = unsafe { libc::poll(&raw mut fd, 1, 0) };
@@ -936,7 +936,7 @@ fn reader_gone(fd: std::os::fd::RawFd) -> bool {
 }
 
 #[cfg(target_vendor = "apple")]
-fn reader_gone(fd: std::os::fd::RawFd) -> bool {
+pub(crate) fn reader_gone(fd: std::os::fd::RawFd) -> bool {
     let Ok(ident) = libc::uintptr_t::try_from(fd) else { return false };
     let change = libc::kevent {
         ident,

@@ -12,6 +12,7 @@
 
 use crate::cli::{Arg, Lexer, out};
 use crate::keychain::{self, Keychain};
+use crate::remote::{Found, PurgeItem};
 use crate::status::real;
 use crate::store::{self, Config, Saved};
 use crate::update::{self, Installs};
@@ -175,9 +176,19 @@ struct Plan {
     paths: Vec<(PathBuf, &'static str)>,
     /// Keychain items, by name.
     items: Vec<String>,
+    /// `taskman remote`'s keychain item, when its folder doesn't say whether the login keeps its
+    /// tokens there: deleted if it's there, looked for only once a purge is decided. With whether
+    /// the folder couldn't be read (`PurgeItem::LookFor`).
+    look_for: Option<(String, bool)>,
     /// The token folder beside a `TASKMAN_CONFIG` file, which may hold other files: removed once
     /// its token files are, if nothing else is left in it.
     tokens_dir: Option<PathBuf>,
+    /// `taskman remote`'s folder beside a `TASKMAN_CONFIG` file, likewise.
+    remote_dir: Option<PathBuf>,
+    /// The user's own files there by names `taskman remote` uses, when nothing shows it has been
+    /// there (`remote::anothers_files`): then nothing in the folder is touched, and `look_for`'s
+    /// item is mentioned only if it's found.
+    theirs: Vec<PathBuf>,
     /// The running program, removed last.
     program: Option<PathBuf>,
     /// Why the program stays, when it does.
@@ -193,7 +204,12 @@ struct Plan {
 impl Plan {
     /// Whether there's data of the user's: what `--purge` removes.
     fn has_data(&self) -> bool {
-        !self.paths.is_empty() || !self.items.is_empty()
+        !self.paths.is_empty() || !self.items.is_empty() || self.may_be_in_keychain().is_some()
+    }
+
+    /// `look_for`'s item, when something shows that `taskman remote` was used.
+    fn may_be_in_keychain(&self) -> Option<&(String, bool)> {
+        self.look_for.as_ref().filter(|_| self.theirs.is_empty())
     }
 }
 
@@ -291,6 +307,22 @@ fn data(plan: &mut Plan) -> Result<(), String> {
         }
         plan.paths.push((state, "your projects, tickets and session state"));
     }
+    // `taskman remote`'s folder, beside config.json. In the config folder, it goes with it; beside
+    // a file of the user's (`TASKMAN_CONFIG`), only its own files go, then the folder if that
+    // leaves it empty, as for the tokens; through a link, nothing, nor where files by its names
+    // are the user's. Its keychain item, this profile's only, goes when its note names it, and is
+    // looked for when the folder can't say (`remove`).
+    let (remote, remote_item) = crate::remote::data().map_err(|f| f.message)?;
+    let linked = std::fs::symlink_metadata(&remote).is_ok_and(|m| m.file_type().is_symlink());
+    if store::own_config_dir().is_none() && !linked && own(&remote)? {
+        plan.theirs = crate::remote::anothers_files(&remote);
+        if plan.theirs.is_empty() {
+            for file in crate::remote::own_files(&remote) {
+                plan.paths.push((file, "your login to a hosting service (`taskman remote`)"));
+            }
+            plan.remote_dir = Some(remote);
+        }
+    }
     plan.paths = outermost(std::mem::take(&mut plan.paths));
     for a in &config.accounts {
         if let Some(name) = keychain::name_of(&a.token)
@@ -298,6 +330,11 @@ fn data(plan: &mut Plan) -> Result<(), String> {
         {
             plan.items.push(name.to_string());
         }
+    }
+    match remote_item {
+        Some(PurgeItem::Delete(name)) if !plan.items.contains(&name) => plan.items.push(name),
+        Some(PurgeItem::LookFor { name, unsure }) => plan.look_for = Some((name, unsure)),
+        _ => {}
     }
     Ok(())
 }
@@ -431,6 +468,13 @@ fn print(plan: &Plan, keychain: &Keychain, purge: bool, service: Option<&service
                 plan.items.iter().map(|i| format!("{} {i}", keychain::SERVICE)).collect();
             out!("  - the tokens saved in your {}: {}", keychain.label(), items.join(", "));
         }
+        if let Some((name, _)) = plan.may_be_in_keychain() {
+            out!(
+                "  - your login to a hosting service, if your {} has it: {} {name}",
+                keychain.label(),
+                keychain::SERVICE
+            );
+        }
         out!("");
     }
     out!("It leaves what's yours:");
@@ -455,6 +499,9 @@ fn print(plan: &Plan, keychain: &Keychain, purge: bool, service: Option<&service
     }
     if let Some(e) = &plan.unread {
         out!("  - the worktrees taskman made, which it can't list: {e}");
+    }
+    for file in &plan.theirs {
+        out!("  - a file of yours by a name `taskman remote` uses: {}", tilde(file));
     }
     let dir = plan.program.as_ref().and_then(|exe| exe.parent());
     let fish = std::env::var("SHELL").is_ok_and(|s| s.ends_with("/fish"));
@@ -522,6 +569,59 @@ fn confirm(question: &str) -> Result<bool, String> {
     Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
+/// Looks for `taskman remote`'s keychain item `name`, which its folder didn't vouch for, and
+/// deletes it if it's there, saying so. Run only for a purge, so a plain uninstall never asks the
+/// keychain. Whether it may still be there (`may_remain`).
+fn remote_item(
+    keychain: &Keychain,
+    name: &str,
+    unsure: bool,
+    failed: &mut impl FnMut(String),
+) -> bool {
+    let item = format!("{} {name}", keychain::SERVICE);
+    let found = crate::remote::look_for(keychain, name);
+    if let Some(line) = may_remain(keychain, &found, unsure, name) {
+        eprintln!("taskman uninstall: {line}");
+        return true;
+    }
+    match found {
+        Found::No | Found::NoProgram => {}
+        Found::Unreachable => failed(format!(
+            "your {} couldn't be reached: if {item} is there, delete it with {}",
+            keychain.label(),
+            keychain.delete_command(name)
+        )),
+        Found::Yes => match keychain.delete(name) {
+            Ok(()) => out!("Deleted {item} from your {}", keychain.label()),
+            Err(e) => failed(format!("{e}; delete it with {}", keychain.delete_command(name))),
+        },
+    }
+    false
+}
+
+/// What to say when item `name` wasn't `found` where the folder couldn't be read (`unsure`), so
+/// it may still be there: secret-tool finds none for a dismissed unlock prompt too, and with no
+/// keychain program installed, nothing could be looked for.
+fn may_remain(keychain: &Keychain, found: &Found, unsure: bool, name: &str) -> Option<String> {
+    let item = format!("{} {name}", keychain::SERVICE);
+    match found {
+        _ if !unsure => None,
+        Found::No if !keychain.none_is_sure() => Some(format!(
+            "your {} showed no {item}; if you dismissed its unlock prompt, it's still there: \
+             delete it with {}",
+            keychain.label(),
+            keychain.delete_command(name)
+        )),
+        Found::NoProgram => Some(format!(
+            "{} isn't installed, so taskman couldn't look in your {} for {item}; if a login kept \
+             it there, it's still there",
+            keychain.tool(),
+            keychain.label()
+        )),
+        _ => None,
+    }
+}
+
 /// Removes the program `plan` found, and with `purge` the data and tokens, the program last,
 /// saying what it did. Carries on past a failure, and says what's left and how to remove it. True
 /// when everything went.
@@ -541,6 +641,12 @@ fn remove(plan: &Plan, keychain: &Keychain, purge: bool) -> bool {
             Err(e) => failed(format!("{e}; delete it with {}", keychain.delete_command(name))),
         }
     }
+    let mut left = false;
+    if let Some((name, unsure)) = &data.look_for
+        && (data.theirs.is_empty() || crate::remote::has_item(keychain, name))
+    {
+        left = remote_item(keychain, name, *unsure, &mut failed);
+    }
     for (path, _) in &data.paths {
         // A link isn't a folder here, so a link is removed, never followed; and remove_dir_all
         // removes the links inside a folder rather than what they lead to.
@@ -553,10 +659,10 @@ fn remove(plan: &Plan, keychain: &Keychain, purge: bool) -> bool {
         }
     }
     // Only when nothing else is in it.
-    if let Some(dir) = &data.tokens_dir
-        && std::fs::remove_dir(dir).is_ok()
-    {
-        out!("Removed {}", tilde(dir));
+    for dir in [&data.tokens_dir, &data.remote_dir].into_iter().flatten() {
+        if std::fs::remove_dir(dir).is_ok() {
+            out!("Removed {}", tilde(dir));
+        }
     }
     // Linux and macOS both let a running program's file go: the process keeps what it runs until
     // it ends, and the name is free at once.
@@ -571,6 +677,13 @@ fn remove(plan: &Plan, keychain: &Keychain, purge: bool) -> bool {
         eprintln!(
             "taskman uninstall: the rest is removed. For what's left, see Uninstall in the guide: {guide}"
         );
+    } else if left && plan.program.is_none() {
+        out!(
+            "Removed your data and tokens, but for the login your keyring may still have, as \
+             above; the program stays, as above."
+        );
+    } else if left {
+        out!("taskman is uninstalled, but for the login your keyring may still have, as above.");
     } else if plan.program.is_none() {
         out!("Removed your data and tokens; the program stays, as above.");
     } else if !purge && plan.has_data() {
@@ -586,6 +699,25 @@ fn remove(plan: &Plan, keychain: &Keychain, purge: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_that_may_remain_is_said_only_where_it_may() {
+        let keychain = Keychain::os();
+        let say = |found: Found, unsure: bool| may_remain(&keychain, &found, unsure, "remote-a1");
+        // Where the folder vouched, none found is none there.
+        for found in [Found::No, Found::NoProgram, Found::Yes, Found::Unreachable] {
+            assert_eq!(say(found, false), None);
+        }
+        // With no keychain program, nothing could be looked for, and nothing could ask to unlock.
+        let line = say(Found::NoProgram, true).unwrap();
+        assert!(line.contains("couldn't look in your"), "{line}");
+        assert!(!line.contains("unlock") && !line.contains("delete it with"), "{line}");
+        let line = say(Found::No, true);
+        assert_eq!(line.is_some(), !keychain.none_is_sure());
+        if let Some(line) = line {
+            assert!(line.contains("if you dismissed its unlock prompt"), "{line}");
+        }
+    }
 
     /// The program's path comes with its links resolved; the folder on PATH is as typed, through
     /// $HOME, which may itself be reached through a link (/home → /var/home).

@@ -48,6 +48,7 @@ mod proc;
 mod process;
 mod proctree;
 mod project;
+mod remote;
 #[cfg(test)]
 mod replay;
 mod resume;
@@ -433,6 +434,7 @@ fn taskman() -> anyhow::Result<()> {
         // Not the supervisor: it stops on a signal only once taskman has quit.
         Some("service") if args.get(2).is_none_or(|a| a != "run") => Some(service::run),
         Some("attach") => Some(service::attach),
+        Some("remote") => Some(remote::run),
         _ => None,
     };
     if let Some(run) = command {
@@ -578,6 +580,10 @@ fn taskman() -> anyhow::Result<()> {
                 "                            from boot: install, uninstall or status (--help for more)"
             );
             cli::out!("       taskman attach       attach to it, starting it if it's stopped");
+            cli::out!(
+                "       taskman remote CMD   your box on a hosting service set as remote_url: status,"
+            );
+            cli::out!("                            login, logout (--help for more)");
             cli::out!("       taskman --version    print the version");
             cli::out!(
                 "       taskman --licenses   print the licenses of the third-party code in the binary"

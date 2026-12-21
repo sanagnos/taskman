@@ -277,6 +277,7 @@ fn purge_removes_taskmans_own_data_and_nothing_else() {
     }
     t.assert_theirs_kept();
     let calls = std::fs::read_to_string(t.bin.join("calls")).unwrap();
+    // Only the item named: no `taskman remote` folder, no login to look for.
     assert_eq!(calls.lines().count(), 1, "{calls}");
     assert!(calls.contains("jira-1") && !calls.contains("ATATT"), "{calls}");
 
@@ -328,6 +329,232 @@ fn purge_removes_only_its_files_beside_a_config_file() {
     assert_eq!(std::fs::read_to_string(dir.join("other.json")).unwrap(), "kept");
     assert!(bin.join("items/taskman-jira-1").exists());
     assert!(dir.join("build/debug/taskman").exists());
+}
+
+/// The keychain item of `taskman remote`'s login for a config folder other than the default:
+/// spelled out here, so a change to how taskman names it, which would lose every login, fails.
+fn remote_item(config_dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let config_dir = std::fs::canonicalize(config_dir).unwrap();
+    let hash = Sha256::digest(config_dir.as_os_str().as_encoded_bytes());
+    let hex: String = hash.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("remote-{hex}")
+}
+
+/// `taskman remote`'s files beside config.json, and its login's keychain item, go with --purge;
+/// beside a config file of the user's, only its own files, then the folder if that empties it.
+/// Each config folder's login has an item of its own, and a purge touches only its own: when the
+/// note names it, or, when the folder can't say (a link, no note), if it's there.
+#[test]
+fn purge_removes_the_remote_login() {
+    for kept in ["keychain", "file"] {
+        let dir = scratch_dir(&format!("uninstall-remote-{kept}"));
+        let item = remote_item(&dir);
+        let bin = keychain(&dir, &[&item]);
+        config(&dir.join("config.json"), &[]);
+        let remote = dir.join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(remote.join("login.json"), format!(r#"{{"tokens": "{kept}"}}"#)).unwrap();
+        std::fs::write(remote.join("id_ed25519"), "PRIVATE KEY FOR TESTS").unwrap();
+        std::fs::write(remote.join(".remote.12-0.tmp"), "left by a save").unwrap();
+        std::fs::write(dir.join("other.json"), "kept").unwrap();
+
+        let out = run(dev_build(&dir), &["--yes", "--purge"]);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains("your login to a hosting service"), "{stdout}");
+        assert!(gone(&remote), "{stdout}");
+        // A login in a file keeps no item: one by that name isn't its own.
+        let deleted = kept == "keychain";
+        assert_eq!(stdout.contains(&format!("Deleted taskman {item} from your")), deleted);
+        assert_eq!(bin.join(format!("items/taskman-{item}")).exists(), !deleted, "{stdout}");
+        assert_eq!(std::fs::read_to_string(dir.join("other.json")).unwrap(), "kept");
+    }
+    // No keychain answers, and the login was kept in a file: no item to delete.
+    let dir = scratch_dir("uninstall-remote-no-keychain");
+    let bin = keychain(&dir, &[]);
+    std::fs::write(bin.join("fail"), "Cannot autolaunch D-Bus without X11 $DISPLAY").unwrap();
+    config(&dir.join("config.json"), &[]);
+    std::fs::create_dir_all(dir.join("remote")).unwrap();
+    std::fs::write(dir.join("remote/login.json"), r#"{"tokens": "file"}"#).unwrap();
+    let out = run(dev_build(&dir), &["--yes", "--purge"]);
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    let calls = std::fs::read_to_string(bin.join("calls")).unwrap_or_default();
+    assert!(!calls.contains("remote"), "{calls}");
+    assert!(gone(&dir.join("remote")));
+    // A folder of the user's called remote beside their config file keeps their own files.
+    let dir = scratch_dir("uninstall-remote-theirs");
+    let item = remote_item(&dir);
+    let bin = keychain(&dir, &[&item]);
+    config(&dir.join("config.json"), &[]);
+    let remote = dir.join("remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::write(remote.join("notes.txt"), "my own notes").unwrap();
+    std::fs::write(remote.join("login.json"), r#"{"tokens": "keychain"}"#).unwrap();
+    // A folder of theirs by one of the client's names is theirs too.
+    std::fs::create_dir_all(remote.join("id_ed25519.pub")).unwrap();
+    std::fs::write(remote.join("id_ed25519.pub/x"), "theirs").unwrap();
+    let out = run(dev_build(&dir), &["--yes", "--purge"]);
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(std::fs::read_to_string(remote.join("notes.txt")).unwrap(), "my own notes");
+    assert_eq!(std::fs::read_to_string(remote.join("id_ed25519.pub/x")).unwrap(), "theirs");
+    assert!(gone(&remote.join("login.json")));
+    assert!(!bin.join(format!("items/taskman-{item}")).exists());
+    // One that's a link is left as it is, and what it leads to, and the purge goes on. Its item
+    // goes if it's there, as the folder can't say; another profile's stays.
+    let dir = scratch_dir("uninstall-remote-link");
+    let item = remote_item(&dir);
+    let bin = keychain(&dir, &[&item, "remote", "remote-0123456789ab"]);
+    config(&dir.join("config.json"), &[]);
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("id_ed25519"), "the user's own").unwrap();
+    std::fs::write(elsewhere.join("login.json"), r#"{"tokens": "file"}"#).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir.join("remote")).unwrap();
+    let out = run(dev_build(&dir), &["--yes", "--purge"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert!(stdout.contains(&format!("has it: taskman {item}\n")), "{stdout}");
+    assert!(gone(&dir.join("config.json")), "{stdout}");
+    assert!(dir.join("remote").exists() && elsewhere.join("id_ed25519").exists());
+    assert!(!bin.join(format!("items/taskman-{item}")).exists(), "{stdout}");
+    assert!(stdout.contains(&format!("Deleted taskman {item} from your")), "{stdout}");
+    for others in ["remote", "remote-0123456789ab"] {
+        assert!(bin.join(format!("items/taskman-{others}")).exists(), "{others}");
+    }
+    // With nothing else left, a purge still lists it, and asks: with no terminal to ask in, it
+    // refuses, the item kept.
+    let kept = bin.join(format!("items/taskman-{item}"));
+    std::fs::write(&kept, "secret_mock").unwrap();
+    let out = run(dev_build(&dir), &["--purge"]);
+    let stdout = text(&out.stdout);
+    assert!(!out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert!(stdout.contains(&format!("has it: taskman {item}\n")), "{stdout}");
+    assert!(text(&out.stderr).contains("no terminal to ask in"), "{}", text(&out.stderr));
+    assert!(kept.exists());
+    let out = run(dev_build(&dir), &["--yes", "--purge"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert!(stdout.contains(&format!("Deleted taskman {item} from your")), "{stdout}");
+    assert!(!kept.exists(), "{stdout}");
+    // None found through the link: secret-tool says the same for a dismissed unlock prompt, so the
+    // login may still be there, and the purge doesn't claim it's gone.
+    let out = run(dev_build(&dir), &["--yes", "--purge"]);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let maybe = stderr.contains("if you dismissed its unlock prompt, it's still there");
+    assert_eq!(maybe, cfg!(target_os = "linux"), "{stderr}");
+    assert_eq!(stdout.contains("but for the login your keyring may still have"), maybe);
+    // A profile that never logged in leaves every login alone, its own name's included.
+    let dir = scratch_dir("uninstall-remote-none");
+    let bin = keychain(&dir, &["remote", &remote_item(&dir)]);
+    config(&dir.join("config.json"), &[]);
+    let out = run(dev_build(&dir), &["--yes", "--purge"]);
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    let calls = std::fs::read_to_string(bin.join("calls")).unwrap_or_default();
+    assert!(!calls.contains("remote"), "{calls}");
+    // In its default place, inside taskman's config folder: named by that folder like any other.
+    let t = installed("uninstall-remote-default");
+    let remote = t.config_dir.join("remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::write(remote.join("login.json"), r#"{"tokens": "keychain"}"#).unwrap();
+    let item = t.bin.join(format!("items/taskman-{}", remote_item(&t.config_dir)));
+    std::fs::write(&item, "secret_mock").unwrap();
+    let out = run(t.cmd(), &["--yes", "--purge"]);
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(gone(&t.config_dir) && !item.exists());
+    // No note but a key (a login under way, or a save cut short), while the program goes too: the
+    // item is listed and looked for all the same.
+    let t = installed("uninstall-remote-no-note");
+    let remote = t.config_dir.join("remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::write(remote.join("login.lock"), "").unwrap();
+    std::fs::write(remote.join("id_ed25519"), "PRIVATE KEY FOR TESTS").unwrap();
+    let name = remote_item(&t.config_dir);
+    let item = t.bin.join(format!("items/taskman-{name}"));
+    std::fs::write(&item, "secret_mock").unwrap();
+    let out = run(t.cmd(), &["--yes", "--purge"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert!(stdout.contains(&format!("has it: taskman {name}\n")), "{stdout}");
+    assert!(!item.exists(), "{stdout}");
+    // Logged out, so only its locks are left: the keychain isn't asked for it, so one that
+    // doesn't answer can't fail the purge.
+    let t = installed("uninstall-remote-logged-out");
+    let remote = t.config_dir.join("remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::write(remote.join("login.lock"), "").unwrap();
+    let out = run(t.cmd(), &["--yes", "--purge"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert!(!stdout.contains("hosting service"), "{stdout}");
+    let calls = std::fs::read_to_string(t.bin.join("calls")).unwrap_or_default();
+    assert!(!calls.contains("remote"), "{calls}");
+    assert!(gone(&t.config_dir));
+}
+
+/// Files by the names `taskman remote` uses, with no sign that it made them, are the user's beside
+/// a config file of theirs, and stay. In taskman's own config folder everything goes. The item of
+/// the folder's login goes from both.
+#[test]
+fn purge_leaves_the_users_own_files_by_the_remote_clients_names() {
+    let theirs = ["id_ed25519", "known_hosts", "login.json", ".known_hosts.12-0.tmp"];
+    let fill = |remote: &Path| {
+        std::fs::create_dir_all(remote).unwrap();
+        for f in theirs {
+            std::fs::write(remote.join(f), "mine").unwrap();
+        }
+    };
+    let dir = scratch_dir("uninstall-remote-own-files");
+    let item = remote_item(&dir);
+    let bin = keychain(&dir, &[&item]);
+    config(&dir.join("config.json"), &[]);
+    let remote = dir.join("remote");
+    fill(&remote);
+    // Without --purge too, and then with nothing else of taskman's left.
+    for args in [&["--yes"][..], &["--yes", "--purge"], &["--yes", "--purge"]] {
+        let out = run(dev_build(&dir), args);
+        let stdout = text(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+        let (_, stays) = stdout.split_once("It leaves what's yours:").unwrap();
+        for f in &theirs[..3] {
+            let file = remote.join(f);
+            assert_eq!(stdout.matches(&*file.to_string_lossy()).count(), 1, "{f}: {stdout}");
+            assert!(stays.contains(&*file.to_string_lossy()), "{f}: {stdout}");
+        }
+        for f in theirs {
+            assert_eq!(std::fs::read_to_string(remote.join(f)).unwrap(), "mine", "{f}");
+        }
+    }
+    assert!(gone(&dir.join("config.json")));
+    assert!(!bin.join(format!("items/taskman-{item}")).exists());
+
+    // A keychain with no such item, or one that doesn't answer, is neither here nor there.
+    for fail in [false, true] {
+        config(&dir.join("config.json"), &[]);
+        if fail {
+            std::fs::write(bin.join("fail"), "Cannot autolaunch D-Bus").unwrap();
+        }
+        let out = run(dev_build(&dir), &["--yes", "--purge"]);
+        let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success() && gone(&dir.join("config.json")), "{said}");
+        assert!(!said.contains("hosting service") && !said.contains(&item), "{said}");
+        let out = run(dev_build(&dir), &["--yes", "--purge"]);
+        let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("Nothing of taskman's is left to remove."), "{said}");
+    }
+
+    let t = installed("uninstall-remote-own-files-default");
+    let remote = t.config_dir.join("remote");
+    fill(&remote);
+    let item = t.bin.join(format!("items/taskman-{}", remote_item(&t.config_dir)));
+    std::fs::write(&item, "secret_mock").unwrap();
+    let out = run(t.cmd(), &["--yes", "--purge"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert!(!stdout.contains("a file of yours"), "{stdout}");
+    assert!(gone(&t.config_dir) && !item.exists(), "{stdout}");
 }
 
 #[test]

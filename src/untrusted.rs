@@ -25,7 +25,18 @@ pub fn labelled_json(mut v: serde_json::Value) -> String {
     if let Some(map) = v.as_object_mut() {
         map.insert("note".into(), NOTE.into());
     }
-    let text = serde_json::to_string_pretty(&cleaned(v)).unwrap_or_default();
+    write(&cleaned(v, true))
+}
+
+/// JSON a service sent, cleaned as `labelled_json` cleans it but without the note, and with no
+/// path kept as it is: the service chooses the objects too, so one could pass for `exact`'s.
+pub fn json(v: serde_json::Value) -> String {
+    write(&cleaned(v, false))
+}
+
+/// `v`, pretty, with what `clean` would drop written as JSON escapes.
+fn write(v: &serde_json::Value) -> String {
+    let text = serde_json::to_string_pretty(v).unwrap_or_default();
     // serde_json escapes C0 inside strings, so a newline here is its own, between values, and
     // everything else `sift` finds is inside a string, where an escape is valid JSON. A cleaned
     // string gains escapes for its direction marks, which `sift` always escapes, and for a
@@ -66,18 +77,20 @@ pub fn exact(p: &std::path::Path) -> serde_json::Value {
     serde_json::json!({ EXACT: p.to_string_lossy() })
 }
 
-/// `v` with every string and key cleaned, and each path `exact` marked put back as a string, as
-/// it is.
-fn cleaned(v: serde_json::Value) -> serde_json::Value {
+/// `v` with every string and key cleaned, and (`exact`) each path `exact` marked put back as a
+/// string, as it is.
+fn cleaned(v: serde_json::Value, exact: bool) -> serde_json::Value {
     use serde_json::Value;
     match v {
         Value::String(s) => Value::String(clean(&s)),
-        Value::Array(a) => Value::Array(a.into_iter().map(cleaned).collect()),
-        Value::Object(mut m) if m.len() == 1 && m.get(EXACT).is_some_and(Value::is_string) => {
+        Value::Array(a) => Value::Array(a.into_iter().map(|v| cleaned(v, exact)).collect()),
+        Value::Object(mut m)
+            if exact && m.len() == 1 && m.get(EXACT).is_some_and(Value::is_string) =>
+        {
             m.remove(EXACT).unwrap_or_default()
         }
         Value::Object(m) => {
-            Value::Object(m.into_iter().map(|(k, v)| (clean(&k), cleaned(v))).collect())
+            Value::Object(m.into_iter().map(|(k, v)| (clean(&k), cleaned(v, exact))).collect())
         }
         v => v,
     }

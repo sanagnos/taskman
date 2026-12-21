@@ -39,7 +39,7 @@ the tickets close when it starts.
 const WAIT: Duration = Duration::from_secs(30);
 
 pub fn run(args: &[String]) -> i32 {
-    cli::run("close", USAGE, args, |args| close(args).map(|ok| i32::from(!ok)))
+    cli::done_or_failed("close", USAGE, args, close)
 }
 
 /// Prints a line per ticket; returns whether each was closed, or had nothing to do.

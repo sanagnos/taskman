@@ -507,13 +507,19 @@ fn span(today: Date, day: u32) -> (Date, Date) {
     if date >= this.2 { (this, reset(next)) } else { (reset(last), this) }
 }
 
-/// The local date at time `at`, by the system's time zone. The one place, with
-/// `local_midnight`, that taskman asks for local time: only the TUI does, for the cap's month.
+/// The local date at time `at`, by the system's time zone.
+pub(crate) fn local_date(at: i64) -> Option<Date> {
+    local_time(at).map(|(date, _, _)| date)
+}
+
+/// The local date, hour and minute at time `at`, by the system's time zone. The one place, with
+/// `local_midnight`, that taskman asks for local time: the TUI, for the cap's month, and
+/// `taskman remote status`, for its times.
 #[expect(
     clippy::useless_conversion,
     reason = "`time_t` is an i64 on the targets built today, and not on every one"
 )]
-pub(crate) fn local_date(at: i64) -> Option<Date> {
+pub(crate) fn local_time(at: i64) -> Option<(Date, u32, u32)> {
     // `time_t` as `localtime_r` takes it: naming `libc::time_t` warns on musl, which libc marks
     // as changing size.
     let at = at.try_into().ok()?;
@@ -525,7 +531,8 @@ pub(crate) fn local_date(at: i64) -> Option<Date> {
         return None;
     }
     let year = tm.tm_year.checked_add(1900)?;
-    Some((year, u32::try_from(tm.tm_mon + 1).ok()?, u32::try_from(tm.tm_mday).ok()?))
+    let date = (year, u32::try_from(tm.tm_mon + 1).ok()?, u32::try_from(tm.tm_mday).ok()?);
+    Some((date, u32::try_from(tm.tm_hour).ok()?, u32::try_from(tm.tm_min).ok()?))
 }
 
 /// Noon on `date`, local time, in seconds since the epoch: an hour no zone's clocks skip or

@@ -202,17 +202,159 @@ pub fn stop_on_signals() {
             if signal != libc::SIGTERM && HANDED_OFF.load(Ordering::Relaxed) {
                 continue;
             }
-            INTERRUPTED.store(true, Ordering::SeqCst);
-            stop_all();
-            remove_leftovers();
-            let _ = signal_hook::low_level::emulate_default_handler(signal);
+            match defer(signal) {
+                Deferred::No => {
+                    let note = holds().unheld;
+                    if !note.is_empty() {
+                        say(note);
+                    }
+                }
+                Deferred::First(note) => {
+                    say(note);
+                    continue;
+                }
+                Deferred::Same => continue,
+                Deferred::Forced(note) => say(note),
+            }
+            end_by(signal);
         }
     });
 }
 
+/// Stops the helpers and removes the leftovers, then ends the command as `signal` would have.
+pub fn end_by(signal: i32) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+    stop_all();
+    remove_leftovers();
+    let _ = signal_hook::low_level::emulate_default_handler(signal);
+}
+
+/// The holds taken ([`hold`]), the first signal that came meanwhile, and what the last hold
+/// taken says to a signal it holds, and to a second that ends the command all the same.
+struct Holds {
+    count: usize,
+    /// The first signal held, and when it came.
+    pending: Option<(i32, Instant)>,
+    note: &'static str,
+    forced: &'static str,
+    /// Said when the last hold goes and a signal held ends the command ([`Held::ending`]).
+    ending: &'static str,
+    /// Said when a signal ends the command with no hold taken ([`say_if_ended`]).
+    unheld: &'static str,
+}
+
+static HOLDS: Mutex<Holds> =
+    Mutex::new(Holds { count: 0, pending: None, note: "", forced: "", ending: "", unheld: "" });
+
+fn holds() -> MutexGuard<'static, Holds> {
+    HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Holds the signals [`stop_on_signals`] ends the command by until it's dropped: one that comes
+/// meanwhile ends it then, and `note` is said on stderr as it comes, so the wait doesn't look
+/// like a hang. A second ends it at once, as CLIs let a second interrupt do, saying `forced`:
+/// what may have been lost. For a step that mustn't be cut in two, such as renewing the login
+/// and saving what the service sent, as the old tokens are spent.
+#[must_use = "the signals are held only until it's dropped"]
+pub struct Held(());
+
+pub fn hold(note: &'static str, forced: &'static str) -> Held {
+    let mut holds = holds();
+    holds.count += 1;
+    holds.note = note;
+    holds.forced = forced;
+    Held(())
+}
+
+impl Held {
+    /// What to say should a signal held end the command as the holds go, as when what the step
+    /// was for didn't come of it; "" for nothing.
+    pub fn ending(&self, note: &'static str) {
+        holds().ending = note;
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some((signal, ending)) = release() {
+            if !ending.is_empty() {
+                say(ending);
+            }
+            end_by(signal);
+        }
+    }
+}
+
+/// What came of a signal while holds may be taken.
+#[derive(Debug, PartialEq)]
+enum Deferred {
+    /// None is taken: the signal ends the command now.
+    No,
+    /// The first while held: noted for when the holds go, and the hold's note to say.
+    First(&'static str),
+    /// Another within `SAME_PRESS` of the first, taken as the same keypress: some wrappers pass
+    /// a ctrl+c on to the program the terminal has sent it to already.
+    Same,
+    /// A second while held: it ends the command now, saying this.
+    Forced(&'static str),
+}
+
+/// What comes of `signal`, a first one held noted for when the holds go.
+fn defer(signal: i32) -> Deferred {
+    holds().defer(signal, Instant::now())
+}
+
+/// How soon after the first a signal is taken as the same one, passed on twice; later, it's the
+/// user's second ctrl+c.
+const SAME_PRESS: Duration = Duration::from_secs(1);
+
+/// Says `note` on stderr, on a line of its own. A write that fails is no matter: the terminal may
+/// have gone.
+fn say(note: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "\n{note}");
+}
+
+/// What a signal that ends the command says from now on while no hold is taken; "" for nothing. For
+/// between two tries of a step, when stopping at once is right but leaves something in doubt.
+pub fn say_if_ended(note: &'static str) {
+    holds().unheld = note;
+}
+
+/// Lets one hold go: the signal that came meanwhile, once none is left, and what to say as it
+/// ends the command.
+fn release() -> Option<(i32, &'static str)> {
+    holds().release()
+}
+
+impl Holds {
+    fn defer(&mut self, signal: i32, now: Instant) -> Deferred {
+        if self.count == 0 {
+            return Deferred::No;
+        }
+        match self.pending {
+            Some((_, at)) if now.saturating_duration_since(at) < SAME_PRESS => Deferred::Same,
+            Some(_) => Deferred::Forced(self.forced),
+            None => {
+                self.pending = Some((signal, now));
+                Deferred::First(self.note)
+            }
+        }
+    }
+
+    fn release(&mut self) -> Option<(i32, &'static str)> {
+        self.count = self.count.saturating_sub(1);
+        if self.count > 0 {
+            return None;
+        }
+        let ending = std::mem::take(&mut self.ending);
+        self.pending.take().map(|(signal, _)| (signal, ending))
+    }
+}
+
 /// Whether `signal` is ignored (SIG_IGN), as the program that started the command left it: a
 /// handler would replace that, and its default action would then end the command.
-fn ignored(signal: i32) -> bool {
+pub fn ignored(signal: i32) -> bool {
     // SAFETY: a null new action only reads the current one into `old`, which is zeroed and ours.
     unsafe {
         let mut old: libc::sigaction = std::mem::zeroed();
@@ -574,6 +716,36 @@ fn stop(child: &mut Child, timeout: Duration, grace: Duration) -> io::Error {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_signal_during_a_hold_waits_for_the_last_to_go() {
+        let mut holds = Holds {
+            count: 0,
+            pending: None,
+            note: "renewing",
+            forced: "lost",
+            ending: "",
+            unheld: "",
+        };
+        let t = Instant::now();
+        assert_eq!(holds.defer(libc::SIGINT, t), Deferred::No, "nothing held: it ends at once");
+        holds.count = 2;
+        assert_eq!(holds.defer(libc::SIGINT, t), Deferred::First("renewing"), "said once");
+        assert_eq!(holds.release(), None, "one hold left");
+        assert_eq!(holds.release(), Some((libc::SIGINT, "")), "the first that came");
+        assert_eq!(holds.defer(libc::SIGTERM, t), Deferred::No);
+        // Passed on twice within a second: one keypress. A second after that ends it at once.
+        holds.count = 1;
+        assert_eq!(holds.defer(libc::SIGINT, t), Deferred::First("renewing"));
+        let ms = |n| t + Duration::from_millis(n);
+        assert_eq!(holds.defer(libc::SIGINT, ms(1)), Deferred::Same);
+        assert_eq!(holds.defer(libc::SIGINT, ms(999)), Deferred::Same);
+        assert_eq!(holds.defer(libc::SIGTERM, ms(1000)), Deferred::Forced("lost"));
+        // What to say as it ends the command goes with the holds.
+        holds.ending = "may have ended";
+        assert_eq!(holds.release(), Some((libc::SIGINT, "may have ended")));
+        assert_eq!(holds.ending, "");
+    }
 
     thread_local! {
         /// The grace `stop` gives a helper this thread runs, in place of `STOP_GRACE`.
