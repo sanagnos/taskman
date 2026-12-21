@@ -63,9 +63,9 @@ fn a_login_is_sent_to_its_own_service_only() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
-    let tokens = serde_json::json!({"access_token": "secret_a", "refresh_token": "secret_r",
-        "expires_at": now.as_secs() + 3600});
     let log_in = |note: serde_json::Value| {
+        let tokens = serde_json::json!({"access_token": "secret_a", "refresh_token": "secret_r",
+            "expires_at": now.as_secs() + 3600, "service": note["service"]});
         let (note, tokens) = (note.to_string(), tokens.to_string());
         for (name, text) in [("login.json", &*note), ("remote", &*tokens), ("id_ed25519", "TEST")] {
             std::fs::write(folder.join(name), text).unwrap();

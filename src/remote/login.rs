@@ -846,6 +846,40 @@ mod tests {
         assert_eq!(std::fs::read_dir(stub.join("items")).unwrap().count(), 0);
     }
 
+    /// secret-tool says that there's no item when its unlock prompt is dismissed, so a login can't
+    /// know of an earlier one's tokens, for another service, and may stop right after its note.
+    #[test]
+    fn tokens_of_another_service_than_the_notes_are_never_sent() {
+        ssh::stub_keygen();
+        let stub = crate::keychain::stub();
+        let dir = folder("login-others-tokens");
+        for in_keychain in [true, false] {
+            if !in_keychain {
+                std::fs::write(stub.join("fail"), "No keyring.").unwrap();
+            }
+            let server = serve(vec![(200, &code(LINK)), (200, TOKENS)]);
+            log_in(&server, &dir).unwrap();
+            let note = dir.join("login.json");
+            let theirs = std::fs::read_to_string(&note).unwrap();
+            assert!(theirs.contains(client::TEST_SERVICE), "{theirs}");
+            std::fs::write(&note, theirs.replace(client::TEST_SERVICE, OTHER)).unwrap();
+
+            let server = serve(vec![]);
+            let c = Client::without_waits(&server.url).for_service(OTHER);
+            let session = crate::remote::status::session(&c, &dir).unwrap();
+            let e = session.call(&Request::repeatable("GET", "/v1/boxes")).unwrap_err();
+            assert!(
+                e.message.contains(&format!(" is to {}: run ", client::TEST_SERVICE)),
+                "{}",
+                e.message
+            );
+            assert_eq!(logout(Ok(&c), &dir).unwrap(), 0);
+            assert!(server.requests().is_empty(), "sent to another service");
+            assert!(!dir.join("remote").exists() && !note.exists());
+            assert_eq!(std::fs::read_dir(stub.join("items")).unwrap().count(), 0);
+        }
+    }
+
     #[test]
     fn a_login_with_no_keychain_answering_is_kept_in_a_file() {
         ssh::stub_keygen();
@@ -1017,9 +1051,13 @@ mod tests {
         }
     }
 
-    /// Leaves the login in `dir` with no service noted.
+    /// Leaves the login in `dir` with no service noted, by its tokens either.
     fn forget_the_service(dir: &Path) {
         std::fs::write(dir.join("login.json"), r#"{"tokens":"file"}"#).unwrap();
+        let tokens = std::fs::read_to_string(dir.join("remote")).unwrap();
+        let mut tokens: serde_json::Value = serde_json::from_str(&tokens).unwrap();
+        assert!(tokens.as_object_mut().unwrap().remove("service").is_some());
+        std::fs::write(dir.join("remote"), tokens.to_string()).unwrap();
     }
 
     #[test]

@@ -44,6 +44,7 @@ fn logged_in(dir: &Path) {
         "access_token": "secret_a",
         "refresh_token": "secret_r",
         "expires_at": now.as_secs() + 3600,
+        "service": mock(),
     });
     let file = remote.join("remote");
     std::fs::write(&file, tokens.to_string()).unwrap();

@@ -150,6 +150,10 @@ struct Stored {
     /// noted.
     #[serde(default)]
     lasts: i64,
+    /// The address of the service they're from, saved in one go with them: `login.json` is a file
+    /// of its own, which a save stopped part-way leaves beside another login's tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service: Option<String>,
 }
 
 /// Without the tokens.
@@ -160,12 +164,13 @@ impl std::fmt::Debug for Stored {
 }
 
 impl Stored {
-    fn from(t: &Tokens, now: i64) -> Self {
+    fn from(t: &Tokens, service: Option<&str>, now: i64) -> Self {
         Self {
             access_token: t.access_token.expose().to_string(),
             refresh_token: t.refresh_token.expose().to_string(),
             expires_at: now.saturating_add(i64::try_from(t.expires_in).unwrap_or(i64::MAX)),
             lasts: i64::try_from(t.expires_in).unwrap_or(i64::MAX),
+            service: service.map(str::to_string),
         }
     }
 
@@ -317,7 +322,8 @@ impl Login {
         let note = serde_json::to_vec(&note).unwrap_or_default();
         store::write_atomic(&self.dir.join(LOGIN_FILE), &note)
             .map_err(|e| unsaved(e.to_string()))?;
-        self.store(&Stored::from(tokens, util::now())).map_err(|f| match self.forget_tokens() {
+        let stored = Stored::from(tokens, self.service.as_deref(), util::now());
+        self.store(&stored).map_err(|f| match self.forget_tokens() {
             Ok(()) => {
                 let _ = remove(&self.dir.join(LOGIN_FILE));
                 f
@@ -377,11 +383,28 @@ impl Login {
         }
     }
 
-    /// The stored tokens. None stored is not logged in; a keychain that says it can't be read
+    /// The stored tokens, refused unless they're from the service this is a login to.
+    fn load(&self) -> Result<Stored, Failure> {
+        self.stored().and_then(|s| self.own(s))
+    }
+
+    /// `stored`, if they're from the service this is a login to: they're sent to no other.
+    fn own(&self, stored: Stored) -> Result<Stored, Failure> {
+        if stored.service == self.service {
+            return Ok(stored);
+        }
+        let whose = match &stored.service {
+            Some(s) => format!("is to {}", untrusted::line(s)),
+            None => "doesn't say which service it's to".to_string(),
+        };
+        Err(format!("the login saved in {} {whose}{AGAIN}", self.place()).into())
+    }
+
+    /// The stored tokens, whichever service they're from. None stored is not logged in; a keychain that says it can't be read
     /// (locked, its prompt cancelled, not there over ssh) says so, as logging in again wouldn't
     /// help, and so do tokens that aren't what taskman saves. Linux's secret-tool can't tell a
     /// dismissed prompt from no item, so that message names both.
-    fn load(&self) -> Result<Stored, Failure> {
+    fn stored(&self) -> Result<Stored, Failure> {
         let text = match self.kept {
             Kept::Keychain => self
                 .keychain
@@ -430,7 +453,7 @@ impl Login {
     /// Moves the saved access token's end to `left` seconds from now, as one saved a while ago.
     #[cfg(test)]
     pub fn runs_out_in(&self, left: i64) {
-        let mut stored = self.load().unwrap();
+        let mut stored = self.stored().unwrap();
         stored.expires_at = util::now() + left;
         self.store(&stored).unwrap();
     }
@@ -438,7 +461,7 @@ impl Login {
     /// The access and refresh tokens saved.
     #[cfg(test)]
     pub fn tokens(&self) -> Result<(Secret, Secret), Failure> {
-        let s = self.load()?;
+        let s = self.stored()?;
         Ok((Secret::new(s.access_token), Secret::new(s.refresh_token)))
     }
 }
@@ -926,7 +949,7 @@ impl<'a> Session<'a> {
 
     /// The stored tokens, which may be another process's since the last look.
     fn load(&self) -> Result<Stored, Called> {
-        let stored = self.login.load().map_err(Called::Other)?;
+        let stored = self.login.stored().map_err(Called::Other)?;
         // Since this command began, the PC may have been logged out and in to another service.
         // The note is read after the tokens, as a login deletes the old ones, writes its note, then
         // saves its own, and a logout leaves neither: tokens of a new login never pass for the old
@@ -936,6 +959,7 @@ impl<'a> Session<'a> {
             .ok_or_else(not_logged_in)
             .and_then(|login| login.check(self.client.service()))
             .map_err(Called::Other)?;
+        let stored = self.login.own(stored).map_err(Called::Other)?;
         self.renewals.stored(&stored);
         Ok(stored)
     }
@@ -983,7 +1007,7 @@ impl<'a> Session<'a> {
         // Signals held from the answer until the new pair is saved (`held`, let go on return).
         let (tokens, held) = refreshed?;
         // The stored refresh token is spent now: losing the new pair would end the login.
-        let renewed = Stored::from(&tokens, util::now());
+        let renewed = Stored::from(&tokens, self.login.service.as_deref(), util::now());
         let mut saved = self.login.store(&renewed);
         for _ in 1..SAVE_TRIES {
             if saved.is_ok() {
@@ -1715,7 +1739,7 @@ mod tests {
                 let (url, path) = (url.clone(), path.clone());
                 std::thread::spawn(move || {
                     let c = client(&url);
-                    let s = Session::new(&c, Login::new(&path, Kept::File));
+                    let s = Session::new(&c, Login::new(&path, Kept::File).at(ONE));
                     s.call(&Request::repeatable("GET", "/v1/boxes")).map(|a| a.status)
                 })
             })
@@ -2143,7 +2167,7 @@ mod tests {
         let (_dir, login) = logged_in(3600);
         let now = util::now();
         let old = serde_json::json!({"access_token": "secret_a", "refresh_token": "secret_r",
-            "expires_at": now + 150});
+            "expires_at": now + 150, "service": ONE});
         token_file::store_in(&login.dir, ITEM, &old.to_string()).unwrap();
         let stored = login.load().unwrap();
         assert_eq!(stored.lasts, 0);
@@ -2167,7 +2191,7 @@ mod tests {
 
     #[test]
     fn stored_tokens_never_print() {
-        let s = Stored::from(&tokens("secret_a1", "secret_r1", 3600), 0);
+        let s = Stored::from(&tokens("secret_a1", "secret_r1", 3600), None, 0);
         let shown = format!("{s:?}");
         assert!(!shown.contains("secret"), "{shown}");
     }

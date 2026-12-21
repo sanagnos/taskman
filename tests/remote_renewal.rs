@@ -107,6 +107,7 @@ fn logged_in(name: &str, url: &str) -> common::Scratch {
         "access_token": "secret_a",
         "refresh_token": "secret_r",
         "expires_at": now.as_secs() - 600,
+        "service": url,
     });
     write_private(&remote.join("remote"), &tokens.to_string());
     dir
