@@ -3,6 +3,7 @@
 //! Also the tip, once, when tmux or GNU screen has taskman's prefix too.
 
 use super::accounts::first_account_provider;
+use super::folders;
 use super::limit::Unit;
 use super::sleep::{after_choices, after_label, cap_choices, cap_label};
 use super::sync::Msg;
@@ -273,6 +274,7 @@ impl App {
                     s.editing = false;
                     s.form.error = None;
                     s.form.checking = None;
+                    folders::left(&mut s.form);
                 }
                 KeyCode::Char('d') if ctrl => self.delete_selected_setting(),
                 _ => self.form_key(key),

@@ -3,7 +3,6 @@ source: src/ui/screens.rs
 expression: screen
 ---
 " taskman    │                                                                   "
-"            │                                                                   "
 " ╭ Settings ──────────────────────────────────────────────────────────────────╮ "
 " │ GENERAL                      │ New project                                 │ "
 " │  General                     │ Path     /usr                               │ "
@@ -37,8 +36,9 @@ expression: screen
 " │                              │          type its key (ENG for ENG-12)      │ "
 " │                              │                                             │ "
 " │                              │                                             │ "
+" │                              │                                             │ "
+" │                              │                                             │ "
 " │                              │ Enter save   Tab next field                 │ "
 " │                              │ Esc back to list                            │ "
 " ╰────────────────────────────────────────────────────────────────────────────╯ "
-"                                                                                "
 " ^a menu · ^a ^a next waiting · ^a ? help                                       "
