@@ -5,13 +5,13 @@
 //!
 //! It's never done without the key, and only for one meant for it: a plain press, once the screen
 //! has been in view and the keyboard quiet for `QUIET`. An Enter that closed a dialog, one held
-//! down or one typed ahead isn't. What follows it is held from the session (`App::arm_hold`) until
+//! down or one typed ahead isn't. What follows it is held from the session (`App::hold_start`) until
 //! that has shown something and the keyboard has been quiet: its first question may be whether to
 //! trust the folder, and that one is the user's to answer.
 
 use super::projects::FirstAgent;
 use super::sync::Msg;
-use super::{ASK_ARMS, App, Mode};
+use super::{App, Mode};
 use crate::keys;
 use crate::store::{self, Cli};
 use crossterm::event::{KeyEvent, KeyEventKind};
@@ -23,10 +23,6 @@ use std::time::{Duration, Instant};
 /// a held key takes to repeat, 660 ms at most on the common desktops. taskman can't tell a repeat
 /// from a press, as it doesn't ask the terminal for event types.
 const QUIET: Duration = Duration::from_millis(750);
-
-/// How long at most keys wait for the session Enter started to show something, so one that shows
-/// nothing can still be typed into.
-pub(super) const STARTS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Which CLI Enter starts, as far as it's known.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,11 +176,8 @@ impl App {
             return;
         }
         if !meant {
-            // Said for one pressed as the screen came up, not for each repeat of a held key.
-            const AGAIN: &str = "Press Enter again to start: that one came too soon";
-            if self.toast.as_ref().is_none_or(|t| t.msg != AGAIN) {
-                self.toast(AGAIN);
-            }
+            // Each time, though it's up already: it would go a moment later, and the Enter with it.
+            self.toast("Press Enter again to start: that one came too soon");
             return;
         }
         match self.welcome.found {
@@ -208,16 +201,11 @@ impl App {
         });
         match added {
             Ok(i) => {
-                // A drag across the welcome screen would go on over the session.
-                (self.selection, self.drag) = (None, None);
                 if let Some(i) = i {
                     // The user's own ask for its session, as the Add form's is.
                     self.ask_for(i);
                 }
-                // As long as a dialog that opens by itself waits: a held key repeats only after
-                // most of a second on some desktops, and the CLI may ask to trust the folder.
-                self.tiles.starts_by = Some(Instant::now() + STARTS_WITHIN);
-                self.arm_hold(ASK_ARMS);
+                self.hold_start();
                 self.toast("Added project home, with its first agent, main");
             }
             Err(e) => self.error(format!("{e} · {} P adds another folder", keys::prefix())),
