@@ -493,6 +493,11 @@ impl Session {
         text
     }
 
+    /// Whether its screen shows no text: nothing drawn yet, whatever it has asked the terminal.
+    pub fn blank(&self) -> bool {
+        self.screen_text().trim().is_empty()
+    }
+
     pub fn exited(&self) -> bool {
         self.exited.load(Ordering::Relaxed)
     }

@@ -9,13 +9,13 @@
 
 use super::answer::PICK_ARMS;
 use super::hold::KeyHold;
-use super::{AgentState, App, Hit, TicketView};
+use super::{ASK_ARMS, AgentState, App, Hit, TicketView};
 use crate::keys;
 use crate::store::Layout;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Position, Rect};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How far in the Tiles layout is zoomed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -58,6 +58,9 @@ pub struct Tiles {
     /// (`App::tiles_holds_key`).
     pub hold: KeyHold,
     pub hold_drawn: bool,
+    /// For the session the welcome screen's Enter has just started: keys wait for it to show
+    /// something too, but no longer than this (`App::awaits_output`).
+    pub(super) starts_by: Option<Instant>,
     /// The tiles and cards drawn, where they're drawn, for clicks.
     pub hits: Vec<(Rect, Hit)>,
     /// The breadcrumb's levels drawn above a project or a session, for clicks.
@@ -211,16 +214,42 @@ impl App {
         if !self.tiles_held() || !self.tiles.hold.hold_key() {
             return false;
         }
-        const HELD: &str = "Keys held a moment: the session just opened";
-        if self.toast.as_ref().is_none_or(|t| t.msg != HELD) {
-            self.warn(HELD);
+        let held = match self.awaits_output() {
+            true => "Keys ignored: the session is still starting",
+            false => "Keys held a moment: the session just opened",
+        };
+        if self.toast.as_ref().is_none_or(|t| t.msg != held) {
+            self.warn(held);
         }
         true
+    }
+
+    /// Whether the session the welcome screen's Enter started is still to show anything: a key
+    /// typed now would wait in its terminal, and could answer its first question before that's on
+    /// screen. Over once it ends or can't start, and after `STARTS_WITHIN`.
+    pub fn awaits_output(&self) -> bool {
+        self.tiles.starts_by.is_some_and(|by| Instant::now() < by)
+            && self.tickets.get(self.sel).is_some_and(|tv| match &tv.session {
+                Some(s) => !s.exited() && s.blank(),
+                None => tv.end.is_none() && tv.lock_error.is_none() && tv.gone.is_none(),
+            })
+    }
+
+    /// A frame shows the session: the wait for a quiet keyboard counts from the first that does,
+    /// or for one just started, from the first that shows something of it.
+    pub(crate) fn session_drawn(&mut self) {
+        if !self.tiles.hold_drawn && !self.awaits_output() {
+            self.tiles.starts_by = None;
+            self.tiles.hold_drawn = true;
+            self.tiles.hold.restart();
+        }
     }
 
     /// The selected session comes into sight, from behind the tiles or the welcome screen: keys
     /// wait for it to be drawn and the keyboard quiet for `quiet` (`tiles_holds_key`).
     pub(super) fn arm_hold(&mut self, quiet: Duration) {
+        // Zoomed out of and back into while it starts, it's held as long as before.
+        let quiet = if self.tiles.starts_by.is_some() { quiet.max(ASK_ARMS) } else { quiet };
         self.tiles.hold = KeyHold::from_now(quiet);
         self.tiles.hold_drawn = false;
     }

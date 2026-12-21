@@ -3,7 +3,6 @@
 
 use super::dialogs::FIND_FOOTER_KEYS;
 use super::{accent, dim, selection_bg, spinner, yellow};
-use crate::app::welcome::Found;
 use crate::app::{AgentState, App, Away, Gone, Level, Mode, TicketView, Toast};
 use crate::keys::prefix;
 use crate::session::{End, Exit};
@@ -136,13 +135,9 @@ fn cut_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
 /// The screen with no projects yet, in either layout: Enter starts a session in the home folder
 /// (`app::welcome`), and the prefix's key adds any other project.
 pub(super) fn draw_welcome(f: &mut Frame, app: &App, area: Rect) {
-    let missing = app.welcome.found == Found::Missing;
-    let cli = match app.welcome.found {
-        Found::Cli(cli) => cli.label(),
-        // The default until the lookup is back, so the first frame waits for nothing.
-        Found::Unknown => Cli::default().label(),
-        Found::Missing => "either",
-    };
+    let cli = app.welcome.cli();
+    let missing = cli.is_none();
+    let cli = cli.map_or("either", Cli::label);
     let area = margins(area);
     let mut top = vec![Line::from(""), Line::from("Welcome to taskman".bold()), Line::from("")];
     if missing {
@@ -379,6 +374,21 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                 format!("The limit is in Settings ({} ,), under General.", prefix()),
                 dim(),
             )),
+        ];
+        f.render_widget(
+            Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+            margins(area),
+        );
+        return;
+    }
+    // Started by the welcome screen's Enter: keys wait for it to show something, so the pane says
+    // it's on its way rather than sit empty.
+    if tv.session.is_some() && app.awaits_output() {
+        let text = vec![
+            Line::from(""),
+            Line::from(format!("{} Starting {}…", spinner(), tv.t.cli.label()).bold()),
+            Line::from(""),
+            Line::from(Span::styled("Keys pressed before it's on screen are ignored.", dim())),
         ];
         f.render_widget(
             Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
@@ -950,6 +960,19 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             None => vec![back],
         };
         mode_keys(app, area.width, Some(" needs you "), &keys)
+    } else if app.session_hidden() && app.welcoming() && matches!(app.mode, Mode::Normal) {
+        // The welcome screen's keys: there are no tiles to move over.
+        let p = prefix().short();
+        (next, layout, help) = (format!("{p} P"), format!("{p} L"), format!("{p} ?"));
+        to_shown =
+            app.welcome.cli().map_or("look again".into(), |c| format!("start {}", c.label()));
+        let keys = [
+            ("Enter", to_shown.as_str()),
+            (&*next, "add a project"),
+            (&*layout, "sidebar"),
+            (&*help, "help"),
+        ];
+        mode_keys(app, area.width, None, &keys)
     } else if app.session_hidden() && matches!(app.mode, Mode::Normal) {
         // The tiles' own keys, by importance.
         let p = prefix().short();

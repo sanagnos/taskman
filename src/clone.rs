@@ -360,7 +360,7 @@ fn check_path_with(
         // elsewhere keeps this ticket's clone from being made.
         if folders.iter().any(|f| path.starts_with(f) || real.starts_with(f)) {
             let why = around_home(repo).unwrap_or_else(|| {
-                format!("it's inside the project at {}", crate::untrusted::path(repo))
+                format!("it's at or inside the project at {}", crate::untrusted::path(repo))
             });
             return Err(format!(
                 "{shown} can't hold a clone: {why}. Delete that project in Settings to use \

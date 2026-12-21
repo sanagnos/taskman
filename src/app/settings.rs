@@ -365,8 +365,10 @@ impl App {
     /// size; tmux answers the colour queries with its terminal's from about 50 ms later, so ask
     /// again until it does. Both, as crossterm reads the focus report that comes with a resize
     /// only with the next input, which the answer is.
+    /// The welcome screen's Enter counts from then too: taskman may have drawn it long before.
     fn maybe_attached(&mut self, now: Instant) {
         if self.in_tmux {
+            self.welcome.seen_from(now);
             self.asking_again = Some(theme::Again::new(now));
         }
     }

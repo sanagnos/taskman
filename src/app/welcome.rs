@@ -5,8 +5,9 @@
 //!
 //! It's never done without the key, and only for one meant for it: a plain press, once the screen
 //! has been in view and the keyboard quiet for `QUIET`. An Enter that closed a dialog, one held
-//! down or one typed ahead isn't. What follows it is held from the session (`App::arm_hold`), whose
-//! first question may be whether to trust the folder: that one is the user's to answer.
+//! down or one typed ahead isn't. What follows it is held from the session (`App::arm_hold`) until
+//! that has shown something and the keyboard has been quiet: its first question may be whether to
+//! trust the folder, and that one is the user's to answer.
 
 use super::projects::FirstAgent;
 use super::sync::Msg;
@@ -18,8 +19,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long the screen has been in view, and the keyboard quiet, before Enter counts.
-const QUIET: Duration = Duration::from_millis(500);
+/// How long the screen has been in view, and the keyboard quiet, before Enter counts: longer than
+/// a held key takes to repeat, 660 ms at most on the common desktops. taskman can't tell a repeat
+/// from a press, as it doesn't ask the terminal for event types.
+const QUIET: Duration = Duration::from_millis(750);
+
+/// How long at most keys wait for the session Enter started to show something, so one that shows
+/// nothing can still be typed into.
+pub(super) const STARTS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Which CLI Enter starts, as far as it's known.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,7 +50,7 @@ pub struct Welcome {
     /// Looks for the CLI to start, on a thread; tests swap it so they don't go by what's installed.
     pub(super) find: Arc<dyn Fn() -> Option<Cli> + Send + Sync>,
     /// The user's home folder, None when HOME isn't set: `store::home` would give `/`.
-    pub(super) home: Option<PathBuf>,
+    pub(crate) home: Option<PathBuf>,
 }
 
 impl Welcome {
@@ -60,11 +67,33 @@ impl Welcome {
         }
     }
 
+    /// The CLI Enter starts, or the default until the lookup is back, so the first frame waits for
+    /// nothing; None when neither is installed.
+    pub fn cli(&self) -> Option<Cli> {
+        match self.found {
+            Found::Cli(cli) => Some(cli),
+            Found::Unknown => Some(Cli::default()),
+            Found::Missing => None,
+        }
+    }
+
+    /// Someone may have just started looking (`App::maybe_attached`): the screen counts as in view
+    /// from now.
+    pub(super) fn seen_from(&mut self, now: Instant) {
+        self.shown = self.shown.map(|_| now);
+    }
+
     /// For tests: the screen has been in view, and the keyboard quiet, for long enough.
     #[cfg(test)]
     pub(crate) fn arm(&mut self) {
         let before = Instant::now().checked_sub(QUIET);
         (self.shown, self.typed) = (self.shown.and(before), self.typed.and(before));
+    }
+
+    /// For tests: the last key came `ago`.
+    #[cfg(test)]
+    pub(crate) fn typed_ago(&mut self, ago: Duration) {
+        self.typed = Instant::now().checked_sub(ago);
     }
 }
 
@@ -94,8 +123,8 @@ impl App {
             if shows { self.welcome.shown.or_else(|| Some(Instant::now())) } else { None };
     }
 
-    /// Notes a key (`enter`: that one) or a paste, whatever it's for; true when it came after the welcome screen had
-    /// been in view, and the keyboard quiet, for `QUIET`.
+    /// Notes a key (`enter`: that one) or a paste, whatever it's for; true when it came after the
+    /// welcome screen had been in view, and the keyboard quiet, for `QUIET`.
     pub(super) fn welcome_typed(&mut self, enter: bool) -> bool {
         let w = &mut self.welcome;
         // Anything else typed after the Enter that waits for the lookup takes it back.
@@ -187,6 +216,7 @@ impl App {
                 }
                 // As long as a dialog that opens by itself waits: a held key repeats only after
                 // most of a second on some desktops, and the CLI may ask to trust the folder.
+                self.tiles.starts_by = Some(Instant::now() + STARTS_WITHIN);
                 self.arm_hold(ASK_ARMS);
                 self.toast("Added project home, with its first agent, main");
             }

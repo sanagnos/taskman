@@ -65,6 +65,23 @@ fn welcome_in_tiles() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
+/// Just started by the welcome screen's Enter, with nothing on its screen yet.
+#[test]
+fn a_first_session_starting() {
+    let mut app = offline(Saved::default());
+    draw(&mut app, 80, 24);
+    let home = crate::store::scratch::dir().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    app.welcome.home = Some(home);
+    app.welcome.found = crate::app::welcome::Found::Cli(crate::store::Cli::Claude);
+    app.welcome.arm();
+    app.on_key(crossterm::event::KeyCode::Enter.into());
+    app.toast = None;
+    attach(&mut app, "home-main", "");
+    app.tickets[0].t.cwd = "/home/tester".into();
+    insta::assert_snapshot!(draw(&mut app, 80, 24));
+}
+
 #[test]
 fn welcome_with_a_project() {
     let saved = Saved { tickets: vec![], ..crate::app::test_support::acme() };
