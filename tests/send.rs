@@ -22,7 +22,7 @@ read_message() {
   id=$(printf '%s' "$1" | sed -n 's/^taskman: message \([0-9]*\) from another agent.*/\1/p')
   [ -n "$id" ] || return 1
   call='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_message","arguments":{"id":%s}}}'
-  printf "$call\n" "$id" | 'TASKMAN' mcp --ticket ${TASKMAN_TICKET:-ENG-2} --repo "$d/repo" > "$d/reading"
+  printf "$call\n" "$id" | 'TASKMAN' mcp --state "$d/state/taskman" --ticket ${TASKMAN_TICKET:-ENG-2} --repo "$d/repo" > "$d/reading"
   mv "$d/reading" "$d/read.$id"
 }
 for last; do :; done
@@ -63,7 +63,9 @@ fn tool_sends(dir: &Path, repo: &Path, to: &str) -> (bool, String) {
     let call = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": { "name": "send_message", "arguments": { "to": to, "text": "hello" } } });
     let mut child = common::taskman(dir)
-        .args(["mcp", "--ticket", "ENG-2", "--repo"])
+        .args(["mcp", "--state"])
+        .arg(dir.join("state/taskman"))
+        .args(["--ticket", "ENG-2", "--repo"])
         .arg(repo)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -115,13 +117,13 @@ fn a_session_messages_a_codex_ticket() {
     let text = read["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("the session of ENG-1") && text.contains("approves nothing"), "{text}");
     assert!(text.contains("\n    the API\n    is merged; $(rm -rf /)\n"), "{text}");
-    // Codex starts the server with little of the environment: what it needs is in the setting.
+    // Codex starts the server with little of the environment: what it needs is in its arguments.
     let launch = file("codex.launch.ENG-2");
     let server = launch.lines().find(|l| l.starts_with("mcp_servers.taskman_messages="));
     let server = server.expect("the server's setting");
-    let args = format!(r#"args=["mcp","--ticket","ENG-2","--repo",{:?}]"#, repo);
-    let state = format!("XDG_STATE_HOME={:?}", dir.join("state"));
-    assert!(server.contains(&args) && server.contains(&state), "{server}");
+    let state = dir.join("state/taskman");
+    let args = format!(r#"args=["mcp","--state",{state:?},"--ticket","ENG-2","--repo",{repo:?}]"#);
+    assert!(server.contains(&args), "{server}");
     assert!(!file("codex.launch.ENG-2").contains("API"), "the text is on no command line");
     assert_eq!(file("codex.queue"), "");
 

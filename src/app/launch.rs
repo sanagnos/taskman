@@ -362,8 +362,8 @@ fn messages_line(cli: Cli) -> String {
     } else {
         "To message a Codex session, a ticket's or an agent's, run `taskman send <KEY> \"...\"` (`-` in place of the text \
          reads it from standard input). It starts the session if it isn't running, and answers once the message has been \
-         read. A Codex session can't message you back yet: `taskman status <KEY>` and its PR show where it is. Say in the \
-         message where to put an answer you need, such as a comment on its PR."
+         read. A Codex session can't message you back yet, and what it says as it finishes doesn't reach you: \
+         `taskman status <KEY>` shows whether it's done or needs the user, and its ticket and PR. Say in the message where to put an answer you need, such as a comment on its PR."
             .into()
     }
 }

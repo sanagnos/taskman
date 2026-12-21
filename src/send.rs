@@ -1,7 +1,8 @@
 //! `taskman send KEY TEXT`: leaves a message for another session of the same project with the
 //! running taskman, which tells that session it's waiting (`app::messages`). For the sessions no
 //! CLI of theirs can message: a Codex session's. Like `taskman add` it only leaves a request in
-//! the inbox. Who sent it is the session it runs in, never something it's told.
+//! the inbox. It's sent in the name of the session its environment says it runs in, which a session
+//! allowed to run any command can change: a name to go by, not proof.
 
 use crate::add::{self, Item, Line, Request};
 use crate::cli::{self, Arg, Lexer};

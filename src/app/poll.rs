@@ -90,6 +90,8 @@ pub struct Status {
     /// Whether the session waits on a permission prompt, which one key answers (the hook's
     /// `reason`), rather than on questions or a plan, which only a hook clears.
     pub permission: bool,
+    /// Whether the user stopped its last turn, as its hook said (`Reason::Stopped`).
+    pub stopped: bool,
     /// When the session began waiting on the user, in seconds since the epoch, from the hook's
     /// record; none when it waits without one having said so (`queue`).
     pub waiting_since: Option<i64>,
@@ -130,6 +132,7 @@ impl Status {
             last_event: None,
             esc_at: None,
             permission: false,
+            stopped: false,
             waiting_since: None,
             tool: None,
             input: None,
@@ -178,6 +181,7 @@ impl Status {
         self.last_event = None;
         self.esc_at = None;
         self.permission = false;
+        self.stopped = false;
         self.amending = false;
         self.answered_at = None;
         self.review = None;

@@ -1053,6 +1053,8 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
         "SessionStart" if v["source"] == "compact" && prev.state != HookState::Unknown => {
             kept(prev)
         }
+        // Codex holds what's queued for the conversation until its user's next prompt.
+        "Interrupt" => entry(state_arg, Some(Reason::Stopped), ""),
         _ => entry(state_arg, None, ""),
     })
 }
@@ -1874,6 +1876,7 @@ mod tests {
         let state = serde_json::to_value(e.state).unwrap().as_str().unwrap().to_string();
         let reason = e.reason.map(|r| match r {
             Reason::Permission => "permission",
+            Reason::Stopped => "stopped",
             Reason::Question => "question",
         });
         Some((state, reason, e.message))
@@ -1886,6 +1889,22 @@ mod tests {
             v["reason"] = json!(r);
         }
         v
+    }
+
+    /// A turn Codex's user stopped reads apart from one that finished, until the next prompt.
+    #[test]
+    fn a_stopped_turn_says_so() {
+        let stopped = written(
+            "done",
+            &json!({ "hook_event_name": "Interrupt" }),
+            &json!({ "state": "working" }),
+        );
+        assert_eq!(
+            (stopped["state"].as_str(), stopped["reason"].as_str()),
+            (Some("done"), Some("stopped"))
+        );
+        let next = written("working", &json!({ "hook_event_name": "UserPromptSubmit" }), &stopped);
+        assert_eq!(next["reason"], Value::Null);
     }
 
     #[test]

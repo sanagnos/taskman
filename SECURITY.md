@@ -24,7 +24,7 @@ On a public repository anyone can open an issue or comment on a PR, and on a sha
 
 ### What a session can run without asking
 
-taskman gives Claude sessions permission (through `--settings`, for that session only) to run six of its own commands without a prompt. All but `taskman project add` keep to the session's own project:
+taskman gives Claude sessions permission (through `--settings`, for that session only) to run seven of its own commands without a prompt. All but `taskman project add` keep to the session's own project:
 
 - `taskman status`: reads the project's tickets and their PRs, with the project's own tracker account.
 - `taskman events`: prints the project's ticket PR and session changes as taskman saw them, as ticket keys, PR numbers and fixed words only, so nothing others wrote reaches the session through it.
@@ -32,7 +32,7 @@ taskman gives Claude sessions permission (through `--settings`, for that session
 - `taskman project add`: asks for a folder anywhere on your disk to become a project, with a first agent if the session names one. Your approval is the guard here: every request a session makes with it waits for you in taskman, which shows who asks, the folder's full path, the project's name and the agent with its whole role, and nothing is added until you approve. Sessions in the project then work in that folder with its own Claude settings, hooks included, and Claude Code may not ask whether you trust it when it's inside a folder you already trust. The session that asked still keeps to its own project.
 - `taskman move`: moves a Local files ticket between columns.
 - `taskman wake`: starts a ticket's sleeping session again, so an agent can message it.
-- `taskman send`: messages a Codex session of the same project, without asking you. The text reaches that session as a tool's answer, marked as another agent's words that approve nothing, never as if you had typed it, and there are limits on how many are sent. The session still acts under its own sandbox and approval policy.
+- `taskman send`: messages a Codex session of the same project, without asking you. The text reaches that session as a tool's answer, marked as another agent's words that approve nothing, never as if you had typed it, and there are limits on how many are sent. The sender's name it shows is the one the sending command's environment gives, so a session that can run any command could send in another's name. Messages wait as plain text in taskman's state folder, in files only your user can read, until they're read, for up to 7 days; Codex's sandbox limits what a session writes, not what it reads, so a Codex session could read another's there. Don't send secrets. The session still acts under its own sandbox and approval policy.
 
 Another project's ticket, board or repository is refused in a session, by `--project` or by the key's prefix, so text a session read in a public project can't have it read a private project's tracker with that project's account, or open sessions there, unless your permission settings let it. Claude's rules match a command's text and can't tell its arguments apart, so taskman checks this itself, by the project in the session's `TASKMAN_REPO`. To go beyond it, the session runs the command with `env -u TASKMAN_REPO` in front, which taskman's allow-list doesn't cover, so your own permission settings (Claude's mode and rules, Codex's sandbox and approval policy) decide whether it runs, asks you or is refused (auto mode can run it unasked); from your own shell any project works as before.
 

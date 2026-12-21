@@ -927,15 +927,17 @@ If the pane says a session didn't resume and shows "That session is running in t
 
 ## Codex sessions
 
-A ticket or agent can run in OpenAI's Codex CLI instead of Claude Code: in the Add form (`ctrl+a n`), set CLI to Codex. Codex sessions get the same status in the sidebar, the same panels and resume after a restart. They have none of Claude Code's own messaging, so taskman delivers messages to them.
+A ticket or agent can run in OpenAI's Codex CLI instead of Claude Code: in the Add form (`ctrl+a n`), set CLI to Codex. Codex sessions get the same status in the sidebar, the same panels and resume after a restart. They have none of Claude Code's own messaging, so taskman delivers messages to them, which needs a Codex that has `codex queue` (checked with 0.179.0).
 
 `taskman send ENG-61 "The API is merged, rebase on it"` messages a Codex ticket of the same project, or an agent by its name (`-` instead of the text reads it from standard input). Agents run it themselves, without asking you, and Codex sessions have the same as a tool, `send_message`. What to expect:
 
 - **Your typing is safe.** The message comes in as a turn of its own, once the turn that runs is over, and leaves a prompt you're writing or a question on screen alone. The pane shows a fixed line, `taskman: message 12 from another agent is waiting…`, and the session then reads the message itself, marked as another agent's words and not yours.
 - **A session that isn't running is started for it.** A Codex session you opened and never used is restarted with it. If you typed something there first, the message waits until you've sent it.
-- **Nothing gets lost.** A message is kept until it's read, for up to 7 days, also when you quit taskman; closing the ticket drops it. If the session is stopped first, it's told again when it runs.
+- **Nothing gets lost.** A message is kept until it's read, for up to 7 days, also when you quit taskman; closing the ticket drops it. If the session is stopped first, it's told again when it runs. If it's running and doesn't read it, say because Codex is logged out or at its own usage limit, taskman tells it again after 5 minutes, then after longer waits, up to 9 hours in all, and a toast asks you to look there. After that, ask the session yourself to read message 12.
+- **After Esc in Codex,** messages wait for your next prompt in that session: Codex holds them until then, and taskman doesn't type there for you. The sender is told so, and so are you.
+- **An answer to an agent in Claude Code** can't be sent back yet, and it doesn't see what the Codex session says as it finishes. So the message should say where to put the answer, such as a comment on the PR.
 - **After `/new` in Codex,** taskman hears of the new conversation only with your first prompt in it. A message sent before that goes to the old conversation, which acts on it where you don't see it; `codex resume` opens that one. So send a first prompt soon after `/new` in a session that others message.
-- **There are limits,** so two agents can't keep each other busy for ever: 16 KB a message, 5 unread for a session, 10 from one session to another in 10 minutes, and none while Codex is at its usage limit.
+- **There are limits,** so two agents can't keep each other busy for ever: 16 KB a message, 5 unread for a session, 10 from one session to another in 10 minutes, and none while Codex is at the usage limit you set in taskman's Settings (off by default).
 - **An agent in Codex hears when a ticket has gone quiet:** if the ticket finishes, needs you, ends or is closed without answering its message, taskman tells the agent once.
 
 Codex sessions can't message Claude ones yet, so a project whose agent runs in Codex works best with its tickets in Codex too. Sandboxed sessions can't be messaged. The board marks Codex tickets `codex · taskman send`. To stop a session sending, deny `Bash(taskman send:*)` in Claude Code's settings, or in Codex's `config.toml` set `enabled = false` under `[mcp_servers.taskman_messages]`, which also stops it reading what it's sent. Set `TASKMAN_CODEX` to run another `codex` command.

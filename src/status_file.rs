@@ -47,13 +47,15 @@ impl HookState {
 /// What a session that hasn't started is called, beside `HookState::word`.
 pub const NOT_STARTED: &str = "not started";
 
-/// Why a "needs" session waits on the user.
+/// Why a "needs" session waits on the user, or that the user stopped a "done" one's turn.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Reason {
     /// A permission prompt, which one key answers, so the TUI may clear it as soon as that key is
     /// pressed (`app::poll::prompt_key`).
     Permission,
+    /// Written with "done": the user stopped the turn (Codex's Interrupt hook).
+    Stopped,
     /// Questions, a plan, or a prompt of a kind taskman doesn't know: only a hook clears it.
     #[serde(other)]
     Question,
@@ -89,7 +91,8 @@ pub struct Record {
     /// started have none.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Written for "needs" only; older hooks write none, which reads as a question.
+    /// Written for "needs", where older hooks write none, which reads as a question, and for a
+    /// turn the user stopped.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
     /// The CLI's conversation id, written as `null` when the hook wasn't told one.

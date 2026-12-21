@@ -535,6 +535,7 @@ impl TicketView {
         // last record that says so, so the time runs only once no hook comes.
         self.watch.background = rec.background.filter(|tasks| *tasks > 0).map(|_| Instant::now());
         self.status.permission = rec.permission();
+        self.status.stopped = rec.reason == Some(crate::status_file::Reason::Stopped);
         self.status.tool = rec.tool;
         self.status.input = rec.input;
         self.status.message = rec.message;

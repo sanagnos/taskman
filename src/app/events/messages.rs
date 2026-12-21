@@ -6,6 +6,7 @@ use crate::message;
 use crate::store::Cli;
 use crate::util;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 // ---- `taskman send` through the inbox ------------------------------------------------------
 
@@ -56,10 +57,15 @@ fn waiting(key: &str) -> Vec<message::Message> {
     message::saved(REPO.as_ref(), key)
 }
 
-/// As the session's own tool does once it has read message `id`.
-fn read(key: &str, id: u64) {
-    let status = store::status_file_in(&store::state_dir().join("messages"), REPO.as_ref(), key);
-    std::fs::remove_file(status.with_extension("").join(format!("{id}.txt"))).unwrap();
+/// Reads message `id`, as the session's own tool does, and says what it holds.
+#[track_caller]
+fn read(key: &str, id: u64) -> String {
+    let message::Opened::Here(r) = message::open(REPO.as_ref(), key, id) else {
+        panic!("message {id} waits")
+    };
+    let text = r.text.clone();
+    r.done();
+    text
 }
 
 /// A Codex conversation `sid` its CLI has a transcript of, as ticket `key`'s.
@@ -81,11 +87,22 @@ fn runs(app: &mut App, key: &str, opening: Opening) {
 
 /// A hook of `key`'s session reports `state` in conversation `sid`.
 fn hook(app: &mut App, key: &str, state: crate::status_file::HookState, sid: &str) {
+    report(app, key, state, None, sid);
+}
+
+fn report(
+    app: &mut App,
+    key: &str,
+    state: crate::status_file::HookState,
+    reason: Option<crate::status_file::Reason>,
+    sid: &str,
+) {
     let path = store::status_file(REPO.as_ref(), key);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut r = crate::hook::status_record(state, Some(sid), None, "", 1);
     let i = index(app, key);
     r.launch = app.tickets[i].launch.clone();
+    r.reason = reason;
     std::fs::write(&path, r.to_string()).unwrap();
     app.tickets[i].status.mtime = None;
     app.poll_status();
@@ -198,6 +215,12 @@ fn an_unused_session_restarts_and_one_typed_in_waits() {
         }
         let (ok, text) = answer("0001");
         assert!(ok && text.contains("the user has typed"), "{text}");
+        // Not taken for long, as at its CLI's login: the user hears, once.
+        for hears in [true, false] {
+            app.toast = None;
+            app.untell(Instant::now() + Duration::from_secs(300));
+            assert_eq!(toast(&app).is_some_and(|t| t.contains("hasn't taken it")), hears);
+        }
         // Its first turn gives it a conversation, and then it's told.
         hook(&mut app, "ENG-61", crate::status_file::HookState::Working, "sid-61");
         pass(&mut app);
@@ -329,6 +352,132 @@ fn a_session_is_told_again_until_it_reads() {
     assert_eq!(waiting("ENG-61").len(), 1);
 }
 
+/// A session at rest that hasn't read a message is told again, after waits that outlast a limit
+/// of its CLI's own for hours, as the turn a wake-up starts can fail and take it along. The user
+/// hears as it begins and once it's over, not each time.
+#[test]
+fn a_session_at_rest_is_told_again_after_growing_waits() {
+    use crate::status_file::HookState;
+    let (mut app, queued) = app();
+    let told = || queued.lock().unwrap().len();
+    conversation(&mut app, "ENG-61", "sid-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    hook(&mut app, "ENG-61", HookState::Done, "sid-61");
+    send("0001", "acme-lead", "ENG-61", "hello");
+    pass(&mut app);
+    let minute = Duration::from_secs(60);
+    for (n, wait) in [5, 30, 120, 360].into_iter().enumerate() {
+        app.untell(Instant::now() + (wait - 1) * minute);
+        pass(&mut app);
+        assert_eq!(told(), n + 1, "before {wait} minutes");
+        app.toast = None;
+        app.untell(Instant::now() + wait * minute);
+        pass(&mut app);
+        assert_eq!(told(), n + 2, "after {wait} minutes");
+        assert_eq!(toast(&app).is_some_and(|t| t.contains("hasn't read it: look")), n == 0);
+    }
+    for hours in [1, 24] {
+        app.toast = None;
+        app.untell(Instant::now() + hours * 60 * minute);
+        pass(&mut app);
+        assert_eq!(told(), message::MOST_WAKES as usize);
+        assert_eq!(toast(&app).is_some_and(|t| t.contains("isn't told of it again")), hours == 1);
+    }
+    assert_eq!(waiting("ENG-61").len(), 1, "kept, for the user to have it read");
+}
+
+/// Codex holds what's queued once its user stopped a turn: the sender and the user hear so, and
+/// it isn't told again until a turn has gone by without the message being read.
+#[test]
+fn a_stopped_session_reads_after_the_users_next_prompt() {
+    use crate::status_file::{HookState, Reason};
+    let (mut app, queued) = app();
+    app.tickets.push(TicketView::new(agent("boss", Cli::Codex, None)));
+    conversation(&mut app, "ENG-61", "sid-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    report(&mut app, "ENG-61", HookState::Done, Some(Reason::Stopped), "sid-61");
+    send("0001", "acme-boss", "ENG-61", "hello");
+    pass(&mut app);
+    pass(&mut app);
+    let (ok, text) = answer("0001");
+    assert!(ok && text.contains("the user stopped its last turn"), "{text}");
+    assert!(toast(&app).unwrap().contains("after your next prompt"), "{:?}", toast(&app));
+    let [note] = &waiting("acme-boss")[..] else { panic!("one note") };
+    assert!(read("acme-boss", note.id).contains("The user stopped ENG-61"));
+    app.untell(Instant::now() + Duration::from_secs(24 * 3600));
+    pass(&mut app);
+    let to_it = |q: &Vec<Vec<String>>| q.iter().filter(|a| a[2] == "sid-61").count();
+    assert_eq!(to_it(&queued.lock().unwrap()), 1, "its CLI has the wake-up still");
+    // Their next prompt's turn went by, and nothing came of the wake-up.
+    hook(&mut app, "ENG-61", HookState::Working, "sid-61");
+    hook(&mut app, "ENG-61", HookState::Done, "sid-61");
+    app.untell(Instant::now() + Duration::from_secs(301));
+    pass(&mut app);
+    assert_eq!(to_it(&queued.lock().unwrap()), 2);
+}
+
+/// One put to sleep with a message unread isn't started for it at once, which would soon use up
+/// the times it's told; it's told as soon as the user starts it.
+#[test]
+fn a_session_asleep_is_not_started_at_once_for_what_it_left_unread() {
+    use crate::status_file::HookState;
+    let (mut app, queued) = app();
+    let told = || queued.lock().unwrap().len();
+    let i = index(&app, "ENG-61");
+    conversation(&mut app, "ENG-61", "sid-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    hook(&mut app, "ENG-61", HookState::Done, "sid-61");
+    send("0001", "acme-lead", "ENG-61", "hello");
+    pass(&mut app);
+    app.tickets[i].session = None;
+    app.tickets[i].asleep = true;
+    app.messages.told_long_ago();
+    pass(&mut app);
+    pass(&mut app);
+    assert_eq!((told(), app.tickets[i].start), (1, false));
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    (app.tickets[i].asleep, app.tickets[i].launch) = (false, Some("launch-2".into()));
+    pass(&mut app);
+    pass(&mut app);
+    assert_eq!(told(), 2);
+}
+
+/// No sandboxed session sends one or is sent one.
+#[test]
+fn a_sandboxed_session_has_no_messages() {
+    for (sandboxed, said) in
+        [("ENG-52", "a sandboxed session can't message others"), ("ENG-61", "sandbox")]
+    {
+        let (mut app, queued) = app();
+        let i = index(&app, sandboxed);
+        app.tickets[i].t.sandboxed = true;
+        send("0001", "ENG-52", "ENG-61", "hello");
+        pass(&mut app);
+        let (ok, text) = answer("0001");
+        assert!(!ok && text.contains(said), "{text}");
+        assert_eq!((waiting("ENG-61").len(), queued.lock().unwrap().len()), (0, 0));
+    }
+}
+
+/// A message whose text is gone without having been read is lost, not read, and its sender hears.
+#[test]
+fn a_lost_message_is_not_a_read_one() {
+    let (mut app, _) = app();
+    conversation(&mut app, "ENG-61", "sid-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    send("0001", "acme-lead", "ENG-61", "hello");
+    pass(&mut app);
+    let id = waiting("ENG-61")[0].id;
+    let project = std::fs::read_dir(store::state_dir().join("messages")).unwrap();
+    let folder = project.flatten().find(|e| e.path().is_dir()).unwrap().path();
+    std::fs::remove_file(folder.join("ENG-61").join(format!("{id}.txt"))).unwrap();
+    pass(&mut app);
+    let (ok, text) = answer("0001");
+    assert!(!ok && text.contains("was lost"), "{text}");
+    assert!(toast(&app).unwrap().contains("was lost"));
+    assert_eq!(waiting("ENG-61"), []);
+}
+
 /// Read once, a message is told of no more, whatever becomes of its session; closing a ticket
 /// with one unread tells the sender that waits.
 #[test]
@@ -381,7 +530,7 @@ fn an_agent_hears_of_a_ticket_closed_without_a_reply() {
         let tv = app.tickets.remove(i);
         app.drop_messages(&tv.t);
         let [note] = &waiting("acme-boss")[..] else { panic!("one note") };
-        let text = message::open(REPO.as_ref(), "acme-boss", note.id).unwrap().text;
+        let text = read("acme-boss", note.id);
         let closed = format!("ENG-61 was closed without a reply to message {id}.");
         assert_eq!(text == closed, !noted, "{text}");
         message::remove_all(REPO.as_ref(), "acme-boss");
@@ -408,7 +557,7 @@ fn a_long_turn_is_not_a_message_left_unread() {
     app.messages.told_long_ago();
     pass(&mut app);
     let [note] = &waiting("acme-boss")[..] else { panic!("one note") };
-    let text = message::open(REPO.as_ref(), "acme-boss", note.id).unwrap().text;
+    let text = read("acme-boss", note.id);
     assert!(text.ends_with("and hasn't read it."), "{text}");
 }
 
@@ -429,7 +578,7 @@ fn two_sessions_answering_each_other_are_stopped() {
         send(&id, from, to, "thanks!");
         pass(&mut app);
         match waiting(to).first() {
-            Some(m) => read(to, m.id),
+            Some(m) => drop(read(to, m.id)),
             None => refused.push(answer(&id).1),
         }
         pass(&mut app);
@@ -521,11 +670,10 @@ fn an_agent_hears_once_of_a_message_with_no_reply() {
         let notes = waiting("acme-boss");
         assert_eq!(notes.len(), usize::from(said.is_some()), "{state:?}");
         let (Some(said), Some(note)) = (said, notes.first()) else { continue };
-        let text = message::open(REPO.as_ref(), "acme-boss", note.id).unwrap().text;
+        let text = read("acme-boss", note.id);
         assert!(text.starts_with("ENG-61") && text.contains(said), "{text}");
         assert!(note.note.is_some() && note.wakes == 1);
         // Read, with the agent then finishing, needing the user or whatever else: silence.
-        read("acme-boss", note.id);
         for state in [HookState::Done, HookState::Needs] {
             hook(&mut app, "acme-boss", state, "sid-boss");
             hook(&mut app, "ENG-61", state, "sid-61");

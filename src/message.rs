@@ -11,7 +11,6 @@ use crate::store;
 use serde::{Deserialize, Serialize};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// The longest message, in bytes: a few pages. Anything longer is better in a file or the ticket.
 pub const MAX_TEXT: usize = 16 * 1024;
@@ -73,6 +72,12 @@ fn text(repo: &Path, key: &str, id: u64) -> PathBuf {
     folder(repo, key).join(format!("{id}.txt"))
 }
 
+/// Where message `id`'s text goes once its session has it, emptied: the record that it was read,
+/// which a text that's gone for another reason isn't.
+fn read_mark(repo: &Path, key: &str, id: u64) -> PathBuf {
+    folder(repo, key).join(format!("{id}.read"))
+}
+
 /// The number for the next message to `key`, past `last`, the highest taskman holds. Numbers go
 /// up across the whole state folder, so a session's conversation never holds two of the same; one
 /// whose files are there is skipped, as the counter isn't synced and a crash can take it back.
@@ -129,39 +134,77 @@ pub struct Reading {
 }
 
 impl Reading {
-    /// Its session has the text: it goes, which tells taskman so.
+    /// Its session has the text: it goes, which tells taskman so. Renamed first, which a full
+    /// disk or being killed can't leave half done.
     pub fn done(self) {
-        let _ = std::fs::remove_file(&self.path);
+        let mark = self.path.with_extension("read");
+        if std::fs::rename(&self.path, &mark).is_ok() {
+            // taskman may have removed it by now: never made again.
+            let _ = std::fs::OpenOptions::new().write(true).truncate(true).open(&mark);
+        }
     }
+}
+
+/// What asking for a message finds.
+pub enum Opened {
+    Here(Reading),
+    /// Another reader has it, and may yet leave it unread.
+    Busy,
+    /// It was read, is too old, or never was this session's.
+    Gone,
 }
 
 /// Message `id` for the session `key`, while it waits to be read. Any other session's number
 /// finds nothing.
-pub fn open(repo: &Path, key: &str, id: u64) -> Option<Reading> {
+pub fn open(repo: &Path, key: &str, id: u64) -> Opened {
+    let Some((m, mut file, path)) = waiting(repo, key, id) else { return Opened::Gone };
+    // SAFETY: flock on a descriptor this function owns; it reads or writes no memory.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Opened::Busy;
+    }
+    let mut bytes = Vec::new();
+    // The one that held the lock before may have read it since the file was opened.
+    if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() || !path.exists() {
+        return Opened::Gone;
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Opened::Here(Reading { m, text, path, _lock: file })
+}
+
+/// Message `id` to `key`, its text's file and where that is.
+fn waiting(repo: &Path, key: &str, id: u64) -> Option<(Message, std::fs::File, PathBuf)> {
     let m: Message = serde_json::from_slice(&std::fs::read(record(repo, key, id)).ok()?).ok()?;
     if m.to != key || m.id != id {
         return None;
     }
     let path = text(repo, key, id);
-    let mut file = std::fs::File::open(&path).ok()?;
-    // SAFETY: flock on a descriptor this function owns; it reads or writes no memory.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return None;
-    }
-    // The one that held the lock before may have read it since the file was opened.
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    path.exists().then_some(Reading { m, text, path, _lock: file })
+    Some((m, std::fs::File::open(&path).ok()?, path))
 }
 
-/// Whether `m` was read: its text is gone. A folder that can't be looked into says nothing.
-pub fn read(repo: &Path, m: &Message) -> bool {
-    text(repo, &m.to, m.id).try_exists().is_ok_and(|there| !there)
+/// What became of a message.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum State {
+    Waits,
+    Read,
+    /// Its text is gone, and nobody read it.
+    Gone,
+}
+
+/// A folder that can't be looked into says nothing: the message waits.
+pub fn state(repo: &Path, m: &Message) -> State {
+    let there = |path: PathBuf| path.try_exists().unwrap_or(true);
+    // The text first: one read between the two looks has its mark by the second.
+    if there(text(repo, &m.to, m.id)) {
+        State::Waits
+    } else if there(read_mark(repo, &m.to, m.id)) {
+        State::Read
+    } else {
+        State::Gone
+    }
 }
 
 pub fn remove(repo: &Path, m: &Message) {
-    for path in [text(repo, &m.to, m.id), record(repo, &m.to, m.id)] {
+    for path in [text, read_mark, record].map(|file| file(repo, &m.to, m.id)) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -179,12 +222,18 @@ pub fn saved(repo: &Path, key: &str) -> Vec<Message> {
     found
 }
 
-/// Removes every message to `key`, whose ticket closed.
+/// Removes every message to `key`, whose ticket closed. By their records, as another key's can
+/// share the folder.
 pub fn remove_all(repo: &Path, key: &str) {
-    let _ = std::fs::remove_dir_all(folder(repo, key));
+    for m in saved(repo, key) {
+        remove(repo, &m);
+    }
+    // Only an empty one goes.
+    let _ = std::fs::remove_dir(folder(repo, key));
 }
 
-/// Moves message `m` to its session's new key `new`: its record there first, then its text. Err leaves it where it was.
+/// Moves message `m` to its session's new key `new`: its record there first, then its
+/// text. Err leaves it where it was.
 pub fn rename(repo: &Path, m: &Message, new: &str) -> Result<Message, String> {
     let moved = Message { to: new.into(), ..m.clone() };
     save(repo, &moved)?;
@@ -197,20 +246,33 @@ pub fn rename(repo: &Path, m: &Message, new: &str) -> Result<Message, String> {
     Ok(moved)
 }
 
-/// Removes what no open ticket would: files older than a message is kept, left by a ticket closed
-/// while taskman couldn't remove them, or by a crash between a message's two files.
-pub fn sweep() {
+/// Removes at `now` what no open ticket would: messages older than one is kept, by when they were
+/// sent, but for those in `held`, left by a ticket closed while taskman couldn't remove them; and
+/// files as old with no record, left by a crash.
+pub fn sweep(held: &[u64], now: i64) {
     let old = |path: &Path| {
-        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        let age = modified.and_then(|t| t.elapsed().ok());
-        age.is_some_and(|age| age > Duration::from_secs(KEEP_SECS.unsigned_abs()))
+        let sent = std::fs::read(path.with_extension("json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Message>(&bytes).ok())
+            .map(|m| m.sent);
+        let written = || {
+            let time = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+            i64::try_from(time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()).ok()
+        };
+        sent.or_else(written).is_some_and(|at| now.saturating_sub(at) > KEEP_SECS)
+    };
+    let kept = |path: &Path| {
+        let id = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse().ok());
+        id.is_some_and(|id| held.contains(&id))
     };
     let inside = |dir: &Path| {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
         entries.map(|e| e.path()).collect::<Vec<_>>()
     };
     for session in inside(&root()).iter().flat_map(|project| inside(project)) {
-        for file in inside(&session).into_iter().filter(|f| old(f)) {
+        // Looked at together: a message's record says how old its text is.
+        let files = inside(&session).into_iter().filter(|f| !kept(f) && old(f));
+        for file in files.collect::<Vec<_>>() {
             let _ = std::fs::remove_file(file);
         }
         // Only an empty one goes.
@@ -242,18 +304,30 @@ mod tests {
         let kept = std::fs::read_to_string(record(repo, "ENG-61", a.id)).unwrap();
         assert!(!kept.contains("first"), "the text is in its own file only: {kept}");
 
-        assert!(!read(repo, &a));
-        std::fs::remove_file(text(repo, "ENG-61", a.id)).unwrap();
-        assert!(read(repo, &a) && !read(repo, &b));
+        assert_eq!(state(repo, &a), State::Waits);
+        let Opened::Here(first) = open(repo, "ENG-61", a.id) else { panic!("it waits") };
+        assert!(matches!(open(repo, "ENG-61", a.id), Opened::Busy), "one reader at a time");
+        assert_eq!((first.text.as_str(), &first.m), ("first", &a));
+        first.done();
+        assert!(matches!(open(repo, "ENG-61", a.id), Opened::Gone));
+        assert_eq!((state(repo, &a), state(repo, &b)), (State::Read, State::Waits));
+        // The mark that it was read doesn't keep what it said.
+        assert_eq!(std::fs::read(read_mark(repo, "ENG-61", a.id)).unwrap(), b"");
+        // A text that's gone any other way wasn't read.
+        let lost = send("ENG-61", "third");
+        std::fs::remove_file(text(repo, "ENG-61", lost.id)).unwrap();
+        assert_eq!(state(repo, &lost), State::Gone);
+        remove(repo, &lost);
         assert_eq!(saved(repo, "ENG-61"), [a.clone(), b.clone()]);
         remove(repo, &a);
         assert_eq!(saved(repo, "ENG-61"), [b]);
         remove_all(repo, "ENG-61");
         assert_eq!(saved(repo, "ENG-61"), []);
+        assert!(!folder(repo, "ENG-61").exists(), "nothing is left");
     }
 
-    /// Two keys can share a folder's name, so a record says whose it is; and a number is never
-    /// given twice, the counter lost included.
+    /// Two keys can share a folder's name, so a record says whose it is, and closing one leaves
+    /// the other's; and a number is never given twice, the counter lost included.
     #[test]
     fn numbers_and_owners_dont_mix() {
         let repo = Path::new(REPO);
@@ -263,6 +337,10 @@ mod tests {
         std::fs::remove_file(root().join("last")).unwrap();
         let b = send("ENG.61", "b");
         assert_ne!(a.id, b.id);
+        send("ENG_61", "c");
+        remove_all(repo, "ENG_61");
+        assert_eq!(saved(repo, "ENG_61"), []);
+        assert_eq!((state(repo, &a), state(repo, &b)), (State::Waits, State::Waits));
     }
 
     #[test]
@@ -285,24 +363,34 @@ mod tests {
             (vec![], vec![moved.clone()])
         );
         assert_eq!(moved, Message { to: "acme-boss".into(), ..m });
-        assert!(!read(repo, &moved));
+        assert_eq!(state(repo, &moved), State::Waits);
         // One that can't be moved stays as it was.
         let status = folder(repo, "acme-chief");
         std::fs::write(&status, "").unwrap();
         assert!(rename(repo, &moved, "acme-chief").is_err());
-        assert!(!read(repo, &moved) && saved(repo, "acme-boss") == [moved]);
+        assert_eq!(state(repo, &moved), State::Waits);
+        assert_eq!(saved(repo, "acme-boss"), [moved]);
     }
 
     #[test]
     fn what_is_left_behind_goes_once_its_old() {
         let repo = Path::new(REPO);
-        let (old, new) = (send("ENG-61", "old"), send("ENG-61", "new"));
-        let then =
-            std::time::SystemTime::now() - Duration::from_secs(KEEP_SECS.unsigned_abs() + 3600);
-        for path in [record(repo, "ENG-61", old.id), text(repo, "ENG-61", old.id)] {
-            std::fs::File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
-        }
-        sweep();
-        assert_eq!(saved(repo, "ENG-61"), [new]);
+        let at = |sent| store(repo, "ENG-61", None, None, "text", sent, 0).unwrap();
+        let now = 2 * KEEP_SECS;
+        let (old, held, new) = (at(100), at(100), at(now - KEEP_SECS));
+        // A record saved again later is no newer a message, and its text goes with it only.
+        save(repo, &Message { wakes: 2, ..new.clone() }).unwrap();
+        // A text with no record, of a crash long ago.
+        let orphan = text(repo, "ENG-61", 999);
+        std::fs::write(&orphan, "").unwrap();
+        let file = std::fs::File::options().write(true).open(&orphan).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100)).unwrap();
+        sweep(&[held.id], now);
+        assert_eq!(
+            saved(repo, "ENG-61").iter().map(|m| m.id).collect::<Vec<_>>(),
+            [held.id, new.id]
+        );
+        assert_eq!((state(repo, &held), state(repo, &new)), (State::Waits, State::Waits));
+        assert!(!orphan.exists() && !text(repo, "ENG-61", old.id).exists());
     }
 }
