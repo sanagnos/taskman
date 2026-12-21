@@ -28,6 +28,7 @@ mod help;
 mod inbox;
 mod input;
 mod limit;
+mod messages;
 mod mouse;
 mod poll;
 mod project_ask;

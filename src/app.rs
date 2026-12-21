@@ -58,6 +58,7 @@ mod input;
 mod launch;
 mod limit;
 mod line_edit;
+mod messages;
 mod mouse;
 #[cfg(target_os = "linux")]
 mod offer;
@@ -529,6 +530,8 @@ pub struct App {
     /// `taskman wake` requests whose sessions are starting, one per ticket, until answered
     /// (`answer_wakes`).
     waking: Vec<wake::Waking>,
+    /// The messages `taskman send` left, until they're read.
+    messages: messages::Messages,
     /// Worktree removals still running, with the names of their tickets: quitting waits for them
     /// (`may_quit`).
     removing: Vec<(Vec<String>, std::thread::JoinHandle<()>)>,
@@ -644,6 +647,7 @@ impl App {
         #[cfg(target_os = "linux")]
         app.recover_clones();
         app.load_spend();
+        app.load_messages();
         app.bin_dir = link_bin(exe);
         app.rebuild_clients();
         app.probe_keychain();
@@ -751,6 +755,7 @@ impl App {
             looks: Default::default(),
             closing: Default::default(),
             waking: Vec::new(),
+            messages: Default::default(),
             removing: Vec::new(),
             reapers: Vec::new(),
             closed_creating: Default::default(),
@@ -962,6 +967,7 @@ impl App {
         self.keep_spend(vec![spend::file(&status)]);
         let _ = std::fs::remove_file(spend::aside(&status));
         poll::remove_status_files(t);
+        self.drop_messages(t);
     }
 
     /// What sandboxed sessions said they spent in `period`, which no cap counts, as they wrote
@@ -1140,6 +1146,7 @@ impl App {
     /// still being reaped, so none runs on unattended.
     pub fn stop_sessions(&mut self) {
         self.end_wakes();
+        self.end_sends();
         self.end_asks();
         let sessions = self.tickets.iter_mut().filter_map(|tv| tv.session.take()).collect();
         let reapers = self

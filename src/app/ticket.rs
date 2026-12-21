@@ -124,6 +124,8 @@ pub struct TicketView {
     /// Which start of its session the pane runs (`launch::launch_id`), which its hooks' records
     /// name; see `takes`.
     pub(super) launch: Option<String>,
+    /// How the session the pane runs began (`messages`).
+    pub(super) opening: super::messages::Opening,
     /// A sandboxed session's Stop counter as the poll last read it from its outbox (`outbox`):
     /// any change is a turn's end.
     pub(super) outbox_stop: Option<u64>,
@@ -245,6 +247,7 @@ impl TicketView {
             name: None,
             hold: None,
             launch: None,
+            opening: Default::default(),
             outbox_stop: None,
             lock_error: None,
             gone: None,

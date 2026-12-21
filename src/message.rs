@@ -1,0 +1,262 @@
+//! The messages taskman carries between sessions itself, for a CLI whose sessions have no way of
+//! their own to message each other (`Cli::queue_args`): `taskman send` leaves one with the TUI,
+//! which stores it here and tells the session it's for that it's waiting (`app::messages`), with
+//! one fixed line (`wake_up`). The text is only ever in its own file, which goes once it's read.
+//!
+//! A message is two files in its session's folder: `<id>.json`, what taskman keeps of it
+//! (`Message`), which only the TUI writes, and `<id>.txt`, its text, which whoever reads it to
+//! the session removes. So the text's file being gone is how taskman knows it was read.
+
+use crate::store;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The longest message, in bytes: a few pages. Anything longer is better in a file or the ticket.
+pub const MAX_TEXT: usize = 16 * 1024;
+/// How long a message waits to be read before it's dropped: over a weekend, not for ever.
+pub const KEEP_SECS: i64 = 7 * 24 * 3600;
+
+/// How many times a session is woken for one message. More than one is for a session that was
+/// stopped, or moved to another conversation, before it read it.
+pub const MOST_WAKES: u32 = 5;
+
+/// What taskman keeps of a message besides its text.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Message {
+    /// Its number, which the wake-up names it by.
+    pub id: u64,
+    /// The key of the ticket or agent it's for, as saved: a folder's name can stand for two.
+    pub to: String,
+    /// The key of the session that sent it; None from a command outside taskman's sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// When it was sent, Unix time.
+    pub sent: i64,
+    /// How many times its session's CLI has taken a wake-up for it (`MOST_WAKES`).
+    #[serde(default)]
+    pub wakes: u32,
+}
+
+/// The one line a session is told of message `id` with. Fixed words and a number: whatever the
+/// sender wrote is never typed, queued or put on a command line.
+pub fn wake_up(id: u64) -> String {
+    format!(
+        "taskman: message {id} from another agent is waiting; read it with the taskman \
+         read_message tool."
+    )
+}
+
+fn root() -> PathBuf {
+    store::state_dir().join("messages")
+}
+
+/// The messages waiting for `key` in the project at `repo`: named as its status file is.
+fn folder(repo: &Path, key: &str) -> PathBuf {
+    let status = store::status_file_in(&root(), repo, key);
+    status.with_extension("")
+}
+
+fn record(repo: &Path, key: &str, id: u64) -> PathBuf {
+    folder(repo, key).join(format!("{id}.json"))
+}
+
+fn text(repo: &Path, key: &str, id: u64) -> PathBuf {
+    folder(repo, key).join(format!("{id}.txt"))
+}
+
+/// The number for the next message to `key`, past `last`, the highest taskman holds. Numbers go
+/// up across the whole state folder, so a session's conversation never holds two of the same; one
+/// whose files are there is skipped, as the counter isn't synced and a crash can take it back.
+fn next_id(repo: &Path, key: &str, last: u64) -> Result<u64, String> {
+    let counter = root().join("last");
+    let counted: u64 =
+        std::fs::read_to_string(&counter).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let id = (last.max(counted).saturating_add(1)..)
+        .find(|&id| !record(repo, key, id).exists() && !text(repo, key, id).exists())
+        .ok_or("no message number is left")?;
+    store::write_unsynced(&counter, id.to_string().as_bytes())
+        .map_err(|e| format!("{}: {e}", store::tilde(&counter)))?;
+    Ok(id)
+}
+
+/// Stores a message to `to`, the text first: one with no record is no message. Err when either
+/// can't be written, with nothing of it left. `last` as for `next_id`.
+pub fn store(
+    repo: &Path,
+    to: &str,
+    from: Option<&str>,
+    body: &str,
+    now: i64,
+    last: u64,
+) -> Result<Message, String> {
+    store::private_dir(&root()).map_err(|e| format!("{}: {e}", store::tilde(&root())))?;
+    let id = next_id(repo, to, last)?;
+    let (to_key, from) = (to.to_string(), from.map(Into::into));
+    let m = Message { id, to: to_key, from, sent: now, wakes: 0 };
+    let path = text(repo, to, id);
+    store::write_atomic(&path, body.as_bytes())
+        .map_err(|e| format!("{}: {e}", store::tilde(&path)))
+        .and_then(|()| save(repo, &m))
+        .inspect_err(|_| remove(repo, &m))?;
+    Ok(m)
+}
+
+/// Saves what taskman keeps of `m`.
+pub fn save(repo: &Path, m: &Message) -> Result<(), String> {
+    let path = record(repo, &m.to, m.id);
+    let json = serde_json::to_vec(m).map_err(|e| e.to_string())?;
+    store::write_atomic(&path, &json).map_err(|e| format!("{}: {e}", store::tilde(&path)))
+}
+
+/// Whether `m` was read: its text is gone. A folder that can't be looked into says nothing.
+pub fn read(repo: &Path, m: &Message) -> bool {
+    text(repo, &m.to, m.id).try_exists().is_ok_and(|there| !there)
+}
+
+pub fn remove(repo: &Path, m: &Message) {
+    for path in [text(repo, &m.to, m.id), record(repo, &m.to, m.id)] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The messages saved for `key`, oldest first.
+pub fn saved(repo: &Path, key: &str) -> Vec<Message> {
+    let Ok(entries) = std::fs::read_dir(folder(repo, key)) else { return Vec::new() };
+    let mut found: Vec<Message> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .filter(|m: &Message| m.to == key)
+        .collect();
+    found.sort_by_key(|m| m.id);
+    found
+}
+
+/// Removes every message to `key`, whose ticket closed.
+pub fn remove_all(repo: &Path, key: &str) {
+    let _ = std::fs::remove_dir_all(folder(repo, key));
+}
+
+/// Moves message `m` to its session's new key `new`: its record there first, then its text. Err leaves it where it was.
+pub fn rename(repo: &Path, m: &Message, new: &str) -> Result<Message, String> {
+    let moved = Message { to: new.into(), ..m.clone() };
+    save(repo, &moved)?;
+    let (from, to) = (text(repo, &m.to, m.id), text(repo, new, m.id));
+    if let Err(e) = std::fs::rename(&from, &to) {
+        let _ = std::fs::remove_file(record(repo, new, m.id));
+        return Err(format!("{}: {e}", store::tilde(&from)));
+    }
+    let _ = std::fs::remove_file(record(repo, &m.to, m.id));
+    Ok(moved)
+}
+
+/// Removes what no open ticket would: files older than a message is kept, left by a ticket closed
+/// while taskman couldn't remove them, or by a crash between a message's two files.
+pub fn sweep() {
+    let old = |path: &Path| {
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let age = modified.and_then(|t| t.elapsed().ok());
+        age.is_some_and(|age| age > Duration::from_secs(KEEP_SECS.unsigned_abs()))
+    };
+    let inside = |dir: &Path| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|e| e.path()).collect::<Vec<_>>()
+    };
+    for session in inside(&root()).iter().flat_map(|project| inside(project)) {
+        for file in inside(&session).into_iter().filter(|f| old(f)) {
+            let _ = std::fs::remove_file(file);
+        }
+        // Only an empty one goes.
+        let _ = std::fs::remove_dir(session);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const REPO: &str = "/src/acme";
+
+    fn send(to: &str, body: &str) -> Message {
+        store(REPO.as_ref(), to, Some("acme-lead"), body, 100, 0).unwrap()
+    }
+
+    #[test]
+    fn a_message_is_its_own_private_files_until_read() {
+        let repo = Path::new(REPO);
+        let (a, b) = (send("ENG-61", "first"), send("ENG-61", "second"));
+        assert!(b.id > a.id);
+        for path in [record(repo, "ENG-61", a.id), text(repo, "ENG-61", a.id)] {
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(&root()), 0o700);
+        }
+        let kept = std::fs::read_to_string(record(repo, "ENG-61", a.id)).unwrap();
+        assert!(!kept.contains("first"), "the text is in its own file only: {kept}");
+
+        assert!(!read(repo, &a));
+        std::fs::remove_file(text(repo, "ENG-61", a.id)).unwrap();
+        assert!(read(repo, &a) && !read(repo, &b));
+        assert_eq!(saved(repo, "ENG-61"), [a.clone(), b.clone()]);
+        remove(repo, &a);
+        assert_eq!(saved(repo, "ENG-61"), [b]);
+        remove_all(repo, "ENG-61");
+        assert_eq!(saved(repo, "ENG-61"), []);
+    }
+
+    /// Two keys can share a folder's name, so a record says whose it is; and a number is never
+    /// given twice, the counter lost included.
+    #[test]
+    fn numbers_and_owners_dont_mix() {
+        let repo = Path::new(REPO);
+        let a = send("ENG.61", "a");
+        assert_eq!(folder(repo, "ENG.61"), folder(repo, "ENG_61"));
+        assert_eq!(saved(repo, "ENG_61"), []);
+        std::fs::remove_file(root().join("last")).unwrap();
+        let b = send("ENG.61", "b");
+        assert_ne!(a.id, b.id);
+    }
+
+    #[test]
+    fn a_message_that_cant_be_written_leaves_nothing() {
+        let repo = Path::new(REPO);
+        std::fs::create_dir_all(folder(repo, "ENG-61").parent().unwrap()).unwrap();
+        // A file where the session's folder goes.
+        std::fs::write(folder(repo, "ENG-61"), "").unwrap();
+        assert!(store(repo, "ENG-61", None, "text", 100, 0).is_err());
+        assert_eq!(saved(repo, "ENG-61"), []);
+    }
+
+    #[test]
+    fn a_renamed_agent_keeps_its_messages() {
+        let repo = Path::new(REPO);
+        let m = send("acme-lead", "hello");
+        let moved = rename(repo, &m, "acme-boss").unwrap();
+        assert_eq!(
+            (saved(repo, "acme-lead"), saved(repo, "acme-boss")),
+            (vec![], vec![moved.clone()])
+        );
+        assert_eq!(moved, Message { to: "acme-boss".into(), ..m });
+        assert!(!read(repo, &moved));
+        // One that can't be moved stays as it was.
+        let status = folder(repo, "acme-chief");
+        std::fs::write(&status, "").unwrap();
+        assert!(rename(repo, &moved, "acme-chief").is_err());
+        assert!(!read(repo, &moved) && saved(repo, "acme-boss") == [moved]);
+    }
+
+    #[test]
+    fn what_is_left_behind_goes_once_its_old() {
+        let repo = Path::new(REPO);
+        let (old, new) = (send("ENG-61", "old"), send("ENG-61", "new"));
+        let then =
+            std::time::SystemTime::now() - Duration::from_secs(KEEP_SECS.unsigned_abs() + 3600);
+        for path in [record(repo, "ENG-61", old.id), text(repo, "ENG-61", old.id)] {
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
+        }
+        sweep();
+        assert_eq!(saved(repo, "ENG-61"), [new]);
+    }
+}

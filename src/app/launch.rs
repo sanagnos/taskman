@@ -3,6 +3,7 @@
 //! session handed to another terminal keeps all of it.
 
 use super::App;
+use super::messages::Opening;
 use super::sleep::Watch;
 use crate::coding_cli::ForkStart;
 use crate::session_ids::{self, Claim};
@@ -612,6 +613,11 @@ impl App {
                 let mut args = t.cli.args(session, &brief, resume, &hooks);
                 if t.prompt_snapshot_off {
                     args.extend(t.cli.no_prompt_snapshot());
+                }
+                // Its first prompt, when a message waits for a session with no conversation yet:
+                // last, where a CLI takes one.
+                if let Opening::Prompt(Some(id)) = self.opening(t, resume.is_some()) {
+                    args.push(crate::message::wake_up(id));
                 }
                 args
             }

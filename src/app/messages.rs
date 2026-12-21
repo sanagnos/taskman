@@ -1,0 +1,646 @@
+//! The TUI's side of `taskman send`: takes a message for a session whose CLI can be told that one
+//! is waiting (`Cli::queue_args`), stores it (`message`), and wakes the session with one fixed
+//! line. Nothing is ever typed into a session: a key sent to a CLI answers whatever is on its
+//! screen, a menu or a permission prompt included.
+//!
+//! How the wake-up gets there depends on the session (`Step`), looked at afresh on every status
+//! poll until its CLI has it: a conversation the CLI knows gets it through the CLI's own queue,
+//! and a session that has had no turn yet has no conversation to queue for, so it starts with the
+//! wake-up as its first prompt.
+//!
+//! A message is done with when it's read, never when its session was told of it: a session that's
+//! stopped before it reads, or moves to another conversation, is told again (`App::untell`), and
+//! so is every one with a message unread when taskman starts. A second wake-up for a message is
+//! harmless, as it finds the message read, and there are `message::MOST_WAKES` at most.
+
+use super::poll::AgentState;
+use super::sync::Msg;
+use super::{App, Id};
+use crate::add::{self, Item, Line, Request};
+use crate::message::{self, Message};
+use crate::store::Cli;
+use crate::store::Ticket;
+use crate::{send, untrusted, util};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// The most messages waiting to be read by one session: past it, more only pile up.
+const MOST_WAITING: usize = 5;
+/// The most one session sends another within `RATE_WINDOW`: two agents that answer each other
+/// without end stop here, and are told to ask the user.
+const MOST_SENT: usize = 10;
+const RATE_WINDOW: Duration = Duration::from_secs(600);
+/// How many times a wake-up is tried, and how long after a failure: a conversation that has just
+/// begun can take a moment to be one its CLI finds.
+const TRIES: u32 = 3;
+const RETRY: Duration = Duration::from_secs(2);
+/// How long until the next try once `TRIES` have failed, for a message its sender was told is
+/// kept.
+const RETRY_LATER: Duration = Duration::from_secs(300);
+/// How long after it was told a session at rest should have read a message: well over what its
+/// CLI takes to look at its queue. And how long one that's down has to start.
+const UNREAD: Duration = Duration::from_secs(120);
+/// `message::KEEP_SECS` in words.
+const KEEP_DAYS: i64 = message::KEEP_SECS / (24 * 3600);
+/// How long the CLI's queue command may take.
+const QUEUE_WAIT: Duration = Duration::from_secs(10);
+/// How many whole seconds of the command's `reply_by` are left when it's answered that the
+/// message is still waiting (as `wake::MARGIN`).
+const MARGIN: i64 = 3;
+
+/// Runs the CLI's own queue command: the CLI, the ticket's folder, and its arguments.
+pub(super) type Queuer =
+    dyn Fn(Cli, &std::path::Path, &[String]) -> Result<(), String> + Send + Sync;
+
+/// How the session a pane runs began, which says whether its CLI has a conversation to queue for
+/// before a hook has said so: Codex runs none until the first prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Opening {
+    /// A new conversation with nothing said: the CLI has none until the user types.
+    #[default]
+    Empty,
+    /// A new conversation that started with a prompt of taskman's: message N's wake-up, or what a
+    /// fork is told.
+    Prompt(Option<u64>),
+    /// The ticket's own conversation, carried on.
+    Resumed,
+}
+
+/// Where a session was told of a message: what holds the wake-up is gone with either.
+#[derive(Debug)]
+struct Told {
+    /// The start of the session it was told in (`TicketView::launch`), or, `down`, the one before
+    /// the start that will bring the wake-up out of its CLI's queue.
+    launch: Option<String>,
+    down: bool,
+    /// The conversation, when known.
+    thread: Option<String>,
+    at: Instant,
+}
+
+/// A message not read yet, and where its wake-up is.
+struct Post {
+    repo: PathBuf,
+    m: Message,
+    /// None until its session is told, and again when it has to be told once more.
+    told: Option<Told>,
+    /// The CLI's queue command runs, for this conversation.
+    queueing: Option<String>,
+    failed: u32,
+    /// No try before this.
+    retry_at: Option<Instant>,
+    /// Its session was in a turn as it was queued, so it's read only after that.
+    busy: bool,
+}
+
+impl Post {
+    fn new(repo: PathBuf, m: Message) -> Self {
+        Self { repo, m, told: None, queueing: None, failed: 0, retry_at: None, busy: false }
+    }
+
+    fn is_for(&self, t: &Ticket) -> bool {
+        t.is(&self.repo, &self.m.to)
+    }
+
+    /// Whether its session is still to be told of it.
+    fn untold(&self) -> bool {
+        self.told.is_none() && self.m.wakes < message::MOST_WAKES
+    }
+
+    /// Its session's CLI has a wake-up for it.
+    fn tell(&mut self, told: Told) {
+        self.told = Some(told);
+        self.m.wakes += 1;
+        // Only the count is saved: one that can't be is a wake-up more after a restart.
+        let _ = message::save(&self.repo, &self.m);
+    }
+}
+
+/// A `taskman send` not answered yet.
+struct Sending {
+    id: String,
+    req: Request,
+    /// The message's number, which no other message has.
+    message: u64,
+    /// When to answer that it's still waiting (as `wake::Waking::until`).
+    until: Instant,
+}
+
+/// What `taskman send` is doing: see the module.
+pub(super) struct Messages {
+    /// Oldest first.
+    posts: Vec<Post>,
+    sending: Vec<Sending>,
+    /// Who sent whom one within `RATE_WINDOW`: the project, the sender and the session it's for.
+    sent: Vec<(PathBuf, Option<String>, String, Instant)>,
+    pub(super) queue: Arc<Queuer>,
+}
+
+#[cfg(test)]
+impl Messages {
+    pub(super) fn queueing(&self) -> bool {
+        self.posts.iter().any(|p| p.queueing.is_some())
+    }
+
+    /// As though the wait after a failed try were over.
+    pub(super) fn retry_now(&mut self) {
+        self.posts.iter_mut().for_each(|p| p.retry_at = None);
+    }
+}
+
+impl Default for Messages {
+    fn default() -> Self {
+        Self {
+            posts: Vec::new(),
+            sending: Vec::new(),
+            sent: Vec::new(),
+            queue: Arc::new(|cli, cwd, args| cli.queue(cwd, args, QUEUE_WAIT)),
+        }
+    }
+}
+
+/// What comes next for the oldest message a session hasn't been woken for.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// Queue the wake-up for this conversation; a session that's down then starts.
+    Queue(String),
+    /// Start the session, with the wake-up as its first prompt (`App::opening`).
+    Start,
+    /// As `Start`, in place of a session that runs but has had no turn and no input: nothing in
+    /// it is lost, and nothing else reaches it without typing.
+    Restart,
+    Wait(Why),
+}
+
+/// Why a message waits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Why {
+    /// Its session is starting: on the next poll, or once the user answers its CLI.
+    Soon,
+    /// The user has typed in a session with no conversation yet: a restart would lose that.
+    FirstTurn,
+    Worktree,
+    Away,
+    Review,
+    Ended,
+    Limit,
+}
+
+impl App {
+    /// The messages saved for the open sessions, as taskman starts, and what no open one has
+    /// left removed.
+    pub(super) fn load_messages(&mut self) {
+        message::sweep();
+        for tv in &self.tickets {
+            for m in message::saved(&tv.t.repo, &tv.t.key) {
+                self.messages.posts.push(Post::new(tv.t.repo.clone(), m));
+            }
+        }
+    }
+
+    /// A `taskman send` request. One `queued` (taken after its command stopped waiting) is
+    /// dropped: the command said taskman may not have it.
+    pub(super) fn send_requested(&mut self, id: String, req: Request, queued: bool) {
+        if queued {
+            return;
+        }
+        let taken = self.take_message(&req);
+        match taken {
+            Err(e) => add::reply(&id, &req, &[Line::err(e)]),
+            Ok(message) => {
+                let left = req.reply_by.saturating_sub(util::now()).saturating_sub(MARGIN).max(0);
+                let until = Instant::now() + Duration::from_secs(left.unsigned_abs());
+                self.messages.sending.push(Sending { id, req, message, until });
+            }
+        }
+    }
+
+    /// Stores the message `req` holds, once nothing refuses it; its number.
+    fn take_message(&mut self, req: &Request) -> Result<u64, String> {
+        // The command sends one, checked, but anything can write to the inbox.
+        let [Item::Send { to, text, from }] = &req.items[..] else {
+            return Err("a send holds one message and nothing else".into());
+        };
+        send::check(text)?;
+        let find = |key: &str| self.tickets.iter().position(|tv| tv.t.is(&req.repo, key));
+        let Some(i) = find(to) else {
+            return Err(format!("{} isn't open in taskman", untrusted::line(to)));
+        };
+        let shown = self.tickets[i].t.display().to_string();
+        if let Some(from) = from {
+            let Some(s) = find(from) else {
+                return Err("this session's ticket is no longer in taskman".into());
+            };
+            if s == i {
+                return Err("that's this session itself".into());
+            }
+            if self.sandboxed(&self.tickets[s].t) {
+                return Err("a sandboxed session can't message others".into());
+            }
+        }
+        let now = Instant::now();
+        self.refuses_messages(i, now)
+            .map_or(Ok(()), |why| Err(format!("{shown} wasn't messaged: {why}")))?;
+        let waiting = self.messages.posts.iter().filter(|p| p.is_for(&self.tickets[i].t)).count();
+        if waiting >= MOST_WAITING {
+            return Err(format!(
+                "{shown} has {waiting} messages it hasn't read, the most taskman keeps for it: \
+                 wait until it has read some"
+            ));
+        }
+        self.messages.sent.retain(|(.., at)| now.saturating_duration_since(*at) < RATE_WINDOW);
+        let sent: Vec<Instant> = (self.messages.sent.iter())
+            .filter(|(repo, by, key, _)| *repo == req.repo && by == from && key == to)
+            .map(|(.., at)| *at)
+            .collect();
+        if sent.len() >= MOST_SENT {
+            let left = RATE_WINDOW.saturating_sub(now.saturating_duration_since(sent[0]));
+            return Err(format!(
+                "{shown} has had {MOST_SENT} messages from here in {} minutes, the most taskman \
+                 passes on; the next can go in {} min. If the two of you are only answering each \
+                 other, stop, and tell the user where things stand",
+                RATE_WINDOW.as_secs() / 60,
+                left.as_secs().div_ceil(60)
+            ));
+        }
+        let last = self.messages.posts.iter().map(|p| p.m.id).max().unwrap_or(0);
+        let m = message::store(&req.repo, to, from.as_deref(), text, util::now(), last)
+            .map_err(|e| format!("the message couldn't be stored: {e}"))?;
+        let id = m.id;
+        self.messages.sent.push((req.repo.clone(), from.clone(), to.clone(), now));
+        self.messages.posts.push(Post::new(req.repo.clone(), m));
+        Ok(id)
+    }
+
+    /// Why ticket `i`'s session isn't sent messages now, if it isn't.
+    fn refuses_messages(&self, i: usize, now: Instant) -> Option<String> {
+        let t = &self.tickets[i].t;
+        if !t.cli.takes_messages() {
+            let cli = t.cli.label();
+            return Some(format!(
+                "it runs in {cli}; a {cli} session messages it as {} with SendMessage, and no \
+                 other can yet",
+                self.session_name(i)
+            ));
+        }
+        if self.sandboxed(t) {
+            return Some("it runs sandboxed, and a sandboxed session can't be messaged".into());
+        }
+        match self.message_step(i, now) {
+            Step::Wait(why @ (Why::Away | Why::Review | Why::Ended | Why::Limit)) => {
+                Some(self.why_waits(i, why))
+            }
+            _ => None,
+        }
+    }
+
+    /// `why` ticket `i`'s message waits, in words for its sender.
+    fn why_waits(&self, i: usize, why: Why) -> String {
+        match why {
+            Why::Soon => "its session is starting, or waits for the user".into(),
+            Why::FirstTurn => "the user has typed in its session, which has had no turn yet; it \
+                               gets the message after its first"
+                .into(),
+            Why::Worktree => "its session starts once its worktree is made".into(),
+            Why::Away => "its session runs in another terminal (taskman resume); the user brings \
+                          it back to taskman"
+                .into(),
+            Why::Review => "what a sandboxed session committed on its branch would run outside \
+                            the sandbox, so the user looks at it first"
+                .into(),
+            Why::Ended => {
+                "its session ended; taskman shows the user why, and they start it again".into()
+            }
+            Why::Limit => self.limit_refusal(self.tickets[i].t.cli),
+        }
+    }
+
+    /// How ticket `i`'s session is told of a message at `now`. By what taskman knows, never by
+    /// what its screen shows.
+    fn message_step(&self, i: usize, now: Instant) -> Step {
+        let tv = &self.tickets[i];
+        if tv.away.is_some() {
+            return Step::Wait(Why::Away);
+        }
+        if self.held(tv) || self.stops_at_limit(i, now) {
+            return Step::Wait(Why::Limit);
+        }
+        let known = || match &tv.t.session_id {
+            Some(sid) => Step::Queue(sid.clone()),
+            None => Step::Wait(Why::Soon),
+        };
+        if let Some(s) = tv.session.as_ref().filter(|s| !s.exited()) {
+            return match tv.opening {
+                // Its hooks said which conversation it's on.
+                _ if tv.status.reported() => known(),
+                Opening::Resumed => known(),
+                Opening::Prompt(_) => Step::Wait(Why::Soon),
+                Opening::Empty if s.typed() => Step::Wait(Why::FirstTurn),
+                Opening::Empty => Step::Restart,
+            };
+        }
+        if tv.t.held() {
+            return Step::Wait(Why::Review);
+        }
+        if tv.waiting() {
+            return Step::Wait(Why::Worktree);
+        }
+        if tv.reaping() || tv.preflighting() || tv.gh_pending() {
+            return Step::Wait(Why::Soon);
+        }
+        if !tv.dormant() {
+            return Step::Wait(Why::Ended);
+        }
+        match self.resumes(&tv.t) {
+            Some((sid, _)) => Step::Queue(sid.to_string()),
+            None => Step::Start,
+        }
+    }
+
+    /// How a new session of `t`, which resumes a conversation or not, begins: with the wake-up of
+    /// the oldest message waiting for it, when its CLI has no conversation to queue it for.
+    pub(super) fn opening(&self, t: &Ticket, resumes: bool) -> Opening {
+        if resumes {
+            return Opening::Resumed;
+        }
+        // A fork starts with what it's told of itself, and its messages come after that turn.
+        if t.fork.is_some() {
+            return Opening::Prompt(None);
+        }
+        let next = (self.messages.posts.iter())
+            .find(|p| p.is_for(t) && p.untold() && t.cli.takes_messages());
+        next.map_or(Opening::Empty, |p| Opening::Prompt(Some(p.m.id)))
+    }
+
+    /// Moves every message on, and answers the sends that have waited for that. Runs on every
+    /// status poll, after the hooks' reports and the inbox are read.
+    pub(super) fn deliver_messages(&mut self) {
+        if self.messages.posts.is_empty() && self.messages.sending.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.opened();
+        self.untell(now);
+        self.settle_read(util::now());
+        for i in 0..self.tickets.len() {
+            let t = &self.tickets[i].t;
+            // One at a time, in the order they were sent.
+            let next = self.messages.posts.iter().position(|p| p.is_for(t) && p.untold());
+            let Some(n) = next else { continue };
+            let post = &self.messages.posts[n];
+            if post.queueing.is_some() || post.retry_at.is_some_and(|at| now < at) {
+                continue;
+            }
+            match self.message_step(i, now) {
+                Step::Queue(thread) => self.queue_wake_up(i, n, &thread),
+                Step::Start => self.start_for_message(i),
+                Step::Restart => {
+                    // Looked at just now, on the thread every key goes through: nothing can have
+                    // been typed since.
+                    let tv = &mut self.tickets[i];
+                    tv.stop_session();
+                    tv.status.state = AgentState::NotStarted;
+                    self.start_for_message(i);
+                }
+                Step::Wait(_) => {}
+            }
+        }
+        self.answer_sends(now);
+    }
+
+    /// Asks for ticket `i`'s session, which is down, as a wake does: `ensure_selected_session`
+    /// starts it, once its last CLI is gone.
+    fn start_for_message(&mut self, i: usize) {
+        let tv = &mut self.tickets[i];
+        (tv.start, tv.woken) = (true, true);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes the wake-ups sessions started with, once a hook of that start reports: Codex runs
+    /// its first as the prompt is taken, and not while its question about the folder waits.
+    fn opened(&mut self) {
+        for tv in &mut self.tickets {
+            if let Opening::Prompt(Some(id)) = tv.opening
+                && tv.status.reported()
+                && let Some(p) = self.messages.posts.iter_mut().find(|p| p.m.id == id)
+            {
+                tv.opening = Opening::Prompt(None);
+                p.tell(Told {
+                    launch: tv.launch.clone(),
+                    down: false,
+                    thread: tv.t.session_id.clone(),
+                    at: Instant::now(),
+                });
+            }
+        }
+    }
+
+    /// Forgets that a session was told of a message it hasn't read, once what it was told in is
+    /// over: its session ended or was started again, or is on another conversation (Codex's
+    /// `/new`), or the start it was to be told in never came. It's then told again, as a session
+    /// is the first time.
+    fn untell(&mut self, now: Instant) {
+        for p in self.messages.posts.iter_mut() {
+            let Some(tv) = self.tickets.iter().find(|tv| p.is_for(&tv.t)) else { continue };
+            let Some(told) = &mut p.told else { continue };
+            let running = tv.session.as_ref().is_some_and(|s| !s.exited());
+            if told.down && running && tv.launch != told.launch {
+                (told.launch, told.down) = (tv.launch.clone(), false);
+            }
+            let over = if told.down {
+                let waited = now.saturating_duration_since(told.at) >= UNREAD;
+                !running && !tv.start && !tv.reaping() && waited
+            } else {
+                let moved = told.thread.is_some() && told.thread != tv.t.session_id;
+                !running || tv.launch != told.launch || moved
+            };
+            if over {
+                p.told = None;
+            }
+        }
+    }
+
+    /// Lets go of the messages that were read, and of those too old to be.
+    fn settle_read(&mut self, now: i64) {
+        let done: Vec<(u64, Line)> = self
+            .messages
+            .posts
+            .iter()
+            .filter_map(|p| {
+                let to = untrusted::line(&self.shown_name(&p.repo, &p.m.to));
+                if message::read(&p.repo, &p.m) {
+                    return Some((p.m.id, Line::ok(format!("{to} has read message {}", p.m.id))));
+                }
+                let old = now.saturating_sub(p.m.sent) > message::KEEP_SECS;
+                old.then(|| (p.m.id, Line::err(format!("{to} never read message {}", p.m.id))))
+            })
+            .collect();
+        for (id, line) in done {
+            // Its sender's command has long been answered: the user hears.
+            if !line.ok {
+                self.warn(format!("{} in {KEEP_DAYS} days: it's dropped", line.text));
+            }
+            self.finish_message(id, line);
+        }
+    }
+
+    /// What the session `key` in `repo` is called, or its key once it's closed.
+    fn shown_name(&self, repo: &std::path::Path, key: &str) -> String {
+        let tv = self.tickets.iter().find(|tv| tv.t.is(repo, key));
+        tv.map_or_else(|| key.to_string(), |tv| tv.t.display().to_string())
+    }
+
+    /// Message `id` is over, as `line` says to whoever still waits for it.
+    fn finish_message(&mut self, id: u64, line: Line) {
+        if let Some(n) = self.messages.posts.iter().position(|p| p.m.id == id) {
+            let p = self.messages.posts.remove(n);
+            message::remove(&p.repo, &p.m);
+        }
+        if let Some(n) = self.messages.sending.iter().position(|s| s.message == id) {
+            let s = self.messages.sending.remove(n);
+            add::reply(&s.id, &s.req, &[line]);
+        }
+    }
+
+    /// Queues post `n`'s wake-up for conversation `thread` of ticket `i`, off the UI thread.
+    fn queue_wake_up(&mut self, i: usize, n: usize, thread: &str) {
+        let t = &self.tickets[i].t;
+        let post = &mut self.messages.posts[n];
+        let id = post.m.id;
+        let Some(args) = t.cli.queue_args(thread, &message::wake_up(id)) else { return };
+        post.queueing = Some(thread.to_string());
+        let (cli, cwd, queue) = (t.cli, t.cwd.clone(), self.messages.queue.clone());
+        self.reporter().spawn(
+            format!("telling {} of a message", t.display()),
+            move || Msg::Queued(id, queue(cli, &cwd, &args)),
+            move |e| Msg::Queued(id, Err(e)),
+        );
+    }
+
+    /// The CLI took message `id`'s wake-up, or didn't.
+    pub(super) fn wake_up_queued(&mut self, id: u64, res: Result<(), String>) {
+        let Some(n) = self.messages.posts.iter().position(|p| p.m.id == id) else { return };
+        let post = &mut self.messages.posts[n];
+        let thread = post.queueing.take();
+        let i = self.tickets.iter().position(|tv| post.is_for(&tv.t));
+        if let Err(e) = res {
+            post.failed += 1;
+            let failed = post.failed;
+            let later = if failed < TRIES { RETRY } else { RETRY_LATER };
+            post.retry_at = Some(Instant::now() + later);
+            if failed < TRIES {
+                return;
+            }
+            let to = i.map_or_else(|| post.m.to.clone(), |i| self.tickets[i].t.display().into());
+            let to = untrusted::line(&to);
+            // Dropped only with its sender there to hear it: any other was told that it's kept.
+            if self.messages.sending.iter().any(|s| s.message == id) {
+                self.finish_message(id, Line::err(format!("{to} wasn't messaged: {e}")));
+            } else if failed == TRIES {
+                self.warn(format!("{to} couldn't be told of a message, which taskman keeps: {e}"));
+            }
+            return;
+        }
+        post.failed = 0;
+        let Some(i) = i else { return };
+        let tv = &mut self.tickets[i];
+        let running = tv.session.as_ref().is_some_and(|s| !s.exited());
+        post.busy = running && matches!(tv.status.state, AgentState::Working | AgentState::Needs);
+        let at = Instant::now();
+        post.tell(Told { launch: tv.launch.clone(), down: !running, thread, at });
+        // As after a wake (`App::wake_requested`): not put to sleep before it has looked.
+        (tv.watch.selected, tv.watch.fresh) = (at, true);
+        // Down, it reads its queue once it's up.
+        if !running && tv.dormant() {
+            self.start_for_message(i);
+        }
+    }
+
+    /// Answers the sends whose message waits for something that won't come soon, or has waited
+    /// as long as the command does.
+    fn answer_sends(&mut self, now: Instant) {
+        let sending = std::mem::take(&mut self.messages.sending);
+        for s in sending {
+            match self.send_state(&s, now) {
+                Some(line) => add::reply(&s.id, &s.req, &[line]),
+                None => self.messages.sending.push(s),
+            }
+        }
+    }
+
+    /// The answer for send `s` at `now`, or None while it waits.
+    fn send_state(&self, s: &Sending, now: Instant) -> Option<Line> {
+        let id = s.message;
+        let Some(p) = self.messages.posts.iter().find(|p| p.m.id == id) else {
+            return Some(Line::err(format!("message {id} is gone: its session was closed")));
+        };
+        let i = self.tickets.iter().position(|tv| p.is_for(&tv.t))?;
+        let to = untrusted::line(self.tickets[i].t.display());
+        let why = match &p.told {
+            Some(_) => {
+                p.busy.then(|| "it's in a turn, and reads the message when that ends".to_string())
+            }
+            None if p.queueing.is_some() => None,
+            None => match self.message_step(i, now) {
+                Step::Wait(why) if why != Why::Soon => Some(self.why_waits(i, why)),
+                _ => None,
+            },
+        };
+        let why = why.or_else(|| {
+            let late = "its session has been told, or is starting, and hasn't got to it";
+            (now >= s.until).then(|| late.to_string())
+        })?;
+        Some(Line::ok(format!(
+            "Message {id} waits for {to}: {why}. It stays there until it's read; don't send it \
+             again"
+        )))
+    }
+
+    /// Ticket `t` closed: its messages go with it.
+    pub(super) fn drop_messages(&mut self, t: &Ticket) {
+        self.messages.posts.retain(|p| !p.is_for(t));
+        message::remove_all(&t.repo, &t.key);
+    }
+
+    /// Agent `old` has the key `new` now, for the messages to it and from it. One that can't be
+    /// moved is lost with the old key, which its sender or the user is told.
+    pub(super) fn rename_messages(&mut self, old: &Id, new: &str) {
+        let mut lost = Vec::new();
+        for p in self.messages.posts.iter_mut().filter(|p| p.repo == old.0) {
+            if p.m.from.as_ref() == Some(&old.1) {
+                p.m.from = Some(new.into());
+                let _ = message::save(&p.repo, &p.m);
+            }
+            if p.m.to != old.1 {
+                continue;
+            }
+            // Its files are gone already; the one read meanwhile is let go by the next pass.
+            if message::read(&p.repo, &p.m) {
+                p.m.to = new.into();
+                continue;
+            }
+            match message::rename(&p.repo, &p.m, new) {
+                Ok(m) => p.m = m,
+                Err(e) => lost.push((p.m.id, e)),
+            }
+        }
+        for (id, e) in lost {
+            self.warn(format!("Message {id} was lost as its agent was renamed: {e}"));
+            self.finish_message(id, Line::err(format!("message {id} was lost: {e}")));
+        }
+    }
+
+    /// Answers every send still waiting: taskman is quitting, and keeps their messages.
+    pub(super) fn end_sends(&mut self) {
+        for s in std::mem::take(&mut self.messages.sending) {
+            let line = Line::ok(format!(
+                "taskman quit before message {} was read; it's kept, and goes on once taskman \
+                 runs again",
+                s.message
+            ));
+            add::reply(&s.id, &s.req, &[line]);
+        }
+    }
+}

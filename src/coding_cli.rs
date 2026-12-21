@@ -120,6 +120,55 @@ impl Cli {
         }
     }
 
+    /// Whether taskman can tell its sessions that a message is waiting (`queue_args`), so other
+    /// sessions reach them with `taskman send` (`message`).
+    pub fn takes_messages(self) -> bool {
+        self.queue_args("", "").is_some()
+    }
+
+    /// The arguments that have it put `line` in the queue of conversation `thread`, to run as a
+    /// turn once the one under way is over, or None when it has no such command. Codex's is its
+    /// own (`codex queue`, stable since 0.179): it leaves what the user is typing alone, and a
+    /// menu or a permission prompt on the screen. With no `-c`, which it refuses while its
+    /// background server runs. If Codex gets a better way in, this is what it replaces.
+    pub fn queue_args(self, thread: &str, line: &str) -> Option<Vec<String>> {
+        match self {
+            Cli::Claude => None,
+            Cli::Codex => {
+                Some(["queue", "--thread", thread, "--message", line].map(String::from).into())
+            }
+        }
+    }
+
+    /// Runs the CLI in `cwd` with `args` from `queue_args`, with the environment its sessions
+    /// have as far as their conversations go; Err says why it didn't take the line. Waits for it,
+    /// so not on the UI thread.
+    pub fn queue(self, cwd: &Path, args: &[String], timeout: Duration) -> Result<(), String> {
+        // Which the start would say in the words for a CLI that's missing.
+        if !cwd.is_dir() {
+            return Err(format!("its folder {} is gone", crate::untrusted::path(cwd)));
+        }
+        let mut cmd = std::process::Command::new(self.program());
+        cmd.args(args).current_dir(cwd);
+        for var in crate::app::NESTED_ENV {
+            cmd.env_remove(var);
+        }
+        let name = self.product();
+        let out = crate::proc::run(&mut cmd, timeout).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("{name} isn't installed"),
+            std::io::ErrorKind::TimedOut => format!("{name} didn't answer in time"),
+            _ => format!("{name} couldn't be asked: {e}"),
+        })?;
+        if out.status.success() {
+            return Ok(());
+        }
+        // Its last line says what went wrong, in words that can hold anything.
+        let said = String::from_utf8_lossy(&out.stderr);
+        let said = said.lines().rev().map(crate::untrusted::line).find(|l| !l.is_empty());
+        let said = said.unwrap_or_else(|| "it didn't say why".into());
+        Err(format!("{name} refused it: {}", crate::util::truncate(&said, 200)))
+    }
+
     /// How long after its hook's process started a turn's end has its git calls over
     /// (`hook::log_turn`): well inside what the CLI gives a hook, as taskman sets it (Claude Code
     /// 5 s, Codex 3 s), since one it ends hasn't written the turn's line. What's left is for
@@ -656,6 +705,7 @@ mod tests {
     #[test]
     fn only_claude_messages_runs_in_the_background_and_switches_conversations() {
         assert!(Cli::Claude.messages_agents() && !Cli::Codex.messages_agents());
+        assert!(!Cli::Claude.takes_messages() && Cli::Codex.takes_messages());
         assert!(Cli::Claude.runs_in_background() && !Cli::Codex.runs_in_background());
         assert!(Cli::Claude.switches_conversations() && !Cli::Codex.switches_conversations());
     }

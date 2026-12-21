@@ -197,6 +197,8 @@ pub(super) enum Msg {
     LatestMessages(Vec<super::turns::LatestMessage>),
     /// The CLI of a fork asked for answered what it can do, or the probe panicked.
     Forked(super::fork::ForkAsk, Result<crate::coding_cli::ForkProbe, String>),
+    /// A session's CLI took the wake-up for a message, or didn't: the message's number.
+    Queued(u64, Result<(), String>),
     /// The account's usage limits a resumed session's transcript last held, read as it started
     /// (`App::read_limits`): its ticket, and the reading.
     Limits(Id, crate::limits::Reading),
@@ -553,6 +555,7 @@ impl App {
                 // Redrawn like every message (above): one comes as a resumed session starts, so
                 // a frame drawn for nothing costs less than telling whether the line changed.
                 Msg::Limits(id, reading) => self.limits_read(&id, reading),
+                Msg::Queued(id, res) => self.wake_up_queued(id, res),
                 Msg::Scanned(id, launch, kind, found) => self.scanned(&id, &launch, kind, found),
                 Msg::BackgroundStopped(id, launch, res) => {
                     self.background_stopped(&id, &launch, res);
