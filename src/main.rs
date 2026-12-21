@@ -47,6 +47,7 @@ mod outbox;
 mod proc;
 mod process;
 mod proctree;
+mod project;
 #[cfg(test)]
 mod replay;
 mod resume;
@@ -421,6 +422,7 @@ fn taskman() -> anyhow::Result<()> {
         Some("status") => Some(status::run),
         Some("events") => Some(events::run),
         Some("add") => Some(add::run),
+        Some("project") => Some(project::run),
         Some("close") => Some(close::run),
         Some("move") => Some(local::run),
         Some("title") => Some(title::run),
@@ -522,6 +524,12 @@ fn taskman() -> anyhow::Result<()> {
             );
             cli::out!(
                 "                            (--agent NAME, --codex, --no-worktree; --help for more)"
+            );
+            cli::out!(
+                "       taskman project add PATH  add a folder as a project; a session's waits for you to"
+            );
+            cli::out!(
+                "                            approve it (--name NAME, --agent NAME; --help for more)"
             );
             cli::out!(
                 "       taskman close KEY... close tickets, removing a worktree only if nothing would be lost;"

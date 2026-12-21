@@ -24,11 +24,12 @@ On a public repository anyone can open an issue or comment on a PR, and on a sha
 
 ### What a session can run without asking
 
-taskman gives Claude sessions permission (through `--settings`, for that session only) to run five of its own commands without a prompt, each kept to the session's own project:
+taskman gives Claude sessions permission (through `--settings`, for that session only) to run six of its own commands without a prompt. All but `taskman project add` keep to the session's own project:
 
 - `taskman status`: reads the project's tickets and their PRs, with the project's own tracker account.
 - `taskman events`: prints the project's ticket PR and session changes as taskman saw them, as ticket keys, PR numbers and fixed words only, so nothing others wrote reaches the session through it.
 - `taskman add`: adds tickets. Adding an **agent** or changing an agent's **role**, which becomes part of a session's system prompt, waits for you to approve it in taskman, so text a session read can't create one unattended. So does creating a ticket with **`--new`**: its title and description are published in the tracker under your account, so taskman shows you both in full and creates nothing until you approve, so text a session read can't have it post a secret, such as a `.env` file, as an issue.
+- `taskman project add`: asks for a folder anywhere on your disk to become a project, with a first agent if the session names one. Your approval is the guard here: every request a session makes with it waits for you in taskman, which shows who asks, the folder's full path, the project's name and the agent with its whole role, and nothing is added until you approve. Sessions in the project then work in that folder with its own Claude settings, hooks included, and Claude Code may not ask whether you trust it when it's inside a folder you already trust. The session that asked still keeps to its own project.
 - `taskman move`: moves a Local files ticket between columns.
 - `taskman wake`: starts a ticket's sleeping session again, so an agent can message it.
 

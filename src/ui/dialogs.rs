@@ -2,6 +2,7 @@
 
 use super::sidebar::{Mark, more_line, scroll_to_show, shown_rows};
 use super::{accent, asleep, badge, dim, selection_bg, spinner, yellow};
+use crate::add::ROLE_SHOWN;
 use crate::app::{
     AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, toasts,
 };
@@ -223,6 +224,7 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
         }
         Mode::ConfirmSwitch(_) => draw_switch_ask(f, app),
         Mode::ConfirmAgent(ask) if !ask.req.new_tickets().is_empty() => draw_new_ask(f, app),
+        Mode::ConfirmAgent(ask) if ask.project.is_some() => draw_project_ask(f, app),
         Mode::ConfirmAgent(_) => draw_agent_ask(f, app),
         #[cfg(target_os = "linux")]
         Mode::OfferConfig(_) => draw_config_offer(f, app),
@@ -891,9 +893,6 @@ fn message_rows(message: &str, room: usize) -> Vec<String> {
     rows
 }
 
-/// The most of a role the dialog shows; a longer one says how much is left out.
-const ROLE_SHOWN: usize = 600;
-
 /// The most of who asks that the question shows: anything can write the inbox.
 const FROM_SHOWN: usize = 40;
 
@@ -964,15 +963,102 @@ fn agent_ask_text(ask: &AgentAsk, width: usize) -> (String, Vec<Line<'static>>) 
         (false, None) => "Its session starts at once in the project's main checkout.",
     };
     let mut body: Vec<Line> = wrap_words(intro, width).into_iter().map(Line::from).collect();
-    if let Some(role) = role {
-        let shown: String = role.chars().take(ROLE_SHOWN).collect();
-        body.extend(quoted(&shown, width));
-        let more = role.chars().count().saturating_sub(ROLE_SHOWN);
-        if more > 0 {
-            body.push(Line::from(Span::styled(format!("… and {more} more characters"), dim())));
-        }
-    }
+    body.extend(role.map(|r| role_rows(r, width)).unwrap_or_default());
     (question, body)
+}
+
+/// An agent's role as a dialog shows it, up to `ROLE_SHOWN`.
+fn role_rows(role: &str, width: usize) -> Vec<Line<'static>> {
+    let shown: String = role.chars().take(ROLE_SHOWN).collect();
+    let mut rows = quoted(&shown, width);
+    let more = role.chars().count().saturating_sub(ROLE_SHOWN);
+    if more > 0 {
+        let more = format!("… and {more} more characters, not shown");
+        rows.push(Line::from(Span::styled(more, Style::new().bold())));
+    }
+    rows
+}
+
+const PROJECT_ASK_NOTE: &str = "Text a session read can tell it to ask for this. Sessions in the project work in this \
+     folder. Approve it only if you expect it.";
+
+/// The dialog for a project `taskman project add` asked for: who asks, the folder in full, its
+/// name, and the agent that starts there with its role. The folder comes first, so it's seen
+/// however short the screen is, and Enter approves nothing until the whole of it has been
+/// (`ProjectAsk::seen`).
+fn draw_project_ask(f: &mut Frame, app: &mut App) {
+    let Mode::ConfirmAgent(ask) = &mut app.mode else { return };
+    let approve = [("Enter", "add"), ("Esc", "decline")];
+    let inner = usize::from(ask_width(f, &approve).saturating_sub(2 + DIALOG_PAD_W)).max(1);
+    let Some((question, folder, rest)) = project_ask_text(ask, inner) else { return };
+    let folder_rows = folder.len();
+    let body: Vec<Line> = folder.into_iter().chain(rest).collect();
+    let drawn = draw_ask(f, &question, body.clone(), PROJECT_ASK_NOTE, &approve, &mut ask.view);
+    let Some(project) = &mut ask.project else { return };
+    project.drawn(drawn.rows, folder_rows, inner);
+    if !project.seen {
+        let read = [("Enter", "add, after the whole folder"), ("Esc", "decline")];
+        draw_ask(f, &question, body, PROJECT_ASK_NOTE, &read, &mut ask.view);
+    }
+}
+
+/// The question, the folder's rows and the rest of the body, in rows `width` columns wide. What
+/// the request chose is behind the quote bar, but for the agent's name, which is a slug.
+fn project_ask_text(
+    ask: &AgentAsk,
+    width: usize,
+) -> Option<(String, Vec<Line<'static>>, Vec<Line<'static>>)> {
+    let (project, wanted) = (ask.project.as_ref()?, ask.req.project()?);
+    let from =
+        ask.req.from.as_deref().map_or("taskman project add".to_string(), |f| {
+            truncate(&untrusted::line(f), FROM_SHOWN)
+        });
+    let agent = wanted.agent.map(crate::store::slug);
+    let question = match &agent {
+        Some(a) => {
+            format!("{from} asks to add a project with agent ✦ {}", truncate(a, FROM_SHOWN))
+        }
+        None => format!("{from} asks to add a project"),
+    };
+    let says = |text: &str| -> Vec<Line<'static>> {
+        wrap_words(text, width).into_iter().map(Line::from).collect()
+    };
+    let home = crate::store::home();
+    let real = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    let is_home = [&home, &real].iter().any(|h| project.folder() == h.as_path());
+    let around_home = crate::clone::around_home(project.folder());
+    let what = match (&around_home, project.git) {
+        (Some(_), _) if is_home => "Your whole home folder",
+        (Some(_), _) => "A folder with your whole home folder in it",
+        (None, true) => "Folder, a git repository",
+        (None, false) => "Folder, not a git repository",
+    };
+    let mut folder = says(what);
+    let path = untrusted::full_path(project.folder());
+    folder.extend(
+        util::wrap_exact(&path, width.saturating_sub(2).max(1))
+            .into_iter()
+            .map(|row| Line::from(vec![Span::styled("│ ", dim()), Span::raw(row).italic()])),
+    );
+    // Sandboxed tickets are Linux only.
+    if let Some(why) = around_home.filter(|_| cfg!(target_os = "linux")) {
+        let warn = Style::new().fg(yellow());
+        folder.extend(
+            wrap_words(&format!("{why}."), width)
+                .into_iter()
+                .map(|l| Line::from(Span::styled(l, warn))),
+        );
+    }
+    let mut rest = says("Name");
+    rest.extend(quoted(project.name(), width));
+    // Claude Code doesn't always ask first: a folder inside one the user trusts is trusted too.
+    rest.extend(says("The folder's own Claude settings apply, hooks included."));
+    if let Some(agent) = &agent {
+        let with = if wanted.role.is_some() { ", with this role" } else { "" };
+        rest.extend(says(&format!("✦ {agent} starts at once in {}{with}", ask.req.cli.product())));
+        rest.extend(wanted.role.map(|r| role_rows(r, width)).unwrap_or_default());
+    }
+    Some((question, folder, rest))
 }
 
 /// Text someone else wrote, such as an agent's role, in rows `width` columns wide that each start

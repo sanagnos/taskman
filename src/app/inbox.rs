@@ -1,12 +1,13 @@
 //! The TUI's side of `taskman add`, `taskman close` and `taskman title`: requests taken from the
-//! inbox folder on each status poll, agents and sessions' new tickets waiting for the user's
+//! inbox folder on each status poll (`taskman project add`'s and `taskman wake`'s too, answered in
+//! `project_ask.rs` and `wake.rs`), agents and sessions' new tickets waiting for the user's
 //! approval, closes waiting until nothing refers to a ticket by its place in the list, and the
 //! replies (see `add.rs`, `close.rs` and `title.rs` for the commands).
 
 use super::sync::Msg;
 use super::ticket::{Added, merged_head, own_worktree};
 use super::tickets::Closed;
-use super::{AgentAsk, App, FormKind, Mode, Scroll};
+use super::{AgentAsk, App, Asking, FormKind, Mode, Scroll};
 use crate::session::Reaper;
 use crate::store::{self, Base, Ticket};
 use crate::ticket_key;
@@ -92,6 +93,7 @@ impl App {
         if heartbeat_due(self.heartbeat_at, now) && add::heartbeat() {
             self.heartbeat_at = Some(now);
         }
+        self.watch_looks();
         let mut toasts = Vec::new();
         for (id, req) in add::take() {
             // Past the time the command waits for a reply as it's taken: it was queued while
@@ -109,9 +111,13 @@ impl App {
             // Answered once the user has, so the session hears what became of its ticket.
             if !req.new_tickets().is_empty() {
                 match self.creates_in(&req) {
-                    Ok(_) => self.asking.push_back((id, req, closed)),
+                    Ok(_) => self.asking.push_back(Asking { id, req, closed, folder: None }),
                     Err(e) => add::reply(&id, &req, &[add::Line::err(e)]),
                 }
+                continue;
+            }
+            if req.project().is_some() {
+                self.project_requested(id, req, closed);
                 continue;
             }
             if let Err(e) = self.can_fork(&req) {
@@ -120,7 +126,7 @@ impl App {
             }
             if req.agent().is_some() {
                 add::reply(&id, &req, &add::asked(&req, self.agent_open(&req)));
-                self.asking.push_back((id, req, closed));
+                self.asking.push_back(Asking { id, req, closed, folder: None });
                 continue;
             }
             // No dialog, so nobody asked for its session but the agent: held at the limit.
@@ -250,6 +256,7 @@ impl App {
                     add::Item::Title { key, .. } | add::Item::Wake { key } => {
                         (untrusted::line(key), None)
                     }
+                    add::Item::Project { .. } => (untrusted::path(&req.repo), None),
                 })
                 .collect()
         };
@@ -391,10 +398,19 @@ impl App {
     /// Opens the dialog for the next agent or new ticket `taskman add` asked for, once nothing
     /// else has the keys.
     pub(super) fn ask_next(&mut self) {
-        if !matches!(self.mode, Mode::Normal) || self.prefix {
+        if !matches!(self.mode, Mode::Normal) || self.prefix || self.looks.approving() {
             return;
         }
-        let Some((id, req, closed)) = self.asking.pop_front() else { return };
+        let Some(Asking { id, req, closed, folder }) = self.asking.pop_front() else { return };
+        // Checked again, as what was added since it came (the same project, asked for twice, say)
+        // can rule it out, or change the name it gets.
+        let project = match folder.map(|at| self.project_asked(&req, &at)).transpose() {
+            Ok(project) => project,
+            Err(e) => {
+                self.project_refused(&id, &req, e);
+                return;
+            }
+        };
         let open = self.agent_open(&req);
         self.selection = None;
         let shown = Instant::now();
@@ -404,9 +420,33 @@ impl App {
             open,
             shown,
             closed,
+            project,
             view: Scroll::default(),
         }));
         self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Answers the projects and new tickets still waiting for the user: taskman is quitting, and
+    /// what waits is only in its memory. An agent's request was answered as it came.
+    pub(super) fn end_asks(&mut self) {
+        let open = match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::ConfirmAgent(ask) => Some((ask.id, ask.req)),
+            other => {
+                self.mode = other;
+                None
+            }
+        };
+        let queued = std::mem::take(&mut self.asking).into_iter().map(|a| (a.id, a.req));
+        for (id, req) in open.into_iter().chain(queued).chain(self.looks.drain()) {
+            let waiting = req.new_tickets().len() + usize::from(req.project().is_some());
+            let line = add::Line::err(
+                "taskman closed before this was answered; nothing was added, so ask again once \
+                 it runs",
+            );
+            if waiting > 0 {
+                add::reply(&id, &req, &vec![line; waiting]);
+            }
+        }
     }
 
     /// The project a request to create tickets creates them in, which must have a tracker.
@@ -430,8 +470,10 @@ impl App {
     }
 
     /// The user's answer to what `taskman add` asked for.
-    pub(super) fn answer_ask(&mut self, ask: AgentAsk, yes: bool) {
-        if ask.req.new_tickets().is_empty() {
+    pub(super) fn answer_ask(&mut self, mut ask: AgentAsk, yes: bool) {
+        if let Some(shown) = ask.project.take() {
+            self.answer_project(ask, shown, yes);
+        } else if ask.req.new_tickets().is_empty() {
             self.answer_agent(&ask, yes);
         } else {
             self.answer_new(ask.id, ask.req, yes);
@@ -665,15 +707,8 @@ impl App {
                                 self.ask_for(i);
                             }
                             self.tickets[i].start = true;
-                            let tv = &self.tickets[i];
-                            let held = self.held(tv).then(|| self.limit_refusal(tv.t.cli));
-                            added.push(format!("✦ {}", tv.t.display()));
-                            add::Line::ok(added_agent_line(
-                                &tv.t,
-                                &self.projects[p].name,
-                                &self.session_name(i),
-                                held,
-                            ))
+                            added.push(format!("✦ {}", self.tickets[i].t.display()));
+                            add::Line::ok(self.added_agent(i, &self.projects[p].name))
                         }
                         Err(e) => add::Line::err(e),
                     }
@@ -695,6 +730,10 @@ impl App {
                 add::Item::Wake { key } => {
                     add::Line::err(format!("{} wasn't woken", untrusted::line(key)))
                 }
+                // Likewise (`project_requested`).
+                add::Item::Project { .. } => {
+                    add::Line::err("the project wasn't added: a request adds one alone")
+                }
             });
         }
         let toast = (!added.is_empty()).then(|| {
@@ -706,6 +745,13 @@ impl App {
             format!("{who} {}{queued}", added.join(", "))
         });
         (lines, toast)
+    }
+
+    /// The reply for agent `i`, just added to `project` and about to start.
+    pub(super) fn added_agent(&self, i: usize, project: &str) -> String {
+        let tv = &self.tickets[i];
+        let held = self.held(tv).then(|| self.limit_refusal(tv.t.cli));
+        added_agent_line(&tv.t, project, &self.session_name(i), held)
     }
 
     /// The reply for ticket `i`, just added to project `p`: where it works, and for an agent

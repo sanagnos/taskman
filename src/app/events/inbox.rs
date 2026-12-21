@@ -11,7 +11,12 @@ fn agent_request(role: &str) -> add::Request {
 }
 
 fn ask(app: &mut App, req: add::Request) {
-    app.asking.push_back(("0001".into(), req, false));
+    app.asking.push_back(crate::app::Asking {
+        id: "0001".into(),
+        req,
+        closed: false,
+        folder: None,
+    });
     app.ask_next();
     let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog") };
     // As if it had been open a while.
@@ -35,7 +40,12 @@ fn the_heartbeat_is_rewritten_once_a_second_not_on_every_pass() {
 #[test]
 fn an_agent_waits_for_the_users_approval() {
     let mut app = acme_app();
-    app.asking.push_back(("0001".into(), agent_request("Run the tests"), false));
+    app.asking.push_back(crate::app::Asking {
+        id: "0001".into(),
+        req: agent_request("Run the tests"),
+        closed: false,
+        folder: None,
+    });
     // Not while a prefix command is under way.
     app.on_key(ctrl('a'));
     app.ask_next();
