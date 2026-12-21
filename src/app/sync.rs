@@ -762,8 +762,8 @@ impl App {
 
     /// Takes a check's answer for `repo`; true if it changed what's known. gh not answering says
     /// nothing about the setup, so a folder with an answer keeps it, saved and shown (a PR panel
-    /// isn't hidden for a keyring locked a moment), and only one never answered for is
-    /// `Unanswered`.
+    /// isn't hidden for a keyring locked a moment), and only one without is `Unanswered`: never
+    /// answered for, or its answer dropped as its remotes had changed (`drain_messages`).
     fn gh_checked(&mut self, repo: PathBuf, gh: github::Gh) -> bool {
         use github::Gh;
         match (gh, self.github.get(&repo).copied().filter(|g| g.saved())) {

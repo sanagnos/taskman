@@ -306,8 +306,9 @@ pub const NO_REMOTE: &str = "This repo has no GitHub remote";
 
 /// Whether a project's folder can show PRs: a git repository with a GitHub remote, and `gh`
 /// installed and logged in to it. Saved as the last known answer (`store::UiPrefs::github`),
-/// except `Unanswered`, which says nothing about the setup and so never replaces an answer
-/// (`App::gh_checked`).
+/// except `Unanswered`, which says nothing about the setup and so replaces no answer
+/// (`App::gh_checked`) but that there's no GitHub remote or repository, once the remotes have
+/// changed since (`App::drain_messages`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gh {
