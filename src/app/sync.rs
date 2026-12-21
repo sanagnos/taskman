@@ -154,6 +154,9 @@ pub(super) enum Msg {
     GhToken(u64, Result<crate::gh_auth::Token, String>),
     /// A project's open issues, for the Add form: the request that listed them, and the list.
     OpenIssues(super::add_form::Listing, Result<Vec<crate::tracker::Listed>, String>),
+    /// The folder a `taskman project add` request names was looked at: the look's number
+    /// (`project_ask::Looks`), and what's there.
+    Looked(u64, Result<super::projects::Looked, String>),
     /// The multiplexer taskman runs in has the same prefix (`prefix_tip`).
     PrefixTip(String),
     /// The CLI the welcome screen's Enter starts, or None: none is installed (`welcome.rs`).
@@ -498,6 +501,7 @@ impl App {
                 Msg::Gh(repo, _, gh) => changed |= self.gh_checked(repo, gh),
                 Msg::Keychain(k) => self.keychain_probed(k),
                 Msg::CliFound(cli) => self.cli_found(cli),
+                Msg::Looked(n, found) => self.folder_looked_at(n, found),
                 #[cfg(target_os = "linux")]
                 Msg::ConfigAbsent(absent) => self.config_looked_at(&absent),
                 Msg::Machine(m) => self.machine_found(m),

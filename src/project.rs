@@ -8,9 +8,11 @@ use crate::add::{self, Item, Line, Request};
 use crate::cli::{self, Arg, Lexer};
 use crate::store::{self, Cli};
 use crate::{app, status, untrusted};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::time::Duration;
 
-const USAGE: &str = "Usage: taskman project add PATH [--name NAME] [--agent NAME [--role TEXT]]
+const USAGE: &str =
+    "Usage: taskman project add PATH [--name NAME] [--agent NAME [--role TEXT] [--codex]]
 
 Adds a folder to taskman as a project, as the project form does with only a path: no tracker,
 which is set in taskman's Settings. A path in a repository means its main checkout. In a session
@@ -22,7 +24,12 @@ reach the new one.
   PATH          the folder: a repository, or any folder
   --name NAME   the project's name (default: the folder's)
   --agent NAME  add the project's first agent too; its session starts at once
-  --role TEXT   with --agent: a standing instruction added to the agent's startup brief";
+  --role TEXT   with --agent: a standing instruction added to the agent's startup brief
+  --codex       with --agent: run its session in Codex (default: Claude)";
+
+/// How long the command waits when nobody has to be asked: past `app::LOOK_LIMIT`, so it hears
+/// that the folder didn't answer.
+const WAIT: Duration = Duration::from_secs(15);
 
 pub fn run(args: &[String]) -> i32 {
     cli::run("project", USAGE, args, |args| {
@@ -50,19 +57,24 @@ fn project_add(args: &[String]) -> Result<bool, String> {
         session_repo.is_some(),
         own.map(|p| saved.projects[p].name.as_str()),
     );
-    let repo = app::project_folder(&a.path)?;
+    let folder = app::look_within(&a.path, app::LOOK_LIMIT)?;
+    // A taskman that runs says it, by what it has open; closed, it would only as it next starts.
+    if !add::tui_running() {
+        app::check_project(&saved.projects, &folder, a.name.as_deref(), from.is_some())?;
+    }
+    let repo = folder.repo;
     let req = Request {
         repo,
         from,
         items: vec![Item::Project { name: a.name, agent: a.agent, role: a.role }],
-        cli: Cli::Claude,
+        cli: a.cli.unwrap_or_default(),
         worktree: None,
         base: None,
         reply_by: 0,
         close: None,
     };
     let codex = std::env::var(status::CODEX_NO_NETWORK).is_ok_and(|v| v == "1");
-    let wait = if req.asks_for_project() { add::ASK_WAIT } else { add::WAIT };
+    let wait = if req.asks_for_project() { add::ASK_WAIT } else { WAIT };
     let mut all_ok = true;
     for line in add::submit(req, wait, codex)? {
         all_ok &= line.ok;
@@ -97,6 +109,7 @@ struct Args {
     name: Option<String>,
     agent: Option<String>,
     role: Option<String>,
+    cli: Option<Cli>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -110,12 +123,16 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             Arg::Option("--role") => {
                 a.role = Some(lex.value()?.trim().to_string()).filter(|r| !r.is_empty());
             }
+            Arg::Option("--codex") => a.cli = Some(Cli::Codex),
+            Arg::Option("--claude") => a.cli = Some(Cli::Claude),
             Arg::Option(_) => return Err(lex.unknown()),
             Arg::Word(w) => words.push(w),
         }
     }
     match words[..] {
-        [path] if !path.is_empty() => a.path = Path::new(path).to_path_buf(),
+        // A `~` in quotes, which the shell left as it is; `~name` is another user's home to it.
+        [path] if path == "~" || path.starts_with("~/") => a.path = app::expand_tilde(path),
+        [path] if !path.is_empty() => a.path = PathBuf::from(path),
         [] | [_] => {
             return Err(format!("name the folder, like taskman project add ~/src/web\n\n{USAGE}"));
         }
@@ -134,12 +151,19 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--role is for the agent: taskman project add PATH --agent NAME --role TEXT".into()
         );
     }
+    if a.cli.is_some() && a.agent.is_none() {
+        return Err(
+            "--codex is for the agent: taskman project add PATH --agent NAME --codex".into()
+        );
+    }
+    a.role.as_deref().map_or(Ok(()), app::check_role)?;
     Ok(a)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn args(v: &[&str]) -> Result<Args, String> {
         parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -155,6 +179,7 @@ mod tests {
                 name: Some("Web".into()),
                 agent: Some("lead".into()),
                 role: Some("Plan the work".into()),
+                cli: None,
             })
         );
         // A folder whose name starts with a dash, after `--`.
@@ -164,6 +189,14 @@ mod tests {
         assert!(args(&["a", "b"]).unwrap_err().contains("one project at a time"));
         assert!(args(&["web", "--role", "Plan"]).unwrap_err().starts_with("--role is for"));
         assert!(args(&["web", "--agent", "!!"]).unwrap_err().contains("letters or digits"));
+        let codex = args(&["web", "--agent", "lead", "--codex"]).unwrap();
+        assert_eq!(codex.cli, Some(Cli::Codex));
+        assert!(args(&["web", "--codex"]).unwrap_err().starts_with("--codex is for"));
+        assert!(args(&["web", "--agent", "a", "--role", &"x".repeat(20_001)]).is_err());
+        // Quoted, so the shell left it.
+        assert_eq!(args(&["~/src/acme web"]).unwrap().path, store::home().join("src/acme web"));
+        assert_eq!(args(&["~"]).unwrap().path, store::home().join(""));
+        assert_eq!(args(&["~ada/web"]).unwrap().path, Path::new("~ada/web"));
         assert!(args(&["web", "--tracker", "x"]).unwrap_err().starts_with("unknown option"));
     }
 
@@ -171,7 +204,9 @@ mod tests {
     /// refused rather than cleaned.
     #[test]
     fn refuses_a_name_that_shows_as_another() {
-        for name in ["we\nb", "we\u{200b}b", "\u{202e}bew", "a  b", " "] {
+        for name in
+            ["we\nb", "we\u{200b}b", "\u{202e}bew", "a  b", " ", "web\u{200e}", "web\u{11a8}"]
+        {
             let e = args(&["web", "--name", name]).unwrap_err();
             assert!(e.contains("name"), "{name:?}: {e}");
         }

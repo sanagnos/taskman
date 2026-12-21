@@ -2,6 +2,7 @@
 
 use super::sidebar::{Mark, more_line, scroll_to_show, shown_rows};
 use super::{accent, asleep, badge, dim, selection_bg, spinner, yellow};
+use crate::add::ROLE_SHOWN;
 use crate::app::{
     AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, toasts,
 };
@@ -892,9 +893,6 @@ fn message_rows(message: &str, room: usize) -> Vec<String> {
     rows
 }
 
-/// The most of a role the dialog shows; a longer one says how much is left out.
-const ROLE_SHOWN: usize = 600;
-
 /// The most of who asks that the question shows: anything can write the inbox.
 const FROM_SHOWN: usize = 40;
 
@@ -975,7 +973,8 @@ fn role_rows(role: &str, width: usize) -> Vec<Line<'static>> {
     let mut rows = quoted(&shown, width);
     let more = role.chars().count().saturating_sub(ROLE_SHOWN);
     if more > 0 {
-        rows.push(Line::from(Span::styled(format!("… and {more} more characters"), dim())));
+        let more = format!("… and {more} more characters, not shown");
+        rows.push(Line::from(Span::styled(more, Style::new().bold())));
     }
     rows
 }
@@ -1052,11 +1051,11 @@ fn project_ask_text(
     }
     let mut rest = says("Name");
     rest.extend(quoted(project.name(), width));
+    // Claude Code doesn't always ask first: a folder inside one the user trusts is trusted too.
+    rest.extend(says("The folder's own Claude settings apply, hooks included."));
     if let Some(agent) = &agent {
-        rest.extend(says(&match wanted.role {
-            Some(_) => format!("✦ {agent} starts at once, with this role in its brief"),
-            None => format!("✦ {agent} starts at once"),
-        }));
+        let with = if wanted.role.is_some() { ", with this role" } else { "" };
+        rest.extend(says(&format!("✦ {agent} starts at once in {}{with}", ask.req.cli.product())));
         rest.extend(wanted.role.map(|r| role_rows(r, width)).unwrap_or_default());
     }
     Some((question, folder, rest))

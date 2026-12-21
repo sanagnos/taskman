@@ -63,6 +63,9 @@ const ALIVE: Duration = Duration::from_secs(3);
 /// rather than renaming a new one over it, so a read can catch it between the two.
 const ALIVE_RETRY: Duration = Duration::from_millis(50);
 const ALIVE_RETRIES: u32 = 10;
+/// The most of a role the dialog that asks about it shows, which scrolls: far more than a role
+/// needs, but drawing stays quick whatever a request holds.
+pub(crate) const ROLE_SHOWN: usize = 20_000;
 /// Replies the command stopped waiting for are removed after this.
 const STALE_REPLY: Duration = Duration::from_secs(60);
 /// A request is a few lines; a file this big isn't one, and isn't read.
@@ -79,7 +82,7 @@ const INBOX_FORMAT: u32 = 9;
 #[serde(deny_unknown_fields)]
 pub struct Request {
     /// The project's main checkout, which names it even if it's renamed meanwhile. For a project
-    /// to add, the folder it's for, as `app::project_folder` resolved it.
+    /// to add, the folder it's for, as `app::look_within` resolved it.
     pub repo: PathBuf,
     /// Who asked, for the toast: `✦ planner`, a ticket key, or None from a plain shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1108,7 +1111,7 @@ fn waiting_lines(req: &Request, alive: bool) -> Vec<Line> {
                 Item::Project { agent, .. } if alive && req.asks_for_project() => {
                     let what = if agent.is_some() { "it with its agent" } else { "it" };
                     Line::ok(format!(
-                        "The user hasn't answered yet. If they approve the project in {}, taskman adds {what}; don't ask again meanwhile.",
+                        "The user hasn't answered yet. If they approve the project in {}, taskman adds {what}, unless it closes first; don't ask again meanwhile.",
                         untrusted::path(&req.repo)
                     ))
                 }

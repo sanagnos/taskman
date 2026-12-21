@@ -525,20 +525,105 @@ fn github_site(repo: &Path) -> Result<String, String> {
     }
 }
 
-/// The folder a project is for: the main checkout of the repository `path` is in, else `path`
-/// itself when it's a folder. `path` is resolved first, and never used as typed: git of
-/// taskman's runs only in folders whose paths are as resolved, which the guard on it compares as
-/// given (`clone::allowed`). Err, saying why, when it can't be resolved or isn't a folder.
-pub(crate) fn project_folder(path: &Path) -> Result<PathBuf, String> {
+/// What the disk says of a folder asked for as a project (`look`), so that what needs only
+/// taskman's memory (`new_project`) can be told apart from what can hang.
+#[derive(Clone, Debug)]
+pub(crate) struct Looked {
+    /// The folder the project is for: the main checkout of the repository the folder is in, else
+    /// the folder itself. Resolved, and never as typed: git of taskman's runs only in folders
+    /// whose paths are as resolved, which the guard on it compares as they are (`clone::allowed`).
+    pub repo: PathBuf,
+    /// Whether it's a repository.
+    pub git: bool,
+    /// Its git folders, resolved, which a `.git` link or file can put anywhere.
+    git_folders: Vec<PathBuf>,
+}
+
+/// Looks at the folder `path`, as the project form does: a git that takes too long says the
+/// folder is in no repository. Runs git, and changes nothing.
+fn look(path: &Path) -> Result<Looked, String> {
+    look_at(path, |p| Ok(github::main_checkout(p)))
+}
+
+/// `look`, for a folder a request names: a git that isn't done within `limit` is an error. The
+/// rest of the look has no limit, as nothing can stop a call to a file system that hangs.
+pub(crate) fn look_within(path: &Path, limit: Duration) -> Result<Looked, String> {
+    look_at(path, |p| {
+        github::main_checkout_within(p, limit).map_err(|_| {
+            format!(
+                "git didn't answer in time about {}; check the repository's git config, or try again",
+                crate::untrusted::path(p)
+            )
+        })
+    })
+}
+
+pub(super) fn look_at(
+    path: &Path,
+    main: impl FnOnce(&Path) -> Result<Option<PathBuf>, String>,
+) -> Result<Looked, String> {
     let shown = crate::untrusted::path(path);
     let path = std::fs::canonicalize(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => format!("{shown} isn't there"),
         _ => format!("couldn't resolve {shown}: {e}"),
     })?;
-    match github::main_checkout(&path) {
-        Some(repo) => Ok(repo),
-        None if path.is_dir() => Ok(path),
-        None => Err(format!("{shown} isn't a folder")),
+    let main = main(&path)?;
+    let git = main.is_some();
+    let repo = match main {
+        // git gives a path with no links in it. One that has some, or leads nowhere, was cut at
+        // a line break (`main_checkout_within`), and could show one folder and be another.
+        Some(repo) if std::fs::canonicalize(&repo).ok().as_ref() != Some(&repo) => {
+            return Err(format!(
+                "git gives {} as the repository of {shown}, which is a link or isn't there; add \
+                 a folder whose path has no line break in it",
+                crate::untrusted::path(&repo)
+            ));
+        }
+        Some(repo) => repo,
+        None if path.is_dir() => path,
+        None => return Err(format!("{shown} isn't a folder")),
+    };
+    let git_folders = crate::git::project_git_folders(&repo).unwrap_or_default();
+    let git_folders = git_folders.iter().map(|f| crate::status::real(f)).collect();
+    Ok(Looked { repo, git, git_folders })
+}
+
+/// Whether the folder looked at can be a new project beside `projects`, called `name`, or after
+/// its folder when None: its folder and name. Looks at nothing on disk but taskman's own state.
+pub(super) fn new_project(
+    projects: &[Project],
+    at: &Looked,
+    name: Option<&str>,
+) -> Result<NewProject, NotNew> {
+    let repo = &at.repo;
+    for folder in std::iter::once(repo).chain(&at.git_folders) {
+        crate::clone::apart(folder).map_err(NotNew::Clone)?;
+    }
+    already_a_project(projects, repo)?;
+    let taken = |name: &str| projects.iter().any(|p| p.name == name);
+    let name = match name {
+        Some(name) if taken(name) => return Err(name_taken(name)),
+        Some(name) => name.to_string(),
+        None => {
+            let name = store::project_name(repo);
+            if taken(&name) {
+                format!("{name} ({})", store::tilde(repo.parent().unwrap_or(repo)))
+            } else {
+                name
+            }
+        }
+    };
+    Ok(NewProject { repo: repo.clone(), name })
+}
+
+fn already_a_project(projects: &[Project], repo: &Path) -> Result<(), NotNew> {
+    match projects.iter().find(|p| p.repo == repo) {
+        Some(p) => Err(NotNew::Already(format!(
+            "{} is already a project ({})",
+            store::tilde(repo),
+            p.name
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -559,13 +644,18 @@ pub(super) enum NotNew {
     Already(String),
     /// Another project has the name asked for.
     NameTaken(String),
-    /// The folder isn't there, isn't one, or is too near a sandboxed session's clone.
+    /// The folder isn't there, or isn't one.
     Folder(String),
+    /// The folder, or its git folders, are at, in or around a sandboxed session's clone.
+    Clone(String),
 }
 
 impl std::fmt::Display for NotNew {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let (NotNew::Already(why) | NotNew::NameTaken(why) | NotNew::Folder(why)) = self;
+        let (NotNew::Already(why)
+        | NotNew::NameTaken(why)
+        | NotNew::Folder(why)
+        | NotNew::Clone(why)) = self;
         f.write_str(why)
     }
 }
@@ -577,21 +667,11 @@ pub(super) struct FirstAgent<'a> {
     pub role: Option<String>,
 }
 
-/// Why the folder `repo` can't be a project's, if so: it, or its git folders (which a `.git` link
-/// or file can put anywhere), are at, in or around a sandboxed session's clone.
-pub(super) fn apart_from_clones(repo: &Path) -> Result<(), String> {
-    crate::clone::apart(repo)?;
-    for git in crate::git::project_git_folders(repo).unwrap_or_default() {
-        crate::clone::apart(&crate::status::real(&git))?;
-    }
-    Ok(())
-}
-
-fn name_taken(name: &str) -> NotNew {
+pub(super) fn name_taken(name: &str) -> NotNew {
     NotNew::NameTaken(format!("Another project is already called {name}"))
 }
 
-pub(super) fn expand_tilde(s: &str) -> PathBuf {
+pub(crate) fn expand_tilde(s: &str) -> PathBuf {
     match s.strip_prefix("~") {
         Some(rest) => store::home().join(rest.trim_start_matches('/')),
         None => PathBuf::from(s),
@@ -719,7 +799,7 @@ impl App {
             _ => {
                 let path = expand_tilde(&form.value("Path"));
                 // Git looks at no folder as typed: one that can't be resolved has no remote.
-                let repo = project_folder(&path).ok();
+                let repo = look(&path).ok().map(|at| at.repo);
                 let name = store::project_name(repo.as_deref().unwrap_or(&path));
                 (repo, name)
             }
@@ -1110,41 +1190,15 @@ impl App {
     }
 
     /// Whether `folder` can be a new project, called `name`, or after its folder when None: the
-    /// project's folder (`project_folder`: the main checkout of the repository it's in) and name.
+    /// project's folder (`Looked::repo`) and name.
     /// Runs git, and changes nothing.
     pub(super) fn check_new_project(
         &self,
         folder: &Path,
         name: Option<&str>,
     ) -> Result<NewProject, NotNew> {
-        let repo = project_folder(folder).map_err(NotNew::Folder)?;
-        apart_from_clones(&repo).map_err(NotNew::Folder)?;
-        self.already_a_project(&repo)?;
-        let taken = |name: &str| self.projects.iter().any(|p| p.name == name);
-        let name = match name {
-            Some(name) if taken(name) => return Err(name_taken(name)),
-            Some(name) => name.to_string(),
-            None => {
-                let name = store::project_name(&repo);
-                if taken(&name) {
-                    format!("{name} ({})", store::tilde(repo.parent().unwrap_or(&repo)))
-                } else {
-                    name
-                }
-            }
-        };
-        Ok(NewProject { repo, name })
-    }
-
-    fn already_a_project(&self, repo: &Path) -> Result<(), NotNew> {
-        match self.projects.iter().find(|p| p.repo == repo) {
-            Some(p) => Err(NotNew::Already(format!(
-                "{} is already a project ({})",
-                store::tilde(repo),
-                p.name
-            ))),
-            None => Ok(()),
-        }
+        let at = look(folder).map_err(NotNew::Folder)?;
+        new_project(&self.projects, &at, name)
     }
 
     /// Adds `new`, with no tracker and as `check_new_project` found it, and its first agent if one
@@ -1157,7 +1211,7 @@ impl App {
         agent: Option<FirstAgent>,
         focus: bool,
     ) -> Result<Option<usize>, String> {
-        self.already_a_project(&new.repo).map_err(|e| e.to_string())?;
+        already_a_project(&self.projects, &new.repo).map_err(|e| e.to_string())?;
         if self.projects.iter().any(|p| p.name == new.name) {
             return Err(name_taken(&new.name).to_string());
         }

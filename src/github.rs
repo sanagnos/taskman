@@ -6,7 +6,7 @@ use crate::util::parse_ts;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// git here reads the local repository, except `ls-remote`; this only stops one stuck on a lock
 /// or an unreachable remote.
@@ -1481,7 +1481,34 @@ pub(crate) fn parse_worktrees(text: &str) -> Worktrees {
 /// folder that is no project's yet, so the repository is found from the folder itself
 /// (`git::top_of`); a command run in a session's folder goes by `status::Here`.
 pub fn main_checkout(path: &Path) -> Option<PathBuf> {
-    worktrees(&crate::git::top_of(path)?)?.into_iter().next().map(|w| w.path)
+    main_checkout_within(path, GIT_LIMIT).ok().flatten()
+}
+
+/// [`main_checkout`], with `limit` for all of it. Err when git took longer: a repository's own
+/// configuration can hold git up for ever (an `include` of a named pipe), which doesn't make the
+/// folder one that's in no repository. git before 2.36 has no `-z`, so there a line break in the
+/// path cuts it: whoever acts on the answer checks where it leads (`app::look_at`).
+pub fn main_checkout_within(path: &Path, limit: Duration) -> std::io::Result<Option<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+    /// What git exits with for an option it doesn't know.
+    const USAGE: i32 = 129;
+    let Some(top) = crate::git::top_of(path) else { return Ok(None) };
+    let started = Instant::now();
+    let list = |args: &[&str]| {
+        let left = limit.saturating_sub(started.elapsed());
+        match crate::git::run(&top, args, left) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(e),
+            out => Ok(out.ok()),
+        }
+    };
+    let mut out = list(&["worktree", "list", "--porcelain", "-z"])?;
+    let mut end = 0;
+    if out.as_ref().is_some_and(|o| o.status.code() == Some(USAGE)) {
+        (out, end) = (list(&["worktree", "list", "--porcelain"])?, b'\n');
+    }
+    let Some(out) = out.filter(|o| o.status.success()) else { return Ok(None) };
+    let first = out.stdout.split(|&b| b == end).next().unwrap_or_default();
+    Ok(first.strip_prefix(b"worktree ").map(|p| PathBuf::from(std::ffi::OsStr::from_bytes(p))))
 }
 
 /// Finds the worktree whose branch belongs to the ticket: one ending in `/<KEY>`, as workflows that

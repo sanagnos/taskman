@@ -109,8 +109,41 @@ fn a_project_waits_for_a_closed_taskman() {
     assert!(said(&out).starts_with("taskman isn't running; it asks the user to approve the"));
     let out = project_add(&dir, &["web"]).output().unwrap();
     assert!(said(&out).starts_with("taskman isn't running; the project in "), "{}", said(&out));
+    // What the start would refuse is refused now, without another project's name in a session.
+    let out = session_asks(&dir, &repo, &["repo"]).wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    assert!(said(&out).trim_end().ends_with("repo is already a project in taskman"));
+    let out = project_add(&dir, &["web", "--name", "acme"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    assert!(said(&out).contains("already called acme"), "{}", said(&out));
     let out = project_add(&dir, &["gone"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(said(&out).contains("isn't there"), "{}", said(&out));
+    assert_eq!(projects(&dir).len(), 1);
+}
+
+/// taskman ending with the dialog open tells the command so, which would wait for an answer that
+/// never comes.
+#[test]
+fn a_quit_answers_the_command_that_waits() {
+    let dir = common::scratch_dir("project-add-quit").canonical();
+    let repo = common::project(&dir, &[]);
+    std::fs::create_dir(dir.join("web")).unwrap();
+    let mut tui = common::Tui::start(
+        "a_quit_answers_the_command_that_waits",
+        &dir,
+        common::stubbed(&dir),
+        Duration::from_secs(60),
+    );
+    let alive = dir.join("state/taskman/inbox/alive");
+    tui.wait_until("taskman's inbox heartbeat", || alive.exists());
+    let asks = session_asks(&dir, &repo, &["web"]);
+    tui.wait_text("acme-lead (acme) asks to add a project");
+    // SAFETY: sends a signal; no memory is involved.
+    unsafe { libc::kill(tui.child.id().cast_signed(), libc::SIGTERM) };
+    let out = asks.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    assert!(said(&out).contains("taskman closed before this was answered"), "{}", said(&out));
+    tui.wait_exit();
     assert_eq!(projects(&dir).len(), 1);
 }
