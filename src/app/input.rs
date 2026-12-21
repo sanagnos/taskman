@@ -135,6 +135,7 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        let meant = self.welcome_typed(key.code == KeyCode::Enter);
         self.dismiss_error();
         // After the error goes, which would have hidden the tip.
         self.say_how_to_detach();
@@ -433,6 +434,10 @@ impl App {
         }
         if is_prefix {
             self.prefix = true;
+            return;
+        }
+        if key.code == KeyCode::Enter && self.welcoming() {
+            self.welcome_enter(&key, meant);
             return;
         }
         if self.session_hidden() {
@@ -886,6 +891,7 @@ impl App {
     }
 
     pub fn on_paste(&mut self, text: &str) {
+        self.welcome_typed(false);
         let hidden = self.session_hidden();
         // Asked only for a paste that would go to the session.
         let held =

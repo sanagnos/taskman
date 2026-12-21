@@ -29,6 +29,59 @@ fn welcome() {
     assert_snapshot!(draw(&mut offline(Saved::default()), 80, 24));
 }
 
+/// Narrow: shorter words, so each key stays beside what it does.
+#[test]
+fn welcome_on_a_narrow_screen() {
+    assert_snapshot!(draw(&mut offline(Saved::default()), 60, 20));
+}
+
+/// Only Codex is installed: it's what Enter starts, so it's what the screen names.
+#[test]
+fn welcome_with_only_codex() {
+    let mut app = offline(Saved::default());
+    app.welcome.found = crate::app::welcome::Found::Cli(crate::store::Cli::Codex);
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// Neither CLI is installed: what to install, and Enter looks again.
+#[test]
+fn welcome_with_no_cli() {
+    let mut app = offline(Saved::default());
+    app.welcome.found = crate::app::welcome::Found::Missing;
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+#[test]
+fn welcome_with_no_cli_on_a_narrow_screen() {
+    let mut app = offline(Saved::default());
+    app.welcome.found = crate::app::welcome::Found::Missing;
+    assert_snapshot!(draw(&mut app, 60, 20));
+}
+
+#[test]
+fn welcome_in_tiles() {
+    let mut app = offline(Saved::default());
+    app.config.layout = crate::store::Layout::Tiles;
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// Just started by the welcome screen's Enter, with nothing on its screen yet.
+#[test]
+fn a_first_session_starting() {
+    let mut app = offline(Saved::default());
+    draw(&mut app, 80, 24);
+    let home = crate::store::scratch::dir().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    app.welcome.home = Some(home);
+    app.welcome.found = crate::app::welcome::Found::Cli(crate::store::Cli::Claude);
+    app.welcome.arm();
+    app.on_key(crossterm::event::KeyCode::Enter.into());
+    app.toast = None;
+    attach(&mut app, "home-main", "");
+    app.tickets[0].t.cwd = "/home/tester".into();
+    insta::assert_snapshot!(draw(&mut app, 80, 24));
+}
+
 #[test]
 fn welcome_with_a_project() {
     let saved = Saved { tickets: vec![], ..crate::app::test_support::acme() };

@@ -159,6 +159,9 @@ impl App {
                         self.header_project = Some(repo.clone());
                         self.press(Piece::Project(repo), grip, pos);
                     }
+                    // A selection holds the pane as it is: made on a session with nothing to show
+                    // yet, it would hide the first thing it does.
+                    None if a.claude.contains(pos) && self.awaits_output() => {}
                     None => {
                         if let Some((pane, rect)) = self.pane_at(pos) {
                             let snapshot =

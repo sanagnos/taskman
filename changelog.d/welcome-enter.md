@@ -1,0 +1,2 @@
+- With no projects yet, Enter on the welcome screen starts Claude in your home folder, or Codex if only that's installed: it adds a project called `home` with an agent, `main`, and puts you in its session. `ctrl+a P` still adds any other folder.
+- A sandboxed ticket that can't have its clone because a project's folder holds the place it would go (your home folder as a project, say) now says so, and what to do.

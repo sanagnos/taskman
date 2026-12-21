@@ -14,6 +14,7 @@
 //! - `tickets`: adding, closing and renaming tickets and agents, and stacking
 //! - `fork`: forking a session into a new agent with a copy of its conversation
 //! - `inbox`: the TUI's side of `taskman add` and `taskman close`
+//! - `welcome`: the welcome screen's Enter, which starts a session in the home folder
 //! - `test_support`: an `App` with nothing read or started, for tests; `events`, the tests that
 //!   drive it through its keys, mouse and messages
 //!
@@ -79,6 +80,7 @@ pub mod tiles;
 pub mod toasts;
 mod turns;
 mod wake;
+pub mod welcome;
 
 pub use forms::{Field, Form, FormKind, List};
 pub use launch::{Gone, NESTED_ENV, launch_id};
@@ -351,6 +353,8 @@ pub struct App {
     pub sidebar_scroll: ui::SidebarScroll,
     /// Where the Tiles layout is zoomed, and its cursor (`tiles.rs`).
     pub tiles: tiles::Tiles,
+    /// The welcome screen's Enter: which CLI it starts, and whether one pressed now counts.
+    pub welcome: welcome::Welcome,
     /// The tracker and PR panels' lines, kept between frames.
     pub panel_lines: ui::PanelLines,
     /// A press in the sidebar that may become a drag to reorder it; see `reorder.rs`.
@@ -662,6 +666,7 @@ impl App {
             sidebar_hits: Vec::new(),
             sidebar_scroll: ui::SidebarScroll::default(),
             tiles: tiles::Tiles::default(),
+            welcome: welcome::Welcome::new(),
             panel_lines: ui::PanelLines::default(),
             drag: None,
             header_project: None,
@@ -1249,6 +1254,7 @@ impl App {
         if self.updater.poll(self.config.auto_update) {
             self.dirty.store(true, Ordering::Relaxed);
         }
+        self.welcome_looks();
         self.ensure_selected_session();
         self.sleep_tick(Instant::now());
         self.ask_colours_again(Instant::now());

@@ -41,6 +41,18 @@ pub enum Approver {
     User,
 }
 
+/// Whether `program` is a file that can be run: at its path, from `cwd`, or in a folder of `path`.
+fn installed_in(program: &str, path: &std::ffi::OsStr, cwd: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let runs = |p: PathBuf| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if program.starts_with(['/', '.']) {
+        return runs(cwd.join(program));
+    }
+    std::env::split_paths(path).any(|dir| runs(cwd.join(dir).join(program)))
+}
+
 impl Cli {
     pub const ALL: [Cli; 2] = [Cli::Claude, Cli::Codex];
 
@@ -89,6 +101,14 @@ impl Cli {
             Cli::Codex => "codex",
         };
         std::env::var(self.program_var()).unwrap_or_else(|_| default.into())
+    }
+
+    /// Whether the command a session runs is there to run: `program`, by path or on PATH, as
+    /// portable_pty looks for it, a relative path from the folder a session starts in (here home,
+    /// for the welcome screen).
+    pub fn installed(self) -> bool {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        installed_in(&self.program(), &path, &crate::store::home())
     }
 
     /// Whether its sessions message each other, and other sessions can message them: Claude

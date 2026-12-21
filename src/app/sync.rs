@@ -159,6 +159,8 @@ pub(super) enum Msg {
     OpenIssues(super::add_form::Listing, Result<Vec<crate::tracker::Listed>, String>),
     /// The multiplexer taskman runs in has the same prefix (`prefix_tip`).
     PrefixTip(String),
+    /// The CLI the welcome screen's Enter starts, or None: none is installed (`welcome.rs`).
+    CliFound(Option<store::Cli>),
     /// The OS keychain to save tokens to, or None: there's none.
     Keychain(Option<crate::keychain::Keychain>),
     /// What Claude Code's folder lacked at taskman's start, of what the offer makes
@@ -498,6 +500,7 @@ impl App {
                 Msg::Gh(repo, login, _) if login != self.github_login(&repo) => {}
                 Msg::Gh(repo, _, gh) => changed |= self.gh_checked(repo, gh),
                 Msg::Keychain(k) => self.keychain_probed(k),
+                Msg::CliFound(cli) => self.cli_found(cli),
                 #[cfg(target_os = "linux")]
                 Msg::ConfigAbsent(absent) => self.config_looked_at(&absent),
                 Msg::Machine(m) => self.machine_found(m),
