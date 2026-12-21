@@ -469,10 +469,6 @@ impl App {
             // worktree is made, or the session starts.
             _ if key.code == KeyCode::Enter && tv.t.held() && tv.away.is_none() => {
                 self.restart_session(self.sel);
-                // Not one ahead of its pane saying so: the yes is still to come.
-                if self.selected().is_some_and(|tv| !tv.t.held()) {
-                    self.hold_start();
-                }
             }
             _ if key.code == KeyCode::Enter && tv.t.pending_worktree.is_some() => {
                 if let Some(p) = &mut tv.t.pending_worktree {
@@ -496,10 +492,7 @@ impl App {
                 self.stop_background_copy();
             }
             _ if key.code == KeyCode::Enter && tv.gone.is_some() => self.remake_worktree(self.sel),
-            _ if key.code == KeyCode::Enter => {
-                self.restart_session(self.sel);
-                self.hold_start();
-            }
+            _ if key.code == KeyCode::Enter => self.restart_session(self.sel),
             _ => {}
         }
     }

@@ -381,8 +381,8 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    // Started by an Enter: keys wait for it to show something, so the pane says it's on its way
-    // rather than sit empty.
+    // Started by the welcome screen's Enter: keys wait for it to show something, so the pane says
+    // it's on its way rather than sit empty.
     if tv.session.is_some() && app.awaits_output() {
         let text = vec![
             Line::from(""),
