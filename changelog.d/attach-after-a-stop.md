@@ -1,1 +1,0 @@
-- On Linux, `taskman attach` starts the background service again when it's stopped just as you attach, as can happen seconds after a boot, instead of ending with nothing said. It does so once, and not after you quit taskman.

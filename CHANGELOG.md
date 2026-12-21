@@ -2,6 +2,10 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.65 - 2026-12-21
+
+- On Linux, `taskman attach` starts the background service again when it's stopped just as you attach, as can happen seconds after a boot, instead of ending with nothing said. It does so once, and not after you quit taskman.
+
 ## 0.1.64 - 2026-12-20
 
 - Sandboxed sessions are chosen per session (experimental, Linux): a project's Sandbox setting is now the default for new sessions, and the Add form has a Sandbox field to choose for each ticket. Agents run normally beside sandboxed tickets, also in a project sandboxed by default, so an agent that coordinates them keeps working. In a project that already had Sandbox on in 0.1.62 or 0.1.63, the agents, and the tickets added before Sandbox was on, still don't start after the update until you press `ctrl+a S` once on each, which runs them normally and keeps their conversations. `ctrl+a S` restarts a session sandboxed, or normally, in a new folder with its branch carried over. The session's header says `sandboxed`. A sandboxed session's `git push` now says it can't push, rather than failing with git's unpack error.
