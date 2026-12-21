@@ -211,6 +211,9 @@ trait Manager {
     /// Whether the supervisor counts its own starts, and gives up after too many, as the manager
     /// doesn't (`Starts`).
     fn limits_starts(&self) -> bool;
+    /// What the manager calls this start of the service, in the supervisor: what a record of its
+    /// stop is kept under (`StoppedRun`). None where attach doesn't start the service again.
+    fn run_id(&self) -> Option<String>;
     /// The file install wrote (unit or agent), found by reading files only, never by asking the
     /// manager, which may be slow to answer: for the shell it records (`service_shell`).
     fn written(&self) -> Option<PathBuf>;
@@ -230,6 +233,17 @@ trait Found {
     /// Whether the service, whose tmux just ended under `taskman attach`, ended other than by a
     /// quit or a stop.
     fn ended_unexpectedly(&self) -> bool;
+    /// Whether it was stopping when found, as the manager tells.
+    fn stopping(&self) -> bool;
+    /// Waits for a stop under way to end; an error when the manager is shutting down itself, or
+    /// the stop takes too long.
+    fn wait_stopped(&self) -> Result<(), String>;
+    /// The service's last start as the manager names it (`Manager::run_id`), ended or not.
+    fn run(&self) -> Option<String>;
+    /// Whether its start `run` was ended by a stop, not a quit or a failure (`StoppedRun`), and
+    /// nothing is starting it again or removing it: then attach starts it. Waits for the
+    /// supervisor to end first, which it does a moment after its tmux.
+    fn stopped(&self, run: Option<&str>) -> Result<bool, String>;
     /// The taskman the service runs, as install recorded it, when that can be read.
     fn program(&self) -> Option<String>;
 }
@@ -665,8 +679,16 @@ fn another_holds_the_state() -> Option<String> {
         .then(|| lock_holder().map(|p| format!(" (pid {p})")).unwrap_or_default())
 }
 
+/// How soon after attaching a stop of the service has attach start it again: long enough for one
+/// that came as it attached, as early in boot. `TASKMAN_TEST_ATTACH_SOON_MS` changes it in tests.
+fn attach_soon() -> Duration {
+    let ms = test_var("TASKMAN_TEST_ATTACH_SOON_MS").and_then(|v| v.to_str()?.parse().ok());
+    ms.map_or(Duration::from_secs(10), Duration::from_millis)
+}
+
 /// Starts the service if it isn't running, waits for its tmux session and becomes `tmux attach`.
 /// Never starts a tmux server of its own: one started here would be this login's, and end with it.
+/// A service that's stopping, or is stopped as this attaches, is started again, once at most.
 fn attach_now() -> Result<i32, String> {
     if in_the_service() {
         out!(
@@ -679,41 +701,55 @@ fn attach_now() -> Result<i32, String> {
     let manager = manager();
     manager.here()?;
     tmux_ok()?;
-    let service = manager.found()?;
+    let mut service = manager.found()?;
     if std::env::var("TMUX").is_ok_and(|t| !t.is_empty()) {
         return Err("this terminal is in tmux already: detach from it first, or nest the \
                     service's tmux in it with: TMUX= taskman attach"
             .into());
     }
-    if !session_there() {
-        refuse_other_build(service.as_ref())?;
-        elsewhere()?;
-        // The service's taskman would only stop again, held (`HELD`).
-        if let Some(who) = another_holds_the_state() {
-            return Err(format!(
-                "another taskman is running{who} on the same state, so the service's can't \
-                 start: quit that one ({} q), then run this again",
-                keys::prefix()
-            ));
-        }
-        let started = !service.running();
-        if started {
-            service.start()?;
-            out!("Started taskman in the background.");
-        }
-        wait_for_session(service.as_ref(), started, &manager.log())?;
+    let mut start_again = true;
+    // Its session may still be there, but would end under this.
+    if service.stopping() {
+        out!("Waiting for taskman to stop, to start it again...");
+        service.wait_stopped()?;
+        service = manager.found()?;
+        start_again = false;
     }
-    // -N: should the server end before this connects, tmux would otherwise start one, in this
-    // login, which the service's next start would then join.
-    let mut attach = Command::new("tmux");
-    attach.arg("-N").arg("-S").arg(socket_here()).args(["attach-session", "-t", SESSION]);
-    attach.env_remove("TMUX");
-    let (code, err) = run_attached(attach)?;
-    // A server that ends while attached has tmux say "[server exited]" on its output and exit 1:
-    // after a quit or a stop, taskman's end and not an error, so 0; after a crash, or taskman
-    // killed, the manager starts it again or gives up, which is. One gone as it connects says why
-    // on stderr.
-    if code != 0 && !session_there() {
+    let (code, err) = loop {
+        if !session_there() {
+            let started = bring_up(service.as_ref())?;
+            if let Err(e) = wait_for_session(service.as_ref(), started, &manager.log()) {
+                if start_again {
+                    service.wait_stopped()?;
+                    if service.stopped(service.run().as_deref())? {
+                        start_again = false;
+                        service = manager.found()?;
+                        continue;
+                    }
+                }
+                return Err(e);
+            }
+        }
+        let run = service.run();
+        let since = std::time::Instant::now();
+        // -N: should the server end before this connects, tmux would otherwise start one, in this
+        // login, which the service's next start would then join.
+        let mut attach = Command::new("tmux");
+        attach.arg("-N").arg("-S").arg(socket_here()).args(["attach-session", "-t", SESSION]);
+        attach.env_remove("TMUX");
+        let (code, err) = run_attached(attach)?;
+        if code == 0 || session_there() {
+            break (code, err);
+        }
+        if start_again && since.elapsed() < attach_soon() && service.stopped(run.as_deref())? {
+            start_again = false;
+            service = manager.found()?;
+            continue;
+        }
+        // A server that ends while attached has tmux say "[server exited]" on its output and exit
+        // 1: after a quit or a stop, taskman's end and not an error, so 0; after a crash, or
+        // taskman killed, the manager starts it again or gives up, which is. One gone as it
+        // connects says why on stderr.
         if err.trim().is_empty() {
             if service.ended_unexpectedly() {
                 return Err(format!(
@@ -727,9 +763,29 @@ fn attach_now() -> Result<i32, String> {
             "the service's tmux ended as this attached ({}): run taskman attach again",
             err.trim()
         ));
-    }
+    };
     eprint!("{err}");
     Ok(code)
+}
+
+/// Starts the service unless it runs; whether it did. Fails when its session can't come here.
+fn bring_up(service: &dyn Found) -> Result<bool, String> {
+    refuse_other_build(service)?;
+    elsewhere()?;
+    // The service's taskman would only stop again, held (`HELD`).
+    if let Some(who) = another_holds_the_state() {
+        return Err(format!(
+            "another taskman is running{who} on the same state, so the service's can't start: \
+             quit that one ({} q), then run this again",
+            keys::prefix()
+        ));
+    }
+    let started = !service.running();
+    if started {
+        service.start()?;
+        out!("Started taskman in the background.");
+    }
+    Ok(started)
 }
 
 /// Runs the tmux client in this terminal, its error output kept for afterwards; its exit status
@@ -1298,6 +1354,11 @@ pub enum Ending {
 }
 
 impl Ending {
+    /// Whether a stop explains it: not a quit, or a failure that came as it was stopped.
+    fn by_the_stop(&self) -> bool {
+        matches!(self, Ending::Unsaid | Ending::ServerGone | Ending::Crashed)
+    }
+
     /// From what's left once taskman has ended: whether another process holds the state folder's
     /// lock, what taskman said, whether the tmux server is gone, and whether the heartbeat is
     /// left (`add::left_behind`).
@@ -1484,6 +1545,10 @@ pub fn supervise(args: &[String]) -> i32 {
         [flag, shell, rest @ ..] if flag == LOGIN_FLAG => (Some(shell.as_str()), rest),
         _ => (None, args),
     };
+    // Before anything can fail: what's kept is about an earlier start.
+    if manager.run_id().is_some() {
+        StoppedRun::forget();
+    }
     let counted = args.first().is_some_and(|a| a == COUNTED_FLAG);
     let args = if counted { &args[1..] } else { args };
     let recorded = args.windows(2).find(|w| w[0] == "--path").map_or("", |w| w[1].as_str());
@@ -1572,6 +1637,7 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         if limited {
             let _ = Stop::Quit.keep();
         }
+        StoppedRun::keep(manager);
         Ok(0)
     };
     let mut recorded = None;
@@ -1885,6 +1951,10 @@ fn supervise_with(manager: &dyn Manager, limited: bool, args: &[String]) -> Resu
         // A stop is taskman's quit, as the supervisor had it quit.
         let _ = if stopping { Stop::Quit } else { end.stop() }.keep();
     }
+    // Before the server ends below, and an attached client with it, whose attach reads this.
+    if stopping && !cut_off && end.by_the_stop() {
+        StoppedRun::keep(manager);
+    }
     if !cut_off {
         // A server its socket no longer reaches (removed less than `SOCKET_WATCH` before, or in a
         // folder that isn't the user's alone, so not made again): ended by a signal, as a forced
@@ -2092,6 +2162,33 @@ impl Starts {
     pub fn reset() {
         let _ = std::fs::remove_file(Self::file());
         let _ = std::fs::remove_file(Stop::file());
+    }
+}
+
+/// The supervisor's record that a stop ended the service, kept under the start it ended
+/// (`Manager::run_id`): a quit and a stop both exit with 0, and attach starts the service again
+/// only after a stop. Anything else (no record, one of another start) counts as no stop.
+struct StoppedRun;
+
+impl StoppedRun {
+    fn file() -> PathBuf {
+        crate::store::state_dir().join("service-stopped-run")
+    }
+
+    /// Records that a stop ended this start of the service. Unwritten, attach leaves it stopped.
+    fn keep(manager: &dyn Manager) {
+        if let Some(run) = manager.run_id() {
+            let _ = crate::store::write_atomic(&Self::file(), format!("{run}\n").as_bytes());
+        }
+    }
+
+    fn forget() {
+        let _ = std::fs::remove_file(Self::file());
+    }
+
+    /// Whether the record is of `run`.
+    fn is(run: &str) -> bool {
+        !run.is_empty() && std::fs::read_to_string(Self::file()).is_ok_and(|t| t.trim() == run)
     }
 }
 

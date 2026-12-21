@@ -3,14 +3,14 @@
 //! `taskman service install`, `uninstall` and `status` built on them.
 
 use super::{
-    CALL, Ending, Found, HELD, Installation, Manager, NOT_INSTALLED, START_BURST, START_MINUTES,
-    State, Stop, User, another_holds_the_state, call, kept_path, login_shell, not_inside, not_root,
-    sh_quote, test_var, tmux_ok, usable_path,
+    CALL, ENDING, Ending, Found, HELD, Installation, Manager, NOT_INSTALLED, START_BURST,
+    START_MINUTES, State, Stop, StoppedRun, User, another_holds_the_state, call, kept_path,
+    login_shell, not_inside, not_root, sh_quote, test_var, tmux_ok, usable_path,
 };
 use crate::cli::out;
 use crate::keys;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// systemd's user manager, which runs the service on Linux.
 pub struct Systemd;
@@ -81,6 +81,11 @@ impl Manager for Systemd {
         false
     }
 
+    /// systemd's invocation id, which it gives the service's processes.
+    fn run_id(&self) -> Option<String> {
+        std::env::var("INVOCATION_ID").ok().filter(|id| !id.is_empty())
+    }
+
     fn written(&self) -> Option<PathBuf> {
         usual_unit()
     }
@@ -110,7 +115,9 @@ impl Found for Service {
     fn start(&self) -> Result<(), String> {
         // A unit given up on (the start limit) starts again only once reset.
         let _ = systemctl(&["reset-failed", UNIT], CALL);
-        systemctl(&["start", UNIT], STOP)?;
+        // On one line: why systemd refused, and where it says to look.
+        systemctl(&["start", UNIT], STOP)
+            .map_err(|e| e.split_whitespace().collect::<Vec<_>>().join(" "))?;
         Ok(())
     }
 
@@ -121,7 +128,79 @@ impl Found for Service {
     fn ended_unexpectedly(&self) -> bool {
         ended_unexpectedly(&self.user)
     }
+
+    fn stopping(&self) -> bool {
+        self.shown.active == "deactivating"
+    }
+
+    fn wait_stopped(&self) -> Result<(), String> {
+        let until = Instant::now() + STOP;
+        let mut stopped: Option<Instant> = None;
+        let mut waited = false;
+        loop {
+            let shown = show(&self.user)?;
+            if shown.active != "deactivating" {
+                // Disabled, it may be an uninstall, which disables the unit, stops it, then removes
+                // it: a moment for that, so this doesn't start what is being removed.
+                let gone = shown.load != "loaded";
+                let since = stopped.get_or_insert_with(Instant::now);
+                if !waited || shown.enabled || gone || since.elapsed() > UNINSTALL {
+                    return Ok(());
+                }
+            } else if shutting_down() {
+                return Err("your user's systemd is shutting down, with the machine or your last \
+                            login, so taskman can't start again now"
+                    .into());
+            } else if Instant::now() > until {
+                return Err(ENDING.into());
+            } else {
+                waited = true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn run(&self) -> Option<String> {
+        show(&self.user).ok().map(|s| s.run).filter(|run| !run.is_empty())
+    }
+
+    fn stopped(&self, run: Option<&str>) -> Result<bool, String> {
+        let Some(run) = run.filter(|run| StoppedRun::is(run)) else { return Ok(false) };
+        let until = Instant::now() + SUPERVISOR_ENDS;
+        loop {
+            match self::stopped(&show(&self.user)?, run) {
+                Some(stopped) => return Ok(stopped),
+                None if Instant::now() > until => return Err(ENDING.into()),
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
 }
+
+/// Whether the unit, whose start `run` the supervisor recorded a stop of, stays stopped; None
+/// while that start is still ending. Not one started since, or that was removed or disabled, as
+/// uninstall does before it stops it.
+fn stopped(shown: &Shown, run: &str) -> Option<bool> {
+    if shown.load != "loaded" || !shown.enabled || (!shown.run.is_empty() && shown.run != run) {
+        return Some(false);
+    }
+    match shown.active.as_str() {
+        "active" | "deactivating" | "reloading" | "refreshing" => None,
+        active => Some(active == "inactive"),
+    }
+}
+
+/// Whether the user manager is on its way out, as when the machine shuts down: it starts nothing.
+fn shutting_down() -> bool {
+    systemctl(&["show", "-P", "SystemState"], CALL).is_ok_and(|s| s.trim() == "stopping")
+}
+
+/// How long uninstall takes to remove a unit once it has stopped.
+const UNINSTALL: Duration = Duration::from_secs(2);
+
+/// How long the supervisor takes to end once it has recorded a stop: the tmux server's end, which
+/// it bounds.
+const SUPERVISOR_ENDS: Duration = Duration::from_secs(10);
 
 /// How long a stop may take: the unit's own `TimeoutStopSec`, and a margin.
 const STOP: Duration = Duration::from_secs(90);
@@ -295,7 +374,8 @@ pub fn unit_dir(unit_path: &str, runtime: Option<&Path>, fallback: &Path) -> Pat
 
 /// The properties `systemctl show` is asked for (`Shown`).
 const SHOW: &str = "LoadState,ActiveState,SubState,Result,NRestarts,ExecMainStatus,\
-    ActiveEnterTimestampMonotonic,FragmentPath,StartLimitBurst,StartLimitIntervalUSec";
+    ActiveEnterTimestampMonotonic,FragmentPath,StartLimitBurst,StartLimitIntervalUSec,\
+    InvocationID,UnitFileState";
 
 /// What `systemctl --user show taskman.service -p SHOW` says, read as `key=value` lines in any
 /// order. `--timestamp=unix` would need systemd 251; the monotonic time works on every version.
@@ -316,6 +396,10 @@ pub struct Shown {
     pub limit_burst: Option<u32>,
     /// That interval as systemd writes it (`10min`); empty when not said.
     pub limit_interval: String,
+    /// Its last start (`Manager::run_id`); empty when it had none.
+    pub run: String,
+    /// It starts at boot or login, as install sets it up and uninstall undoes first.
+    pub enabled: bool,
 }
 
 pub fn parse_show(text: &str) -> Shown {
@@ -332,6 +416,8 @@ pub fn parse_show(text: &str) -> Shown {
             "FragmentPath" => s.fragment = value.into(),
             "StartLimitBurst" => s.limit_burst = value.parse().ok(),
             "StartLimitIntervalUSec" => s.limit_interval = value.into(),
+            "InvocationID" => s.run = value.into(),
+            "UnitFileState" => s.enabled = value == "enabled",
             _ => {}
         }
     }
@@ -823,6 +909,7 @@ impl Installation for Installed {
             .map_err(|e| format!("couldn't remove {}: {e}", crate::store::tilde(&self.file)))?;
         systemctl(&["daemon-reload"], CALL)?;
         let _ = systemctl(&["reset-failed", UNIT], CALL);
+        StoppedRun::forget();
         out!("Removed the taskman service.");
         if enabled_linger(&self.text) {
             let name = &self.user.name;
@@ -905,7 +992,7 @@ fn ours(user: &User, shown: &Shown, read_only: bool) -> Result<(), String> {
 /// or gave up. Looks for up to 2 seconds, as the supervisor ends a moment after its tmux; a start
 /// of any other kind (`systemctl restart`) is looked past.
 fn ended_unexpectedly(user: &User) -> bool {
-    let until = std::time::Instant::now() + Duration::from_secs(2);
+    let until = Instant::now() + Duration::from_secs(2);
     loop {
         let Ok(shown) = show(user) else { return false };
         match (shown.active.as_str(), shown.sub.as_str()) {
@@ -913,7 +1000,7 @@ fn ended_unexpectedly(user: &User) -> bool {
             ("active" | "activating" | "deactivating" | "reloading" | "refreshing", _) => {}
             _ => return false,
         }
-        if std::time::Instant::now() > until {
+        if Instant::now() > until {
             return false;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1172,6 +1259,36 @@ mod tests {
             let (line, code) = report_of(text);
             assert!(line.starts_with("systemd can't load the service ("), "{line}");
             assert_eq!(code, 3);
+        }
+    }
+
+    #[test]
+    fn only_a_stopped_start_is_started_again() {
+        let unit = |active: &str| Shown {
+            load: "loaded".into(),
+            active: active.into(),
+            run: "abc".into(),
+            enabled: true,
+            ..Shown::default()
+        };
+        assert_eq!(stopped(&unit("inactive"), "abc"), Some(true));
+        // An id systemd no longer has isn't another start's.
+        assert_eq!(stopped(&Shown { run: String::new(), ..unit("inactive") }, "abc"), Some(true));
+        // Still ending.
+        for active in ["active", "deactivating"] {
+            assert_eq!(stopped(&unit(active), "abc"), None);
+        }
+        // Coming back, or failed.
+        for active in ["activating", "failed"] {
+            assert_eq!(stopped(&unit(active), "abc"), Some(false));
+        }
+        // Started since (by hand, or by install), disabled or removed (by uninstall): left alone,
+        // even while it stops.
+        for active in ["active", "deactivating", "inactive"] {
+            assert_eq!(stopped(&Shown { run: "def".into(), ..unit(active) }, "abc"), Some(false));
+            assert_eq!(stopped(&Shown { enabled: false, ..unit(active) }, "abc"), Some(false));
+            let removed = Shown { load: "not-found".into(), ..unit(active) };
+            assert_eq!(stopped(&removed, "abc"), Some(false));
         }
     }
 
