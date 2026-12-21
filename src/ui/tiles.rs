@@ -218,6 +218,10 @@ fn frame(cursor: bool, title: Line<'static>) -> Block<'static> {
 }
 
 fn draw_projects(f: &mut Frame, app: &mut App, area: Rect) {
+    if app.welcoming() {
+        super::pane::draw_welcome(f, app, area);
+        return;
+    }
     if app.projects.is_empty() {
         let p = prefix();
         let text = vec![

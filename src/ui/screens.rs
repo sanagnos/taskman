@@ -29,6 +29,42 @@ fn welcome() {
     assert_snapshot!(draw(&mut offline(Saved::default()), 80, 24));
 }
 
+/// Narrow: shorter words, so each key stays beside what it does.
+#[test]
+fn welcome_on_a_narrow_screen() {
+    assert_snapshot!(draw(&mut offline(Saved::default()), 60, 20));
+}
+
+/// Only Codex is installed: it's what Enter starts, so it's what the screen names.
+#[test]
+fn welcome_with_only_codex() {
+    let mut app = offline(Saved::default());
+    app.welcome.found = crate::app::welcome::Found::Cli(crate::store::Cli::Codex);
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// Neither CLI is installed: what to install, and Enter looks again.
+#[test]
+fn welcome_with_no_cli() {
+    let mut app = offline(Saved::default());
+    app.welcome.found = crate::app::welcome::Found::Missing;
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+#[test]
+fn welcome_with_no_cli_on_a_narrow_screen() {
+    let mut app = offline(Saved::default());
+    app.welcome.found = crate::app::welcome::Found::Missing;
+    assert_snapshot!(draw(&mut app, 60, 20));
+}
+
+#[test]
+fn welcome_in_tiles() {
+    let mut app = offline(Saved::default());
+    app.config.layout = crate::store::Layout::Tiles;
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
 #[test]
 fn welcome_with_a_project() {
     let saved = Saved { tickets: vec![], ..crate::app::test_support::acme() };

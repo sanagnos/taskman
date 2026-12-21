@@ -15,6 +15,7 @@ use crate::store::Layout;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Position, Rect};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// How far in the Tiles layout is zoomed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -217,10 +218,10 @@ impl App {
         true
     }
 
-    /// The selected session comes into sight from behind the tiles: keys wait for it to be drawn
-    /// and the keyboard quiet (`tiles_holds_key`).
-    fn arm_hold(&mut self) {
-        self.tiles.hold = KeyHold::from_now(PICK_ARMS);
+    /// The selected session comes into sight, from behind the tiles or the welcome screen: keys
+    /// wait for it to be drawn and the keyboard quiet for `quiet` (`tiles_holds_key`).
+    pub(super) fn arm_hold(&mut self, quiet: Duration) {
+        self.tiles.hold = KeyHold::from_now(quiet);
         self.tiles.hold_drawn = false;
     }
 
@@ -350,7 +351,7 @@ impl App {
         self.config.layout = layout;
         // The sidebar shows the session the tiles hid: keys typed on are held as when opening it.
         if was_hidden && !self.session_hidden() {
-            self.arm_hold();
+            self.arm_hold(PICK_ARMS);
         }
         self.view_changed();
         // Neither layout draws the other's click targets: a click must not find them.
@@ -383,7 +384,7 @@ impl App {
             return;
         }
         if self.session_hidden() {
-            self.arm_hold();
+            self.arm_hold(PICK_ARMS);
         }
         self.tiles.zoom = Zoom::Session;
         self.view_changed();

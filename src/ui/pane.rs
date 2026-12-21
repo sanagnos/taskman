@@ -3,6 +3,7 @@
 
 use super::dialogs::FIND_FOOTER_KEYS;
 use super::{accent, dim, selection_bg, spinner, yellow};
+use crate::app::welcome::Found;
 use crate::app::{AgentState, App, Away, Gone, Level, Mode, TicketView, Toast};
 use crate::keys::prefix;
 use crate::session::{End, Exit};
@@ -10,7 +11,7 @@ use crate::store::{Cli, tilde};
 use crate::untrusted;
 use crate::util::{line_width, truncate, width};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Margin, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
@@ -132,6 +133,68 @@ fn cut_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
     kept
 }
 
+/// The screen with no projects yet, in either layout: Enter starts a session in the home folder
+/// (`app::welcome`), and the prefix's key adds any other project.
+pub(super) fn draw_welcome(f: &mut Frame, app: &App, area: Rect) {
+    let missing = app.welcome.found == Found::Missing;
+    let cli = match app.welcome.found {
+        Found::Cli(cli) => cli.label(),
+        // The default until the lookup is back, so the first frame waits for nothing.
+        Found::Unknown => Cli::default().label(),
+        Found::Missing => "either",
+    };
+    let area = margins(area);
+    let mut top = vec![Line::from(""), Line::from("Welcome to taskman".bold()), Line::from("")];
+    if missing {
+        top.push(Line::from("taskman runs Claude Code or Codex, and neither is on its PATH."));
+        top.push(Line::from("Install one, then press Enter."));
+        top.push(Line::from(""));
+    }
+    let other = format!("{} P", prefix());
+    let keys = |start: String, folder: &str| {
+        let w = width(&other).max(width("Enter")) + 3;
+        [("Enter", start), (other.as_str(), folder.to_string())].map(|(key, what)| {
+            let pad = " ".repeat(w.saturating_sub(width(key)));
+            Line::from(vec![
+                Span::styled(key.to_string(), Style::new().fg(accent()).bold()),
+                Span::raw(format!("{pad}{what}")),
+            ])
+        })
+    };
+    // Shorter words where the pane is narrow: a key and what it does stay on one row.
+    let wide = keys(
+        format!("start {cli} in your home folder (~)"),
+        "choose another folder, or connect a tracker",
+    );
+    let columns = |lines: &[Line]| lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let keys = if columns(&wide) <= area.width {
+        wide
+    } else {
+        keys(format!("{cli} in your home folder (~)"), "another folder, or a tracker")
+    };
+    let after = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "A tracker (Jira, Linear, GitHub Issues or Local files) adds tickets, each in its own \
+             worktree with its issue and PR.",
+            dim(),
+        )),
+    ];
+    let centred =
+        |text| Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true });
+    // The keys line up with each other, so they're one block in the middle, not centred lines.
+    let w = columns(&keys).min(area.width);
+    let top = centred(top);
+    let h = top.line_count(area.width) as u16;
+    let [above, middle, below] =
+        Layout::vertical([Constraint::Length(h), Constraint::Length(2), Constraint::Min(0)])
+            .areas(area);
+    f.render_widget(top, above);
+    let middle = Rect { x: middle.x + (middle.width - w) / 2, width: w, ..middle };
+    f.render_widget(Paragraph::new(keys.to_vec()), middle);
+    f.render_widget(centred(after), below);
+}
+
 pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
     if matches!(app.mode, Mode::Answer(_)) && app.viewed().is_none() {
         let text = vec![
@@ -149,16 +212,19 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
+    if app.welcoming() {
+        draw_welcome(f, app, area);
+        return;
+    }
     let Some(tv) = app.viewed() else {
         let text = vec![
             Line::from(""),
             Line::from("Welcome to taskman".bold()),
             Line::from(""),
-            Line::from(if app.projects.is_empty() {
-                format!("Press {} P to add a project: a folder you work in.", prefix())
-            } else {
-                format!("Press {} n to add an agent (or a ticket, with a tracker).", prefix())
-            }),
+            Line::from(format!(
+                "Press {} n to add an agent (or a ticket, with a tracker).",
+                prefix()
+            )),
             Line::from(Span::styled(
                 "Connect a tracker (Jira, Linear, GitHub Issues or Local files) for tickets, each in \
                  its own worktree with its issue and PR beside it.",

@@ -220,6 +220,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     crate::theme::set_current(app.theme);
     // From the frame's own size: see `App::lay_out`.
     app.lay_out(f.area());
+    app.welcome_drawn();
     let a = app.areas;
     if let Some(r) = a.tiles {
         tiles::draw_tiles(f, app, r);

@@ -42,6 +42,7 @@ mod tiles;
 mod toasts;
 mod turns;
 mod wake;
+mod welcome;
 
 /// What a thread whose work panicked reports (`sync::Reporter`).
 const BUG: &str = "taskman hit a bug; details in ~/.local/state/taskman/panics.log";
