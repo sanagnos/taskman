@@ -9,7 +9,7 @@
 
 use crate::cli::{Arg, Lexer};
 use crate::github::{self, CheckState, Decision, Lookup, Pr, PrState, Worktree, Worktrees};
-use crate::status_file::{self, Record};
+use crate::status_file::{self, HookState, Record};
 use crate::store::{self, Config, Project, Provider, Saved, Ticket};
 use crate::tracker::{Client, FetchError, Issue, Text};
 use crate::{cli, local, resume, stack, ticket_key, untrusted, util, worktree};
@@ -1244,6 +1244,11 @@ fn session_json(s: Option<&SessionState>) -> Value {
         "state": state_label(s),
         "message": s.map(|s| s.record.message.as_str()).filter(|m| !m.is_empty()),
         "updated": s.map(|s| s.record.ts),
+        // What its CLI said it still ran in the background as its turn ended; one that's asleep
+        // or ended runs none.
+        "background": s
+            .filter(|s| !s.asleep && s.record.state != HookState::Ended)
+            .and_then(|s| s.record.background),
     })
 }
 
@@ -1452,7 +1457,6 @@ impl All {
 mod tests {
     use super::*;
     use crate::github::{Check, PrComment, Review, Thread, Threads};
-    use crate::status_file::HookState;
     use crate::tracker::Comment;
 
     fn saved() -> Saved {
@@ -2186,6 +2190,14 @@ mod tests {
         let state = session_state_in(&dir, t, &s).unwrap();
         assert_eq!(state_label(Some(&state)), "asleep");
         assert_eq!(session_json(Some(&state))["state"], "asleep");
+        assert_eq!(session_json(Some(&state))["background"], Value::Null);
+        // `taskman remote update` asks before it restarts a box with these.
+        let mut state = SessionState { asleep: false, ..state };
+        state.record.state = HookState::Done;
+        state.record.background = Some(2);
+        assert_eq!(session_json(Some(&state))["background"], 2);
+        state.record.state = HookState::Ended;
+        assert_eq!(session_json(Some(&state))["background"], Value::Null);
         // Not a name another session must avoid: asleep, it runs nothing under it.
         assert_eq!(session_name_in(&dir, &s.tickets[1], None, &s), "beta/WP-1");
         let _ = std::fs::remove_dir_all(&dir);

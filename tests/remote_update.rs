@@ -23,6 +23,7 @@ case "$*" in
     if [ -e "$d/update-fails" ]; then cat "$d/update-fails" >&2; exit 1; fi
     if [ -e "$d/update-drops" ]; then rm "$d/update-drops"; drop; fi
     cp "$d/release" "$d/installed"
+    printf 'Checked against its checksum alone: no gh\033[2J here%0400d.\n' 0
     echo "Restart taskman to use it: quit with ctrl+a q, then run taskman again." ;;
   "status --all-projects --json") cat "$d/status"; exit 1 ;;
   "service status") echo "stopped: it failed (exit-code)"; exit 3 ;;
@@ -102,10 +103,14 @@ impl Box {
         std::fs::remove_file(self.bin.join(file)).unwrap();
     }
 
-    /// ENG-52's session is `state`.
+    /// ENG-52's session is `state`, with nothing in the background.
     fn sessions(&self, state: &str) {
+        self.session(&serde_json::json!({ "state": state }));
+    }
+
+    fn session(&self, session: &serde_json::Value) {
         let project = serde_json::json!({"project": "acme", "failed": [], "agents": [],
-            "tickets": [{"key": "ENG-52", "session": {"state": state}}]});
+            "tickets": [{"key": "ENG-52", "session": session}]});
         let all = serde_json::json!({"projects": [project], "failed_projects": []});
         self.set("status", &all.to_string());
     }
@@ -200,6 +205,11 @@ fn installs_the_latest_release_and_restarts_into_it() {
     assert_eq!(code, Some(0), "{said}");
     says(&said, &["Your box runs taskman v0.1.51.\n", "Installed v0.1.66.\n"]);
     says(&said, &["Anyone attached is disconnected", "Your box runs taskman v0.1.66 now.\n"]);
+    // How the box checked it, cleaned and cut short.
+    let how = said.lines().find(|l| l.starts_with("Your box says: Checked against its checksum"));
+    let how = how.unwrap_or_else(|| panic!("{said}"));
+    assert!(how.contains("alone: no gh") && how.ends_with('…'), "{how}");
+    assert!(!how.contains('\x1b') && how.chars().count() < 320, "{how}");
     // The box's own last words are for someone there.
     assert!(!said.contains("ctrl+a q"), "{said}");
     assert_eq!(b.calls(), [&["update"][..], &RESTARTED].concat());
@@ -220,6 +230,11 @@ fn asks_before_it_stops_working_sessions() {
         assert_eq!(code, Some(0), "{said}");
         says(&said, &[who, "isn't carried on", "Not restarted: your box still runs v0.1.65."]);
     }
+    // Its turn over, with subagents still at work.
+    b.session(&serde_json::json!({"state": "your turn", "background": 3}));
+    let (code, said) = b.in_a_terminal(&[], &["n\n"]);
+    assert_eq!(code, Some(0), "{said}");
+    says(&said, &["On your box, ENG-52 (acme) has 3 background tasks.", "Not restarted"]);
     b.set("status", "taskman status: no");
     let (_, said) = b.in_a_terminal(&[], &["\n"]);
     says(&said, &["couldn't say which of its sessions are working", "Not restarted"]);
@@ -270,7 +285,7 @@ fn a_release_with_breaking_changes_is_the_users_to_agree_to() {
     says(&said, &["couldn't find the latest release", "can't tell whether"]);
     std::fs::rename(b.dir.join("later"), b.dir.join("latest")).unwrap();
     assert!(b.calls().is_empty());
-    // A no still brings in what was installed before.
+    // A no still brings in what was installed before, as --restart does with nobody to ask.
     let (code, said) = b.in_a_terminal(&[], &["n\n"]);
     assert_eq!(code, Some(0), "{said}");
     says(&said, &["/releases/tag/v0.2.0", "A restart starts v0.1.66, which your box has"]);
@@ -296,6 +311,40 @@ fn a_release_with_breaking_changes_is_the_users_to_agree_to() {
 }
 
 #[test]
+fn a_script_restarts_into_what_is_there_when_the_latest_release_waits_for_a_yes() {
+    let b = Box::new("remote-update-held", "0.1.65", "0.1.66", "0.2.0");
+    let (code, said) = b.update(&["--restart"], false);
+    assert_eq!(code, Some(0), "{said}");
+    says(&said, &["v0.2.0 has breaking changes", "Only --breaking installs it"]);
+    says(&said, &["Not installed. A restart starts v0.1.66", "Your box runs taskman v0.1.66 now."]);
+    assert_eq!(b.calls(), RESTARTED);
+    // With nothing to restart, it's what it couldn't do.
+    let (code, said) = b.update(&["--restart"], false);
+    assert_eq!(code, Some(1), "{said}");
+    says(&said, &["Nothing was installed"]);
+}
+
+/// It comes out between this PC's look and the box's.
+#[test]
+fn a_breaking_release_nobody_agreed_to_is_asked_about_before_the_restart() {
+    for agent in [true, false] {
+        let b = Box::new("remote-update-race", "0.1.65", "0.1.65", "0.2.0");
+        std::fs::write(b.dir.join("latest"), "v0.1.66").unwrap();
+        if agent {
+            let (code, said) = b.update(&[], true);
+            assert_eq!(code, Some(0), "{said}");
+            says(&said, &["Installed v0.2.0.", "it's for the user"]);
+        } else {
+            let (code, said) = b.in_a_terminal(&["--restart"], &["n\n"]);
+            assert_eq!(code, Some(0), "{said}");
+            says(&said, &["The restart starts a new version: v0.2.0 has breaking changes"]);
+        }
+        assert_eq!(b.calls(), ["update"]);
+        assert_eq!(b.runs().as_deref(), Some("0.1.65"));
+    }
+}
+
+#[test]
 fn a_failure_says_what_runs_and_what_to_do() {
     let b = Box::new("remote-update-fails", "0.1.65", "0.1.65", "0.1.66");
     b.set("update-fails", "taskman update: the archive doesn't match\x1b[2J its checksum\n");
@@ -317,7 +366,7 @@ fn a_failure_says_what_runs_and_what_to_do() {
     b.set("restart-refused", "");
     let (code, said) = b.update(&["--restart"], false);
     assert_eq!(code, Some(1), "{said}");
-    says(&said, &["taskman runs on your box, but as v0.1.65, not v0.1.66: Access denied."]);
+    says(&said, &["taskman wasn't restarted, and still runs v0.1.65 on your box: Access denied."]);
     b.clear("restart-refused");
     // As it restarts, which goes on too, and is waited for.
     b.set("restart-drops", "");
@@ -347,6 +396,13 @@ fn a_taskman_it_cant_restart_is_left_alone() {
         says(&said, &["can't be restarted from here", "quit it there and start it again"]);
     }
     assert!(b.calls().is_empty());
+    // Nothing to restart, whoever runs it.
+    b.set("installed", "0.1.65");
+    std::fs::write(b.dir.join("latest"), "v0.1.65").unwrap();
+    let (code, said) = b.update(&["--restart"], false);
+    assert_eq!(code, Some(0), "{said}");
+    says(&said, &["Your box runs v0.1.65: nothing to restart."]);
+    b.set("installed", "0.1.66");
     // An older taskman's install of its own ahead on the PATH: the update changes another.
     std::fs::write(b.dir.join("latest"), "v0.1.67").unwrap();
     let (code, said) = b.update(&[], false);

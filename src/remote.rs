@@ -85,7 +85,7 @@ stand and what to run next.
                   `run -- events --follow` open rather than ask again and again (a minute apart at
                   least). It never starts the box or moves its deadline
   update          install the latest taskman on your running box, then restart it there if it runs
-                  an older one, asking first when sessions are working or need you. --restart
+                  an older one, asking first when that would cut work off. --restart
                   restarts it without asking, and --breaking installs a release with breaking
                   changes without asking; with no terminal neither is done without its option, and
                   an agent can do neither

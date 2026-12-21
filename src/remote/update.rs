@@ -13,8 +13,8 @@ use super::status::session;
 use super::up::Confirm;
 use super::{exit, usage};
 use crate::cli::out;
-use crate::update::{REPO_URL, newer, parse, same_minor};
-use crate::{add, proc, untrusted};
+use crate::update::{REPO_URL, how_checked, newer, parse, same_minor};
+use crate::{add, proc, untrusted, util};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant};
@@ -55,7 +55,7 @@ case $d in /*) ;; *) d=$HOME/.local/state ;; esac
 a=$(tr -d '\n' <"$d/taskman/inbox/alive") || exit 0
 p=$(printf '%s\n' "$a" | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p')
 [ -n "$p" ] || exit 0
-say "process $(cat "/proc/$p/comm" || ps -p "$p" -o comm=)"
+say "process $(cat "/proc/$p/comm")"
 say "alive $a""#;
 
 const INSTALL: &str = "exec taskman update";
@@ -68,10 +68,11 @@ const SERVICE: &str = "exec taskman service status";
 const RESTART: &str = "systemctl --user reset-failed taskman.service; \
 exec systemctl --user try-restart taskman.service";
 
-const MAY_HAVE_INSTALLED: &str = "The update may have carried on at your box. Running `taskman \
-remote update` again is safe: it looks at what's there first.";
-const MAY_HAVE_RESTARTED: &str = "The restart may have carried on at your box. Running `taskman \
-remote update` again is safe: it looks at what's there first.";
+const MAY_HAVE: &str = "It may have carried on at your box. Running `taskman remote update` again \
+is safe: it looks at what's there first.";
+
+/// The most shown of a line of the box's own.
+const LINE: usize = 300;
 
 /// What the command was asked, and by whom.
 #[derive(Default)]
@@ -119,7 +120,7 @@ impl Look {
             text.lines().find_map(line)
         };
         let tag = |v: &str| parse(v).map(|(a, b, c)| format!("v{a}.{b}.{c}"));
-        let taskmans = said("process ").is_some_and(|p| p.rsplit('/').next() == Some("taskman"));
+        let taskmans = said("process ").is_some_and(|p| p == "taskman");
         let running = said("alive ").filter(|_| taskmans).and_then(|a| add::who_runs(&a));
         Some(Self {
             installed: tag(said("installed ")?.strip_prefix("taskman ")?)?,
@@ -130,7 +131,7 @@ impl Look {
 
     /// The service is on its way up or down.
     fn changing(&self) -> bool {
-        matches!(self.unit.as_str(), "activating" | "deactivating" | "reloading")
+        matches!(self.unit.as_str(), "activating" | "deactivating")
     }
 
     fn active(&self) -> bool {
@@ -163,15 +164,19 @@ impl<'a> There<'a> {
         proc::say_if_ended(may_have);
         let out = proc::run(&mut cmd, limit);
         proc::say_if_ended("");
-        let lost = |why: String| Failure::from(format!("{why}. {may_have}").trim_end().to_string());
+        let lost = |code, why: String| {
+            Failure::new(code, format!("{why}. {may_have}").trim_end().to_string())
+        };
         match out {
             Ok(out) if !matches!(out.status.code(), None | Some(exit::LOST)) => Ok(out),
-            Ok(out) => Err(lost(format!(
-                "the connection to your box ended, or couldn't be made{}",
-                because(&out.stderr)
-            ))),
+            Ok(out) => {
+                let why = because(&out.stderr);
+                let ended = "the connection to your box ended, or couldn't be made";
+                Err(lost(exit::FAILED, format!("{ended}{why}")))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                Err(lost(format!("your box didn't answer within {} seconds", limit.as_secs())))
+                let why = format!("your box didn't answer within {} seconds", limit.as_secs());
+                Err(lost(exit::TIMED_OUT, why))
             }
             Err(e) => Err(ssh::not_started(&e)),
         }
@@ -209,20 +214,23 @@ impl<'a> There<'a> {
         Ok(look)
     }
 
-    /// The box's own update: what it has afterwards. Its words are only shown when it failed, as
-    /// its last ones say how to restart by hand.
+    /// The box's own update: what it has afterwards. Of its words only how it checked the release
+    /// is passed on, as the last ones say how to restart by hand, or why it failed.
     fn install(&self, had: &str) -> Result<Look, Failure> {
-        let out = self.call(INSTALL, INSTALL_LIMIT, MAY_HAVE_INSTALLED)?;
+        let out = self.call(INSTALL, INSTALL_LIMIT, MAY_HAVE)?;
         if !out.status.success() {
             return Err(Failure::from(format!(
                 "the update failed on your box, which still has {had}{}",
                 because(&out.stderr)
             )));
         }
+        for line in how_checked(&String::from_utf8_lossy(&out.stdout)).take(3) {
+            out!("Your box says: {}", util::truncate(&untrusted::line(line), LINE));
+        }
         self.settled()
     }
 
-    /// The sessions that are working or need the user; none when it can't be told.
+    /// The sessions a restart would take work from; none when it can't be told.
     fn busy(&self) -> Option<Vec<String>> {
         // It exits 1 when a tracker didn't answer, with the sessions' states all the same.
         let out = self.call(STATES, STATES_LIMIT, "").ok()?;
@@ -237,9 +245,9 @@ impl<'a> There<'a> {
             "Restarting taskman on your box. Anyone attached is disconnected: `taskman remote \
              attach` goes back in."
         );
-        let asked = self.call(RESTART, RESTART_LIMIT, MAY_HAVE_RESTARTED);
+        let asked = self.call(RESTART, RESTART_LIMIT, MAY_HAVE);
         let until = Instant::now() + RESTART_LIMIT;
-        let last = loop {
+        let (last, code) = loop {
             let look = self.look();
             let up = |l: &Look| !l.changing() && l.running.as_ref().is_some_and(|r| r.1 != pid);
             // Refused by systemd, or down once it's done, it won't come by itself.
@@ -247,8 +255,11 @@ impl<'a> There<'a> {
                 (Ok(out), Ok(l)) => !out.status.success() || !l.active() && !l.changing(),
                 _ => false,
             };
-            if look.as_ref().is_ok_and(up) || over || Instant::now() >= until {
-                break look;
+            if look.as_ref().is_ok_and(up) || over {
+                break (look, exit::FAILED);
+            }
+            if Instant::now() >= until {
+                break (look, exit::TIMED_OUT);
             }
             self.session.client.wait(APART);
         };
@@ -262,19 +273,25 @@ impl<'a> There<'a> {
                 out!("Your box runs taskman {installed} now.");
                 return Ok(());
             }
-            Ok(Some((v, _))) => format!("taskman runs on your box, but as {v}, not {installed}"),
+            Ok(Some((v, p))) if *p == pid => {
+                format!("taskman wasn't restarted, and still runs {v} on your box")
+            }
+            Ok(Some((v, _))) => {
+                format!("taskman was restarted on your box, but runs {v}, not {installed}")
+            }
             Ok(None) => {
                 let said = self.call(SERVICE, LOOK_LIMIT, "").map(|o| first_line(&o.stdout));
                 let said = said.ok().filter(|s| !s.is_empty());
                 let said = said.map(|s| format!(" (its service: {s})")).unwrap_or_default();
-                format!("taskman isn't running, or doesn't say so, on your box{said}")
+                format!("taskman isn't running after the restart, or doesn't say so{said}")
             }
-            Err(e) => format!("can't tell whether taskman runs on your box: {}", e.message),
+            Err(e) => {
+                format!("can't tell whether taskman runs after the restart: {}", e.message)
+            }
         };
-        Err(Failure::from(format!(
-            "after the restart, {runs}{why}. `taskman remote attach` goes in, and starts taskman \
-             if it isn't running; `taskman remote update` tries again"
-        )))
+        let how = "`taskman remote attach` goes in, and starts taskman if it isn't running; \
+                   `taskman remote update` tries again";
+        Err(Failure::new(code, format!("{runs}{why}. {how}")))
     }
 }
 
@@ -287,7 +304,6 @@ pub fn update(
     latest: &mut dyn FnMut() -> Result<String, String>,
     confirm: Confirm,
 ) -> Result<i32, Failure> {
-    asked.allowed()?;
     let session = session(client, dir)?;
     let mut there = There::reach(&session, dir)?;
     let mut look = there.settled()?;
@@ -300,13 +316,20 @@ pub fn update(
     }
     let latest = latest();
     let had = look.installed.clone();
+    let pending = look.running.as_ref().is_some_and(|(v, _)| newer(&had, v));
+    let mut yes = asked.breaking;
     if latest.as_ref().is_ok_and(|l| !newer(l, &had)) {
         out!("{had} is the latest release: nothing to install.");
-    } else if agreed(&had, &latest, asked, confirm)? {
+    } else if agreed(&had, &latest, asked, pending, confirm)? {
         // A question may have stood for longer than the certificate lasts.
         there = There::reach(&session, dir)?;
         out!("Installing the latest release on your box...");
         look = there.install(&had)?;
+        // Only to what was asked about: the box may have found a newer release than this PC did.
+        yes |= look.installed != had
+            && latest
+                .as_ref()
+                .map_or(true, |l| !same_minor(l, &had) && same_minor(l, &look.installed));
         match &latest {
             _ if look.installed != had => out!("Installed {}.", look.installed),
             Err(_) => out!("{had} is the latest release: nothing to install."),
@@ -317,12 +340,16 @@ pub fn update(
                 )));
             }
         }
-    } else if look.running.as_ref().is_some_and(|(v, _)| newer(&had, v)) {
+    } else if pending {
         out!("Not installed. A restart starts {had}, which your box has already.");
     } else {
         out!("Not installed: your box still has {had}.");
     }
     let installed = &look.installed;
+    if let Some((running, _)) = look.running.as_ref().filter(|(v, _)| !newer(installed, v)) {
+        out!("Your box runs {running}: nothing to restart.");
+        return Ok(0);
+    }
     let Some((running, pid)) = look.running.clone().filter(|_| look.active()) else {
         if look.running.is_none() && !look.active() {
             out!("taskman isn't running on your box: `taskman remote attach` starts {installed}.");
@@ -335,15 +362,8 @@ pub fn update(
         );
         return Ok(i32::from(asked.restart));
     };
-    if !newer(installed, &running) {
-        out!("Your box runs {running}: nothing to restart.");
-        return Ok(0);
-    }
-    // Installed by hand there, it's the restart that brings the changes. A yes to installing it
-    // here was a yes to them.
-    let breaks = !same_minor(installed, &running)
-        && !asked.breaking
-        && (*installed == had || same_minor(installed, &had));
+    // One nobody said yes to, as one installed by hand there: the restart brings its changes.
+    let breaks = !yes && !same_minor(installed, &running);
     if !asked.restart || breaks {
         if asked.agent || !asked.terminal {
             let how = match (asked.agent, breaks) {
@@ -384,11 +404,13 @@ fn breaking(tag: &str) -> String {
 }
 
 /// Whether to install the `latest` release over `had`: one with breaking changes, or that may have
-/// them as it couldn't be looked up, only when the user says so.
+/// them as it couldn't be looked up, only when the user says so. With nobody to ask that fails,
+/// but for a `--restart` with an older taskman running than the one there (`pending`).
 fn agreed(
     had: &str,
     latest: &Result<String, String>,
     asked: &Asked,
+    pending: bool,
     confirm: Confirm,
 ) -> Result<bool, Failure> {
     let why = match latest {
@@ -406,8 +428,12 @@ fn agreed(
         )));
     }
     let question = format!("{}.\nInstall it on your box? [y/N] ", untrusted::line(&why));
-    match confirm(&question).filter(|_| asked.terminal) {
+    match confirm(&question) {
         Some(yes) => Ok(yes),
+        None if asked.restart && pending => {
+            out!("{why}. Only --breaking installs it with no terminal to ask on.");
+            Ok(false)
+        }
         None => Err(Failure::from(format!(
             "{why}. Nothing was installed, as there's no terminal to ask on: --breaking installs it"
         ))),
@@ -419,20 +445,21 @@ fn agreed(
 fn question(busy: Option<&[String]>, breaks: Option<&str>) -> Option<String> {
     let who = match busy {
         Some([]) if breaks.is_none() => return None,
-        Some([]) => "No session on your box is working or needs you.".into(),
+        Some([]) => "No session on your box is working, by what it says.".into(),
         Some(busy) => format!("On your box, {}.", busy.join(", ")),
         None => "Your box couldn't say which of its sessions are working.".into(),
     };
     let breaks = breaks.map(|b| format!("The restart starts a new version: {b}.\n"));
     Some(format!(
-        "{}{who}\nA restart stops every session. A turn that's cut off isn't carried on, and a \
-         question on screen is lost: the conversation is back at its prompt once you select it.\n\
+        "{}{who}\nA restart stops every session and its background tasks. A turn that's cut off \
+         isn't carried on, and a question on screen is lost: the conversation is back at its \
+         prompt once you select it.\n\
          Restart taskman there now? [y/N] ",
         breaks.unwrap_or_default()
     ))
 }
 
-/// The sessions `taskman status --all-projects --json` says are working or need the user, each as
+/// The sessions `taskman status --all-projects --json` says a restart would take work from, each as
 /// "ENG-52 (acme) is working"; none when `text` doesn't say of all of them.
 fn busy(text: &str) -> Option<Vec<String>> {
     // After what a login file there may have printed.
@@ -452,10 +479,14 @@ fn busy(text: &str) -> Option<Vec<String>> {
         let agents =
             list(&p, "agents")?.into_iter().map(|a| (a["name"].clone(), a["state"].clone()));
         for (name, session) in tickets.chain(agents) {
-            let does = match session["state"].as_str()? {
-                "working" => "is working",
-                "needs you" => "needs you",
-                _ => continue,
+            // Its turn may be over with subagents still at work. An older taskman doesn't say.
+            let background = session["background"].as_u64().unwrap_or(0);
+            let does = match (session["state"].as_str()?, background) {
+                ("working", _) => "is working".to_string(),
+                ("needs you", _) => "needs you".to_string(),
+                (_, 0) => continue,
+                (_, 1) => "has a background task".to_string(),
+                (_, n) => format!("has {n} background tasks"),
             };
             let line = |v: &serde_json::Value| Some(untrusted::line(v.as_str()?));
             busy.push(format!("{} ({}) {does}", line(&name)?, line(&p["project"])?));
@@ -492,13 +523,10 @@ mod tests {
     #[test]
     fn reads_what_the_box_says() {
         let alive = r#"{"version":"0.1.51","inbox":9,"lock":true,"pid":77,"host":"box"}"#;
-        // By name in /proc, by path from macOS's ps.
-        for process in ["taskman", "/home/tester/.local/bin/taskman"] {
-            let look = Look::read(&looked(process, alive)).unwrap();
-            assert_eq!(look.installed, "v0.1.66");
-            assert!(look.active() && !look.changing());
-            assert_eq!(look.running, Some(("v0.1.51".into(), 77)));
-        }
+        let look = Look::read(&looked("taskman", alive)).unwrap();
+        assert_eq!(look.installed, "v0.1.66");
+        assert!(look.active() && !look.changing());
+        assert_eq!(look.running, Some(("v0.1.51".into(), 77)));
         // Not known: another program with the pid, none with it, no pid, no file.
         for (process, alive) in [
             ("bash", alive),
@@ -533,6 +561,12 @@ mod tests {
         let is = ["ENG-52 (acme) is working", "lead [2J (acme) needs you"].map(String::from);
         assert_eq!(busy(&all.to_string()), Some(is.to_vec()));
         assert_eq!(busy(&format!("Welcome {{back}}\n{all:#}\n")), Some(is.to_vec()));
+        // Its turn over, with subagents still at work.
+        all["projects"][0]["tickets"][1]["session"]["background"] = json!(3);
+        all["projects"][1]["tickets"][0]["session"]["background"] = json!(null);
+        let with = busy(&all.to_string()).unwrap();
+        assert_eq!(with[1], "ENG-53 (acme) has 3 background tasks");
+        assert_eq!(with.len(), 3);
         // Not all of them known.
         all["projects"][1]["failed"] = json!([{ "key": "ENG-54" }]);
         assert_eq!(busy(&all.to_string()), None);
