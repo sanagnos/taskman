@@ -1,0 +1,1 @@
+- `taskman remote stop`, when it waited for a create that then failed, says that you have no box, not that your box is stopped.

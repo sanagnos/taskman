@@ -1,11 +1,13 @@
 //! `taskman remote stop`: stops the box cleanly and waits until it has stopped. Its drives stay.
-//! A stop asked for while the box starts waits for the start to end; a later start cancels it.
+//! A stop asked for while the box starts waits for the start to end; a later start cancels it, and
+//! after a start or a create that failed there may be nothing left to stop.
 
 use super::api::Operation;
 use super::attach::the_box;
-use super::client::{Client, Request};
+use super::auth::Session;
+use super::client::{self, Client, Request};
 use super::login::Pause;
-use super::status::session;
+use super::status::{session, state_word};
 use super::{Failure, exit, operation};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -65,7 +67,38 @@ pub fn stop(client: &Client, dir: &Path, limit: Duration, pause: Pause) -> Resul
         }
         _ => return Err(operation::failure(&op, "stop")),
     }
-    eprintln!("Your box is stopped. Its drives are kept.");
+    if queued {
+        return left(&session);
+    }
+    eprintln!("{STOPPED}");
+    Ok(0)
+}
+
+const STOPPED: &str = "Your box is stopped. Its drives are kept.";
+
+/// What a stop that waited for another action left, read from the box: the stop is done too when
+/// that action failed and left nothing to stop, as a create does.
+fn left(session: &Session) -> Result<i32, Failure> {
+    let b = the_box(session, Some(Instant::now() + client::BRIEF)).map_err(|f| {
+        let why = f.message.trim_end_matches('.');
+        Failure::new(
+            f.code,
+            format!(
+                "the stop is done, but what became of your box couldn't be read: {why}; `taskman \
+                 remote status` shows it"
+            ),
+        )
+    })?;
+    match b.as_ref().map(|b| b.state.as_str()) {
+        None => eprintln!("There's nothing left to stop: you have no box any more."),
+        Some("stopped") => eprintln!("{STOPPED}"),
+        Some(state) => {
+            return Err(Failure::from(format!(
+                "the stop is done, but your box is {} now: `taskman remote status` says more",
+                state_word(state)
+            )));
+        }
+    }
     Ok(0)
 }
 
@@ -621,6 +654,31 @@ mod tests {
             vec![replay::Answer::new(200, boxes("running")), replay::Answer::new(404, gone)];
         let e = run(answers, &dir, operation::LIMIT).0.unwrap_err();
         assert_eq!((e.code, e.message.as_str()), (exit::FAILED, "No such box."));
+    }
+
+    #[test]
+    fn a_stop_that_waited_says_what_it_left() {
+        let dir = logged_in("stop-left");
+        let after = |list: replay::Answer| {
+            let answers = vec![
+                replay::Answer::new(200, boxes("creating")),
+                replay::Answer::new(202, op("queued", "queued")),
+                replay::Answer::new(200, op("done", "done")),
+                list,
+            ];
+            let (r, got) = run(answers, &dir, operation::LIMIT);
+            assert_eq!(got.len(), 4);
+            r
+        };
+        assert_eq!(after(replay::Answer::new(200, boxes("stopped"))), Ok(0));
+        // The create failed, and took its box away.
+        assert_eq!(after(replay::Answer::new(200, r#"{"boxes": []}"#)), Ok(0));
+        let e = after(replay::Answer::new(200, boxes("running"))).unwrap_err();
+        assert_eq!(e.code, exit::FAILED);
+        assert!(e.message.contains("your box is running now"), "{}", e.message);
+        let failed = r#"{"code": "internal_error", "detail": "Oops."}"#;
+        let e = after(replay::Answer::new(500, failed)).unwrap_err();
+        assert!(e.message.contains("the stop is done, but"), "{}", e.message);
     }
 
     #[test]
