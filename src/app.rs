@@ -508,6 +508,8 @@ pub struct App {
     /// Folders whose last check gh didn't answer (`Gh::Unanswered`) while they kept an earlier
     /// answer in `github`, for Settings to say so; only where the answer is about GitHub.
     gh_unanswered: std::collections::BTreeSet<PathBuf>,
+    /// Each folder's latest check of whether it can show PRs (`check_github`).
+    gh_checks: std::collections::HashMap<PathBuf, sync::GhCheck>,
     /// While the close dialog is open: whether the ticket's worktree can be removed with it.
     pub close_check: Option<worktree::RemoveCheck>,
     /// While the close dialog is open: why the ticket's worktree couldn't be checked (git failed),
@@ -741,6 +743,7 @@ impl App {
             default_branches: Default::default(),
             github,
             gh_unanswered: Default::default(),
+            gh_checks: Default::default(),
             close_check: None,
             close_unchecked: None,
             close_checking: None,
@@ -1282,6 +1285,7 @@ impl App {
         self.ask_next();
         self.close_next();
         self.schedule_fetches();
+        self.look_for_remote();
         self.resume_worktrees();
         if self.updater.poll(self.config.auto_update) {
             self.dirty.store(true, Ordering::Relaxed);

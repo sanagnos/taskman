@@ -369,8 +369,9 @@ pub fn is_note(e: &str) -> bool {
 /// Checks `folders` without the network: their remotes' hosts, then `gh auth token` for them,
 /// which reads gh's own login: the folder's project's own account (`Project::github_account`),
 /// else gh's active one. gh can take a second to answer, so each host and account is asked once
-/// however many folders share them, and all of them at once.
-pub fn probe(folders: &[(PathBuf, Option<String>)]) -> Vec<(PathBuf, Gh)> {
+/// however many folders share them, and all of them at once. Each answer comes with the hosts it
+/// went by (None: not a git repository).
+pub fn probe(folders: &[(PathBuf, Option<String>)]) -> Vec<(PathBuf, Option<Vec<String>>, Gh)> {
     let hosts: Vec<(Option<Vec<String>>, Option<String>)> = std::thread::scope(|s| {
         let handles: Vec<_> =
             folders.iter().map(|(f, _)| s.spawn(move || folder_hosts(f))).collect();
@@ -386,7 +387,8 @@ pub fn probe(folders: &[(PathBuf, Option<String>)]) -> Vec<(PathBuf, Gh)> {
             handles.into_iter().map(|h| h.join().unwrap_or(Token::No)).collect()
         })
     });
-    folders.iter().map(|(f, _)| f.clone()).zip(ready).collect()
+    let answers = folders.iter().zip(hosts).zip(ready);
+    answers.map(|(((f, _), (hosts, _)), gh)| (f.clone(), hosts, gh)).collect()
 }
 
 /// What `gh auth token` said for a host.
@@ -434,7 +436,7 @@ pub(crate) fn other_forge(host: &str) -> bool {
 }
 
 /// The hosts of `folder`'s remotes; None if it isn't a git repository.
-fn folder_hosts(folder: &Path) -> Option<Vec<String>> {
+pub fn folder_hosts(folder: &Path) -> Option<Vec<String>> {
     let out = git(folder, &["remote", "-v"]).ok().filter(|o| o.status.success())?;
     Some(remote_hosts(&String::from_utf8_lossy(&out.stdout)))
 }

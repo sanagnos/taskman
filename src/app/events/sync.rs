@@ -548,9 +548,9 @@ fn the_pr_panel_draws_from_the_saved_gh_check_until_the_new_one_answers() {
     prefix(&mut app, KeyCode::Char('g'));
     prefix(&mut app, KeyCode::Char('g'));
     assert_eq!(toast(&app), Some("The PR panel shows once gh is checked, in a moment"));
-    app.tx.send(Msg::Gh(acme.clone(), None, Gh::Ready)).unwrap();
+    app.tx.send(Msg::Gh(acme.clone(), None, None, Gh::Ready)).unwrap();
     // A folder no project has any more isn't saved.
-    app.tx.send(Msg::Gh("/src/gone".into(), None, Gh::Ready)).unwrap();
+    app.tx.send(Msg::Gh("/src/gone".into(), None, None, Gh::Ready)).unwrap();
     app.drain_messages();
     assert!(app.panels().1);
     assert_eq!(saved().ui.github, [(acme.clone(), Gh::Ready)].into());
@@ -558,7 +558,7 @@ fn the_pr_panel_draws_from_the_saved_gh_check_until_the_new_one_answers() {
     // The next start draws the panel from what was saved, and hides it once gh says otherwise.
     let mut app = offline(saved());
     assert!(app.panels().1);
-    app.tx.send(Msg::Gh(acme.clone(), None, Gh::LoggedOut)).unwrap();
+    app.tx.send(Msg::Gh(acme.clone(), None, None, Gh::LoggedOut)).unwrap();
     app.drain_messages();
     assert!(!app.panels().1);
     assert_eq!(saved().ui.github, [(acme.clone(), Gh::LoggedOut)].into());
@@ -571,7 +571,7 @@ fn a_gh_that_doesnt_answer_keeps_the_last_answer() {
     use crate::github::Gh;
     let acme = std::path::PathBuf::from("/src/acme");
     let answer = |app: &mut App, gh: Gh| {
-        app.tx.send(Msg::Gh(acme.clone(), None, gh)).unwrap();
+        app.tx.send(Msg::Gh(acme.clone(), None, None, gh)).unwrap();
         app.drain_messages();
         app.save();
     };
