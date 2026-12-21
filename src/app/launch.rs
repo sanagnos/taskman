@@ -1777,6 +1777,8 @@ pub(in crate::app) mod tests {
             };
             events_log::append_message(&log, &m(Direction::In)).unwrap();
             events_log::append_message(&log, &m(Direction::Out)).unwrap();
+            let carried = Message::carried(Direction::In, Some(name), planted, crate::util::now());
+            events_log::append_message(&log, &carried).unwrap();
             events_log::append(&log, &Turn::new(planted, vec![], vec![], 1)).unwrap();
         }
         // Read for the board too, so it's in the app's memory when the briefs are built.
@@ -1784,7 +1786,7 @@ pub(in crate::app) mod tests {
         app.select(agent);
         app.poll_board();
         crate::app::test_support::settle_until(&mut app, |a| {
-            a.tickets.iter().any(|tv| tv.latest_message.is_some())
+            a.tickets.iter().all(|tv| tv.t.agent.is_some() || tv.latest_message.is_some())
         });
         for key in &keys {
             let b = brief(&launch_of(&app, key));

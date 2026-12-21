@@ -2,6 +2,7 @@ use super::*;
 use crate::app::TicketView;
 use crate::app::messages::Opening;
 use crate::app::test_support::{agent, settle_until, toast};
+use crate::events_log::{self, Direction, Entry};
 use crate::message;
 use crate::store::Cli;
 use crate::util;
@@ -66,6 +67,21 @@ fn read(key: &str, id: u64) -> String {
     let text = r.text.clone();
     r.done();
     text
+}
+
+/// The messages in `key`'s log, newest first: which way, who with and the text.
+fn rows(key: &str) -> Vec<(Direction, String, String)> {
+    let log = events_log::log_path(&store::status_file(REPO.as_ref(), key));
+    let row = |e| match e {
+        Entry::Message(m) => (m.dir, m.label(), m.text),
+        Entry::Turn(t) => panic!("{t:?}"),
+    };
+    events_log::read_entries(&log).into_iter().map(row).collect()
+}
+
+/// The one row of a message sent to ENG-61.
+fn sent(text: &str) -> [(Direction, String, String); 1] {
+    [(Direction::Out, "ENG-61".into(), text.into())]
 }
 
 /// A Codex conversation `sid` its CLI has a transcript of, as ticket `key`'s.
@@ -268,6 +284,14 @@ fn a_failure_reaches_the_sender() {
     let (ok, text) = answer("0001");
     assert!(!ok && text.contains("ENG-61 wasn't messaged: Codex refused it: no rollout"), "{text}");
     assert_eq!((*tries.lock().unwrap(), waiting("ENG-61").len()), (3, 0));
+    assert_eq!(rows("acme-lead"), [], "it wasn't sent");
+    // Sent again, and taken: one row, of the one that was.
+    app.messages.queue = Arc::new(|_, _, _| Ok(()));
+    send("0002", "acme-lead", "ENG-61", "hello again");
+    for _ in 0..3 {
+        pass(&mut app);
+    }
+    assert_eq!(rows("acme-lead"), sent("hello again"));
 }
 
 /// A failure after the sender heard that the message is kept keeps it, and it's tried again.
@@ -286,6 +310,7 @@ fn a_late_failure_loses_no_message() {
     send("0001", "acme-lead", "ENG-61", "hello");
     pass(&mut app);
     assert!(answer("0001").1.contains("stays there until it's read"));
+    assert_eq!(rows("acme-lead"), sent("hello"), "its sender was told it's kept");
     hook(&mut app, "ENG-61", crate::status_file::HookState::Working, "sid-61");
     for _ in 0..4 {
         pass(&mut app);
@@ -295,7 +320,43 @@ fn a_late_failure_loses_no_message() {
     assert_eq!(waiting("ENG-61")[0].wakes, 0);
     *works.lock().unwrap() = true;
     pass(&mut app);
+    pass(&mut app);
     assert_eq!(waiting("ENG-61")[0].wakes, 1);
+    assert_eq!(rows("acme-lead"), sent("hello"));
+}
+
+/// One its session was told of is kept when a later wake-up is refused, as after Codex's `/new`,
+/// though its sender still waits: that hears that it's kept, and not that it wasn't sent.
+#[test]
+fn a_message_once_told_of_is_kept_when_the_next_wake_up_is_refused() {
+    let (mut app, _) = app();
+    let tries = Arc::new(Mutex::new(0));
+    let counted = tries.clone();
+    app.messages.queue = Arc::new(move |_, _, args| {
+        if args.iter().any(|a| a == "sid-61") {
+            return Ok(());
+        }
+        *counted.lock().unwrap() += 1;
+        Err("no rollout found".into())
+    });
+    let i = index(&app, "ENG-61");
+    conversation(&mut app, "ENG-61", "sid-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    send("0001", "acme-lead", "ENG-61", "hello");
+    pass(&mut app);
+    pass(&mut app);
+    assert_eq!((waiting("ENG-61")[0].wakes, rows("acme-lead").len()), (1, 1));
+    app.tickets[i].t.session_id = Some("sid-new".into());
+    for _ in 0..5 {
+        pass(&mut app);
+        app.messages.retry_now();
+    }
+    assert!(*tries.lock().unwrap() >= 3 && !replied("0001"));
+    app.messages.waited_long();
+    pass(&mut app);
+    let (ok, text) = answer("0001");
+    assert!(ok && text.contains("stays there until it's read"), "{text}");
+    assert_eq!((waiting("ENG-61").len(), rows("acme-lead")), (1, sent("hello").to_vec()));
 }
 
 /// Told of but not read, it's told again after whatever took the wake-up away: taskman starting
@@ -635,6 +696,41 @@ fn two_sessions_answering_each_other_are_stopped() {
     for text in refused {
         assert!(text.contains("10 messages") && text.contains("tell the user"), "{text}");
     }
+}
+
+/// The sender's log has a message once taskman has it, and once however often it's told: not one
+/// taskman refused, nor one from a shell, which has no log. The other session's log waits until
+/// it's read (`mcp`).
+#[test]
+fn a_sent_message_is_in_its_senders_log() {
+    let (mut app, queued) = app();
+    app.tickets.push(TicketView::new(agent("boss", Cli::Codex, None)));
+    conversation(&mut app, "ENG-61", "sid-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    send("0001", "acme-boss", "ENG-61", "Is the API stable?\nIt broke once.");
+    pass(&mut app);
+    send("0002", "ENG-52", "ENG-61", "Rebase, please.");
+    pass(&mut app);
+    send("0003", "acme-boss", "ENG-404", "Anyone?");
+    pass(&mut app);
+    request(
+        "0004",
+        &serde_json::json!({
+            "repo": REPO, "from": null, "reply_by": util::now() + 30,
+            "items": [{ "kind": "send", "to": "ENG-61", "text": "Hello.", "from": null }],
+        }),
+    );
+    pass(&mut app);
+    // Told again, by a new start of the session.
+    let told = queued.lock().unwrap().len();
+    app.tickets.iter_mut().for_each(|tv| tv.launch = Some("launch-2".into()));
+    pass(&mut app);
+    pass(&mut app);
+    assert!(queued.lock().unwrap().len() > told);
+    assert_eq!(waiting("ENG-61").len(), 3);
+    assert_eq!(rows("acme-boss"), sent("Is the API stable?"));
+    assert_eq!(rows("ENG-52"), sent("Rebase, please."));
+    assert_eq!(rows("ENG-61"), []);
 }
 
 /// Two that take minutes over each answer never meet the limit for ten minutes, and stop at the

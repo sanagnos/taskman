@@ -12,6 +12,7 @@
 //! Requests are one JSON object a line (MCP's stdio transport). Nothing else goes to standard
 //! output, and it ends when its input does.
 
+use crate::events_log::{self, Direction, Message as Logged};
 use crate::message::{self, Message, Opened, Reading};
 use crate::store::{self, Saved};
 use crate::{cli, hook, send, untrusted, util};
@@ -160,8 +161,25 @@ impl Server {
             }
             // Only now: one whose answer was never written is still waiting to be read.
             if let Some(reading) = read {
-                reading.done();
+                self.finish(reading);
             }
+        }
+    }
+
+    /// Marks the message read, and adds it to the session's log: once, as only the mark ends a
+    /// message's reads. Not one of taskman's own notes, which no session sent, nor in the log of a
+    /// session closed or renamed meanwhile, which that removed.
+    fn finish(&self, reading: Reading) {
+        let m = &reading.m;
+        let from = m.by.as_deref().or(m.from.as_deref());
+        let line = (m.note.is_none())
+            .then(|| Logged::carried(Direction::In, from, &reading.text, util::now()));
+        if reading.done()
+            && let Some(line) = line
+            && store::load().map_or(true, |s| s.tickets.iter().any(|t| t.is(&self.repo, &self.key)))
+        {
+            let log = events_log::log_path(&store::status_file(&self.repo, &self.key));
+            let _ = events_log::append_message(&log, &line);
         }
     }
 
@@ -337,7 +355,16 @@ mod tests {
     }
 
     fn message(text: &str) -> Message {
-        message::store(REPO.as_ref(), "ENG-61", Some("ENG-52"), None, text, util::now(), 0).unwrap()
+        message::store(
+            REPO.as_ref(),
+            "ENG-61",
+            Some(("ENG-52", "ENG-52")),
+            None,
+            text,
+            util::now(),
+            0,
+        )
+        .unwrap()
     }
 
     /// What `server` writes for `input`, each line parsed: nothing but JSON goes out.
@@ -450,6 +477,47 @@ mod tests {
         assert_eq!(message::state(REPO.as_ref(), &theirs), State::Waits);
     }
 
+    fn logged() -> Vec<(Direction, String, String)> {
+        let log = events_log::log_path(&store::status_file(REPO.as_ref(), "ENG-61"));
+        let mut rows: Vec<_> = (events_log::read_entries(&log).into_iter())
+            .map(|e| match e {
+                events_log::Entry::Message(m) => (m.dir, m.label(), m.text),
+                events_log::Entry::Turn(t) => panic!("{t:?}"),
+            })
+            .collect();
+        rows.reverse();
+        rows
+    }
+
+    /// The session's log has a message once it's read, once, under the name it was sent under.
+    /// Taskman's own notes aren't a session's words, so they aren't there.
+    #[test]
+    fn a_read_message_is_logged_once() {
+        let open = |key: &str| {
+            let t = store::Ticket { key: key.into(), ..crate::app::test_support::ticket() };
+            store::save(&Saved { tickets: vec![t], ..Saved::default() }).unwrap();
+        };
+        open("ENG-61");
+        let store = |from, note, text| {
+            let now = util::now();
+            message::store(REPO.as_ref(), "ENG-61", from, note, text, now, 0).unwrap().id
+        };
+        let one = store(Some(("acme-one", "one")), None, "Is the API stable?\nIt broke once.");
+        let shell = store(None, None, "Hello.");
+        let note = store(None, Some(one), "ENG-52 has finished.");
+        assert_eq!(logged(), [], "nothing is read yet");
+        for id in [one, one, shell, note, shell] {
+            talk(&server(), call(&json!(id)).as_bytes());
+        }
+        let row = |who: &str, text: &str| (Direction::In, who.to_string(), text.to_string());
+        assert_eq!(logged(), [row("one", "Is the API stable?"), row("a command", "Hello.")]);
+        // Closed or renamed as it was read: its log isn't made again.
+        let late = store(None, None, "Too late.");
+        open("ENG-70");
+        talk(&server(), call(&json!(late)).as_bytes());
+        assert_eq!(logged().len(), 2);
+    }
+
     /// An answer that can't be written leaves the message to be read.
     #[test]
     fn a_message_whose_answer_was_lost_is_still_there() {
@@ -464,6 +532,7 @@ mod tests {
         }
         let m = message("hello");
         server().serve(call(&json!(m.id)).as_bytes(), Closed);
+        assert_eq!(logged(), []);
         assert_eq!(message::state(REPO.as_ref(), &m), State::Waits);
     }
 
@@ -527,7 +596,7 @@ mod tests {
             )
         ) {
             let m = Message {
-                id: 7, to: "ENG-61".into(), from: None, note: None, sent: 0,
+                id: 7, to: "ENG-61".into(), from: None, by: None, note: None, sent: 0,
                 noted: false, wakes: 1,
             };
             let text: String = text.into_iter().collect();

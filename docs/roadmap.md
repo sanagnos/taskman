@@ -73,7 +73,6 @@ Codex sessions are built (see design.md). Not built yet:
 
 - **A CLI default per project,** so a project worked in Codex doesn't need the choice on every ticket. The Add form defaults to Claude today.
 - **Codex sessions messaging Claude sessions.** `taskman send` reaches Codex sessions only. For a Claude one the same stored message would do, with the fixed wake-up line typed into the pane when it's safe to, and the text read with a `taskman read`. A `taskman events --follow` under Claude's Monitor tool might deliver it with no typing at all: untried.
-- **Messages in the turns list** (`ctrl+a d`), as Claude's own are.
 - **Other ways to deliver to Codex,** untried: an app server for each session (`turn/start`), and the thread tools newer versions have built in.
 
 Things learnt about Codex 0.161 in a taskman pane: it renders, resizes and scrolls back fine (it drew inline then; 0.162 runs on the alternate screen, with mouse reporting, and keeps its history itself; see "Selecting a full-screen session's history"); its window title is "<thread name> | <folder>"; text followed at once by Enter counts as a paste and the Enter becomes a newline, which matters only if taskman ever types into a Codex pane (messages aren't typed).

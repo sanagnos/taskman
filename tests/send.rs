@@ -145,10 +145,28 @@ fn a_session_messages_a_codex_ticket() {
     let (failed, said) = tool_sends(&dir, &repo, "ENG-2");
     assert!(failed && said.contains("this session itself"), "{said}");
 
+    tui.step("each side's log has it: sent once its session was told, received as it was read");
+    let status = std::fs::read_dir(state.join("status")).unwrap().next().unwrap().unwrap().path();
+    let logged = |key: &str| -> Vec<String> {
+        let log = std::fs::read_to_string(status.join(format!("{key}.events.jsonl")));
+        let lines = log.unwrap_or_default();
+        let rows = lines.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap());
+        rows.filter(|v| v["kind"] == "message")
+            .map(|v| format!("{} {}: {}", v["dir"], v["peer"], v["text"]).replace('"', ""))
+            .collect()
+    };
+    // The reader's line is written once the sender may have its answer.
+    tui.wait_until("the last one logged", || logged("ENG-4").len() == 1);
+    assert_eq!(logged("ENG-1"), ["out ENG-2: the API", "out ENG-2: and released"]);
+    let of_two = logged("ENG-2");
+    assert_eq!(of_two[..2], ["in ENG-1: the API", "in ENG-1: and released"]);
+    assert!(of_two.len() == 3 && of_two[2].starts_with("out ENG-4: "), "{of_two:?}");
+
     tui.step("what codex queue refuses reaches the sender");
     std::fs::write(dir.join("codex.refuse"), "").unwrap();
     let (ok, said) = send(&dir, &repo, &["ENG-2", "hello"]);
     assert!(!ok && said.contains("Codex refused it: Error: no rollout found"), "{said}");
+    assert_eq!(logged("ENG-1").len(), 2, "it wasn't sent");
 
     tui.step("a Claude session, and nothing with taskman closed");
     let (ok, said) = send(&dir, &repo, &["ENG-3", "hello"]);

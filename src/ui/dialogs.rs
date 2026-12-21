@@ -665,8 +665,6 @@ fn draw_turns(f: &mut Frame, app: &mut App) {
         _ => t.id.1.clone(),
     };
     let project = app.projects.iter().find(|p| p.repo == t.id.0).map_or("", |p| p.name.as_str());
-    let session = app.tickets.iter().find(|tv| tv.t.is(&t.id.0, &t.id.1));
-    let messages = session.is_none_or(|tv| tv.t.cli.messages_agents());
     let w = (100 + DIALOG_PAD_W).min(f.area().width.saturating_sub(2));
     let inner = usize::from(w.saturating_sub(2 + DIALOG_PAD_W)).max(1);
     let turns = t.turns.as_deref().unwrap_or_default();
@@ -711,11 +709,7 @@ fn draw_turns(f: &mut Frame, app: &mut App) {
     match &t.turns {
         None => text.push(Line::from(Span::styled("Reading…", dim()))),
         Some(_) if n == 0 => text.push(Line::from(Span::styled(
-            if messages {
-                "Nothing yet: a turn shows here when it ends, a message when it's sent or received."
-            } else {
-                "No turns yet: each one shows here when it ends."
-            },
+            "Nothing yet: a turn shows here when it ends, a message when it's sent or received.",
             dim(),
         ))),
         Some(_) => {
@@ -805,11 +799,7 @@ fn draw_turns(f: &mut Frame, app: &mut App) {
     }
     let mut shown = vec![
         Line::from(Span::styled(
-            format!(
-                "{} · {}, newest first",
-                untrusted::line(project),
-                if messages { "its turns and messages" } else { "each turn it finished" }
-            ),
+            format!("{} · its turns and messages, newest first", untrusted::line(project)),
             dim(),
         )),
         Line::from(""),

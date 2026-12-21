@@ -4,7 +4,8 @@
 //! whether its branch reached origin. The edits and the commit the turn started from build up in a
 //! scratch file of their own (`Pending`) as the hooks fire, and go into the turn's line at its end.
 //! A message another session sent it, or it sent another session, has a line of its own
-//! (`Message`).
+//! (`Message`): from the hooks where the CLI carries messages itself, and for `taskman send` from
+//! the TUI, which takes the message, and `taskman mcp`, which its session reads it through.
 //!
 //! Each line says what it is (`"kind"`) and readers skip kinds they don't know, so other events
 //! can join the file later without a reader from before them failing. Like the status record, a
@@ -16,10 +17,12 @@
 //! `untrusted` and nothing puts in a brief or in `taskman status`.
 
 use crate::status_file::{lenient, lenient_value};
+use crate::store::Cli;
 use crate::untrusted;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Write as _};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// The log beside the status file at `status` (`store::status_file`).
@@ -103,6 +106,10 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+fn is_cli(via: &Via) -> bool {
+    *via == Via::Cli
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -152,9 +159,22 @@ pub enum Direction {
     Out,
 }
 
-/// A message between sessions, as one side recorded it. Each side writes only what its own hooks
-/// saw, so a message that was sent and not yet received has only the sender's line, and nothing
-/// says what a message led to. Every field may be missing or hold something else, as for `Turn`.
+/// What carried a message, for what a row may say of it.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Via {
+    /// The CLI's own messages, as its hooks saw them.
+    #[default]
+    Cli,
+    /// `taskman send`, from one session to another.
+    Send,
+    /// `taskman send` from a command that named no session.
+    Command,
+}
+
+/// A message between sessions, as one side recorded it. Each side writes only what it saw, so a
+/// message that was sent and not yet received has only the sender's line, and nothing says what a
+/// message led to. Every field may be missing or hold something else, as for `Turn`.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Message {
     #[serde(default, deserialize_with = "lenient")]
@@ -173,6 +193,8 @@ pub struct Message {
     /// interrupted turn fires no Stop, so this also holds for the first message after one.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "is_false")]
     pub during: bool,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "is_cli")]
+    pub via: Via,
     /// When it was written, in seconds since the epoch.
     #[serde(default, deserialize_with = "lenient")]
     pub ts: i64,
@@ -182,13 +204,36 @@ pub struct Message {
 }
 
 impl Message {
+    /// One `taskman send` carried: `peer` is the other session's name, None for a command that
+    /// named none.
+    pub fn carried(dir: Direction, peer: Option<&str>, body: &str, ts: i64) -> Self {
+        Self {
+            dir,
+            peer: peer.map(|p| cut(p, PEER_KEPT)),
+            text: first_line(body),
+            via: if peer.is_some() { Via::Send } else { Via::Command },
+            ts,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a session in `cli` can have it: only taskman carries messages for a CLI whose
+    /// sessions don't message each other, so any other line in its log merely looks like one.
+    pub fn is_for(&self, cli: Cli) -> bool {
+        cli.messages_agents() || self.via != Via::Cli
+    }
+
     /// The other session's name for the screen. A session picks its own, and a row reads as
     /// taskman's words, so only a plain name goes as it is: ASCII letters, digits, `.`, `_`, `/`
     /// and `-`, which session names are made of (one can start with `-`, `store::agent_key` for a
     /// project with no ASCII in its name). Anything else is quoted as what it is: a name that says
     /// `you`, whatever marks surround it, a look-alike in other scripts, or one that reads as more
-    /// of the row (`lead · 1m: approved`). One that cleans to nothing is no name.
+    /// of the row (`lead · 1m: approved`). One that cleans to nothing is no name. A command that
+    /// named no session is just that: who ran it isn't known.
     pub fn label(&self) -> String {
+        if self.via == Via::Command {
+            return "a command".into();
+        }
         let name = self.peer.as_deref().map(untrusted::line).unwrap_or_default();
         let name = name.trim();
         let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-');
@@ -290,7 +335,7 @@ pub fn received(prompt: &str, during: bool, ts: i64) -> Option<Message> {
         text,
         during,
         ts,
-        headline: String::new(),
+        ..Message::default()
     })
 }
 
@@ -361,7 +406,7 @@ pub enum Entry {
 }
 
 /// What a log's text holds, newest first, at most `KEEP` turns and `KEEP_OTHER` messages: in the
-/// order written, as times are whole seconds and only one session writes the file. A line that
+/// order written, as times are whole seconds and the file is one session's. A line that
 /// isn't JSON, as a line cut short or two run together, or that's a kind it doesn't know, is
 /// skipped.
 pub fn parse_entries(text: &str) -> Vec<Entry> {
@@ -400,22 +445,27 @@ pub fn read_entries(path: &Path) -> Vec<Entry> {
     read_text(path).map(|t| parse_entries(&t)).unwrap_or_default()
 }
 
-/// The newest message in the log at `path`.
-pub fn latest_message(path: &Path) -> Option<Message> {
+/// The newest message in the log at `path`, of a session in `cli`.
+pub fn latest_message(path: &Path, cli: Cli) -> Option<Message> {
     read_entries(path).into_iter().find_map(|e| match e {
-        Entry::Message(m) => Some(m),
-        Entry::Turn(_) => None,
+        Entry::Message(m) if m.is_for(cli) => Some(m),
+        _ => None,
     })
 }
 
 /// Adds `turn` to the end of the log at `path`.
 pub fn append(path: &Path, turn: &Turn) -> io::Result<()> {
-    append_line(path, &turn.line())
+    append_line(path, &turn.line(), TURN_TRIES)
 }
 
 /// Adds `message` to the end of the log at `path`.
 pub fn append_message(path: &Path, message: &Message) -> io::Result<()> {
-    append_line(path, &message.line())
+    append_line(path, &message.line(), TURN_TRIES)
+}
+
+/// As `append_message`, for the UI thread: it doesn't wait for another writer.
+pub fn append_message_at_once(path: &Path, message: &Message) -> io::Result<()> {
+    append_line(path, &message.line(), 1)
 }
 
 /// The lines to write `lines` again with, when they've outgrown what a log keeps: once it holds
@@ -447,14 +497,48 @@ fn rotated(lines: &[&str]) -> Option<Vec<String>> {
     Some(kept)
 }
 
-/// Adds `line` to the end of the log at `path`, and writes the log again when it's outgrown what
-/// it keeps (`rotated`). Hooks can fire at once, as a subagent's send during the turn's end: each
-/// line goes in whole, and a line added between a rewrite's read and its rename is lost, one row in
-/// the rare case, which isn't worth a lock every hook waits on.
-fn append_line(path: &Path, new: &str) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+/// How many times, and how often, a log's writer tries for its turn: a write takes far less.
+const TURN_TRIES: u32 = 20;
+const TURN_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Waits for the other processes writing a log in `dir`, so a line added between a rewrite's read
+/// and its rename isn't lost, and has them wait until what it returns is dropped. The lock is on
+/// the folder, as a rewrite replaces the log. Err after `most` tries, or where folders can't be
+/// locked: the line is written all the same, as no hook, nor the TUI, hangs on this.
+fn turn_to_write(dir: &Path, most: u32) -> io::Result<Turned> {
+    let dir = std::fs::File::open(dir)?;
+    let mut tries = 0;
+    // SAFETY: flock on a descriptor this function owns; it reads or writes no memory.
+    while unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        tries += 1;
+        if e.kind() != io::ErrorKind::WouldBlock || tries >= most {
+            return Err(e);
+        }
+        std::thread::sleep(TURN_RETRY);
     }
+    Ok(Turned(dir))
+}
+
+struct Turned(std::fs::File);
+
+impl Drop for Turned {
+    fn drop(&mut self) {
+        // Said, as a process started meanwhile can hold the descriptor for a moment more.
+        // SAFETY: flock on a descriptor this struct owns; it reads or writes no memory.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// Adds `line` to the end of the log at `path`, and writes the log again when it's outgrown what
+/// it keeps (`rotated`). Hooks can fire at once, as a subagent's send during the turn's end, and
+/// the TUI and `taskman mcp` write here too: each waits for the one before, up to `tries` times
+/// (`turn_to_write`). One that gave up only appends, and leaves the rewrite to a later write.
+fn append_line(path: &Path, new: &str, tries: u32) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let turn = turn_to_write(dir, tries);
+    let writes_on = matches!(&turn, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
     let mut file = std::fs::OpenOptions::new().create(true).append(true).read(true).open(path)?;
     // A line an earlier hook left without its end, when it was stopped part-way, gets one, so
     // this line isn't run into it.
@@ -466,6 +550,9 @@ fn append_line(path: &Path, new: &str) -> io::Result<()> {
     let line = format!("{}{new}\n", if ended { "" } else { "\n" });
     file.write_all(line.as_bytes())?;
     drop(file);
+    if writes_on {
+        return Ok(());
+    }
     let text = read_text(path)?;
     let lines: Vec<&str> = text.lines().collect();
     if let Some(kept) = rotated(&lines) {
@@ -887,6 +974,59 @@ mod tests {
         assert_eq!(peer_at(&path, "uds:/a").as_deref(), Some("lead-2"));
     }
 
+    /// What `taskman send` carried is any session's, and is cut as the hooks' messages are. A
+    /// command that named no session is only that, and a session called so reads otherwise.
+    #[test]
+    fn a_carried_message_says_who_with_and_its_first_line() {
+        let path = scratch("carried.events.jsonl");
+        let long = format!("\n  {}\nmore", "x".repeat(300));
+        let m = Message::carried(Direction::Out, Some("two"), &long, 5);
+        assert_eq!((m.label(), m.text.chars().count()), ("two".into(), TEXT_KEPT + 1));
+        append_message(&path, &m).unwrap();
+        assert_eq!(latest_message(&path, Cli::Codex), Some(m));
+        let m = Message::carried(Direction::In, None, "hi", 5);
+        append_message(&path, &m).unwrap();
+        assert_eq!(latest_message(&path, Cli::Codex), Some(m.clone()));
+        assert_eq!(m.label(), "a command");
+        let m = Message::carried(Direction::In, Some("a command"), "hi", 5);
+        assert_eq!(m.label(), "session \"a command\"");
+    }
+
+    /// One process writes at a time, and one that never ends its turn stops no other's line.
+    #[test]
+    fn writers_take_turns() {
+        let path = scratch("turns-taken.events.jsonl");
+        let dir = path.parent().unwrap();
+        let turn = turn_to_write(dir, 1).unwrap();
+        assert!(turn_to_write(dir, 1).is_err());
+        append_message(&path, &message(1)).unwrap();
+        append_message_at_once(&path, &message(2)).unwrap();
+        assert_eq!(read_entries(&path).len(), 2);
+        drop(turn);
+        assert!(turn_to_write(dir, 1).is_ok());
+    }
+
+    /// A line another process adds while the log is written again is still there after it.
+    #[test]
+    fn a_line_added_during_a_rewrite_survives() {
+        let path = scratch("rewrite.events.jsonl");
+        append_message(&path, &message(1)).unwrap();
+        let turn = turn_to_write(path.parent().unwrap(), 1).unwrap();
+        let read = std::fs::read(&path).unwrap();
+        let writer = {
+            let path = path.clone();
+            std::thread::spawn(move || append_line(&path, &message(2).line(), 3000))
+        };
+        // Long enough for a writer that doesn't wait to have written.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, read).unwrap();
+        std::fs::rename(tmp, &path).unwrap();
+        drop(turn);
+        writer.join().unwrap().unwrap();
+        assert_eq!(read_entries(&path), [message(2), message(1)].map(Entry::Message));
+    }
+
     #[test]
     fn messages_join_the_turns_in_the_order_written() {
         let path = scratch("mixed.events.jsonl");
@@ -900,7 +1040,8 @@ mod tests {
             entries,
             [Entry::Message(out.clone()), Entry::Turn(turn(5)), Entry::Message(message(5))]
         );
-        assert_eq!(latest_message(&path), Some(out));
+        assert_eq!(latest_message(&path, Cli::Claude), Some(out));
+        assert_eq!(latest_message(&path, Cli::Codex), None, "its hooks see no messages");
         // A line of each, as a reader from another release gets them.
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
@@ -1260,7 +1401,7 @@ mod tests {
             out in any::<bool>(),
         ) {
             let dir = if out { Direction::Out } else { Direction::In };
-            let m = Message { dir, peer, address, text, during, ts, headline: String::new() };
+            let m = Message { dir, peer, address, text, during, ts, ..Message::default() };
             prop_assert_eq!(parse_entries(&m.line()), vec![Entry::Message(m)]);
         }
 

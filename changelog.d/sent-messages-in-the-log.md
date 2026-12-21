@@ -1,0 +1,1 @@
+- `ctrl+a d` and the board beside an agent show what `taskman send` carries: `→ two` once it's sent, `← one` once the session has read it, each with its first line.
