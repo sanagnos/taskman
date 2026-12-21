@@ -101,12 +101,16 @@ pub fn been_in(dir: &Path) -> bool {
 /// the lock files stay, so they tell its leftovers apart whatever it was stopped at; a login's note
 /// or a key with the client's comment does too, should the locks be gone.
 pub fn anothers_files(dir: &Path) -> Vec<PathBuf> {
+    // Looked for before the locks: a login running alongside makes its lock first, so whatever is
+    // seen of it here, its lock is seen after.
+    let names = FILES.iter().chain(&super::ssh::FILES);
+    let there: Vec<PathBuf> =
+        names.map(|f| dir.join(f)).filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
     let locked = [LOCK_FILE, LOGIN_LOCK].iter().any(|f| dir.join(f).exists());
     if locked || matches!(Login::read(dir), Ok(Some(_))) || super::ssh::made_key(dir) {
         return Vec::new();
     }
-    let names = FILES.iter().chain(&super::ssh::FILES);
-    names.map(|f| dir.join(f)).filter(|p| std::fs::symlink_metadata(p).is_ok()).collect()
+    there
 }
 
 /// The names of the files in `dir` that are the user's own (`anothers_files`). None through a link,
