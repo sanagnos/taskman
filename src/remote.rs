@@ -16,6 +16,7 @@ mod ssh_config;
 mod status;
 mod stop;
 mod up;
+mod update;
 
 use crate::cli::{self, Arg, Lexer};
 use crate::{store, untrusted};
@@ -83,6 +84,11 @@ stand and what to run next.
                   `taskman remote run -- status --json`. To hear of changes, keep one
                   `run -- events --follow` open rather than ask again and again (a minute apart at
                   least). It never starts the box or moves its deadline
+  update          install the latest taskman on your running box, then restart it there if it runs
+                  an older one, asking first when that would cut work off. --restart
+                  restarts it without asking, and --breaking installs a release with breaking
+                  changes without asking; with no terminal neither is done without its option, and
+                  an agent can do neither
   stop            stop the box and wait until it has stopped
   delete          delete the box and everything on it, once you confirm in a browser through the
                   link it prints; this PC stays logged in
@@ -239,6 +245,21 @@ fn remote(args: &[String]) -> Result<i32, Failure> {
             }
             run_on_box(command).map_err(run::own)
         }
+        Some("update") => {
+            let mut asked = update::Asked { agent: run::by_agent(), ..Default::default() };
+            while let Some(arg) = lex.next().map_err(usage)? {
+                match arg {
+                    Arg::Option("--restart") => asked.restart = true,
+                    Arg::Option("--breaking") => asked.breaking = true,
+                    other => return Err(unexpected(&lex, &other)),
+                }
+            }
+            asked.allowed()?;
+            asked.terminal = terminal();
+            let service = base_url(&store::load_config()?)?;
+            let latest = &mut || crate::update::latest_release(update::LOOKUP);
+            update::update(&client::Client::to(&service), &auth::dir(), &asked, latest, &mut ask)
+        }
         Some("ssh-config") => {
             no_more(&mut lex)?;
             let service = base_url(&store::load_config()?)?;
@@ -313,16 +334,19 @@ fn ask(question: &str) -> Option<bool> {
     ask_line(question).map(|answer| says_yes(&answer))
 }
 
+/// Whether there's a terminal to ask on (`ask_line`).
+fn terminal() -> bool {
+    use std::io::IsTerminal;
+    !cfg!(test) && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
 /// Asks `question` on the terminal: the line typed, with its line end if it was ended with Enter,
 /// and empty when it couldn't be read. None when there's no terminal to ask on, and always in unit
 /// tests: `cargo test` leaves them the terminal it's run in, where a question would wait, unseen,
 /// and Enter answer it.
 fn ask_line(question: &str) -> Option<String> {
-    use std::io::{BufRead, IsTerminal, Write};
-    if cfg!(test) {
-        return None;
-    }
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+    use std::io::{BufRead, Write};
+    if !terminal() {
         return None;
     }
     eprint!("{question}");

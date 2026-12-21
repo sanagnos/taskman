@@ -129,12 +129,7 @@ impl OnBox {
             _ => None,
         };
         let script = if follows { UNTIL_CLOSED } else { ONCE };
-        // A login shell, for the user's PATH.
-        let mut line = format!("bash -lc {} taskman", quoted(script));
-        for a in &args {
-            line.push(' ');
-            line += &quoted(a);
-        }
+        let line = shell_line(script, &args);
         if line.len() > LONGEST {
             return Err(refused(format!(
                 "that's too long to send to your box: {} KB, and {} KB is the most",
@@ -144,6 +139,17 @@ impl OnBox {
         }
         Ok(Self { line, follows, may_have })
     }
+}
+
+/// `script`, run on the box with `args` as `$@`: one line for the user's shell there. In a login
+/// shell, for the user's PATH.
+pub fn shell_line(script: &str, args: &[String]) -> String {
+    let mut line = format!("bash -lc {} taskman", quoted(script));
+    for a in args {
+        line.push(' ');
+        line += &quoted(a);
+    }
+    line
 }
 
 fn refused(message: String) -> Failure {

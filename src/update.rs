@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 /// The repository, from Cargo.toml's `repository`: renaming it there renames it here.
-const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
+pub const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 /// How often a running TUI looks for a new release, in seconds. It also looks at every start.
 const CHECK_EVERY: i64 = 60 * 60;
 /// A check is one request: offline or stuck, give up soon and stay quiet.
@@ -185,13 +185,13 @@ pub fn parse(tag: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// Whether release `a` is newer than `b`; false when either isn't a version.
-fn newer(a: &str, b: &str) -> bool {
+pub fn newer(a: &str, b: &str) -> bool {
     matches!((parse(a), parse(b)), (Some(a), Some(b)) if a > b)
 }
 
 /// Whether releases `a` and `b` share their major and minor numbers: before 1.0 a new minor is a
 /// breaking release (CHANGELOG.md), which the TUI announces rather than installs.
-fn same_minor(a: &str, b: &str) -> bool {
+pub fn same_minor(a: &str, b: &str) -> bool {
     matches!((parse(a), parse(b)), (Some(a), Some(b)) if (a.0, a.1) == (b.0, b.1))
 }
 
@@ -282,7 +282,7 @@ fn latest_https(timeout: Duration) -> Result<String, String> {
     location.and_then(tag_from_location).ok_or_else(|| format!("{url} doesn't lead to a release"))
 }
 
-fn latest_release(timeout: Duration) -> Result<String, String> {
+pub fn latest_release(timeout: Duration) -> Result<String, String> {
     let gh = || {
         let tag = gh(
             &["release", "view", "-R", repo(), "--json", "tagName", "--jq", ".tagName"],
@@ -385,6 +385,18 @@ fn unverifiable() -> Option<Attestation> {
         .then(|| Attestation::Unchecked(NO_GH.into()))
 }
 
+/// How `install`'s line on what it checked a release with starts, for `how_checked`.
+const VERIFIED: &str = "Verified its attestation";
+const CHECKSUM_ONLY: &str = "Checked against its checksum alone";
+const SKIPPED: &str = "Warning:";
+
+/// What a `taskman update` that printed `said`, another version's perhaps, says it checked the
+/// release with.
+pub fn how_checked(said: &str) -> impl Iterator<Item = &str> {
+    let how = [VERIFIED, CHECKSUM_ONLY, SKIPPED];
+    said.lines().filter(move |l| how.iter().any(|h| l.starts_with(h)))
+}
+
 /// Installs release `tag` over the binary at `exe` (the running one, links resolved): downloads
 /// this platform's build, checks it against the release's checksum and its attestation, and checks
 /// the new binary runs and is that release before it replaces the old one.
@@ -418,14 +430,11 @@ fn install(exe: &Path, tag: &str, by: By) -> Result<(), String> {
     accepts(by, &attestation)?;
     match attestation {
         Attestation::Verified => {
-            say(format!(
-                "Verified its attestation with gh: {}'s release workflow built it.",
-                repo()
-            ));
+            say(format!("{VERIFIED} with gh: {}'s release workflow built it.", repo()));
         }
-        Attestation::Unchecked(why) => say(format!("Checked against its checksum alone: {why}.")),
+        Attestation::Unchecked(why) => say(format!("{CHECKSUM_ONLY}: {why}.")),
         Attestation::Skipped => say(format!(
-            "Warning: {SKIP_ATTESTATION} is set, so its attestation wasn't verified: only its checksum was."
+            "{SKIPPED} {SKIP_ATTESTATION} is set, so its attestation wasn't verified: only its checksum was."
         )),
     }
     // The binary is at the archive's top level, beside its license files; only it is taken out.
@@ -1973,6 +1982,22 @@ mod tests {
         // Once taskman update has installed it, the restart.
         let ready = state("v0.5.0", Some(("v0.5.0", "/home/me/.local/bin")));
         assert_eq!(n(&ready, Installs::Yes), Some(Action::Restart));
+    }
+
+    #[test]
+    fn finds_how_a_release_was_checked() {
+        let said = "Updating taskman v0.1.65 → v0.1.66 in /home/tester/.local/bin\n\
+                    Downloaded taskman.tar.gz; its checksum matches.\n\
+                    Checked against its checksum alone: the GitHub CLI (gh) isn't installed.\n\
+                    Installed: taskman 0.1.66\n";
+        let how: Vec<&str> = how_checked(said).collect();
+        assert_eq!(
+            how,
+            ["Checked against its checksum alone: the GitHub CLI (gh) isn't installed."]
+        );
+        let skipped = "Warning: TASKMAN_INSECURE_SKIP_ATTESTATION is set, so";
+        assert_eq!(how_checked(skipped).count(), 1);
+        assert_eq!(how_checked("Verified its attestation with gh: acme's").count(), 1);
     }
 
     #[test]

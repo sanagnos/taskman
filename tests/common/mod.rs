@@ -2,6 +2,8 @@
 //! scratch folder.
 #![allow(dead_code, reason = "each test binary uses its own part of this")]
 
+pub mod remote;
+
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
