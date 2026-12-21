@@ -10,7 +10,7 @@ use crate::tracker::{Access, FetchError, Issue, Text};
 use crate::{add, github, keys, selection, worktree};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 // The ticket on screen refreshes often; the others refresh in the background.
@@ -18,6 +18,8 @@ const JIRA_SELECTED: Duration = Duration::from_secs(30);
 const JIRA_BACKGROUND: Duration = Duration::from_secs(180);
 const GH_SELECTED: Duration = Duration::from_secs(20);
 const GH_BACKGROUND: Duration = Duration::from_secs(60);
+/// How often the selected ticket's project is looked at for a GitHub remote, while it has none.
+const REMOTE_LOOK: Duration = Duration::from_secs(60);
 /// Switching to a ticket, or Claude finishing a turn, refreshes data older than this.
 pub(super) const STALE: Duration = Duration::from_secs(30);
 
@@ -107,6 +109,16 @@ impl<T> Remote<T> {
     }
 }
 
+/// A folder's latest check of whether it can show PRs (`App::check_github`).
+pub(super) struct GhCheck {
+    started: Instant,
+    /// Shared with the check's thread, which drops its copy however it ends.
+    running: Arc<()>,
+    /// The remotes' hosts the last answer went by; None when it isn't a git repository, or when
+    /// that's not known.
+    hosts: Option<Vec<String>>,
+}
+
 pub(super) enum Msg {
     /// A tracker fetch finished: the fetch's id (`Remote::start`), its ticket and what it found.
     Jira(u64, Id, Result<Issue, String>),
@@ -129,8 +141,9 @@ pub(super) enum Msg {
     /// created or not: the request's inbox id, the request, and each one's outcome in order.
     Created(String, add::Request, Vec<Result<crate::tracker::Created, String>>),
     /// Whether a project's folder can show PRs, checked again, and the GitHub account of the
-    /// project's it was checked for (`Project::github_account`).
-    Gh(PathBuf, Option<String>, github::Gh),
+    /// project's it was checked for (`Project::github_account`), with the remotes' hosts it went
+    /// by (`GhCheck::hosts`).
+    Gh(PathBuf, Option<String>, Option<Vec<String>>, github::Gh),
     /// An account's token, read from its source (`env:`, `cmd:` or `keychain:`).
     Token(String, Result<String, String>),
     /// A form's check finished: the form's `checking` id and what it found, or Err when it
@@ -345,6 +358,12 @@ fn picked(
         .collect()
 }
 
+/// Whether a folder's remotes are on other hosts `now` than those `known` from its last answer. Not
+/// when git doesn't list them: the folder is no repository yet, or git failed this once.
+fn new_hosts(now: &Option<Vec<String>>, known: &Option<Vec<String>>) -> bool {
+    now.is_some() && now != known
+}
+
 impl App {
     /// Starts the threads that report back even when their work panics.
     pub(super) fn reporter(&self) -> Reporter {
@@ -389,8 +408,14 @@ impl App {
                     // the next.
                     let gh = (*res).as_ref().err().and_then(|e| github::Gh::from_error(e));
                     changed |= tv.take_pr(*res, worktree);
-                    if let Some(gh) = gh {
-                        changed |= self.gh_checked(repo, gh);
+                    if let Some(gh) = gh
+                        && self.gh_checked(repo.clone(), gh)
+                    {
+                        changed = true;
+                        // The remotes aren't those of the last check any more.
+                        if let Some(check) = self.gh_checks.get_mut(&repo) {
+                            check.hosts = None;
+                        }
                     }
                     fetched = true;
                 }
@@ -500,8 +525,22 @@ impl App {
                 // Saved, for the next start's first frame.
                 // Checked for the account the project had before: stale. Keyed on the account
                 // alone, as a host taskman changes comes with a save, which checks again.
-                Msg::Gh(repo, login, _) if login != self.github_login(&repo) => {}
-                Msg::Gh(repo, _, gh) => changed |= self.gh_checked(repo, gh),
+                Msg::Gh(repo, login, ..) if login != self.github_login(&repo) => {}
+                Msg::Gh(repo, _, hosts, gh) => {
+                    let known = (self.gh_checks.get_mut(&repo))
+                        .and_then(|c| std::mem::replace(&mut c.hosts, hosts.clone()));
+                    // "No GitHub remote" was said of other remotes: with gh not answering for
+                    // these, that's what there is to say, not the old answer.
+                    let outdated = match self.github.get(&repo) {
+                        Some(github::Gh::NotGit) => hosts.is_some(),
+                        Some(github::Gh::NoRemote) => known.is_some() && known != hosts,
+                        _ => false,
+                    };
+                    if gh == github::Gh::Unanswered && outdated {
+                        self.github.remove(&repo);
+                    }
+                    changed |= self.gh_checked(repo, gh);
+                }
                 Msg::Keychain(k) => self.keychain_probed(k),
                 Msg::CliFound(cli) => self.cli_found(cli),
                 Msg::Looked(n, found) => self.folder_looked_at(n, found),
@@ -673,21 +712,58 @@ impl App {
 
     /// Checks again whether these folders can show PRs, in the background: gh may have been
     /// installed or logged in, or a remote added, since.
-    pub(super) fn check_github(&self, repos: Vec<PathBuf>) {
-        let tx = self.tx.clone();
-        let folders: Vec<_> =
+    pub(super) fn check_github(&mut self, repos: Vec<PathBuf>) {
+        self.start_gh_check(repos, |_| true);
+    }
+
+    /// Checks the selected ticket's project again when it may have got a GitHub remote. git alone
+    /// is asked, and nothing sent back, unless the remotes' hosts are new: gh would answer the
+    /// same for the others, and asking it can bring up a keychain prompt.
+    pub(super) fn look_for_remote(&mut self) {
+        let Some(repo) = self.remote_look_due() else { return };
+        let known = self.gh_checks.get(&repo).and_then(|c| c.hosts.clone());
+        self.start_gh_check(vec![repo], move |repo| new_hosts(&github::folder_hosts(repo), &known));
+    }
+
+    /// The selected ticket's project, when it was last found to have no GitHub remote, a minute
+    /// ago or more, and no check of it still runs (git can hang on a folder).
+    fn remote_look_due(&self) -> Option<PathBuf> {
+        let t = self.selected().map(|tv| &tv.t).filter(|t| t.agent.is_none())?;
+        let none = matches!(self.github.get(&t.repo)?, github::Gh::NoRemote | github::Gh::NotGit);
+        let due = self.gh_checks.get(&t.repo).is_none_or(|c| {
+            c.started.elapsed() >= REMOTE_LOOK && Arc::strong_count(&c.running) == 1
+        });
+        (none && due).then(|| t.repo.clone())
+    }
+
+    /// Checks those of `repos` that `wanted`, asked on the check's thread, says to.
+    fn start_gh_check(
+        &mut self,
+        repos: Vec<PathBuf>,
+        wanted: impl Fn(&Path) -> bool + Send + 'static,
+    ) {
+        let (tx, running) = (self.tx.clone(), Arc::new(()));
+        for repo in &repos {
+            let hosts = self.gh_checks.remove(repo).and_then(|c| c.hosts);
+            let check = GhCheck { started: Instant::now(), running: running.clone(), hosts };
+            self.gh_checks.insert(repo.clone(), check);
+        }
+        let mut folders: Vec<_> =
             repos.into_iter().map(|r| (r.clone(), self.github_login(&r))).collect();
         std::thread::spawn(move || {
-            for ((repo, gh), (_, login)) in github::probe(&folders).into_iter().zip(folders) {
-                let _ = tx.send(Msg::Gh(repo, login, gh));
+            let _running = running;
+            folders.retain(|(repo, _)| wanted(repo));
+            for ((repo, hosts, gh), (_, login)) in github::probe(&folders).into_iter().zip(folders)
+            {
+                let _ = tx.send(Msg::Gh(repo, login, hosts, gh));
             }
         });
     }
 
     /// Takes a check's answer for `repo`; true if it changed what's known. gh not answering says
     /// nothing about the setup, so a folder with an answer keeps it, saved and shown (a PR panel
-    /// isn't hidden for a keyring locked a moment), and only one never answered for is
-    /// `Unanswered`.
+    /// isn't hidden for a keyring locked a moment), and only one without is `Unanswered`: never
+    /// answered for, or its answer dropped as its remotes had changed (`drain_messages`).
     fn gh_checked(&mut self, repo: PathBuf, gh: github::Gh) -> bool {
         use github::Gh;
         match (gh, self.github.get(&repo).copied().filter(|g| g.saved())) {
@@ -973,6 +1049,118 @@ mod tests {
         app.tickets[eng53].pr.request(false);
         app.github.insert(acme, github::Gh::LoggedOut);
         assert!(app.due_lookups().is_empty());
+    }
+
+    /// Marks a check of `/src/acme` as started `secs` ago; its thread's hold on it.
+    fn checked(app: &mut App, secs: f32) -> Arc<()> {
+        let running = Arc::new(());
+        let check =
+            GhCheck { started: ago(secs).unwrap(), running: running.clone(), hosts: Some(vec![]) };
+        app.gh_checks.insert("/src/acme".into(), check);
+        running
+    }
+
+    #[test]
+    fn looks_for_a_remote_while_the_selected_tickets_project_has_none() {
+        use github::Gh;
+        let mut app = crate::app::test_support::acme_app();
+        let acme = PathBuf::from("/src/acme");
+        drop(checked(&mut app, 61.0));
+        // Only for the answers a new remote changes: the others are gh's.
+        for (gh, looks) in [
+            (Gh::NoRemote, true),
+            (Gh::NotGit, true),
+            (Gh::Ready, false),
+            (Gh::Missing, false),
+            (Gh::LoggedOut, false),
+            (Gh::Unanswered, false),
+            (Gh::NotAccount, false),
+            (Gh::TooOld, false),
+        ] {
+            app.github.insert(acme.clone(), gh);
+            assert_eq!(app.remote_look_due().is_some(), looks, "{gh:?}");
+        }
+        // Not before the first check answers.
+        app.github.remove(&acme);
+        assert_eq!(app.remote_look_due(), None);
+        // Once a minute, and not while the last check hangs.
+        app.github.insert(acme.clone(), Gh::NoRemote);
+        drop(checked(&mut app, 50.0));
+        assert_eq!(app.remote_look_due(), None);
+        let running = checked(&mut app, 300.0);
+        assert_eq!(app.remote_look_due(), None);
+        drop(running);
+        assert_eq!(app.remote_look_due(), Some(acme));
+        // Not for an agent, whose panels are the board's.
+        app.sel = app.tickets.iter().position(|tv| tv.t.agent.is_some()).unwrap();
+        assert_eq!(app.remote_look_due(), None);
+    }
+
+    #[test]
+    fn a_remote_that_appears_shows_the_pr_panel_and_ends_the_looking() {
+        use github::Gh;
+        let mut app = crate::app::test_support::acme_app();
+        let acme = PathBuf::from("/src/acme");
+        let github = || Some(vec!["github.com".to_string()]);
+        app.github.insert(acme.clone(), Gh::NoRemote);
+        drop(checked(&mut app, 61.0));
+        assert!(!app.panels().1 && app.remote_look_due().is_some());
+        app.tx.send(Msg::Gh(acme.clone(), None, github(), Gh::Ready)).unwrap();
+        app.drain_messages();
+        assert!(app.panels().1);
+        assert_eq!(app.remote_look_due(), None);
+        assert_eq!(app.gh_checks[&acme].hosts, github());
+        // The remote goes, as a PR fetch finds: the same one added again is new.
+        app.tickets[app.sel].pr.start(1);
+        let id = (acme.clone(), "ENG-52".to_string());
+        let gone = Box::new(Err(github::NO_REMOTE.to_string()));
+        app.tx.send(Msg::Pr(1, id, gone, None)).unwrap();
+        app.drain_messages();
+        assert_eq!(app.remote_look_due(), Some(acme.clone()));
+        assert!(new_hosts(&github(), &app.gh_checks[&acme].hosts));
+    }
+
+    #[test]
+    fn a_gh_that_doesnt_answer_for_a_new_remote_says_so() {
+        use github::Gh;
+        let acme = PathBuf::from("/src/acme");
+        let hosts = |h: &str| Some(vec![h.to_string()]);
+        // What was known and the hosts it went by, those gh now doesn't answer for, and what's
+        // known then.
+        for (was, known, now, then) in [
+            (Gh::NoRemote, Some(vec![]), "github.com", Gh::Unanswered),
+            (Gh::NotGit, None, "github.com", Gh::Unanswered),
+            // The same remotes, or the first check since the start: the answer stands.
+            (Gh::NoRemote, hosts("gitlab.com"), "gitlab.com", Gh::NoRemote),
+            (Gh::NoRemote, None, "gitlab.com", Gh::NoRemote),
+            (Gh::Ready, hosts("github.com"), "github.example.com", Gh::Ready),
+        ] {
+            let mut app = crate::app::test_support::acme_app();
+            app.github.insert(acme.clone(), was);
+            drop(checked(&mut app, 61.0));
+            app.gh_checks.get_mut(&acme).unwrap().hosts = known;
+            app.tx.send(Msg::Gh(acme.clone(), None, hosts(now), Gh::Unanswered)).unwrap();
+            app.drain_messages();
+            assert_eq!(app.gh(&acme), then, "{was:?}, {now}");
+            // Never asked again on the timer, for the remotes it didn't answer for.
+            assert!(!new_hosts(&hosts(now), &app.gh_checks[&acme].hosts));
+            if then == Gh::Unanswered {
+                assert_eq!(app.remote_look_due(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn asks_gh_again_only_for_new_hosts() {
+        let hosts = |h: &[&str]| Some(h.iter().map(|h| h.to_string()).collect::<Vec<_>>());
+        let gitlab = hosts(&["gitlab.com"]);
+        assert!(!new_hosts(&gitlab, &gitlab), "a remote gh has answered for");
+        assert!(!new_hosts(&hosts(&[]), &hosts(&[])), "still no remote");
+        assert!(!new_hosts(&None, &None), "still no repository");
+        assert!(!new_hosts(&None, &gitlab), "git failed");
+        assert!(new_hosts(&hosts(&["github.com"]), &hosts(&[])));
+        assert!(new_hosts(&hosts(&["github.com", "gitlab.com"]), &gitlab));
+        assert!(new_hosts(&hosts(&["github.com"]), &None), "git init and a push at once");
     }
 
     #[test]

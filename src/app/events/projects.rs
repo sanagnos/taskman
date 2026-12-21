@@ -439,7 +439,7 @@ fn a_check_for_a_projects_old_gh_account_is_dropped() {
     let mut app = acme_app();
     let acme = std::path::PathBuf::from("/src/acme");
     app.projects[0].github_account = Some("you-work".into());
-    let check = |login: Option<&str>, gh| Msg::Gh(acme.clone(), login.map(String::from), gh);
+    let check = |login: Option<&str>, gh| Msg::Gh(acme.clone(), login.map(String::from), None, gh);
     app.tx.send(check(None, crate::github::Gh::LoggedOut)).unwrap();
     app.drain_messages();
     assert_eq!(app.gh(&acme), crate::github::Gh::Ready);

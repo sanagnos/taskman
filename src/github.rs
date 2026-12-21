@@ -306,8 +306,9 @@ pub const NO_REMOTE: &str = "This repo has no GitHub remote";
 
 /// Whether a project's folder can show PRs: a git repository with a GitHub remote, and `gh`
 /// installed and logged in to it. Saved as the last known answer (`store::UiPrefs::github`),
-/// except `Unanswered`, which says nothing about the setup and so never replaces an answer
-/// (`App::gh_checked`).
+/// except `Unanswered`, which says nothing about the setup and so replaces no answer
+/// (`App::gh_checked`) but that there's no GitHub remote or repository, once the remotes have
+/// changed since (`App::drain_messages`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gh {
@@ -369,8 +370,9 @@ pub fn is_note(e: &str) -> bool {
 /// Checks `folders` without the network: their remotes' hosts, then `gh auth token` for them,
 /// which reads gh's own login: the folder's project's own account (`Project::github_account`),
 /// else gh's active one. gh can take a second to answer, so each host and account is asked once
-/// however many folders share them, and all of them at once.
-pub fn probe(folders: &[(PathBuf, Option<String>)]) -> Vec<(PathBuf, Gh)> {
+/// however many folders share them, and all of them at once. Each answer comes with the hosts it
+/// went by (None: not a git repository).
+pub fn probe(folders: &[(PathBuf, Option<String>)]) -> Vec<(PathBuf, Option<Vec<String>>, Gh)> {
     let hosts: Vec<(Option<Vec<String>>, Option<String>)> = std::thread::scope(|s| {
         let handles: Vec<_> =
             folders.iter().map(|(f, _)| s.spawn(move || folder_hosts(f))).collect();
@@ -386,7 +388,8 @@ pub fn probe(folders: &[(PathBuf, Option<String>)]) -> Vec<(PathBuf, Gh)> {
             handles.into_iter().map(|h| h.join().unwrap_or(Token::No)).collect()
         })
     });
-    folders.iter().map(|(f, _)| f.clone()).zip(ready).collect()
+    let answers = folders.iter().zip(hosts).zip(ready);
+    answers.map(|(((f, _), (hosts, _)), gh)| (f.clone(), hosts, gh)).collect()
 }
 
 /// What `gh auth token` said for a host.
@@ -434,7 +437,7 @@ pub(crate) fn other_forge(host: &str) -> bool {
 }
 
 /// The hosts of `folder`'s remotes; None if it isn't a git repository.
-fn folder_hosts(folder: &Path) -> Option<Vec<String>> {
+pub fn folder_hosts(folder: &Path) -> Option<Vec<String>> {
     let out = git(folder, &["remote", "-v"]).ok().filter(|o| o.status.success())?;
     Some(remote_hosts(&String::from_utf8_lossy(&out.stdout)))
 }
@@ -502,11 +505,15 @@ fn readiness(
     folders.iter().map(|(f, login)| f.as_deref().map_or(Gh::NotGit, |f| one(f, login))).collect()
 }
 
-/// The hosts of `git remote -v`'s URLs, each once.
+/// The hosts of `git remote -v`'s URLs, each once. Only of those that name a repository, as the PR
+/// lookup needs one (`remotes`): with a gist's host counted, the check would say the folder can
+/// show PRs and the lookup that it can't, in turn.
 fn remote_hosts(text: &str) -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
-    for h in text.lines().filter_map(|l| remote_host(l.split_whitespace().nth(1)?)) {
-        if !hosts.contains(&h) {
+    for url in text.lines().filter_map(|l| l.split_whitespace().nth(1)) {
+        if let Some(h) = remote_repo(url).and(remote_host(url))
+            && !hosts.contains(&h)
+        {
             hosts.push(h);
         }
     }
@@ -1736,8 +1743,11 @@ mod tests {
     fn reads_remote_hosts() {
         let text = "origin\thttps://github.com/acme/web.git (fetch)\norigin\thttps://github.com/acme/web.git (push)\n\
                     work\tgit@github.com-work:acme/web.git (fetch)\nmirror\tssh://git@GitLab.example.com:2222/acme/web (fetch)\n\
-                    local\t/srv/git/web.git (fetch)\nfile\tfile:///srv/git/web.git (fetch)\n";
-        assert_eq!(remote_hosts(text), ["github.com", "github.com-work", "gitlab.example.com"]);
+                    local\t/srv/git/web.git (fetch)\nfile\tfile:///srv/git/web.git (fetch)\n\
+                    ghes\thttps://git.acme.test/acme/web.git/ (fetch)\n\
+                    gist\thttps://gist.github.com/0123456789abcdef.git (fetch)\n";
+        let hosts = ["github.com", "github.com-work", "gitlab.example.com", "git.acme.test"];
+        assert_eq!(remote_hosts(text), hosts, "every host but the gist's, which has no PRs");
         assert_eq!(
             remote_host("https://user@github.example.com/acme/web"),
             Some("github.example.com".into())
