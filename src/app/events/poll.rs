@@ -176,7 +176,7 @@ const CODEX_TRUST: &str = "  Folder access\n  /src/acme\n\n  Trust this folder? 
 fn starts_showing(app: &mut App, key: &str, screen: &str) -> usize {
     attach(app, key, screen);
     let i = index(app, key);
-    app.tickets[i].status.started();
+    app.tickets[i].status.started(false);
     i
 }
 

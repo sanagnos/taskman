@@ -132,6 +132,7 @@ enum Note {
     Finished,
     Unread,
     Stopped,
+    Gone,
     Closed,
 }
 
@@ -151,6 +152,7 @@ impl Note {
                 "The user stopped {to}'s last turn, so it reads message {id} only after their \
                  next prompt there."
             ),
+            Note::Gone => format!("Message {id} to {to} is gone, and {to} never read it."),
             Note::Closed => format!("{to} was closed without a reply to message {id}."),
         }
     }
@@ -265,6 +267,8 @@ enum Why {
     Soon,
     /// The user has typed in a session with no conversation yet: a restart would lose that.
     FirstTurn,
+    /// The user stopped its last turn, and its CLI holds its queue until their next prompt.
+    Stopped,
     Worktree,
     Away,
     Review,
@@ -397,6 +401,9 @@ impl App {
             Why::FirstTurn => "the user has typed in its session, which has had no turn yet; it \
                                gets the message after its first"
                 .into(),
+            Why::Stopped => "the user stopped its last turn, and it reads the message after their \
+                             next prompt there"
+                .into(),
             Why::Worktree => "its session starts once its worktree is made".into(),
             Why::Away => "its session runs in another terminal (taskman resume); the user brings \
                           it back to taskman"
@@ -427,6 +434,7 @@ impl App {
         };
         if let Some(s) = tv.session.as_ref().filter(|s| !s.exited()) {
             return match tv.opening {
+                _ if tv.status.stopped => Step::Wait(Why::Stopped),
                 // Its hooks said which conversation it's on.
                 _ if tv.status.reported() => known(),
                 Opening::Resumed => known(),
@@ -446,6 +454,9 @@ impl App {
         }
         if !tv.dormant() {
             return Step::Wait(Why::Ended);
+        }
+        if tv.status.stopped {
+            return Step::Wait(Why::Stopped);
         }
         match self.resumes(&tv.t) {
             Some((sid, _)) => Step::Queue(sid.to_string()),
@@ -541,6 +552,22 @@ impl App {
         let mut stuck = Vec::new();
         for p in self.messages.posts.iter_mut().filter(|p| !p.read) {
             let Some(tv) = self.tickets.iter().find(|tv| p.is_for(&tv.t)) else { continue };
+            let running = tv.session.as_ref().is_some_and(|s| !s.exited());
+            // Its CLI holds what's queued until the user's next prompt, asleep and resumed too:
+            // one it was told of stays told, and one it wasn't is told then.
+            if tv.status.stopped {
+                if let Some(told) = &mut p.told {
+                    told.at = now;
+                    if running {
+                        (told.launch, told.down) = (tv.launch.clone(), false);
+                    }
+                }
+                if p.warned != Some(Stuck::Stopped) {
+                    p.warned = Some(Stuck::Stopped);
+                    stuck.push((p.m.id, untrusted::line(tv.t.display()), Stuck::Stopped));
+                }
+                continue;
+            }
             let again = p.tell_again();
             let Some(told) = &mut p.told else {
                 let waited = now.saturating_duration_since(p.since) >= TELL_AGAIN[0];
@@ -552,7 +579,6 @@ impl App {
                 }
                 continue;
             };
-            let running = tv.session.as_ref().is_some_and(|s| !s.exited());
             if told.down && running && tv.launch != told.launch {
                 (told.launch, told.down) = (tv.launch.clone(), false);
             }
@@ -560,8 +586,6 @@ impl App {
                 told.at = now;
             }
             let rested = now.saturating_duration_since(told.at);
-            let stopped = running && tv.status.stopped;
-            let mut why = stopped.then_some(Stuck::Stopped);
             let over = if told.down {
                 !running && !tv.start && !tv.reaping() && rested >= UNREAD
             } else if !running && tv.asleep && rested >= UNREAD {
@@ -574,21 +598,16 @@ impl App {
             {
                 true
             } else {
-                // Stopped, its CLI has the wake-up still, and another would wait with it.
-                !stopped && again.is_some_and(|wait| rested >= wait)
+                again.is_some_and(|wait| rested >= wait)
             };
-            if !stopped && rested >= TELL_AGAIN[0] {
-                why = Some(if again.is_some() { Stuck::Unread } else { Stuck::GivenUp });
-            }
             if over {
                 p.told = None;
-                if again.is_none() {
-                    why = Some(Stuck::GivenUp);
-                }
             }
-            if why.is_some() && why != p.warned {
-                p.warned = why;
-                stuck.extend(why.map(|why| (p.m.id, untrusted::line(tv.t.display()), why)));
+            let why = if again.is_some() { Stuck::Unread } else { Stuck::GivenUp };
+            let due = rested >= TELL_AGAIN[0] || over && again.is_none();
+            if due && p.warned != Some(why) {
+                p.warned = Some(why);
+                stuck.push((p.m.id, untrusted::line(tv.t.display()), why));
             }
         }
         for (id, to, why) in stuck {
@@ -635,7 +654,7 @@ impl App {
             // Its sender's command may long have been answered: an agent in Codex gets a note,
             // unless it had one, and the user hears for any other.
             if !line.ok {
-                self.note(id, Note::Unread);
+                self.note(id, Note::Gone);
                 self.warn(line.text.clone());
             }
             self.finish_message(id, line);
@@ -658,7 +677,7 @@ impl App {
             let Some(tv) = self.tickets.iter().find(|tv| p.is_for(&tv.t)) else { continue };
             let ended = tv.session.as_ref().is_none_or(|s| s.exited());
             let note = match tv.status.state {
-                _ if p.told.is_some() && !ended && tv.status.stopped && !p.read => Note::Stopped,
+                _ if tv.status.stopped && !p.read => Note::Stopped,
                 AgentState::Needs => Note::Needs,
                 AgentState::Exited if ended => Note::Ended,
                 AgentState::Done | AgentState::Idle if p.read => Note::Finished,
@@ -824,13 +843,8 @@ impl App {
         let i = self.tickets.iter().position(|tv| p.is_for(&tv.t))?;
         let to = untrusted::line(self.tickets[i].t.display());
         let tv = &self.tickets[i];
-        let stopped = tv.status.stopped && tv.session.as_ref().is_some_and(|s| !s.exited());
         let why = match &p.told {
-            Some(_) if stopped => Some(
-                "the user stopped its last turn, and it reads the message after their next \
-                 prompt there"
-                    .into(),
-            ),
+            Some(_) if tv.status.stopped => self.why_waits(i, Why::Stopped),
             Some(_) => {
                 p.busy.then(|| "it's in a turn, and reads the message when that ends".to_string())
             }
@@ -850,8 +864,9 @@ impl App {
         )))
     }
 
-    /// Ticket `t` closed, and left the list: its messages go with it, read or not, and the agents
-    /// still due a note about one get it.
+    /// Ticket `t` closed, and left the list: its messages go with it, read or not. The agents
+    /// still due a note about one get it, and the user hears of those unread, as other senders have
+    /// no way to.
     pub(super) fn drop_messages(&mut self, t: &Ticket) {
         let due = |p: &&Post| p.is_for(t) && t.agent.is_none() && !p.m.noted;
         let lost: Vec<(usize, u64)> = (self.messages.posts.iter().filter(due))
@@ -861,6 +876,15 @@ impl App {
         for (i, id) in lost {
             self.store_note(i, id, &Note::Closed.text(&untrusted::line(t.display()), id));
         }
+        let unread = |p: &&Post| {
+            p.is_for(t) && p.m.note.is_none() && message::state(&p.repo, &p.m) == State::Waits
+        };
+        let unread: Vec<String> =
+            self.messages.posts.iter().filter(unread).map(|p| p.m.id.to_string()).collect();
+        if !unread.is_empty() {
+            let (to, ids) = (untrusted::line(t.display()), unread.join(", "));
+            self.warn(format!("{to} was closed with messages it hadn't read: {ids}"));
+        }
         self.messages.posts.retain(|p| !p.is_for(t));
         message::remove_all(&t.repo, &t.key);
     }
@@ -868,6 +892,14 @@ impl App {
     /// Agent `old` has the key `new` now, for the messages to it and from it. One that can't be
     /// moved is lost with the old key, which its sender or the user is told.
     pub(super) fn rename_messages(&mut self, old: &Id, new: &str) {
+        let to_old = |p: &&Post| !p.read && p.repo == old.0 && p.m.to == old.1;
+        let read = |p: &&Post| to_old(p) && message::state(&p.repo, &p.m) == State::Read;
+        // Read since the last pass: settled where its mark is.
+        let read: Vec<u64> = self.messages.posts.iter().filter(read).map(|p| p.m.id).collect();
+        for id in read {
+            let to = untrusted::line(&self.shown_name(&old.0, new));
+            self.finish_message(id, Line::ok(format!("{to} has read message {id}")));
+        }
         let mut lost = Vec::new();
         for p in self.messages.posts.iter_mut().filter(|p| p.repo == old.0) {
             if p.m.from.as_ref() == Some(&old.1) {
@@ -879,8 +911,8 @@ impl App {
             if p.m.to != old.1 {
                 continue;
             }
-            // Its files are gone already; the one read meanwhile is let go by the next pass.
-            if p.read || message::state(&p.repo, &p.m) == State::Read {
+            // Its files went as that was seen.
+            if p.read {
                 p.m.to = new.into();
                 continue;
             }

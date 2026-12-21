@@ -34,7 +34,7 @@ fn started(app: &mut App, key: &str, launch: &str) {
     let i = index(app, key);
     let tv = &mut app.tickets[i];
     (tv.start, tv.launch) = (false, Some(launch.into()));
-    tv.status.started();
+    tv.status.started(false);
 }
 
 /// A record of `launch`'s SessionStart in `key`'s status file, which the next poll reads.

@@ -82,7 +82,7 @@ fn runs(app: &mut App, key: &str, opening: Opening) {
     attach(app, key, "");
     let i = index(app, key);
     app.tickets[i].opening = opening;
-    app.tickets[i].status.started();
+    app.tickets[i].status.started(opening == Opening::Resumed);
 }
 
 /// A hook of `key`'s session reports `state` in conversation `sid`.
@@ -404,16 +404,61 @@ fn a_stopped_session_reads_after_the_users_next_prompt() {
     assert!(toast(&app).unwrap().contains("after your next prompt"), "{:?}", toast(&app));
     let [note] = &waiting("acme-boss")[..] else { panic!("one note") };
     assert!(read("acme-boss", note.id).contains("The user stopped ENG-61"));
+    // It holds its queue while the session sleeps and once it's resumed: nothing is told, no
+    // session started for it, and the user hears no more.
+    let i = index(&app, "ENG-61");
+    let to_it = || queued.lock().unwrap().iter().filter(|a| a[2] == "sid-61").count();
+    app.toast = None;
+    for asleep in [true, false] {
+        if asleep {
+            app.tickets[i].session = None;
+        } else {
+            runs(&mut app, "ENG-61", Opening::Resumed);
+            app.tickets[i].launch = Some("launch-2".into());
+        }
+        app.tickets[i].asleep = asleep;
+        app.untell(Instant::now() + Duration::from_secs(24 * 3600));
+        pass(&mut app);
+        assert_eq!((to_it(), app.tickets[i].start), (0, false), "asleep: {asleep}");
+        assert!(!toast(&app).is_some_and(|t| t.contains("ENG-61")), "asleep: {asleep}");
+    }
+    // Their next prompt: told in its turn, once.
+    hook(&mut app, "ENG-61", HookState::Working, "sid-61");
+    pass(&mut app);
+    pass(&mut app);
+    assert_eq!(to_it(), 1);
+    // Stopped again, with the wake-up in the queue, and restarted: that one still holds.
+    report(&mut app, "ENG-61", HookState::Done, Some(Reason::Stopped), "sid-61");
+    pass(&mut app);
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    app.tickets[i].launch = Some("launch-3".into());
     app.untell(Instant::now() + Duration::from_secs(24 * 3600));
     pass(&mut app);
-    let to_it = |q: &Vec<Vec<String>>| q.iter().filter(|a| a[2] == "sid-61").count();
-    assert_eq!(to_it(&queued.lock().unwrap()), 1, "its CLI has the wake-up still");
-    // Their next prompt's turn went by, and nothing came of the wake-up.
     hook(&mut app, "ENG-61", HookState::Working, "sid-61");
-    hook(&mut app, "ENG-61", HookState::Done, "sid-61");
-    app.untell(Instant::now() + Duration::from_secs(301));
     pass(&mut app);
-    assert_eq!(to_it(&queued.lock().unwrap()), 2);
+    assert_eq!(to_it(), 1);
+}
+
+/// An agent renamed just after it read a message has read it, and keeps the one it hasn't.
+#[test]
+fn a_message_read_before_a_rename_is_not_lost() {
+    let (mut app, _) = app();
+    app.tickets.push(TicketView::new(agent("boss", Cli::Codex, None)));
+    conversation(&mut app, "acme-boss", "sid-boss");
+    runs(&mut app, "acme-boss", Opening::Resumed);
+    send("0001", "acme-lead", "acme-boss", "hello");
+    pass(&mut app);
+    send("0002", "acme-lead", "acme-boss", "and this");
+    pass(&mut app);
+    let first = waiting("acme-boss")[0].id;
+    read("acme-boss", first);
+    let i = index(&app, "acme-boss");
+    app.rename_agent(i, "chief").unwrap();
+    pass(&mut app);
+    let (ok, text) = answer("0001");
+    assert!(ok && text.contains("has read message"), "{text}");
+    assert_eq!((waiting("acme-boss").len(), waiting("acme-chief").len()), (0, 1));
+    assert_ne!(waiting("acme-chief")[0].id, first);
 }
 
 /// One put to sleep with a message unread isn't started for it at once, which would soon use up
@@ -465,7 +510,8 @@ fn a_lost_message_is_not_a_read_one() {
     let (mut app, _) = app();
     conversation(&mut app, "ENG-61", "sid-61");
     runs(&mut app, "ENG-61", Opening::Resumed);
-    send("0001", "acme-lead", "ENG-61", "hello");
+    app.tickets.push(TicketView::new(agent("boss", Cli::Codex, None)));
+    send("0001", "acme-boss", "ENG-61", "hello");
     pass(&mut app);
     let id = waiting("ENG-61")[0].id;
     let project = std::fs::read_dir(store::state_dir().join("messages")).unwrap();
@@ -475,6 +521,7 @@ fn a_lost_message_is_not_a_read_one() {
     let (ok, text) = answer("0001");
     assert!(!ok && text.contains("was lost"), "{text}");
     assert!(toast(&app).unwrap().contains("was lost"));
+    assert!(read("acme-boss", waiting("acme-boss")[0].id).contains("never read it"));
     assert_eq!(waiting("ENG-61"), []);
 }
 
@@ -501,6 +548,7 @@ fn a_read_message_is_never_told_again() {
     pass(&mut app);
     let t = app.tickets[i].t.clone();
     app.drop_messages(&t);
+    assert!(toast(&app).unwrap().contains("closed with messages it hadn't read"));
     pass(&mut app);
     let (ok, said) = answer("0002");
     assert!(!ok && said.ends_with("is gone: its session was closed"), "{said}");

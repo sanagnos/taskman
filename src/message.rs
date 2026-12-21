@@ -5,7 +5,8 @@
 //!
 //! A message is two files in its session's folder: `<id>.json`, what taskman keeps of it
 //! (`Message`), which only the TUI writes, and `<id>.txt`, its text, which whoever reads it to
-//! the session removes. So the text's file being gone is how taskman knows it was read.
+//! the session renames to `<id>.read` and empties. That mark is how taskman knows it was read
+//! (`state`).
 
 use crate::store;
 use serde::{Deserialize, Serialize};
@@ -130,7 +131,7 @@ pub struct Reading {
     pub m: Message,
     pub text: String,
     path: PathBuf,
-    _lock: std::fs::File,
+    lock: std::fs::File,
 }
 
 impl Reading {
@@ -145,10 +146,19 @@ impl Reading {
     }
 }
 
+/// Unlocked, not only closed: a process started meanwhile has the descriptor too until it runs its
+/// program, and would hold the lock with it.
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // SAFETY: flock on a descriptor this struct owns; it reads or writes no memory.
+        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// What asking for a message finds.
 pub enum Opened {
     Here(Reading),
-    /// Another reader has it, and may yet leave it unread.
+    /// Another reader has it, and may yet leave it unread, or it can't be read just now.
     Busy,
     /// It was read, is too old, or never was this session's.
     Gone,
@@ -164,11 +174,14 @@ pub fn open(repo: &Path, key: &str, id: u64) -> Opened {
     }
     let mut bytes = Vec::new();
     // The one that held the lock before may have read it since the file was opened.
-    if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() || !path.exists() {
+    if !path.exists() {
         return Opened::Gone;
     }
+    if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() {
+        return Opened::Busy;
+    }
     let text = String::from_utf8_lossy(&bytes).into_owned();
-    Opened::Here(Reading { m, text, path, _lock: file })
+    Opened::Here(Reading { m, text, path, lock: file })
 }
 
 /// Message `id` to `key`, its text's file and where that is.
@@ -203,8 +216,9 @@ pub fn state(repo: &Path, m: &Message) -> State {
     }
 }
 
+/// Its record first: a mark that went before it would leave a message that reads as lost.
 pub fn remove(repo: &Path, m: &Message) {
-    for path in [text, read_mark, record].map(|file| file(repo, &m.to, m.id)) {
+    for path in [record, text, read_mark].map(|file| file(repo, &m.to, m.id)) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -308,6 +322,10 @@ mod tests {
         let Opened::Here(first) = open(repo, "ENG-61", a.id) else { panic!("it waits") };
         assert!(matches!(open(repo, "ENG-61", a.id), Opened::Busy), "one reader at a time");
         assert_eq!((first.text.as_str(), &first.m), ("first", &a));
+        // Let go unread, it's there again, whoever else has the descriptor still.
+        let _forked = first.lock.try_clone().unwrap();
+        drop(first);
+        let Opened::Here(first) = open(repo, "ENG-61", a.id) else { panic!("it waits again") };
         first.done();
         assert!(matches!(open(repo, "ENG-61", a.id), Opened::Gone));
         assert_eq!((state(repo, &a), state(repo, &b)), (State::Read, State::Waits));

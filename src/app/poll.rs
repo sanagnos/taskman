@@ -90,7 +90,8 @@ pub struct Status {
     /// Whether the session waits on a permission prompt, which one key answers (the hook's
     /// `reason`), rather than on questions or a plan, which only a hook clears.
     pub permission: bool,
-    /// Whether the user stopped its last turn, as its hook said (`Reason::Stopped`).
+    /// Whether the user stopped its conversation's last turn, as its hook said
+    /// (`Reason::Stopped`). Codex keeps that with the conversation, asleep and resumed too.
     pub stopped: bool,
     /// When the session began waiting on the user, in seconds since the epoch, from the hook's
     /// record; none when it waits without one having said so (`queue`).
@@ -173,15 +174,16 @@ impl Status {
         }
     }
 
-    /// The session started (again): nothing its last run left counts.
-    pub(super) fn started(&mut self) {
+    /// The session started (again): nothing its last run left counts, but for a stopped turn in a
+    /// conversation that's `resumed`.
+    pub(super) fn started(&mut self, resumed: bool) {
         self.state = AgentState::Idle;
         self.message.clear();
         self.mtime = None;
         self.last_event = None;
         self.esc_at = None;
         self.permission = false;
-        self.stopped = false;
+        self.stopped &= resumed;
         self.amending = false;
         self.answered_at = None;
         self.review = None;

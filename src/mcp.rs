@@ -211,8 +211,8 @@ impl Server {
         let r = match message::open(&self.repo, &self.key, id) {
             Opened::Here(r) => r,
             Opened::Busy => {
-                let busy = "is being read by another process just now, and may still wait: try \
-                            once more in a few seconds";
+                let busy = "can't be read just now, as when another process is reading it, and \
+                            may still wait: try once more in a few seconds";
                 return (Err(format!("message {id} {busy}")), None);
             }
             Opened::Gone => {

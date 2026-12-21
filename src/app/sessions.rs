@@ -443,7 +443,7 @@ impl App {
                 tv.launch = Some(launch);
                 tv.opening = opening;
                 tv.watch = watch;
-                tv.status.started();
+                tv.status.started(opening == super::messages::Opening::Resumed);
                 if let Some(transcript) = resumed {
                     self.read_limits(i, transcript);
                 }
