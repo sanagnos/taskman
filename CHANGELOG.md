@@ -2,6 +2,15 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.67 - 2026-12-21
+
+- The GitHub panel now comes up by itself when a project gets a GitHub remote after taskman started, within about a minute while one of its tickets is selected; before, it took `ctrl+a r`, opening Settings or a restart.
+- `taskman remote update`, run on your own PC, updates the taskman on your box: it installs the latest release there and restarts taskman into it, asking first when sessions are working, need you or have background tasks, and says which version runs afterwards. It works with boxes on an older taskman too.
+- `taskman status --json` gives a session's `background`: how many tasks, such as subagents, its CLI still ran when its turn ended.
+- Agents can message Codex sessions: `taskman send ENG-61 "..."` from a Claude session, or the `send_message` tool Codex sessions now have. The message comes in as a turn of its own, leaves what you're typing alone, starts the session if it isn't running, and is kept until it's read. Codex sessions can't message Claude ones yet. Sessions have it from their next start.
+- `ctrl+a d` and the board beside an agent show what `taskman send` carries: `→ two` once it's sent, `← one` once the session has read it, each with its first line.
+- `taskman remote stop`, when it waited for a create that then failed, says that you have no box, not that your box is stopped.
+
 ## 0.1.66 - 2026-12-21
 
 - The new project form lists folders as you type the path, starting with your home folder's: repositories come first, ↑/↓ choose, and Tab or Enter fills the folder in. Typing or pasting a full path works as before.

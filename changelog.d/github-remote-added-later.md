@@ -1,1 +1,0 @@
-- The GitHub panel now comes up by itself when a project gets a GitHub remote after taskman started, within about a minute while one of its tickets is selected; before, it took `ctrl+a r`, opening Settings or a restart.

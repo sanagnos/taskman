@@ -1,2 +1,0 @@
-- `taskman remote update`, run on your own PC, updates the taskman on your box: it installs the latest release there and restarts taskman into it, asking first when sessions are working, need you or have background tasks, and says which version runs afterwards. It works with boxes on an older taskman too.
-- `taskman status --json` gives a session's `background`: how many tasks, such as subagents, its CLI still ran when its turn ended.
