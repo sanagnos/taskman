@@ -170,9 +170,12 @@ fn enter_waits_for_the_lookup() {
     let mut app = fresh(Some(Cli::Codex));
     app.welcome.arm();
     app.welcome_looks();
+    // Pressed twice, it's one ask.
     enter(&mut app);
-    assert!(nothing_added(&app));
+    enter(&mut app);
+    assert!(nothing_added(&app) && app.toast.is_none());
     settle(&mut app);
+    assert_eq!((app.projects.len(), app.tickets.len()), (1, 1));
     assert_eq!(app.tickets[app.sel].t.cli, Cli::Codex);
 
     // Something else came up meanwhile: the Enter is taken back.
