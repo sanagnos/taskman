@@ -637,6 +637,46 @@ fn two_sessions_answering_each_other_are_stopped() {
     }
 }
 
+/// Two that take minutes over each answer never meet the limit for ten minutes, and stop at the
+/// day's. What the user sends from a shell doesn't count.
+#[test]
+fn two_sessions_answering_each_other_slowly_are_stopped_too() {
+    let (mut app, _) = app();
+    app.tickets.push(TicketView::new(agent("boss", Cli::Codex, None)));
+    let pair = ["acme-boss", "ENG-61"];
+    for (key, sid) in pair.iter().zip(["sid-boss", "sid-61"]) {
+        conversation(&mut app, key, sid);
+        runs(&mut app, key, Opening::Resumed);
+    }
+    let start = Instant::now();
+    let mut say = |from: Option<&str>, to: &str, minute: u64| {
+        let req = serde_json::from_value(serde_json::json!({
+            "repo": REPO, "from": null, "reply_by": 0,
+            "items": [{ "kind": "send", "to": to, "text": "hi", "from": from }],
+        }));
+        let sent = app.take_message(&req.unwrap(), start + Duration::from_secs(60 * minute));
+        if let Ok(id) = sent {
+            read(to, id);
+            pass(&mut app);
+        }
+        sent
+    };
+    for n in 0..60 {
+        let [a, b] = pair;
+        let (from, to) = if n % 2 == 0 { (a, b) } else { (b, a) };
+        assert!(say(Some(from), to, 2 * n).is_ok(), "message {n}");
+    }
+    let why = say(Some("acme-boss"), "ENG-61", 120).unwrap_err();
+    assert!(why.contains("30 messages from here in 24 hours"), "{why}");
+    assert!(why.contains("can go in 22 hours") && why.contains("tell the user"), "{why}");
+    for n in 0..40 {
+        assert!(say(None, "ENG-61", 120 + 2 * n).is_ok(), "the user's, {n}");
+    }
+    // A day after the first, one more can go.
+    assert!(say(Some("acme-boss"), "ENG-61", 24 * 60).is_ok());
+    assert!(say(Some("acme-boss"), "ENG-61", 24 * 60 + 1).is_err());
+}
+
 /// What a session can't be sent, with why; none of it is stored.
 #[test]
 fn refuses_what_it_cant_deliver() {

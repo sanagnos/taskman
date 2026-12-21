@@ -27,10 +27,10 @@ use std::time::{Duration, Instant};
 
 /// The most messages waiting to be read by one session: past it, more only pile up.
 const MOST_WAITING: usize = 5;
-/// The most one session sends another within `RATE_WINDOW`: two agents that answer each other
-/// without end stop here, and are told to ask the user.
-const MOST_SENT: usize = 10;
-const RATE_WINDOW: Duration = Duration::from_secs(600);
+/// The most one session sends another, in how long: two agents that answer each other without end
+/// stop here, fast ones at the first and slow ones at the second, and are told to ask the user.
+const LIMITS: [(usize, Duration); 2] =
+    [(10, Duration::from_secs(10 * 60)), (30, Duration::from_secs(24 * 3600))];
 /// How many times a wake-up is tried, and how long after a failure: a conversation that has just
 /// begun can take a moment to be one its CLI finds.
 const TRIES: u32 = 3;
@@ -212,7 +212,8 @@ pub(super) struct Messages {
     /// Oldest first.
     posts: Vec<Post>,
     sending: Vec<Sending>,
-    /// Who sent whom one within `RATE_WINDOW`: the project, the sender and the session it's for.
+    /// Who sent whom one within the longest of `LIMITS`: the project, the sender and the session
+    /// it's for.
     sent: Vec<(PathBuf, Option<String>, String, Instant)>,
     pub(super) queue: Arc<Queuer>,
 }
@@ -296,7 +297,7 @@ impl App {
         if queued {
             return;
         }
-        let taken = self.take_message(&req);
+        let taken = self.take_message(&req, Instant::now());
         match taken {
             Err(e) => add::reply(&id, &req, &[Line::err(e)]),
             Ok(message) => {
@@ -308,7 +309,7 @@ impl App {
     }
 
     /// Stores the message `req` holds, once nothing refuses it; its number.
-    fn take_message(&mut self, req: &Request) -> Result<u64, String> {
+    pub(super) fn take_message(&mut self, req: &Request, now: Instant) -> Result<u64, String> {
         // The command sends one, checked, but anything can write to the inbox.
         let [Item::Send { to, text, from }] = &req.items[..] else {
             return Err("a send holds one message and nothing else".into());
@@ -330,7 +331,6 @@ impl App {
                 return Err("a sandboxed session can't message others".into());
             }
         }
-        let now = Instant::now();
         self.refuses_messages(i, now)
             .map_or(Ok(()), |why| Err(format!("{shown} wasn't messaged: {why}")))?;
         let unread = |p: &&Post| !p.read && p.m.note.is_none() && p.is_for(&self.tickets[i].t);
@@ -341,19 +341,28 @@ impl App {
                  wait until it has read some"
             ));
         }
-        self.messages.sent.retain(|(.., at)| now.saturating_duration_since(*at) < RATE_WINDOW);
-        let sent: Vec<Instant> = (self.messages.sent.iter())
+        let age = |at: &Instant| now.saturating_duration_since(*at);
+        self.messages.sent.retain(|(.., at)| age(at) < LIMITS[1].1);
+        let sent: Vec<Duration> = (self.messages.sent.iter())
             .filter(|(repo, by, key, _)| *repo == req.repo && by == from && key == to)
-            .map(|(.., at)| *at)
+            .map(|(.., at)| age(at))
             .collect();
-        if sent.len() >= MOST_SENT {
-            let left = RATE_WINDOW.saturating_sub(now.saturating_duration_since(sent[0]));
+        // A shell's have the first only: they're the user's own.
+        let limits = if from.is_some() { &LIMITS[..] } else { &LIMITS[..1] };
+        for &(most, window) in limits.iter().rev() {
+            let Some(oldest) = sent.iter().rev().nth(most - 1).filter(|age| **age < window) else {
+                continue;
+            };
+            let words = |d: Duration| match d.as_secs().div_ceil(60) {
+                mins @ ..120 => format!("{mins} minutes"),
+                mins => format!("{} hours", mins.div_ceil(60)),
+            };
             return Err(format!(
-                "{shown} has had {MOST_SENT} messages from here in {} minutes, the most taskman \
-                 passes on; the next can go in {} min. If the two of you are only answering each \
-                 other, stop, and tell the user where things stand",
-                RATE_WINDOW.as_secs() / 60,
-                left.as_secs().div_ceil(60)
+                "{shown} has had {most} messages from here in {}, the most taskman passes on; the \
+                 next can go in {}. If the two of you are only answering each other, stop. Either \
+                 way, tell the user where things stand",
+                words(window),
+                words(window.saturating_sub(*oldest))
             ));
         }
         let last = self.messages.posts.iter().map(|p| p.m.id).max().unwrap_or(0);
