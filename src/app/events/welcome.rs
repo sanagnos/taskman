@@ -335,7 +335,7 @@ fn a_silent_session_takes_keys_after_a_while() {
     let to_session = attach(&mut app, "home-main", "");
     draw(&mut app, 80, 24);
     assert!(app.awaits_output());
-    app.tickets[0].starts_by = Some(Instant::now());
+    app.tiles.starting.as_mut().unwrap().1 = Instant::now();
     draw(&mut app, 80, 24);
     app.tiles.hold.end_at(Instant::now());
     enter(&mut app);
@@ -367,39 +367,34 @@ fn an_enter_as_a_terminal_attaches_adds_nothing() {
     }
 }
 
-/// Enter on any session that's down starts it again, and the next one waits for it to show
-/// something too, though another session was looked at meanwhile.
+/// Another session, added from a shell meanwhile, isn't held up by the first one's start: in the
+/// needs-you view its question shows, and selected, its keys reach it at once. Back at the first,
+/// the wait goes on.
 #[test]
-fn an_enter_that_restarts_a_session_is_not_followed_into_it() {
-    let mut app = acme_app();
-    lay_out(&mut app, 160, 40);
-    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
-    app.select(i);
-    attach_ended(&mut app, "ENG-52", "bye", 0);
+fn another_session_is_not_held_while_the_first_starts() {
+    let mut app = waiting();
     enter(&mut app);
-    let to_session = attach(&mut app, "ENG-52", "");
-    let quiet = |app: &mut App| {
-        assert!(draw(app, 160, 40).contains("Starting Claude"));
-        app.tiles.hold.end_at(Instant::now());
-        enter(app);
-    };
-    quiet(&mut app);
-    let other = app.tickets.iter().position(|tv| tv.t.key != "ENG-52").unwrap();
+    let first = attach(&mut app, "home-main", "");
+    assert!(draw(&mut app, 80, 24).contains("Starting Claude"));
+    app.add_agent_as(0, "tester", Cli::Claude, None, false, false).unwrap();
+    let to_other = attach(&mut app, "home-tester", "Do you want to proceed?");
+    let other = app.tickets.iter().position(|tv| tv.t.key == "home-tester").unwrap();
+    app.tickets[other].status.state = AgentState::Needs;
+    prefix(&mut app, KeyCode::Char('W'));
+    let screen = draw(&mut app, 80, 24);
+    assert!(screen.contains("Do you want to proceed?") && !screen.contains("Starting"), "{screen}");
+    app.mode = Mode::Normal;
     app.select(other);
-    draw(&mut app, 160, 40);
-    app.tiles.hold.end_at(Instant::now());
-    assert!(!app.tiles_holds_key(), "another session's keys are held");
+    app.on_key(key(KeyCode::Char('a')));
+    draw(&mut app, 80, 24);
+    app.on_key(key(KeyCode::Char('b')));
+    assert_eq!(sent(&to_other), "ab");
+    let i = app.tickets.iter().position(|tv| tv.t.key == "home-main").unwrap();
     app.select(i);
     enter(&mut app);
-    quiet(&mut app);
-    assert_eq!(sent(&to_session), "");
-    app.tickets[i].session.as_ref().unwrap().output(b"> Yes, I trust this folder");
-    draw(&mut app, 160, 40);
+    assert!(draw(&mut app, 80, 24).contains("Starting Claude"));
     enter(&mut app);
-    assert_eq!(sent(&to_session), "");
-    app.tiles.hold.end_at(Instant::now());
-    enter(&mut app);
-    assert_eq!(sent(&to_session), "\r");
+    assert_eq!(sent(&first), "");
 }
 
 /// A selection holds the pane as it was: made before the session shows anything, it would hide

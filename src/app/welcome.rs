@@ -5,7 +5,7 @@
 //!
 //! It's never done without the key, and only for one meant for it: a plain press, once the screen
 //! has been in view and the keyboard quiet for `QUIET`. An Enter that closed a dialog, one held
-//! down or one typed ahead isn't. What follows it is held from the session (`App::hold_start`) until
+//! down or one typed ahead isn't. What follows it is held from the session (`App::hold_first`) until
 //! that has shown something and the keyboard has been quiet: its first question may be whether to
 //! trust the folder, and that one is the user's to answer.
 
@@ -205,7 +205,9 @@ impl App {
                     // The user's own ask for its session, as the Add form's is.
                     self.ask_for(i);
                 }
-                self.hold_start();
+                // A drag across the welcome screen would go on over the session.
+                (self.selection, self.drag) = (None, None);
+                self.hold_first();
                 self.toast("Added project home, with its first agent, main");
             }
             Err(e) => self.error(format!("{e} · {} P adds another folder", keys::prefix())),

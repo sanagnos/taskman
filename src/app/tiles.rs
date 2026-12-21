@@ -9,7 +9,7 @@
 
 use super::answer::PICK_ARMS;
 use super::hold::KeyHold;
-use super::{ASK_ARMS, AgentState, App, Hit, TicketView};
+use super::{ASK_ARMS, AgentState, App, Hit, Id, TicketView};
 use crate::keys;
 use crate::store::Layout;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -17,8 +17,8 @@ use ratatui::layout::{Position, Rect};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// How long at most keys wait for a session started by an Enter to show something, so one that
-/// shows nothing can still be typed into.
+/// How long at most keys wait for the session the welcome screen's Enter started to show something,
+/// so one that shows nothing can still be typed into.
 const STARTS_WITHIN: Duration = Duration::from_secs(10);
 
 /// How far in the Tiles layout is zoomed.
@@ -62,6 +62,9 @@ pub struct Tiles {
     /// (`App::tiles_holds_key`).
     pub hold: KeyHold,
     pub hold_drawn: bool,
+    /// The session the hold is for, when the welcome screen's Enter has just started it: keys wait
+    /// for it to show something too, but no longer than this (`App::awaits_output`).
+    pub(super) starting: Option<(Id, Instant)>,
     /// The tiles and cards drawn, where they're drawn, for clicks.
     pub hits: Vec<(Rect, Hit)>,
     /// The breadcrumb's levels drawn above a project or a session, for clicks.
@@ -196,10 +199,9 @@ impl App {
     /// the sidebar layout, still holds keys back (`tiles_holds_key`), without counting this as a
     /// key: for the wheel, which a CLI that asked for the mouse would take as input.
     pub(super) fn tiles_held(&mut self) -> bool {
-        if self.session_hidden() {
+        if self.session_hidden() || self.holds_another() {
             return false;
         }
-        self.hold_again();
         if self.tiles.hold_drawn {
             self.tiles.hold.settle();
         }
@@ -226,52 +228,30 @@ impl App {
         true
     }
 
-    /// The selected session starts by an Enter in its pane, or on the welcome screen: what's typed
-    /// next waits for it to show something and the keyboard quiet for `ASK_ARMS`. That's as long
-    /// as a dialog that opens by itself waits: a held key repeats only after most of a second on
-    /// some desktops, and the CLI may ask to trust the folder.
-    pub(super) fn hold_start(&mut self) {
-        // A drag under way would go on over the session.
-        (self.selection, self.drag) = (None, None);
-        if let Some(tv) = self.tickets.get_mut(self.sel) {
-            tv.starts_by = Some(Instant::now() + STARTS_WITHIN);
-            self.arm_hold(ASK_ARMS);
-        }
+    /// Whether the hold is for the session the welcome screen's Enter started and another is on
+    /// screen, whose keys it leaves alone.
+    fn holds_another(&self) -> bool {
+        let shown = |(repo, key): &Id| self.viewed().is_some_and(|tv| tv.t.is(repo, key));
+        self.tiles.starting.as_ref().is_some_and(|(id, _)| !shown(id))
     }
 
-    /// Whether the selected session was started by an Enter and no frame has shown any of it yet,
-    /// within `STARTS_WITHIN`.
-    fn awaits_first_frame(&self) -> bool {
-        self.selected().and_then(|tv| tv.starts_by).is_some_and(|by| Instant::now() < by)
-    }
-
-    /// Whether the selected session, started by an Enter, is still to show anything: a key typed
-    /// now would wait in its terminal, and could answer its first question before that's on
-    /// screen. Over once it ends, can't start or waits for something else, and after
-    /// `STARTS_WITHIN`.
+    /// Whether the session on screen is the one the welcome screen's Enter started, still to show
+    /// anything: a key typed now would wait in its terminal, and could answer its first question
+    /// before that's on screen. Over once it ends or can't start, and after `STARTS_WITHIN`.
     pub fn awaits_output(&self) -> bool {
-        self.awaits_first_frame()
-            && self.selected().is_some_and(|tv| match &tv.session {
+        !self.tiles.hold_drawn
+            && !self.holds_another()
+            && self.tiles.starting.as_ref().is_some_and(|(_, by)| Instant::now() < *by)
+            && self.viewed().is_some_and(|tv| match &tv.session {
                 Some(s) => !s.exited() && s.blank(),
-                None => tv.dormant() && tv.end.is_none() && !tv.waiting() && !tv.t.held(),
+                None => tv.end.is_none() && tv.lock_error.is_none() && tv.gone.is_none(),
             })
     }
 
-    /// Back at a session still starting, after another one shown meanwhile ended the hold.
-    fn hold_again(&mut self) {
-        if self.tiles.hold_drawn && self.awaits_first_frame() {
-            self.arm_hold(ASK_ARMS);
-        }
-    }
-
     /// A frame shows the session: the wait for a quiet keyboard counts from the first that does,
-    /// or for one just started, from the first that shows something of it.
+    /// or for the welcome screen's, from the first that shows something of it.
     pub(crate) fn session_drawn(&mut self) {
-        self.hold_again();
-        if !self.tiles.hold_drawn && !self.awaits_output() {
-            if let Some(tv) = self.tickets.get_mut(self.sel) {
-                tv.starts_by = None;
-            }
+        if !self.tiles.hold_drawn && !self.holds_another() && !self.awaits_output() {
             self.tiles.hold_drawn = true;
             self.tiles.hold.restart();
         }
@@ -280,10 +260,25 @@ impl App {
     /// The selected session comes into sight, from behind the tiles or the welcome screen: keys
     /// wait for it to be drawn and the keyboard quiet for `quiet` (`tiles_holds_key`).
     pub(super) fn arm_hold(&mut self, quiet: Duration) {
-        // Zoomed out of and back into while it starts, it's held as long as before.
-        let quiet = if self.awaits_first_frame() { quiet.max(ASK_ARMS) } else { quiet };
+        // Zoomed out of and back into, the welcome screen's is held as it was until it's drawn.
+        let selected = self.selected().map(|tv| (&tv.t.repo, &tv.t.key));
+        let starting = self.tiles.starting.as_ref();
+        if !self.tiles.hold_drawn && starting.is_some_and(|((r, k), _)| selected == Some((r, k))) {
+            return;
+        }
+        self.tiles.starting = None;
         self.tiles.hold = KeyHold::from_now(quiet);
         self.tiles.hold_drawn = false;
+    }
+
+    /// The welcome screen's Enter started the selected session: what's typed next waits for it to
+    /// show something and the keyboard quiet for `ASK_ARMS`. That's as long as a dialog that opens
+    /// by itself waits: a held key repeats only after most of a second on some desktops, and the
+    /// CLI may ask to trust the folder.
+    pub(super) fn hold_first(&mut self) {
+        self.arm_hold(ASK_ARMS);
+        let id = self.selected().map(|tv| (tv.t.repo.clone(), tv.t.key.clone()));
+        self.tiles.starting = id.map(|id| (id, Instant::now() + STARTS_WITHIN));
     }
 
     /// The view changed level or project: what was drawn for clicks is another view's, and a
