@@ -2,7 +2,6 @@
 //! form or list (`Mode`), or while text is selected. The prefix commands, the links list
 //! (`prefix l`) and opening the session's history (`prefix v`).
 
-use super::forms::paste_into;
 use super::sync::Msg;
 use super::ticket::merged_head;
 use super::tickets::{Closed, left_open};
@@ -470,6 +469,10 @@ impl App {
             // worktree is made, or the session starts.
             _ if key.code == KeyCode::Enter && tv.t.held() && tv.away.is_none() => {
                 self.restart_session(self.sel);
+                // Not one ahead of its pane saying so: the yes is still to come.
+                if self.selected().is_some_and(|tv| !tv.t.held()) {
+                    self.hold_start();
+                }
             }
             _ if key.code == KeyCode::Enter && tv.t.pending_worktree.is_some() => {
                 if let Some(p) = &mut tv.t.pending_worktree {
@@ -493,7 +496,10 @@ impl App {
                 self.stop_background_copy();
             }
             _ if key.code == KeyCode::Enter && tv.gone.is_some() => self.remake_worktree(self.sel),
-            _ if key.code == KeyCode::Enter => self.restart_session(self.sel),
+            _ if key.code == KeyCode::Enter => {
+                self.restart_session(self.sel);
+                self.hold_start();
+            }
             _ => {}
         }
     }
@@ -904,8 +910,8 @@ impl App {
             Mode::Form(form) if matches!(form.kind, FormKind::Ticket) => {
                 self.paste_into_add_form(text);
             }
-            Mode::Form(form) => paste_into(form, text),
-            Mode::Settings(s) if s.editing => paste_into(&mut s.form, text),
+            Mode::Form(_) => self.paste_into_form(text),
+            Mode::Settings(s) if s.editing => self.paste_into_form(text),
             // No session is shown on the tiles to take it.
             Mode::Normal if hidden => {}
             // Pasted at the tiles, before the session opened.

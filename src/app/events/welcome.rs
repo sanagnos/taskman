@@ -124,6 +124,15 @@ fn an_enter_meant_for_something_else_adds_nothing() {
     assert_eq!(app.projects.len(), 1);
 }
 
+/// A held key first repeats after 600 to 660 ms on some desktops, as another press.
+#[test]
+fn the_first_repeat_of_a_held_enter_adds_nothing() {
+    let mut app = waiting();
+    app.welcome.typed_ago(Duration::from_millis(700));
+    enter(&mut app);
+    assert!(nothing_added(&app));
+}
+
 /// What's typed, pasted, wheeled or clicked on the heels of the Enter stays out of the session,
 /// whose first question may be whether to trust the folder.
 #[test]
@@ -273,4 +282,156 @@ fn a_home_folder_in_a_repository() {
     app.welcome.arm();
     enter(&mut app);
     assert_eq!(app.projects[0].repo, outer);
+}
+
+/// Keys wait for the session to show something, however long it takes to: one typed at an empty
+/// pane would sit in its terminal and answer the first question it asks.
+#[test]
+fn an_enter_before_the_session_shows_anything_is_dropped() {
+    let mut app = waiting();
+    enter(&mut app);
+    let to_session = attach(&mut app, "home-main", "");
+    let quiet = |app: &mut App| {
+        draw(app, 80, 24);
+        app.tiles.hold.end_at(Instant::now());
+    };
+    quiet(&mut app);
+    enter(&mut app);
+    assert_eq!(toast(&app), Some("Keys ignored: the session is still starting"));
+    // It has asked the terminal something and turned on the mouse, but shows nothing yet.
+    let output = |app: &App, bytes: &[u8]| {
+        app.tickets[app.sel].session.as_ref().unwrap().output(bytes);
+    };
+    output(&app, b"\x1b[?1000h\x1b[?1006h\x1b[2J");
+    quiet(&mut app);
+    enter(&mut app);
+    app.on_paste("y\n");
+    let c = app.areas.claude;
+    mouse(&mut app, MouseEventKind::ScrollDown, c.x + 5, c.y);
+    // Out of it and back in, in Tiles, changes nothing.
+    app.set_layout(Layout::Tiles);
+    prefix(&mut app, KeyCode::Esc);
+    enter(&mut app);
+    quiet(&mut app);
+    enter(&mut app);
+    assert_eq!(sent(&to_session), "");
+    // On screen, a quiet moment starts: as long as for any question that comes by itself.
+    output(&app, b"> Yes, I trust this folder");
+    enter(&mut app);
+    draw(&mut app, 80, 24);
+    assert!(app.tiles.hold.ends_in().unwrap() > Duration::from_millis(1000));
+    enter(&mut app);
+    assert_eq!(sent(&to_session), "");
+    app.tiles.hold.end_at(Instant::now());
+    enter(&mut app);
+    assert_eq!(sent(&to_session), "\r");
+}
+
+/// A session that never shows anything, or ends before it does, isn't out of reach for good.
+#[test]
+fn a_silent_session_takes_keys_after_a_while() {
+    let mut app = waiting();
+    enter(&mut app);
+    let to_session = attach(&mut app, "home-main", "");
+    draw(&mut app, 80, 24);
+    assert!(app.awaits_output());
+    app.tickets[0].starts_by = Some(Instant::now());
+    draw(&mut app, 80, 24);
+    app.tiles.hold.end_at(Instant::now());
+    enter(&mut app);
+    assert_eq!(sent(&to_session), "\r");
+
+    let mut app = waiting();
+    enter(&mut app);
+    attach(&mut app, "home-main", "");
+    assert!(app.awaits_output());
+    app.tickets[app.sel].session.as_mut().unwrap().exit(1);
+    assert!(!app.awaits_output());
+}
+
+/// The background service's taskman has shown the screen since it started: an Enter typed ahead of
+/// an attach, which brings the focus or a new size, isn't meant for it.
+#[test]
+fn an_enter_as_a_terminal_attaches_adds_nothing() {
+    for attached in [App::focus_gained, App::resized] {
+        let mut app = waiting();
+        app.in_tmux = true;
+        attached(&mut app, Instant::now());
+        draw(&mut app, 80, 24);
+        enter(&mut app);
+        assert!(nothing_added(&app));
+        assert_eq!(toast(&app), Some("Press Enter again to start: that one came too soon"));
+        app.welcome.arm();
+        enter(&mut app);
+        assert_eq!(app.projects.len(), 1);
+    }
+}
+
+/// Enter on any session that's down starts it again, and the next one waits for it to show
+/// something too, though another session was looked at meanwhile.
+#[test]
+fn an_enter_that_restarts_a_session_is_not_followed_into_it() {
+    let mut app = acme_app();
+    lay_out(&mut app, 160, 40);
+    let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+    app.select(i);
+    attach_ended(&mut app, "ENG-52", "bye", 0);
+    enter(&mut app);
+    let to_session = attach(&mut app, "ENG-52", "");
+    let quiet = |app: &mut App| {
+        assert!(draw(app, 160, 40).contains("Starting Claude"));
+        app.tiles.hold.end_at(Instant::now());
+        enter(app);
+    };
+    quiet(&mut app);
+    let other = app.tickets.iter().position(|tv| tv.t.key != "ENG-52").unwrap();
+    app.select(other);
+    draw(&mut app, 160, 40);
+    app.tiles.hold.end_at(Instant::now());
+    assert!(!app.tiles_holds_key(), "another session's keys are held");
+    app.select(i);
+    enter(&mut app);
+    quiet(&mut app);
+    assert_eq!(sent(&to_session), "");
+    app.tickets[i].session.as_ref().unwrap().output(b"> Yes, I trust this folder");
+    draw(&mut app, 160, 40);
+    enter(&mut app);
+    assert_eq!(sent(&to_session), "");
+    app.tiles.hold.end_at(Instant::now());
+    enter(&mut app);
+    assert_eq!(sent(&to_session), "\r");
+}
+
+/// A selection holds the pane as it was: made before the session shows anything, it would hide
+/// its question while the wait ran out.
+#[test]
+fn a_drag_in_a_starting_session_selects_nothing() {
+    let mut app = waiting();
+    enter(&mut app);
+    attach(&mut app, "home-main", "");
+    draw(&mut app, 80, 24);
+    let c = app.areas.claude;
+    let drag = |app: &mut App| {
+        mouse(app, MouseEventKind::Down(MouseButton::Left), c.x, c.y);
+        mouse(app, MouseEventKind::Drag(MouseButton::Left), c.x + 5, c.y);
+        mouse(app, MouseEventKind::Up(MouseButton::Left), c.x + 5, c.y);
+    };
+    drag(&mut app);
+    assert!(app.selection.is_none());
+    app.tickets[0].session.as_ref().unwrap().output(b"> Yes, I trust this folder");
+    assert!(draw(&mut app, 80, 24).contains("Yes, I trust this folder"));
+    drag(&mut app);
+    assert!(app.selection.is_some());
+}
+
+/// Each Enter that comes too soon says so for as long as the first did.
+#[test]
+fn a_refused_enter_says_so_afresh() {
+    let mut app = fresh(Some(Cli::Claude));
+    enter(&mut app);
+    let first = app.toast.as_ref().unwrap().at;
+    std::thread::sleep(Duration::from_millis(2));
+    enter(&mut app);
+    assert!(app.toast.as_ref().unwrap().at > first);
+    assert_eq!(app.toast_log.len(), 1);
 }

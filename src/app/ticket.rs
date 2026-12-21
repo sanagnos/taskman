@@ -98,6 +98,9 @@ pub struct TicketView {
     /// clears the hold (`App::looked`), as the user has seen it, and not before, whether the start
     /// was refused in the background or a key came ahead of the frame.
     pub review_shown: std::cell::Cell<bool>,
+    /// Started by an Enter in its pane: the keys that follow wait for it to show something, but no
+    /// longer than this (`App::awaits_output`). None once it has.
+    pub(super) starts_by: Option<Instant>,
     /// The thread creating it.
     pub(super) creation: Option<std::thread::JoinHandle<()>>,
     /// The creation's id, which its result carries (`Msg::Worktree`): a result for an earlier
@@ -235,6 +238,7 @@ impl TicketView {
             creating: false,
             switching: false,
             review_shown: Default::default(),
+            starts_by: None,
             creation: None,
             creation_id: 0,
             #[cfg(target_os = "linux")]

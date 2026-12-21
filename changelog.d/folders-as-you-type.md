@@ -1,0 +1,1 @@
+- The new project form lists folders as you type the path, starting with your home folder's: repositories come first, ↑/↓ choose, and Tab or Enter fills the folder in. Typing or pasting a full path works as before.

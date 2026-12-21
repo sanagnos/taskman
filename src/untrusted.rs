@@ -309,6 +309,13 @@ pub fn seen(s: &str) -> String {
     s.graphemes(true).filter(shows).flat_map(str::chars).filter(|&c| !unseen(c)).collect()
 }
 
+/// Whether `s`, a file's name, shows on a line as it is: nothing in it is dropped (`clean`) or
+/// breaks the line. For a name that's put where it can't be written with escapes, as in a field
+/// that holds it.
+pub fn shows(s: &str) -> bool {
+    !s.contains(['\n', '\t', '\u{2028}', '\u{2029}']) && clean(s) == s
+}
+
 /// Folder or file `p` for a line of output, `~` for the home folder. Unlike `line`, every
 /// character stays as it is, spaces of any kind and how many included, so the path names the real
 /// folder; only those `unseen` finds are written as escapes (`\n`, `\u{200b}`), so a line break

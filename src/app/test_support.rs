@@ -587,6 +587,23 @@ pub(crate) fn answer_choices(app: &mut App, got: Result<&[(&str, &str)], &str>) 
     }
 }
 
+/// Opens the new project form (`prefix P`) with nothing in Path, as for a taskman started outside a
+/// repository: this one was started in taskman's own, or not, wherever the tests run.
+pub(crate) fn new_project_form(app: &mut App) {
+    app.on_key(ctrl('a'));
+    app.on_key(key(KeyCode::Char('P')));
+    app.on_key(ctrl('u'));
+}
+
+/// The read of the folders in `dir` ends with `got`: their names, a `*` before a repository's, or
+/// why it failed. No folder is read in unit tests for what's typed in a form.
+pub(crate) fn answer_folders(app: &mut App, dir: &str, got: Result<&[&str], &str>) {
+    let got = got.map(super::folders::listing).map_err(String::from);
+    let dir = super::projects::expand_tilde(dir).components().collect();
+    app.tx.send(super::sync::Msg::Folders(dir, got, true)).unwrap();
+    app.drain_messages();
+}
+
 /// gh's answer to the listing of its accounts on `host`, as its thread sends it: `logins`, the
 /// first the active one. The listing itself never runs gh in unit tests.
 pub(crate) fn gh_lists(app: &mut App, host: &str, logins: &[&str]) {

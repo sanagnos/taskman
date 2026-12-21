@@ -1,0 +1,1 @@
+- After Enter starts a session that was down, its pane says `Starting Claude…` until it shows something, and keys pressed before then are ignored: a second Enter could answer a question not on screen yet, such as whether to trust the folder.
