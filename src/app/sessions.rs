@@ -420,6 +420,7 @@ impl App {
             self.refuse_start(i, "its clone's folder is gone; press Enter to try again");
             return;
         }
+        let opening = self.opening(&self.tickets[i].t, resumed.is_some());
         // What the status file says is an earlier start's: at taskman's next start it would pass
         // for the session's latest conversation (`take_leftover_status`).
         let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
@@ -440,8 +441,9 @@ impl App {
                 tv.hold = Some(hold);
                 tv.name = Some(name);
                 tv.launch = Some(launch);
+                tv.opening = opening;
                 tv.watch = watch;
-                tv.status.started();
+                tv.status.started(opening == super::messages::Opening::Resumed);
                 if let Some(transcript) = resumed {
                     self.read_limits(i, transcript);
                 }

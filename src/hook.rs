@@ -227,7 +227,7 @@ fn status_line(exe: &Path, line: &Line) -> Option<Value> {
 
 /// The `--settings` JSON that wires every relevant hook event to `taskman hook`, telling it of
 /// `session`, lets `taskman status`, `taskman events`, `taskman add`, `taskman project add`,
-/// `taskman move` and `taskman wake` run without a prompt, keeps the session's file tools off
+/// `taskman move`, `taskman wake` and `taskman send` run without a prompt, keeps the session's file tools off
 /// `guarded`, and adds the status line that reads the account's usage limits (`status_line`).
 pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Line) -> String {
     let told = session.words();
@@ -240,7 +240,8 @@ pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Li
     // becomes a system prompt, waits for the user to approve it in taskman (`App::take_inbox`), as
     // text a session read may be what asked for it; project add waits for them too, whatever it
     // asks for (`add::Request::asks_for_project`); wake starts a sleeping ticket session again, as
-    // selecting it does. The rest keep to the session's own project (`cli::confine`), since the
+    // selecting it does; send leaves another session a message, which that one is told is an agent's
+    // and approves nothing. The rest keep to the session's own project (`cli::confine`), since the
     // rules can't tell arguments apart, and so does the session once a project was added. `taskman
     // close` is left out on purpose: it stops sessions and removes worktrees, so the session's own
     // permission settings decide. So is `taskman title`: what it writes shows on the user's card,
@@ -252,7 +253,8 @@ pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Li
             "Bash(taskman add:*)",
             "Bash(taskman project add:*)",
             "Bash(taskman move:*)",
-            "Bash(taskman wake:*)"
+            "Bash(taskman wake:*)",
+            "Bash(taskman send:*)"
         ],
         "deny": guarded.deny_rules(),
     }});
@@ -1051,6 +1053,8 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
         "SessionStart" if v["source"] == "compact" && prev.state != HookState::Unknown => {
             kept(prev)
         }
+        // Codex holds what's queued for the conversation until its user's next prompt.
+        "Interrupt" => entry(state_arg, Some(Reason::Stopped), ""),
         _ => entry(state_arg, None, ""),
     })
 }
@@ -1872,6 +1876,7 @@ mod tests {
         let state = serde_json::to_value(e.state).unwrap().as_str().unwrap().to_string();
         let reason = e.reason.map(|r| match r {
             Reason::Permission => "permission",
+            Reason::Stopped => "stopped",
             Reason::Question => "question",
         });
         Some((state, reason, e.message))
@@ -1884,6 +1889,22 @@ mod tests {
             v["reason"] = json!(r);
         }
         v
+    }
+
+    /// A turn Codex's user stopped reads apart from one that finished, until the next prompt.
+    #[test]
+    fn a_stopped_turn_says_so() {
+        let stopped = written(
+            "done",
+            &json!({ "hook_event_name": "Interrupt" }),
+            &json!({ "state": "working" }),
+        );
+        assert_eq!(
+            (stopped["state"].as_str(), stopped["reason"].as_str()),
+            (Some("done"), Some("stopped"))
+        );
+        let next = written("working", &json!({ "hook_event_name": "UserPromptSubmit" }), &stopped);
+        assert_eq!(next["reason"], Value::Null);
     }
 
     #[test]
@@ -2089,7 +2110,8 @@ mod tests {
                 "Bash(taskman add:*)",
                 "Bash(taskman project add:*)",
                 "Bash(taskman move:*)",
-                "Bash(taskman wake:*)"
+                "Bash(taskman wake:*)",
+                "Bash(taskman send:*)"
             ])
         );
         assert_eq!(
@@ -2128,7 +2150,7 @@ mod tests {
                 "Read(//srv/cfg/tokens/**)",
             ])
         );
-        assert_eq!(v["permissions"]["allow"].as_array().unwrap().len(), 6);
+        assert_eq!(v["permissions"]["allow"].as_array().unwrap().len(), 7);
     }
 
     #[test]

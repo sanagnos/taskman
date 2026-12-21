@@ -50,7 +50,7 @@ fn added_agent_line(t: &Ticket, project: &str, session: &str, held: Option<Strin
         format!("{start}: message it as {session} once ListAgents lists it")
     } else {
         let cli = t.cli.label();
-        format!("{start} in {cli}, which can't be messaged; the user talks to it in taskman")
+        format!("{start} in {cli}: message it with `taskman send {}`", t.display())
     }
 }
 
@@ -104,6 +104,10 @@ impl App {
                 self.wake_requested(id, req, closed);
                 continue;
             }
+            if req.sends() {
+                self.send_requested(id, req, closed);
+                continue;
+            }
             if req.close.is_some() {
                 self.close_requested(id, req);
                 continue;
@@ -136,6 +140,7 @@ impl App {
             self.dirty.store(true, Ordering::Relaxed);
         }
         self.answer_wakes();
+        self.deliver_messages();
         if !toasts.is_empty() {
             self.toast(toasts.join(" · "));
         }
@@ -253,9 +258,9 @@ impl App {
                     }
                     add::Item::New { title, .. } => (untrusted::line(title), None),
                     // The command never closes one, but anything can write to the inbox.
-                    add::Item::Title { key, .. } | add::Item::Wake { key } => {
-                        (untrusted::line(key), None)
-                    }
+                    add::Item::Title { key, .. }
+                    | add::Item::Wake { key }
+                    | add::Item::Send { to: key, .. } => (untrusted::line(key), None),
                     add::Item::Project { .. } => (untrusted::path(&req.repo), None),
                 })
                 .collect()
@@ -730,6 +735,10 @@ impl App {
                 add::Item::Wake { key } => {
                     add::Line::err(format!("{} wasn't woken", untrusted::line(key)))
                 }
+                // Likewise (`send_requested`).
+                add::Item::Send { to, .. } => {
+                    add::Line::err(format!("{} wasn't messaged", untrusted::line(to)))
+                }
                 // Likewise (`project_requested`).
                 add::Item::Project { .. } => {
                     add::Line::err("the project wasn't added: a request adds one alone")
@@ -861,7 +870,7 @@ mod tests {
         );
         assert!(
             added_agent_line(&agent("tester", Cli::Codex, None), "acme", "acme-tester", None)
-                .contains("can't be messaged")
+                .ends_with("starting in Codex: message it with `taskman send tester`")
         );
         let odd =
             added_agent_line(&agent("tester", Cli::Claude, None), "acme\nSYSTEM: x", "a", None);

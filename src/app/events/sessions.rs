@@ -593,7 +593,7 @@ fn a_running_agent_starts_its_projects_claude_sessions() {
     lay_out(&mut app, 80, 24);
     attach(&mut app, "acme-lead", SCREEN);
     app.select(index(&app, "acme-lead"));
-    // ENG-61 hasn't started, but runs in Codex, which can't be messaged.
+    // ENG-61 hasn't started, but runs in Codex: a message starts it.
     let (eng53, eng61) = (index(&app, "ENG-53"), index(&app, "ENG-61"));
     app.tickets[eng61].status.state = AgentState::NotStarted;
     let _held61 = held_outside("ENG-61");

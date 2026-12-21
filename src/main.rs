@@ -41,6 +41,8 @@ mod linear;
 mod links;
 mod local;
 mod markdown;
+mod mcp;
+mod message;
 mod net;
 mod notify;
 mod outbox;
@@ -62,6 +64,7 @@ mod sandbox {
     pub enum Policy {}
 }
 mod selection;
+mod send;
 mod service;
 mod session;
 mod session_ids;
@@ -428,6 +431,8 @@ fn taskman() -> anyhow::Result<()> {
         Some("move") => Some(local::run),
         Some("title") => Some(title::run),
         Some("wake") => Some(wake::run),
+        Some("send") => Some(send::run),
+        Some("mcp") => Some(mcp::run),
         Some("resume") => Some(resume::run),
         Some("update") => Some(update::run),
         Some("uninstall") => Some(uninstall::run),
@@ -556,6 +561,8 @@ fn taskman() -> anyhow::Result<()> {
             cli::out!(
                 "                            can message it (--project NAME; --help for more)"
             );
+            cli::out!("       taskman send KEY TEXT  message a Codex session of the same project");
+            cli::out!("                            (--project NAME; --help for more)");
             cli::out!(
                 "       taskman resume KEY   continue a ticket's or agent's session in this terminal, as"
             );

@@ -677,11 +677,22 @@ pub struct Saved {
 }
 
 pub fn state_dir() -> PathBuf {
+    if let Some(dir) = STATE.get() {
+        return dir.clone();
+    }
     #[cfg(test)]
     let base = scratch::dir();
     #[cfg(not(test))]
     let base = xdg("XDG_STATE_HOME").unwrap_or_else(|| home().join(".local/state"));
     base.join("taskman")
+}
+
+/// The state folder a command was given on its command line, which stands over the environment.
+static STATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Makes `dir` the state folder for the rest of the process, before anything asks for it.
+pub fn set_state_dir(dir: PathBuf) {
+    let _ = STATE.set(dir);
 }
 
 /// An XDG base folder from variable `var`. Empty or relative is unset, as the XDG spec says:

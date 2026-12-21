@@ -56,7 +56,9 @@ pub(super) fn wake_answer(tv: &TicketView, sandboxed: bool) -> Result<Wake, Stri
     }
     if !tv.t.cli.messages_agents() {
         let cli = tv.t.cli.label();
-        return Err(format!("it runs in {cli}, whose sessions can't be messaged"));
+        return Err(format!(
+            "it runs in {cli}: `taskman send` messages it, and starts it for that"
+        ));
     }
     // As `App::messageable`.
     if sandboxed {
@@ -262,7 +264,7 @@ mod tests {
             assert!(e.contains(why), "{e}");
         };
         refused(&view(Ticket { agent: Some("lead".into()), ..ticket() }), "wake takes a ticket");
-        refused(&view(Ticket { cli: Cli::Codex, ..ticket() }), "can't be messaged");
+        refused(&view(Ticket { cli: Cli::Codex, ..ticket() }), "taskman send");
         // Sandboxed, waking it would come to nothing either; one held names what the user does.
         let e = wake_answer(&view(ticket()), true).unwrap_err();
         assert!(e.contains("sandboxed") && e.contains("can't be messaged"), "{e}");

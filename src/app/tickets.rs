@@ -930,6 +930,8 @@ impl App {
         // Its log goes with it, under the new name.
         let log = |t: &Ticket| events_log::log_path(&store::status_file(&t.repo, &t.key));
         let _ = std::fs::rename(log(&old_t), log(&self.tickets[i].t));
+        let new_key = self.tickets[i].t.key.clone();
+        self.rename_messages(&(old_t.repo.clone(), old_t.key.clone()), &new_key);
         self.remove_files(&old_t);
         self.toast(format!("Renamed ✦ {old} to ✦ {name}"));
         Ok(())

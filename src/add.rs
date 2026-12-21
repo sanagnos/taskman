@@ -77,8 +77,8 @@ const MAX_REQUEST: u64 = 1024 * 1024;
 /// What requests the TUI understands, written in the `alive` file so a command run after an
 /// update doesn't ask an older TUI for something it would drop. 2 added `base`, 3 an agent's
 /// `role`, 4 `close`, 5 `new` items, 6 an agent's `fork`, 7 `title` items, 8 `wake` items,
-/// 9 `project` items.
-const INBOX_FORMAT: u32 = 9;
+/// 9 `project` items, 10 `send` items.
+const INBOX_FORMAT: u32 = 10;
 
 /// What the command asks the TUI to add, all to one project. Unknown fields are refused rather
 /// than dropped, so a TUI older than the command says so instead of half doing it.
@@ -154,6 +154,15 @@ pub enum Item {
     },
     /// An open ticket whose session to start again in its pane (`taskman wake`).
     Wake { key: String },
+    /// A message for the session of an open ticket or agent (`taskman send`).
+    Send {
+        /// Its key.
+        to: String,
+        text: String,
+        /// The key of the session that sends it; None from a plain shell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     /// A project to add for the folder `Request::repo` (`taskman project add`): alone in its
     /// request, and waiting for the user's approval when `Request::asks_for_project` says so.
     Project {
@@ -185,6 +194,7 @@ impl Request {
             | Item::New { .. }
             | Item::Title { .. }
             | Item::Wake { .. }
+            | Item::Send { .. }
             | Item::Project { .. } => None,
         })
     }
@@ -197,6 +207,7 @@ impl Request {
             | Item::New { .. }
             | Item::Title { .. }
             | Item::Wake { .. }
+            | Item::Send { .. }
             | Item::Project { .. } => None,
         })
     }
@@ -209,6 +220,11 @@ impl Request {
     /// Whether it wakes a session (`taskman wake`).
     pub fn wakes(&self) -> bool {
         self.items.iter().any(|i| matches!(i, Item::Wake { .. }))
+    }
+
+    /// Whether it's a message for a session (`taskman send`).
+    pub fn sends(&self) -> bool {
+        self.items.iter().any(|i| matches!(i, Item::Send { .. }))
     }
 
     /// The project it asks to add (`taskman project add`).
@@ -237,6 +253,8 @@ impl Request {
             "taskman project add"
         } else if self.wakes() {
             "taskman wake"
+        } else if self.sends() {
+            "taskman send"
         } else if self.titles() {
             "taskman title"
         } else {
@@ -255,6 +273,7 @@ impl Request {
                 | Item::Agent { .. }
                 | Item::Title { .. }
                 | Item::Wake { .. }
+                | Item::Send { .. }
                 | Item::Project { .. } => None,
             })
             .collect()
@@ -418,6 +437,8 @@ fn too_old(req: &Request, alive: &Alive) -> Option<String> {
     let role = req.items.iter().any(|i| matches!(i, Item::Agent { role: Some(_), .. }));
     let (needs, flag) = if req.project().is_some() {
         (9, "taskman project add")
+    } else if req.sends() {
+        (10, "taskman send")
     } else if req.wakes() {
         (8, "taskman wake")
     } else if req.titles() {
@@ -441,11 +462,12 @@ fn too_old(req: &Request, alive: &Alive) -> Option<String> {
         } else {
             "an older taskman".into()
         };
-        let again = match (req.close.is_some(), req.titles(), req.wakes()) {
-            (true, _, _) => "close",
-            (_, true, _) => "set it",
-            (_, _, true) => "wake it",
-            _ => "add",
+        let again = match () {
+            () if req.close.is_some() => "close",
+            () if req.titles() => "set it",
+            () if req.wakes() => "wake it",
+            () if req.sends() => "send it",
+            () => "add",
         };
         format!(
             "{v} is running, which doesn't know {flag} yet; restart it ({} q, then taskman) and {again} again",
@@ -1107,7 +1129,9 @@ fn waiting_lines(req: &Request, alive: bool) -> Vec<Line> {
                     Item::Ticket { key, .. } => key.clone(),
                     Item::Agent { name, .. } => format!("✦ {name}"),
                     Item::New { title, .. } => untrusted::line(title),
-                    Item::Title { key, .. } | Item::Wake { key } => key.clone(),
+                    Item::Title { key, .. } | Item::Wake { key } | Item::Send { to: key, .. } => {
+                        key.clone()
+                    }
                     Item::Project { .. } => untrusted::path(&req.repo),
                 };
                 waits(if c.merged {
@@ -1155,6 +1179,11 @@ fn waiting_lines(req: &Request, alive: bool) -> Vec<Line> {
                 Item::Wake { key } => Line::err(format!(
                     "taskman didn't answer in time; `taskman status {key}` says whether it's \
                      awake, and taskman wake {key} tries again"
+                )),
+                // Never queued either, and never asked to send again: taskman may have it.
+                Item::Send { to, .. } => Line::err(format!(
+                    "taskman didn't answer in time, so it may or may not have the message for \
+                     {to}: tell the user rather than send it twice"
                 )),
             })
             .collect(),
@@ -1296,6 +1325,13 @@ mod tests {
         // taskman close needs format 4; a TUI before it can't read the field either.
         let close =
             Request { close: Some(Close { merged: true, keep_worktree: false }), ..req.clone() };
+        let send = Request {
+            items: vec![Item::Send { to: "ENG-61".into(), text: "hello".into(), from: None }],
+            close: None,
+            ..close.clone()
+        };
+        assert!(too_old(&send, &alive("1.2.0", 9)).unwrap().contains("doesn't know taskman send"));
+        assert_eq!(too_old(&send, &alive("1.2.0", 10)), None);
         assert!(too_old(&close, &alive("1.2.0", 3)).unwrap().starts_with(
             "taskman 1.2.0 is running, which doesn't know taskman close yet; restart it"
         ));

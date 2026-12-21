@@ -304,6 +304,8 @@ pub struct Session {
     /// go on scrolling it. Here rather than on the App, so a restart or a wake, a new session,
     /// starts without it.
     keys_scroll: AtomicBool,
+    /// See `typed`.
+    typed: AtomicBool,
 }
 
 impl Session {
@@ -409,19 +411,29 @@ impl Session {
             fresh,
             size: (rows, cols),
             keys_scroll: AtomicBool::new(false),
+            typed: AtomicBool::new(false),
         })
+    }
+
+    /// Whether the user has sent it anything: a key, a paste, a wheel step or a click. All of it
+    /// goes through `write` and `paste`; the replies taskman's emulator gives the CLI's own
+    /// queries don't, and don't count.
+    pub fn typed(&self) -> bool {
+        self.typed.load(Ordering::Relaxed)
     }
 
     /// Queues `bytes` for the CLI and returns at once, however slowly it reads them. False if
     /// they were dropped: they'd have taken more than `QUEUE` waiting for it.
     #[must_use]
     pub fn write(&self, bytes: &[u8]) -> bool {
+        self.typed.store(true, Ordering::Relaxed);
         self.input.send(bytes.to_vec())
     }
 
     /// As `write`, for text pasted: bracketed if the CLI asked for that.
     #[must_use]
     pub fn paste(&self, text: &str) -> bool {
+        self.typed.store(true, Ordering::Relaxed);
         let bracketed = lock(&self.parser).screen().bracketed_paste();
         if bracketed {
             self.input.send(format!("\x1b[200~{text}\x1b[201~").into_bytes())
@@ -998,6 +1010,7 @@ pub mod fake {
                 fresh: Arc::new(AtomicBool::new(false)),
                 size: (rows, cols),
                 keys_scroll: AtomicBool::new(false),
+                typed: AtomicBool::new(false),
             };
             (session, sent)
         }
