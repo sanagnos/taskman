@@ -572,9 +572,7 @@ fn taskman() -> anyhow::Result<()> {
                 "                            from boot: install, uninstall or status (--help for more)"
             );
             cli::out!("       taskman attach       attach to it, starting it if it's stopped");
-            cli::out!(
-                "       taskman remote CMD   your box on a hosting service set as remote_url: status,"
-            );
+            cli::out!("       taskman remote CMD   your box on a hosting service: status,");
             cli::out!("                            login, logout (--help for more)");
             cli::out!("       taskman --version    print the version");
             cli::out!(

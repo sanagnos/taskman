@@ -1039,3 +1039,26 @@ fn tabbing_through_a_form_keeps_the_dialog_still() {
         }
     }
 }
+
+/// `taskman remote login` saves the service's address while a taskman runs: its next save keeps
+/// what the file says, not what it read at start.
+#[test]
+fn a_save_keeps_the_service_address_set_meanwhile() {
+    let mut app = acme_app();
+    let set = |url: Option<&str>| {
+        let config = store::Config { remote_url: url.map(String::from), ..Default::default() };
+        store::save_config(&config).unwrap();
+    };
+    let saved = || store::load_config().unwrap().remote_url;
+    set(Some("https://api.example.com"));
+    app.save_config();
+    assert_eq!(saved().as_deref(), Some("https://api.example.com"));
+    assert!(!store::load_config().unwrap().accounts.is_empty(), "the rest is the app's");
+    // With the file gone, the last one known is kept; taken out of the file, it stays out.
+    std::fs::remove_file(store::config_path()).unwrap();
+    app.save_config();
+    assert_eq!(saved().as_deref(), Some("https://api.example.com"));
+    set(None);
+    app.save_config();
+    assert_eq!(saved(), None);
+}

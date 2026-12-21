@@ -330,6 +330,9 @@ impl Client {
     }
 
     fn send_once(&self, r: &Request) -> Result<Answer, NoAnswer> {
+        // No unit test reaches a real service, the one `login` offers above all.
+        #[cfg(test)]
+        assert!(super::on_this_pc(&self.base), "a unit test would contact {}", self.base);
         if r.ipv4 && host(&self.base).starts_with('[') {
             return Err(NoAnswer::other(
                 "this call must go over IPv4, and remote_url is an IPv6 address: use the \
@@ -382,9 +385,11 @@ impl Client {
     fn no_answer(&self, e: &ureq::Error, limit: Duration) -> NoAnswer {
         if let ureq::Error::BodyExceedsLimit(_) = e {
             return NoAnswer {
-                failure: Failure::from(
-                    "the service's answer was too large to read: check remote_url in config.json",
-                ),
+                // `login` may have an address remote_url doesn't yet.
+                failure: Failure::from(format!(
+                    "the service's answer was too large to read: check its address, {}",
+                    untrusted::line(&self.base)
+                )),
                 kind: Missed::Unreadable,
             };
         }
@@ -411,7 +416,7 @@ impl Client {
             let port = host(&self.base).trim_start_matches("127.0.0.1");
             message = format!(
                 "nothing answers at localhost{port}, which taskman takes as 127.0.0.1: for a \
-                 server listening on IPv6 only, set remote_url to http://[::1]{port}"
+                 server listening on IPv6 only, give its address as http://[::1]{port}"
             );
         }
         NoAnswer { failure: Failure::from(message), kind }
@@ -731,7 +736,7 @@ mod tests {
         assert_eq!(
             e.failure.message,
             "nothing answers at localhost:1, which taskman takes as 127.0.0.1: for a server \
-             listening on IPv6 only, set remote_url to http://[::1]:1"
+             listening on IPv6 only, give its address as http://[::1]:1"
         );
     }
 

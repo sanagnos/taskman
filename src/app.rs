@@ -815,6 +815,15 @@ impl App {
     }
 
     fn save_config(&mut self) {
+        // `taskman remote login` may have set it since this taskman read the file. Not locked
+        // against each other: the window is milliseconds, and the next login saves a lost address
+        // again (`remote::address`). With no file, or one that can't be read, nothing newer is
+        // known.
+        if store::config_path().exists()
+            && let Ok(saved) = store::load_config()
+        {
+            self.config.remote_url = saved.remote_url;
+        }
         self.save_errors[1] =
             store::save_config(&self.config).err().map(|e| unsaved(&store::config_path(), &e));
         self.show_save_error();

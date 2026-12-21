@@ -80,7 +80,11 @@ pub fn login(
     }
     let code: DeviceCode = client::parse(&answer.body)?;
     if !user_code(&code.user_code) {
-        return Err("the service sent a login code taskman won't show: check remote_url".into());
+        return Err(format!(
+            "the service sent a login code taskman won't show: check its address, {}",
+            untrusted::line(&service.url)
+        )
+        .into());
     }
     let (link, filled) = login_link(&code, service)?;
     let check = if filled { "check that it shows the code" } else { "enter the code" };
@@ -109,7 +113,7 @@ pub fn login(
     if Login::read(dir).map_err(unkept)?.is_some() {
         return Err(unkept("this PC was logged in from elsewhere meanwhile".into()));
     }
-    let login = Login::new(dir, Login::choose()).at(client.service());
+    let login = Login::new(dir, Login::choose()).at(client.service()).reached_at(&service.url);
     login.save_locked(&tokens, &held).map_err(unkept)?;
     eprintln!("Logged in. This PC's login is kept in {}.", login.place());
     Ok(0)
@@ -125,7 +129,7 @@ fn others_files(dir: &Path) -> Vec<String> {
     auth::anothers_files(dir).into_iter().filter_map(name).collect()
 }
 
-fn check_name(name: &str) -> Result<(), Failure> {
+pub fn check_name(name: &str) -> Result<(), Failure> {
     if name.trim().is_empty()
         || name.chars().count() > NAME_MAX
         || name.chars().any(char::is_control)
@@ -156,9 +160,11 @@ fn login_link(code: &DeviceCode, service: &Service) -> Result<(String, bool), Fa
         .find(|(link, _)| safe_link(link, service))
         .map(|(link, filled)| (untrusted::line(link), filled))
         .ok_or_else(|| {
-            Failure::from(
-                "the service sent a login link that isn't on its own address: check remote_url",
-            )
+            Failure::from(format!(
+                "the service sent a login link that isn't on its own address: check that address, \
+                 {}",
+                untrusted::line(&service.url)
+            ))
         })
 }
 
@@ -182,7 +188,7 @@ pub fn address(url: &str) -> String {
             ("https", 443) | ("http", 80) => format!("{scheme}://{host}"),
             _ => format!("{scheme}://{host}:{port}"),
         },
-        // Never remote_url, which is checked (`checked_url`).
+        // Never remote_url, which is checked (`checked`).
         None => url.to_string(),
     }
 }
@@ -197,7 +203,7 @@ fn origin(url: &str) -> Option<(String, String, u16)> {
     }
     let scheme = uri.scheme_str()?.to_ascii_lowercase();
     let host = authority.host().to_ascii_lowercase();
-    // The host and a port as a number writes it, nothing else, as `checked_url` takes remote_url:
+    // The host and a port as a number writes it, nothing else, as `checked` takes remote_url:
     // a port that isn't one would otherwise read as none, and so as the scheme's.
     let written = authority.port_u16().map(|p| format!(":{p}")).unwrap_or_default();
     if !authority.as_str().eq_ignore_ascii_case(&format!("{host}{written}")) {
