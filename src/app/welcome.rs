@@ -94,13 +94,12 @@ impl App {
             if shows { self.welcome.shown.or_else(|| Some(Instant::now())) } else { None };
     }
 
-    /// Notes a key or a paste, whatever it's for; true when it came after the welcome screen had
+    /// Notes a key (`enter`: that one) or a paste, whatever it's for; true when it came after the welcome screen had
     /// been in view, and the keyboard quiet, for `QUIET`.
-    pub(super) fn welcome_typed(&mut self) -> bool {
+    pub(super) fn welcome_typed(&mut self, enter: bool) -> bool {
         let w = &mut self.welcome;
-        // Anything typed after the Enter that waits for the lookup takes it back; a second Enter
-        // asks again.
-        w.asked = false;
+        // Anything else typed after the Enter that waits for the lookup takes it back.
+        w.asked &= enter;
         let last = w.typed.replace(Instant::now());
         w.shown.is_some_and(|t| t.elapsed() >= QUIET) && last.is_none_or(|t| t.elapsed() >= QUIET)
     }
@@ -145,6 +144,10 @@ impl App {
     /// Enter on the welcome screen. `meant`: it came after a quiet moment (`welcome_typed`).
     pub(super) fn welcome_enter(&mut self, key: &KeyEvent, meant: bool) {
         if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+            return;
+        }
+        // Pressed twice, the first waiting for the lookup.
+        if self.welcome.asked {
             return;
         }
         if !meant {
