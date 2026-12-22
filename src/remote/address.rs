@@ -4,7 +4,7 @@
 
 use super::auth::{self, Login};
 use super::{Failure, Service, base_url, checked, exit, login, set_url, usage};
-use crate::{store, untrusted};
+use crate::{store, untrusted, util};
 use std::path::Path;
 
 /// The address offered when this PC has no login and config.json names no service.
@@ -88,9 +88,10 @@ pub fn choose(
         return Err(Failure::new(
             f.code,
             format!(
-                "this PC has a login to {own}, but its tokens couldn't be read: {why}. Put that \
+                "this PC has a login to {own}, but its tokens couldn't be read: {} Put that \
                  right and try again, or if the login is gone, run `taskman remote logout`, then \
-                 `taskman remote login`"
+                 `taskman remote login`",
+                util::sentence(&why)
             ),
         ));
     }
@@ -385,6 +386,14 @@ mod tests {
             }
         }
         assert_eq!(store::load_config().unwrap().remote_url, None);
+        // A keychain that can't be read may yet be: its own full stop isn't doubled.
+        let note = std::fs::read_to_string(dir.join("login.json")).unwrap();
+        let in_keychain = serde_json::json!({ "tokens": "keychain", "service": ONE });
+        std::fs::write(dir.join("login.json"), in_keychain.to_string()).unwrap();
+        std::fs::write(crate::keychain::stub().join("fail"), "No keyring.").unwrap();
+        let m = chosen(&dir, None, false, &[]).0.unwrap_err().message;
+        assert!(m.contains(": No keyring. Put that right and try again"), "{m}");
+        std::fs::write(dir.join("login.json"), note).unwrap();
         // A save stopped before the tokens left only its note: that's no login to go on with.
         std::fs::remove_file(dir.join("remote")).unwrap();
         for (url, typed) in [(None, &["\n"][..]), (Some(ONE), &[])] {

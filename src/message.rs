@@ -167,6 +167,8 @@ pub enum Opened {
     Here(Reading),
     /// Another reader has it, and may yet leave it unread, or it can't be read just now.
     Busy,
+    /// It's there, and its file can't be opened: which, and why.
+    Unreadable(String),
     /// It was read, is too old, or never was this session's.
     Gone,
 }
@@ -174,7 +176,11 @@ pub enum Opened {
 /// Message `id` for the session `key`, while it waits to be read. Any other session's number
 /// finds nothing.
 pub fn open(repo: &Path, key: &str, id: u64) -> Opened {
-    let Some((m, mut file, path)) = waiting(repo, key, id) else { return Opened::Gone };
+    let (m, mut file, path) = match waiting(repo, key, id) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Opened::Gone,
+        Err(e) => return Opened::Unreadable(e),
+    };
     // SAFETY: flock on a descriptor this function owns; it reads or writes no memory.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Opened::Busy;
@@ -191,14 +197,29 @@ pub fn open(repo: &Path, key: &str, id: u64) -> Opened {
     Opened::Here(Reading { m, text, path, lock: file })
 }
 
-/// Message `id` to `key`, its text's file and where that is.
-fn waiting(repo: &Path, key: &str, id: u64) -> Option<(Message, std::fs::File, PathBuf)> {
-    let m: Message = serde_json::from_slice(&std::fs::read(record(repo, key, id)).ok()?).ok()?;
-    if m.to != key || m.id != id {
-        return None;
+/// Message `id` to `key`, its text's file and where that is, if it's there. Err names a file that
+/// is and can't be opened.
+fn waiting(
+    repo: &Path,
+    key: &str,
+    id: u64,
+) -> Result<Option<(Message, std::fs::File, PathBuf)>, String> {
+    fn found<T>(path: &Path, opened: std::io::Result<T>) -> Result<Option<T>, String> {
+        match opened {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", store::tilde(path))),
+        }
     }
+    let path = record(repo, key, id);
+    let Some(json) = found(&path, std::fs::read(&path))? else { return Ok(None) };
+    let Some(m) =
+        serde_json::from_slice::<Message>(&json).ok().filter(|m| m.to == key && m.id == id)
+    else {
+        return Ok(None);
+    };
     let path = text(repo, key, id);
-    Some((m, std::fs::File::open(&path).ok()?, path))
+    Ok(found(&path, std::fs::File::open(&path))?.map(|file| (m, file, path)))
 }
 
 /// What became of a message.
