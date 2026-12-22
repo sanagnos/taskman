@@ -581,10 +581,10 @@ fn taskman() -> anyhow::Result<()> {
             );
             cli::out!("                            (--yes, --purge; --help for more)");
             cli::out!(
-                "       taskman service CMD  run taskman in the background on a Linux machine with systemd,"
+                "       taskman service CMD  run taskman in the background: from boot on Linux with systemd, from"
             );
             cli::out!(
-                "                            from boot: install, uninstall or status (--help for more)"
+                "                            login on a Mac: install, uninstall or status (--help for more)"
             );
             cli::out!("       taskman attach       attach to it, starting it if it's stopped");
             cli::out!(

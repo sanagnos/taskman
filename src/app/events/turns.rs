@@ -299,7 +299,7 @@ fn the_overlay_mixes_a_sessions_messages_with_its_turns_in_the_order_written() {
 }
 
 #[test]
-fn a_codex_session_shows_no_message_rows() {
+fn a_line_that_looks_like_a_message_in_a_codex_log_has_no_row() {
     let (mut app, _) = at_eng_52();
     let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
     app.tickets[i].t.cli = crate::store::Cli::Codex;
