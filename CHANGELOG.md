@@ -2,6 +2,10 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.70 - 2026-12-22
+
+- When making a ticket's worktree takes longer than 5 minutes and taskman stops it, the half-made folder is removed, even a big one. It could stay behind, and trying again then said that the folder already exists. If something can't be removed, the error now says what is left and what to do.
+
 ## 0.1.69 - 2026-12-22
 
 - `taskman remote login`, on a PC whose saved login turns out to be another service's or can't be used, says so and to log out first, rather than to try again.

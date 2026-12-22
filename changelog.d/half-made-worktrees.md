@@ -1,1 +1,0 @@
-- When making a ticket's worktree takes longer than 5 minutes and taskman stops it, the half-made folder is removed, even a big one. It could stay behind, and trying again then said that the folder already exists. If something can't be removed, the error now says what is left and what to do.
