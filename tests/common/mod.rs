@@ -819,8 +819,18 @@ pub fn unserve(fake: &Path) {
 /// Writes executable `dir/name` with `text`, through a child process: a process another test
 /// starts meanwhile would inherit a file this one had open to write, and running the script
 /// would then fail ("Text file busy"), as for `cp` in tests/uninstall.rs.
+///
+/// A stub `claude` says its version, as taskman asks before it starts a session: an older one's if
+/// `text` handles that itself.
 pub fn script(dir: &Path, name: &str, text: &str) -> PathBuf {
     let path = dir.join(name);
+    let version = "[ \"$*\" = --version ] && { echo '2.1.355 (Claude Code)'; exit 0; }\n";
+    let text = match text.strip_prefix("#!/bin/sh\n") {
+        Some(rest) if name.starts_with("claude") && !text.contains("--version") => {
+            format!("#!/bin/sh\n{version}{rest}")
+        }
+        _ => text.to_string(),
+    };
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(r#"cat > "$1.tmp" && chmod 755 "$1.tmp" && mv "$1.tmp" "$1""#)
@@ -887,6 +897,7 @@ pub fn project(dir: &Path, keys: &[&str]) -> PathBuf {
 /// sets it.
 pub fn stub_session(dir: &Path) -> PathBuf {
     let text = r#"#!/bin/sh
+[ "$*" = --version ] && { echo '2.1.355 (Claude Code)'; exit 0; }
 f="DIR/$TASKMAN_TICKET"
 pwd -P > "$f.cwd"
 echo $$ > "$f.pid"

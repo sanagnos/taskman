@@ -2,7 +2,7 @@
 
 What main saves for the mock app (`app::test_support::acme_app`) and how it starts its sessions, which a sandbox-off state and session on this branch must match byte for byte (`store::tests::main_state_saves_back_byte_for_byte`, `app::events::clones::a_sandbox_off_state_is_saved_as_main_saves_it`, `app::launch::tests::sandbox_off_sessions_start_as_main_starts_them`).
 
-Written from main at 24c7127, by main's own code. To write them again when main changes what it saves or starts, from a checkout of main (a throwaway worktree: `git worktree add --detach /dev/shm/main-fixture origin/main`):
+Written from main at 24c7127, by main's own code; `launch.json` again by the change that has taskman tell Claude sessions of messages (its hooks, `taskman read` on the allow-list and the briefs' lines on it), merged with main at 4d85543a (the briefs' `taskman events --wait`). To write them again when main changes what it saves or starts, from a checkout of main (a throwaway worktree: `git worktree add --detach /dev/shm/main-fixture origin/main`):
 
 1. Append this test to `src/app/test_support.rs`:
 

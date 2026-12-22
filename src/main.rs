@@ -50,10 +50,12 @@ mod proc;
 mod process;
 mod proctree;
 mod project;
+mod read;
 mod remote;
 #[cfg(test)]
 mod replay;
 mod resume;
+mod ring;
 // Linux only, as the jail that uses it is. Elsewhere, only what code built everywhere names: a
 // policy that can't be made, so a sandboxed launch can't be either.
 #[cfg(target_os = "linux")]
@@ -432,6 +434,7 @@ fn taskman() -> anyhow::Result<()> {
         Some("title") => Some(title::run),
         Some("wake") => Some(wake::run),
         Some("send") => Some(send::run),
+        Some("read") => Some(read::run),
         Some("mcp") => Some(mcp::run),
         Some("resume") => Some(resume::run),
         Some("update") => Some(update::run),
@@ -456,6 +459,9 @@ fn taskman() -> anyhow::Result<()> {
             // own and might otherwise run on, if the CLI's own cleanup misses it.
             proc::stop_on_signals();
             let state = args.get(2).map(String::as_str).unwrap_or("idle");
+            if state == "wake" {
+                std::process::exit(hook::wake(args.get(3..).unwrap_or(&[])));
+            }
             hook::run(state, args.get(3..).unwrap_or(&[]), None);
             return Ok(());
         }
@@ -561,8 +567,11 @@ fn taskman() -> anyhow::Result<()> {
             cli::out!(
                 "                            can message it (--project NAME; --help for more)"
             );
-            cli::out!("       taskman send KEY TEXT  message a Codex session of the same project");
+            cli::out!("       taskman send KEY TEXT  message another session of the same project");
             cli::out!("                            (--project NAME; --help for more)");
+            cli::out!(
+                "       taskman read N       in a session: read message N, sent to it that way"
+            );
             cli::out!(
                 "       taskman resume KEY   continue a ticket's or agent's session in this terminal, as"
             );

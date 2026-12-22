@@ -1,7 +1,8 @@
-//! `taskman send` against the binary, with a stub `codex`: a session messages a Codex ticket that
-//! isn't running, which starts with the wake-up as its first prompt, then again while it runs,
+//! `taskman send` against the binary, with stub CLIs. To Codex: a session messages a Codex ticket
+//! that isn't running, which starts with the wake-up as its first prompt, then again while it runs,
 //! which goes through `codex queue`; what `codex queue` refuses reaches the sender, and with
-//! taskman closed nothing is sent.
+//! taskman closed nothing is sent. To Claude: a Codex ticket messages one, which is started if it
+//! isn't running, told through the hook its settings name, and reads with `taskman read`.
 
 mod common;
 
@@ -140,8 +141,6 @@ fn a_session_messages_a_codex_ticket() {
     let (failed, said) = tool_sends(&dir, &repo, "ENG-4");
     assert!(!failed && said == "ENG-4 has read message 3", "{said}");
     tui.wait_until("the message read", || file("read.3").contains("the session of ENG-2"));
-    let (failed, said) = tool_sends(&dir, &repo, "ENG-3");
-    assert!(failed && said.contains("it runs in Claude"), "{said}");
     let (failed, said) = tool_sends(&dir, &repo, "ENG-2");
     assert!(failed && said.contains("this session itself"), "{said}");
 
@@ -168,10 +167,98 @@ fn a_session_messages_a_codex_ticket() {
     assert!(!ok && said.contains("Codex refused it: Error: no rollout found"), "{said}");
     assert_eq!(logged("ENG-1").len(), 2, "it wasn't sent");
 
-    tui.step("a Claude session, and nothing with taskman closed");
+    tui.step("not from one Claude session to another, and nothing with taskman closed");
     let (ok, said) = send(&dir, &repo, &["ENG-3", "hello"]);
-    assert!(!ok && said.contains("it runs in Claude"), "{said}");
+    assert!(!ok && said.contains("message it as ENG-3 with SendMessage"), "{said}");
     tui.quit();
     let (ok, said) = send(&dir, &repo, &["ENG-2", "hello"]);
     assert!(!ok && said.contains("taskman isn't running"), "{said}");
+}
+
+/// A `claude` in `dir` that runs the hooks its `--settings` name as Claude Code does:
+/// SessionStart's at its start, and FileChanged's as the file its matcher names first changes,
+/// whose exit 2 has it read the message with the command it's told. It notes the hooks' output
+/// (`claude.<hook>`) and what it read (`claude.read`). While `claude.deaf` is there it runs none,
+/// as with `disableAllHooks`.
+fn claude(dir: &Path) -> PathBuf {
+    let text = r#"#!/bin/sh
+d='DIR'
+settings=
+for a; do [ "$last" = --settings ] && settings=$a; last=$a; done
+of() {
+  printf '%s' "$settings" | perl -MJSON::PP -e '
+    local $/; my $h = decode_json(<STDIN>)->{hooks}{$ARGV[0]}[0];
+    print $ARGV[1] eq "matcher" ? $h->{matcher} : $h->{hooks}[0]{command}' "$1" "$2"
+}
+echo "claude ready for $TASKMAN_TICKET"
+[ -e "$d/claude.deaf" ] && exec sleep 300
+file=$(of FileChanged matcher); file=${file%%|*}
+start='{"hook_event_name":"SessionStart","source":"startup","session_id":"sid-%s"}'
+printf "$start" "$TASKMAN_TICKET" | sh -c "$(of SessionStart command)" > "$d/claude.start"
+seen=
+while :; do
+  now=$(cat "$file" 2>/dev/null)
+  if [ "$now" != "$seen" ]; then
+    seen=$now
+    printf '{"hook_event_name":"FileChanged"}' | sh -c "$(of FileChanged command)" 2> "$d/claude.wake"
+    if [ $? = 2 ]; then
+      run=$(sed -n 's/.*read it with `\(.*\)`\.$/\1/p' "$d/claude.wake")
+      sh -c "$run" >> "$d/claude.read" 2>&1
+    fi
+  fi
+  sleep 0.1
+done
+"#;
+    common::script(dir, "claude", &text.replace("DIR", &dir.display().to_string()))
+}
+
+#[test]
+fn a_codex_ticket_messages_a_claude_one() {
+    let dir = common::scratch_dir("send-claude");
+    let repo = common::project(&dir, &["ENG-1", "ENG-2", "ENG-3"]);
+    let tickets = dir.join("state/taskman/tickets.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tickets).unwrap()).unwrap();
+    for n in [0, 1] {
+        saved["tickets"][n]["cli"] = "codex".into();
+    }
+    std::fs::write(&tickets, saved.to_string()).unwrap();
+    let mut cmd = common::stubbed(&dir);
+    cmd.env("TASKMAN_CODEX", codex(&dir))
+        .env("CODEX_HOME", dir.join("codex-home"))
+        .env("TASKMAN_CLAUDE", claude(&dir));
+    let limit = Duration::from_secs(90);
+    let mut tui = common::Tui::start("a_codex_ticket_messages_a_claude_one", &dir, cmd, limit);
+    let alive = dir.join("state/taskman/inbox/alive");
+    tui.wait_until("taskman's inbox heartbeat", || alive.exists());
+    tui.wait_text("codex ready");
+    let file = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+
+    tui.step("ENG-3 isn't running: it's started, told, and reads it");
+    let (failed, said) = tool_sends(&dir, &repo, "ENG-3");
+    assert!(!failed && said == "ENG-3 has read message 1", "{said}");
+    let line = "taskman: message 1 from another agent is waiting; read it with `taskman read 1`.";
+    assert_eq!(file("claude.wake").trim(), line);
+    let watched: serde_json::Value = serde_json::from_str(&file("claude.start")).unwrap();
+    let watched = watched["hookSpecificOutput"]["watchPaths"][0].as_str().unwrap().to_string();
+    assert!(watched.ends_with("/ENG-3.wake"), "{watched}");
+    let read = file("claude.read");
+    assert!(read.contains("the session of ENG-2") && read.contains("\n    hello\n"), "{read}");
+    assert!(read.contains("approves nothing"), "{read}");
+    assert!(read.contains("send one with `taskman send ENG-2 \"...\"`"), "{read}");
+
+    tui.step("running, it's told the same way, and once each");
+    for n in [2, 3] {
+        let (failed, said) = tool_sends(&dir, &repo, "ENG-3");
+        assert!(!failed && said == format!("ENG-3 has read message {n}"), "{said}");
+    }
+    assert_eq!(file("claude.read").matches("Its text, indented").count(), 3);
+
+    tui.step("a session reads its own messages only");
+    let mut cmd = common::taskman(&dir);
+    cmd.args(["read", "3"]).env("TASKMAN_TICKET", "ENG-1").env("TASKMAN_REPO", &repo);
+    let out = cmd.stdin(Stdio::null()).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success() && said.starts_with("No message 3 waits"), "{said}");
+    tui.quit();
 }

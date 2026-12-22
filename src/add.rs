@@ -646,7 +646,7 @@ pub fn take() -> Vec<(String, Request)> {
         if std::fs::rename(dir.join(format!("{id}.json")), &taken).is_err() {
             continue;
         }
-        let text = read_regular(&taken);
+        let text = store::read_regular(&taken, MAX_REQUEST);
         let _ = std::fs::remove_file(&taken);
         match text.map(|t| serde_json::from_str(&t)) {
             Ok(Ok(req)) => out.push((id, req)),
@@ -662,29 +662,6 @@ pub fn take() -> Vec<(String, Request)> {
         }
     }
     out
-}
-
-/// Reads an inbox file, which must be a regular file of a request's size. It's opened without
-/// following a link or waiting on a pipe, then checked, so nothing put in the folder meanwhile
-/// can hold up the thread reading it.
-fn read_regular(path: &Path) -> Result<String, String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let meta = f.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err("it isn't a regular file".into());
-    }
-    if meta.len() > MAX_REQUEST {
-        return Err(format!("it's {} bytes, far more than a request", meta.len()));
-    }
-    let mut text = String::new();
-    f.read_to_string(&mut text).map_err(|e| e.to_string())?;
-    Ok(text)
 }
 
 /// Answers a request, unless the command has stopped waiting.
@@ -1120,7 +1097,7 @@ fn wait(id: &str, wait_for: Duration) -> Option<Vec<Line>> {
     let path = reply_file(id);
     let until = Instant::now() + wait_for;
     while Instant::now() < until {
-        if let Ok(text) = read_regular(&path) {
+        if let Ok(text) = store::read_regular(&path, MAX_REQUEST) {
             let _ = std::fs::remove_file(&path);
             return serde_json::from_str(&text).ok();
         }
@@ -1716,7 +1693,7 @@ mod tests {
         assert!(dir.join("elsewhere.txt").exists() && !dir.join("0004.json").exists());
         let reply: Vec<Line> =
             serde_json::from_str(&std::fs::read_to_string(reply_file("0004")).unwrap()).unwrap();
-        assert!(reply[0].text.contains("far more than a request"), "{:?}", reply[0].text);
+        assert!(reply[0].text.contains("far more than it should hold"), "{:?}", reply[0].text);
         assert!(!reply_file("0002").exists() && !reply_file("0003").exists());
     }
 

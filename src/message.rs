@@ -1,14 +1,14 @@
-//! The messages taskman carries between sessions itself, for a CLI whose sessions have no way of
-//! their own to message each other (`Cli::queue_args`): `taskman send` leaves one with the TUI,
-//! which stores it here and tells the session it's for that it's waiting (`app::messages`), with
-//! one fixed line (`wake_up`). The text is only ever in its own file, which goes once it's read.
+//! The messages taskman carries between sessions itself, where the CLIs have no way of their own
+//! (only two Claude sessions do): `taskman send` leaves one with the TUI, which stores it here and
+//! tells the session it's for that it's waiting (`app::messages`), with one fixed line (`wake_up`).
+//! The text is only ever in its own file, which goes once it's read.
 //!
 //! A message is two files in its session's folder: `<id>.json`, what taskman keeps of it
 //! (`Message`), which only the TUI writes, and `<id>.txt`, its text, which whoever reads it to
 //! the session renames to `<id>.read` and empties. That mark is how taskman knows it was read
 //! (`state`).
 
-use crate::store;
+use crate::store::{self, Cli};
 use serde::{Deserialize, Serialize};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -49,13 +49,11 @@ pub struct Message {
     pub wakes: u32,
 }
 
-/// The one line a session is told of message `id` with. Fixed words and a number: whatever the
-/// sender wrote is never typed, queued or put on a command line.
-pub fn wake_up(id: u64) -> String {
-    format!(
-        "taskman: message {id} from another agent is waiting; read it with the taskman \
-         read_message tool."
-    )
+/// The one line a session of `cli` is told of message `id` with. Fixed words and a number: whatever
+/// the sender wrote is never typed, queued or put on a command line.
+pub fn wake_up(cli: Cli, id: u64) -> String {
+    let with = cli.reads_with(id);
+    format!("taskman: message {id} from another agent is waiting; read it with {with}.")
 }
 
 fn root() -> PathBuf {

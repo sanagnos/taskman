@@ -163,7 +163,7 @@ impl App {
                     && tv.status.state == AgentState::NotStarted
                     && !tv.asleep
                     && !tv.waiting()
-                    && !tv.gh_pending()
+                    && !tv.start_pending()
                     && tv.away.is_none()
                     && !self.held(tv)
                     && self.tickets.iter().any(|a| {
@@ -186,7 +186,7 @@ impl App {
                 if self.offering(&tv.t) {
                     return false;
                 }
-                tv.start && !tv.gh_pending() && (!tv.reaping() || self.held(tv))
+                tv.start && !tv.start_pending() && (!tv.reaping() || self.held(tv))
             })
         {
             self.tickets[i].start = false;
@@ -196,7 +196,7 @@ impl App {
                 self.start_session(i);
             } else {
                 self.tickets[i].woken = false;
-                self.tickets[i].drop_gh_answer();
+                self.tickets[i].drop_answers();
             }
         }
     }
@@ -207,7 +207,7 @@ impl App {
         // wake's grace goes with the start (`woken`).
         if self.tickets[i].waiting() || self.tickets[i].away.is_some() {
             self.tickets[i].woken = false;
-            self.tickets[i].drop_gh_answer();
+            self.tickets[i].drop_answers();
             return;
         }
         // Nor before the user has said yes to what a sandboxed session committed on its branch,
@@ -218,7 +218,7 @@ impl App {
             // that's refused here never reached the lock, nor looked for its folder.
             (tv.lock_error, tv.gone) = (None, None);
             tv.woken = false;
-            tv.drop_gh_answer();
+            tv.drop_answers();
             tv.status.state = AgentState::Exited;
             return;
         }
@@ -239,7 +239,7 @@ impl App {
         // asks.
         if self.held(&self.tickets[i]) {
             self.tickets[i].woken = false;
-            self.tickets[i].drop_gh_answer();
+            self.tickets[i].drop_answers();
             return;
         }
         // Nor while its last CLI is still being reaped (a restart, say): the lock is taskman's,
@@ -252,12 +252,15 @@ impl App {
         // environment: gh's answer wakes the loop, and the start queue tries again (`start`). A
         // sandboxed session's gets none.
         let sandboxed = self.sandboxed(&self.tickets[i].t);
-        if !sandboxed && self.gh_token_wait(i) {
+        // Nor before its CLI has said its version, which says what hooks it's given. Asked for
+        // together.
+        if !sandboxed && (self.gh_token_wait(i) | self.version_wait(i)) {
             self.tickets[i].start = true;
             return;
         }
-        // gh's answer is this start's: one refused below goes with it, and a later start asks
+        // Both answers are this start's: one refused below goes with it, and a later start asks
         // again. Err leaves the session as it would be without the account, and says why.
+        let version = self.tickets[i].cli_version.take();
         let gh = self.tickets[i].gh_read.take().and_then(|r| r.got);
         let (token, without) = match gh {
             Some(Ok(token)) => (Some(token), None),
@@ -382,7 +385,9 @@ impl App {
             }
             return;
         }
+        self.tickets[i].cli_version = version;
         self.spawn_session(i, hold, woken, Given::Token(token.as_ref()), without);
+        self.tickets[i].cli_version = None;
     }
 
     /// Starts ticket `i`'s session in its pane, its claim `hold` taken: what `start_session` does
@@ -421,10 +426,12 @@ impl App {
             return;
         }
         let opening = self.opening(&self.tickets[i].t, resumed.is_some());
+        let cli = self.tickets[i].t.cli;
         // What the status file says is an earlier start's: at taskman's next start it would pass
         // for the session's latest conversation (`take_leftover_status`).
         let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
         remove_status_at(&status);
+        let deaf = cli.cant_be_told(self.version_of(&self.tickets[i].t), &status);
         // So is a turn it left unfinished: this start's first turn begins afresh. Its log stays.
         let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
         let wake = self.wake.clone();
@@ -442,6 +449,7 @@ impl App {
                 tv.name = Some(name);
                 tv.launch = Some(launch);
                 tv.opening = opening;
+                tv.deaf = deaf;
                 tv.watch = watch;
                 tv.status.started(opening == super::messages::Opening::Resumed);
                 if let Some(transcript) = resumed {

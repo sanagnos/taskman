@@ -91,6 +91,12 @@ pub struct Record {
     /// started have none.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The user's last prompt, by when it came, in milliseconds since the epoch: every record
+    /// repeats it until the next, so the TUI can tell a prompt of theirs it hasn't seen from the
+    /// turns other sessions start. Only for a CLI that's told of messages by a hook
+    /// (`Cli::told_by_hook`), as is `stopped`.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub prompted: Option<i64>,
     /// Written for "needs", where older hooks write none, which reads as a question, and for a
     /// turn the user stopped.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
@@ -100,6 +106,9 @@ pub struct Record {
     pub session_id: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub state: HookState,
+    /// Whether the user has stopped a turn, by its Interrupt hook, and not prompted since.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     /// The tool a permission prompt asks to use.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
@@ -263,6 +272,12 @@ mod tests {
         }
         if let Some(tasks) = r.background {
             v["background"] = json!(tasks);
+        }
+        if let Some(at) = r.prompted {
+            v["prompted"] = json!(at);
+        }
+        if r.stopped {
+            v["stopped"] = json!(true);
         }
         v.to_string()
     }
@@ -435,6 +450,8 @@ mod tests {
             prop::option::of(text()),
             prop::option::of(text()),
             prop::option::of(any::<u32>()),
+            prop::option::of(any::<i64>()),
+            any::<bool>(),
         )
             .prop_map(
                 |(
@@ -448,6 +465,8 @@ mod tests {
                     tool,
                     input,
                     background,
+                    prompted,
+                    stopped,
                 )| {
                     Record {
                         background,
@@ -460,6 +479,8 @@ mod tests {
                         name,
                         tool,
                         input,
+                        prompted,
+                        stopped,
                     }
                 },
             )
@@ -494,7 +515,7 @@ mod tests {
         /// when that's its type and as its default otherwise.
         #[test]
         fn reads_any_object(fields in prop::collection::btree_map(
-            prop::sample::select(vec!["state", "session_id", "message", "ts", "reason", "launch", "name", "tool", "input", "cwd", "background"]),
+            prop::sample::select(vec!["state", "session_id", "message", "ts", "reason", "launch", "name", "tool", "input", "cwd", "background", "prompted", "stopped"]),
             value(),
             0..8,
         )) {

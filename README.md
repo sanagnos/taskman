@@ -74,7 +74,7 @@ taskman organises the work the way you think about it, **project → ticket**, a
 - **Where you're needed:** `▲ needs you` when a session asks for permission or a decision, `● your turn` when it finished while you were elsewhere; `ctrl+a ctrl+a` jumps to the next one.
 - **Links:** ctrl+click (cmd+click on macOS) opens a session's links, the issue, the PR, a check or a review; `ctrl+a l` lists them.
 - **Agents:** sessions with no ticket, for planning, reviewing or coordinating; a role gives one a standing job.
-- **Messaging:** sessions are named after their ticket (`ENG-52`) or agent, so any Claude session can message any other: "ENG-52, your e2e check fails; can you fix it?" Any session that isn't sandboxed can message a Codex one in its project with `taskman send`.
+- **Messaging:** sessions are named after their ticket (`ENG-52`) or agent, so any Claude session can message any other: "ENG-52, your e2e check fails; can you fix it?" Between Codex and Claude, and from one Codex session to another, `taskman send` carries the message, within a project and for sessions that aren't sandboxed.
 - **Fan out:** a planner adds tickets with `taskman add`, each with its own session it can direct, and hears of their merges, failing checks and reviews with `taskman events --wait`; agents it adds wait for your OK.
 
 None of the integrations are needed to start. A project is just a folder, and taskman shows only what each project has connected:
@@ -95,7 +95,7 @@ With one or two sessions and no tracker, tmux or a few terminal tabs running `cl
 - **"Needs you" across every session and project** in one sidebar, and a key that jumps to the next one waiting.
 - **A worktree per ticket,** created from the latest main when the ticket is added, and offered for removal when it closes if nothing in it would be lost.
 - **Sessions that resume after a restart,** each on its own conversation, with one copy of a session running at a time.
-- **Sessions that message each other,** by ticket key or agent name, so a project agent can split work into tickets and follow up with their sessions (any session that isn't sandboxed can message a Codex one; those in Codex can't message Claude's yet).
+- **Sessions that message each other,** by ticket key or agent name, so a project agent can split work into tickets and follow up with their sessions (Codex and Claude sessions alike, but for sandboxed ones).
 
 ## When Claude Code or Codex changes
 
