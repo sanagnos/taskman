@@ -468,6 +468,8 @@ pub struct App {
     /// Asks the installed CLI what it can do for a fork (`Cli::probe_fork`, run on a thread);
     /// tests swap it so they never run the CLIs.
     probe_fork: Arc<ForkProber>,
+    /// Claude Code's version, for the hooks its sessions are given (`version_wait`).
+    cli_version: launch::CliVersion,
     /// Opens a URL in the user's browser (`util::open_url`); tests swap it so they never open
     /// one, and record what would have.
     open_url: Arc<dyn Fn(&str) -> bool + Send + Sync>,
@@ -728,6 +730,7 @@ impl App {
             clipboard: Arc::new(selection::copy),
             stop_background: Arc::new(background::stop),
             probe_fork: Arc::new(crate::store::Cli::probe_fork),
+            cli_version: Default::default(),
             open_url: Arc::new(crate::util::open_url),
             selection: None,
             last_click: None,

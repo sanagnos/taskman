@@ -149,7 +149,7 @@ fn a_running_session_is_woken_through_its_queue() {
     pass(&mut app);
     let [m] = &waiting("ENG-61")[..] else { panic!("one message") };
     assert_eq!((m.from.as_deref(), m.wakes), (Some("acme-lead"), 1));
-    let line = message::wake_up(m.id);
+    let line = message::wake_up(Cli::Codex, m.id);
     let args = ["queue", "--thread", "sid-61", "--message", &line].map(String::from);
     assert_eq!(*queued.lock().unwrap(), [args]);
     assert!(!replied("0001"), "not read yet");
@@ -180,7 +180,7 @@ fn a_busy_session_is_told_and_the_sender_doesnt_wait() {
     }
     let ids: Vec<u64> = waiting("ENG-61").iter().map(|m| m.id).collect();
     let told: Vec<String> = queued.lock().unwrap().iter().map(|a| a[4].clone()).collect();
-    assert_eq!(told, [message::wake_up(ids[0]), message::wake_up(ids[1])]);
+    assert_eq!(told, [message::wake_up(Cli::Codex, ids[0]), message::wake_up(Cli::Codex, ids[1])]);
 }
 
 /// One that was never started starts with the wake-up as its first prompt, and one that runs with
@@ -193,7 +193,7 @@ fn a_session_with_no_conversation_starts_with_the_wake_up() {
     pass(&mut app);
     assert!(app.tickets[i].start, "it starts");
     let id = waiting("ENG-61")[0].id;
-    assert_eq!(command(&app, "ENG-61").last(), Some(&message::wake_up(id)));
+    assert_eq!(command(&app, "ENG-61").last(), Some(&message::wake_up(Cli::Codex, id)));
     assert_eq!(waiting("ENG-61")[0].wakes, 0, "not before its CLI has it");
 
     // Started: its CLI's question about the folder may wait for the user, so nothing is known
@@ -790,7 +790,7 @@ fn refuses_what_it_cant_deliver() {
         assert!(!ok && said.contains(why), "{said}");
         assert_eq!(waiting(to), []);
     };
-    refused(&mut app, "acme-lead", "ENG-52", "hi", "with SendMessage");
+    refused(&mut app, "acme-lead", "ENG-52", "hi", "message it as ENG-52 with SendMessage");
     refused(&mut app, "acme-lead", "ENG-99", "hi", "isn't open");
     refused(&mut app, "acme-lead", "notes-writer", "hi", "isn't open");
     refused(&mut app, "ENG-61", "ENG-61", "hi", "this session itself");
@@ -868,4 +868,189 @@ fn an_agent_hears_once_of_a_message_with_no_reply() {
         assert_eq!((waiting("acme-boss"), waiting("ENG-61")), (vec![], vec![]), "{state:?}");
         assert_eq!(queued.lock().unwrap().len(), 2, "{state:?}: the message and the note");
     }
+}
+
+// ---- To a Claude session: rung through its hook ----------------------------------------------
+
+/// What a fake ring told: which status file's session, and of which message.
+type Rung = Arc<Mutex<Vec<(std::path::PathBuf, u64)>>>;
+
+/// `app`, with ENG-61 in Claude Code and `boss`, an agent in Codex, to message it.
+fn claude_app() -> (App, Rung) {
+    let (mut app, _) = app();
+    app.tickets.push(TicketView::new(agent("boss", Cli::Codex, None)));
+    let i = index(&app, "ENG-61");
+    app.tickets[i].t.cli = Cli::Claude;
+    let rung = Rung::default();
+    let noted = rung.clone();
+    app.messages.ring = Arc::new(move |status, id| {
+        noted.lock().unwrap().push((status.into(), id));
+        Ok(())
+    });
+    (app, rung)
+}
+
+fn told(rung: &Rung) -> usize {
+    rung.lock().unwrap().len()
+}
+
+/// Rung once its first hook has reported, never before, and never restarted or started with a
+/// prompt: whatever its pane holds stays.
+#[test]
+fn a_claude_session_is_rung_once_its_hooks_report() {
+    use crate::status_file::HookState;
+    let (mut app, rung) = claude_app();
+    let i = index(&app, "ENG-61");
+    runs(&mut app, "ENG-61", Opening::Empty);
+    app.tickets[i].watch = crate::app::sleep::Watch::new(Instant::now(), true);
+    assert!(app.tickets[i].session.as_ref().unwrap().write(b"half a prompt"));
+    send("0001", "acme-boss", "ENG-61", "the API is merged");
+    pass(&mut app);
+    assert_eq!((told(&rung), replied("0001")), (0, false), "its start may be under way");
+    hook(&mut app, "ENG-61", HookState::Idle, "sid-61");
+    pass(&mut app);
+    pass(&mut app);
+    let id = waiting("ENG-61")[0].id;
+    let status = store::status_file(REPO.as_ref(), "ENG-61");
+    assert_eq!(*rung.lock().unwrap(), [(status, id)]);
+    assert!(app.tickets[i].session.is_some() && !app.tickets[i].start);
+    assert!(!replied("0001"));
+    read("ENG-61", id);
+    pass(&mut app);
+    assert_eq!(answer("0001"), (true, format!("ENG-61 has read message {id}")));
+}
+
+/// Down, it's started as it would be otherwise, and rung once it's up.
+#[test]
+fn a_claude_session_that_is_down_starts_and_is_then_rung() {
+    let (mut app, rung) = claude_app();
+    let i = index(&app, "ENG-61");
+    app.tickets[i].asleep = true;
+    send("0001", "acme-boss", "ENG-61", "hello");
+    pass(&mut app);
+    assert_eq!((app.tickets[i].start, told(&rung)), (true, 0));
+    assert!(!command(&app, "ENG-61").iter().any(|a| a.contains("taskman: message")));
+    (app.tickets[i].start, app.tickets[i].asleep) = (false, false);
+    runs(&mut app, "ENG-61", Opening::Empty);
+    hook(&mut app, "ENG-61", crate::status_file::HookState::Idle, "sid-61");
+    pass(&mut app);
+    assert_eq!(told(&rung), 1);
+}
+
+/// In a turn, the line joins it, so its sender waits for the read; at a prompt it's told that the
+/// user comes first.
+#[test]
+fn a_busy_claude_session_reads_in_its_turn() {
+    use crate::status_file::HookState;
+    for (state, said) in [(HookState::Working, false), (HookState::Needs, true)] {
+        let (mut app, rung) = claude_app();
+        runs(&mut app, "ENG-61", Opening::Resumed);
+        hook(&mut app, "ENG-61", state, "sid-61");
+        send("0001", "acme-boss", "ENG-61", "hello");
+        pass(&mut app);
+        pass(&mut app);
+        assert_eq!((told(&rung), replied("0001")), (1, said), "{state:?}");
+        if said {
+            assert!(answer("0001").1.contains("it waits for the user"), "{}", answer("0001").1);
+        }
+    }
+}
+
+/// After Esc nothing is rung until the user's next prompt: not at its reminder that it waits, nor
+/// as the session starts again. The sender hears.
+#[test]
+fn a_stopped_claude_session_is_left_until_the_users_next_prompt() {
+    use crate::status_file::{HookState, Reason};
+    let (mut app, rung) = claude_app();
+    let i = index(&app, "ENG-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    report(&mut app, "ENG-61", HookState::Done, Some(Reason::Stopped), "sid-61");
+    send("0001", "acme-boss", "ENG-61", "hello");
+    pass(&mut app);
+    let (ok, text) = answer("0001");
+    assert!(ok && text.contains("the user stopped its last turn"), "{text}");
+    let mut reminder =
+        crate::hook::status_record(HookState::Done, Some("sid-61"), None, "Claude is waiting", 2);
+    reminder.launch = app.tickets[i].launch.clone();
+    app.tickets[i].hook_reported(reminder, true);
+    pass(&mut app);
+    assert_eq!(told(&rung), 0);
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    hook(&mut app, "ENG-61", HookState::Idle, "sid-61");
+    pass(&mut app);
+    assert_eq!(told(&rung), 0);
+    hook(&mut app, "ENG-61", HookState::Working, "sid-61");
+    pass(&mut app);
+    assert_eq!(told(&rung), 1);
+}
+
+/// A Claude Code without the hook for it: Esc, and then its "Interrupted" line, say the same.
+#[test]
+fn esc_holds_messages_where_no_hook_says_so() {
+    use crate::status_file::HookState;
+    let (mut app, rung) = claude_app();
+    lay_out(&mut app, 120, 40);
+    let i = index(&app, "ENG-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    hook(&mut app, "ENG-61", HookState::Working, "sid-61");
+    let esc = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    app.tickets[i].status.key(Cli::Claude, &esc, || 0);
+    send("0001", "acme-boss", "ENG-61", "hello");
+    pass(&mut app);
+    assert_eq!((told(&rung), replied("0001")), (0, false), "it may have stopped the turn");
+    app.tickets[i].session.as_ref().unwrap().output(b"Interrupted by user\r\n");
+    app.poll_status();
+    pass(&mut app);
+    assert!(app.tickets[i].status.stopped);
+    assert_eq!(told(&rung), 0);
+    assert!(answer("0001").1.contains("the user stopped its last turn"), "{}", answer("0001").1);
+}
+
+/// One that can't be told, by its version or with its hooks off, is refused with why at once, or,
+/// where that shows only once it has started, then. Nothing is kept.
+#[test]
+fn a_claude_session_that_cant_be_told_is_refused() {
+    let old = Cli::Claude.cant_be_told(Some("2.1.60"), "/state/ENG-61.json".as_ref());
+    let mut n = 0;
+    for (deaf, why) in [(old, "2.1.83 or newer"), (None, "disableAllHooks")] {
+        for starts in [false, true] {
+            n += 1;
+            let id = &format!("{n:04}");
+            let (mut app, rung) = claude_app();
+            let i = index(&app, "ENG-61");
+            if starts {
+                send(id, "acme-boss", "ENG-61", "hello");
+                pass(&mut app);
+                assert!(app.tickets[i].start && !replied(id));
+                app.tickets[i].start = false;
+            }
+            runs(&mut app, "ENG-61", Opening::Empty);
+            app.tickets[i].deaf = deaf.clone();
+            app.tickets[i].watch.started = ago(60.0).unwrap();
+            if !starts {
+                send(id, "acme-boss", "ENG-61", "hello");
+            }
+            pass(&mut app);
+            let (ok, said) = answer(id);
+            assert!(!ok && said.contains("ENG-61 wasn't messaged") && said.contains(why), "{said}");
+            assert_eq!((waiting("ENG-61"), told(&rung)), (vec![], 0));
+        }
+    }
+}
+
+/// Hooks turned off while it runs: the rings go unanswered, and the sender hears.
+#[test]
+fn a_ring_that_is_not_answered_reaches_the_sender() {
+    let (mut app, _) = claude_app();
+    app.messages.ring = Arc::new(|_, _| Err("Claude Code didn't run taskman's hook".into()));
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    hook(&mut app, "ENG-61", crate::status_file::HookState::Done, "sid-61");
+    send("0001", "acme-boss", "ENG-61", "hello");
+    for _ in 0..4 {
+        pass(&mut app);
+        app.messages.retry_now();
+    }
+    let (ok, said) = answer("0001");
+    assert!(!ok && said.contains("didn't run taskman's hook"), "{said}");
+    assert_eq!(waiting("ENG-61"), []);
 }

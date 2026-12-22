@@ -1,0 +1,3 @@
+- Codex sessions can now message Claude ones in their project, and be answered: `taskman send`, and the `send_message` tool in Codex, reach a session in either CLI. The Claude session is told without anything being typed there, reads the message with `taskman read N`, and is started if it isn't running. It needs Claude Code 2.1.83 or newer.
+- An agent in Claude Code now also hears from taskman, once, when a Codex ticket it messaged finishes, needs you or ends without answering.
+- When you stop Claude Code with Esc or ctrl+c, the sidebar shows it at once with Claude Code 2.1.335 or newer.

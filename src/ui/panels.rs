@@ -703,11 +703,7 @@ pub(super) fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
     let reach = if sel_cli.messages_agents() {
         "This agent reaches Claude ticket sessions by key with ListAgents and SendMessage.".into()
     } else {
-        format!(
-            "This {0} agent messages {0} ticket sessions through taskman; it can read the others' \
-             worktrees and PRs.",
-            sel_cli.label()
-        )
+        format!("This {0} agent messages the ticket sessions through taskman.", sel_cli.label())
     };
     lines.push(Line::from(Span::styled(reach, dim())));
     // Built afresh each frame, as it reads every ticket in the project.

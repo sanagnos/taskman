@@ -1,16 +1,16 @@
-//! The TUI's side of `taskman send`: takes a message for a session whose CLI can be told that one
-//! is waiting (`Cli::queue_args`), stores it (`message`), and wakes the session with one fixed
-//! line. Nothing is ever typed into a session: a key sent to a CLI answers whatever is on its
-//! screen, a menu or a permission prompt included.
+//! The TUI's side of `taskman send`: takes a message for a session, stores it (`message`), and
+//! wakes the session with one fixed line. Nothing is ever typed into a session: a key sent to a CLI
+//! answers whatever is on its screen, a menu or a permission prompt included.
 //!
 //! How the wake-up gets there depends on the session (`Step`), looked at afresh on every status
-//! poll until its CLI has it: a conversation the CLI knows gets it through the CLI's own queue,
-//! and a session that has had no turn yet has no conversation to queue for, so it starts with the
-//! wake-up as its first prompt.
+//! poll until its CLI has it. A Codex conversation gets it through Codex's own queue
+//! (`Cli::queue_args`), and a session that has had no turn yet has no conversation to queue for, so
+//! it starts with the wake-up as its first prompt. A Claude session gets it through a hook of
+//! taskman's (`ring`), once it runs and its first hook has reported (`App::hook_step`).
 //!
 //! A message is done with when it's read, never when its session was told of it: a session that's
-//! stopped before it reads, or moves to another conversation, is told again (`App::untell`), and
-//! so is every one with a message unread when taskman starts. A second wake-up for a message is
+//! stopped before it reads, or moves to another conversation, is told again (`App::untell`), and so
+//! is every one with a message unread when taskman starts. A second wake-up for a message is
 //! harmless, as it finds the message read, and there are `message::MOST_WAKES` at most.
 
 use super::poll::AgentState;
@@ -55,6 +55,11 @@ const UNREAD: Duration = Duration::from_secs(120);
 const KEEP_DAYS: i64 = message::KEEP_SECS / (24 * 3600);
 /// How long the CLI's queue command may take.
 const QUEUE_WAIT: Duration = Duration::from_secs(10);
+/// How long a Claude session's hook has to answer a ring: `TRIES` of them, with the waits between,
+/// are over while the sender still waits.
+const RING_WAIT: Duration = Duration::from_secs(6);
+/// How long after its start a Claude session's first hook should have reported.
+const FIRST_HOOK: Duration = Duration::from_secs(20);
 /// How many whole seconds of the command's `reply_by` are left when it's answered that the
 /// message is still waiting (as `wake::MARGIN`).
 const MARGIN: i64 = 3;
@@ -62,6 +67,8 @@ const MARGIN: i64 = 3;
 /// Runs the CLI's own queue command: the CLI, the ticket's folder, and its arguments.
 pub(super) type Queuer =
     dyn Fn(Cli, &std::path::Path, &[String]) -> Result<(), String> + Send + Sync;
+/// Tells the session with this status file of a message (`ring::ring`).
+pub(super) type Ringer = dyn Fn(&std::path::Path, u64) -> Result<(), String> + Send + Sync;
 
 /// How the session a pane runs began, which says whether its CLI has a conversation to queue for
 /// before a hook has said so: Codex runs none until the first prompt.
@@ -96,12 +103,12 @@ struct Post {
     m: Message,
     /// None until its session is told, and again when it has to be told once more.
     told: Option<Told>,
-    /// The CLI's queue command runs, for this conversation.
+    /// The CLI's queue command runs, or its hook is rung, for this conversation.
     queueing: Option<String>,
     failed: u32,
     /// No try before this.
     retry_at: Option<Instant>,
-    /// Its session was in a turn as it was queued, so it's read only after that.
+    /// Its session was in a turn as it was told, or at a prompt, that it reads this only after.
     busy: bool,
     /// It was read. Kept only for its note (`App::notes`), and only in memory: a taskman that
     /// quits sends none, as every session ended with it.
@@ -220,6 +227,7 @@ pub(super) struct Messages {
     /// it's for.
     sent: Vec<(PathBuf, Option<String>, String, Instant)>,
     pub(super) queue: Arc<Queuer>,
+    pub(super) ring: Arc<Ringer>,
 }
 
 #[cfg(test)]
@@ -253,6 +261,7 @@ impl Default for Messages {
             sending: Vec::new(),
             sent: Vec::new(),
             queue: Arc::new(|cli, cwd, args| cli.queue(cwd, args, QUEUE_WAIT)),
+            ring: Arc::new(|status, id| crate::ring::ring(status, id, RING_WAIT)),
         }
     }
 }
@@ -260,9 +269,10 @@ impl Default for Messages {
 /// What comes next for the oldest message a session hasn't been woken for.
 #[derive(Debug, PartialEq)]
 enum Step {
-    /// Queue the wake-up for this conversation; a session that's down then starts.
+    /// Queue the wake-up for this conversation, or ring for it; a session that's down then starts.
     Queue(String),
-    /// Start the session, with the wake-up as its first prompt (`App::opening`).
+    /// Start the session: with the wake-up as its first prompt where its CLI has no other way
+    /// (`App::opening`), else to ring once it's up.
     Start,
     /// As `Start`, in place of a session that runs but has had no turn and no input: nothing in
     /// it is lost, and nothing else reaches it without typing.
@@ -277,8 +287,13 @@ enum Why {
     Soon,
     /// The user has typed in a session with no conversation yet: a restart would lose that.
     FirstTurn,
-    /// The user stopped its last turn, and its CLI holds its queue until their next prompt.
+    /// The user stopped its last turn, and the message waits for their next prompt: Codex holds its
+    /// queue, and a Claude session isn't rung.
     Stopped,
+    /// It can't be told of one (`TicketView::deaf`).
+    Deaf,
+    /// It runs, and none of its hooks has reported.
+    NoHooks,
     Worktree,
     Away,
     Review,
@@ -338,6 +353,15 @@ impl App {
             }
             if self.sandboxed(&self.tickets[s].t) {
                 return Err("a sandboxed session can't message others".into());
+            }
+            // Two Claude sessions have Claude Code's own messaging, with its own permissions.
+            let own = |i: usize| self.tickets[i].t.cli.messages_agents();
+            if own(s) && own(i) && !self.sandboxed(&self.tickets[i].t) {
+                return Err(format!(
+                    "{shown} runs in Claude Code, as this session does: message it as {} with \
+                     SendMessage",
+                    self.session_name(i)
+                ));
             }
         }
         self.refuses_messages(i, now)
@@ -399,21 +423,14 @@ impl App {
     /// Why ticket `i`'s session isn't sent messages now, if it isn't.
     fn refuses_messages(&self, i: usize, now: Instant) -> Option<String> {
         let t = &self.tickets[i].t;
-        if !t.cli.takes_messages() {
-            let cli = t.cli.label();
-            return Some(format!(
-                "it runs in {cli}; a {cli} session messages it as {} with SendMessage, and no \
-                 other can yet",
-                self.session_name(i)
-            ));
-        }
         if self.sandboxed(t) {
             return Some("it runs sandboxed, and a sandboxed session can't be messaged".into());
         }
         match self.message_step(i, now) {
-            Step::Wait(why @ (Why::Away | Why::Review | Why::Ended | Why::Limit)) => {
-                self.why_waits(i, why)
-            }
+            Step::Wait(
+                why
+                @ (Why::Away | Why::Review | Why::Ended | Why::Limit | Why::Deaf | Why::NoHooks),
+            ) => self.why_waits(i, why),
             _ => None,
         }
     }
@@ -427,6 +444,14 @@ impl App {
                 .into(),
             Why::Stopped => "the user stopped its last turn, and it reads the message after their \
                              next prompt there"
+                .into(),
+            Why::Deaf => {
+                let why = self.tickets[i].deaf.as_deref().unwrap_or_default();
+                format!("its session can't be told of one: {why}")
+            }
+            Why::NoHooks => "its session can't be told of one, as none of its hooks has run: \
+                             they're turned off there (disableAllHooks), or it waits for the user \
+                             at a login or a question"
                 .into(),
             Why::Worktree => "its session starts once its worktree is made".into(),
             Why::Away => "its session runs in another terminal (taskman resume); the user brings \
@@ -457,6 +482,9 @@ impl App {
             None => Step::Wait(Why::Soon),
         };
         if let Some(s) = tv.session.as_ref().filter(|s| !s.exited()) {
+            if tv.t.cli.told_by_hook() {
+                return self.hook_step(i, now);
+            }
             return match tv.opening {
                 _ if tv.status.stopped => Step::Wait(Why::Stopped),
                 // Its hooks said which conversation it's on.
@@ -483,8 +511,34 @@ impl App {
             return Step::Wait(Why::Stopped);
         }
         match self.resumes(&tv.t) {
-            Some((sid, _)) => Step::Queue(sid.to_string()),
-            None => Step::Start,
+            // Its hook watches from its start on.
+            Some((sid, _)) if !tv.t.cli.told_by_hook() => Step::Queue(sid.to_string()),
+            _ => Step::Start,
+        }
+    }
+
+    /// `message_step` for ticket `i`'s running session, in a CLI that's told through a hook. Rung
+    /// before its first hook reports, it wouldn't hear: Claude Code watches for changes only.
+    fn hook_step(&self, i: usize, now: Instant) -> Step {
+        let tv = &self.tickets[i];
+        if tv.deaf.is_some() {
+            return Step::Wait(Why::Deaf);
+        }
+        if tv.status.stopped {
+            return Step::Wait(Why::Stopped);
+        }
+        if !tv.status.reported() {
+            let late = now.saturating_duration_since(tv.watch.started) >= FIRST_HOOK;
+            return Step::Wait(if late && !tv.status.asks_trust() {
+                Why::NoHooks
+            } else {
+                Why::Soon
+            });
+        }
+        match &tv.t.session_id {
+            // Esc was pressed, and whether it stopped the turn shows in a moment.
+            Some(sid) if !tv.status.may_be_stopped() => Step::Queue(sid.clone()),
+            _ => Step::Wait(Why::Soon),
         }
     }
 
@@ -499,7 +553,7 @@ impl App {
             return Opening::Prompt(None);
         }
         let next = (self.messages.posts.iter())
-            .find(|p| p.is_for(t) && p.untold() && t.cli.takes_messages());
+            .find(|p| p.is_for(t) && p.untold() && !t.cli.told_by_hook());
         next.map_or(Opening::Empty, |p| Opening::Prompt(Some(p.m.id)))
     }
 
@@ -533,6 +587,18 @@ impl App {
                     tv.stop_session();
                     tv.status.state = AgentState::NotStarted;
                     self.start_for_message(i);
+                }
+                // Found out only once it ran: its sender hears that it wasn't sent.
+                Step::Wait(why @ (Why::Deaf | Why::NoHooks)) => {
+                    let id = self.messages.posts[n].m.id;
+                    let waited_for = self.messages.sending.iter().any(|s| s.message == id);
+                    if waited_for
+                        && self.messages.posts[n].m.wakes == 0
+                        && let Some(why) = self.why_waits(i, why)
+                    {
+                        let to = untrusted::line(self.tickets[i].t.display());
+                        self.finish_message(id, Line::err(format!("{to} wasn't messaged: {why}")));
+                    }
                 }
                 Step::Wait(_) => {}
             }
@@ -751,14 +817,13 @@ impl App {
         self.agent_behind(p).filter(|_| ticket)
     }
 
-    /// The agent `p` is a message of its own from, one whose CLI takes messages. A ticket's reply
+    /// The agent `p` is a message of its own from. A ticket's reply
     /// sets off no note, or each exchange would end with one; a note never does, or two could go
     /// on without end.
     fn agent_behind(&self, p: &Post) -> Option<usize> {
         let from = p.m.from.as_ref().filter(|_| p.m.note.is_none())?;
         let i = self.tickets.iter().position(|tv| tv.t.is(&p.repo, from))?;
-        let t = &self.tickets[i].t;
-        (t.agent.is_some() && t.cli.takes_messages()).then_some(i)
+        self.tickets[i].t.agent.is_some().then_some(i)
     }
 
     /// Sends the one `note` about message `id`, unless its sender can't be messaged now: a
@@ -811,19 +876,24 @@ impl App {
         }
     }
 
-    /// Queues post `n`'s wake-up for conversation `thread` of ticket `i`, off the UI thread.
+    /// Queues post `n`'s wake-up for conversation `thread` of ticket `i`, or rings for it, off the
+    /// UI thread.
     fn queue_wake_up(&mut self, i: usize, n: usize, thread: &str) {
         let t = &self.tickets[i].t;
         let post = &mut self.messages.posts[n];
         let id = post.m.id;
-        let Some(args) = t.cli.queue_args(thread, &message::wake_up(id)) else { return };
         post.queueing = Some(thread.to_string());
-        let (cli, cwd, queue) = (t.cli, t.cwd.clone(), self.messages.queue.clone());
-        self.reporter().spawn(
-            format!("telling {} of a message", t.display()),
-            move || Msg::Queued(id, queue(cli, &cwd, &args)),
-            move |e| Msg::Queued(id, Err(e)),
-        );
+        let what = format!("telling {} of a message", t.display());
+        let failed = move |e| Msg::Queued(id, Err(e));
+        if let Some(args) = t.cli.queue_args(thread, &message::wake_up(t.cli, id)) {
+            let (cli, cwd, queue) = (t.cli, t.cwd.clone(), self.messages.queue.clone());
+            let work = move || Msg::Queued(id, queue(cli, &cwd, &args));
+            self.reporter().spawn(what, work, failed);
+        } else {
+            let (status, ring) = (store::status_file(&t.repo, &t.key), self.messages.ring.clone());
+            let work = move || Msg::Queued(id, ring(&status, id));
+            self.reporter().spawn(what, work, failed);
+        }
     }
 
     /// The CLI took message `id`'s wake-up, or didn't.
@@ -860,7 +930,13 @@ impl App {
         let Some(i) = i else { return };
         let tv = &mut self.tickets[i];
         let running = tv.session.as_ref().is_some_and(|s| !s.exited());
-        post.busy = running && matches!(tv.status.state, AgentState::Working | AgentState::Needs);
+        // A hook's line joins the turn under way, but for one that waits for the user.
+        post.busy = running
+            && match tv.status.state {
+                AgentState::Working => !tv.t.cli.told_by_hook(),
+                AgentState::Needs => true,
+                _ => false,
+            };
         let at = Instant::now();
         post.tell(Told { launch: tv.launch.clone(), down: !running, thread, at });
         // As after a wake (`App::wake_requested`): not put to sleep before it has looked.
@@ -895,7 +971,11 @@ impl App {
         let why = match &p.told {
             Some(_) if tv.status.stopped => self.why_waits(i, Why::Stopped),
             Some(_) => {
-                p.busy.then(|| "it's in a turn, and reads the message when that ends".to_string())
+                let until = match tv.t.cli.told_by_hook() {
+                    true => "it waits for the user, and reads the message after that",
+                    false => "it's in a turn, and reads the message when that ends",
+                };
+                p.busy.then(|| until.to_string())
             }
             None if p.queueing.is_some() => None,
             None => match self.message_step(i, now) {

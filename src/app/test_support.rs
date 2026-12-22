@@ -55,6 +55,7 @@ pub(crate) fn offline(saved: Saved) -> App {
     }
     app.probe_fork =
         Arc::new(|_| Ok(crate::coding_cli::ForkProbe { version: None, snapshot_off: true }));
+    app.cli_version = crate::app::launch::CliVersion::known(Some("2.1.355"));
     app.welcome.find = Arc::new(|| Some(Cli::Claude));
     // As if the keychain check had found none; a test of the wait before it sets this back.
     app.keychain_probed = true;

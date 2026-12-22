@@ -41,6 +41,11 @@ pub enum Approver {
     User,
 }
 
+/// Whether version `v` is `min` or newer; false when it isn't a version.
+fn at_least(v: &str, min: &str) -> bool {
+    matches!((crate::update::parse(v), crate::update::parse(min)), (Some(v), Some(m)) if v >= m)
+}
+
 /// Whether `program` is a file that can be run: at its path, from `cwd`, or in a folder of `path`.
 fn installed_in(program: &str, path: &std::ffi::OsStr, cwd: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -120,10 +125,67 @@ impl Cli {
         }
     }
 
-    /// Whether taskman can tell its sessions that a message is waiting (`queue_args`), so other
-    /// sessions reach them with `taskman send` (`message`).
-    pub fn takes_messages(self) -> bool {
-        self.queue_args("", "").is_some()
+    /// Whether its sessions are told that a message waits through a hook of taskman's (`ring`),
+    /// which starts a turn or joins the one under way, rather than through a queue of the CLI's own
+    /// (`queue_args`), which waits for the turn's end.
+    pub fn told_by_hook(self) -> bool {
+        match self {
+            Cli::Claude => true,
+            Cli::Codex => false,
+        }
+    }
+
+    /// Why a session it starts at `version`, with its status file at `status`, couldn't be told of
+    /// a message; None when it can. Claude Code's FileChanged hook came in 2.1.83, and an older
+    /// one drops every hook of settings that name it, so a version that isn't known counts as one.
+    pub fn cant_be_told(self, version: Option<&str>, status: &Path) -> Option<String> {
+        const MIN: &str = "2.1.83";
+        if !self.told_by_hook() {
+            return None;
+        }
+        let name = self.product();
+        let Some(v) = version else {
+            return Some(format!(
+                "{name} didn't say its version when the session started; restart the session to \
+                 try again"
+            ));
+        };
+        if !at_least(v, MIN) {
+            return Some(format!(
+                "that needs {name} {MIN} or newer, and it runs {}: update it, then restart the \
+                 session",
+                crate::untrusted::line(v)
+            ));
+        }
+        crate::ring::matcher(status).is_none().then(|| {
+            format!(
+                "{name} can't watch a file in {}: its name has a character that means something \
+                 else there",
+                crate::untrusted::path(status.parent().unwrap_or(status))
+            )
+        })
+    }
+
+    /// Whether Claude Code at `version` has a hook for the user stopping a turn, which came in
+    /// 2.1.335: an older one warns of a hook it doesn't know in a dialog as it starts.
+    pub fn hooks_interrupts(version: Option<&str>) -> bool {
+        version.is_some_and(|v| at_least(v, "2.1.335"))
+    }
+
+    /// How its sessions read message `id`, as the end of "read it with".
+    pub fn reads_with(self, id: u64) -> String {
+        match self {
+            Cli::Claude => format!("`taskman read {id}`"),
+            Cli::Codex => "the taskman read_message tool".into(),
+        }
+    }
+
+    /// How its sessions send one to `to`, as the end of "send one with".
+    pub fn sends_with(self, to: &str) -> String {
+        match self {
+            Cli::Claude => format!("`taskman send {to} \"...\"`"),
+            Cli::Codex => "send_message".into(),
+        }
     }
 
     /// The arguments that have it put `line` in the queue of conversation `thread`, to run as a
@@ -709,9 +771,29 @@ mod tests {
     #[test]
     fn only_claude_messages_runs_in_the_background_and_switches_conversations() {
         assert!(Cli::Claude.messages_agents() && !Cli::Codex.messages_agents());
-        assert!(!Cli::Claude.takes_messages() && Cli::Codex.takes_messages());
         assert!(Cli::Claude.runs_in_background() && !Cli::Codex.runs_in_background());
         assert!(Cli::Claude.switches_conversations() && !Cli::Codex.switches_conversations());
+    }
+
+    /// An older Claude Code, or one that didn't say, is never given a hook it doesn't know.
+    #[test]
+    fn a_claude_session_is_told_by_a_hook_its_version_has() {
+        let status = Path::new("/state/ENG-52.json");
+        let why = |v| Cli::Claude.cant_be_told(v, status);
+        assert_eq!((why(Some("2.1.83")), why(Some("3.0.0"))), (None, None));
+        assert!(why(Some("2.1.82")).unwrap().contains("2.1.83 or newer, and it runs 2.1.82"));
+        assert!(why(None).unwrap().contains("didn't say its version"));
+        assert!(why(Some("odd")).is_some());
+        let odd = Cli::Claude.cant_be_told(Some("2.1.83"), Path::new("/a|b/ENG-52.json"));
+        assert!(odd.unwrap().contains("can't watch"));
+        assert_eq!(Cli::Codex.cant_be_told(None, status), None);
+        for (v, has) in [(None, false), (Some("2.1.334"), false), (Some("2.1.335"), true)] {
+            assert_eq!(Cli::hooks_interrupts(v), has, "{v:?}");
+        }
+        // One way to be told each.
+        for cli in Cli::ALL {
+            assert_ne!(cli.told_by_hook(), cli.queue_args("", "").is_some(), "{cli:?}");
+        }
     }
 
     #[test]
@@ -810,6 +892,7 @@ mod tests {
             name: "ENG-52",
             launch: "41-7",
             cli,
+            version: None,
         };
         let claude = Cli::Claude.hooks(exe, &session(Cli::Claude));
         let line = statusline::Line::at_start(cwd, repo, status, "41-7");

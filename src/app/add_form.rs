@@ -571,7 +571,7 @@ impl App {
             f.hint = if cli.messages_agents() {
                 "the coding CLI the session runs"
             } else {
-                "other sessions message it through taskman; it can message Codex ones"
+                "messages to and from it go through taskman"
             }
             .into();
         }

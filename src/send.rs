@@ -1,8 +1,8 @@
 //! `taskman send KEY TEXT`: leaves a message for another session of the same project with the
-//! running taskman, which tells that session it's waiting (`app::messages`). For the sessions no
-//! CLI of theirs can message: a Codex session's. Like `taskman add` it only leaves a request in
-//! the inbox. It's sent in the name of the session its environment says it runs in, which a session
-//! allowed to run any command can change: a name to go by, not proof.
+//! running taskman, which tells that session it's waiting (`app::messages`). For what the CLIs
+//! can't do themselves: anything but one Claude session messaging another. Like `taskman add` it
+//! only leaves a request in the inbox. It's sent in the name of the session its environment says it
+//! runs in, which a session allowed to run any command can change: a name to go by, not proof.
 
 use crate::add::{self, Item, Line, Request};
 use crate::cli::{self, Arg, Lexer};
@@ -16,10 +16,10 @@ use std::time::Duration;
 const USAGE: &str = "Usage: taskman send KEY TEXT [--project NAME]
        taskman send KEY - [--project NAME]
 
-Leaves a message for a Codex session of the same project: a ticket's or an agent's. taskman
+Leaves a message for another session of the same project: a ticket's or an agent's. taskman
 tells the session that it's waiting, starting it first if it isn't running, and the session reads
-it at its next turn. Answers once it has been read, or says what it's waiting for. Needs taskman
-running. A Claude session is messaged from another Claude session, with SendMessage.
+it. Answers once it has been read, or says what it's waiting for. Needs taskman running. One
+Claude session messages another with SendMessage instead.
 
   KEY             a ticket number (52), key (ENG-52) or link, or an agent's name
   TEXT            the message, 16 KB at most, as one argument; - reads it from standard input

@@ -176,6 +176,8 @@ pub struct Session<'a> {
     /// Which start of it this is (`app::launch_id`).
     pub launch: &'a str,
     pub cli: Cli,
+    /// The CLI's version, when it's known: which hooks it can be given.
+    pub version: Option<&'a str>,
 }
 
 impl Session<'_> {
@@ -227,8 +229,10 @@ fn status_line(exe: &Path, line: &Line) -> Option<Value> {
 
 /// The `--settings` JSON that wires every relevant hook event to `taskman hook`, telling it of
 /// `session`, lets `taskman status`, `taskman events`, `taskman add`, `taskman project add`,
-/// `taskman move`, `taskman wake` and `taskman send` run without a prompt, keeps the session's file tools off
-/// `guarded`, and adds the status line that reads the account's usage limits (`status_line`).
+/// `taskman move`, `taskman wake`, `taskman send` and `taskman read` run without a prompt, keeps
+/// the session's file tools off `guarded`, and adds the status line that reads the account's usage
+/// limits (`status_line`). The hooks its version may not know are added only when it does
+/// (`add_newer_hooks`).
 pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Line) -> String {
     let told = session.words();
     let mut settings = json!({ "env": session.env(), "hooks": hooks(|state| {
@@ -241,11 +245,12 @@ pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Li
     // text a session read may be what asked for it; project add waits for them too, whatever it
     // asks for (`add::Request::asks_for_project`); wake starts a sleeping ticket session again, as
     // selecting it does; send leaves another session a message, which that one is told is an agent's
-    // and approves nothing. The rest keep to the session's own project (`cli::confine`), since the
-    // rules can't tell arguments apart, and so does the session once a project was added. `taskman
-    // close` is left out on purpose: it stops sessions and removes worktrees, so the session's own
-    // permission settings decide. So is `taskman title`: what it writes shows on the user's card,
-    // so where Claude asks, the prompt shows them the text first, and they can allow it for good.
+    // and approves nothing, and read shows the session those sent to it. The rest keep to the
+    // session's own project (`cli::confine`), since the rules can't tell arguments apart, and so
+    // does the session once a project was added. `taskman close` is left out on purpose: it stops
+    // sessions and removes worktrees, so the session's own permission settings decide. So is
+    // `taskman title`: what it writes shows on the user's card, so where Claude asks, the prompt
+    // shows them the text first, and they can allow it for good.
     "permissions": {
         "allow": [
             "Bash(taskman status:*)",
@@ -254,15 +259,48 @@ pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Li
             "Bash(taskman project add:*)",
             "Bash(taskman move:*)",
             "Bash(taskman wake:*)",
-            "Bash(taskman send:*)"
+            "Bash(taskman send:*)",
+            "Bash(taskman read:*)"
         ],
         "deny": guarded.deny_rules(),
     }});
+    add_newer_hooks(&mut settings["hooks"], exe, session);
     if let Some(line) = status_line(exe, line) {
         settings["statusLine"] = line;
     }
     settings.to_string()
 }
+
+/// Adds the hooks that came later to Claude Code, by the session's version. One that isn't known
+/// gets none: a version from before a hook warns of it in a dialog, or drops all of taskman's.
+///
+/// FileChanged, for the session's wake file, is how it's told of a message (`ring`). Its `matcher`
+/// has Claude Code watch the file, and so does the `watchPaths` the hook prints at SessionStart and
+/// CwdChanged (`WATCH`), the documented way: another hook's `watchPaths` replaces taskman's, and
+/// the matcher holds. Interrupt says that the user stopped a turn.
+fn add_newer_hooks(hooks: &mut Value, exe: &Path, session: &Session) {
+    let told = session.words();
+    let command = |word: &str| format!("{} hook {word}{told}", shell_quote(exe));
+    let can_be_told = session.cli.cant_be_told(session.version, session.status).is_none();
+    if let Some(matcher) = crate::ring::matcher(session.status).filter(|_| can_be_told) {
+        let hook = |command: String| json!({ "type": "command", "command": command, "timeout": CLAUDE_HOOK_TIMEOUT });
+        let mut wake = hook(command("wake"));
+        wake["asyncRewake"] = json!(true);
+        hooks["FileChanged"] = json!([{ "matcher": matcher, "hooks": [wake] }]);
+        hooks["CwdChanged"] = json!([{ "hooks": [hook(command("watch") + " " + WATCH)] }]);
+        hooks["SessionStart"][0]["hooks"][0]["command"] = json!(command("idle") + " " + WATCH);
+    }
+    if Cli::hooks_interrupts(session.version) {
+        hooks["Interrupt"] = json!([{ "hooks": [{
+            "type": "command",
+            "command": command("done"),
+            "timeout": CLAUDE_HOOK_TIMEOUT
+        }]}]);
+    }
+}
+
+/// Has a hook tell Claude Code to watch the session's wake file (`add_newer_hooks`).
+const WATCH: &str = "--watch";
 
 /// Each hook event taskman hears of, with the state its hook writes, running `command(state)`.
 fn hooks(command: impl Fn(&str) -> String) -> Value {
@@ -465,6 +503,28 @@ impl Told {
     }
 }
 
+/// `taskman hook wake <args>`, which Claude Code runs as the session's wake file changes: prints
+/// the line that tells the session of its message, as an error, and exits 2, which is what has
+/// Claude Code bring it to the session (`asyncRewake`). Nothing new to tell exits 0.
+pub fn wake(args: &[String]) -> i32 {
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    let told = Told::read(args, std::env::var_os);
+    let Some(id) = told.and_then(|t| crate::ring::answer(&t.status)) else { return 0 };
+    eprintln!("{}", crate::message::wake_up(Cli::Claude, id));
+    2
+}
+
+/// What a hook prints for Claude Code to watch the wake file of the session at `status`: for the
+/// two events that can say so.
+fn watch(event: &str, status: &Path) -> Option<Value> {
+    matches!(event, "SessionStart" | "CwdChanged").then(|| {
+        json!({ "hookSpecificOutput": {
+            "hookEventName": event,
+            "watchPaths": [crate::ring::file(status)],
+        }})
+    })
+}
+
 /// `taskman hook <state> <args>`, with the CLI's hook input on stdin; for a sandboxed session's
 /// (`taskman sandbox-hook`), run in its jail, `sandboxed` is its outbox (`outbox`), the one folder
 /// of taskman's it can write: it keeps its own record there (`OUTBOX_RECORD`) and leaves the TUI
@@ -487,6 +547,15 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
     let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
 
     let path = told.status.as_path();
+    if args.iter().any(|a| a == WATCH)
+        && let Some(said) = watch(v["hook_event_name"].as_str().unwrap_or(""), path)
+    {
+        crate::cli::out!("{said}");
+    }
+    // CwdChanged's, which says nothing of the session's state.
+    if state_arg == "watch" {
+        return;
+    }
     if v["hook_event_name"] == "PostToolUse" && sandboxed.is_none() {
         // Tell the TUI to refresh a panel right away when Claude may have changed what it shows.
         let tool = v["tool_name"].as_str().unwrap_or("");
@@ -1053,7 +1122,8 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
         "SessionStart" if v["source"] == "compact" && prev.state != HookState::Unknown => {
             kept(prev)
         }
-        // Codex holds what's queued for the conversation until its user's next prompt.
+        // A message waits then for the user's next prompt: Codex holds its queue, and taskman
+        // tells a Claude session of none (`App::message_step`).
         "Interrupt" => entry(state_arg, Some(Reason::Stopped), ""),
         _ => entry(state_arg, None, ""),
     })
@@ -1138,6 +1208,7 @@ mod tests {
             name: "ENG-52",
             launch: "41-7",
             cli,
+            version: None,
         }
     }
 
@@ -2111,7 +2182,8 @@ mod tests {
                 "Bash(taskman project add:*)",
                 "Bash(taskman move:*)",
                 "Bash(taskman wake:*)",
-                "Bash(taskman send:*)"
+                "Bash(taskman send:*)",
+                "Bash(taskman read:*)"
             ])
         );
         assert_eq!(
@@ -2122,6 +2194,49 @@ mod tests {
             v["hooks"]["PermissionRequest"][0]["hooks"][0]["command"],
             format!("'/usr/local/bin/taskman' hook needs{TOLD} --cli 'Claude'")
         );
+    }
+
+    /// The wake file's hook runs for that file alone, and has its exit wake the session.
+    #[test]
+    fn a_new_enough_claude_code_is_told_of_messages() {
+        let settings = |version| {
+            let session = Session { version, ..eng_52(Cli::Claude) };
+            let (exe, line) = (Path::new("/opt/taskman"), Line::with(Own::Leave));
+            let json = settings_json(exe, &Guarded::default(), &session, &line);
+            serde_json::from_str::<Value>(&json).unwrap()["hooks"].clone()
+        };
+        let (old, new) = (settings(None), settings(Some("2.1.355")));
+        let changed = &new["FileChanged"][0];
+        let wake = "/state/taskman/status/acme-1f/ENG-52.wake";
+        assert_eq!(changed["matcher"], format!("{wake}|ENG-52.wake"));
+        let hook = &changed["hooks"][0];
+        assert_eq!(hook["asyncRewake"], true);
+        assert!(hook["command"].as_str().unwrap().starts_with("'/opt/taskman' hook wake --status"));
+        for (event, word) in [("SessionStart", "idle"), ("CwdChanged", "watch")] {
+            let command = new[event][0]["hooks"][0]["command"].as_str().unwrap();
+            assert!(command.contains(&format!(" hook {word} --status ")), "{command}");
+            assert!(command.ends_with(" --watch"), "{command}");
+            let said = watch(event, Path::new("/state/taskman/status/acme-1f/ENG-52.json"));
+            let said = &said.unwrap()["hookSpecificOutput"];
+            assert_eq!(said["hookEventName"], event);
+            assert_eq!(said["watchPaths"], json!([wake]));
+        }
+        assert_eq!(watch("Stop", Path::new("/state/ENG-52.json")), None);
+        // The rest are as they were.
+        for (event, was) in old.as_object().unwrap() {
+            assert!(event == "SessionStart" || new[event] == *was, "{event}");
+        }
+        assert_eq!(old.as_object().unwrap().len() + 3, new.as_object().unwrap().len());
+        assert!(!old.to_string().contains("--watch"));
+    }
+
+    /// What wakes a session comes as a prompt of its own, and is no message in its log.
+    #[test]
+    fn a_wake_up_is_not_logged_as_a_message() {
+        let prompt = "<task-notification>\n<summary>Stop hook feedback\n</task-notification>\n\
+                      <system-reminder>\nStop hook blocking error from command \"FileChanged\": \
+                      taskman: message 7 from another agent is waiting";
+        assert_eq!(events_log::received(prompt, false, 1), None);
     }
 
     #[test]
@@ -2150,7 +2265,7 @@ mod tests {
                 "Read(//srv/cfg/tokens/**)",
             ])
         );
-        assert_eq!(v["permissions"]["allow"].as_array().unwrap().len(), 7);
+        assert_eq!(v["permissions"]["allow"].as_array().unwrap().len(), 8);
     }
 
     #[test]

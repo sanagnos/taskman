@@ -126,6 +126,8 @@ pub struct TicketView {
     pub(super) launch: Option<String>,
     /// How the session the pane runs began (`messages`).
     pub(super) opening: super::messages::Opening,
+    /// Why the session its pane runs can't be told of a message, if it can't (`Cli::cant_be_told`).
+    pub(super) deaf: Option<String>,
     /// A sandboxed session's Stop counter as the poll last read it from its outbox (`outbox`):
     /// any change is a turn's end.
     pub(super) outbox_stop: Option<u64>,
@@ -248,6 +250,7 @@ impl TicketView {
             hold: None,
             launch: None,
             opening: Default::default(),
+            deaf: None,
             outbox_stop: None,
             lock_error: None,
             gone: None,
@@ -535,9 +538,15 @@ impl TicketView {
         // last record that says so, so the time runs only once no hook comes.
         self.watch.background = rec.background.filter(|tasks| *tasks > 0).map(|_| Instant::now());
         self.status.permission = rec.permission();
-        // The CLI ending changes nothing about that turn.
+        // The CLI ending changes nothing about that turn. Nor, in Claude Code, does its start or
+        // its reminder that it waits for input (a "done" with words, which a turn's end has none
+        // of).
+        let no_turn = state == AgentState::Exited
+            || self.t.cli.told_by_hook()
+                && (state == AgentState::Idle
+                    || state == AgentState::Done && !rec.message.is_empty());
         self.status.stopped = rec.reason == Some(crate::status_file::Reason::Stopped)
-            || self.status.stopped && state == AgentState::Exited;
+            || self.status.stopped && no_turn;
         self.status.tool = rec.tool;
         self.status.input = rec.input;
         self.status.message = rec.message;

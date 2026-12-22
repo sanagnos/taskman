@@ -168,6 +168,8 @@ pub(super) enum Msg {
     /// The token of a project's own GitHub account, for one start of a session: the read's id
     /// (`App::gh_token_wait`), and the token or why it couldn't be read.
     GhToken(u64, Result<crate::gh_auth::Token, String>),
+    /// What Claude Code said its version is (`App::version_wait`); None when it didn't in time.
+    CliVersion(Option<String>),
     /// A project's open issues, for the Add form: the request that listed them, and the list.
     OpenIssues(super::add_form::Listing, Result<Vec<crate::tracker::Listed>, String>),
     /// The folder a `taskman project add` request names was looked at: the look's number
@@ -581,6 +583,7 @@ impl App {
                 Msg::Folders(dir, got, over) => self.folders_read(&dir, got, over),
                 Msg::GhAccounts(host, got) => self.gh_accounts_listed(&host, got),
                 Msg::GhToken(id, got) => self.gh_token_read(id, got),
+                Msg::CliVersion(version) => self.cli_version_read(version),
                 Msg::CloseChecked(id, ticket, check) => self.close_checked(id, &ticket, check),
                 Msg::Checked(id, check) => {
                     let form = match &mut self.mode {

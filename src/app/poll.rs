@@ -91,7 +91,8 @@ pub struct Status {
     /// `reason`), rather than on questions or a plan, which only a hook clears.
     pub permission: bool,
     /// Whether the user stopped its conversation's last turn, as its hook said
-    /// (`Reason::Stopped`). Codex keeps that with the conversation, asleep and resumed too.
+    /// (`Reason::Stopped`), or the screen in a Claude Code without that hook. Codex keeps that with
+    /// the conversation, asleep and resumed too, and so does taskman for a Claude one.
     pub stopped: bool,
     /// When the session began waiting on the user, in seconds since the epoch, from the hook's
     /// record; none when it waits without one having said so (`queue`).
@@ -193,6 +194,23 @@ impl Status {
     /// A hook of this start has reported: its CLI is up (SessionStart comes first).
     pub(super) fn reported(&self) -> bool {
         self.last_event.is_some()
+    }
+
+    /// Whether it waits on its CLI's question about trusting its folder.
+    pub(super) fn asks_trust(&self) -> bool {
+        self.trusting
+    }
+
+    /// Whether Esc or ctrl+c was pressed in its turn a moment ago, and nothing has said yet whether
+    /// that stopped it.
+    pub(super) fn may_be_stopped(&self) -> bool {
+        self.esc_at.is_some_and(|at| at.elapsed() < ESC_WINDOW)
+    }
+
+    /// Whether a key that can stop a turn, or decline a prompt and so stop it, is being watched for
+    /// what it did.
+    fn watches_a_key(&self) -> bool {
+        self.esc_at.is_some() || self.answered_at.is_some()
     }
 
     /// A hook wrote the status file: whatever a key or the screen suggested is settled by it.
@@ -461,9 +479,10 @@ pub(super) fn remove_log_at(status: &Path) {
     let _ = std::fs::remove_file(events_log::pending_path(status));
 }
 
-/// Removes a status file and the refresh signal files and the asleep marker beside it.
+/// Removes a status file and what's beside it for one start of the session: the refresh signal
+/// files, the asleep marker, and the wake file with its answer (`ring`).
 pub(super) fn remove_status_at(path: &Path) {
-    let beside = ["jira", "gh", "asleep"].map(|ext| path.with_extension(ext));
+    let beside = ["jira", "gh", "asleep", "wake", "woken"].map(|ext| path.with_extension(ext));
     for p in std::iter::once(path.to_path_buf()).chain(beside) {
         let _ = std::fs::remove_file(p);
     }
@@ -648,7 +667,9 @@ impl App {
                 }
                 self.dirty.store(true, Ordering::Relaxed);
             }
-            // Interrupts and answered prompts fire no hook: infer them from the screen.
+            // Answered prompts fire no hook, nor do interrupts in a Claude Code before 2.1.335 or
+            // of an unknown version: infer them from the screen.
+            let by_key = tv.status.watches_a_key() && cli.told_by_hook();
             if tv.status.state == AgentState::Working
                 && let Some(s) = &tv.session
                 && let Some(state) =
@@ -657,6 +678,7 @@ impl App {
                 if state == AgentState::Needs {
                     waiting.push(i);
                 }
+                tv.status.stopped |= by_key && state == AgentState::Done;
                 // Stopped with no hook (gone quiet, interrupted): a turn's end too, whose work
                 // a sandboxed session's hooks can't bring in from its jail.
                 if state == AgentState::Done && tv.t.clone_id.is_some() {

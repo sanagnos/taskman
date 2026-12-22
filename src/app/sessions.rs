@@ -252,7 +252,9 @@ impl App {
         // environment: gh's answer wakes the loop, and the start queue tries again (`start`). A
         // sandboxed session's gets none.
         let sandboxed = self.sandboxed(&self.tickets[i].t);
-        if !sandboxed && self.gh_token_wait(i) {
+        // Nor before its CLI has said its version, which says what hooks it's given. Asked for
+        // together.
+        if !sandboxed && (self.gh_token_wait(i) | self.version_wait(self.tickets[i].t.cli)) {
             self.tickets[i].start = true;
             return;
         }
@@ -421,10 +423,12 @@ impl App {
             return;
         }
         let opening = self.opening(&self.tickets[i].t, resumed.is_some());
+        let cli = self.tickets[i].t.cli;
         // What the status file says is an earlier start's: at taskman's next start it would pass
         // for the session's latest conversation (`take_leftover_status`).
         let status = store::status_file(&self.tickets[i].t.repo, &self.tickets[i].t.key);
         remove_status_at(&status);
+        let deaf = cli.cant_be_told(self.cli_version.of(cli), &status);
         // So is a turn it left unfinished: this start's first turn begins afresh. Its log stays.
         let _ = std::fs::remove_file(crate::events_log::pending_path(&status));
         let wake = self.wake.clone();
@@ -442,6 +446,7 @@ impl App {
                 tv.name = Some(name);
                 tv.launch = Some(launch);
                 tv.opening = opening;
+                tv.deaf = deaf;
                 tv.watch = watch;
                 tv.status.started(opening == super::messages::Opening::Resumed);
                 if let Some(transcript) = resumed {
