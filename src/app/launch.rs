@@ -855,11 +855,18 @@ impl App {
         // Moved to its worktree since, it may run another.
         match &self.tickets[i].cli_version {
             Some(v) if v.cwd == t.cwd => return v.pending(),
-            // Unit tests never run a CLI.
-            _ if cfg!(test) => return false,
             _ => {}
         }
+        // Never in a sandboxed ticket's clone, where what's found by folder is its session's own
+        // program: `start_session` refuses that start, further on.
+        if !matches!(crate::clone::owner_of(&t.cwd, &self.guards()), Ok(None)) {
+            return false;
+        }
         self.version_asks += 1;
+        // Unit tests never run a CLI.
+        if cfg!(test) {
+            return false;
+        }
         let (id, cli, cwd, path) = (self.version_asks, t.cli, t.cwd.clone(), self.session_path());
         self.tickets[i].cli_version = Some(CliVersion { id, cwd: cwd.clone(), got: None });
         let work = move || super::sync::Msg::CliVersion(id, cli.version_in(&cwd, path.as_deref()));
@@ -1979,6 +1986,7 @@ pub(in crate::app) mod tests {
         let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
         let cwd = app.tickets[i].t.cwd.clone();
         let ask = |id| Some(CliVersion { id, cwd: cwd.clone(), got: None });
+        assert_eq!((app.version_wait(i), app.version_asks), (false, 1), "asked, but in a test");
         app.tickets[i].cli_version = ask(7);
         app.cli_version_read(6, Some("2.1.355".into()));
         assert!(app.version_wait(i), "another question's answer");

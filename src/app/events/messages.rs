@@ -1043,6 +1043,32 @@ fn a_claude_session_told_and_never_woken_reaches_the_user() {
     assert_eq!(waiting("ENG-61").len(), 1);
 }
 
+/// The user has heard that a message waits for their prompt, as they stopped the turn. Once they
+/// have prompted and it still can't be told, they hear that too, and why.
+#[test]
+fn a_message_that_cant_be_told_after_a_stop_is_said_again() {
+    let (mut app, rung) = claude_app();
+    let i = index(&app, "ENG-61");
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    event(&mut app, "ENG-61", "working", "UserPromptSubmit", "fix it");
+    event(&mut app, "ENG-61", "done", "Interrupt", "");
+    // From the user's own shell, so no session hears back, which would be a toast too.
+    message::store(REPO.as_ref(), "ENG-61", None, None, "hello", util::now(), 0).unwrap();
+    app.load_messages();
+    pass(&mut app);
+    let stopped = Instant::now() + Duration::from_secs(20 * 60);
+    app.untell(stopped);
+    assert!(toast(&app).unwrap().contains("you stopped its turn"), "{:?}", toast(&app));
+    app.tickets[i].t.sandboxed = true;
+    event(&mut app, "ENG-61", "working", "UserPromptSubmit", "go on");
+    app.toast = None;
+    app.untell(stopped + Duration::from_secs(60));
+    assert_eq!(toast(&app), None, "said before it had a while to be told");
+    app.untell(stopped + Duration::from_secs(6 * 60));
+    assert!(toast(&app).unwrap().contains("it runs sandboxed"), "{:?}", toast(&app));
+    assert_eq!(told(&rung), 0);
+}
+
 /// Switched to the sandbox with a message unread, it's neither started nor told, and the user
 /// hears why.
 #[test]

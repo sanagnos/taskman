@@ -565,3 +565,23 @@ fn a_session_gets_the_hooks_of_the_cli_its_own_folder_runs() {
     assert!(newer(&args(&tui, 1)), "still given the old version's");
     tui.quit();
 }
+
+/// While the CLI is asked its version the pane says the session is starting, not that it ended.
+#[test]
+fn the_pane_says_its_starting_while_the_version_is_awaited() {
+    let dir = scratch_dir("launch-slow-version");
+    fixture(&dir);
+    let cli = std::fs::read_to_string(recording_cli(&dir)).unwrap();
+    // It answers once the test has seen the pane, or is given up on.
+    let slow = "--version ] && { while [ ! -e 'DIR/go' ]; do sleep 0.1; done; echo";
+    let slow = cli.replace("--version ] && { echo", &slow.replace("DIR", &dir.to_string_lossy()));
+    assert_ne!(cli, slow);
+    let claude = script(&dir, "claude", &slow);
+    let mut cmd = stubbed(&dir);
+    cmd.env("TASKMAN_CLAUDE", claude).env("CLAUDE_CONFIG_DIR", dir.join("claude-config"));
+    let mut tui = Tui::start("launch-slow-version", &dir, cmd, Duration::from_secs(90));
+    tui.wait_text("Starting the Claude session for ENG-1");
+    std::fs::write(dir.join("go"), "").unwrap();
+    tui.wait_text("stub ready");
+    tui.quit();
+}

@@ -363,7 +363,7 @@ impl TicketView {
     }
 
     /// Whether its start waits for an answer: gh's, or its CLI's of its version.
-    pub(super) fn start_pending(&self) -> bool {
+    pub(crate) fn start_pending(&self) -> bool {
         self.gh_pending() || self.cli_version.as_ref().is_some_and(|v| v.pending())
     }
 

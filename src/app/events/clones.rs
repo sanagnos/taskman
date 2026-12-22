@@ -334,6 +334,7 @@ fn an_ordinary_session_never_starts_in_a_clone() {
         assert!(tv.session.is_none() && tv.hold.is_none(), "started in a clone");
         let Some(End::StartFailed(why)) = &tv.end else { panic!("{:?}", tv.end) };
         assert!(why.contains("is ENG-52's sandboxed clone"), "{why}");
+        assert_eq!(app.version_asks, 0, "ran the CLI there for its version");
     }
 }
 

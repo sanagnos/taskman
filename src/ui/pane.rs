@@ -506,6 +506,22 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                 area,
             );
         }
+        (None, None) if tv.start_pending() => {
+            let (cli, name) = (tv.t.cli.label(), tv.t.display());
+            let text = vec![
+                Line::from(""),
+                Line::from(format!("{} Starting the {cli} session for {name}…", spinner()).bold()),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("It starts once {} has said its version.", tv.t.cli.product()),
+                    dim(),
+                )),
+            ];
+            f.render_widget(
+                Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+                area,
+            );
+        }
         _ if tv.background.is_some() => {
             let Some(b) = &tv.background else { return };
             let mut text = vec![

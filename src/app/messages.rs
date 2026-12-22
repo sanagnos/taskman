@@ -113,7 +113,7 @@ struct Post {
     /// It was read. Kept only for its note (`App::notes`), and only in memory: a taskman that
     /// quits sends none, as every session ended with it.
     read: bool,
-    /// When this taskman took it in.
+    /// When this taskman took it in, or last saw its session stopped by the user since.
     since: Instant,
     /// What the user was last told of why it isn't read.
     warned: Option<Stuck>,
@@ -672,6 +672,8 @@ impl App {
             // Its CLI holds what's queued until the user's next prompt, asleep and resumed too:
             // one it was told of stays told, and one it wasn't is told then.
             if tv.status.stopped {
+                // One that can't be told after that is news of its own, a while after.
+                p.since = now;
                 if let Some(told) = &mut p.told {
                     told.at = now;
                     if running {
@@ -688,7 +690,8 @@ impl App {
             let Some(told) = &mut p.told else {
                 let waited = now.saturating_duration_since(p.since) >= TELL_AGAIN[0];
                 // The user has heard of a queue that fails.
-                if waited && p.warned.is_none() && p.failed == 0 {
+                let news = matches!(p.warned, None | Some(Stuck::Stopped));
+                if waited && news && p.failed == 0 {
                     let why = if again.is_some() { Stuck::Untold } else { Stuck::GivenUp };
                     p.warned = Some(why);
                     stuck.push((p.m.id, untrusted::line(tv.t.display()), why));
