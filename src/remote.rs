@@ -85,7 +85,8 @@ stand and what to run next.
                   here: status, events, add, close or wake, such as
                   `taskman remote run -- status --json`. To hear of changes, keep one
                   `run -- events --follow` open rather than ask again and again (a minute apart at
-                  least). It never starts the box or moves its deadline
+                  least). An agent, whose tools would end that, runs `run -- events` when it needs
+                  to know. It never starts the box or moves its deadline
   update          install the latest taskman on your running box, then restart it there if it runs
                   an older one, asking first when that would cut work off. --restart
                   restarts it without asking, and --breaking installs a release with breaking

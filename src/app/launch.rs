@@ -370,17 +370,19 @@ fn messages_line(cli: Cli) -> String {
 }
 
 /// How an agent hears of the changes in the project's tickets (`taskman events`): as they come,
-/// where the CLI can follow a command's output (`Cli::follows_output`), else by asking. Agents
-/// have no events of their own, so agents following them don't wake each other.
+/// where a background command's exit wakes the session (`Cli::wakes_on_exit`), else by asking.
+/// Agents have no events of their own, so agents following them don't wake each other.
 fn events_line(cli: Cli) -> String {
     let what = "when a ticket's PR opens, closes or merges, its checks pass or fail, it's approved, changes are \
                 requested or comments arrive, and when a ticket's session needs the user, finishes its turn or ends";
-    if cli.follows_output() {
+    if cli.wakes_on_exit() {
         format!(
-            "To hear of changes as they happen, start `taskman events --follow` with the Monitor tool, once per session: \
-             it prints a line {what}, until the session ends. Don't start a second one, which would bring each line twice. \
-             It starts at the newest change, so starting it again doesn't repeat what came before: `taskman events` \
-             prints the latest ones."
+            "To hear of changes as they happen, run `taskman events --wait` as a background command (the Bash tool's \
+             `run_in_background`, with no timeout): it waits for the next changes, prints a line {what}, and exits, \
+             which starts a turn of yours. Read its output, act on it if there's something to do, then start it again. \
+             Start it again whenever it isn't running, such as when this session was stopped and started again: it goes \
+             on from what it last printed, so nothing is missed or told twice. One at a time is enough, and don't poll \
+             it. `taskman events` prints the latest changes again."
         )
     } else {
         format!("`taskman events` prints the latest changes: a line {what}.")
@@ -1872,21 +1874,20 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
-    fn an_agents_brief_says_to_follow_the_events_once() {
+    fn an_agents_brief_says_to_wait_for_the_events() {
         let mut app = acme_app();
-        let follow = "start `taskman events --follow` with the Monitor tool, once per session";
+        let wait = "run `taskman events --wait` as a background command";
         let b = brief(&launch_of(&app, "acme-lead"));
-        assert!(b.contains(follow) && b.contains("doesn't repeat what came before"), "{b}");
+        assert!(b.contains(wait) && b.contains("whenever it isn't running"), "{b}");
+        assert!(!b.contains("Monitor") && !b.contains("--follow"), "{b}");
         assert!(b.contains("its checks pass or fail"), "{b}");
         // Without a tracker there are no tickets, and agents have no events.
         assert!(!brief(&launch_of(&app, "notes-writer")).contains("taskman events"));
-        // Codex has no Monitor: it asks.
+        // Codex isn't woken by a command's exit: it asks.
         let i = app.tickets.iter().position(|tv| tv.t.key == "acme-lead").unwrap();
         app.tickets[i].t.cli = Cli::Codex;
         let b = brief(&launch_of(&app, "acme-lead"));
-        assert!(
-            !b.contains("--follow") && b.contains("`taskman events` prints the latest changes")
-        );
+        assert!(!b.contains("--wait") && b.contains("`taskman events` prints the latest changes"));
         // A ticket's own brief doesn't: its session isn't told of its own changes.
         assert!(!brief(&launch_of(&app, "ENG-52")).contains("taskman events"));
     }

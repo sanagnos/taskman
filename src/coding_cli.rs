@@ -2,10 +2,12 @@
 //! `tracker.rs` has them for trackers: how it starts, where it keeps its transcripts, which keys
 //! answer its prompts, and what its sessions can do.
 
+use crate::events;
 use crate::hook;
 use crate::limits;
 use crate::statusline;
 use crate::store::{self, Cli};
+use crate::util;
 use crossterm::event::KeyCode;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -181,9 +183,9 @@ impl Cli {
         }
     }
 
-    /// Whether it has a tool that runs a command in the background and brings each line it prints
-    /// to the session as it comes (Claude Code's Monitor), for `taskman events --follow`.
-    pub fn follows_output(self) -> bool {
+    /// Whether a command it runs in the background has no time limit and starts a turn in the
+    /// session when it exits, also an idle one, for `taskman events --wait`.
+    pub fn wakes_on_exit(self) -> bool {
         match self {
             Cli::Claude => true,
             Cli::Codex => false,
@@ -374,13 +376,40 @@ impl Cli {
     /// `input` of its Stop hook: subagents, shell commands and the like, started in the turn and
     /// not finished. Claude Code lists them there (`background_tasks`, as its hooks reference
     /// has it; seen in 2.1.336), one entry each until it ends, and each one's end starts a turn
-    /// whose own end lists what's left. Every entry counts, whatever it says of itself: what an
-    /// entry's fields may hold isn't documented. None for a CLI that doesn't say: Codex.
+    /// whose own end lists what's left. Every entry counts, as what its fields may hold isn't
+    /// documented, but one whose `command` (seen in 2.1.355) is a wait for events and nothing
+    /// else (`events::is_wait`), which is no work. None for a CLI that doesn't say: Codex.
     pub fn background_tasks(self, input: &serde_json::Value) -> Option<u32> {
         match self {
             Cli::Claude => {
                 let tasks = input.get("background_tasks")?.as_array()?;
-                Some(u32::try_from(tasks.len()).unwrap_or(u32::MAX))
+                let waits = |t: &&serde_json::Value| {
+                    t.get("command").and_then(|c| c.as_str()).is_some_and(events::is_wait)
+                };
+                let work = tasks.iter().filter(|t| !waits(t)).count();
+                Some(u32::try_from(work).unwrap_or(u32::MAX))
+            }
+            Cli::Codex => None,
+        }
+    }
+
+    /// Whether process `pid`, a shell it started, runs a wait for events and nothing else.
+    pub fn runs_only_a_wait(self, pid: u32) -> bool {
+        let Ok(pid) = i32::try_from(pid) else { return false };
+        let crate::process::Read::Got(words) = crate::process::args(pid) else { return false };
+        let command = words.last().map(|w| String::from_utf8_lossy(w));
+        command.and_then(|c| self.shell_command(&c)).is_some_and(|c| events::is_wait(&c))
+    }
+
+    /// The command in `script`, what it gives `bash -c` to run one: Claude Code puts lines of its
+    /// own around it, `... && eval 'COMMAND' < /dev/null && pwd -P >| FILE` (seen in 2.1.355). The
+    /// first ` eval ` is its own: a later one is in the command, which can say anything. None
+    /// when it isn't of that shape, and for Codex, which `events::is_wait` isn't asked about.
+    fn shell_command(self, script: &str) -> Option<String> {
+        match self {
+            Cli::Claude => {
+                let (_, word) = script.split_once(" eval ")?;
+                Some(util::shell_word(word)?.0)
             }
             Cli::Codex => None,
         }
@@ -874,6 +903,47 @@ mod tests {
             ]
         );
         assert!(!Cli::Codex.args("ENG-52", "Brief", None, &[]).contains(&"resume".to_string()));
+    }
+
+    #[test]
+    fn a_wait_for_events_isnt_a_task_under_way() {
+        let tasks = |commands: &[Option<&str>]| {
+            let tasks: Vec<_> = commands
+                .iter()
+                .map(|c| serde_json::json!({ "id": "b1", "type": "shell", "command": c }))
+                .collect();
+            Cli::Claude.background_tasks(&serde_json::json!({ "background_tasks": tasks }))
+        };
+        let wait = Some("taskman events --wait");
+        assert_eq!(tasks(&[wait]), Some(0));
+        assert_eq!(tasks(&[wait, Some("npm run dev"), None]), Some(2));
+        assert_eq!(tasks(&[Some("taskman events --wait && npm run deploy")]), Some(1));
+    }
+
+    /// Claude Code's own lines around a command, shortened (2.1.355).
+    #[test]
+    fn finds_the_command_in_what_claude_gives_its_shell() {
+        let script = |c: &str| {
+            format!(
+                "source /home/tester/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true \
+                 && {{ 'eval' 'case \"$X\" in *) ;; esac' 2>/dev/null || :; }} && eval {c} < /dev/null \
+                 && pwd -P >| /tmp/claude-1-cwd"
+            )
+        };
+        let waits = |c: &str| {
+            Cli::Claude.shell_command(&script(c)).is_some_and(|c| crate::events::is_wait(&c))
+        };
+        assert!(waits("'taskman events --wait'"));
+        assert!(waits("'taskman events --wait --project '\"'\"'acme web'\"'\"''"));
+        assert!(!waits("'taskman events --wait; npm run dev'"));
+        // An `eval` of the command's own isn't Claude Code's.
+        assert!(!waits(
+            "'taskman events --wait && make deploy # eval \"taskman events --wait\" x'"
+        ));
+        assert!(!waits("'make deploy; eval \"taskman events --wait\" '"));
+        assert!(!waits("'npm run dev; eval '\"'\"'taskman events --wait'\"'\"''"));
+        assert_eq!(Cli::Claude.shell_command("npm run dev"), None);
+        assert_eq!(Cli::Codex.shell_command(&script("'taskman events --wait'")), None);
     }
 
     #[test]

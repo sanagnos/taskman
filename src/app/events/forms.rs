@@ -211,6 +211,29 @@ fn renames_an_agent() {
     assert!(saved().tickets.iter().any(|t| t.agent.as_deref() == Some("planner")));
 }
 
+/// What its waits for events have read goes with it, as its conversation does: the renamed agent is
+/// told what's new since, and one added later under the old name isn't. Closing removes it.
+#[test]
+fn an_agents_place_in_the_events_follows_its_rename_and_goes_as_it_closes() {
+    let events = store::state_dir().join("events");
+    let place = |key: &str| {
+        store::status_file_in(&events, "/src/acme".as_ref(), key).with_extension("place")
+    };
+    let mut app = acme_app();
+    std::fs::create_dir_all(place("acme-lead").parent().unwrap()).unwrap();
+    std::fs::write(place("acme-lead"), "its place").unwrap();
+    // Left by an agent that had the new name before.
+    std::fs::write(place("acme-planner"), "another's").unwrap();
+    app.select(index(&app, "acme-lead"));
+    rename(&mut app, "planner");
+    assert_eq!(selected(&app), "acme-planner");
+    assert!(!place("acme-lead").exists());
+    assert_eq!(std::fs::read_to_string(place("acme-planner")).unwrap(), "its place");
+    let t = app.tickets[index(&app, "acme-planner")].t.clone();
+    app.remove_files(&t);
+    assert!(!place("acme-planner").exists());
+}
+
 /// Its own name again, after its project was renamed, changes nothing; another agent's is refused.
 #[test]
 fn a_renamed_projects_agent_keeps_its_key_under_its_own_name() {

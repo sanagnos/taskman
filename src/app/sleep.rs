@@ -10,7 +10,7 @@
 
 use super::sync::Msg;
 use super::{AgentState, App, Id};
-use crate::proctree;
+use crate::{events, proctree};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -46,8 +46,8 @@ const BACKGROUND: Duration = Duration::from_secs(3600);
 /// set, counted from when it got there (`App::limited`): the tasks its CLI listed as its turn
 /// ended, and what runs under it. One clock for each time a CLI gets there, not one a session,
 /// and no later turn restarts it. After it a held session stops when its turn ends, whatever is
-/// under it: a dev server, a watcher or an agent's follower of events never ends by itself, and
-/// the limit is there to stop the spending.
+/// under it: a dev server or a watcher never ends by itself, and the limit is there to stop the
+/// spending. An agent's own wait for events isn't work, and gets none of it (`events::is_wait`).
 pub(super) const WIND_DOWN: Duration = Duration::from_secs(3600);
 
 /// What the Settings presets for sleeping offer, in seconds; None never.
@@ -420,11 +420,16 @@ impl App {
             return;
         }
         tv.watch.scanning = true;
+        let cli = tv.t.cli;
         let id: Id = (tv.t.repo.clone(), tv.t.key.clone());
         let failed = (id.clone(), launch.clone());
         self.reporter().spawn(
             "looking at a session's processes".into(),
-            move || Msg::Scanned(id, launch, kind, proctree::descendants(pid)),
+            move || {
+                let waiter = events::waiter(&id.0, &id.1);
+                let found = proctree::descendants(pid, waiter, |shell| cli.runs_only_a_wait(shell));
+                Msg::Scanned(id, launch, kind, found)
+            },
             move |e| Msg::Scanned(failed.0, failed.1, kind, Err(e)),
         );
     }
