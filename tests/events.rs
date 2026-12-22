@@ -34,7 +34,8 @@ fn event(key: &str, kind: &str, pr: Option<u64>) -> String {
     v.to_string()
 }
 
-/// `taskman events --follow` in `repo`, its output read a line at a time, through a pipe. Read here rather than on a thread, so dropping `out` closes the pipe.
+/// `taskman events --follow` in `repo`, its output read a line at a time, through a pipe. Read here
+/// rather than on a thread, so dropping `out` closes the pipe.
 struct Follow {
     child: Child,
     out: Option<std::process::ChildStdout>,
@@ -334,8 +335,8 @@ fn followers_wait_for_the_file_to_be_made() {
 }
 
 /// `taskman events --wait` in session `key` of `repo`, started as Claude Code starts a background
-/// command: by a shell of its own, itself started by the session's CLI (a shell here), its output in
-/// a file. The CLI ends, leaving that shell, when `Wait` is told to.
+/// command: by a shell of its own, itself started by the session's CLI (a shell here), its output
+/// in a file. The CLI ends, leaving that shell, when `Wait` is told to.
 struct Wait {
     cli: Child,
     out: PathBuf,

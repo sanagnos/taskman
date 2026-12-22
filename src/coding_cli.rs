@@ -402,12 +402,13 @@ impl Cli {
     }
 
     /// The command in `script`, what it gives `bash -c` to run one: Claude Code puts lines of its
-    /// own around it, `... && eval 'COMMAND' < /dev/null && pwd -P >| FILE` (seen in 2.1.355). None
+    /// own around it, `... && eval 'COMMAND' < /dev/null && pwd -P >| FILE` (seen in 2.1.355). The
+    /// first ` eval ` is its own: a later one is in the command, which can say anything. None
     /// when it isn't of that shape, and for Codex, which `events::is_wait` isn't asked about.
     fn shell_command(self, script: &str) -> Option<String> {
         match self {
             Cli::Claude => {
-                let (_, word) = script.rsplit_once(" eval ")?;
+                let (_, word) = script.split_once(" eval ")?;
                 Some(util::shell_word(word)?.0)
             }
             Cli::Codex => None,
@@ -935,6 +936,11 @@ mod tests {
         assert!(waits("'taskman events --wait'"));
         assert!(waits("'taskman events --wait --project '\"'\"'acme web'\"'\"''"));
         assert!(!waits("'taskman events --wait; npm run dev'"));
+        // An `eval` of the command's own isn't Claude Code's.
+        assert!(!waits(
+            "'taskman events --wait && make deploy # eval \"taskman events --wait\" x'"
+        ));
+        assert!(!waits("'make deploy; eval \"taskman events --wait\" '"));
         assert!(!waits("'npm run dev; eval '\"'\"'taskman events --wait'\"'\"''"));
         assert_eq!(Cli::Claude.shell_command("npm run dev"), None);
         assert_eq!(Cli::Codex.shell_command(&script("'taskman events --wait'")), None);

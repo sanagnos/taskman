@@ -299,9 +299,9 @@ pub fn parse_version(out: &str) -> Option<String> {
     crate::untrusted::line(word).split(' ').next().map(String::from)
 }
 
-/// The first word of `text` as a shell reads it, its quotes taken off, and what follows it. Only for
-/// words a shell takes as they're written: None for one with an operator, an expansion or an escape
-/// in it, or a quote that doesn't end.
+/// The first word of `text` as a shell reads it, its quotes taken off, and what follows it. Only
+/// for words a shell takes as they're written: None for one with an operator, an expansion or an
+/// escape in it, or a quote that doesn't end.
 pub fn shell_word(text: &str) -> Option<(String, &str)> {
     let mut word = String::new();
     let mut rest = text;

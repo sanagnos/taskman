@@ -370,8 +370,8 @@ fn messages_line(cli: Cli) -> String {
 }
 
 /// How an agent hears of the changes in the project's tickets (`taskman events`): as they come,
-/// where a background command's exit wakes the session (`Cli::wakes_on_exit`), else by asking. Agents
-/// have no events of their own, so agents following them don't wake each other.
+/// where a background command's exit wakes the session (`Cli::wakes_on_exit`), else by asking.
+/// Agents have no events of their own, so agents following them don't wake each other.
 fn events_line(cli: Cli) -> String {
     let what = "when a ticket's PR opens, closes or merges, its checks pass or fail, it's approved, changes are \
                 requested or comments arrive, and when a ticket's session needs the user, finishes its turn or ends";
