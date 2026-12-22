@@ -308,7 +308,8 @@ impl Login {
                 .find(&item_name(&self.dir)?)
                 .map_err(|e| {
                     unsaved(format!(
-                        "{e}. Unlock your {}, then run `taskman remote login` again",
+                        "{} Unlock your {}, then run `taskman remote login` again",
+                        util::sentence(&e),
                         self.keychain.label()
                     ))
                 })?
@@ -329,8 +330,8 @@ impl Login {
                 f
             }
             Err(_) => Failure::from(format!(
-                "{}. Part of it may be in {}: run `taskman remote logout` before you log in again",
-                f.message,
+                "{} Part of it may be in {}: run `taskman remote logout` before you log in again",
+                util::sentence(&f.message),
                 self.place()
             )),
         })
@@ -366,7 +367,8 @@ impl Login {
             Kept::Keychain => item_name(&self.dir).and_then(|item| {
                 self.keychain.delete(&item).map_err(|e| {
                     Failure::from(format!(
-                        "{e}; delete it by hand with: {}",
+                        "{} Delete it by hand with: {}",
+                        util::sentence(&e),
                         self.keychain.delete_command(&item)
                     ))
                 })

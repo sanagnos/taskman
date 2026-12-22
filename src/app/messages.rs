@@ -36,8 +36,8 @@ const LIMITS: [(usize, Duration); 2] =
 /// begun can take a moment to be one its CLI finds.
 const TRIES: u32 = 3;
 const RETRY: Duration = Duration::from_secs(2);
-/// How long until the next try once `TRIES` have failed, for a message its sender was told is
-/// kept.
+/// How long until the next try once `TRIES` have failed, for a message that's kept: its sender was
+/// told so, or its session was told of it before.
 const RETRY_LATER: Duration = Duration::from_secs(300);
 /// How long a session rests with a message unread before it's told once more, by how often it was
 /// told: its CLI may have dropped the wake-up, as Codex does when the turn it starts fails. They
@@ -363,6 +363,8 @@ impl App {
                 continue;
             };
             let words = |d: Duration| match d.as_secs().div_ceil(60) {
+                // Under a minute left counts as one.
+                ..=1 => "1 minute".to_string(),
                 mins @ ..120 => format!("{mins} minutes"),
                 mins => format!("{} hours", mins.div_ceil(60)),
             };

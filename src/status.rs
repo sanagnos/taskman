@@ -488,8 +488,8 @@ fn explain_gh(e: String, codex: bool) -> String {
     explain_sandbox(e, cut_off, codex)
 }
 
-/// The state of a session taskman put to sleep to save memory: it can't be messaged until it's
-/// selected in taskman.
+/// The state of a session taskman put to sleep to save memory: it runs again once it's selected in
+/// taskman, woken (`taskman wake`) or, in Codex, sent a message.
 const ASLEEP: &str = "asleep";
 
 /// A session's state, from the status file its hooks write.

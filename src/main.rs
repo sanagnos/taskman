@@ -581,14 +581,18 @@ fn taskman() -> anyhow::Result<()> {
             );
             cli::out!("                            (--yes, --purge; --help for more)");
             cli::out!(
-                "       taskman service CMD  run taskman in the background on a Linux machine with systemd,"
+                "       taskman service CMD  run taskman in the background: from boot on Linux with systemd, from"
             );
             cli::out!(
-                "                            from boot: install, uninstall or status (--help for more)"
+                "                            login on a Mac: install, uninstall or status (--help for more)"
             );
             cli::out!("       taskman attach       attach to it, starting it if it's stopped");
-            cli::out!("       taskman remote CMD   your box on a hosting service: status,");
-            cli::out!("                            login, logout (--help for more)");
+            cli::out!(
+                "       taskman remote CMD   your box on a hosting service: up, attach, run, update, stop,"
+            );
+            cli::out!(
+                "                            park, delete, status, login, logout, ssh-config (--help for more)"
+            );
             cli::out!("       taskman --version    print the version");
             cli::out!(
                 "       taskman --licenses   print the licenses of the third-party code in the binary"

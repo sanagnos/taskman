@@ -4,7 +4,7 @@
 
 use super::auth::{self, Login};
 use super::{Failure, Service, base_url, checked, exit, login, set_url, usage};
-use crate::{store, untrusted};
+use crate::{store, untrusted, util};
 use std::path::Path;
 
 /// The address offered when this PC has no login and config.json names no service.
@@ -71,8 +71,16 @@ pub fn choose(
     if let (Some(login), Some(own)) = (&login, &own)
         && let Some(f) = login.unread()
     {
-        // Not one to save an address for, nor to call logged in. Why comes first: a good login
-        // may only be out of reach, as its keychain is over ssh, and a logout would give it up.
+        // Not one to save an address for, nor to call logged in. Tokens of another service's, or
+        // that aren't tokens, are read well enough: only a logout helps.
+        if let Some(why) = f.message.strip_suffix(auth::AGAIN) {
+            return Err(Failure::new(
+                f.code,
+                format!("this PC has a login to {own}, but {why}{}", auth::AGAIN),
+            ));
+        }
+        // Why comes first: a good login may only be out of reach, as its keychain is over ssh, and
+        // a logout would give it up.
         let why = match auth::without_advice(&f.message) {
             _ if f == auth::not_logged_in() => format!("there are none in {}", login.place()),
             why => why.trim_end_matches("; otherwise run `taskman remote login`").to_string(),
@@ -80,9 +88,10 @@ pub fn choose(
         return Err(Failure::new(
             f.code,
             format!(
-                "this PC has a login to {own}, but its tokens couldn't be read: {why}. Put that \
+                "this PC has a login to {own}, but its tokens couldn't be read: {} Put that \
                  right and try again, or if the login is gone, run `taskman remote logout`, then \
-                 `taskman remote login`"
+                 `taskman remote login`",
+                util::sentence(&why)
             ),
         ));
     }
@@ -355,6 +364,36 @@ mod tests {
             std::fs::write(dir.join("login.json"), note.to_string()).unwrap();
             assert_eq!(address(chosen(&dir, None, false, &["\n"]).0), offered);
         }
+        // Tokens from another service, from one they don't name, or that aren't tokens: the note
+        // doesn't vouch for them, whichever way the address is given.
+        let kept = std::fs::read_to_string(dir.join("remote")).unwrap();
+        let mut tokens: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        tokens["service"] = OTHER.into();
+        let others = tokens.to_string();
+        tokens.as_object_mut().unwrap().remove("service");
+        for (text, says) in [
+            (others, " is to https://other.example.com: run "),
+            (tokens.to_string(), " doesn't say which service it's to: run "),
+            ("{}".to_string(), " isn't one taskman can read: run "),
+        ] {
+            std::fs::write(dir.join("remote"), text).unwrap();
+            for (url, typed) in [(None, &["\n"][..]), (Some(ONE), &[]), (Some(OTHER), &[])] {
+                let (c, asked) = chosen(&dir, url, false, typed);
+                let m = c.unwrap_err().message;
+                assert!(m.starts_with(&format!("this PC has a login to {ONE}, but ")), "{m}");
+                assert!(m.contains(says) && m.ends_with(auth::AGAIN), "{m}");
+                assert!(asked.is_empty(), "{asked:?}");
+            }
+        }
+        assert_eq!(store::load_config().unwrap().remote_url, None);
+        // A keychain that can't be read may yet be: its own full stop isn't doubled.
+        let note = std::fs::read_to_string(dir.join("login.json")).unwrap();
+        let in_keychain = serde_json::json!({ "tokens": "keychain", "service": ONE });
+        std::fs::write(dir.join("login.json"), in_keychain.to_string()).unwrap();
+        std::fs::write(crate::keychain::stub().join("fail"), "No keyring.").unwrap();
+        let m = chosen(&dir, None, false, &[]).0.unwrap_err().message;
+        assert!(m.contains(": No keyring. Put that right and try again"), "{m}");
+        std::fs::write(dir.join("login.json"), note).unwrap();
         // A save stopped before the tokens left only its note: that's no login to go on with.
         std::fs::remove_file(dir.join("remote")).unwrap();
         for (url, typed) in [(None, &["\n"][..]), (Some(ONE), &[])] {

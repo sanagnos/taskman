@@ -768,6 +768,8 @@ fn two_sessions_answering_each_other_slowly_are_stopped_too() {
     for n in 0..40 {
         assert!(say(None, "ENG-61", 120 + 2 * n).is_ok(), "the user's, {n}");
     }
+    let why = say(Some("acme-boss"), "ENG-61", 24 * 60 - 1).unwrap_err();
+    assert!(why.contains("can go in 1 minute."), "{why}");
     // A day after the first, one more can go.
     assert!(say(Some("acme-boss"), "ENG-61", 24 * 60).is_ok());
     assert!(say(Some("acme-boss"), "ENG-61", 24 * 60 + 1).is_err());

@@ -233,6 +233,10 @@ impl Server {
                             may still wait: try once more in a few seconds";
                 return (Err(format!("message {id} {busy}")), None);
             }
+            Opened::Unreadable(e) => {
+                let kept = "It still waits: try once more, and if that fails too, tell the user.";
+                return (Err(format!("message {id} couldn't be read ({e}). {kept}")), None);
+            }
             Opened::Gone => {
                 let gone = "waits for this session: it was read already, or is too old. There's \
                             nothing more to do for it.";
@@ -475,6 +479,33 @@ mod tests {
             assert!(text_of(&talk(&server, call(&id).as_bytes())[0]).1);
         }
         assert_eq!(message::state(REPO.as_ref(), &theirs), State::Waits);
+    }
+
+    /// One whose file can't be opened wasn't read, and isn't said to be.
+    #[test]
+    fn a_message_that_cant_be_opened_still_waits() {
+        let server = server();
+        for ext in ["txt", "json"] {
+            let m = message("the API is merged");
+            let folder = crate::store::status_file_in(
+                &crate::store::state_dir().join("messages"),
+                REPO.as_ref(),
+                "ENG-61",
+            );
+            let file = folder.with_extension("").join(format!("{}.{ext}", m.id));
+            // A link to itself opens for nobody, root included.
+            let aside = file.with_extension("aside");
+            std::fs::rename(&file, &aside).unwrap();
+            std::os::unix::fs::symlink(&file, &file).unwrap();
+            let said = talk(&server, call(&json!(m.id)).as_bytes());
+            let (text, failed) = text_of(&said[0]);
+            assert!(failed && text.contains("couldn't be read"), "{text}");
+            assert!(text.contains("still waits") && text.contains("tell the user"), "{text}");
+            assert!(!text.contains("read already"), "{text}");
+            std::fs::rename(&aside, &file).unwrap();
+            let said = talk(&server, call(&json!(m.id)).as_bytes());
+            assert!(text_of(&said[0]).0.contains("the API is merged"));
+        }
     }
 
     fn logged() -> Vec<(Direction, String, String)> {

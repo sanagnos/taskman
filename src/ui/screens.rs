@@ -364,7 +364,7 @@ fn agents_board() {
     assert_snapshot!(draw(&mut app, 160, 40));
 }
 
-/// The board marks a sandboxed ticket as one the agent can't message, as it does a Codex one.
+/// The board marks a sandboxed ticket as one the agent can't message.
 #[test]
 fn a_sandboxed_ticket_on_the_board() {
     let mut app = acme_app();

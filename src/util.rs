@@ -11,6 +11,13 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// `s` ended as a sentence, for more to follow it: with a full stop, unless it has a mark of its
+/// own, as another program's error may.
+pub fn sentence(s: &str) -> String {
+    let s = s.trim_end();
+    if s.ends_with(['.', '?', '!']) { s.to_string() } else { format!("{s}.") }
+}
+
 /// Runs `f`, catching a panic (a bug: in a parser, say), which the panic hook has written to
 /// panics.log; the error then says where. For threads whose message something waits for: one that
 /// ended without a word would leave it waiting for good.
@@ -353,6 +360,18 @@ fn uuid_from(mut b: [u8; 16]) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_sentence_ends_once() {
+        for (s, ended) in [
+            ("locked", "locked."),
+            ("No keyring.", "No keyring."),
+            ("no answer within 10s; is it locked?", "no answer within 10s; is it locked?"),
+            ("failed\n", "failed."),
+        ] {
+            assert_eq!(sentence(s), ended);
+        }
+    }
 
     #[test]
     fn iso_times() {
