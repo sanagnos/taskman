@@ -213,10 +213,23 @@ pub fn create(
     // git cleans up after a failure of its own, but one stopped at the time limit leaves the
     // worktree half-made. The branch stays: the next try checks it out.
     let list = github::worktrees(repo).unwrap_or_default();
-    if list.iter().any(|w| same_path(&w.path, folder) && w.unfinished()) {
-        let _ = remove_unfinished(repo, folder);
-    }
-    Err(err)
+    let left = match list.iter().find(|w| same_path(&w.path, folder)) {
+        // Not where the worktree was made any more, so what's there isn't this call's.
+        Some(w) if w.unfinished() && folder.parent().map(leads_to) != led => still_there(folder),
+        Some(w) if w.unfinished() => remove_unfinished(repo, folder).err(),
+        Some(_) => None,
+        // Unknown to git, so nothing says it's what this call made.
+        None => still_there(folder),
+    };
+    Err(left.map_or(err.clone(), |left| format!("{err}; {left}")))
+}
+
+/// What to say of `folder` when it's still there after git failed to make or remove a worktree in
+/// it and nothing says that it's taskman's to delete. None when it's gone.
+fn still_there(folder: &Path) -> Option<String> {
+    std::fs::symlink_metadata(folder).ok()?;
+    let f = untrusted::path(folder);
+    Some(format!("{f} is still there: look in it, move or delete it, then try again"))
 }
 
 /// Whether `branch` is still taskman's for its ticket, out of a clone whose `set` ref is `set`
@@ -377,18 +390,42 @@ fn leads_to(path: &Path) -> PathBuf {
 /// the user's language until its files are checked out, and that's how `Worktree::unfinished`
 /// knows one that was stopped.
 fn add(repo: &Path, args: &[&str]) -> std::io::Result<Output> {
-    changing(git::command(repo)?.args(["worktree", "add"]).args(args).env("LC_ALL", "C"))
+    let mut git = git::command(repo)?;
+    proc::run_past_quit(git.args(["worktree", "add"]).args(args).env("LC_ALL", "C"), add_limit())
+}
+
+/// [`GIT_LIMIT`], or in a test the limit its thread set.
+fn add_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = tests::ADD_LIMIT.get() {
+        return limit;
+    }
+    GIT_LIMIT
 }
 
 /// Removes a worktree whose `git worktree add` never finished, so it can be made again. Its
 /// checkout never finished, so it holds no work; git keeps it locked, so it takes two `--force`s.
+/// Never through a link at `folder`, which leads to a worktree made somewhere else.
 fn remove_unfinished(repo: &Path, folder: &Path) -> Result<(), String> {
     crate::clone::clear_of(folder)?;
+    if std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_symlink()) {
+        return Err(format!(
+            "{} is a link to a worktree git never finished making; delete the link, then try again",
+            untrusted::path(folder)
+        ));
+    }
     let f = folder.to_string_lossy();
     let removed = git::command(repo)
         .and_then(|mut git| changing(git.args(["worktree", "remove", "--force", "--force", &f])));
     if ok(&removed) {
         return Ok(());
+    }
+    // git lets go of a worktree even when it couldn't delete all of its folder, and then the
+    // command below would only say that it isn't one.
+    if let Some(list) = github::worktrees(repo)
+        && !list.iter().any(|w| same_path(&w.path, folder))
+    {
+        return still_there(folder).map_or(Ok(()), Err);
     }
     Err(format!(
         "{} is a worktree git never finished making; {}",
@@ -1194,6 +1231,7 @@ fn git_error(o: &Output) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::cell::Cell;
     use std::os::unix::process::CommandExt;
 
     #[test]
@@ -1337,12 +1375,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    thread_local! {
+        /// The time limit of a `git worktree add` this thread runs, in place of `GIT_LIMIT`.
+        pub(super) static ADD_LIMIT: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
     /// Commits a file to a new branch `eng-52-slow` whose checkout, while `<root>/slow` exists,
-    /// writes its process group to `<root>/pgid` and waits, as a big or Git LFS checkout might.
-    fn slow_branch(root: &Path, repo: &Path) {
+    /// runs `first` in the worktree, writes its process group to `<root>/pgid` and waits, as a big
+    /// or Git LFS checkout might.
+    fn slow_branch(root: &Path, repo: &Path, first: &str) {
         let r = root.display();
         let smudge = format!(
-            "if [ -e '{r}/slow' ]; then ps -o pgid= -p $$ > '{r}/pgid.new' && \
+            "if [ -e '{r}/slow' ]; then {first}; ps -o pgid= -p $$ > '{r}/pgid.new' && \
              mv '{r}/pgid.new' '{r}/pgid'; sleep 30; fi; cat"
         );
         let id = "-c user.name=t -c user.email=t@example.com";
@@ -1356,8 +1400,22 @@ mod tests {
         std::fs::write(root.join("slow"), "").unwrap();
     }
 
-    /// Waits for the slow checkout to start, then stops its whole process group, as the time
-    /// limit does.
+    /// Runs `create` on the slow branch until its checkout is stopped at the time limit, and
+    /// returns the error: with a longer limit each time a slow machine hadn't started it by then.
+    fn stopped_at_the_limit(root: &Path, repo: &Path, folder: &Path) -> String {
+        for secs in [2, 4, 8, 16] {
+            ADD_LIMIT.set(Some(Duration::from_secs(secs)));
+            let e = create(repo, folder, "eng-52-slow", None, false).unwrap_err();
+            if root.join("pgid").exists() {
+                return e;
+            }
+        }
+        panic!("the checkout never started");
+    }
+
+    /// Waits for the slow checkout to start, then stops its whole process group in the order the
+    /// time limit does: git first. macOS signals a group one process at a time, the newest first,
+    /// so the group alone could have git see its checkout end and be killed undoing the worktree.
     fn stop_slow_checkout(root: &Path) {
         let pgid = root.join("pgid");
         let start = std::time::Instant::now();
@@ -1366,8 +1424,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let pgid = std::fs::read_to_string(&pgid).unwrap();
-        let o = Command::new("kill").args(["-KILL", "--", &format!("-{}", pgid.trim())]).output();
-        assert!(o.unwrap().status.success());
+        for who in [pgid.trim().to_string(), format!("-{}", pgid.trim())] {
+            let o = Command::new("kill").args(["-KILL", "--", &who]).output().unwrap();
+            // git may have been reaped by the second, and with it the last of its group.
+            assert!(o.status.success() || who.starts_with('-'), "{o:?}");
+        }
         std::fs::remove_file(root.join("pgid")).unwrap();
     }
 
@@ -1379,7 +1440,7 @@ mod tests {
     #[test]
     fn never_leaves_or_adopts_a_half_made_worktree() {
         let (root, repo) = scratch_repo("stopped");
-        slow_branch(&root, &repo);
+        slow_branch(&root, &repo, ":");
         let folder = folder_path(BESIDE, &repo, "ENG-52");
         let listed = || {
             let list = github::worktrees(&repo).unwrap();
@@ -1392,8 +1453,8 @@ mod tests {
             std::thread::spawn(move || create(&repo, &folder, "eng-52-slow", None, false))
         };
         stop_slow_checkout(&root);
-        assert!(creating.join().unwrap().is_err());
-        assert!(!folder.exists());
+        let e = creating.join().unwrap().unwrap_err();
+        assert!(!folder.exists(), "{e}; git lists {:?}", listed());
         assert_eq!(listed(), None);
 
         // One stopped before taskman last quit, say, locked and with every file staged for
@@ -1418,6 +1479,61 @@ mod tests {
         let status = git(&folder, &["status", "--porcelain"]).unwrap();
         assert_eq!(String::from_utf8_lossy(&status.stdout), "");
         assert_eq!(listed().and_then(|w| w.locked), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A checkout stopped at the time limit leaves nothing, though its folder takes longer to
+    /// delete than git is given to end: git asked to end would be killed part-way through deleting
+    /// it, with the worktree already off its list.
+    #[test]
+    fn a_checkout_stopped_at_the_limit_leaves_no_folder() {
+        let (root, repo) = scratch_repo("limit");
+        slow_branch(&root, &repo, "mkdir -p many && (cd many && seq 20000 | xargs touch)");
+        let folder = folder_path(BESIDE, &repo, "ENG-52");
+        proc::set_stop_grace(Duration::from_millis(20));
+        let e = stopped_at_the_limit(&root, &repo, &folder);
+        assert!(!folder.exists(), "{e}; git lists {:?}", github::worktrees(&repo));
+        assert!(!e.contains("still there"), "{e}");
+        assert!(!github::worktrees(&repo).unwrap().iter().any(|w| w.path == folder));
+        std::fs::remove_file(root.join("slow")).unwrap();
+        ADD_LIMIT.set(None);
+        assert!(create(&repo, &folder, "eng-52-slow", None, false).unwrap().made);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A half-made worktree's folder that can't be deleted is named, with what to do, and stays.
+    #[test]
+    fn says_what_is_left_of_a_half_made_worktree() {
+        // SAFETY: geteuid only returns this process's effective user id.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root deletes from a read-only folder too
+        }
+        let (root, repo) = scratch_repo("stuck");
+        slow_branch(&root, &repo, "mkdir -p stuck && touch stuck/file && chmod 500 stuck");
+        let folder = folder_path(BESIDE, &repo, "ENG-52");
+        let e = stopped_at_the_limit(&root, &repo, &folder);
+        let left = folder.join("stuck");
+        assert!(left.join("file").exists());
+        assert!(e.contains(&format!("{} is still there", untrusted::path(&folder))), "{e}");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&left, mode).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A link where the worktree would go isn't followed to a half-made one elsewhere, which may
+    /// be another ticket's, still being made.
+    #[test]
+    fn removes_no_half_made_worktree_through_a_link() {
+        let (root, repo) = scratch_repo("half-made-link");
+        let real = root.join("elsewhere");
+        let r = real.to_string_lossy();
+        assert!(ok(&git(&repo, &["worktree", "add", "-q", "-b", "eng-9", &r])));
+        assert!(ok(&git(&repo, &["worktree", "lock", "--reason", "initializing", &r])));
+        let folder = folder_path(BESIDE, &repo, "ENG-52");
+        std::os::unix::fs::symlink(&real, &folder).unwrap();
+        let e = create(&repo, &folder, "eng-52", None, false).unwrap_err();
+        assert!(e.contains("is a link"), "{e}");
+        assert!(real.join(".git").exists() && folder.is_symlink());
         let _ = std::fs::remove_dir_all(root);
     }
 

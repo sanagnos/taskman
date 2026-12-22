@@ -55,7 +55,8 @@ pub fn run_with_input(cmd: &mut Command, input: Vec<u8>, timeout: Duration) -> i
 
 /// [`run`] for a git that changes worktrees (`worktree add`, `worktree remove`), which the quit
 /// waits for and [`stop_all`] leaves to finish if it hasn't: stopped part-way, git leaves a
-/// worktree half-made or half-removed.
+/// worktree half-made or half-removed. At the time limit git itself is killed before the rest of
+/// its group is asked to end ([`stop_leader_first`]).
 pub fn run_past_quit(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
     unless_interrupted(run_inner(cmd, None, timeout, false, Bounds::default()))
 }
@@ -522,6 +523,7 @@ fn run_inner(
         }
         None => None,
     };
+    let stop = if stopped_at_quit { stop } else { stop_leader_first };
     // Written from its own thread, so the wait below keeps the time: stopping the group ends a
     // write that's stuck, and closing stdin when it's done is the program's end of input.
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
@@ -710,6 +712,34 @@ fn stop(child: &mut Child, timeout: Duration, grace: Duration) -> io::Error {
         }
     }
     error
+}
+
+/// How long [`stop_leader_first`] waits for a killed group to be gone. Killed, a process only
+/// finishes the system call it's in, so this bounds a disk that hangs, or a container whose first
+/// process never reaps what's left to it.
+const KILLED_WAIT: Duration = Duration::from_secs(2);
+
+/// [`stop`] for a git that changes worktrees: git itself is killed first, then the rest of its
+/// group is asked to end and killed as ever, and nothing of the group is left when this returns
+/// (up to [`KILLED_WAIT`]). Asked to end, or seeing the git it runs for the checkout end, `git
+/// worktree add` starts to undo the worktree, its record first and then its folder. A big folder
+/// takes longer than the grace, so the kill used to leave one that git no longer listed, which
+/// nothing could tell from the user's own. Killed before it can start, git leaves the worktree
+/// listed as unfinished, for the caller to remove once nothing writes there any more.
+fn stop_leader_first(child: &mut Child, timeout: Duration, grace: Duration) -> io::Error {
+    let group = group_of(child);
+    let _ = child.kill();
+    let error = stop(child, timeout, grace);
+    let killed = Instant::now();
+    while group.is_some_and(group_exists) && killed.elapsed() < KILLED_WAIT {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    error
+}
+
+#[cfg(test)]
+pub fn set_stop_grace(grace: Duration) {
+    tests::GRACE.set(Some(grace));
 }
 
 #[cfg(test)]
@@ -1301,6 +1331,33 @@ mod tests {
         assert!(!live.groups.contains(&group), "{group} is still listed");
         assert!(!live.asked.iter().any(|&(g, _)| g == group), "{group} is still asked");
         drop(live);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A git changing a worktree is killed at its limit before it can see anything of its group
+    /// end, so it never starts undoing its work; the rest is asked to end first, and is gone once
+    /// the call returns.
+    #[test]
+    fn a_worktree_change_is_killed_before_what_it_started() {
+        let dir = crate::store::scratch::dir().join("leader-first");
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.display();
+        let script = format!(
+            "trap 'touch \"{d}/undone\"; exit' TERM
+             sh -c 'trap \"touch \\\"{d}/asked\\\"; exit\" TERM; echo $$ > \"{d}/pid\"; \
+                    while :; do sleep 0.05; done'
+             touch '{d}/undone'"
+        );
+        // Time for a slow machine to start the shells, and for the trap to run.
+        set_stop_grace(Duration::from_secs(5));
+        let err = run_past_quit(Command::new("sh").args(["-c", &script]), Duration::from_secs(3))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let pid = pids(&dir.join("pid"), 1)[0];
+        // SAFETY: kill with signal 0 only checks the process; it touches no memory of ours.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "{pid} is still there");
+        assert!(dir.join("asked").exists(), "what it started wasn't asked to end");
+        assert!(!dir.join("undone").exists(), "it saw what it started end");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
