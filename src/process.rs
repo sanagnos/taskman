@@ -34,6 +34,12 @@ pub type Words = Vec<Vec<u8>>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Started(String);
 
+impl std::fmt::Display for Started {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[cfg(test)]
 impl Started {
     /// A start time of `text`, for tests.
@@ -80,6 +86,12 @@ pub fn started(pid: i32) -> Read<Started> {
         return Read::Gone;
     }
     imp::started(pid)
+}
+
+/// The process that started `pid`, or that took it over when that one ended; None when it can't be
+/// read.
+pub fn parent(pid: i32) -> Option<i32> {
+    imp::parent(pid)
 }
 
 /// How long ago this process started, by its system's record of the start: the time it took to
@@ -130,6 +142,15 @@ pub fn stat_fields(text: &str) -> Option<(char, &str)> {
     let mut fields = rest.split_whitespace();
     let state = fields.next()?.chars().next()?;
     Some((state, fields.nth(18)?))
+}
+
+/// The parent's pid in /proc/PID/stat (`text`): field 4, after the state.
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(dead_code, reason = "Linux reads /proc; tested everywhere")
+)]
+pub fn stat_parent(text: &str) -> Option<i32> {
+    text[text.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
 }
 
 /// How long before `now`, the time since boot, a process started whose /proc/PID/stat start time
@@ -186,7 +207,9 @@ pub fn procargs2(buf: &[u8]) -> Option<(Words, Words)> {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{Read, Started, Words, age_since_boot, failed, mine, nul_words, stat_fields};
+    use super::{
+        Read, Started, Words, age_since_boot, failed, mine, nul_words, stat_fields, stat_parent,
+    };
     use std::os::unix::fs::MetadataExt;
     use std::time::Duration;
 
@@ -225,6 +248,10 @@ mod imp {
             Some((_, start)) => Read::Got(Started(start.to_string())),
             None => Read::Unknown,
         }
+    }
+
+    pub fn parent(pid: i32) -> Option<i32> {
+        stat_parent(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
     }
 
     pub fn args(pid: i32) -> Read<Words> {
@@ -281,6 +308,10 @@ mod imp {
             return Read::Foreign;
         }
         Read::Got(Started(format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec)))
+    }
+
+    pub fn parent(pid: i32) -> Option<i32> {
+        i32::try_from(bsd_info(pid)?.pbi_ppid).ok()
     }
 
     /// What `KERN_PROCARGS2` gives for `pid`: its words and environment. Only for a process of
@@ -370,6 +401,10 @@ mod imp {
         failed(pid)
     }
 
+    pub fn parent(_: i32) -> Option<i32> {
+        None
+    }
+
     pub fn args(pid: i32) -> Read<Words> {
         failed(pid)
     }
@@ -383,6 +418,17 @@ mod imp {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_process_has_the_parent_its_stat_says() {
+        assert_eq!(stat_parent("4242 (task man) 7) S 17 4242 4242 0"), Some(17));
+        for bad in ["", "4242 (a) S", "4242 (a) S x"] {
+            assert_eq!(stat_parent(bad), None, "{bad}");
+        }
+        // SAFETY: getppid takes nothing, touches no memory and can't fail.
+        let ours = unsafe { libc::getppid() };
+        assert_eq!(parent(std::process::id().cast_signed()), Some(ours));
+    }
 
     #[test]
     fn process_stat() {

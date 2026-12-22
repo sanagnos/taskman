@@ -541,9 +541,10 @@ pub(crate) fn copy(app: &mut App, text: &str) {
 }
 
 /// Waits for the next message a thread of the App sends, such as `Msg::Copied`, and applies it.
+/// For longer than any step a thread may take gives itself (30 s: `clones::STEP_LIMIT`, git's own).
 pub(crate) fn settle(app: &mut App) {
     let msg =
-        app.rx.recv_timeout(Duration::from_secs(10)).expect("no message from the App's threads");
+        app.rx.recv_timeout(Duration::from_secs(60)).expect("no message from the App's threads");
     app.tx.send(msg).unwrap();
     app.drain_messages();
 }

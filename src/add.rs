@@ -542,6 +542,27 @@ pub fn tui_running() -> bool {
                 .is_some_and(|a| !a.elsewhere() && a.pid.is_some_and(|p| !pid_alive(p))))
 }
 
+/// Which start of the TUI is running, to tell it from the next (`taskman events --wait`): its
+/// process and when that started. Empty when one runs but can't be told so (an older release's, or
+/// one that has the lock and hasn't written `alive` yet, which still names the one before); None
+/// when none runs.
+pub fn tui_run() -> Option<String> {
+    if !tui_running() {
+        return None;
+    }
+    let run = read_alive().and_then(|a| {
+        let pid = a.pid?;
+        if a.elsewhere() {
+            return Some(format!("{pid}@{}", a.host?));
+        }
+        match crate::process::started(i32::try_from(pid).ok()?) {
+            crate::process::Read::Got(at) => Some(format!("{pid}/{at}")),
+            _ => None,
+        }
+    });
+    Some(run.unwrap_or_default())
+}
+
 /// This machine's name, which `alive` notes; None when it can't be read.
 fn hostname() -> Option<String> {
     static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();

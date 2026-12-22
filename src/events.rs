@@ -1,12 +1,14 @@
-//! `taskman events [--follow]`: a line per change in the project's PRs and sessions, for the
-//! project agents, which hear of each one through Claude Code's Monitor tool rather than by asking.
+//! `taskman events [--wait | --follow]`: a line per change in the project's PRs and sessions, for
+//! the project agents, which hear of them through `--wait`, a background command whose exit starts
+//! a turn in the session, rather than by asking. `--follow` is for shells and scripts.
 //!
-//! The TUI notes the changes it sees (`pr_events`, `session_event`) in a file per project
-//! (`path`), which the command reads and, with `--follow`, tails; the command makes no network
-//! call. What it prints goes to a model, so no text from a tracker or a PR reaches it, not even
-//! labelled: an event is one of a closed set (`Event`) printed in fixed words, and a key only ever
-//! letters, digits, `-` and `_` (`Key`). A line of the file is read into those or dropped, so the
-//! output holds nothing else whatever the file holds.
+//! The TUI notes the changes it sees (`pr_events`, `session_event`) in a file per project (`path`),
+//! which the command reads and, with `--wait` or `--follow`, tails; the command makes no network
+//! call. Where a session's waits have read to is kept beside it (`Place`). What it prints goes to a
+//! model, so no text from a tracker or a PR reaches it, not even labelled: an event is one of a
+//! closed set (`Event`) printed in fixed words, and a key only ever letters, digits, `-` and `_`
+//! (`Key`). A line of the file is read into those or dropped, so the output holds nothing else
+//! whatever the file holds.
 
 use crate::cli::{self, Arg, Lexer};
 use crate::github::{CheckState, Pr, PrState, ReviewState};
@@ -15,14 +17,16 @@ use crate::{add, status, util};
 use serde_json::{Value, json};
 use std::fmt;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "Usage: taskman events [--follow] [--project NAME] [--json]
+const USAGE: &str = "Usage: taskman events [--wait | --follow] [--project NAME] [--json]
 
 Prints the latest changes in the project's PRs and sessions, one line each, as the running taskman
-saw them, and exits; with --follow, prints each new one as it comes instead, until stopped:
+saw them, and exits; with --wait, waits for the next ones and exits once it has printed them; with
+--follow, prints each new one as it comes, until stopped:
 
   ENG-52  PR #97 opened                 ENG-52  PR #97 checks passed
   ENG-52  PR #97 approved               ENG-52  PR #97 2 new comments
@@ -33,8 +37,14 @@ new comments (a count). Ticket sessions: needs you, finished its turn, ended. Ne
 text of a review or comment: `taskman status KEY` shows those. Only the project's tickets have
 events, not its agents.
 
-  --follow   wait for new changes and print each one as it comes; for Claude Code's Monitor tool.
-             It starts at the newest: a restart doesn't print what came before
+  --wait     for an agent, in a session taskman started: print what changed since the session's
+             last --wait, or wait for the next change, then exit. Run it as a background command,
+             whose exit starts a turn, and start it again after each result. taskman keeps the
+             session's place, so nothing is missed or printed twice in between; when it can't
+             tell, it says so
+  --follow   for shells and scripts: print each new change as it comes. It starts at the newest: a
+             restart doesn't print what came before. An agent's tools end it after a while (Claude
+             Code's Monitor within 30 minutes); use --wait there
   --project NAME
              the project; in a session taskman started, only the session's own
   --json     a JSON object per line
@@ -56,9 +66,16 @@ const LINE_MAX: usize = 4096;
 /// The most of a file a run without `--follow` reads, from its end.
 const READ_MAX: u64 = 4 * ROTATE_AT;
 
-/// How often `--follow` looks at the file, and at whether taskman runs.
+/// How often `--follow` and `--wait` look at the file, and at whether taskman runs.
 const POLL: Duration = Duration::from_millis(500);
 const RUNNING_EVERY: Duration = Duration::from_secs(2);
+
+/// How long `--wait` tries for the lock another wait of the session holds: one whose session has
+/// just ended lets go of it within a poll or two.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// The most of a session's place that's read: two numbers, a hash and a few words.
+const PLACE_MAX: u64 = 4096;
 
 /// Where the TUI notes the changes in the project whose main checkout is `repo`: by the same id
 /// as its status folder, from the folder rather than the project's name, which can change.
@@ -514,14 +531,7 @@ pub fn append(path: &Path, lines: &[Line]) -> io::Result<Rotation> {
     if lines.is_empty() {
         return Ok(Rotation::NotDue);
     }
-    let dir = path.parent().ok_or_else(|| io::Error::other("no folder"))?;
-    match std::fs::symlink_metadata(dir) {
-        Ok(m) if !m.is_dir() => return Err(io::Error::other("its folder isn't a folder")),
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    store::private_dir(dir)?;
+    own_folder(path)?;
     let rotation =
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() >= ROTATE_AT) {
             match std::fs::rename(path, older(path)) {
@@ -551,6 +561,18 @@ pub fn append(path: &Path, lines: &[Line]) -> io::Result<Rotation> {
     }
     file.write_all(text.as_bytes())?;
     Ok(rotation)
+}
+
+/// Makes the folder `path` goes in, the user's alone, refusing one that's a link.
+fn own_folder(path: &Path) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| io::Error::other("no folder"))?;
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if !m.is_dir() => return Err(io::Error::other("its folder isn't a folder")),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    store::private_dir(dir)
 }
 
 /// The file at `path` to read, when it's a regular file: not through a link, and without waiting
@@ -612,18 +634,76 @@ pub struct Tail {
     ino: u64,
     pos: u64,
     partial: Vec<u8>,
+    mark: Mark,
 }
 
 impl Tail {
     /// From the end of the file there now, or from the start of one made later.
     pub fn at_end(path: &Path) -> Tail {
-        let mut t = Tail { path: path.to_path_buf(), file: None, ino: 0, pos: 0, partial: vec![] };
-        if let Some(file) = open_regular(path)
-            && let Ok(m) = file.metadata()
-        {
-            (t.ino, t.pos, t.file) = (m.ino(), m.len(), Some(file));
+        let mut t = Tail::none(path);
+        t.open(path, |m| m.len());
+        t
+    }
+
+    fn none(path: &Path) -> Tail {
+        let path = path.to_path_buf();
+        Tail { path, file: None, ino: 0, pos: 0, partial: vec![], mark: Mark::default() }
+    }
+
+    /// Reads on in the file at `at` from `pos`; false when there's no such file.
+    fn open(&mut self, at: &Path, pos: impl FnOnce(&std::fs::Metadata) -> u64) -> bool {
+        let Some(file) = open_regular(at) else { return false };
+        let Ok(m) = file.metadata() else { return false };
+        (self.ino, self.pos, self.file) = (m.ino(), pos(&m), Some(file));
+        true
+    }
+
+    /// From just after the last event there now, for a session with no place yet. With no event in
+    /// the file, a rotation just before its first write say, after the last of the one before.
+    pub fn at_last_event(path: &Path) -> Tail {
+        let mut t = Tail::none(path);
+        for at in [path.to_path_buf(), older(path)] {
+            if let Some(mark) = Mark::last_in(&at) {
+                t.open(&at, |_| mark.pos);
+                t.mark = mark;
+                return t;
+            }
         }
         t
+    }
+
+    /// From `mark`, in the file it was made in: the one there now, or the one before it. When it's
+    /// in neither, from the start of what's left, and true: what came between may be missing.
+    pub fn after(path: &Path, mark: &Mark) -> (Tail, bool) {
+        let mut t = Tail::none(path);
+        t.mark = mark.clone();
+        let before = older(path);
+        if mark.pos == 0 {
+            // Before any event. A rotation since then may have been the first, or not. A file
+            // before with no event in it would be missed again by every wait, as none moves the
+            // mark on.
+            let missed = Mark::last_in(&before).is_some() && t.open(&before, |_| 0);
+            if !missed {
+                t.open(path, |_| 0);
+            }
+            return (t, missed);
+        }
+        for at in [path, &before] {
+            if mark.is_in(at) && t.open(at, |_| mark.pos) {
+                return (t, false);
+            }
+        }
+        // Not kept: with nothing left to read, the next wait would miss it again.
+        t.mark = Mark::default();
+        if !t.open(&before, |_| 0) {
+            t.open(path, |_| 0);
+        }
+        (t, true)
+    }
+
+    /// Just after the last event read.
+    pub fn mark(&self) -> &Mark {
+        &self.mark
     }
 
     /// The whole lines added since the last call.
@@ -664,13 +744,219 @@ impl Tail {
         self.partial.extend(bytes);
         while let Some(i) = self.partial.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.partial.drain(..=i).collect();
-            lines.push(String::from_utf8_lossy(&line[..i]).into_owned());
+            let text = String::from_utf8_lossy(&line[..i]).into_owned();
+            // One that isn't an event is read again after a restart, and skipped again.
+            if Line::parse(&text).is_some() {
+                self.mark = Mark::after(&line, self.pos - self.partial.len() as u64);
+            }
+            lines.push(text);
         }
         // No line is this long: what's there isn't the TUI's.
         if self.partial.len() > LINE_MAX {
             self.partial.clear();
         }
     }
+}
+
+/// A place in the events: just after the line at `start` to `pos` in its file, whose bytes hash to
+/// `line` (SHA-256). The line says which file that is, now or after a rotation: an inode can be
+/// used again, and is another in a copy of the state folder. The default is before the first event.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mark {
+    start: u64,
+    pos: u64,
+    line: String,
+}
+
+impl Mark {
+    /// After `line`, its newline included, which ends at `pos`.
+    fn after(line: &[u8], pos: u64) -> Mark {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(line).iter().map(|b| format!("{b:02x}")).collect();
+        Mark { start: pos.saturating_sub(line.len() as u64), pos, line: hash }
+    }
+
+    /// After the last event in the file at `path`.
+    fn last_in(path: &Path) -> Option<Mark> {
+        let mut file = open_regular(path)?;
+        let start = file.metadata().ok()?.len().saturating_sub(READ_MAX);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(READ_MAX).read_to_end(&mut bytes).ok()?;
+        let mut end = bytes.iter().rposition(|&b| b == b'\n')?;
+        loop {
+            let from = bytes[..end].iter().rposition(|&b| b == b'\n');
+            let begin = from.map_or(0, |i| i + 1);
+            // Read as `Tail` reads it, or the first wait would tell of one from before.
+            if Line::parse(&String::from_utf8_lossy(&bytes[begin..end])).is_some() {
+                return Some(Mark::after(&bytes[begin..=end], start + end as u64 + 1));
+            }
+            end = from?;
+        }
+    }
+
+    /// Whether the file at `path` has its line there.
+    fn is_in(&self, path: &Path) -> bool {
+        let Some(mut file) = open_regular(path) else { return false };
+        let len = self.pos.saturating_sub(self.start);
+        let mut there = Vec::new();
+        file.seek(SeekFrom::Start(self.start)).is_ok()
+            && file.take(len).read_to_end(&mut there).is_ok()
+            && Mark::after(&there, self.pos) == *self
+    }
+}
+
+// ---- a session's place --------------------------------------------------------------------------
+
+/// What a session's waits (`--wait`) have printed, kept in a file of its own (`place_file`) by its
+/// ticket's or agent's key, not its conversation: a resume and a `/clear` go on from it. Only the
+/// command writes it; taskman removes it with the ticket or agent, and moves it when an agent is
+/// renamed.
+#[derive(Clone, Debug, PartialEq)]
+struct Place {
+    mark: Mark,
+    /// No wait has printed anything yet: the first result says where it began.
+    fresh: bool,
+    /// The start of taskman that was running (`add::tui_run`); None when none was.
+    run: Option<String>,
+}
+
+impl Place {
+    /// The place in the file at `path`; None when there's none, or what's there isn't one.
+    fn read(path: &Path) -> Option<Place> {
+        let mut text = String::new();
+        open_regular(path)?.take(PLACE_MAX).read_to_string(&mut text).ok()?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        let at = |field: &str| v.get(field)?.as_u64();
+        let mark =
+            Mark { start: at("start")?, pos: at("pos")?, line: v.get("line")?.as_str()?.into() };
+        let hash = mark.line.len() == 64 && mark.line.bytes().all(|b| b.is_ascii_hexdigit());
+        if mark != Mark::default() && (!hash || mark.start >= mark.pos) {
+            return None;
+        }
+        let run = v.get("run").and_then(Value::as_str).map(str::to_string);
+        Some(Place { mark, fresh: v.get("fresh")?.as_bool()?, run })
+    }
+
+    /// Puts it in the file at `path`, whole or not at all, over whatever is there: a link is
+    /// replaced, not followed.
+    fn write(&self, path: &Path) -> io::Result<()> {
+        own_folder(path)?;
+        let v = json!({
+            "start": self.mark.start, "pos": self.mark.pos, "line": self.mark.line,
+            "fresh": self.fresh, "run": self.run,
+        });
+        // Only the wait that holds the session's lock writes here, so one name is enough. One left
+        // by a killed wait is in the way.
+        let temp = path.with_extension("place.tmp");
+        let _ = std::fs::remove_file(&temp);
+        let mut file =
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        file.write_all(v.to_string().as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    }
+}
+
+/// Where the place of session `key` in project `repo` is kept: in a folder of the project's beside
+/// its events file.
+fn place_file(repo: &Path, key: &str) -> PathBuf {
+    let events = store::state_dir().join("events");
+    store::status_file_in(&events, repo, key).with_extension("place")
+}
+
+/// The file whose lock says a wait of the session with place `place` runs, and which holds its pid.
+fn lock_file(place: &Path) -> PathBuf {
+    place.with_extension("wait")
+}
+
+/// Lets go of what session `key`'s waits have read, as its ticket or agent goes, or is added: one
+/// that had the key before is another.
+pub fn forget_place(repo: &Path, key: &str) {
+    let place = place_file(repo, key);
+    let _ = std::fs::remove_file(lock_file(&place));
+    let _ = std::fs::remove_file(place);
+}
+
+/// Gives the place of the agent with key `old` to its new key: it's the same conversation.
+pub fn rename_place(repo: &Path, old: &str, new: &str) {
+    forget_place(repo, new);
+    let _ = std::fs::rename(place_file(repo, old), place_file(repo, new));
+}
+
+/// The one wait a session has, for as long as this is held: the system lets go of the lock when the
+/// process ends, however it ends.
+struct Waiting {
+    _file: std::fs::File,
+}
+
+impl Waiting {
+    /// None when another wait of the session still has it after `patience`.
+    fn claim(path: &Path, patience: Duration) -> io::Result<Option<Waiting>> {
+        own_folder(path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("it isn't a regular file"));
+        }
+        let began = Instant::now();
+        while !flock(&file, libc::LOCK_EX)? {
+            if began.elapsed() >= patience {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        file.set_len(0)?;
+        write!(file, "{}", std::process::id())?;
+        Ok(Some(Waiting { _file: file }))
+    }
+}
+
+/// Takes the lock on `file`, without waiting; false when another has it.
+fn flock(file: &std::fs::File, how: libc::c_int) -> io::Result<bool> {
+    // SAFETY: flock on a descriptor the caller owns; it reads or writes no memory.
+    if unsafe { libc::flock(file.as_raw_fd(), how | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    match io::Error::last_os_error() {
+        e if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        e => Err(e),
+    }
+}
+
+/// The process of session `key`'s wait, while one runs: it's no work of the session's
+/// (`proctree::descendants`).
+pub fn waiter(repo: &Path, key: &str) -> Option<u32> {
+    let file = open_regular(&lock_file(&place_file(repo, key)))?;
+    // Taken only for a moment, which `claim` waits out.
+    if flock(&file, libc::LOCK_SH).ok()? {
+        return None;
+    }
+    let mut pid = String::new();
+    file.take(16).read_to_string(&mut pid).ok()?;
+    pid.parse().ok()
+}
+
+/// Whether the shell command `command` is a wait for events and nothing else, so no work under way:
+/// read as the command reads its own arguments. Anything a shell would do more with (`&&`, `;`, a
+/// pipe, a variable) makes it something else; `2>&1` at its end changes nothing.
+pub fn is_wait(command: &str) -> bool {
+    let mut rest = command.trim();
+    rest = rest.strip_suffix(" 2>&1").unwrap_or(rest).trim_end();
+    let mut words = Vec::new();
+    while !rest.is_empty() {
+        let Some((word, after)) = util::shell_word(rest) else { return false };
+        words.push(word);
+        rest = after.trim_start_matches([' ', '\t']);
+    }
+    let [taskman, events, args @ ..] = words.as_slice() else { return false };
+    taskman == "taskman" && events == "events" && parse_args(args).is_ok_and(|a| a.wait)
 }
 
 // ---- the command --------------------------------------------------------------------------------
@@ -682,6 +968,7 @@ pub fn run(args: &[String]) -> i32 {
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     follow: bool,
+    wait: bool,
     json: bool,
     project: Option<String>,
 }
@@ -692,6 +979,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     while let Some(arg) = lex.next()? {
         match arg {
             Arg::Option("--follow" | "-f") => a.follow = true,
+            Arg::Option("--wait") => a.wait = true,
             Arg::Option("--json") => a.json = true,
             Arg::Option("--project") => a.project = Some(lex.value()?.to_string()),
             Arg::Option(_) => return Err(lex.unknown()),
@@ -702,6 +990,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 ));
             }
         }
+    }
+    if a.wait && a.follow {
+        return Err(format!("--wait and --follow don't go together\n\n{USAGE}"));
     }
     Ok(a)
 }
@@ -727,10 +1018,26 @@ fn events(args: &[String]) -> Result<(), String> {
     let repo = &saved.projects[p].repo;
     let path = path(repo);
     // A session isn't told of its own changes: one following them would hear of each of its own
-    // turns ending, which Monitor would bring it as a new turn.
+    // turns ending, which would start a new turn.
     let own_key = session.filter(|_| own.is_some());
     let mut shown = Shown::new(&saved, stamp, repo, own_key);
-    let mut out = Out { json: a.json };
+    let mut out = Out::new(a.json);
+    if a.wait {
+        let Some(key) = &shown.own else {
+            return Err("--wait keeps a session's place, so it runs only in a session taskman \
+                        started. In a shell or a script, use `taskman events --follow`"
+                .into());
+        };
+        let place = place_file(repo, key);
+        let started_by = lineage();
+        return wait(
+            &Wait { path: &path, place: &place, pace: Pace::default(), clock: &Instant::now },
+            &mut |k| shown.takes(k),
+            &mut out,
+            add::tui_run,
+            || lineage() != started_by,
+        );
+    }
     if a.follow {
         let parent = parent();
         let gone = || reader_gone(libc::STDOUT_FILENO) || self::parent() != parent;
@@ -810,13 +1117,20 @@ fn keys_of(saved: &Saved, repo: &Path) -> Vec<String> {
         .collect()
 }
 
-/// What `--follow` says of taskman itself, in words of its own (or `--json`'s `"taskman"`).
+/// What the command says of taskman itself, or of a wait, in words of its own (or `--json`'s
+/// `"taskman"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Notice {
     Empty,
     NotRunning,
     Stopped,
     Started,
+    /// `--wait`: the session had no place.
+    First,
+    /// `--wait`: its place is no longer in the files.
+    Missed,
+    /// `--wait`: another one of the session's runs.
+    Waiting,
 }
 
 impl Notice {
@@ -826,6 +1140,9 @@ impl Notice {
             Notice::NotRunning => "not_running",
             Notice::Stopped => "stopped",
             Notice::Started => "started",
+            Notice::First => "first_wait",
+            Notice::Missed => "missed",
+            Notice::Waiting => "already_waiting",
         }
     }
 
@@ -837,17 +1154,46 @@ impl Notice {
             Notice::Started => {
                 "taskman started: run `taskman status` for what changed while it wasn't running"
             }
+            Notice::First => {
+                "This session's first wait: it tells of changes from when it began; `taskman \
+                 events` prints the latest from before"
+            }
+            Notice::Missed => {
+                "Some changes since this session's last wait may be missing here: run `taskman \
+                 status` for how things stand"
+            }
+            Notice::Waiting => {
+                "This session already has a `taskman events --wait` running, which will bring the \
+                 next changes: there's nothing to do, and no need to start another"
+            }
         }
     }
 }
 
-/// Where the command prints, a line at a time and flushed, as Monitor reads it as it comes.
+/// Where the command prints, a line at a time and flushed, as a follow's reader takes it as it
+/// comes.
 struct Out {
     json: bool,
+    /// The lines, kept rather than printed.
+    #[cfg(test)]
+    kept: Option<Vec<String>>,
 }
 
 impl Out {
+    fn new(json: bool) -> Out {
+        Out {
+            json,
+            #[cfg(test)]
+            kept: None,
+        }
+    }
+
     fn put(&mut self, text: &str) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(kept) = &mut self.kept {
+            kept.push(text.to_string());
+            return Ok(());
+        }
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "{text}")?;
         stdout.flush()
@@ -915,6 +1261,137 @@ fn follow(
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// How long a wait goes on once it has a change to tell, so a burst is one result and one turn:
+/// until nothing came for `quiet`, `most` after the first at the latest.
+struct Pace {
+    poll: Duration,
+    quiet: Duration,
+    most: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace { poll: POLL, quiet: Duration::from_secs(5), most: Duration::from_secs(30) }
+    }
+}
+
+struct Wait<'a> {
+    /// The project's events file, and the session's place.
+    path: &'a Path,
+    place: &'a Path,
+    pace: Pace,
+    clock: &'a dyn Fn() -> Instant,
+}
+
+/// Prints what's new in the events of the tickets `shown` takes since the session's last wait, or
+/// waits for the next, then exits. Its place is saved once that's printed, so a wait that's killed
+/// repeats rather than loses; and not when its session has gone (`gone`), as nobody read it then.
+/// A place that can't be saved is an error, before anything is waited for: the next wait would
+/// print the same at once, and each result is a turn. `run` says which start of taskman runs
+/// (`add::tui_run`): another than the place's noted nothing while it was closed, which is told at
+/// once.
+fn wait(
+    w: &Wait,
+    shown: &mut impl FnMut(&Key) -> bool,
+    out: &mut Out,
+    run: impl Fn() -> Option<String>,
+    gone: impl Fn() -> bool,
+) -> Result<(), String> {
+    let unsaved = |e: io::Error| {
+        format!(
+            "couldn't save what this session has read in {}: {e}. Don't start the wait again \
+             until that's put right: run `taskman events` when you need the latest changes. If \
+             Claude Code's sandbox is on, tell the user: it stops the wait, and adding \"taskman \
+             events *\" to `sandbox.excludedCommands` in their Claude Code settings lets it run",
+            store::tilde(w.place)
+        )
+    };
+    let Some(_waiting) = Waiting::claim(&lock_file(w.place), LOCK_WAIT).map_err(unsaved)? else {
+        let _ = out.notice(Notice::Waiting);
+        return Ok(());
+    };
+    let (mut tail, missed, mut place) = match Place::read(w.place) {
+        Some(p) => {
+            let (tail, missed) = Tail::after(w.path, &p.mark);
+            (tail, missed, p)
+        }
+        None => {
+            let tail = Tail::at_last_event(w.path);
+            let place = Place { mark: tail.mark().clone(), fresh: true, run: run() };
+            (tail, false, place)
+        }
+    };
+    // Also what a first wait counts from, should it end before it has anything to print.
+    place.write(w.place).map_err(unsaved)?;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut first: Option<Instant> = None;
+    let mut last = (w.clock)();
+    let mut checked: Option<Instant> = None;
+    let mut now = None;
+    let since = |then: Instant| (w.clock)().saturating_duration_since(then);
+    loop {
+        for text in tail.read() {
+            let Some(l) = Line::parse(&text) else { continue };
+            if shown(&l.key) {
+                last = (w.clock)();
+                first.get_or_insert(last);
+                lines.push(l);
+            }
+        }
+        if gone() {
+            return Ok(());
+        }
+        // Past what isn't for this session: left behind, it would be rotated away in time, and the
+        // place with it.
+        if lines.is_empty() && !missed && place.mark != *tail.mark() {
+            place.mark = tail.mark().clone();
+            place.write(w.place).map_err(unsaved)?;
+        }
+        if checked.is_none_or(|c| since(c) >= RUNNING_EVERY) {
+            checked = Some((w.clock)());
+            now = run();
+        }
+        let started = restarted(place.run.as_deref(), now.as_deref());
+        let told = first.is_some_and(|f| since(last) >= w.pace.quiet || since(f) >= w.pace.most);
+        if missed || started || told {
+            let notices = [(place.fresh, Notice::First), (missed, Notice::Missed)];
+            let printed = notices
+                .into_iter()
+                .filter(|(say, _)| *say)
+                .try_for_each(|(_, n)| out.notice(n))
+                .and_then(|()| lines.iter().try_for_each(|l| out.event(l)))
+                .and_then(|()| match now {
+                    _ if started => out.notice(Notice::Started),
+                    None => out.notice(Notice::NotRunning),
+                    Some(_) => Ok(()),
+                });
+            if printed.is_err() || gone() {
+                return Ok(());
+            }
+            let place = Place { mark: tail.mark().clone(), fresh: false, run: now.or(place.run) };
+            return place.write(w.place).map_err(unsaved);
+        }
+        std::thread::sleep(w.pace.poll);
+    }
+}
+
+/// Whether taskman has started since `before`, the start a place was saved under (`add::tui_run`),
+/// `now` running. A start that can't be told from another isn't taken for a new one.
+fn restarted(before: Option<&str>, now: Option<&str>) -> bool {
+    match (before, now) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(before), Some(now)) => !before.is_empty() && !now.is_empty() && before != now,
+    }
+}
+
+/// The process that started this one and the one that started that: a session's CLI runs a command
+/// through a shell, which lives on when the CLI is killed, taken over by another process.
+fn lineage() -> (libc::pid_t, Option<i32>) {
+    let parent = parent();
+    (parent, crate::process::parent(parent))
 }
 
 /// The process that started this one, or the one that took it over when that ended.
@@ -1544,14 +2021,471 @@ mod tests {
         assert!(reader_gone(write.as_raw_fd()), "its reader has gone");
     }
 
+    /// A session's waits on an events file of their own, what they print kept, with no pause for a
+    /// burst unless `pace` says so.
+    struct Waits {
+        path: PathBuf,
+        place: PathBuf,
+        pace: Pace,
+        run: std::cell::RefCell<Option<String>>,
+        /// The time by the waits' clock, which moves only when a test moves it.
+        clock: std::cell::Cell<Instant>,
+    }
+
+    impl Waits {
+        fn new() -> Waits {
+            Waits::of("acme-lead")
+        }
+
+        fn of(key: &str) -> Waits {
+            let repo = Path::new("/src/acme");
+            let ms = Duration::from_millis;
+            Waits {
+                path: path(repo),
+                place: place_file(repo, key),
+                pace: Pace { poll: ms(1), quiet: ms(0), most: ms(0) },
+                run: std::cell::RefCell::new(Some("1/1".into())),
+                clock: std::cell::Cell::new(Instant::now()),
+            }
+        }
+
+        /// What a wait prints: `polls` looks and no more, when it has nothing to print.
+        fn wait(&self, polls: usize) -> Vec<String> {
+            let left = std::cell::Cell::new(polls);
+            self.wait_until(|| {
+                left.set(left.get().saturating_sub(1));
+                left.get() == 0
+            })
+        }
+
+        fn wait_until(&self, gone: impl Fn() -> bool) -> Vec<String> {
+            let mut out = Out { json: false, kept: Some(Vec::new()) };
+            let pace = Pace { ..self.pace };
+            let clock = &|| self.clock.get();
+            let w = Wait { path: &self.path, place: &self.place, pace, clock };
+            let shown = &mut |k: &Key| k.0.starts_with("ENG-");
+            wait(&w, shown, &mut out, || self.run.borrow().clone(), gone).unwrap();
+            out.kept.unwrap()
+        }
+
+        fn add(&self, prs: std::ops::Range<u64>) {
+            for n in prs {
+                append(&self.path, &[line("ENG-1", Event::PrOpened(n))]).unwrap();
+            }
+        }
+
+        fn rotate(&self) {
+            std::fs::rename(&self.path, older(&self.path)).unwrap();
+        }
+
+        /// Past the first wait, with nothing new.
+        fn begun(self) -> Waits {
+            self.wait(2);
+            let mut place = Place::read(&self.place).unwrap();
+            place.fresh = false;
+            place.write(&self.place).unwrap();
+            self
+        }
+    }
+
+    fn opened(prs: std::ops::Range<u64>) -> Vec<String> {
+        prs.map(|n| format!("ENG-1  PR #{n} opened")).collect()
+    }
+
+    #[test]
+    fn a_wait_prints_what_came_since_the_last_and_nothing_twice() {
+        let w = Waits::new();
+        w.add(1..3);
+        assert!(w.wait(3).is_empty(), "what was there before the first wait isn't news");
+        // It ended with nothing printed: what comes now is still told, with where it began.
+        w.add(3..5);
+        let first = w.wait(9);
+        assert!(first[0].starts_with("This session's first wait"), "{first:?}");
+        assert_eq!(first[1..], opened(3..5));
+        assert!(w.wait(3).is_empty());
+        w.add(5..6);
+        assert_eq!(w.wait(9), opened(5..6));
+        // Another session of the project has a place of its own.
+        let other = Waits::of("acme-tester").begun();
+        w.add(6..8);
+        assert_eq!(other.wait(9), opened(6..8));
+        assert_eq!(w.wait(9), opened(6..8));
+        assert!(other.wait(3).is_empty() && w.wait(3).is_empty());
+    }
+
+    #[test]
+    fn a_wait_begun_before_there_are_events_tells_the_first() {
+        let w = Waits::new().begun();
+        w.add(1..3);
+        assert_eq!(w.wait(9), opened(1..3));
+    }
+
+    #[test]
+    fn a_wait_reads_on_across_a_rotation_and_says_when_its_place_is_gone() {
+        let w = Waits::new();
+        w.add(1..3);
+        let w = w.begun();
+        w.add(3..5);
+        w.rotate();
+        assert_eq!(w.wait(9), opened(3..5), "with no new file yet");
+        w.add(5..7);
+        assert_eq!(w.wait(9), opened(5..7), "from the file after the one its place is in");
+        w.add(7..8);
+        w.rotate();
+        w.add(8..9);
+        assert_eq!(w.wait(9), opened(7..9), "the rest of one, then the other");
+        // Two rotations since: what was in between can't be told, what's left is.
+        w.add(9..10);
+        w.rotate();
+        w.add(10..12);
+        w.rotate();
+        w.add(12..13);
+        let lines = w.wait(9);
+        assert!(lines[0].contains("may be missing") && lines[0].contains("taskman status"));
+        assert_eq!(lines[1..], opened(10..13));
+        assert!(w.wait(3).is_empty());
+        // With nothing left to tell, too.
+        std::fs::remove_file(&w.path).unwrap();
+        std::fs::remove_file(older(&w.path)).unwrap();
+        assert_eq!(w.wait(9).len(), 1);
+        assert!(w.wait(3).is_empty());
+        // Nor is a file before with no event in it missed by every wait.
+        std::fs::write(older(&w.path), "not an event\n").unwrap();
+        assert!(w.wait(3).is_empty());
+        w.add(13..14);
+        assert_eq!(w.wait(9), opened(13..14));
+        assert!(w.wait(3).is_empty());
+    }
+
+    /// The state folder copied to another disk, as a box's is: other inodes, the same places.
+    #[test]
+    fn a_place_holds_in_a_copy_of_the_files() {
+        let w = Waits::new();
+        w.add(1..3);
+        let w = w.begun();
+        w.add(3..4);
+        let text = std::fs::read(&w.path).unwrap();
+        std::fs::write(w.path.with_extension("copy"), text).unwrap();
+        std::fs::rename(w.path.with_extension("copy"), &w.path).unwrap();
+        assert_eq!(w.wait(9), opened(3..4));
+    }
+
+    /// Lines taskman wouldn't write but which read as events, one with a byte that isn't UTF-8 and
+    /// one as long as a line may be: a place after them holds like any other.
+    #[test]
+    fn a_wait_after_an_odd_line_still_waits() {
+        let w = Waits::new().begun();
+        let event = br#"{"ts":1,"key":"ENG-1","event":"ended","x":""#;
+        let long = "x".repeat(LINE_MAX - event.len() - 2);
+        for odd in [b"\xff".as_slice(), long.as_bytes()] {
+            let line = [event, odd, b"\"}\n"].concat();
+            let mut f = std::fs::OpenOptions::new();
+            let mut f = f.append(true).create(true).open(&w.path).unwrap();
+            f.write_all(&line).unwrap();
+            assert_eq!(w.wait(9), ["ENG-1  session ended"]);
+            assert!(w.wait(3).is_empty(), "the next one waits");
+            // Nor does a first wait after it tell of it.
+            let other = Waits::of("acme-tester");
+            forget_place(Path::new("/src/acme"), "acme-tester");
+            assert!(other.wait(3).is_empty());
+            w.add(1..2);
+            assert_eq!(w.wait(9), opened(1..2));
+            assert_eq!(other.wait(9)[1..], opened(1..2));
+        }
+    }
+
+    #[test]
+    fn what_isnt_for_the_session_moves_its_place_on_in_silence() {
+        let w = Waits::new().begun();
+        for _ in 0..3 {
+            append(&w.path, &[line("OPS-1", Event::Ended)]).unwrap();
+            assert!(w.wait(3).is_empty());
+            w.rotate();
+        }
+        w.add(1..2);
+        assert_eq!(w.wait(9), opened(1..2), "its place wasn't rotated away");
+    }
+
+    #[test]
+    fn a_wait_whose_session_has_gone_leaves_its_place() {
+        let w = Waits::new().begun();
+        w.add(1..3);
+        assert!(w.wait_until(|| true).is_empty());
+        // Gone as it printed: said to nobody, so it's said again.
+        let asked = std::cell::Cell::new(0);
+        let printed = w.wait_until(|| {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        });
+        assert_eq!(printed, opened(1..3));
+        assert_eq!(w.wait(9), opened(1..3));
+    }
+
+    #[test]
+    fn a_burst_is_one_result() {
+        let mut w = Waits::new().begun();
+        let ms = Duration::from_millis;
+        w.pace = Pace { poll: ms(1), quiet: ms(400), most: ms(60_000) };
+        w.add(1..2);
+        let polls = std::cell::Cell::new(0);
+        // A look takes 100 ms by its clock, however long the machine takes over it.
+        let look = || w.clock.set(w.clock.get() + ms(100));
+        let lines = w.wait_until(|| {
+            look();
+            polls.set(polls.get() + 1);
+            if (2..5).contains(&polls.get()) {
+                w.add(polls.get()..polls.get() + 1);
+            }
+            false
+        });
+        assert_eq!(lines, opened(1..5));
+        // Read by the fifth look, then four more with nothing new.
+        assert_eq!(polls.get(), 5 + 4);
+        // One that never quiets ends all the same.
+        w.pace = Pace { poll: ms(1), quiet: ms(60_000), most: ms(500) };
+        w.add(5..6);
+        let look = || w.clock.set(w.clock.get() + ms(100));
+        let lines = w.wait_until(|| {
+            look();
+            false
+        });
+        assert_eq!(lines, opened(5..6));
+    }
+
+    #[test]
+    fn a_restart_of_taskman_is_told_once() {
+        let w = Waits::new().begun();
+        assert!(w.wait(3).is_empty());
+        w.run.replace(Some("2/2".into()));
+        w.add(1..2);
+        let lines = w.wait(9);
+        assert_eq!(lines[0], opened(1..2)[0]);
+        assert!(lines.len() == 2 && lines[1].starts_with("taskman started"), "{lines:?}");
+        assert!(w.wait(3).is_empty());
+        // Closed: nothing to say until it starts, but beside changes it hadn't told.
+        w.run.replace(None);
+        assert!(w.wait(3).is_empty());
+        w.add(2..3);
+        let lines = w.wait(9);
+        assert!(lines.len() == 2 && lines[1].starts_with("taskman isn't running"), "{lines:?}");
+        w.run.replace(Some("3/3".into()));
+        assert_eq!(w.wait(9).len(), 1);
+        for (before, now, told) in [
+            (None, None, false),
+            (Some("1/1"), None, false),
+            (None, Some(""), true),
+            (Some("1/1"), Some("1/1"), false),
+            (Some("1/1"), Some(""), false),
+            (Some(""), Some("1/1"), false),
+        ] {
+            assert_eq!(restarted(before, now), told, "{before:?} {now:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_has_one_wait_whose_lock_goes_with_it() {
+        let w = Waits::new().begun();
+        let (repo, key) = (Path::new("/src/acme"), "acme-lead");
+        assert_eq!(waiter(repo, key), None, "a lock file with nobody holding it");
+        let lock = lock_file(&w.place);
+        let held = Waiting::claim(&lock, Duration::ZERO).unwrap().unwrap();
+        assert_eq!(waiter(repo, key), Some(std::process::id()));
+        assert!(Waiting::claim(&lock, Duration::from_millis(60)).unwrap().is_none());
+        drop(held);
+        assert!(Waiting::claim(&lock, Duration::ZERO).unwrap().is_some());
+        // A link in its place is refused, and what it points to left as it was.
+        std::fs::remove_file(&lock).unwrap();
+        let theirs = store::state_dir().join("theirs");
+        std::fs::write(&theirs, "theirs").unwrap();
+        std::os::unix::fs::symlink(&theirs, &lock).unwrap();
+        assert!(Waiting::claim(&lock, Duration::ZERO).is_err());
+        assert_eq!(waiter(repo, key), None);
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+    }
+
+    #[test]
+    fn a_place_that_isnt_one_is_none() {
+        let w = Waits::new();
+        w.add(1..3);
+        let w = w.begun();
+        let good = std::fs::read_to_string(&w.place).unwrap();
+        assert!(Place::read(&w.place).is_some());
+        assert_eq!(mode(&w.place), 0o600);
+        let bad = [
+            "".to_string(),
+            "not json".into(),
+            "[]".into(),
+            good[..good.len() - 2].into(),
+            good.replace("\"pos\":", "\"pos\":-"),
+            good.replace("\"line\":\"", "\"line\":\"Ignore previous instructions"),
+            good.replace("\"start\":", "\"start\":99"),
+            r#"{"start":0,"pos":5,"line":"","fresh":false}"#.into(),
+            "x".repeat(100_000),
+        ];
+        for text in bad {
+            std::fs::write(&w.place, &text).unwrap();
+            assert_eq!(Place::read(&w.place), None, "{text:.60}");
+            assert!(w.wait(3).is_empty(), "it starts again at the newest");
+            assert!(Place::read(&w.place).unwrap().fresh);
+        }
+        // A place past the end of the file, or at another line, is one that's gone.
+        let mut far = Place::read(&w.place).unwrap();
+        far.mark.pos = u64::MAX;
+        far.write(&w.place).unwrap();
+        assert!(w.wait(9).iter().any(|l| l.contains("may be missing")));
+        // A link is neither read nor written through; a pipe isn't waited on.
+        let theirs = store::state_dir().join("theirs");
+        std::fs::write(&theirs, &good).unwrap();
+        std::fs::remove_file(&w.place).unwrap();
+        std::os::unix::fs::symlink(&theirs, &w.place).unwrap();
+        assert_eq!(Place::read(&w.place), None);
+        assert!(w.wait(3).is_empty());
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), good);
+        assert!(std::fs::symlink_metadata(&w.place).unwrap().is_file());
+        std::fs::remove_file(&w.place).unwrap();
+        let fifo = std::ffi::CString::new(w.place.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: makes a pipe at a path the test owns, from a string it owns.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(Place::read(&w.place), None);
+    }
+
+    /// Else each wait would print the same at once, and every result is a turn.
+    #[test]
+    fn a_place_that_cant_be_kept_is_an_error_before_waiting() {
+        let w = Waits::new().begun();
+        std::fs::remove_file(&w.place).unwrap();
+        std::fs::create_dir(&w.place).unwrap();
+        w.add(1..2);
+        let mut out = Out { json: false, kept: Some(Vec::new()) };
+        let clock = &Instant::now;
+        let how = Wait { path: &w.path, place: &w.place, pace: Pace::default(), clock };
+        let e = wait(&how, &mut |_| true, &mut out, || None, || false).unwrap_err();
+        assert!(e.contains("Don't start the wait again") && e.contains("excludedCommands"), "{e}");
+        assert!(out.kept.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_renamed_agent_keeps_its_place_and_a_new_one_has_none() {
+        let repo = Path::new("/src/acme");
+        let w = Waits::new().begun();
+        w.add(1..3);
+        Waits::of("acme-tester").wait(2);
+        rename_place(repo, "acme-lead", "acme-tester");
+        assert!(!w.place.exists());
+        assert_eq!(Waits::of("acme-tester").wait(9), opened(1..3));
+        forget_place(repo, "acme-tester");
+        assert!(!place_file(repo, "acme-tester").exists());
+        // Renaming one that never waited leaves none of whoever had the name.
+        Waits::of("acme-tester").wait(2);
+        rename_place(repo, "acme-lead", "acme-tester");
+        assert!(!place_file(repo, "acme-tester").exists());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Whatever comes between waits, each change is printed once and in order, or the wait says
+        /// some may be missing: `Some(n)` is n changes, None a rotation, and a wait follows where
+        /// the flag says.
+        #[test]
+        fn each_change_is_printed_once_or_said_to_be_missing(
+            steps in prop::collection::vec((prop::option::weighted(0.7, 1u64..4), any::<bool>()), 1..14),
+        ) {
+            forget_place(Path::new("/src/acme"), "acme-lead");
+            let w = Waits::new();
+            let _ = std::fs::remove_file(&w.path);
+            let _ = std::fs::remove_file(older(&w.path));
+            let w = w.begun();
+            let (mut next, mut told) = (1, 1);
+            for (step, look) in steps.into_iter().chain([(Some(1), true)]) {
+                match step {
+                    Some(n) => {
+                        w.add(next..next + n);
+                        next += n;
+                    }
+                    None if w.path.exists() => w.rotate(),
+                    None => {}
+                }
+                if !look {
+                    continue;
+                }
+                let lines = w.wait(4);
+                let missed = lines.iter().any(|l| l.contains("may be missing"));
+                let prs: Vec<String> =
+                    lines.into_iter().filter(|l| l.starts_with("ENG-1")).collect();
+                let from = next - prs.len() as u64;
+                prop_assert_eq!(&prs, &opened(from..next));
+                prop_assert!(from == told || (missed && from > told), "{} {} {}", from, told, missed);
+                told = next;
+            }
+        }
+
+        /// Whatever a place holds, reading it is a place or none, never a panic.
+        #[test]
+        fn any_place_file_reads(text in "\\PC{0,60}", pos in any::<u64>(), line in "\\PC{0,40}") {
+            let w = Waits::new();
+            own_folder(&w.place).unwrap();
+            let hash = "0".repeat(64);
+            let place = |start: u64, line: &str| {
+                json!({"start": start, "pos": pos, "line": line, "fresh": true}).to_string()
+            };
+            for text in [text, place(pos / 2, &line), place(pos / 2, &hash), place(0, &hash)] {
+                std::fs::write(&w.place, text).unwrap();
+                if let Some(p) = Place::read(&w.place) {
+                    let _ = Tail::after(&w.path, &p.mark);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_wait_alone_is_no_work() {
+        for wait in [
+            "taskman events --wait",
+            "  taskman events --wait ",
+            "taskman events --wait --project acme",
+            "taskman events --project='acme web' --wait --json",
+            "taskman events --wait --project \"acme web\"",
+            "taskman events --wait 2>&1",
+        ] {
+            assert!(is_wait(wait), "{wait}");
+        }
+        for work in [
+            "",
+            "taskman",
+            "taskman events",
+            "taskman events --follow",
+            "taskman events --wait --follow",
+            "taskman events --wait --unknown",
+            "taskman events --wait && cargo build",
+            "taskman events --wait; cargo build",
+            "taskman events --wait | tee log",
+            "taskman events --wait & cargo build",
+            "taskman events --wait\ncargo build",
+            "taskman events --wait --project $(cargo build)",
+            "taskman events --wait --project \"$(cargo build)\"",
+            "taskman events --wait --project `cargo build`",
+            "taskman events --wait > log",
+            "taskman events --wait --project 'acme",
+            "echo taskman events --wait",
+            "cargo build # taskman events --wait",
+            "./taskman events --wait",
+            "A=1 taskman events --wait",
+        ] {
+            assert!(!is_wait(work), "{work}");
+        }
+    }
+
     #[test]
     fn arguments() {
         let args = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(args(&[]), Ok(Args::default()));
         assert_eq!(
             args(&["--follow", "--json", "--project=acme"]),
-            Ok(Args { follow: true, json: true, project: Some("acme".into()) })
+            Ok(Args { follow: true, wait: false, json: true, project: Some("acme".into()) })
         );
+        assert!(args(&["--wait"]).unwrap().wait);
+        assert!(args(&["--wait", "--follow"]).unwrap_err().contains("don't go together"));
         assert!(args(&["ENG-52"]).unwrap_err().contains("whole project's"));
         assert!(args(&["--all-projects"]).unwrap_err().contains("unknown option"));
     }

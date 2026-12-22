@@ -8,7 +8,7 @@ use super::ticket::{Added, clean_label, merged_head, own_worktree};
 use super::{AgentState, App, Away, Field, Form, FormKind, Id, Level, Mode, TicketView};
 use crate::session::Reaper;
 use crate::store::{self, Base, Cli, Ticket};
-use crate::{close, events_log, github, keys, resume, stack, untrusted, util, worktree};
+use crate::{close, events, events_log, github, keys, resume, stack, untrusted, util, worktree};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -242,6 +242,7 @@ impl App {
         }
         // What a hook of its last session wrote after the ticket closed (see `TicketView::takes`).
         remove_status_at(&store::status_file(&repo, &key));
+        events::forget_place(&repo, &key);
         remove_log_at(&store::status_file(&repo, &key));
         let create =
             sandboxed || (found.is_none() && create && self.gh(&repo) != github::Gh::NotGit);
@@ -431,6 +432,7 @@ impl App {
         let repo = self.projects[p].repo.clone();
         // What a hook of its last session wrote after the agent closed (see `TicketView::takes`).
         remove_status_at(&store::status_file(&repo, &key));
+        events::forget_place(&repo, &key);
         remove_log_at(&store::status_file(&repo, &key));
         let t = Ticket {
             key,
@@ -932,6 +934,8 @@ impl App {
         let _ = std::fs::rename(log(&old_t), log(&self.tickets[i].t));
         let new_key = self.tickets[i].t.key.clone();
         self.rename_messages(&(old_t.repo.clone(), old_t.key.clone()), &new_key);
+        // It's the same conversation, which has read what it has.
+        events::rename_place(&old_t.repo, &old_t.key, &new_key);
         self.remove_files(&old_t);
         self.toast(format!("Renamed ✦ {old} to ✦ {name}"));
         Ok(())

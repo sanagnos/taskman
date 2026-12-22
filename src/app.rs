@@ -971,6 +971,7 @@ impl App {
         self.keep_spend(vec![spend::file(&status)]);
         let _ = std::fs::remove_file(spend::aside(&status));
         poll::remove_status_files(t);
+        crate::events::forget_place(&t.repo, &t.key);
         self.drop_messages(t);
     }
 
