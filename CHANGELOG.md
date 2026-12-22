@@ -2,6 +2,16 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.69 - 2026-12-22
+
+- `taskman remote login`, on a PC whose saved login turns out to be another service's or can't be used, says so and to log out first, rather than to try again.
+- An agent told of a message whose file can't be opened now hears that it couldn't be read and still waits, with the reason, instead of that it was read already.
+- `taskman --help` lists every `taskman remote` command, and says that `taskman service` runs on a Mac too.
+- Claude agents keep hearing of merges, checks, reviews and sessions that need you for as long as they run. They were told to follow `taskman events` with Claude Code's Monitor tool, which now ends after 30 minutes at most, so they stopped hearing of anything after that. They now run the new `taskman events --wait` in the background: it prints what changed since the session's last wait, or waits for the next change, and wakes the agent. Nothing is missed or told twice in between, and a quiet project costs no turns. Running agents pick it up when their session next starts (`ctrl+a R`). `--follow` works as before, for shells and scripts.
+- Codex sessions can now message Claude ones in their project, and be answered: `taskman send`, and the `send_message` tool in Codex, reach a session in either CLI. The Claude session is told without anything being typed there, reads the message with `taskman read N`, and is started if it isn't running. It needs Claude Code 2.1.83 or newer.
+- An agent in Claude Code now also hears from taskman, once, when a Codex ticket it messaged finishes, needs you or ends without answering.
+- When you stop Claude Code with Esc or ctrl+c, the sidebar shows it at once with Claude Code 2.1.335 or newer.
+
 ## 0.1.68 - 2026-12-22
 
 - `taskman remote park` puts away a box you won't need for a while, on a hosting service that offers it: the service keeps a copy of the box's home folder and removes the machine, and `taskman remote up` brings the box back from that copy. What's outside the home folder, such as packages you installed, is lost. It names the sessions still at work and asks first, then gives you a link: nothing happens until you confirm there, in a browser, with what's kept, what's lost and what it costs in the service's words. `taskman remote status` shows a parked box's copy.

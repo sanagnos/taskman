@@ -1,3 +1,0 @@
-- `taskman remote login`, on a PC whose saved login turns out to be another service's or can't be used, says so and to log out first, rather than to try again.
-- An agent told of a message whose file can't be opened now hears that it couldn't be read and still waits, with the reason, instead of that it was read already.
-- `taskman --help` lists every `taskman remote` command, and says that `taskman service` runs on a Mac too.
