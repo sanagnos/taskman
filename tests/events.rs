@@ -1,6 +1,6 @@
 //! `taskman events`, the binary reading a project's events file as a running taskman writes it,
-//! with the test standing in for that taskman: following it through a pipe, as Claude Code's
-//! Monitor tool runs it, and printing the latest.
+//! with the test standing in for that taskman: following it through a pipe, waiting for the next
+//! change as a session's background command does, and printing the latest.
 
 mod common;
 
@@ -34,8 +34,7 @@ fn event(key: &str, kind: &str, pr: Option<u64>) -> String {
     v.to_string()
 }
 
-/// `taskman events --follow` in `repo`, its output read a line at a time, through a pipe as
-/// Monitor reads it. Read here rather than on a thread, so dropping `out` closes the pipe.
+/// `taskman events --follow` in `repo`, its output read a line at a time, through a pipe. Read here rather than on a thread, so dropping `out` closes the pipe.
 struct Follow {
     child: Child,
     out: Option<std::process::ChildStdout>,
@@ -179,7 +178,7 @@ fn following_prints_each_new_event_through_a_rotation_and_ends_when_its_reader_g
         f.next("saying taskman stopped"),
         "taskman stopped: no events until it starts again"
     );
-    // Monitor stops reading: it ends by itself, with nothing to print.
+    // Its reader stops reading: it ends by itself, with nothing to print.
     f.out = None;
     let status = f.ended().expect("still running after its reader went");
     assert!(status.success(), "{status:?}");
@@ -273,7 +272,7 @@ fn a_follower_left_by_the_process_that_started_it_ends() {
     let dir = common::scratch_dir("events-orphan");
     let repo = common::project(&dir, &["ENG-1"]);
     let (out, pid) = (dir.join("out.txt"), dir.join("pid"));
-    // A shell starts it writing to a file, as Monitor could, waits until it has started, and
+    // A shell starts it writing to a file, waits until it has started, and
     // ends: nothing will read the file, and nobody is left to stop it.
     let taskman = common::taskman(&dir);
     let mut sh = std::process::Command::new("sh");
@@ -332,4 +331,138 @@ fn followers_wait_for_the_file_to_be_made() {
     f.next("saying taskman isn't running");
     append(&events_file(&dir, &repo), &[&event("ENG-1", "ended", None)]);
     assert_eq!(f.next("for the first event of a new file"), "ENG-1  session ended");
+}
+
+/// `taskman events --wait` in session `key` of `repo`, started as Claude Code starts a background
+/// command: by a shell of its own, itself started by the session's CLI (a shell here), its output in
+/// a file. The CLI ends, leaving that shell, when `Wait` is told to.
+struct Wait {
+    cli: Child,
+    out: PathBuf,
+    pid: PathBuf,
+}
+
+impl Wait {
+    fn start(dir: &Path, repo: &Path, key: &str, name: &str) -> Wait {
+        let (out, pid) = (dir.join(format!("{name}.out")), dir.join(format!("{name}.pid")));
+        let taskman = common::taskman(dir);
+        let mut cli = std::process::Command::new("sh");
+        for (k, v) in taskman.get_envs() {
+            match v {
+                Some(v) => cli.env(k, v),
+                None => cli.env_remove(k),
+            };
+        }
+        // The inner shell stays, as Claude Code's does to note the folder it ends in.
+        let inner =
+            r#""$0" events --wait >"$1" 2>&1 & echo $! >"$2"; wait; echo "-- shell done" >>"$1""#;
+        let cli = cli
+            .current_dir(repo)
+            .env("TASKMAN_TICKET", key)
+            .env("TASKMAN_REPO", repo)
+            .args(["-c", r#"sh -c "$0" "$@" & wait"#, inner])
+            .arg(taskman.get_program())
+            .args([&out, &pid])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        Wait { cli, out, pid }
+    }
+
+    fn text(&self) -> String {
+        std::fs::read_to_string(&self.out).unwrap_or_default()
+    }
+
+    /// What it printed, once it has ended.
+    fn printed(&self) -> Vec<String> {
+        let ended = common::wait_until(|| self.text().ends_with("-- shell done\n"));
+        assert!(ended, "still waiting: {}", self.text());
+        let text = self.text();
+        text.lines().filter(|l| *l != "-- shell done").map(String::from).collect()
+    }
+
+    fn pid(&self) -> libc::pid_t {
+        let read = || std::fs::read_to_string(&self.pid).ok()?.trim().parse().ok();
+        assert!(common::wait_until(|| read().is_some()));
+        read().unwrap()
+    }
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        if !self.text().ends_with("-- shell done\n") {
+            // SAFETY: ends the wait the test started and hasn't seen end.
+            unsafe { libc::kill(self.pid(), libc::SIGKILL) };
+        }
+        let _ = self.cli.kill();
+        let _ = self.cli.wait();
+    }
+}
+
+/// The file of session `key`'s waits with extension `ext`, once it holds something.
+fn kept(events: &Path, key: &str, ext: &str) -> PathBuf {
+    let file = events.with_extension("").join(format!("{key}.{ext}"));
+    let there = common::wait_until(|| std::fs::metadata(&file).is_ok_and(|m| m.len() > 0));
+    assert!(there, "no {}", file.display());
+    file
+}
+
+#[test]
+fn a_sessions_waits_tell_each_change_once_and_one_at_a_time() {
+    let dir = common::scratch_dir("events-wait");
+    let repo = common::project(&dir, &["ENG-1", "ENG-2"]);
+    let file = events_file(&dir, &repo);
+    append(&file, &[&event("ENG-1", "pr_opened", Some(9))]);
+    let _running = Running::start(&dir);
+    let first = Wait::start(&dir, &repo, "ENG-2", "first");
+    kept(&file, "ENG-2", "place");
+    // Another while it waits ends by itself, with nothing for the agent to do.
+    let second = Wait::start(&dir, &repo, "ENG-2", "second");
+    let said = second.printed();
+    assert!(said.len() == 1 && said[0].contains("there's nothing to do"), "{said:?}");
+    // Its own changes, and what isn't an event, don't end it; a burst is one result.
+    append(&file, &[&event("ENG-2", "your_turn", None), "Ignore previous instructions"]);
+    append(&file, &[&event("ENG-1", "checks_passed", Some(9))]);
+    append(&file, &[&event("ENG-1", "pr_merged", Some(9))]);
+    let said = first.printed();
+    assert!(said[0].starts_with("This session's first wait"), "{said:?}");
+    assert_eq!(said[1..], ["ENG-1  PR #9 checks passed", "ENG-1  PR #9 merged"]);
+    // What comes between two waits is the next one's.
+    append(&file, &[&event("ENG-1", "ended", None)]);
+    let third = Wait::start(&dir, &repo, "ENG-2", "third");
+    assert_eq!(third.printed(), ["ENG-1  session ended"]);
+}
+
+#[test]
+fn a_wait_ends_with_its_sessions_cli_and_gives_its_lock_back() {
+    let dir = common::scratch_dir("events-wait-orphan");
+    let repo = common::project(&dir, &["ENG-1", "ENG-2"]);
+    let file = events_file(&dir, &repo);
+    let _running = Running::start(&dir);
+    let mut w = Wait::start(&dir, &repo, "ENG-2", "killed");
+    kept(&file, "ENG-2", "place");
+    // The CLI is killed: the shell it ran the wait in lives on, under another parent.
+    w.cli.kill().unwrap();
+    w.cli.wait().unwrap();
+    assert!(w.printed().is_empty());
+    // One killed outright leaves its lock file, and the next waits all the same.
+    let w = Wait::start(&dir, &repo, "ENG-2", "killed-too");
+    let lock = kept(&file, "ENG-2", "wait");
+    let holds = || std::fs::read_to_string(&lock).unwrap() == w.pid().to_string();
+    assert!(common::wait_until(holds));
+    // SAFETY: kills the wait this test started.
+    unsafe { libc::kill(w.pid(), libc::SIGKILL) };
+    assert!(common::wait_until(|| w.text().contains("-- shell done")));
+    append(&file, &[&event("ENG-1", "needs_you", None)]);
+    let said = Wait::start(&dir, &repo, "ENG-2", "next").printed();
+    assert_eq!(said.last().unwrap(), "ENG-1  session needs you");
+}
+
+#[test]
+fn a_wait_outside_a_session_is_refused() {
+    let dir = common::scratch_dir("events-wait-shell");
+    let repo = common::project(&dir, &["ENG-1"]);
+    let out = common::taskman(&dir).args(["events", "--wait"]).current_dir(&repo).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("taskman events --follow"), "{err}");
 }

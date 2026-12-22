@@ -299,6 +299,34 @@ pub fn parse_version(out: &str) -> Option<String> {
     crate::untrusted::line(word).split(' ').next().map(String::from)
 }
 
+/// The first word of `text` as a shell reads it, its quotes taken off, and what follows it. Only for
+/// words a shell takes as they're written: None for one with an operator, an expansion or an escape
+/// in it, or a quote that doesn't end.
+pub fn shell_word(text: &str) -> Option<(String, &str)> {
+    let mut word = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        match c {
+            ' ' | '\t' => break,
+            '\'' | '"' => {
+                let (quoted, end) = after.split_once(c)?;
+                if c == '"' && quoted.contains(['$', '`', '\\', '!']) {
+                    return None;
+                }
+                word.push_str(quoted);
+                rest = end;
+            }
+            c if c.is_alphanumeric() || "-_=./:,@%+".contains(c) => {
+                word.push(c);
+                rest = after;
+            }
+            _ => return None,
+        }
+    }
+    (rest.len() < text.len()).then_some((word, rest))
+}
+
 /// A random (version 4) UUID, as Claude Code takes for `--session-id`. From the system's random
 /// source: std has no stable way to it, and the format is simple enough not to need a crate.
 pub fn uuid_v4() -> std::io::Result<String> {
@@ -360,6 +388,18 @@ fn uuid_from(mut b: [u8; 16]) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_shell_word_is_read_only_as_its_written() {
+        assert_eq!(shell_word("one two"), Some(("one".into(), " two")));
+        assert_eq!(shell_word("--a='b c'\"d\" e"), Some(("--a=b cd".into(), " e")));
+        assert_eq!(shell_word("''"), Some((String::new(), "")));
+        for not in
+            ["", " a", "a;b", "a&", "$a", "\"$a\"", "\"`a`\"", "a\\ b", "'a", "~/a", "*", "a\nb"]
+        {
+            assert_eq!(shell_word(not), None, "{not}");
+        }
+    }
 
     #[test]
     fn a_sentence_ends_once() {
