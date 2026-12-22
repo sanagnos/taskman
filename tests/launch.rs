@@ -535,3 +535,33 @@ fn a_session_starts_without_a_gh_account_gh_isnt_logged_into() {
     tui.wait_for("the notices closed", |s| (!s.contents().contains("Notices")).then_some(()));
     tui.quit();
 }
+
+/// A CLI picked by folder, as a version manager or a relative path does: the one the session runs
+/// is asked for its version, not the one where taskman was started. Updated, a restart straight
+/// after gives the session the hooks the new one has.
+#[test]
+fn a_session_gets_the_hooks_of_the_cli_its_own_folder_runs() {
+    let dir = scratch_dir("launch-version");
+    let repo = fixture(&dir);
+    let elsewhere = dir.join("elsewhere");
+    let recording = std::fs::read_to_string(recording_cli(&dir)).unwrap();
+    // `script` had it answer 2.1.355.
+    let says = |folder: &Path, version: &str| {
+        std::fs::create_dir_all(folder.join("tools")).unwrap();
+        script(&folder.join("tools"), "claude", &recording.replace("2.1.355", version));
+    };
+    says(&elsewhere, "2.1.355");
+    says(&repo, "2.1.60");
+    let mut cmd = stubbed(&dir);
+    cmd.current_dir(&elsewhere)
+        .env("TASKMAN_CLAUDE", "./tools/claude")
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude-config"));
+    let mut tui = Tui::start("launch-version", &dir, cmd, Duration::from_secs(90));
+    let newer = |args: &[String]| args.iter().any(|a| a.contains("FileChanged"));
+    assert!(!newer(&args(&tui, 0)), "given hooks its CLI doesn't know");
+    tui.wait_text("stub ready");
+    says(&repo, "2.1.355");
+    tui.send(b"\x01R");
+    assert!(newer(&args(&tui, 1)), "still given the old version's");
+    tui.quit();
+}

@@ -47,7 +47,11 @@ fn added_agent_line(t: &Ticket, project: &str, session: &str, held: Option<Strin
     }
     let start = format!("Added agent ✦ {} to {project}. Its session is starting", t.display());
     if t.cli.messages_agents() {
-        format!("{start}: message it as {session} once ListAgents lists it")
+        format!(
+            "{start}: message it as {session} once ListAgents lists it, or from Codex with \
+             send_message to {}",
+            t.display()
+        )
     } else {
         let cli = t.cli.label();
         format!("{start} in {cli}: message it with `taskman send {}`", t.display())
@@ -866,7 +870,7 @@ mod tests {
     fn says_when_an_added_agent_can_be_messaged() {
         assert_eq!(
             added_agent_line(&agent("tester", Cli::Claude, None), "acme", "acme-tester", None),
-            "Added agent ✦ tester to acme. Its session is starting: message it as acme-tester once ListAgents lists it"
+            "Added agent ✦ tester to acme. Its session is starting: message it as acme-tester once ListAgents lists it, or from Codex with send_message to tester"
         );
         assert!(
             added_agent_line(&agent("tester", Cli::Codex, None), "acme", "acme-tester", None)

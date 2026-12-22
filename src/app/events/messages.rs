@@ -960,28 +960,110 @@ fn a_busy_claude_session_reads_in_its_turn() {
 /// as the session starts again. The sender hears.
 #[test]
 fn a_stopped_claude_session_is_left_until_the_users_next_prompt() {
-    use crate::status_file::{HookState, Reason};
     let (mut app, rung) = claude_app();
     let i = index(&app, "ENG-61");
     runs(&mut app, "ENG-61", Opening::Resumed);
-    report(&mut app, "ENG-61", HookState::Done, Some(Reason::Stopped), "sid-61");
+    event(&mut app, "ENG-61", "working", "UserPromptSubmit", "fix it");
+    event(&mut app, "ENG-61", "done", "Interrupt", "");
     send("0001", "acme-boss", "ENG-61", "hello");
     pass(&mut app);
     let (ok, text) = answer("0001");
     assert!(ok && text.contains("the user stopped its last turn"), "{text}");
-    let mut reminder =
-        crate::hook::status_record(HookState::Done, Some("sid-61"), None, "Claude is waiting", 2);
-    reminder.launch = app.tickets[i].launch.clone();
-    app.tickets[i].hook_reported(reminder, true);
+    others_turn(&mut app, &rung);
+    event(&mut app, "ENG-61", "needs", "Notification", "Claude is waiting for your input");
     pass(&mut app);
-    assert_eq!(told(&rung), 0);
+    assert_eq!((told(&rung), app.tickets[i].status.state), (0, AgentState::Done));
     runs(&mut app, "ENG-61", Opening::Resumed);
-    hook(&mut app, "ENG-61", HookState::Idle, "sid-61");
-    pass(&mut app);
-    assert_eq!(told(&rung), 0);
-    hook(&mut app, "ENG-61", HookState::Working, "sid-61");
+    let _ = std::fs::remove_file(store::status_file(REPO.as_ref(), "ENG-61"));
+    app.tickets[i].launch = Some("launch-2".into());
+    event(&mut app, "ENG-61", "idle", "SessionStart", "");
+    others_turn(&mut app, &rung);
+    event(&mut app, "ENG-61", "working", "UserPromptSubmit", "go on");
     pass(&mut app);
     assert_eq!(told(&rung), 1);
+}
+
+/// `event` in ENG-61's session, as its hook records it over what's there.
+fn event(app: &mut App, key: &str, state: &str, event: &str, text: &str) {
+    let path = store::status_file(REPO.as_ref(), key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let i = index(app, key);
+    let v = serde_json::json!({
+        "hook_event_name": event, "session_id": "sid-61", "prompt": text, "message": text,
+        "tool_name": "Read",
+    });
+    let prev = crate::status_file::read(&path).unwrap_or_default();
+    let (cli, launch) = (app.tickets[i].t.cli, app.tickets[i].launch.clone());
+    let next =
+        crate::hook::next_record(state, &v, &prev, Some(cli), None, launch.as_deref()).unwrap();
+    crate::status_file::write(&path, &next).unwrap();
+    app.tickets[i].status.mtime = None;
+    app.poll_status();
+}
+
+/// A whole turn in ENG-61 that another session's message starts, and one a task's end does: no
+/// message is told of in either, nor after.
+fn others_turn(app: &mut App, rung: &Rung) {
+    for prompt in [
+        "<cross-session-message from=\"uds:/a.sock\" from-name=\"lead\">hi",
+        "<task-notification>\nx",
+    ] {
+        for (state, name) in [
+            ("working", "UserPromptSubmit"),
+            ("working", "PreToolUse"),
+            ("working", "PostToolUse"),
+            ("done", "Stop"),
+        ] {
+            event(app, "ENG-61", state, name, prompt);
+            pass(app);
+            assert_eq!(told(rung), 0, "{name} of {prompt}");
+        }
+    }
+}
+
+/// The hook runs and answers, and nothing wakes the session: the user hears that the message
+/// isn't read, and at last that it's theirs to have it read. It's kept all the while.
+#[test]
+fn a_claude_session_told_and_never_woken_reaches_the_user() {
+    let (mut app, rung) = claude_app();
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    hook(&mut app, "ENG-61", crate::status_file::HookState::Done, "sid-61");
+    send("0001", "acme-boss", "ENG-61", "hello");
+    pass(&mut app);
+    let mut said = Vec::new();
+    for minutes in [5, 30, 120, 360, 600] {
+        app.toast = None;
+        app.untell(Instant::now() + Duration::from_secs(minutes * 60));
+        said.extend(toast(&app).map(str::to_string));
+        pass(&mut app);
+    }
+    assert_eq!(told(&rung), message::MOST_WAKES as usize);
+    assert!(said[0].contains("hasn't read it: look there"), "{said:?}");
+    assert!(said.last().unwrap().contains("ask it there to read message"), "{said:?}");
+    assert_eq!(waiting("ENG-61").len(), 1);
+}
+
+/// Switched to the sandbox with a message unread, it's neither started nor told, and the user
+/// hears why.
+#[test]
+fn a_ticket_sandboxed_since_is_left_alone() {
+    for up in [false, true] {
+        let (mut app, rung) = claude_app();
+        let i = index(&app, "ENG-61");
+        app.tickets[i].away = Some(crate::app::ticket::Away::Outside);
+        let (repo, by) = (REPO.as_ref(), Some(("acme-boss", "boss")));
+        message::store(repo, "ENG-61", by, None, "hello", util::now(), 0).unwrap();
+        app.load_messages();
+        (app.tickets[i].away, app.tickets[i].t.sandboxed) = (None, true);
+        if up {
+            runs(&mut app, "ENG-61", Opening::Resumed);
+            hook(&mut app, "ENG-61", crate::status_file::HookState::Done, "sid-61");
+        }
+        pass(&mut app);
+        assert_eq!((app.tickets[i].start, told(&rung)), (false, 0), "up: {up}");
+        app.untell(Instant::now() + Duration::from_secs(6 * 60));
+        assert!(toast(&app).unwrap().contains("it runs sandboxed"), "{:?}", toast(&app));
+    }
 }
 
 /// A Claude Code without the hook for it: Esc, and then its "Interrupted" line, say the same.
@@ -1004,6 +1086,11 @@ fn esc_holds_messages_where_no_hook_says_so() {
     assert!(app.tickets[i].status.stopped);
     assert_eq!(told(&rung), 0);
     assert!(answer("0001").1.contains("the user stopped its last turn"), "{}", answer("0001").1);
+    // Only taskman knows of it, and it holds all the same.
+    others_turn(&mut app, &rung);
+    event(&mut app, "ENG-61", "working", "UserPromptSubmit", "go on");
+    pass(&mut app);
+    assert_eq!(told(&rung), 1);
 }
 
 /// One that can't be told, by its version or with its hooks off, is refused with why at once, or,

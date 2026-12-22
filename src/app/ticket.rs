@@ -173,6 +173,8 @@ pub struct TicketView {
     pub(super) feed: super::feed::Feed,
     /// Its project's own GitHub account's token, read for the start under way (`GhRead`).
     pub(super) gh_read: Option<super::launch::GhRead>,
+    /// Its CLI's version, asked for the start under way.
+    pub(super) cli_version: Option<super::launch::CliVersion>,
 }
 
 /// A session that ended because its conversation runs as a Claude background session.
@@ -268,6 +270,7 @@ impl TicketView {
             clipboard_warned: Vec::new(),
             feed: Default::default(),
             gh_read: None,
+            cli_version: None,
         }
     }
 
@@ -359,12 +362,19 @@ impl TicketView {
         self.gh_read.as_ref().is_some_and(|r| r.pending())
     }
 
-    /// Lets go of gh's answer for a start that went another way (refused, or started already):
-    /// the next start asks again.
-    pub(super) fn drop_gh_answer(&mut self) {
+    /// Whether its start waits for an answer: gh's, or its CLI's of its version.
+    pub(super) fn start_pending(&self) -> bool {
+        self.gh_pending() || self.cli_version.as_ref().is_some_and(|v| v.pending())
+    }
+
+    /// Lets go of gh's answer and the CLI's version for a start that went another way (refused,
+    /// or started already): the next start asks again.
+    pub(super) fn drop_answers(&mut self) {
         if !self.gh_pending() {
             self.gh_read = None;
         }
+        // Asked in a moment, so one still out is let go of too: its answer is for no start.
+        self.cli_version = None;
     }
 
     /// The login of the project's own GitHub account its start waits for gh's token of.
@@ -538,15 +548,18 @@ impl TicketView {
         // last record that says so, so the time runs only once no hook comes.
         self.watch.background = rec.background.filter(|tasks| *tasks > 0).map(|_| Instant::now());
         self.status.permission = rec.permission();
-        // The CLI ending changes nothing about that turn. Nor, in Claude Code, does its start or
-        // its reminder that it waits for input (a "done" with words, which a turn's end has none
-        // of).
-        let no_turn = state == AgentState::Exited
-            || self.t.cli.told_by_hook()
-                && (state == AgentState::Idle
-                    || state == AgentState::Done && !rec.message.is_empty());
-        self.status.stopped = rec.reason == Some(crate::status_file::Reason::Stopped)
-            || self.status.stopped && no_turn;
+        self.status.stopped = if self.t.cli.told_by_hook() {
+            // Until the user's next prompt, whatever runs in between: another session's message
+            // starts a turn too. The record carries what the Interrupt hook said; what the screen
+            // said only taskman knows, so a prompt it hasn't seen ends that.
+            let prompt = rec.prompted.is_some() && rec.prompted != self.status.prompted;
+            rec.stopped || self.status.stopped && !prompt
+        } else {
+            // The CLI ending changes nothing about that turn.
+            rec.reason == Some(crate::status_file::Reason::Stopped)
+                || self.status.stopped && state == AgentState::Exited
+        };
+        self.status.prompted = rec.prompted.or(self.status.prompted);
         self.status.tool = rec.tool;
         self.status.input = rec.input;
         self.status.message = rec.message;

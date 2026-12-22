@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 /// How often a ring looks for its answer.
 const LOOK: Duration = Duration::from_millis(50);
 
+/// More than a ring takes.
+const MOST: u64 = 64;
+
 /// The wake file of the session whose status file is `status`.
 pub fn file(status: &Path) -> PathBuf {
     status.with_extension("wake")
@@ -44,10 +47,10 @@ pub fn ring(status: &Path, id: u64, timeout: Duration) -> Result<(), String> {
         .map_or(0, |d| d.as_nanos());
     let ring = format!("{id} {stamp}");
     let path = file(status);
-    store::write_unsynced(&path, ring.as_bytes())
+    store::write_over(&path, ring.as_bytes())
         .map_err(|e| format!("{}: {e}", store::tilde(&path)))?;
     let until = Instant::now() + timeout;
-    while std::fs::read_to_string(answered(status)).ok().as_ref() != Some(&ring) {
+    while store::read_regular(&answered(status), MOST).as_ref() != Ok(&ring) {
         if Instant::now() >= until {
             return Err("Claude Code didn't run taskman's hook for it: hooks may be turned off \
                         there (disableAllHooks)"
@@ -61,14 +64,14 @@ pub fn ring(status: &Path, id: u64, timeout: Duration) -> Result<(), String> {
 /// The message the session is to be told of, for its hook: each ring once, as one change to the
 /// file can run the hook more than once. None when there's nothing new.
 pub fn answer(status: &Path) -> Option<u64> {
-    let ring = std::fs::read_to_string(file(status)).ok()?;
+    let ring = store::read_regular(&file(status), MOST).ok()?;
     let id = ring.split_once(' ')?.0.parse().ok()?;
     let path = answered(status);
-    if std::fs::read_to_string(&path).is_ok_and(|last| last == ring) {
+    if store::read_regular(&path, MOST).is_ok_and(|last| last == ring) {
         return None;
     }
     // Not noted, it would be told again and again: the ring fails, and says so to the sender.
-    store::write_unsynced(&path, ring.as_bytes()).ok()?;
+    store::write_over(&path, ring.as_bytes()).ok()?;
     Some(id)
 }
 
@@ -120,6 +123,38 @@ mod tests {
         for text in ["", "7", "x 1", "-7 1", "do this 1"] {
             std::fs::write(file(&status), text).unwrap();
             assert_eq!(answer(&status), None, "{text:?}");
+        }
+    }
+
+    /// What something else put at either name neither holds the ring up nor is written through.
+    #[test]
+    fn a_link_a_pipe_or_a_huge_file_there_is_no_ring() {
+        let status = status();
+        let kept = status.with_extension("kept");
+        type Put = fn(&Path, &Path);
+        let puts: [Put; 3] = [
+            |at, kept| std::os::unix::fs::symlink(kept, at).unwrap(),
+            |at, _| {
+                let path = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
+                // SAFETY: a path that's a C string.
+                assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            },
+            |at, _| std::fs::write(at, "7 1".repeat(10_000)).unwrap(),
+        ];
+        for put in puts {
+            std::fs::write(&kept, "7 1").unwrap();
+            for path in [file(&status), answered(&status)] {
+                let _ = std::fs::remove_file(&path);
+                put(&path, &kept);
+            }
+            assert_eq!(answer(&status), None, "read as a ring");
+            // The ring replaces the one, and its answer the other.
+            assert!(ring(&status, 7, Duration::from_millis(120)).is_err());
+            assert_eq!(answer(&status), Some(7));
+            for path in [file(&status), answered(&status)] {
+                assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+            }
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), "7 1", "written through");
         }
     }
 

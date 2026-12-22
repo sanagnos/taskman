@@ -14,34 +14,34 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Claude Code's version, as `--version` last said: asked for as a session starts, since it updates
-/// itself while taskman runs.
-#[derive(Default)]
+/// The CLI's version for one start of a ticket's session, which says what hooks it can be given
+/// (`Cli::cant_be_told`). Asked for afresh for each, in its folder (`App::version_wait`): the CLI
+/// updates itself, and a version manager may run another one there than elsewhere. An answer kept
+/// would outlive the update that a session is restarted for.
 pub(crate) struct CliVersion {
-    asked: bool,
-    /// When it answered, and what; None when it didn't in time.
-    got: Option<(Instant, Option<String>)>,
+    /// Which question it is (`App::version_asks`): only its own answer is taken.
+    id: u64,
+    cwd: PathBuf,
+    /// None until it answers, then what it said: None again when it didn't in time.
+    got: Option<Option<String>>,
 }
 
 impl CliVersion {
-    /// How long an answer stands: for the sessions that start together.
-    const STANDS: std::time::Duration = std::time::Duration::from_secs(60);
-
-    /// As though it had just said `version`.
+    /// As though it had said `version`.
     #[cfg(test)]
     pub(crate) fn known(version: Option<&str>) -> Self {
-        Self { asked: false, got: Some((Instant::now(), version.map(str::to_string))) }
+        Self { id: 0, cwd: PathBuf::new(), got: Some(version.map(str::to_string)) }
     }
 
-    fn fresh(&self) -> bool {
-        self.got.as_ref().is_some_and(|(at, _)| at.elapsed() < Self::STANDS)
-    }
-
-    /// The version for a session of `cli`; None when it isn't known, or nothing asks for it.
-    pub(super) fn of(&self, cli: Cli) -> Option<&str> {
-        self.got.as_ref()?.1.as_deref().filter(|_| cli.told_by_hook())
+    /// Whether the start waits for the answer.
+    pub(super) fn pending(&self) -> bool {
+        self.got.is_none()
     }
 }
+
+/// What unit tests' sessions run, as they ask no CLI.
+#[cfg(test)]
+const TEST_VERSION: &str = "2.1.355";
 
 /// The token of a project's own GitHub account (`Project::github_account`) for one start of a
 /// ticket's session, which gets it in its environment, so gh and gh's git credential helper act
@@ -626,7 +626,7 @@ impl App {
             name: session,
             launch: start,
             cli: t.cli,
-            version: self.cli_version.of(t.cli),
+            version: self.version_of(t),
         };
         let hooks = t.cli.hooks(&self.exe, &told);
         // The first two name the ticket, for `taskman status` and `taskman add` run in the
@@ -640,15 +640,8 @@ impl App {
             ("TASKMAN_CLI", t.cli.label().into()),
             ("TASKMAN_LAUNCH", start.into()),
         ];
-        // The briefs say `taskman status`; this makes it the running binary, even when taskman
-        // isn't on PATH or another build of it is.
-        if let Some(bin) = &self.bin_dir {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            if let Ok(joined) = std::env::join_paths(
-                std::iter::once(bin.clone()).chain(std::env::split_paths(&path)),
-            ) {
-                env.push(("PATH", joined));
-            }
+        if let Some(path) = self.session_path() {
+            env.push(("PATH", path));
         }
         env.push(("TASKMAN_STATUS_FILE", status.into()));
         // gh prefers it to the terminal's GITHUB_TOKEN, which stays for the tools that read only
@@ -783,11 +776,6 @@ impl App {
         let name = store::session_name(t, &saved.projects, &saved.tickets, &running);
         let mut app =
             Self::from_saved(exe, saved, config, update::Updater::disabled(), Default::default());
-        // Asked now, as the TUI does before a start (`version_wait`). Unit tests never run the
-        // CLIs.
-        if t.cli.told_by_hook() && !cfg!(test) {
-            app.cli_version_read(t.cli.version());
-        }
         // Read now: `taskman resume` waits on nothing else. A token that can't be read leaves the
         // session as it would be without the account, as in the pane, and says why.
         let mut token = None;
@@ -805,6 +793,15 @@ impl App {
         // A running TUI's link is to its own binary, which the sessions it started use too.
         let bin = store::state_dir().join("bin");
         app.bin_dir = if bin.join("taskman").exists() { Some(bin) } else { link_bin(exe) };
+        // Asked now, as the TUI does before a start (`version_wait`). Unit tests never run the
+        // CLIs.
+        if t.cli.told_by_hook() && !cfg!(test) {
+            let got = Some(t.cli.version_in(&t.cwd, app.session_path().as_deref()));
+            let version = CliVersion { id: 0, cwd: t.cwd.clone(), got };
+            if let Some(tv) = app.tickets.iter_mut().find(|tv| tv.t.is(&t.repo, &t.key)) {
+                tv.cli_version = Some(version);
+            }
+        }
         // A start with a token can't fail: only a sandboxed one's settings can.
         app.launch(t, &name, start, Some(&sid), Given::Token(token.as_ref())).ok()
     }
@@ -847,25 +844,60 @@ impl App {
         true
     }
 
-    /// Whether a session of `cli` waits to start for the CLI's version, which the hooks it's given
-    /// go by (`Cli::cant_be_told`): asks in the background unless it was asked a moment ago. One
-    /// that doesn't answer in time leaves the session without the hooks that need it.
-    pub(super) fn version_wait(&mut self, cli: Cli) -> bool {
-        if !cli.told_by_hook() || self.cli_version.fresh() {
+    /// Whether ticket `i`'s session waits to start for its CLI's version (`CliVersion`): asks for
+    /// it, in the background, unless it's asked already. One that doesn't answer in time leaves
+    /// the session without the hooks that need it.
+    pub(super) fn version_wait(&mut self, i: usize) -> bool {
+        let t = &self.tickets[i].t;
+        if !t.cli.told_by_hook() {
             return false;
         }
-        if !std::mem::replace(&mut self.cli_version.asked, true) {
-            let work = move || super::sync::Msg::CliVersion(cli.version());
-            let failed = |_| super::sync::Msg::CliVersion(None);
-            self.reporter().spawn(format!("asking {} its version", cli.product()), work, failed);
+        // Moved to its worktree since, it may run another.
+        match &self.tickets[i].cli_version {
+            Some(v) if v.cwd == t.cwd => return v.pending(),
+            // Unit tests never run a CLI.
+            _ if cfg!(test) => return false,
+            _ => {}
         }
+        self.version_asks += 1;
+        let (id, cli, cwd, path) = (self.version_asks, t.cli, t.cwd.clone(), self.session_path());
+        self.tickets[i].cli_version = Some(CliVersion { id, cwd: cwd.clone(), got: None });
+        let work = move || super::sync::Msg::CliVersion(id, cli.version_in(&cwd, path.as_deref()));
+        let failed = move |_| super::sync::Msg::CliVersion(id, None);
+        self.reporter().spawn(format!("asking {} its version", cli.product()), work, failed);
         true
     }
 
-    /// The CLI's version came, for the starts that wait for it: they go ahead on this tick.
-    pub(super) fn cli_version_read(&mut self, version: Option<String>) {
-        self.cli_version = CliVersion { asked: false, got: Some((Instant::now(), version)) };
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    /// The CLI answered question `id`, for the start that asked: it goes ahead on this tick.
+    pub(super) fn cli_version_read(&mut self, id: u64, version: Option<String>) {
+        let asked = self.tickets.iter_mut().filter_map(|tv| tv.cli_version.as_mut());
+        if let Some(v) = asked.into_iter().find(|v| v.id == id && v.pending()) {
+            v.got = Some(version);
+            self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The version of the CLI `t`'s start under way runs, if it said; None for one that's told of
+    /// messages another way.
+    pub(super) fn version_of(&self, t: &Ticket) -> Option<&str> {
+        let asked = self.tickets.iter().find(|tv| tv.t.is(&t.repo, &t.key));
+        match asked.and_then(|tv| tv.cli_version.as_ref()) {
+            _ if !t.cli.told_by_hook() => None,
+            Some(v) => v.got.as_ref()?.as_deref(),
+            #[cfg(test)]
+            None => Some(TEST_VERSION),
+            #[cfg(not(test))]
+            None => None,
+        }
+    }
+
+    /// The PATH sessions get: taskman's own link first, so that the briefs' `taskman status` is
+    /// the running binary, even when taskman isn't on PATH or another build of it is. None leaves
+    /// it as it is.
+    fn session_path(&self) -> Option<OsString> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(self.bin_dir.clone()?).chain(std::env::split_paths(&path));
+        std::env::join_paths(dirs).ok()
     }
 
     /// gh answered read `id`, for the start that asked: it goes ahead on this tick.
@@ -1022,7 +1054,7 @@ pub(in crate::app) mod tests {
         assert_eq!(app.gh_reads, 3);
         // An answer no start took goes when its start goes another way.
         app.gh_token_read(3, Ok(token));
-        app.tickets[i].drop_gh_answer();
+        app.tickets[i].drop_answers();
         assert!(app.tickets[i].gh_read.is_none());
     }
 
@@ -1358,7 +1390,7 @@ pub(in crate::app) mod tests {
     fn claude_sessions_get_the_hooks_and_allow_list_and_no_other_permissions() {
         let mut app = acme_app();
         // The hooks a newer Claude Code has too: `a_claude_session_gets_the_hooks_its_version_has`.
-        app.cli_version = CliVersion::known(None);
+        knows(&mut app, "ENG-52", None);
         let l = launch_of(&app, "ENG-52");
         // Nothing else: a permission mode or more allowed tools would let a session do more
         // without asking.
@@ -1930,7 +1962,7 @@ pub(in crate::app) mod tests {
             (Some("2.1.60"), false, false),
             (None, false, false),
         ] {
-            app.cli_version = CliVersion::known(version);
+            knows(&mut app, "ENG-52", version);
             let args = launch_of(&app, "ENG-52").args;
             let settings = args.iter().find(|a| a.contains("\"hooks\"")).unwrap();
             let v: serde_json::Value = serde_json::from_str(settings).unwrap();
@@ -1938,11 +1970,38 @@ pub(in crate::app) mod tests {
             assert_eq!(v["hooks"]["CwdChanged"].is_array(), told, "{version:?}");
             assert_eq!(v["hooks"]["Interrupt"].is_array(), interrupts, "{version:?}");
         }
-        assert!(!app.version_wait(Cli::Claude) && !app.version_wait(Cli::Codex));
-        app.cli_version = CliVersion { asked: true, got: None };
-        assert!(app.version_wait(Cli::Claude) && !app.version_wait(Cli::Codex));
-        app.cli_version_read(None);
-        assert!(!app.version_wait(Cli::Claude), "one that doesn't say starts all the same");
+    }
+
+    /// Its start waits for its own answer, asked in the folder it's in; the next asks again.
+    #[test]
+    fn a_start_waits_for_the_version_it_asked_for() {
+        let mut app = acme_app();
+        let i = app.tickets.iter().position(|tv| tv.t.key == "ENG-52").unwrap();
+        let cwd = app.tickets[i].t.cwd.clone();
+        let ask = |id| Some(CliVersion { id, cwd: cwd.clone(), got: None });
+        app.tickets[i].cli_version = ask(7);
+        app.cli_version_read(6, Some("2.1.355".into()));
+        assert!(app.version_wait(i), "another question's answer");
+        app.cli_version_read(7, None);
+        assert!(!app.version_wait(i), "one that doesn't say starts all the same");
+        assert_eq!(app.version_of(&app.tickets[i].t), None);
+        // A start refused lets go of it, answered or not: a later one asks again.
+        for id in [7, 8] {
+            app.tickets[i].cli_version = ask(id);
+            assert!(app.tickets[i].start_pending());
+            app.tickets[i].drop_answers();
+            app.cli_version_read(id, Some("2.1.60".into()));
+            assert!(app.tickets[i].cli_version.is_none());
+        }
+        app.tickets[i].cli_version = ask(9);
+        app.tickets[i].t.cli = Cli::Codex;
+        assert!(!app.version_wait(i));
+    }
+
+    /// As though the CLI had said `version` for `key`'s start.
+    fn knows(app: &mut App, key: &str, version: Option<&str>) {
+        let tv = app.tickets.iter_mut().find(|tv| tv.t.key == key).unwrap();
+        tv.cli_version = Some(CliVersion::known(version));
     }
 
     /// Sandboxed tickets are marked, and the brief says they can't be messaged; nothing of that
@@ -2083,9 +2142,8 @@ pub(in crate::app) mod tests {
 
         Cli::Claude.leave_transcript("sid-52");
         let l = resume().unwrap();
-        let mut pane = offline(saved());
-        // As `resume_launch`, which asks no CLI in a unit test; `tests/launch.rs` compares the two.
-        pane.cli_version = CliVersion::known(None);
+        // Neither asks a CLI for its version in a unit test; `tests/launch.rs` compares the two.
+        let pane = offline(saved());
         let pane = pane.launch(&t, "ENG-52", "1-1", Some("sid-52"), Given::Token(None)).unwrap();
         assert_eq!((&l.program, &l.args, &l.cwd), (&pane.program, &pane.args, &pane.cwd));
         // The same variables, and `taskman` on PATH is the binary that resumed it.

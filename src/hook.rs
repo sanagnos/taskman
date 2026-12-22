@@ -571,22 +571,11 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
     // Which CLI the hook runs for, from what it was told; a session a much older taskman started
     // doesn't say.
     let cli = told.cli.as_deref().map(Cli::from_label);
-    let Some(entry) = entry_for(HookState::from_word(state_arg), &v, &prev) else {
+    let (name, launch) = (told.name.as_deref(), told.launch.as_deref());
+    let Some(out) = next_record(state_arg, &v, &prev, cli, name, launch) else {
         save_limits(path, cli, &v);
         return;
     };
-    let mut out = status_record(
-        entry.state,
-        v["session_id"].as_str(),
-        told.name.as_deref(),
-        &entry.message,
-        crate::util::now(),
-    );
-    out.reason = entry.reason;
-    out.tool = entry.tool;
-    out.input = entry.input;
-    out.launch = told.launch.clone().filter(|l| !l.is_empty());
-    out.background = background(cli, &v, out.launch.as_deref(), &prev);
     let _ = status_file::write(path, &out);
     if let Some(outbox) = sandboxed {
         let _ = crate::outbox::publish(outbox, &out, v["hook_event_name"] == "Stop");
@@ -602,6 +591,50 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
     let dir = session_dir(told.cwd.clone(), &v);
     let stop_by = begun + stop_deadline(told.cli.as_deref());
     log_turn(path, &v, told.repo.as_deref(), dir.as_deref(), stop_by);
+}
+
+/// The record a hook writes over `prev` for its event `v`; None leaves that as it is.
+pub(crate) fn next_record(
+    state_arg: &str,
+    v: &Value,
+    prev: &Record,
+    cli: Option<Cli>,
+    name: Option<&str>,
+    launch: Option<&str>,
+) -> Option<Record> {
+    let entry = entry_for(HookState::from_word(state_arg), v, prev)?;
+    let sid = v["session_id"].as_str();
+    let mut out = status_record(entry.state, sid, name, &entry.message, crate::util::now());
+    out.reason = entry.reason;
+    out.tool = entry.tool;
+    out.input = entry.input;
+    out.launch = launch.filter(|l| !l.is_empty()).map(str::to_string);
+    out.background = background(cli, v, out.launch.as_deref(), prev);
+    if let Some(cli) = cli.filter(|c| c.told_by_hook()) {
+        (out.prompted, out.stopped) = stop(cli, v, prev, out.launch.as_deref());
+    }
+    Some(out)
+}
+
+/// The user's last prompt and whether they stopped a turn since (`Record::prompted`,
+/// `Record::stopped`), after event `v`. Every other event keeps both: a turn another session's
+/// message starts is none of the user's, nor are the tools it runs or its end.
+fn stop(cli: Cli, v: &Value, prev: &Record, launch: Option<&str>) -> (Option<i64>, bool) {
+    // Another start's says nothing of this one: the TUI keeps what it knows of that.
+    let kept = match prev.launch.as_deref() == launch {
+        true => (prev.prompted, prev.stopped),
+        false => (None, false),
+    };
+    match v["hook_event_name"].as_str() {
+        Some("Interrupt") => (kept.0, true),
+        Some("UserPromptSubmit") if cli.typed_by_user(v["prompt"].as_str().unwrap_or("")) => {
+            let ms = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis());
+            // Never the last one's, as when two come at once or the clock was set back.
+            let ms = i64::try_from(ms).unwrap_or(0);
+            (Some(if kept.0 == Some(ms) { ms + 1 } else { ms }), false)
+        }
+        _ => kept,
+    }
 }
 
 /// When this hook started, by its process's record (`process::own_age`), so that what loading it

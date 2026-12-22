@@ -41,6 +41,12 @@ pub enum Approver {
     User,
 }
 
+/// What the CLI prints for `cmd`; None when it doesn't answer in time.
+fn said(cmd: &mut std::process::Command) -> Option<String> {
+    let out = crate::proc::run(cmd, std::time::Duration::from_secs(5)).ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Whether version `v` is `min` or newer; false when it isn't a version.
 fn at_least(v: &str, min: &str) -> bool {
     matches!((crate::update::parse(v), crate::update::parse(min)), (Some(v), Some(m)) if v >= m)
@@ -636,14 +642,50 @@ impl Cli {
     /// The installed version, from `--version`; None when it doesn't answer in time. Runs a
     /// command, so not on the UI thread.
     pub fn version(self) -> Option<String> {
-        let out = self.run_with("--version")?;
-        crate::util::parse_version(&out)
+        let mut cmd = std::process::Command::new(self.program());
+        crate::util::parse_version(&said(cmd.arg("--version"))?)
+    }
+
+    /// `version` of the one a session started in `cwd` with `path` as its PATH would run: a
+    /// version manager picks by folder, and a relative PATH entry or program is looked up from
+    /// there.
+    pub fn version_in(self, cwd: &Path, path: Option<&std::ffi::OsStr>) -> Option<String> {
+        let mut cmd = std::process::Command::new(self.program());
+        cmd.arg("--version").current_dir(cwd);
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+        for var in crate::app::NESTED_ENV {
+            cmd.env_remove(var);
+        }
+        crate::util::parse_version(&said(&mut cmd)?)
+    }
+
+    /// Whether the user wrote `prompt`, which UserPromptSubmit reports: Claude Code runs that hook
+    /// for what it puts in itself too, another session's message or a background task's end
+    /// (taskman's own wake-up is one). A prompt of the user's that starts as one of those counts
+    /// as not theirs.
+    pub fn typed_by_user(self, prompt: &str) -> bool {
+        const PUT_IN: [&str; 5] = [
+            "<task-notification>",
+            "<cross-session-message",
+            "<agent-message",
+            "[Cross-session ",
+            "Another Claude session sent a message",
+        ];
+        match self {
+            Cli::Claude => !PUT_IN.iter().any(|p| prompt.trim_start().starts_with(p)),
+            // It holds its queue after Esc, so any prompt that comes is the user's.
+            Cli::Codex => true,
+        }
     }
 
     /// What the installed CLI says about forking; Err when it doesn't say what a fork needs to
     /// know. Runs commands, so not on the UI thread.
     pub fn probe_fork(self) -> Result<ForkProbe, String> {
-        let help = self.snapshot_option().and_then(|_| self.run_with("--help"));
+        let help = self
+            .snapshot_option()
+            .and_then(|_| said(std::process::Command::new(self.program()).arg("--help")));
         self.fork_probe(self.version(), help.as_deref())
     }
 
@@ -665,14 +707,6 @@ impl Cli {
             }
         };
         Ok(ForkProbe { version, snapshot_off })
-    }
-
-    /// What the CLI prints for `arg`; None when it doesn't answer in time.
-    fn run_with(self, arg: &str) -> Option<String> {
-        let mut cmd = std::process::Command::new(self.program());
-        cmd.arg(arg);
-        let out = crate::proc::run(&mut cmd, std::time::Duration::from_secs(5)).ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// Where it keeps its transcripts. Unit tests get a folder in their state folder, so they can
@@ -773,6 +807,21 @@ mod tests {
         assert!(Cli::Claude.messages_agents() && !Cli::Codex.messages_agents());
         assert!(Cli::Claude.runs_in_background() && !Cli::Codex.runs_in_background());
         assert!(Cli::Claude.switches_conversations() && !Cli::Codex.switches_conversations());
+    }
+
+    #[test]
+    fn what_claude_code_puts_in_is_not_the_users_prompt() {
+        for prompt in [
+            "<task-notification>\n<summary>Stop hook feedback",
+            "<cross-session-message from=\"uds:/run/a.sock\" from-name=\"lead\">hi",
+            "\n[Cross-session idle notice] lead is idle",
+        ] {
+            assert!(!Cli::Claude.typed_by_user(prompt), "{prompt}");
+            assert!(Cli::Codex.typed_by_user(prompt), "{prompt}");
+        }
+        for prompt in ["go on", "", "what is a <task-notification>?"] {
+            assert!(Cli::Claude.typed_by_user(prompt), "{prompt}");
+        }
     }
 
     /// An older Claude Code, or one that didn't say, is never given a hook it doesn't know.

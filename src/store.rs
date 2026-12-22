@@ -1272,6 +1272,36 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(write_renamed(path, bytes, Sync::Lenient)?)
 }
 
+/// Reads a file others may have put there, which must be a regular one of `most` bytes at most.
+/// It's opened without following a link or waiting on a pipe, then checked, so nothing put in its
+/// folder meanwhile can hold up the thread reading it.
+pub fn read_regular(path: &Path, most: u64) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("it isn't a regular file".into());
+    }
+    let mut text = String::new();
+    // Read no further than that, whatever it has grown to since.
+    f.take(most + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
+    if meta.len() > most || text.len() as u64 > most {
+        return Err(format!("it's over {most} bytes, far more than it should hold"));
+    }
+    Ok(text)
+}
+
+/// `write_unsynced` over the name `path` itself: a link there is replaced, and what it leads to
+/// left alone.
+pub fn write_over(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    Ok(write_beside(path, bytes, Sync::None)?)
+}
+
 /// `write_atomic` without the syncs, for a file rewritten all the time whose loss costs nothing:
 /// the inbox heartbeat, of which only the time is read. Syncing it would commit the disk's
 /// journal every second for as long as taskman runs.
@@ -1369,12 +1399,16 @@ pub(crate) static FAIL_DIR_SYNC_AT: std::sync::Mutex<Vec<PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
 fn write_renamed(path: &Path, bytes: &[u8], sync: Sync) -> Result<(), Unlasting> {
+    // A link (stow, home-manager) stays one: the file it leads to is what's written.
+    write_beside(&link_target(path), bytes, sync)
+}
+
+/// `write_renamed` with no link followed: to a file beside `path`, renamed over it.
+fn write_beside(path: &Path, bytes: &[u8], sync: Sync) -> Result<(), Unlasting> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    // A link (stow, home-manager) stays one: the file it leads to is what's written.
-    let path = &link_target(path);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(Unlasting::NotWritten)?;
     }
@@ -1384,7 +1418,10 @@ fn write_renamed(path: &Path, bytes: &[u8], sync: Sync) -> Result<(), Unlasting>
     let tmp = path.with_extension(format!("{}.{n}.tmp", std::process::id()));
     // The file's own mode carries over: a config.json kept at 0600 outside taskman's folder stays
     // so. A new file is the user's alone, whatever the umask.
-    let mode = std::fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
+    let mode = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => m.permissions().mode() & 0o777,
+        _ => 0o600,
+    };
     let write = || -> std::io::Result<()> {
         let mut f =
             std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;

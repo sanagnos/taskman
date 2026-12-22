@@ -94,6 +94,8 @@ pub struct Status {
     /// (`Reason::Stopped`), or the screen in a Claude Code without that hook. Codex keeps that with
     /// the conversation, asleep and resumed too, and so does taskman for a Claude one.
     pub stopped: bool,
+    /// The user's last prompt there, as the hooks' record names it (`Record::prompted`).
+    pub(super) prompted: Option<i64>,
     /// When the session began waiting on the user, in seconds since the epoch, from the hook's
     /// record; none when it waits without one having said so (`queue`).
     pub waiting_since: Option<i64>,
@@ -135,6 +137,7 @@ impl Status {
             esc_at: None,
             permission: false,
             stopped: false,
+            prompted: None,
             waiting_since: None,
             tool: None,
             input: None,
@@ -210,7 +213,7 @@ impl Status {
     /// Whether a key that can stop a turn, or decline a prompt and so stop it, is being watched for
     /// what it did.
     fn watches_a_key(&self) -> bool {
-        self.esc_at.is_some() || self.answered_at.is_some()
+        self.may_be_stopped() || self.answered_at.is_some()
     }
 
     /// A hook wrote the status file: whatever a key or the screen suggested is settled by it.
@@ -291,8 +294,7 @@ impl Status {
         interrupted_lines: impl FnOnce() -> usize,
         selected: bool,
     ) -> Option<AgentState> {
-        let watching =
-            self.answered_at.is_some() || self.esc_at.is_some_and(|at| at.elapsed() < ESC_WINDOW);
+        let watching = self.watches_a_key();
         let seen = Seen {
             quiet,
             since_event: self.last_event.map(|t| t.elapsed()),
@@ -669,6 +671,7 @@ impl App {
             }
             // Answered prompts fire no hook, nor do interrupts in a Claude Code before 2.1.335 or
             // of an unknown version: infer them from the screen.
+            // Only a key pressed just now: gone quiet long after one, it wasn't that.
             let by_key = tv.status.watches_a_key() && cli.told_by_hook();
             if tv.status.state == AgentState::Working
                 && let Some(s) = &tv.session

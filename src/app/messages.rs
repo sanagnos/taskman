@@ -294,6 +294,8 @@ enum Why {
     Deaf,
     /// It runs, and none of its hooks has reported.
     NoHooks,
+    /// It was switched to the sandbox since, where nothing tells it of one.
+    Sandboxed,
     Worktree,
     Away,
     Review,
@@ -422,14 +424,15 @@ impl App {
 
     /// Why ticket `i`'s session isn't sent messages now, if it isn't.
     fn refuses_messages(&self, i: usize, now: Instant) -> Option<String> {
-        let t = &self.tickets[i].t;
-        if self.sandboxed(t) {
-            return Some("it runs sandboxed, and a sandboxed session can't be messaged".into());
-        }
         match self.message_step(i, now) {
             Step::Wait(
-                why
-                @ (Why::Away | Why::Review | Why::Ended | Why::Limit | Why::Deaf | Why::NoHooks),
+                why @ (Why::Sandboxed
+                | Why::Away
+                | Why::Review
+                | Why::Ended
+                | Why::Limit
+                | Why::Deaf
+                | Why::NoHooks),
             ) => self.why_waits(i, why),
             _ => None,
         }
@@ -439,6 +442,7 @@ impl App {
     fn why_waits(&self, i: usize, why: Why) -> Option<String> {
         Some(match why {
             Why::Soon => return None,
+            Why::Sandboxed => "it runs sandboxed, and a sandboxed session can't be messaged".into(),
             Why::FirstTurn => "the user has typed in its session, which has had no turn yet; it \
                                gets the message after its first"
                 .into(),
@@ -471,6 +475,9 @@ impl App {
     /// what its screen shows.
     fn message_step(&self, i: usize, now: Instant) -> Step {
         let tv = &self.tickets[i];
+        if self.sandboxed(&tv.t) {
+            return Step::Wait(Why::Sandboxed);
+        }
         if tv.away.is_some() {
             return Step::Wait(Why::Away);
         }
@@ -501,7 +508,7 @@ impl App {
         if tv.waiting() {
             return Step::Wait(Why::Worktree);
         }
-        if tv.reaping() || tv.preflighting() || tv.gh_pending() {
+        if tv.reaping() || tv.preflighting() || tv.start_pending() {
             return Step::Wait(Why::Soon);
         }
         if !tv.dormant() {
@@ -720,7 +727,11 @@ impl App {
             }
         }
         for (id, to, why) in stuck {
+            let known = self.cant_reach(id, now);
             self.warn(match why {
+                Stuck::Untold if known.is_some() => {
+                    format!("Message {id} still waits for {to}: {}", known.unwrap_or_default())
+                }
                 Stuck::Untold => format!(
                     "Message {id} still waits for {to}, whose session hasn't taken it: look there \
                      for a login, a question or a limit"
@@ -738,6 +749,16 @@ impl App {
                      read message {id}"
                 ),
             });
+        }
+    }
+
+    /// Why the session message `id` is for can't be told of any, when it's known.
+    fn cant_reach(&self, id: u64, now: Instant) -> Option<String> {
+        let p = self.messages.posts.iter().find(|p| p.m.id == id)?;
+        let i = self.tickets.iter().position(|tv| p.is_for(&tv.t))?;
+        match self.message_step(i, now) {
+            Step::Wait(why @ (Why::Sandboxed | Why::Deaf | Why::NoHooks)) => self.why_waits(i, why),
+            _ => None,
         }
     }
 
