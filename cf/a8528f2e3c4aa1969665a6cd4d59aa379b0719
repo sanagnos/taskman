@@ -1,0 +1,20 @@
+docs/message-board.md
+  s_cf26137515db1d::t_42bce9c7784c38 102,133,138,144-146,148,150,154,156,178-184,190,196,198
+  s_cf26137515db1d::t_3a51369a9ce4f0 1-101,103-132,134-137,139-143,147,149,151-153,155,157-177,185-189,191-195,197
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cfa8528f2e3c4aa1969665a6cd4d59aa379b0719",
+  "prompts": {},
+  "sessions": {
+    "s_cf26137515db1d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9349859a-82a7-4e12-9b92-1f974a990082",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    }
+  }
+}
