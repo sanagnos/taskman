@@ -137,6 +137,38 @@ fn a_board_that_is_off_says_so_to_every_command() {
     assert!(!dir.join("state/taskman/posts").exists());
 }
 
+/// A text that takes its time on standard input is posted only if the board is still on by then.
+#[test]
+fn a_board_turned_off_while_the_text_comes_takes_no_post() {
+    let dir = common::scratch_dir("posts-off-meanwhile");
+    let repo = acme(&dir, true);
+    assert!(posts(&dir, &repo, None, &["add", "question", "Anyone?"]).0);
+    let started = |args: &[&str]| {
+        let mut cmd = command(&dir, &repo, Some("ENG-1"), args);
+        cmd.stdin(Stdio::piped()).spawn().unwrap()
+    };
+    let mut waiting = [started(&["add", "finding", "-"]), started(&["reply", "1", "-"])];
+    let state = dir.join("state/taskman/tickets.json");
+    let on = std::fs::read_to_string(&state).unwrap();
+    let mut input: Vec<_> = waiting.iter_mut().map(|c| c.stdin.take().unwrap()).collect();
+    // Time enough for one that reads the state first to have done so; a slow machine only makes
+    // the test miss that, never fail.
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::write(&state, on.replace("\"message_board\":true", "\"message_board\":false"))
+        .unwrap();
+    for input in &mut input {
+        input.write_all(b"late").unwrap();
+    }
+    drop(input);
+    for child in waiting {
+        let (done, said) = result(&child.wait_with_output().unwrap());
+        assert!(!done && said.contains("The message board is off"), "{said}");
+    }
+    std::fs::write(&state, on).unwrap();
+    let (_, list) = posts(&dir, &repo, None, &["--full"]);
+    assert!(list.contains("Anyone?") && !list.contains("late"), "{list}");
+}
+
 /// Commands are processes of their own: none loses another's reply.
 #[test]
 fn commands_at_once_lose_nothing() {

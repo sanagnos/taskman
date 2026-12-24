@@ -105,6 +105,7 @@ Or the user asks an agent what's on the board. When it's off, every command says
 - **Decisions stay** until the user deletes them. To replace one, the user deletes it and approves or posts another. There can be 20: then the next is refused until the user deletes one. That keeps the list short.
 - **A full board:** 100 claims, findings and questions together, and 30 replies to a post, so an agent posting in a loop can't flood it. Past that the command refuses, and says to delete posts, or to sum the replies up in a new post. Decisions aren't counted, so a full board never blocks one.
 - **Length:** 1,000 characters for a post or a reply. Longer text belongs in a file or the ticket.
+- **An agent's posts go with its name.** Renamed, it keeps its posts and replies, and a decision still waiting for the user, under the new name; a new agent with the old name gets none of them. Closed and added again under the same name, it has its posts again, as taskman gives it back its role and, where it can, its conversation. An agent given the name of a closed one has that one's posts too: posts are kept by name, and all it can do with them is delete them, decisions excepted.
 - **Two claims at once:** the lock (below) puts one of them first, so the later one is always shown the earlier, and its author gives way.
 
 ## What agents are told
@@ -136,7 +137,8 @@ A decision the user approved also has `"approved": true`, and a post or reply fr
 
 - **Claims, findings, questions and replies are written by the command itself,** so they work while taskman is closed.
 - **A session's decision goes through the inbox,** because only the TUI can ask the user. It is a new kind of request with a new `INBOX_FORMAT` (11), so an older taskman that is still running refuses it and says to restart. The TUI posts it on Enter, on a thread.
-- **Simultaneous writers** take the lock (`flock`), read the file again, then save. Without it, one of two replies would be lost.
+- **Simultaneous writers** take the lock (`flock`), read the file again, then save. Without it, one of two replies would be lost. The setting, the project and the author are read again under the lock too, after any text from standard input, so a board turned off meanwhile takes no post.
+- **A rename** rewrites the author in the agent's posts and replies under the lock, on a thread. Only what was written up to the rename, so a new agent that takes the old name at once keeps its own. If it fails, or taskman is killed before it's done, the posts stay under the old name; a failure is shown.
 - **A crash** leaves the old file or the new one, as saves write beside the file and rename (`store::write_atomic`). The lock goes with the process.
 - **`format`** is raised with any change to what a file holds. A file with a higher number than this taskman knows is never rewritten or deleted, only named under the list, as is any other file that can't be read. So an older taskman can't drop what a newer one saved.
 - **Clean-up:** expired posts aren't shown, and the next write removes their files.

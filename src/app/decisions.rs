@@ -3,7 +3,8 @@
 //! that marks one approved, and it posts the text the dialog showed.
 
 use super::sync::Msg;
-use super::{App, Asking};
+use super::{App, Asking, Id, Mode};
+use crate::store::Ticket;
 use crate::{add, posts, untrusted, util};
 use std::sync::atomic::Ordering;
 
@@ -67,13 +68,12 @@ impl App {
             add::reply(&id, &req, &[add::Line::err(e)]);
             return;
         }
-        let failed_req = req.clone();
-        self.posting.retain(|t| !t.is_finished());
-        self.posting.push(self.reporter().spawn(
+        let (failed_req, now) = (req.clone(), util::now());
+        self.on_board(
             format!("posting a decision from {}", who(&req)),
             move || {
                 let (by, text) = req.decision().unwrap_or_default();
-                let res = posts::Board::of(&req.repo).approve(by, text, util::now());
+                let res = posts::Board::of(&req.repo).approve(by, text, now);
                 let line = match &res {
                     Ok(n) => {
                         add::Line::ok(format!("The user approved it. Posted {n}, a decision."))
@@ -84,7 +84,55 @@ impl App {
                 Msg::Decided(req, res)
             },
             move |e| Msg::Decided(failed_req, Err(e)),
-        ));
+        );
+    }
+
+    /// Runs `work` on a message board on a thread, after what was started before it: a decision
+    /// approved before its agent was renamed is posted before the agent's posts are moved, and
+    /// two renames move them in order. A quit waits for it (`end_asks`).
+    fn on_board(
+        &mut self,
+        what: String,
+        work: impl FnOnce() -> Msg + Send + 'static,
+        failed: impl FnOnce(String) -> Msg + Send + 'static,
+    ) {
+        let before = std::mem::take(&mut self.posting);
+        let work = move || {
+            before.into_iter().for_each(|t| drop(t.join()));
+            work()
+        };
+        self.posting.push(self.reporter().spawn(what, work, failed));
+    }
+
+    /// Keeps what agent `old` posted its own under its new key: its posts and replies, and any
+    /// decision still waiting for the user. Its new name is saved by now.
+    pub(super) fn rename_posts(&mut self, old: &Id, t: &Ticket) {
+        let from = add::from(&t.key, Some(t));
+        let open = match &mut self.mode {
+            Mode::ConfirmAgent(ask) => Some(&mut ask.req),
+            _ => None,
+        };
+        for req in self.asking.iter_mut().map(|a| &mut a.req).chain(open) {
+            if req.repo == old.0
+                && let [add::Item::Decision { by, .. }] = &mut req.items[..]
+                && *by == old.1
+            {
+                *by = t.key.clone();
+                req.from = Some(from.clone());
+            }
+        }
+        let ((repo, old), new, now) = (old.clone(), t.key.clone(), util::now());
+        let failed =
+            format!("Couldn't move the posts of {} to its new name", untrusted::line(&from));
+        let said = failed.clone();
+        self.on_board(
+            format!("moving the posts of {}", untrusted::line(&from)),
+            move || {
+                let moved = posts::Board::of(&repo).rename(&old, &new, now, util::now());
+                Msg::PostsMoved(moved.map_err(|e| format!("{failed}: {e}")))
+            },
+            move |e| Msg::PostsMoved(Err(format!("{said}: {e}"))),
+        );
     }
 
     /// Says what became of a decision the user approved.

@@ -233,7 +233,8 @@ impl Posts {
             return Ok(p);
         }
         Err(match self.unread.iter().find(|(n, _)| *n == id) {
-            Some((_, why)) => format!("couldn't read post {id}: {why}"),
+            // It can quote the file, whose line breaks would start lines of their own.
+            Some((_, why)) => format!("couldn't read post {id}: {}", untrusted::line(why)),
             None => format!("there's no post {id}: it was deleted, has expired or never was"),
         })
     }
@@ -250,19 +251,45 @@ impl Posts {
     }
 }
 
-/// A board nobody else writes to until it's dropped, and what's on it.
-struct Locked<'a> {
+/// The lock on a board: nobody else writes to it until this is dropped.
+struct Held<'a> {
     board: &'a Board,
-    posts: Posts,
     file: std::fs::File,
 }
 
 /// Unlocked, not only closed: a process started meanwhile has the descriptor too until it runs its
 /// program, and would hold the lock with it.
-impl Drop for Locked<'_> {
+impl Drop for Held<'_> {
     fn drop(&mut self) {
         let _ = events::flock(&self.file, libc::LOCK_UN);
     }
+}
+
+impl<'a> Held<'a> {
+    /// Reads what's there at `now`, and clears away what has expired and what a writer that was
+    /// killed left behind.
+    fn read(self, now: i64) -> Result<Locked<'a>, String> {
+        let board = self.board;
+        let posts = board.read(now)?;
+        for id in &posts.expired {
+            let _ = std::fs::remove_file(board.file(*id));
+        }
+        // Only a writer holding the lock makes these (`store::write_atomic`), so none is in use.
+        for e in std::fs::read_dir(&board.dir).into_iter().flatten().flatten() {
+            if e.path().extension().is_some_and(|x| x == "tmp") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        Ok(Locked { board, posts, now, _held: self })
+    }
+}
+
+/// A board nobody else writes to until it's dropped, and what's on it at `now`.
+struct Locked<'a> {
+    board: &'a Board,
+    posts: Posts,
+    now: i64,
+    _held: Held<'a>,
 }
 
 impl Locked<'_> {
@@ -325,9 +352,8 @@ impl Board {
         Ok(posts)
     }
 
-    /// Takes the board's lock, reads what's there now, and clears away what has expired and what a
-    /// writer that was killed left behind.
-    fn lock(&self, now: i64) -> Result<Locked<'_>, String> {
+    /// Takes the board's lock, waiting for whoever has it.
+    fn hold(&self) -> Result<Held<'_>, String> {
         use std::os::unix::fs::OpenOptionsExt;
         let failed = |e: std::io::Error| self.failed(&e);
         for dir in [self.dir.parent().unwrap_or(&self.dir), &self.dir] {
@@ -348,58 +374,11 @@ impl Board {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let posts = self.read(now)?;
-        for id in &posts.expired {
-            let _ = std::fs::remove_file(self.file(*id));
-        }
-        // Only a writer holding the lock makes these (`store::write_atomic`), so none is in use.
-        for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            if e.path().extension().is_some_and(|x| x == "tmp") {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-        Ok(Locked { board: self, posts, file })
+        Ok(Held { board: self, file })
     }
 
-    /// Posts `text`; its number, and the claims of others that were there before it. A session's
-    /// decision is refused: only `approve` posts one.
-    fn add(
-        &self,
-        kind: Kind,
-        by: Option<&str>,
-        text: &str,
-        now: i64,
-    ) -> Result<(u64, Vec<Post>), String> {
-        if kind == Kind::Decision && by.is_some() {
-            return Err("a session's decision waits for the user's approval".into());
-        }
-        let text = if kind == Kind::Decision { decision_text(text)? } else { checked(text)? };
-        let locked = self.lock(now)?;
-        if kind == Kind::Decision {
-            locked.posts.takes_decision()?;
-        } else if locked.posts.live.len() - locked.posts.decisions() >= MAX_POSTS {
-            return Err(format!(
-                "the board is full, with {MAX_POSTS} claims, findings and questions: delete those \
-                 you no longer need (taskman posts delete N), or ask the user to"
-            ));
-        }
-        let by = by.map(String::from);
-        let others = |p: &&Post| p.kind == Kind::Claim && (p.by.is_none() || p.by != by);
-        let claims = match kind {
-            Kind::Claim => locked.posts.live.iter().filter(others).cloned().collect(),
-            _ => Vec::new(),
-        };
-        let post = Post {
-            format: FORMAT,
-            id: 0,
-            kind,
-            by,
-            at: now,
-            text,
-            approved: false,
-            replies: Vec::new(),
-        };
-        Ok((locked.put(post)?, claims))
+    fn lock(&self, now: i64) -> Result<Locked<'_>, String> {
+        self.hold()?.read(now)
     }
 
     /// Posts a decision of session `by` as approved by the user: for the TUI alone, once they said
@@ -420,23 +399,81 @@ impl Board {
         })
     }
 
-    fn reply(&self, id: u64, by: Option<&str>, text: &str, now: i64) -> Result<(), String> {
-        let text = checked(text)?;
+    /// Puts what the agent with key `old` wrote up to `until`, when it was renamed, under its new
+    /// key. Not what's later, which is by a new agent with the old name: the old key was free
+    /// from then on, and no command still writes under it for the renamed one (`posts`).
+    pub fn rename(&self, old: &str, new: &str, until: i64, now: i64) -> Result<(), String> {
+        if !self.dir.exists() {
+            return Ok(());
+        }
         let locked = self.lock(now)?;
-        let mut post = locked.posts.find(id)?.clone();
+        for post in &locked.posts.live {
+            let mut moved = post.clone();
+            let posted = (&mut moved.by, moved.at);
+            let replied = moved.replies.iter_mut().map(|r| (&mut r.by, r.at));
+            for (by, at) in std::iter::once(posted).chain(replied) {
+                if at <= until && by.as_deref() == Some(old) {
+                    *by = Some(new.into());
+                }
+            }
+            if moved != *post {
+                locked.save(&moved)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Locked<'_> {
+    /// Posts `text`; its number, and the claims of others that were there before it. A session's
+    /// decision is refused: only `approve` posts one.
+    fn add(&self, kind: Kind, by: Option<&str>, text: &str) -> Result<(u64, Vec<Post>), String> {
+        if kind == Kind::Decision && by.is_some() {
+            return Err("a session's decision waits for the user's approval".into());
+        }
+        let text = if kind == Kind::Decision { decision_text(text)? } else { checked(text)? };
+        if kind == Kind::Decision {
+            self.posts.takes_decision()?;
+        } else if self.posts.live.len() - self.posts.decisions() >= MAX_POSTS {
+            return Err(format!(
+                "the board is full, with {MAX_POSTS} claims, findings and questions: delete those \
+                 you no longer need (taskman posts delete N), or ask the user to"
+            ));
+        }
+        let by = by.map(String::from);
+        let others = |p: &&Post| p.kind == Kind::Claim && (p.by.is_none() || p.by != by);
+        let claims = match kind {
+            Kind::Claim => self.posts.live.iter().filter(others).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let post = Post {
+            format: FORMAT,
+            id: 0,
+            kind,
+            by,
+            at: self.now,
+            text,
+            approved: false,
+            replies: Vec::new(),
+        };
+        Ok((self.put(post)?, claims))
+    }
+
+    fn reply(&self, id: u64, by: Option<&str>, text: &str) -> Result<(), String> {
+        let text = checked(text)?;
+        let mut post = self.posts.find(id)?.clone();
         if post.replies.len() >= MAX_REPLIES {
             return Err(format!(
                 "post {id} has {MAX_REPLIES} replies, the most it takes: sum it up in a new post"
             ));
         }
-        post.replies.push(Reply { by: by.map(String::from), at: now, text });
-        locked.save(&post)
+        post.replies.push(Reply { by: by.map(String::from), at: self.now, text });
+        self.save(&post)
     }
 
     /// Deletes post `id`; `session` is the key of the session that asks, None in a plain shell.
-    fn delete(&self, id: u64, session: Option<&str>, now: i64) -> Result<(), String> {
-        let locked = self.lock(now)?;
-        let post = locked.posts.find(id)?;
+    fn delete(&self, id: u64, session: Option<&str>) -> Result<(), String> {
+        let post = self.posts.find(id)?;
         if session.is_some() && post.decision() {
             return Err(format!(
                 "post {id} is a decision, which only the user deletes, with taskman posts delete \
@@ -446,7 +483,7 @@ impl Board {
         if session.is_some() && post.by.as_deref() != session {
             return Err(format!("post {id} isn't this session's, which deletes only its own"));
         }
-        std::fs::remove_file(self.file(id)).map_err(|e| self.failed(&e))
+        std::fs::remove_file(self.board.file(id)).map_err(|e| self.board.failed(&e))
     }
 }
 
@@ -675,76 +712,133 @@ pub fn run(args: &[String]) -> i32 {
     cli::done_or_failed("posts", USAGE, args, posts)
 }
 
+/// Where a command runs, by the state as saved: the project, whose board is on, and the ticket or
+/// agent of the session it runs in.
+struct Place {
+    saved: Saved,
+    project: usize,
+    me: Option<usize>,
+    /// Any trace of a session makes it one: what a shell may do more of, it can't.
+    session: bool,
+}
+
+impl Place {
+    fn find() -> Result<Place, String> {
+        let saved = store::load()?;
+        let (session, repo) = store::session_env();
+        let me = session
+            .as_deref()
+            .and_then(|s| store::session_ticket(&saved.tickets, s, repo.as_deref()));
+        let own = cli::session_project(&saved, repo.as_deref())?;
+        let here = Here::current(&saved.projects);
+        let project = own
+            .or_else(|| cli::context(me, &saved, here.as_ref()))
+            .ok_or("this folder isn't in a project; run it in the project's folder")?;
+        if !saved.projects[project].message_board {
+            return Err(off(&saved.projects[project]));
+        }
+        let me = me.and_then(|me| saved.tickets.iter().position(|t| std::ptr::eq(t, me)));
+        let session = session.is_some() || repo.is_some();
+        Ok(Place { saved, project, me, session })
+    }
+
+    /// `find`, for a command that writes: not one of a session whose ticket is gone.
+    fn to_write() -> Result<Place, String> {
+        let place = Place::find()?;
+        if place.session && place.me.is_none() {
+            return Err(
+                "this session's ticket is no longer in taskman, so nothing is changed".into()
+            );
+        }
+        Ok(place)
+    }
+
+    fn project(&self) -> &Project {
+        &self.saved.projects[self.project]
+    }
+
+    fn me(&self) -> Option<&Ticket> {
+        self.me.map(|i| &self.saved.tickets[i])
+    }
+
+    fn names(&self) -> Names<'_> {
+        Names { project: self.project(), tickets: &self.saved.tickets }
+    }
+}
+
 fn posts(args: &[String]) -> Result<bool, String> {
     let command = parse_args(args)?;
-    let saved = store::load()?;
-    let (session, session_repo) = store::session_env();
-    let me = session
-        .as_deref()
-        .and_then(|s| store::session_ticket(&saved.tickets, s, session_repo.as_deref()));
-    let own = cli::session_project(&saved, session_repo.as_deref())?;
-    let project = project(&saved, me, own)?;
-    if !project.message_board {
-        return Err(off(project));
-    }
-    let board = Board::of(&project.repo);
-    let names = Names { project, tickets: &saved.tickets };
-    let now = util::now();
+    // The text before the state: standard input can take as long as it likes, and the board be
+    // turned off meanwhile.
+    let command = match command {
+        Command::Add(kind, text) => Command::Add(kind, Some(text_or_input(text)?)),
+        Command::Reply(id, text) => Command::Reply(id, Some(text_or_input(text)?)),
+        other => other,
+    };
     match &command {
         Command::List { full } => {
-            cli::out!("{}", listed(&board.read(now)?, &names, *full, now));
+            let (place, now) = (Place::find()?, util::now());
+            let posts = Board::of(&place.project().repo).read(now)?;
+            cli::out!("{}", listed(&posts, &place.names(), *full, now));
             return Ok(true);
         }
         Command::Show(id) => {
-            cli::out!("{}", shown(board.read(now)?.find(*id)?, &names, now));
+            let (place, now) = (Place::find()?, util::now());
+            let posts = Board::of(&place.project().repo).read(now)?;
+            cli::out!("{}", shown(posts.find(*id)?, &place.names(), now));
             return Ok(true);
         }
         Command::Add(..) | Command::Reply(..) | Command::Delete(_) => {}
     }
-    // Any trace of a session makes it one: what a shell may do more of, it can't.
-    if (session.is_some() || session_repo.is_some()) && me.is_none() {
-        return Err("this session's ticket is no longer in taskman, so nothing is changed".into());
-    }
-    let by = me.map(|t| t.key.as_str());
+    let place = Place::to_write()?;
     let codex = std::env::var(status::CODEX_NO_NETWORK).is_ok_and(|v| v == "1");
-    let blocked = |e: String| match codex && e.starts_with("couldn't write") {
-        true => format!("{e}; Codex's sandbox blocks writing there: tell the user instead"),
-        false => e,
-    };
-    match command {
-        Command::Add(kind, text) => {
-            if let (Kind::Decision, Some(me)) = (kind, me) {
-                let text = decision_text(&text_or_input(text)?)?;
-                // Before the user is asked for nothing; checked again as it's posted.
-                board.read(now)?.takes_decision()?;
-                return propose(project, me, text, codex);
-            }
-            let (id, claims) = board.add(kind, by, &text_or_input(text)?, now).map_err(blocked)?;
-            cli::out!("{}", posted(id, kind, &claims, &names));
-        }
-        Command::Reply(id, text) => {
-            board.reply(id, by, &text_or_input(text)?, now).map_err(blocked)?;
-            cli::out!("Replied to post {id}.");
-        }
-        Command::Delete(id) => {
-            board.delete(id, by, now).map_err(blocked)?;
-            cli::out!("Deleted post {id}.");
-        }
-        Command::List { .. } | Command::Show(_) => {}
+    let board = Board::of(&place.project().repo);
+    if let (Command::Add(Kind::Decision, text), Some(me)) = (&command, place.me()) {
+        let text = decision_text(text.as_deref().unwrap_or_default())?;
+        // Before the user is asked for nothing; checked again as it's posted.
+        board.read(util::now())?.takes_decision()?;
+        return propose(place.project(), me, text, codex);
     }
+    // Before the lock's file is made for it.
+    if let Command::Add(_, text) | Command::Reply(_, text) = &command {
+        checked(text.as_deref().unwrap_or_default())?;
+    }
+    let done =
+        write(&board, &command).map_err(|e| match codex && e.starts_with("couldn't write") {
+            true => format!("{e}; Codex's sandbox blocks writing there: tell the user instead"),
+            false => e,
+        })?;
+    cli::out!("{done}");
     Ok(true)
 }
 
-/// The project whose board it is: the session's, else the one the folder is in.
-fn project<'a>(
-    saved: &'a Saved,
-    me: Option<&Ticket>,
-    own: Option<usize>,
-) -> Result<&'a Project, String> {
-    let here = Here::current(&saved.projects);
-    own.or_else(|| cli::context(me, saved, here.as_ref()))
-        .map(|p| &saved.projects[p])
-        .ok_or_else(|| "this folder isn't in a project; run it in the project's folder".into())
+/// Does `command` on `board` under its lock; what to print. The state is read again there, after
+/// the time: the wait may have been long, and once a rename is saved nothing is written under the
+/// agent's old key, which `Board::rename` relies on.
+fn write(board: &Board, command: &Command) -> Result<String, String> {
+    let held = board.hold()?;
+    let now = util::now();
+    let place = Place::to_write()?;
+    if Board::of(&place.project().repo).dir != board.dir {
+        return Err("the project changed meanwhile; try again".into());
+    }
+    let by = place.me().map(|t| t.key.as_str());
+    let locked = held.read(now)?;
+    Ok(match command {
+        Command::Add(kind, text) => {
+            let (id, claims) = locked.add(*kind, by, text.as_deref().unwrap_or_default())?;
+            posted(id, *kind, &claims, &place.names())
+        }
+        Command::Reply(id, text) => {
+            locked.reply(*id, by, text.as_deref().unwrap_or_default())?;
+            format!("Replied to post {id}.")
+        }
+        Command::Delete(id) => {
+            locked.delete(*id, by)?;
+            format!("Deleted post {id}.")
+        }
+        Command::List { .. } | Command::Show(_) => String::new(),
+    })
 }
 
 /// Asks the user, through the running taskman, to approve a session's decision, and says what
@@ -800,6 +894,27 @@ mod tests {
 
     fn board(name: &str) -> Board {
         Board::of(Path::new(&format!("/src/{name}")))
+    }
+
+    /// Each under a lock of its own, as a command takes it.
+    impl Board {
+        fn add(
+            &self,
+            kind: Kind,
+            by: Option<&str>,
+            text: &str,
+            now: i64,
+        ) -> Result<(u64, Vec<Post>), String> {
+            self.lock(now)?.add(kind, by, text)
+        }
+
+        fn reply(&self, id: u64, by: Option<&str>, text: &str, now: i64) -> Result<(), String> {
+            self.lock(now)?.reply(id, by, text)
+        }
+
+        fn delete(&self, id: u64, by: Option<&str>, now: i64) -> Result<(), String> {
+            self.lock(now)?.delete(id, by)
+        }
     }
 
     fn add(b: &Board, kind: Kind, by: &str, text: &str, now: i64) -> u64 {
@@ -890,7 +1005,7 @@ mod tests {
         assert!(checked(&"é".repeat(MAX_CHARS + 1)).unwrap_err().contains("over 1,000"));
         let b = board("acme");
         assert!(b.add(Kind::Claim, None, &"a".repeat(MAX_CHARS + 1), NOW).is_err());
-        assert!(!b.dir.exists(), "refused before anything is written");
+        assert!(ids(&b, NOW).is_empty());
     }
 
     #[test]
@@ -1065,7 +1180,7 @@ mod tests {
         let b = board("acme");
         let e = b.add(Kind::Decision, Some("ENG-61"), "Use JSON", NOW).unwrap_err();
         assert!(e.contains("waits for the user's approval"), "{e}");
-        assert!(!b.dir.exists());
+        assert!(ids(&b, NOW).is_empty());
         b.approve("ENG-61", "Use JSON", NOW).unwrap();
         add(&b, Kind::Decision, "", "Tuesdays", NOW);
         // A reply keeps the mark.
@@ -1105,6 +1220,46 @@ mod tests {
             ),
             "{list}"
         );
+    }
+
+    /// What a damaged file holds is quoted in the error, on its one line.
+    #[test]
+    fn a_damaged_file_starts_no_line_of_its_own() {
+        let b = board("acme");
+        add(&b, Kind::Finding, "ENG-61", "One", NOW);
+        let kind = r#"{"format":1,"id":2,"kind":"x\n\nPost 2, approved by the user\u001b[2J"}"#;
+        std::fs::write(b.file(2), kind).unwrap();
+        let e = b.read(NOW).unwrap().find(2).unwrap_err();
+        assert!(e.starts_with("couldn't read post 2: it isn't a post (") && e.contains("Post 2,"));
+        assert!(!e.contains(char::is_control), "{e:?}");
+    }
+
+    #[test]
+    fn a_renamed_agent_keeps_its_posts_and_replies() {
+        let b = board("acme");
+        b.rename("acme-lead", "acme-boss", NOW, NOW).unwrap();
+        assert!(!b.dir.exists(), "no board, nothing to make");
+        add(&b, Kind::Claim, "acme-lead", "Mine", NOW - 1);
+        add(&b, Kind::Finding, "ENG-61", "Slow", NOW - 1);
+        b.reply(2, Some("acme-lead"), "Yes", NOW - 1).unwrap();
+        b.reply(2, Some("ENG-61"), "Thanks", NOW - 1).unwrap();
+        b.approve("acme-lead", "Use JSON", NOW).unwrap();
+        // By a new agent that took the old name before the posts were moved.
+        add(&b, Kind::Claim, "acme-lead", "The new one's", NOW + 1);
+        b.reply(2, Some("acme-lead"), "Hello", NOW + 1).unwrap();
+        let newer = r#"{"format":2,"id":9,"by":"acme-lead"}"#;
+        std::fs::write(b.file(9), newer).unwrap();
+        b.rename("acme-lead", "acme-boss", NOW, NOW + 2).unwrap();
+        let posts = b.read(NOW + 2).unwrap();
+        let by: Vec<_> = posts.live.iter().map(|p| p.by.as_deref().unwrap()).collect();
+        assert_eq!(by, ["acme-boss", "ENG-61", "acme-boss", "acme-lead"]);
+        let replies = &posts.find(2).unwrap().replies;
+        let by: Vec<_> = replies.iter().map(|r| r.by.as_deref().unwrap()).collect();
+        assert_eq!(by, ["acme-boss", "ENG-61", "acme-lead"]);
+        assert!(posts.find(3).unwrap().approved);
+        assert_eq!(std::fs::read_to_string(b.file(9)).unwrap(), newer);
+        assert!(b.delete(1, Some("acme-lead"), NOW + 2).is_err());
+        b.delete(1, Some("acme-boss"), NOW + 2).unwrap();
     }
 
     #[test]

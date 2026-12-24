@@ -142,6 +142,8 @@ pub(super) enum Msg {
     Created(String, add::Request, Vec<Result<crate::tracker::Created, String>>),
     /// A decision the user approved is posted, or couldn't be: the request, and its number.
     Decided(add::Request, Result<u64, String>),
+    /// A renamed agent's posts are under its new key, or why they aren't.
+    PostsMoved(Result<(), String>),
     /// Whether a project's folder can show PRs, checked again, and the GitHub account of the
     /// project's it was checked for (`Project::github_account`), with the remotes' hosts it went
     /// by (`GhCheck::hosts`).
@@ -506,6 +508,8 @@ impl App {
                 Msg::Closed(text) => toasts.push((Level::Info, text)),
                 Msg::Created(id, req, made) => self.created(&id, &req, made),
                 Msg::Decided(req, res) => self.decided(&req, res),
+                Msg::PostsMoved(Ok(())) => {}
+                Msg::PostsMoved(Err(e)) => toasts.push((Level::Error, e)),
                 Msg::Notify(text) => {
                     let tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
                     self.notify_out.push(crate::notify::escape(&text, tmux));

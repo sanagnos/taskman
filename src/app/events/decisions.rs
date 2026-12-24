@@ -235,3 +235,45 @@ fn a_projects_board_is_turned_on_in_its_settings() {
     assert!(saved().projects[0].message_board);
     assert!(!saved().projects[1].message_board);
 }
+
+/// The posts an agent wrote stay its own under its new name, as does a decision still waiting for
+/// the user; a new agent with the old name gets neither.
+#[test]
+fn a_renamed_agent_keeps_its_posts_and_its_waiting_decision() {
+    let mut app = board_app();
+    let until = crate::util::now() + 60;
+    for (id, text) in [("0001", "Use JSON"), ("0002", "Use tabs"), ("0003", "Use UTC")] {
+        propose(id, "acme-lead", text, until);
+    }
+    asked(&mut app);
+    // Approved and not yet posted, perhaps, as the agent is renamed.
+    app.on_key(key(KeyCode::Enter));
+    let i = app.tickets.iter().position(|tv| tv.t.key == "acme-lead").unwrap();
+    app.rename_agent(i, "boss").unwrap();
+    app.rename_agent(i, "chief").unwrap();
+    // The next is asked under the new name.
+    app.ask_next();
+    armed(&mut app);
+    let Mode::ConfirmAgent(ask) = &app.mode else { panic!("no dialog") };
+    assert_eq!(ask.req.decision(), Some(("acme-chief", "Use tabs")));
+    assert_eq!(ask.req.from.as_deref(), Some("✦ chief"));
+    app.on_key(key(KeyCode::Enter));
+    // Quitting waits for all of it.
+    app.stop_sessions();
+    let by: Vec<_> = posts().iter().map(|p| p["by"].clone()).collect();
+    assert_eq!(by, ["acme-chief", "acme-chief"]);
+}
+
+/// An agent closed and added again under its name is the same one to taskman, which gives it its
+/// role and conversation back, and so its posts.
+#[test]
+fn an_agent_added_again_under_its_name_has_its_posts() {
+    let mut app = board_app();
+    let board = Board::of("/src/acme".as_ref());
+    board.approve("acme-lead", "Use JSON", crate::util::now()).unwrap();
+    let i = app.tickets.iter().position(|tv| tv.t.key == "acme-lead").unwrap();
+    assert!(app.close_at(i).is_ok());
+    app.add_agent(0, "lead", store::Cli::Claude, None, false).unwrap();
+    assert!(app.tickets.iter().any(|tv| tv.t.key == "acme-lead"));
+    assert_eq!(posts()[0]["by"], "acme-lead");
+}

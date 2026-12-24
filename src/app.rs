@@ -529,7 +529,8 @@ pub struct App {
     asking: std::collections::VecDeque<Asking>,
     /// Looks at the folders `taskman project add` requests name (`project_ask`).
     looks: project_ask::Looks,
-    /// The threads posting decisions the user approved; a quit waits for them (`end_asks`).
+    /// The threads writing to message boards, each waiting for the one before (`on_board`); a quit
+    /// waits for them (`end_asks`).
     posting: Vec<std::thread::JoinHandle<()>>,
     /// `taskman close` requests whose PRs were looked up, by inbox id, waiting until nothing
     /// refers to a ticket by its place in the list (`close_next`).
