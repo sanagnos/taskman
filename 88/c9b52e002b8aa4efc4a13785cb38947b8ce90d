@@ -1,0 +1,19 @@
+docs/noticeboard.md
+  s_cf26137515db1d::t_f19a03fecae147 1-233
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "88c9b52e002b8aa4efc4a13785cb38947b8ce90d",
+  "prompts": {},
+  "sessions": {
+    "s_cf26137515db1d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9349859a-82a7-4e12-9b92-1f974a990082",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    }
+  }
+}
