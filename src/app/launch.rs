@@ -1419,7 +1419,8 @@ pub(in crate::app) mod tests {
                 "Bash(taskman move:*)",
                 "Bash(taskman wake:*)",
                 "Bash(taskman send:*)",
-                "Bash(taskman read:*)"
+                "Bash(taskman read:*)",
+                "Bash(taskman posts:*)"
             ]),
             "`taskman close` stops sessions and removes worktrees, so the session's permission settings decide"
         );

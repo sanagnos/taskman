@@ -19,6 +19,7 @@ mod add_form;
 mod answer;
 #[cfg(target_os = "linux")]
 mod clones;
+mod decisions;
 mod feed;
 mod find;
 mod folders;

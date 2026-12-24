@@ -121,6 +121,9 @@ pub struct Project {
     /// other (`cage::config_layout`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_links: Vec<(String, String)>,
+    /// Whether its sessions and the user can leave each other posts (`posts`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_board: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -2969,6 +2972,7 @@ pub(crate) mod tests {
             sandbox_readable: Vec::new(),
             sandbox_hosts: Vec::new(),
             sandbox_links: Vec::new(),
+            message_board: false,
             extra: Default::default(),
         };
         let reload = |p: Project| {

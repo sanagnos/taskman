@@ -919,7 +919,7 @@ impl Waiting {
 }
 
 /// Takes the lock on `file`, without waiting; false when another has it.
-fn flock(file: &std::fs::File, how: libc::c_int) -> io::Result<bool> {
+pub(crate) fn flock(file: &std::fs::File, how: libc::c_int) -> io::Result<bool> {
     // SAFETY: flock on a descriptor the caller owns; it reads or writes no memory.
     if unsafe { libc::flock(file.as_raw_fd(), how | libc::LOCK_NB) } == 0 {
         return Ok(true);

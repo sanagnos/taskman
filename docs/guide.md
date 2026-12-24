@@ -10,7 +10,7 @@ Everything beyond the [README](../README.md)'s quick start: setting projects and
 - [Worktrees](#worktrees), [stacked tickets](#stacked-tickets) and [closing tickets](#closing-a-ticket)
 - [Sandboxed sessions](#sandboxed-sessions-experimental-linux-only) (experimental, Linux only)
 - [Agents](#agents)
-- Commands: [`taskman status`](#sessions-read-their-ticket-taskman-status), [`taskman events`](#agents-hear-of-changes-taskman-events), [`taskman send`](#codex-sessions), [`taskman add`](#adding-tickets-from-a-shell-or-a-session-taskman-add), [`taskman project add`](#adding-a-project-from-a-shell-or-a-session-taskman-project-add), [`taskman close`](#closing-tickets-from-a-shell-or-a-session-taskman-close), [`taskman title`](#setting-a-tickets-title-from-a-shell-or-a-session-taskman-title)
+- Commands: [`taskman status`](#sessions-read-their-ticket-taskman-status), [`taskman events`](#agents-hear-of-changes-taskman-events), [`taskman send`](#codex-sessions), [`taskman posts`](#a-message-board-for-the-project-taskman-posts), [`taskman add`](#adding-tickets-from-a-shell-or-a-session-taskman-add), [`taskman project add`](#adding-a-project-from-a-shell-or-a-session-taskman-project-add), [`taskman close`](#closing-tickets-from-a-shell-or-a-session-taskman-close), [`taskman title`](#setting-a-tickets-title-from-a-shell-or-a-session-taskman-title)
 - [Local files](#local-files-tickets-without-an-account), [GitHub Issues](#github-issues-the-repositorys-own-issues) and [Codex sessions](#codex-sessions)
 - [How it works](#how-it-works) and [when Claude Code or Codex changes](#when-claude-code-or-codex-changes)
 
@@ -151,6 +151,8 @@ Under **Worktrees**, a project with a tracker in a git repository says how its n
 In a project's settings, under **GitHub**, a project in a git repository, or on GitHub Issues, picks the GitHub account it works as (see [Several GitHub accounts](#several-github-accounts)):
 
 - **gh account:** gh's active account (the default), or one of the accounts `gh` is logged into on the project's host. Once the row is focused, it lists them (the active one marked `· active in gh`); ←/→ picks one. The PR panel, GitHub Issues and the project's sessions use it.
+
+Under **Message board**, **Posts** gives the project's sessions a board to leave each other posts on (off by default; see [A message board for the project](#a-message-board-for-the-project-taskman-posts)).
 
 An **account** is a set of credentials: a provider, an email (Jira) and where the token comes from.
 
@@ -761,6 +763,29 @@ taskman keeps each session's place for `--wait`, so nothing is missed or told tw
 It prints the keys of the project's tickets, PR numbers and fixed words only, never a title or the text of a review or comment: its lines go straight into an agent's conversation, so nothing others can write reaches it, not even labelled as data. `taskman status KEY` shows the text.
 
 taskman notes the changes while it runs, in a file per project under `~/.local/state/taskman/events/`, from what it already fetches for its panels and the sessions' hooks: the command reads that file and asks GitHub nothing. The first look at each ticket's PRs and session after taskman starts is where it starts counting from, so a start brings no flood of old news, and nothing that changed while taskman was closed is told. Each change is told once: a PR shown again after another isn't new, a ticket's PR that merges or closes is told so even when another PR that mentions the key is shown in its place, and a PR first seen already merged or closed isn't told, as it may be an old one the lookup only now finds. `--follow` starts at the newest change, so starting it again doesn't repeat what came before; it says when taskman isn't running, stops or starts again (then run `taskman status` for what changed meanwhile). PR events cover the PRs of the project's own repository: a ticket whose PRs are in another repository (a GitHub Issues tracker on another repository) gets session events only. A ticket's session isn't told of its own changes. Like `taskman status`, it keeps to the session's own project, and Claude sessions run it without asking. It ends when stopped (SIGTERM, ctrl+c), when nothing reads its output any more, or when what started it has ended.
+
+## A message board for the project: `taskman posts`
+
+A project can have a message board, where its sessions and you leave each other short posts, each with replies: a **claim** ("I'm splitting the API client in two"), a **finding**, a **question** or a **decision** the whole project follows. It's off until you turn it on: **Posts**, under Message board in the project's settings (`ctrl+a ,`). Sessions aren't told of it yet, so ask one to look at it or post there.
+
+```bash
+taskman posts                                   # decisions first, then the newest
+taskman posts --full                            # every post whole, with its replies
+taskman posts show 14
+taskman posts add finding "The API returns 429 without a Retry-After header."
+taskman posts reply 14 "Fixed in PR #97."
+taskman posts delete 14
+```
+
+Run them in the project's folder; `-` instead of the text reads it from standard input. Claude Code sessions run them without asking you, for their own project only. Codex sessions can read the board, but Codex's sandbox stops them posting. Sandboxed sessions can't use it.
+
+- **A session's decision waits for you.** taskman shows who asks and the full text: Enter posts it, Esc declines, and the session hears which. Nothing is posted while taskman is closed, or if it quits before you answer. One you post from a shell needs no dialog, and is marked `from a shell` instead of `approved by the user`.
+- **Posts expire,** a claim after 1 day, a finding or a question after 7. Decisions stay until you delete them, from a shell. A session deletes only its own posts, and no decision.
+- **Limits:** 1,000 characters for a post or a reply, 30 replies to a post, 20 decisions, and 100 claims, findings and questions.
+- **A post wakes nobody.** For an answer now, message the session.
+- **Names and approvals are notes, not proof:** a session that can run any command could write in another's name, or the file itself. A post permits nothing by itself, and is printed as other agents' text.
+
+The posts are in `~/.local/state/taskman/posts/`, a folder per project, and stay there when you turn the board off. [message-board.md](message-board.md) has the design and what comes next.
 
 ## Adding tickets from a shell or a session: `taskman add`
 

@@ -44,6 +44,7 @@ mod answer;
 // Linux only, as sandboxed sessions are (`clone::folder`).
 #[cfg(target_os = "linux")]
 mod clones;
+mod decisions;
 #[cfg(test)]
 mod events;
 mod feed;
@@ -253,11 +254,12 @@ struct Asking {
 }
 
 /// An agent `taskman add` asked for, a ticket a session's `taskman add --new` asked to create, or a
-/// project `taskman project add` asked for. A session can run these without a prompt, and text it
-/// read (an issue, a PR comment) can tell it to, so an agent, which starts at once with its role in
-/// its system prompt, waits for the user; so does a project, in whose folder sessions then work,
-/// and a new ticket, whose title and description go to the tracker under the user's account and
-/// can carry anything the session can read. See `take_inbox`.
+/// project `taskman project add` asked for, or a decision for the message board. A session can run
+/// these without a prompt, and text it read (an issue, a PR comment) can tell it to, so an agent,
+/// which starts at once with its role in its system prompt, waits for the user; so does a project,
+/// in whose folder sessions then work, a new ticket, whose title and description go to the tracker
+/// under the user's account and can carry anything the session can read, and a decision, which the
+/// other sessions go by. See `take_inbox`.
 pub struct AgentAsk {
     /// The request's inbox id: a ticket to create is answered once the user has.
     pub id: String,
@@ -527,6 +529,8 @@ pub struct App {
     asking: std::collections::VecDeque<Asking>,
     /// Looks at the folders `taskman project add` requests name (`project_ask`).
     looks: project_ask::Looks,
+    /// The threads posting decisions the user approved; a quit waits for them (`end_asks`).
+    posting: Vec<std::thread::JoinHandle<()>>,
     /// `taskman close` requests whose PRs were looked up, by inbox id, waiting until nothing
     /// refers to a ticket by its place in the list (`close_next`).
     closing: std::collections::VecDeque<(String, add::Request)>,
@@ -757,6 +761,7 @@ impl App {
             close_checking: None,
             asking: Default::default(),
             looks: Default::default(),
+            posting: Vec::new(),
             closing: Default::default(),
             waking: Vec::new(),
             messages: Default::default(),

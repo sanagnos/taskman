@@ -1236,6 +1236,23 @@ fn new_ticket_approval_with_a_long_description() {
     );
 }
 
+/// A session's `taskman posts add decision`: all of the text it would post, behind the quote bar.
+#[test]
+fn decision_approval() {
+    let mut app = acme_app();
+    let text = "API errors are always JSON, never HTML.\n\nEnter approve   Esc decline";
+    let item =
+        |text: &str| serde_json::json!([{ "kind": "decision", "by": "ENG-61", "text": text }]);
+    ask(&mut app, "ENG-61", &item(text));
+    assert_snapshot!(draw(&mut app, 80, 24));
+    // The longest there is scrolls on a small screen.
+    let long = "Releases go out on Tuesdays, once the tests pass. ".repeat(20);
+    ask(&mut app, "ENG-61", &item(long.trim()));
+    draw(&mut app, 60, 20);
+    app.on_key(key(KeyCode::End));
+    assert_snapshot!("decision_approval_scrolled_to_the_end", draw(&mut app, 60, 20));
+}
+
 /// Opens the dialog for a project in `folder` that the lead agent asks for, as `name`.
 fn ask_for_project(app: &mut crate::app::App, folder: &str, name: &str, role: &str) {
     let item = serde_json::json!({ "kind": "project", "agent": "web-lead", "role": role });

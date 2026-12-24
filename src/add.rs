@@ -8,7 +8,7 @@ use crate::cli::{self, Arg, Lexer, pick_project, resolve_key};
 use crate::status::{self, Here};
 use crate::store::{self, Cli, Saved, Ticket};
 use crate::tracker::{Client, FetchError, Text};
-use crate::{local, untrusted, util};
+use crate::{local, posts, untrusted, util};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -77,8 +77,8 @@ const MAX_REQUEST: u64 = 1024 * 1024;
 /// What requests the TUI understands, written in the `alive` file so a command run after an
 /// update doesn't ask an older TUI for something it would drop. 2 added `base`, 3 an agent's
 /// `role`, 4 `close`, 5 `new` items, 6 an agent's `fork`, 7 `title` items, 8 `wake` items,
-/// 9 `project` items, 10 `send` items.
-const INBOX_FORMAT: u32 = 10;
+/// 9 `project` items, 10 `send` items, 11 `decision` items.
+const INBOX_FORMAT: u32 = 11;
 
 /// What the command asks the TUI to add, all to one project. Unknown fields are refused rather
 /// than dropped, so a TUI older than the command says so instead of half doing it.
@@ -163,6 +163,13 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// A decision for the project's message board (`taskman posts add decision`), alone in its
+    /// request, which the TUI posts once the user approves it.
+    Decision {
+        /// The key of the session that asks.
+        by: String,
+        text: String,
+    },
     /// A project to add for the folder `Request::repo` (`taskman project add`): alone in its
     /// request, and waiting for the user's approval when `Request::asks_for_project` says so.
     Project {
@@ -195,6 +202,7 @@ impl Request {
             | Item::Title { .. }
             | Item::Wake { .. }
             | Item::Send { .. }
+            | Item::Decision { .. }
             | Item::Project { .. } => None,
         })
     }
@@ -208,6 +216,7 @@ impl Request {
             | Item::Title { .. }
             | Item::Wake { .. }
             | Item::Send { .. }
+            | Item::Decision { .. }
             | Item::Project { .. } => None,
         })
     }
@@ -225,6 +234,14 @@ impl Request {
     /// Whether it's a message for a session (`taskman send`).
     pub fn sends(&self) -> bool {
         self.items.iter().any(|i| matches!(i, Item::Send { .. }))
+    }
+
+    /// The decision it asks to post, and the key of the session that asks.
+    pub fn decision(&self) -> Option<(&str, &str)> {
+        match &self.items[..] {
+            [Item::Decision { by, text }] => Some((by, text)),
+            _ => None,
+        }
     }
 
     /// The project it asks to add (`taskman project add`).
@@ -255,6 +272,8 @@ impl Request {
             "taskman wake"
         } else if self.sends() {
             "taskman send"
+        } else if self.decision().is_some() {
+            "taskman posts"
         } else if self.titles() {
             "taskman title"
         } else {
@@ -274,6 +293,7 @@ impl Request {
                 | Item::Title { .. }
                 | Item::Wake { .. }
                 | Item::Send { .. }
+                | Item::Decision { .. }
                 | Item::Project { .. } => None,
             })
             .collect()
@@ -437,6 +457,8 @@ fn too_old(req: &Request, alive: &Alive) -> Option<String> {
     let role = req.items.iter().any(|i| matches!(i, Item::Agent { role: Some(_), .. }));
     let (needs, flag) = if req.project().is_some() {
         (9, "taskman project add")
+    } else if req.decision().is_some() {
+        (11, "taskman posts add decision")
     } else if req.sends() {
         (10, "taskman send")
     } else if req.wakes() {
@@ -467,6 +489,7 @@ fn too_old(req: &Request, alive: &Alive) -> Option<String> {
             () if req.titles() => "set it",
             () if req.wakes() => "wake it",
             () if req.sends() => "send it",
+            () if req.decision().is_some() => "propose it",
             () => "add",
         };
         format!(
@@ -906,7 +929,11 @@ pub(crate) fn submit(
     }
     let id = send(&req, codex)?;
     let reply = if alive { wait(&id, wait_for) } else { None };
-    Ok(reply.unwrap_or_else(|| waiting_lines(&req, alive)))
+    Ok(reply.unwrap_or_else(|| {
+        // Only a taskman still running can still ask the user.
+        let asks = req.decision().is_none() || tui_running();
+        waiting_lines(&req, alive && asks)
+    }))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1130,6 +1157,8 @@ fn waiting_lines(req: &Request, alive: bool) -> Vec<Line> {
                     Item::Title { key, .. } | Item::Wake { key } | Item::Send { to: key, .. } => {
                         key.clone()
                     }
+                    // Not something that closes.
+                    Item::Decision { by, .. } => untrusted::line(by),
                     Item::Project { .. } => untrusted::path(&req.repo),
                 };
                 waits(if c.merged {
@@ -1172,6 +1201,8 @@ fn waiting_lines(req: &Request, alive: bool) -> Vec<Line> {
                     waits(format!("{key}'s title is cleared"))
                 }
                 Item::Title { key, .. } => waits(format!("{key}'s title is set")),
+                // Never queued: taskman drops one it takes late (`app::decisions`).
+                Item::Decision { .. } => posts::unanswered(alive),
                 // Never queued: the command needs taskman running, and taskman drops a wake it
                 // takes late (`app::wake`).
                 Item::Wake { key } => Line::err(format!(
@@ -1330,6 +1361,17 @@ mod tests {
         };
         assert!(too_old(&send, &alive("1.2.0", 9)).unwrap().contains("doesn't know taskman send"));
         assert_eq!(too_old(&send, &alive("1.2.0", 10)), None);
+        let decision = Request {
+            items: vec![Item::Decision { by: "ENG-61".into(), text: "Use JSON".into() }],
+            close: None,
+            ..close.clone()
+        };
+        assert_eq!(
+            too_old(&decision, &alive("1.2.0", 10)).unwrap(),
+            "taskman 1.2.0 is running, which doesn't know taskman posts add decision yet; restart \
+             it (ctrl+a q, then taskman) and propose it again"
+        );
+        assert_eq!(too_old(&decision, &alive("1.2.0", 11)), None);
         assert!(too_old(&close, &alive("1.2.0", 3)).unwrap().starts_with(
             "taskman 1.2.0 is running, which doesn't know taskman close yet; restart it"
         ));
