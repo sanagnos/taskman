@@ -1,0 +1,31 @@
+contrib/remote-voice/box/common.sh
+  s_88687977d27417::t_2da6fbe3cf7e2c 9-12
+contrib/remote-voice/box/setup.sh
+  s_88687977d27417::t_2da6fbe3cf7e2c 11,15,56,65,72-73
+contrib/remote-voice/mac/common.sh
+  s_88687977d27417::t_2da6fbe3cf7e2c 18-21
+contrib/remote-voice/mac/undo.sh
+  s_88687977d27417::t_2da6fbe3cf7e2c 34-35,37,42,47,61
+contrib/remote-voice/voice.sh
+  s_88687977d27417::t_2da6fbe3cf7e2c 15-16
+contrib/remote-voice/box/undo.sh
+  s_88687977d27417::t_2da6fbe3cf7e2c 4,27,32
+contrib/remote-voice/mac/install.sh
+  s_88687977d27417::t_2da6fbe3cf7e2c 28-29,35,39,44
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a65a8516739585b0e006ad8a0ffd6ab062b5ac9a",
+  "prompts": {},
+  "sessions": {
+    "s_88687977d27417": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7f180ad9-9492-4f6d-8376-a8e86144f0fe",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    }
+  }
+}
