@@ -23,7 +23,7 @@ One box can be open at a time. To check the sound without Claude, run `./voice.s
 
 ## Who can listen
 
-While it's open, **any program running as your user on the box can use your microphone**, coding agents included, and so can the box's administrators. Open it only for a box you trust, and close it when you're done.
+While it's open, **any program running as your user on the box can use your microphone**, coding agents included, and so can the box's administrators. Open it only for a box you trust, and close it when you're done. If `voice.sh` is killed, the box loses the microphone too, but PulseAudio may be left running on the Mac: the next `./voice.sh` stops it.
 
 ## What you need
 
@@ -45,7 +45,7 @@ The fix is for that exact version of the plugin. On any other box the setup leav
 ./voice.sh undo mybox    # that box only
 ```
 
-It removes the packages it added, after listing them. On the box, it stops if that would take others along: read apt's list before you say yes. On the Mac, it leaves any that you or another package now use, and it can't take back Homebrew's upgrades of packages you already had. `./voice.sh undo --keep-packages` leaves the packages on both, and `./voice.sh undo --forget mybox` is for a box that's gone.
+It removes the packages it added, after listing them. It leaves any that you've asked apt or Homebrew for yourself since. On the box, it stops if that would take others along: read apt's list before you say yes. On the Mac, it also leaves any that another package now needs, and it can't take back Homebrew's upgrades of packages you already had. `./voice.sh undo --keep-packages` leaves the packages on both, and `./voice.sh undo --forget mybox` is for a box that's gone.
 
 It doesn't undo the microphone permission you gave your terminal, or Claude's own `/voice` setting on the box (`/voice off`).
 
@@ -57,12 +57,14 @@ It doesn't undo the microphone permission you gave your terminal, or Claude's ow
 | `voice audio session stopped unexpectedly` (Codex) | See [Codex](#codex) |
 | `macOS gives only silence` | In System Settings, Privacy & Security, Microphone, turn on your terminal app |
 | `PulseAudio didn't answer` or `ended by itself` | Run it again. If it repeats, look in `~/.voice-test/pulseaudio.log` |
+| `the box can't reach the Mac's sound server` | If ssh said that forwarding failed, the box's SSH server doesn't allow it (`AllowStreamLocalForwarding`, `DisableForwarding`) |
+| `NOT CLOSED` | End what it lists, as it says |
 | Your headset isn't used | Connect it before you open |
 
 ## What it changes
 
 - **On the Mac:** the folder `~/.voice-test`, and PulseAudio with what it needs: in your Homebrew, or in that folder with its own copy of Homebrew (about 900 MB).
 - **On the box:** the packages it lists (63 on ours), `~/.voice-test`, and two settings files that send the box's sound to the Mac: `~/.asoundrc` and `~/.config/pulse/client.conf`. It stops if the box has a sound card of its own, if you already have either file, or if installing would change packages that are already there.
-- **The link:** PulseAudio listens on the Mac's 127.0.0.1 only, and SSH carries it to a private socket on the box. Every opening makes a new key, and a wrong key is tried from both ends before it says `OPEN:`.
+- **The link:** PulseAudio listens on a private socket in `~/.voice-test`, not on a network port, and SSH carries it to a private socket on the box. Every opening makes a new key, and a wrong key is tried from both ends before it says `OPEN:`.
 
 `voice.sh` is the only script to run. `mac/` holds its parts for the Mac, and `box/` what it sends to the box.

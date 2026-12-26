@@ -49,7 +49,11 @@ own_folder
 case $cmd in
     open)
         [ $# -gt 0 ] || usage
-        if is_open; then die "it's already open in another window."; fi
+        check_home
+        make_folder
+        claim || die "voice.sh is already running in another window."
+        rm -f "$D/open-box"
+        trap release EXIT
         # The box first: it's quick to say no, and the Mac's part can take long.
         set_up_box
         set_up_mac "$separate"

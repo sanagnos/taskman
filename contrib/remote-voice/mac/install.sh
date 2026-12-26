@@ -1,7 +1,10 @@
 # Installs PulseAudio, the sound server, on the Mac. Sourced by voice.sh.
 
 set_up_mac() { # SEPARATE, or nothing
-    [ ! -x "$BREW/bin/pulseaudio" ] || return 0
+    if [ -x "$BREW/bin/pulseaudio" ]; then
+        [ -z "$1" ] || [ "$BREW" = "$D/homebrew" ] || say "PulseAudio is already set up, in $BREW. For a separate copy: voice.sh undo first."
+        return 0
+    fi
     say "Setting up this Mac."
     xcode-select -p > /dev/null 2>&1 || die "Apple's command line tools are missing (xcode-select --install)."
     # Homebrew has ready-made packages for its standard folder only. In any other it would compile
@@ -18,14 +21,14 @@ set_up_mac() { # SEPARATE, or nothing
 
 mac_standard() { # HOMEBREW'S FOLDER
     if [ -x "$1/bin/pulseaudio" ]; then
-        say "Homebrew already has PulseAudio, so that's used. Undo will leave it."
+        say "Homebrew already has PulseAudio, so that's used."
         make_folder
         printf '%s\n' "$1" > "$D/brew-prefix"
         BREW=$1
         return
     fi
     say "This installs PulseAudio with your Homebrew, in $1. Homebrew says:"
-    BREW=$1
+    OWN=$1
     own_brew install --dry-run --formula pulseaudio
     say "Undo removes what this adds, but can't take back an upgrade of a package you already have."
     say "For a separate copy that leaves your Homebrew alone, but takes longer: voice.sh --separate BOX"
@@ -35,10 +38,12 @@ mac_standard() { # HOMEBREW'S FOLDER
     [ -f "$D/brew-before" ] || own_brew list --formula -1 | LC_ALL=C sort > "$D/brew-before.new"
     [ -f "$D/brew-before" ] || mv "$D/brew-before.new" "$D/brew-before"
     [ -e "$1/etc/pulse" ] || : > "$D/no-brew-etc-pulse"
-    printf '%s\n' "$1" > "$D/brew-prefix"
+    printf '%s\n' "$1" > "$D/own-brew"
     HOMEBREW_NO_ASK=1 HOMEBREW_NO_INSTALL_CLEANUP=1 own_brew install --formula pulseaudio ||
         { brew_added; die "Homebrew couldn't install PulseAudio. Run this again, or voice.sh undo to remove what it added."; }
     brew_added
+    printf '%s\n' "$1" > "$D/brew-prefix"
+    BREW=$1
 }
 
 brew_added() { own_brew list --formula -1 | LC_ALL=C sort | LC_ALL=C comm -13 "$D/brew-before" - > "$D/brew-added"; }
@@ -49,8 +54,16 @@ mac_separate() {
     say "Leave this window and the Mac's lid open until it's done."
     ask "Go ahead?" || die "PulseAudio wasn't installed."
     make_folder
+    # Not the user's, which a standard install that failed may have been using.
+    BREW="$D/homebrew"
+    rm -f "$D/brew-prefix"
     mkdir -p "$D/brew-cache" "$D/brew-logs" "$D/brew-temp"
-    [ -x "$BREW/bin/brew" ] || git clone --depth 1 https://github.com/Homebrew/brew "$BREW"
+    if [ ! -x "$BREW/bin/brew" ]; then
+        # Aside first: a download that was cut off would be in the way of the next.
+        rm -rf "${D:?}/homebrew" "${D:?}/homebrew.new"
+        git clone --depth 1 https://github.com/Homebrew/brew "$D/homebrew.new"
+        mv "$D/homebrew.new" "$BREW"
+    fi
     # caffeinate: a Mac that goes to sleep by itself stops the build.
     env -u HOMEBREW_PREFIX -u HOMEBREW_CELLAR -u HOMEBREW_REPOSITORY \
         PATH="$BREW/bin:/usr/bin:/bin:/usr/sbin:/sbin" \

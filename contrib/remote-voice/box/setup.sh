@@ -21,7 +21,6 @@ if grep -Eq '^ *[0-9]+ \[' /proc/asound/cards 2>/dev/null; then
     echo "Stopped: this box has a sound card of its own, and setting this up would take its default sound away. Nothing was installed." >&2; exit 1
 fi
 
-want="pulseaudio-utils alsa-utils sox libsox-fmt-pulse libasound2-plugins"
 # apt with the usual umask: under 077, files packages make could be unreadable to the box's services.
 (umask 022; $s apt-get update)
 plan=$(LC_ALL=C apt-get -s install --no-install-recommends $want)
