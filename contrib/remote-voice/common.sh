@@ -1,7 +1,9 @@
 # What setup.sh and undo.sh share: messages, and finding and stopping what `setup.sh open` starts.
 
 D="${HOME:?}/.voice-test"
+# Where PulseAudio is: the user's Homebrew, if `setup.sh mac` used that, or a copy of its own.
 BREW="$D/homebrew"
+if [ -s "$D/brew-prefix" ]; then BREW=$(cat "$D/brew-prefix"); fi
 PORT=4713
 
 say() { printf '%s\n' "$*"; }
@@ -12,7 +14,7 @@ die() { printf 'Stopped: %s\n' "$*" >&2; exit 1; }
 # may not have saved one.
 leftovers() {
     ps -xww -o pid=,command= | V_PULSE="$BREW/bin/pulseaudio -n -F $D/mac.pa" \
-        V_REC="$BREW/bin/parecord --raw" V_SOCK="/.voice-test/pulse.sock:127.0.0.1:$PORT " awk '
+        V_REC="$BREW/bin/parecord --raw --format=s16le --rate=16000 --channels=1" V_SOCK="/.voice-test/pulse.sock:127.0.0.1:$PORT " awk '
         { pid = $1; sub(/^ *[0-9]+ +/, "") }
         index($0, ENVIRON["V_PULSE"]) == 1 { print pid, "PulseAudio" }
         index($0, ENVIRON["V_REC"]) == 1 { print pid, "recorder" }

@@ -3,7 +3,8 @@
 # Run on the Mac. README.md has the steps; undo.sh takes everything away again.
 #
 #   setup.sh check SSH-ARGS...   look at the box, change nothing (SSH-ARGS: what you'd type after `ssh`)
-#   setup.sh mac                 build PulseAudio in ~/.voice-test on this Mac
+#   setup.sh mac                 install PulseAudio: with Homebrew if that's in its standard folder, or
+#                                (always with `mac separate`) with a copy of its own in ~/.voice-test
 #   setup.sh box SSH-ARGS...     install the sound tools on the box and write its settings
 #   setup.sh open                lend the microphone and speakers, until ctrl+c or an hour is up
 #   setup.sh try                 (second terminal) record 5 seconds on the box and play them back
@@ -66,8 +67,49 @@ BOX_END
 
 mac() {
     [ "$(uname)" = Darwin ] || die "run this on the Mac."
-    if [ -x "$BREW/bin/pulseaudio" ]; then say "PulseAudio is already built in $D."; return; fi
+    if [ -x "$BREW/bin/pulseaudio" ]; then say "PulseAudio is already set up, in $BREW."; return; fi
     xcode-select -p > /dev/null 2>&1 || die "Apple's command line tools are missing (xcode-select --install)."
+    # Homebrew has ready-made packages for its standard folder only. In any other it would compile
+    # them among the user's own, so a separate copy is as quick there and easier to undo.
+    local std=/usr/local
+    [ "$(uname -m)" != arm64 ] || std=/opt/homebrew
+    if [ -x "$std/bin/brew" ] && [ "${1:-}" != separate ] && [ ! -e "$D/homebrew" ]; then
+        mac_standard "$std"
+    else
+        mac_separate
+    fi
+    [ -x "$BREW/bin/pulseaudio" ] || die "the install ended without a pulseaudio program."
+    say "Done. Nothing is running yet."
+}
+
+mac_standard() { # HOMEBREW'S FOLDER
+    if [ -x "$1/bin/pulseaudio" ]; then
+        say "Homebrew already has PulseAudio, so that's used. undo.sh will leave it."
+        own_folder
+        printf '%s\n' "$1" > "$D/brew-prefix"
+        BREW=$1
+        return
+    fi
+    say "This installs PulseAudio with your Homebrew, in $1. Homebrew says:"
+    "$1/bin/brew" install --dry-run --formula pulseaudio
+    say "undo.sh removes what this adds, but can't take back an upgrade of a package you already have."
+    say "For a separate copy that leaves your Homebrew alone, but takes longer: setup.sh mac separate"
+    ask "Go ahead?"
+    own_folder
+    # Kept from the first try, in case one is cut off.
+    [ -f "$D/brew-before" ] || "$1/bin/brew" list --formula -1 | LC_ALL=C sort > "$D/brew-before.new"
+    [ -f "$D/brew-before" ] || mv "$D/brew-before.new" "$D/brew-before"
+    [ -e "$1/etc/pulse" ] || : > "$D/no-brew-etc-pulse"
+    printf '%s\n' "$1" > "$D/brew-prefix"
+    BREW=$1
+    HOMEBREW_NO_ASK=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$1/bin/brew" install --formula pulseaudio ||
+        { brew_added; die "Homebrew couldn't install PulseAudio. Run this again, or undo.sh to remove what it added."; }
+    brew_added
+}
+
+brew_added() { "$BREW/bin/brew" list --formula -1 | LC_ALL=C sort | LC_ALL=C comm -13 "$D/brew-before" - > "$D/brew-added"; }
+
+mac_separate() {
     say "This downloads a separate copy of Homebrew into $D and builds PulseAudio there."
     say "Your own Homebrew isn't touched. PulseAudio and all it needs are compiled here, which may take a long time."
     say "Leave the window open until it says Done."
@@ -80,8 +122,6 @@ mac() {
         HOMEBREW_CACHE="$D/brew-cache" HOMEBREW_LOGS="$D/brew-logs" HOMEBREW_TEMP="$D/brew-temp" \
         HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1 \
         "$BREW/bin/brew" install pulseaudio
-    [ -x "$BREW/bin/pulseaudio" ] || die "the build ended without a pulseaudio program."
-    say "Done. Nothing is running yet."
 }
 
 box() {
@@ -376,11 +416,11 @@ cmd=${1:-}
 if [ $# -gt 0 ]; then shift; fi
 case $cmd in
     check) check "$@" ;;
-    mac) mac ;;
+    mac) mac "$@" ;;
     box) box "$@" ;;
     open) open_it ;;
     codex-fix) codex_fix ;;
     try) box_args; on_box_tty 'sh ~/.voice-test/try.sh' ;;
     shell) box_args; on_box_tty 'sh ~/.voice-test/shell.sh' ;;
-    *) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 2 ;;
+    *) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

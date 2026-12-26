@@ -2,9 +2,9 @@
 # Takes the remote voice setup away again, from the box and then this Mac. Run on the Mac.
 #
 #   undo.sh                  both
-#   undo.sh box              the box only, such as before trying another; PulseAudio stays built
+#   undo.sh box              the box only, such as before trying another; PulseAudio stays
 #   undo.sh mac              this Mac only, for a box that's gone
-#   undo.sh keep-packages    both, but leave the packages on the box
+#   undo.sh keep-packages    both, but leave the packages, on the box and in your Homebrew
 set -euo pipefail
 
 . "$(dirname "$0")/common.sh"
@@ -78,7 +78,47 @@ BOX_END
     rm -f "${D:?}/ssh-args"
 fi
 
-if [ "$what" = box ]; then say "This Mac: PulseAudio stays built in ~/.voice-test. undo.sh removes it."; exit 0; fi
+if [ "$what" = box ]; then say "This Mac: PulseAudio stays. undo.sh removes it."; exit 0; fi
+
+# What `setup.sh mac` added to the user's own Homebrew, less what they or another package now use.
+remove_brew_packages() {
+    local brew="$BREW/bin/brew" f others changed=1 a
+    [ -x "$brew" ] || { say "Homebrew is gone from $BREW, so there are no packages to remove."; return; }
+    export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
+    "$brew" list --formula -1 > "$D/brew-now" || die "Homebrew couldn't list its packages. Nothing was removed on this Mac."
+    LC_ALL=C sort "$D/brew-now" > "$D/brew-sorted"
+    # An install that was cut off left no list of what it added.
+    [ -f "$D/brew-added" ] || LC_ALL=C comm -13 "$D/brew-before" "$D/brew-sorted" > "$D/brew-added"
+    LC_ALL=C comm -12 "$D/brew-added" "$D/brew-sorted" > "$D/brew-remove"
+    "$brew" list --formula --installed-on-request > "$D/brew-asked" || die "Homebrew couldn't say which packages you asked for. Nothing was removed on this Mac."
+    # One that stays may need others, so look again until nothing changes.
+    while [ -n "$changed" ]; do
+        changed=
+        for f in $(cat "$D/brew-remove"); do
+            others=$("$brew" uses --installed "$f") || die "Homebrew couldn't say what needs $f. Nothing was removed on this Mac."
+            others=$(printf '%s\n' "$others" | grep -vxF -f "$D/brew-remove" | grep . || true)
+            if [ -n "$others" ]; then say "Leaving $f: needed by" $others
+            elif [ "$f" != pulseaudio ] && grep -qxF "$f" "$D/brew-asked"; then say "Leaving $f: you've installed it yourself since."
+            else continue; fi
+            grep -vxF "$f" "$D/brew-remove" > "$D/brew-kept" || true
+            mv "$D/brew-kept" "$D/brew-remove"
+            changed=1
+        done
+    done
+    if [ -s "$D/brew-remove" ]; then
+        say "Removing these from your Homebrew, which setup.sh installed:"
+        sed 's/^/  /' "$D/brew-remove"
+        printf 'Go ahead? [y/N] '
+        read -r a || a=
+        case $a in y | Y | yes) ;; *) die "nothing was removed on this Mac. To undo the rest and leave the packages: undo.sh keep-packages" ;; esac
+        "$brew" uninstall --formula $(cat "$D/brew-remove") || die "Homebrew couldn't remove them all. Run this again."
+    fi
+    # Homebrew leaves a package's settings behind.
+    if [ -f "$D/no-brew-etc-pulse" ] && [ ! -x "$BREW/bin/pulseaudio" ]; then
+        rm -rf "${BREW:?}/etc/pulse"
+    fi
+}
+if [ "$what" != keep-packages ] && [ -f "$D/brew-before" ]; then remove_brew_packages; fi
 
 rm -rf "${HOME:?}/.voice-test"
 say "This Mac: ~/.voice-test is gone."
