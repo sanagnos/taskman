@@ -8,11 +8,11 @@ trim() {
 }
 
 command -v apt-get > /dev/null || { echo "Stopped: this box has no apt-get." >&2; exit 1; }
-if [ -e "$HOME/.asoundrc" ] && ! same "$HOME/.asoundrc" "$d/asoundrc"; then
+if [ -e "$HOME/.asoundrc" ] && ! ours asoundrc "$HOME/.asoundrc"; then
     echo "Stopped: ~/.asoundrc exists already. Nothing was installed." >&2; exit 1
 fi
 p=$HOME/.config/pulse
-if [ -e "$p/client.conf" ] && ! same "$p/client.conf" "$d/client.conf"; then
+if [ -e "$p/client.conf" ] && ! ours client.conf "$p/client.conf"; then
     echo "Stopped: ~/.config/pulse/client.conf exists already. Nothing was installed." >&2; exit 1
 fi
 
@@ -53,7 +53,7 @@ if [ ! -e "$p" ]; then : > "$d/no-pulse-folder"; fi
 if [ ! -f "$d/asoundrc" ] && grep -qs '"voice"' "$HOME/.claude/settings.json"; then : > "$d/had-voice-setting"; fi
 
 # Settings files rather than variables, so that any login finds the Mac's sound.
-cat > "$d/client.conf" <<END
+cat > "$d/client.conf.new" <<END
 # Written by taskman's contrib/remote-voice; its undo removes this file.
 default-server = unix:$d/pulse.sock
 cookie-file = $d/cookie
@@ -62,15 +62,15 @@ enable-shm = no
 enable-memfd = no
 END
 mkdir -p "$p"
-cp "$d/client.conf" "$p/client.conf"
+put client.conf "$p/client.conf"
 fix_plugin
 {
     echo "# Written by taskman's contrib/remote-voice; its undo removes this file."
     [ -z "$plugin" ] || echo "pcm_type.pulse { lib \"$plugin\" }"
     echo "pcm.!default { type pulse }"
     echo "ctl.!default { type pulse }"
-} > "$d/asoundrc"
-cp "$d/asoundrc" "$HOME/.asoundrc"
+} > "$d/asoundrc.new"
+put asoundrc "$HOME/.asoundrc"
 # From the first version, which needed a shell of its own.
 rm -f "$d/env" "$d/shell.sh" "$d/try.sh" "$d/setup-box.sh"
 echo "$1" > "$d/ready"

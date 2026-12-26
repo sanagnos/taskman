@@ -15,6 +15,10 @@ SSH_OPTS=(-o ControlMaster=no -o ControlPath=none -o ForwardAgent=no -o ForwardX
 say() { printf '%s\n' "$*"; }
 die() { printf 'Stopped: %s\n' "$*" >&2; exit 1; }
 
+# The user's own Homebrew, with their umask: under 077, what it writes could be unreadable to the
+# Mac's other accounts.
+own_brew() { (umask "$USER_UMASK" && "$BREW/bin/brew" "$@"); }
+
 ask() {
     local a
     printf '%s [y/N] ' "$1"

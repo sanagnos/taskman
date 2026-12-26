@@ -25,23 +25,23 @@ mac_standard() { # HOMEBREW'S FOLDER
         return
     fi
     say "This installs PulseAudio with your Homebrew, in $1. Homebrew says:"
-    "$1/bin/brew" install --dry-run --formula pulseaudio
+    BREW=$1
+    own_brew install --dry-run --formula pulseaudio
     say "Undo removes what this adds, but can't take back an upgrade of a package you already have."
     say "For a separate copy that leaves your Homebrew alone, but takes longer: voice.sh --separate BOX"
     ask "Go ahead?" || die "PulseAudio wasn't installed."
     make_folder
     # Kept from the first try, in case one is cut off.
-    [ -f "$D/brew-before" ] || "$1/bin/brew" list --formula -1 | LC_ALL=C sort > "$D/brew-before.new"
+    [ -f "$D/brew-before" ] || own_brew list --formula -1 | LC_ALL=C sort > "$D/brew-before.new"
     [ -f "$D/brew-before" ] || mv "$D/brew-before.new" "$D/brew-before"
     [ -e "$1/etc/pulse" ] || : > "$D/no-brew-etc-pulse"
     printf '%s\n' "$1" > "$D/brew-prefix"
-    BREW=$1
-    HOMEBREW_NO_ASK=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$1/bin/brew" install --formula pulseaudio ||
+    HOMEBREW_NO_ASK=1 HOMEBREW_NO_INSTALL_CLEANUP=1 own_brew install --formula pulseaudio ||
         { brew_added; die "Homebrew couldn't install PulseAudio. Run this again, or voice.sh undo to remove what it added."; }
     brew_added
 }
 
-brew_added() { "$BREW/bin/brew" list --formula -1 | LC_ALL=C sort | LC_ALL=C comm -13 "$D/brew-before" - > "$D/brew-added"; }
+brew_added() { own_brew list --formula -1 | LC_ALL=C sort | LC_ALL=C comm -13 "$D/brew-before" - > "$D/brew-added"; }
 
 mac_separate() {
     say "This downloads a separate copy of Homebrew into $D and builds PulseAudio there."

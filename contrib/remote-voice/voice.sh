@@ -12,6 +12,8 @@
 # --separate before BOX, the first time: compile PulseAudio apart from your Homebrew.
 # --keep-packages after undo: leave the packages that were installed.
 set -euo pipefail
+# Private files here, but the user's own umask for their Homebrew (own_brew).
+USER_UMASK=$(umask)
 umask 077
 
 HERE=$(cd "$(dirname "$0")" && pwd)

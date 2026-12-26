@@ -1,7 +1,7 @@
 # Takes the setup away from a box. All in a function: it deletes the file it runs from.
 
 main() {
-    if [ ! -e "$d/packages-added" ] && [ ! -e "$d/client.conf" ]; then
+    if [ ! -e "$d/packages-added" ] && [ ! -e "$d/client.conf" ] && [ ! -e "$d/client.conf.new" ]; then
         rm -rf "${HOME:?}/.voice-test"
         echo "Nothing to undo on this box."; exit 0
     fi
@@ -24,12 +24,12 @@ main() {
         fi
     fi
     if [ -f "$HOME/.asoundrc" ]; then
-        if same "$HOME/.asoundrc" "$d/asoundrc"; then rm -f "$HOME/.asoundrc"
+        if ours asoundrc "$HOME/.asoundrc"; then rm -f "$HOME/.asoundrc"
         else echo "Left ~/.asoundrc: it isn't as voice.sh wrote it."; fi
     fi
     p=$HOME/.config/pulse
     if [ -f "$p/client.conf" ]; then
-        if same "$p/client.conf" "$d/client.conf"; then rm -f "$p/client.conf"
+        if ours client.conf "$p/client.conf"; then rm -f "$p/client.conf"
         else echo "Left ~/.config/pulse/client.conf: it isn't as voice.sh wrote it."; fi
     fi
     if [ -f "$d/no-pulse-folder" ] && [ -d "$p" ]; then
