@@ -504,6 +504,10 @@ On a Mac, `taskman service install` sets taskman up as a LaunchAgent, `~/Library
 - **Files in Documents, Desktop and Downloads.** A project there, or on a network volume, is one macOS asks permission for: in the service, the request is taskman's own, not your terminal's. If its sessions can't read the project's files, allow taskman under System Settings > Privacy & Security > Files and Folders, or Full Disk Access (the `taskman` binary, from where you installed it), or keep projects elsewhere. An update may need that allowed again.
 - **The keychain.** The service runs in your login session, so it reads the login keychain your login unlocked: tokens saved there, and Claude Code's own login, work in its sessions also when you attach over ssh. Started by hand in an ssh session, taskman and Claude Code may find the keychain locked.
 
+### Voice on a server
+
+Claude Code and Codex record on the machine they run on, so `/voice` on a server finds no microphone. The scripts in [contrib/remote-voice](../contrib/remote-voice/README.md) lend a server your Mac's microphone and speakers over ssh, for as long as you keep them open. They're a stopgap, apart from taskman: they work in a shell they start for you, not in sessions of the background service.
+
 ## Worktrees
 
 Each ticket's session works in its own git worktree, so parallel sessions never edit the same files or switch each other's branch, and Codex's sandbox lets it write there without asking.
