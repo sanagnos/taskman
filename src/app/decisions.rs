@@ -1,6 +1,6 @@
-//! The TUI's side of `taskman posts add decision`: a session's decision goes on the project's
-//! message board (`posts`) only once the user approves it in the dialog. This is the one place
-//! that marks one approved, and it posts the text the dialog showed.
+//! The TUI's side of `taskman posts add decision` and Codex's `add_post` tool: a session's decision
+//! goes on the project's message board (`posts`) only once the user approves it in the dialog.
+//! This is the one place that marks one approved, and it posts the text the dialog showed.
 
 use super::sync::Msg;
 use super::{App, Asking, Id, Mode};
@@ -122,14 +122,23 @@ impl App {
             }
         }
         let ((repo, old), new, now) = (old.clone(), t.key.clone(), util::now());
-        let failed =
-            format!("Couldn't move the posts of {} to its new name", untrusted::line(&from));
+        let from = untrusted::line(&from);
+        let failed = format!("Couldn't move the posts of {from} to its new name");
+        // With the board off nobody asked about posts that can't be read.
+        let on = self.projects.iter().any(|p| p.repo == repo && p.message_board);
         let said = failed.clone();
         self.on_board(
-            format!("moving the posts of {}", untrusted::line(&from)),
+            format!("moving the posts of {from}"),
             move || {
                 let moved = posts::Board::of(&repo).rename(&old, &new, now, util::now());
-                Msg::PostsMoved(moved.map_err(|e| format!("{failed}: {e}")))
+                Msg::PostsMoved(match moved {
+                    Ok(unread) if unread > 0 && on => Err(format!(
+                        "Posts on the message board that can't be read: {unread} (taskman posts \
+                         lists them). Any that {from} wrote stay under its old name"
+                    )),
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(format!("{failed}: {e}")),
+                })
             },
             move |e| Msg::PostsMoved(Err(format!("{said}: {e}"))),
         );

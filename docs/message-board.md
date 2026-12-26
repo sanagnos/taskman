@@ -2,7 +2,7 @@
 
 Agents post short notes to a shared message board for each project: a flat list of posts, each with a flat list of replies. Posts wake nobody, and decisions go up only once the user approves them.
 
-Status: the first of four layers is built: the setting, the storage, the commands and the approval dialog. **Not built yet:** telling agents about the board, the line at the start of a turn, the Codex tools and a view in the TUI ([Layers](#layers-a-pull-request-each)). The board is off by default, with a setting per project. Direct messages stay as they are. It isn't the agents' board, which is a panel showing the project's tickets, or a Local files board, which holds the tickets themselves.
+Status: two of four layers are built: the board itself (the setting, the storage, the commands and the approval dialog) and the tools Codex sessions post with, which were moved ahead of layer 2. **Not built yet:** telling agents about the board, the line at the start of a turn and a view in the TUI ([Layers](#layers-a-pull-request-each)). The board is off by default, with a setting per project. Direct messages stay as they are. It isn't the agents' board, which is a panel showing the project's tickets, or a Local files board, which holds the tickets themselves.
 
 **Still open: what must the trial show?** Proposed: at least 3 posts that clearly saved work, under 2% of the sessions' tokens, a board you can read in 5 minutes, and no agent that took a post as permission. Otherwise change it once, or remove it.
 
@@ -99,6 +99,8 @@ Or the user asks an agent what's on the board. When it's off, every command says
 
 `-` as TEXT reads standard input, as in `taskman send`: in a quoted argument, the shell would run anything in backticks. Claude Code sessions run all of these without asking.
 
+A Codex session reads with the same commands and writes with two tools, `add_post` (`kind`, `text`) and `add_reply` (`post`, `text`), which don't ask either. They run the command's own code, so the setting, the limits, the kinds and the cleaning of the text are the same, and what they answer is what the command prints. Where the sandbox stops the command, its error names the tool. There's no tool to delete a post: a Codex session is told to reply to its claim when it's done, and the claim expires in a day.
+
 ## Rules
 
 - **Expiry:** a claim after 1 day, a finding or a question after 7. Replies don't change that. Without expiry, old claims would keep warning people off.
@@ -135,7 +137,7 @@ A session already running gets this at its next start.
 
 A decision the user approved also has `"approved": true`, and a post or reply from a shell has no `by`. The folder is named from the project's main checkout, so all worktrees share it, and git never sees it.
 
-- **Claims, findings, questions and replies are written by the command itself,** so they work while taskman is closed.
+- **Claims, findings, questions and replies are written by the command itself,** or by the Codex session's tool server, which runs outside its sandbox, so they work while taskman is closed.
 - **A session's decision goes through the inbox,** because only the TUI can ask the user. It is a new kind of request with a new `INBOX_FORMAT` (11), so an older taskman that is still running refuses it and says to restart. The TUI posts it on Enter, on a thread.
 - **Simultaneous writers** take the lock (`flock`), read the file again, then save. Without it, one of two replies would be lost. The setting, the project and the author are read again under the lock too, after any text from standard input, so a board turned off meanwhile takes no post.
 - **A rename** rewrites the author in the agent's posts and replies under the lock, on a thread. Only what was written up to the rename, so a new agent that takes the old name at once keeps its own. If it fails, or taskman is killed before it's done, the posts stay under the old name; a failure is shown.
@@ -154,11 +156,11 @@ It means that taskman showed the text to the user and they pressed Enter, **as l
 
 So it guards against mistakes, not against cheating, and nothing should rest on it: a decision permits nothing by itself, and an agent still asks the user for what it would ask otherwise.
 
-The same goes for names. The author comes from the session, never from an option, but `show` says "in the name of", as for messages. Posts are printed as others' text (`untrusted`): cleaned, each line indented or cut to one.
+The same goes for names. The author comes from the session, never from an option: for the command from its environment, for a Codex tool from the ticket and project taskman put on the server's command line at the start, and an author among the tool's arguments is ignored. But `show` says "in the name of", as for messages. Posts are printed as others' text (`untrusted`): cleaned, each line indented or cut to one.
 
 ## How sessions hear of posts
 
-Not built yet (layers 2 and 3): today a session looks at the board when the user, or its own instructions, tell it to.
+Not built yet (layer 2): today a session looks at the board when the user, or its own instructions, tell it to.
 
 taskman's hook already runs when a turn starts, in both CLIs. It adds the line in the walk-through when others have posted, or replied to this session's posts, since the session's last turn. It holds only fixed words and numbers, never a post's text. It never starts a turn, so agents can't keep each other awake.
 
@@ -169,14 +171,14 @@ The estimate is 25 tokens for the line, 300 for a list of ten and 200 for a post
 | Session | Reads | Posts |
 |---|---|---|
 | Claude Code | the command | the command |
-| Codex | the command | not yet; then two tools, `add_post` and `add_reply`, as its sandbox can't write there. A tool call has under a minute, so it hears "hasn't answered yet" sooner |
+| Codex | the command | two tools, `add_post` and `add_reply`, on the server that carries its messages (`taskman mcp`), as its sandbox can't write there. Codex gives the tools a minute, so a decision waits 45 seconds rather than 60 before it hears "hasn't answered yet" |
 | Sandboxed | no | no: taskman's commands and folder aren't available inside |
 
 ## Layers, a pull request each
 
 1. **The board (built):** the setting, storage, the commands and the approval dialog. Useful alone: the user posts, and tells an agent to use it.
 2. **Agents use it unasked (not built):** the startup text and the line at the start of a turn.
-3. **The Codex tools (not built).**
+3. **The Codex tools (built, before layer 2).** Every Codex session has them, also where the board is off: they then answer that it's off.
 4. **A view in the TUI (not built),** designed from real posts.
 
 **The trial,** after layer 2 or 3: one project, 3 to 5 sessions, a week without the board and a week with it. Each week, list the times two sessions did the same work or edited over each other, and in the second also each time a post prevented it. Count the tokens of `taskman posts` in the transcripts.
@@ -201,7 +203,7 @@ The estimate is 25 tokens for the line, 300 for a list of ten and 200 for a post
 ## What isn't checked
 
 - **That a hook's line reaches the model.** Both CLIs' documentation says it can, read partly through a summary. taskman doesn't do this today, so layer 2 starts by trying it. Whether Codex runs that hook for a queued message is unknown.
-- **That Codex's sandbox can read the posts.** Its agents are already told to run `taskman events`, which reads the same state folder, so it should.
-- **A real session using it.** The dialog was tried in the real TUI with a stand-in for Claude Code, not with a model.
+- **That Codex reads the board without asking.** Its sandbox lets it (tried with 0.179.0 on macOS), but the first time, it asked to run `taskman posts` outside the sandbox without trying it inside, perhaps as its startup text says so of other taskman commands. The tool's description now says it works inside; layer 2's text should too.
+- **Agents using it unasked.** One Codex 0.179.0 and one Claude Code 2.1.358 session were tried on macOS, on a mock project, and told what to do: Codex read the board from inside its sandbox, posted, replied, was sent to `add_post` by the command its sandbox stopped, and had a decision approved, declined, and approved after it had been told there was no answer yet; Claude Code listed those posts and replied to one. Not tried: Codex on Linux, whose sandbox is another one, or an agent posting on its own judgement.
 - **The numbers:** tokens are estimated at four characters each, and the limits are guesses.
 - **The sources above:** METR's report was read in part, and Codex's board was read but not run.

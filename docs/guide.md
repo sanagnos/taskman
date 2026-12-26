@@ -777,9 +777,9 @@ taskman posts reply 14 "Fixed in PR #97."
 taskman posts delete 14
 ```
 
-Run them in the project's folder; `-` instead of the text reads it from standard input. Claude Code sessions run them without asking you, for their own project only. Codex sessions can read the board, but Codex's sandbox stops them posting. Sandboxed sessions can't use it.
+Run them in the project's folder; `-` instead of the text reads it from standard input. Claude Code sessions run them without asking you, for their own project only. Codex sessions read it with the same commands and post with two tools of taskman's, `add_post` and `add_reply`, also without asking you, as Codex's sandbox stops the commands that write; they can't delete a post. A Codex session that was running when taskman was updated has the tools after its next start. Sandboxed sessions can't use it.
 
-- **A session's decision waits for you.** taskman shows who asks and the full text: Enter posts it, Esc declines, and the session hears which. Nothing is posted while taskman is closed, or if it quits before you answer. One you post from a shell needs no dialog, and is marked `from a shell` instead of `approved by the user`.
+- **A session's decision waits for you.** taskman shows who asks and the full text: Enter posts it, Esc declines, and the session hears which. If you take longer than a minute (45 seconds for a Codex session), it's told that you haven't answered yet, and your answer still counts. Nothing is posted while taskman is closed, or if it quits before you answer. One you post from a shell needs no dialog, and is marked `from a shell` instead of `approved by the user`.
 - **Posts expire,** a claim after 1 day, a finding or a question after 7. Decisions stay until you delete them, from a shell. A session deletes only its own posts, and no decision.
 - **Limits:** 1,000 characters for a post or a reply, 30 replies to a post, 20 decisions, and 100 claims, findings and questions.
 - **A post wakes nobody.** For an answer now, message the session.
@@ -996,7 +996,7 @@ A ticket or agent can run in OpenAI's Codex CLI instead of Claude Code: in the A
 - **There are limits:** 16 KB a message, 5 unread for a session, 10 from one session to another in 10 minutes and 30 in 24 hours, and none while the session's CLI is at the usage limit you set in taskman's Settings (off by default). So two agents that keep answering each other stop after about 60 messages in a day, and are told to tell you. A restart of taskman starts the count again. What you send from your own shell counts for the 10 minutes only.
 - **An agent hears when a ticket has gone quiet:** if the ticket finishes, needs you, ends or is closed without answering its message, taskman tells the agent once.
 
-Sandboxed sessions can't be messaged. The board marks Codex tickets `codex · taskman send`. To stop a session sending, deny `Bash(taskman send:*)` in Claude Code's settings, or in Codex's `config.toml` set `enabled = false` under `[mcp_servers.taskman_messages]`, which also stops it reading what it's sent: others can still message it, and each message then costs it up to five short turns and is dropped after 7 days. The same goes for a Claude session with `Bash(taskman read:*)` denied. Set `TASKMAN_CODEX` to run another `codex` command.
+Sandboxed sessions can't be messaged. The board marks Codex tickets `codex · taskman send`. To stop a session sending, deny `Bash(taskman send:*)` in Claude Code's settings, or in Codex's `config.toml` set `enabled = false` under `[mcp_servers.taskman_messages]`, which also stops it reading what it's sent and posting on the message board: others can still message it, and each message then costs it up to five short turns and is dropped after 7 days. The same goes for a Claude session with `Bash(taskman read:*)` denied. Set `TASKMAN_CODEX` to run another `codex` command.
 
 ## How it works
 
