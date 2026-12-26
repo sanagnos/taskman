@@ -1,0 +1,31 @@
+contrib/remote-voice/box/plugin.sh
+  s_88687977d27417::t_12d1a6d3cea5ae 1-22
+contrib/remote-voice/box/setup.sh
+  s_88687977d27417::t_12d1a6d3cea5ae 66-72
+contrib/remote-voice/mac/common.sh
+  s_88687977d27417::t_12d1a6d3cea5ae 11-12,56
+contrib/remote-voice/voice.sh
+  s_88687977d27417::t_12d1a6d3cea5ae 23,29
+docs/architecture.md
+  s_88687977d27417::t_12d1a6d3cea5ae 242
+contrib/remote-voice/box/common.sh
+  s_88687977d27417::t_12d1a6d3cea5ae 1
+contrib/remote-voice/README.md
+  s_88687977d27417::t_12d1a6d3cea5ae 37-39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e66278263cb9ec3ec75c21598b6071f87f87fbb0",
+  "prompts": {},
+  "sessions": {
+    "s_88687977d27417": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7f180ad9-9492-4f6d-8376-a8e86144f0fe",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    }
+  }
+}
