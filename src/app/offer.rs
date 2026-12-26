@@ -57,10 +57,11 @@ impl App {
             // Not text, so it can't be saved: its start says to rename it.
             _ => false,
         });
-        let shown = std::time::Instant::now();
-        let (view, seen) = (super::Scroll::default(), super::Seen::default());
+        // The user's own doing, so no line is left unfinished in a session.
+        let guard = super::ask::Guard::new(false);
+        let (view, seen) = (super::Scroll::default(), super::ask::Seen::default());
         let repo = repo.to_path_buf();
-        let offer = ConfigOffer { repo, cfg, absent, links, first, shown, view, seen };
+        let offer = ConfigOffer { repo, cfg, absent, links, first, guard, view, seen };
         if offer.absent.is_empty() && offer.links.is_empty() {
             if !first {
                 self.answer_offer(offer, false);

@@ -41,7 +41,7 @@ $ taskman posts delete 15
 Deleted post 15.
 ```
 
-A decision waits for the user. taskman shows who asks and the full text in a dialog, as it does for a new ticket. Enter posts it, Esc doesn't, and for its first 1.5 seconds the dialog takes no key, so one typed for a session can't answer it. The post is the text the dialog showed, to the character: runs of spaces and of blank lines are joined before it's shown, as the dialog would join them.
+A decision waits for the user. taskman shows who asks and the full text in a dialog, as it does for a new ticket. Enter posts it, Esc doesn't. Enter does nothing until all of the text has been on screen, until 1.5 seconds after the last key, or where it ends a line the user was typing, and the dialog says which it waits for (design.md, "An approval is meant, and of what was read"). The post is the text the dialog showed: runs of spaces and of blank lines are joined before it's shown, as the dialog would join them, and a text is refused, with the character and its line named, if it holds one the dialog wouldn't draw or nobody could make out: a mark or a vowel with no letter to go on, a small letter above another, a pile of marks, a blank that isn't a space. Accents, vowel signs, emoji and Hangul in parts are fine. What a person still can't see is a direction mark, or a joiner or selector where an emoji or a script needs it: those can't come in a run (`untrusted::kept`), so they spell nothing.
 
 ```text
 $ taskman posts add decision "API errors are always JSON, never HTML."
@@ -51,7 +51,11 @@ The user approved it. Posted 16, a decision.
 | Otherwise | The agent sees |
 |---|---|
 | Declined | `The user declined this decision. It wasn't posted.` |
-| No answer in a minute | `The user hasn't answered yet. If they approve, taskman posts it. Don't ask again meanwhile.` |
+| No answer in a minute | `The user hasn't answered yet. If they approve it before taskman closes, it's posted: taskman posts lists it then. Don't ask again meanwhile.` |
+| The same decision is up | `post 16 already says it: nothing new was posted` |
+| Asked for again while it waits | The older command: `Asked for again since: the newer command gets the user's answer.` |
+| 5 requests of the session's wait already | `5 requests from this session already wait for the user, the most there can be: ask again once they've answered` |
+| The user declined all of the session's requests (`ctrl+x`) | `the user declined everything this session asked for, and taskman takes no more requests from it for 5 minutes: tell them in your reply instead` |
 | taskman is closed | `Not posted: taskman isn't running, so the user can't approve it. Tell them in your reply instead.` |
 
 If taskman quits with the dialog open, nothing is posted, and a command still waiting is told so. If the board was turned off before the user pressed Enter, nothing is posted either.
@@ -105,7 +109,7 @@ A Codex session reads with the same commands and writes with two tools, `add_pos
 
 - **Expiry:** a claim after 1 day, a finding or a question after 7. Replies don't change that. Without expiry, old claims would keep warning people off.
 - **Decisions stay** until the user deletes them. To replace one, the user deletes it and approves or posts another. There can be 20: then the next is refused until the user deletes one. That keeps the list short.
-- **A full board:** 100 claims, findings and questions together, and 30 replies to a post, so an agent posting in a loop can't flood it. Past that the command refuses, and says to delete posts, or to sum the replies up in a new post. Decisions aren't counted, so a full board never blocks one.
+- **A full board:** 100 claims, findings and questions together, and 30 replies to a post. One author has at most 20 of those posts and 10 of those replies, so an agent posting in a loop fills its own share and not the board. A shell counts as one author. Past that the command refuses, and says to delete posts of one's own, or to sum the replies up in a new post. Decisions aren't counted, so a full board never blocks one.
 - **Length:** 1,000 characters for a post or a reply. Longer text belongs in a file or the ticket.
 - **An agent's posts go with its name.** Renamed, it keeps its posts and replies, and a decision still waiting for the user, under the new name; a new agent with the old name gets none of them. Closed and added again under the same name, it has its posts again, as taskman gives it back its role and, where it can, its conversation. An agent given the name of a closed one has that one's posts too: posts are kept by name, and all it can do with them is delete them, decisions excepted.
 - **Two claims at once:** the lock (below) puts one of them first, so the later one is always shown the earlier, and its author gives way.
@@ -190,7 +194,7 @@ The estimate is 25 tokens for the line, 300 for a list of ten and 200 for a post
 - **Refusing a second claim:** showing the other claims is enough.
 - **Replies that extend a post, or a choice of expiry:** post it again.
 - **Pinning:** decisions stay.
-- **Limits on posting often:** nothing wakes anyone, so there is no loop to stop, and the board's size is limited.
+- **Limits on posting often:** nothing wakes anyone, so there is no loop to stop, and each author's share of the board is limited.
 - **`end` beside `delete`:** one way to remove a post is enough.
 - **A summary command:** `--full` shows everything, and an agent can sum it up.
 - **`--project`:** the folder or the session says which.

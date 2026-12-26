@@ -45,16 +45,8 @@ fn asked(app: &mut App) -> String {
     let screen = draw(app, 100, 40);
     let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog: {screen}") };
     assert!(ask.project.is_some());
-    ask.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    ask.guard.quiet();
     screen
-}
-
-/// A session's request for a project in `repo`, as it's read.
-fn ask_request(repo: &Path) -> add::Request {
-    serde_json::from_value(serde_json::json!({
-        "repo": repo, "from": "✦ lead (acme)", "reply_by": 0, "items": [{ "kind": "project" }],
-    }))
-    .unwrap()
 }
 
 fn answered(id: &str) -> bool {
@@ -203,7 +195,7 @@ fn the_second_of_two_requests_sees_the_first_ones_project() {
     let mut app = acme_app();
     let (web, api) = (folder("web"), folder("api"));
     wanted("0001", &web, serde_json::json!({ "name": "Site" }));
-    wanted("0002", &web, serde_json::json!({ "name": "Site" }));
+    wanted("0002", &web, serde_json::json!({ "name": "Web" }));
     wanted("0003", &api, serde_json::json!({ "name": "Site" }));
     asked(&mut app);
     approve(&mut app);
@@ -283,20 +275,16 @@ fn enter_waits_for_the_dialog_and_for_the_whole_folder() {
     assert!(matches!(app.mode, Mode::ConfirmAgent(_)), "typed ahead");
 
     let Mode::ConfirmAgent(ask) = &mut app.mode else { unreachable!() };
-    ask.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
-    // Drawn above on a screen it fits, which counts as seen: start over on one it doesn't.
-    let at = crate::app::look_within(&deep, crate::app::LOOK_LIMIT).unwrap();
-    let fresh = app.project_asked(&ask_request(&deep), &at).unwrap();
-    let Mode::ConfirmAgent(ask) = &mut app.mode else { unreachable!() };
-    ask.project = Some(fresh);
+    ask.guard.quiet();
+    // Drawn above on a screen it fits: on one it doesn't, it's read again.
     let screen = draw(&mut app, 60, 20);
-    assert!(screen.contains("after the whole folder"), "{screen}");
+    assert!(screen.contains("once all of it"), "{screen}");
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::ConfirmAgent(_)), "added before the folder was read");
     // The end alone isn't the whole of it.
     app.on_key(key(KeyCode::End));
     let screen = draw(&mut app, 60, 20);
-    assert!(screen.contains("after the whole folder"), "{screen}");
+    assert!(screen.contains("once all of it"), "{screen}");
     app.on_key(key(KeyCode::Home));
     draw(&mut app, 60, 20);
     let mut screen = String::new();
@@ -304,7 +292,7 @@ fn enter_waits_for_the_dialog_and_for_the_whole_folder() {
         app.on_key(key(KeyCode::PageDown));
         screen = draw(&mut app, 60, 20);
     }
-    assert!(screen.contains("Enter add") && !screen.contains("after the"), "{screen}");
+    assert!(screen.contains("Enter add") && !screen.contains("once all"), "{screen}");
     approve(&mut app);
     assert!(is_project(&app, &deep));
 }
@@ -541,6 +529,15 @@ fn a_long_role_scrolls_to_its_end() {
     app.on_key(key(KeyCode::End));
     let screen = draw(&mut app, 100, 40);
     assert!(screen.contains("The very end"), "{screen}");
+    // The end alone isn't all of it.
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::ConfirmAgent(_)));
+    app.on_key(key(KeyCode::Home));
+    for _ in 0..20 {
+        draw(&mut app, 100, 40);
+        app.on_key(key(KeyCode::PageDown));
+    }
+    draw(&mut app, 100, 40);
     approve(&mut app);
     let tv = &app.tickets[index(&app, "web-lead")];
     assert_eq!((tv.t.cli, tv.t.role.as_deref()), (store::Cli::Codex, Some(role.as_str())));

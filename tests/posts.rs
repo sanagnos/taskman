@@ -251,7 +251,8 @@ fn commands_at_once_lose_nothing() {
     let all: Vec<Child> = (0..12)
         .map(|n| {
             let text = format!("reply {n}.");
-            command(&dir, &repo, Some("ENG-1"), &["reply", "1", &text]).spawn().unwrap()
+            let by = ["ENG-1", "acme-lead"][n % 2];
+            command(&dir, &repo, Some(by), &["reply", "1", &text]).spawn().unwrap()
         })
         .collect();
     for child in all {
@@ -308,6 +309,18 @@ fn a_sessions_decision_waits_for_the_user() {
     tui.wait_text("Posted 1, a decision from");
     let (_, list) = posts(&dir, &repo, Some("ENG-1"), &[]);
     assert!(list.contains("1  decision  approved by the user  just now  Use JSON"), "{list}");
+
+    tui.step("a sentence typed at one, its Enter after a pause");
+    let typed = propose("Use tabs");
+    asked(&tui, "Use tabs");
+    tui.send(b"fix the login test");
+    tui.wait_text("press it twice, as you were typing");
+    tui.send(b"\r");
+    tui.wait_text("Enter post, after a pause");
+    tui.wait_text("Enter post   Esc decline");
+    assert!(!posts(&dir, &repo, None, &[]).1.contains("Use tabs"));
+    tui.send(b"\x1b");
+    assert!(!result(&typed.wait_with_output().unwrap()).0);
 
     tui.step("a Codex session's tool, declined, then approved");
     let decision = |text| {

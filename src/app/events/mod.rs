@@ -17,6 +17,7 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 mod accounts;
 mod add_form;
 mod answer;
+mod ask;
 #[cfg(target_os = "linux")]
 mod clones;
 mod decisions;
@@ -301,6 +302,13 @@ fn gone_worktree(app: &mut App, locked: bool) -> (usize, std::path::PathBuf, std
 const BACKGROUND: &str = "That session is running in the background (a1b2c3d4). Run `claude attach a1b2c3d4` to open it, or `claude stop a1b2c3d4` first to resume it here.";
 
 // ---- `taskman add` through the inbox -------------------------------------------------------
+
+/// The approval dialog as if it had been open a while: all of it on screen, the keyboard quiet.
+fn armed(app: &mut App) {
+    draw(app, 120, 60);
+    let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog") };
+    ask.guard.quiet();
+}
 
 /// Leaves a request in the inbox as `taskman add` does.
 fn request(id: &str, req: &serde_json::Value) {

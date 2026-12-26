@@ -49,8 +49,12 @@ const MAX_DECISIONS: usize = 20;
 /// The most claims, findings and questions on a board, together, so an agent posting in a loop
 /// can't grow it without end. Decisions aren't among them: a full board never blocks one.
 const MAX_POSTS: usize = 100;
+/// The most of those by one author, so one session can't fill the board for the others.
+const MAX_POSTS_EACH: usize = 20;
 /// The most replies to a post, which would otherwise get round `MAX_POSTS`.
 const MAX_REPLIES: usize = 30;
+/// The most of those by one author.
+const MAX_REPLIES_EACH: usize = 10;
 /// Far more than a post with all its replies takes, each character escaped.
 const MAX_FILE: u64 = 1024 * 1024;
 /// The most read from standard input: past it the text is too long whatever it holds.
@@ -184,11 +188,12 @@ fn checked(text: &str) -> Result<String, String> {
 
 /// `text` as a decision keeps it: as `checked` does, with the spaces in a line and the blank
 /// lines between two joined into one, as the dialog that asks the user joins them. So what's
-/// posted is what they read, to the character.
+/// posted is what they read, to the character; a text with a character that wouldn't show there is
+/// refused, rather than changed without a word.
 pub fn decision_text(text: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut blank = false;
-    for line in checked(text)?.lines() {
+    for (n, line) in checked(text)?.lines().enumerate() {
         let line = untrusted::line(line);
         if line.is_empty() {
             blank = true;
@@ -198,6 +203,14 @@ pub fn decision_text(text: &str) -> Result<String, String> {
             out.push_str(if blank { "\n\n" } else { "\n" });
         }
         blank = false;
+        if let Some(c) = untrusted::undrawn(&line) {
+            return Err(format!(
+                "line {} has a character that doesn't show, or can't be made out, where the \
+                 user reads it (U+{:04X}): write it without",
+                n + 1,
+                u32::from(c)
+            ));
+        }
         out.push_str(&line);
     }
     checked(&out)
@@ -250,8 +263,11 @@ impl Posts {
         })
     }
 
-    /// Whether another decision fits.
-    fn takes_decision(&self) -> Result<(), String> {
+    /// Whether decision `text` can go up: another fits, and none says the same.
+    fn takes_decision(&self, text: &str) -> Result<(), String> {
+        if let Some(p) = self.live.iter().find(|p| p.decision() && p.text == text) {
+            return Err(format!("post {} already says it: nothing new was posted", p.id));
+        }
         if self.decisions() < MAX_DECISIONS {
             return Ok(());
         }
@@ -397,7 +413,7 @@ impl Board {
     pub fn approve(&self, by: &str, text: &str, now: i64) -> Result<u64, String> {
         let text = decision_text(text)?;
         let locked = self.lock(now)?;
-        locked.posts.takes_decision()?;
+        locked.posts.takes_decision(&text)?;
         locked.put(Post {
             format: FORMAT,
             id: 0,
@@ -437,6 +453,32 @@ impl Board {
 }
 
 impl Locked<'_> {
+    /// Whether another claim, finding or question by `by` fits. `deletes` as `posted` has it.
+    fn takes_post(&self, by: Option<&str>, deletes: bool) -> Result<(), String> {
+        let all: Vec<&Post> = self.posts.live.iter().filter(|p| !p.decision()).collect();
+        let own = all.iter().filter(|p| p.by.as_deref() == by).count();
+        let room = match (own, deletes) {
+            (0, _) => "ask the user to delete some",
+            (_, true) => {
+                "delete those of yours you no longer need (taskman posts delete N), or ask the \
+                 user to delete some"
+            }
+            (_, false) => "wait until some of yours expire, or ask the user to delete some",
+        };
+        if own >= MAX_POSTS_EACH {
+            return Err(format!(
+                "{MAX_POSTS_EACH} claims, findings and questions from here are on the board, the \
+                 most one session or shell can have: {room}"
+            ));
+        }
+        if all.len() >= MAX_POSTS {
+            return Err(format!(
+                "the board is full, with {MAX_POSTS} claims, findings and questions: {room}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Posts `text`; its number, and the claims of others that were there before it. A session's
     /// decision is refused: only `approve` posts one. `deletes` as `posted` has it.
     fn add(
@@ -451,16 +493,9 @@ impl Locked<'_> {
         }
         let text = if kind == Kind::Decision { decision_text(text)? } else { checked(text)? };
         if kind == Kind::Decision {
-            self.posts.takes_decision()?;
-        } else if self.posts.live.len() - self.posts.decisions() >= MAX_POSTS {
-            let room = if deletes {
-                "delete those you no longer need (taskman posts delete N), or ask the user to"
-            } else {
-                "ask the user to delete some"
-            };
-            return Err(format!(
-                "the board is full, with {MAX_POSTS} claims, findings and questions: {room}"
-            ));
+            self.posts.takes_decision(&text)?;
+        } else {
+            self.takes_post(by, deletes)?;
         }
         let by = by.map(String::from);
         let others = |p: &&Post| p.kind == Kind::Claim && (p.by.is_none() || p.by != by);
@@ -487,6 +522,12 @@ impl Locked<'_> {
         if post.replies.len() >= MAX_REPLIES {
             return Err(format!(
                 "post {id} has {MAX_REPLIES} replies, the most it takes: sum it up in a new post"
+            ));
+        }
+        if post.replies.iter().filter(|r| r.by.as_deref() == by).count() >= MAX_REPLIES_EACH {
+            return Err(format!(
+                "post {id} has {MAX_REPLIES_EACH} replies from here, the most one session or \
+                 shell can leave: sum it up in a new post"
             ));
         }
         post.replies.push(Reply { by: by.map(String::from), at: self.now, text });
@@ -879,7 +920,7 @@ fn carry_out(command: &Command, caller: Caller) -> Result<Vec<Line>, String> {
     if let (Command::Add(Kind::Decision, text), Some(me)) = (command, place.me()) {
         let text = decision_text(text.as_deref().unwrap_or_default())?;
         // Before the user is asked for nothing; checked again as it's posted.
-        board.read(util::now())?.takes_decision()?;
+        board.read(util::now())?.takes_decision(&text)?;
         return propose(place.project(), me, text, caller.patience())
             .map_err(|e| blocked(e, command, &place, caller));
     }
@@ -971,8 +1012,8 @@ fn propose(
 pub fn unanswered(alive: bool) -> Line {
     if alive {
         Line::ok(
-            "The user hasn't answered yet. If they approve, taskman posts it. Don't ask again \
-             meanwhile.",
+            "The user hasn't answered yet. If they approve it before taskman closes, it's posted: \
+             taskman posts lists it then. Don't ask again meanwhile.",
         )
     } else {
         Line::err(CLOSED)
@@ -1182,6 +1223,8 @@ mod tests {
             let (mut taken, began) = (0, Instant::now());
             while taken < 16 {
                 assert!(began.elapsed() < Duration::from_secs(20), "{round}: {taken} of 16 came");
+                // On a busy machine the last one is stale by the time some of them look.
+                assert!(add::heartbeat());
                 for (id, req) in add::take() {
                     taken += 1;
                     let left = req.reply_by - util::now();
@@ -1290,7 +1333,7 @@ mod tests {
         let b = board("acme");
         for n in 0..MAX_POSTS {
             let kind = [Kind::Claim, Kind::Finding, Kind::Question][n % 3];
-            add(&b, kind, "ENG-61", "Again", NOW);
+            add(&b, kind, &format!("ENG-{}", n / MAX_POSTS_EACH), "Again", NOW);
         }
         let e = b.add(Kind::Finding, Some("ENG-58"), "Mine", NOW).unwrap_err();
         assert!(e.starts_with("the board is full, with 100 claims, findings and questions"), "{e}");
@@ -1298,8 +1341,8 @@ mod tests {
         let e = b.lock(NOW).unwrap().add(Kind::Finding, None, "Mine", false).unwrap_err();
         assert!(e.ends_with(": ask the user to delete some"), "{e}");
         let first = b.approve("ENG-58", "Use JSON", NOW).unwrap();
-        for _ in 1..MAX_DECISIONS {
-            add(&b, Kind::Decision, "", "Tuesdays", NOW);
+        for n in 1..MAX_DECISIONS {
+            add(&b, Kind::Decision, "", &format!("No. {n}"), NOW);
         }
         for e in [
             b.approve("ENG-58", "Use XML", NOW).unwrap_err(),
@@ -1313,12 +1356,100 @@ mod tests {
         add(&b, Kind::Finding, "ENG-58", "Mine", NOW + DAY);
     }
 
+    /// One author's posts and replies leave room for everyone else's, and what a refusal advises
+    /// makes room.
+    #[test]
+    fn one_author_cant_fill_the_board_or_a_post() {
+        let b = board("acme");
+        for _ in 0..MAX_POSTS_EACH {
+            add(&b, Kind::Finding, "ENG-61", "Again", NOW);
+        }
+        let full = b.add(Kind::Claim, Some("ENG-61"), "Again", NOW).unwrap_err();
+        assert!(full.starts_with("20 claims, findings and questions from here"), "{full}");
+        assert!(full.contains("delete those of yours you no longer need"), "{full}");
+        // A tool can't delete one.
+        let tool = b.lock(NOW).unwrap().add(Kind::Claim, Some("ENG-61"), "Again", false);
+        assert!(tool.unwrap_err().contains(": wait until some of yours expire, or ask"));
+        add(&b, Kind::Claim, "acme-lead", "Mine", NOW);
+        add(&b, Kind::Claim, "", "Mine", NOW);
+        b.approve("ENG-61", "Use JSON", NOW).unwrap();
+        b.delete(1, Some("ENG-61"), NOW).unwrap();
+        add(&b, Kind::Claim, "ENG-61", "Again", NOW);
+
+        for _ in 0..MAX_REPLIES_EACH {
+            b.reply(2, Some("ENG-61"), "Again", NOW).unwrap();
+        }
+        let e = b.reply(2, Some("ENG-61"), "Again", NOW).unwrap_err();
+        assert!(e.starts_with("post 2 has 10 replies from here"), "{e}");
+        b.reply(2, Some("acme-lead"), "Mine", NOW).unwrap();
+        b.reply(2, None, "Mine", NOW).unwrap();
+    }
+
+    #[test]
+    fn a_decision_that_is_up_isnt_posted_again() {
+        let b = board("acme");
+        b.approve("ENG-61", "Use JSON", NOW).unwrap();
+        for e in [
+            b.approve("acme-lead", "Use  JSON", NOW).unwrap_err(),
+            b.add(Kind::Decision, None, "Use JSON", NOW).unwrap_err(),
+        ] {
+            assert_eq!(e, "post 1 already says it: nothing new was posted");
+        }
+        b.delete(1, None, NOW).unwrap();
+        b.approve("ENG-61", "Use JSON", NOW).unwrap();
+    }
+
+    #[test]
+    fn a_decision_with_text_that_doesnt_show_is_refused() {
+        // Small letters over nothing and over a letter, vowels with no consonant, a pile of them
+        // on one, more marks than a letter has, a blank line and a blank that isn't one.
+        for (hidden, named) in [
+            (
+                "Use JSON\n\u{36b}\u{364}\u{36c}\u{1dda}\u{364}",
+                "line 2 has a character that doesn't show",
+            ),
+            ("Use J\u{36b}SON", "U+036B"),
+            ("Use tabs. \u{1161}\u{1163} ok", "line 1 has"),
+            ("Use \u{1100}\u{1161}\u{1163}\u{1165}", "U+1163"),
+            ("Use \u{ac01}\u{11a8}", "U+11A8"),
+            ("Use \u{301}JSON", "U+0301"),
+            (&format!("Use e{}", "\u{301}".repeat(7)), "U+0301"),
+            ("Use JSON\n\u{2800}\n\u{2800}\nMerge", "line 2 has"),
+            ("Use\u{1d159}JSON", "U+1D159"),
+            (
+                "\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f469}",
+                "U+200D",
+            ),
+        ] {
+            let e = decision_text(hidden).unwrap_err();
+            assert!(e.contains("doesn't show") && e.contains(named), "{hidden:?}: {e}");
+            assert!(checked(hidden).is_ok(), "only a decision is refused for it");
+        }
+        // What people write, with letters and accents composed or not.
+        for used in [
+            "Zażółć gęślą jaźń, naïve café, Ångström",
+            "e\u{301} o\u{302}\u{323} n\u{303} Vie\u{323}\u{302}t Nam",
+            "Все ответы в JSON, и\u{306} ё",
+            "Ελληνικά ά ἄ α\u{313}\u{301}\u{345}",
+            "בְּרֵאשִׁ֖ית בָּרָ֣א עברית",
+            "العربية بِسْمِ ٱللَّهِ",
+            "हिन्दी में क्षत्रिय, বাংলা, தமிழ், తెలుగు, ಕನ್ನಡ, മലയാളം, ગુજરાતી, ਪੰਜਾਬੀ",
+            "ภาษาไทยที่นี่ ລາວ ខ្មែរ မြန်မာ བསྒྲུབས",
+            "日本語のテキスト、か\u{3099}、中文，한국어 \u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}",
+            "⠓⠑⠇⠇⠕\u{2800}⠺⠕⠗⠇⠙",
+            "⚠️ 1️⃣ 👩‍💻 👨‍👩‍👧‍👦 👍🏽 🇬🇷 ❤️‍🔥 ✅ → ≤ “ok” – …",
+        ] {
+            assert_eq!(decision_text(used).as_deref(), Ok(used));
+        }
+    }
+
     #[test]
     fn a_post_takes_so_many_replies() {
         let b = board("acme");
         add(&b, Kind::Question, "ENG-61", "Why?", NOW);
-        for _ in 0..MAX_REPLIES {
-            b.reply(1, Some("ENG-58"), "Because", NOW).unwrap();
+        for n in 0..MAX_REPLIES {
+            let by = format!("ENG-{}", n / MAX_REPLIES_EACH);
+            b.reply(1, Some(&by), "Because", NOW).unwrap();
         }
         let e = b.reply(1, None, "Because", NOW).unwrap_err();
         assert_eq!(e, "post 1 has 30 replies, the most it takes: sum it up in a new post");
@@ -1331,8 +1462,8 @@ mod tests {
         let b = board("acme");
         let text = "\"\u{1f600}".repeat(MAX_CHARS / 2);
         add(&b, Kind::Question, "ENG-61", &text, NOW);
-        for _ in 0..MAX_REPLIES {
-            b.reply(1, Some("ENG-58"), &text, NOW).unwrap();
+        for n in 0..MAX_REPLIES {
+            b.reply(1, Some(&format!("ENG-{}", n / MAX_REPLIES_EACH)), &text, NOW).unwrap();
         }
         assert!(b.read(NOW).unwrap().unread.is_empty());
     }

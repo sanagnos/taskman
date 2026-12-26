@@ -1,0 +1,3 @@
+- **Typing can't approve a session's request by accident:** the dialog for an agent, a new ticket or a project counted 1.5 seconds from when it opened, so if you were typing a sentence as it appeared, the Enter at its end could approve it. It now waits until you've stopped typing for 1.5 seconds, and takes the Enter that ends a sentence for just that: press it again to approve.
+- **Enter approves a request only once all of its text has been on screen,** in every such dialog; the dialog says so until then. In a terminal too small to show it, taskman asks you to make it larger.
+- **One session can't keep you in dialogs:** at most 5 of its requests wait for you at a time, the same one is asked about once, and `ctrl+x` declines all of them, with any more for 5 minutes.

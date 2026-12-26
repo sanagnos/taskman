@@ -459,6 +459,17 @@ pub(crate) fn draw(app: &mut App, w: u16, h: u16) -> String {
         .collect()
 }
 
+/// The rows of a screen `w` by `h` as its cells hold them, a wide character's second cell left out:
+/// what a terminal is sent to draw.
+pub(crate) fn cells(app: &mut App, w: u16, h: u16) -> Vec<String> {
+    lay_out(app, w, h);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| ui::draw(f, app)).unwrap();
+    let screen = term.backend().buffer();
+    let row = |y| (0..w).map(|x| screen[(x, y)].symbol()).collect();
+    (0..h).map(row).collect()
+}
+
 /// As `draw`, followed by where the cursor was put, for a screen that shows one: its row and
 /// column, and the cell it's on.
 pub(crate) fn draw_cursor(app: &mut App, w: u16, h: u16) -> String {

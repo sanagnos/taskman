@@ -688,13 +688,15 @@ fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
     // An Enter held or typed ahead on the form, as it opens, answers nothing.
     app.on_key(key(KeyCode::Enter));
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("answered as it opened") };
-    offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    offer.guard.quiet();
     draw(&mut app, 120, 40);
     // Nor do other keys, an Enter over links included: keeping them has a key of its own.
     for code in [KeyCode::Char('x'), KeyCode::Enter] {
         app.on_key(key(code));
         assert!(matches!(app.mode, Mode::OfferConfig(_)), "a stray key answered it");
     }
+    // The Enter ended what x began, so the next key waits for a pause again.
+    app.guard().unwrap().quiet();
     app.on_key(key(KeyCode::Esc));
     assert_eq!(crate::sandbox::offer::absent(&cfg).unwrap(), absent, "something was made");
     let links = vec![("skills".to_string(), "../dotfiles/skills".to_string())];
@@ -710,7 +712,7 @@ fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
     assert!(matches!(app.mode, Mode::Settings(_)));
     turn(&mut app, "On");
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("not asked again") };
-    offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    offer.guard.quiet();
     draw(&mut app, 120, 40);
     app.on_key(key(KeyCode::Char('y')));
     assert_eq!(crate::sandbox::offer::absent(&cfg).unwrap(), Vec::<&str>::new());
@@ -733,7 +735,7 @@ fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
     turn(&mut app, "On");
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer of the links") };
     assert!(offer.absent.is_empty());
-    offer.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    offer.guard.quiet();
     let screen = draw(&mut app, 120, 40);
     assert!(screen.contains("skills → ../.ssh (was ../dotfiles/skills)"), "{screen}");
     app.on_key(key(KeyCode::Char('y')));
@@ -762,7 +764,11 @@ fn the_sandbox_offer_scrolls_a_list_that_doesnt_fit() {
         absent: Vec::new(),
         links,
         first: false,
-        shown: ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap(),
+        guard: {
+            let mut guard = crate::app::ask::Guard::new(false);
+            guard.quiet();
+            guard
+        },
         view: crate::app::Scroll::default(),
         seen: Default::default(),
     }));
@@ -874,7 +880,7 @@ fn a_session_chosen_sandboxed_asks_about_links_not_kept() {
     link("../dotfiles/CLAUDE.md", "CLAUDE.md");
     let answer = |app: &mut App, code| {
         let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(app)) };
-        offer.shown -= crate::app::ASK_ARMS;
+        offer.guard.quiet();
         draw(app, 120, 40);
         app.on_key(key(code));
         assert!(matches!(app.mode, Mode::Normal), "Settings opened");
@@ -925,7 +931,7 @@ fn a_sessions_links_are_kept_only_once_seen() {
     goes_sandboxed(&mut app, "ENG-70");
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(&app)) };
     assert!(!offer.absent.is_empty());
-    offer.shown -= crate::app::ASK_ARMS;
+    offer.guard.quiet();
     let links = |app: &App| app.projects[0].sandbox_links.len();
     // Nothing drawn yet, then End, several keys before a frame, and a screen with no room for a
     // row: none shows them all, so none keeps them.
@@ -1001,7 +1007,7 @@ fn links_kept_with_not_all_made_says_both() {
         absent: vec!["ide"],
         links: vec![("skills".into(), "../dotfiles/skills".into())],
         first: true,
-        shown: std::time::Instant::now(),
+        guard: crate::app::ask::Guard::new(false),
         view: Default::default(),
         seen: Default::default(),
     };
@@ -1034,10 +1040,10 @@ fn a_session_waiting_for_the_offer_holds_up_no_other() {
     app.tickets[held].t.sandboxed = true;
     let cfg = store::Cli::Claude.home();
     let (absent, links) = (vec!["ide"], Vec::new());
-    let shown = std::time::Instant::now();
+    let guard = crate::app::ask::Guard::new(false);
     let (view, seen) = Default::default();
     let offer =
-        crate::app::ConfigOffer { repo, cfg, absent, links, first: true, shown, view, seen };
+        crate::app::ConfigOffer { repo, cfg, absent, links, first: true, guard, view, seen };
     app.mode = Mode::OfferConfig(Box::new(offer));
     app.ensure_selected_session();
     let tv = &app.tickets[held];
