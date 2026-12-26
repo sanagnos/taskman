@@ -1,0 +1,47 @@
+docs/guide.md
+  s_3b7c4c9d69b672::t_5889824ec39892 780,782,999
+docs/message-board.md
+  s_3b7c4c9d69b672::t_5889824ec39892 5,102-103,140,159,163,174,181,206
+  s_3b7c4c9d69b672::t_8d7c3a0eea27e4 207
+docs/roadmap.md
+  s_3b7c4c9d69b672::t_8d7c3a0eea27e4 144
+  s_3b7c4c9d69b672::t_5889824ec39892 62
+SECURITY.md
+  s_3b7c4c9d69b672::t_5889824ec39892 40
+changelog.d/codex-posts.md
+  s_3b7c4c9d69b672::t_5889824ec39892 1
+src/app/decisions.rs
+  s_3b7c4c9d69b672::t_fbfbf1d332c3eb 1,126
+docs/architecture.md
+  s_3b7c4c9d69b672::t_5889824ec39892 29,32,114,200
+src/mcp.rs
+  s_3b7c4c9d69b672::t_5bfb43eca56808 41-42,46-49,159-160
+  s_3b7c4c9d69b672::t_fbfbf1d332c3eb 1-5,8,22,32-33,44-45,55-57,59,161,164,237,314-329,332-349,380-382,387-412,496,641,658-721
+  s_3b7c4c9d69b672::t_3a2373c97c861b 9-12
+  s_3b7c4c9d69b672::t_9973438c8e8943 383
+  s_3b7c4c9d69b672::t_a180006908fd2a 384-386
+docs/design.md
+  s_3b7c4c9d69b672::t_5889824ec39892 143,154
+src/posts.rs
+  s_3b7c4c9d69b672::t_fbfbf1d332c3eb 5-7,15,60-62,81-85,413-414,433-435,437-439,635-636,639-640,652-656,699,731-761,773,775,793-794,827,833,840-872,874,878-879,882,885-888,890-902,909,912,921,937-942,945,957-960,1225,1231,1234-1236,1383-1384
+  s_3b7c4c9d69b672::t_537dfff5a7c9f6 436,889,903,1136-1175,1385
+tests/posts.rs
+  s_3b7c4c9d69b672::t_537dfff5a7c9f6 3,7,48-83,173-180,184-203,278,303-318
+  s_3b7c4c9d69b672::t_c296d768e9d0af 319
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c07bbc1b60983629fe3a8c7030aae48b60d1d30c",
+  "prompts": {},
+  "sessions": {
+    "s_3b7c4c9d69b672": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e6d75990-a605-4303-9785-bdb587d39585",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    }
+  }
+}
