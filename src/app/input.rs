@@ -2,17 +2,18 @@
 //! form or list (`Mode`), or while text is selected. The prefix commands, the links list
 //! (`prefix l`) and opening the session's history (`prefix v`).
 
+use super::ask::DECLINE_ALL;
 use super::sync::Msg;
 use super::ticket::merged_head;
 use super::tickets::{Closed, left_open};
-use super::{ASK_ARMS, AgentState, App, Away, FormKind, HelpView, LinkList, Mode, SettingsItem};
+use super::{AgentState, App, Away, FormKind, HelpView, LinkList, Mode, SettingsItem};
 use crate::selection;
 use crate::service::detach;
 use crate::session::Session;
 use crate::store::{self, UiPrefs};
 use crate::ui;
 use crate::{close, keys, links, local, untrusted, util};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use std::path::Path;
 
@@ -264,21 +265,28 @@ impl App {
                 return;
             }
             Mode::ConfirmAgent(ask) => {
-                // A role that doesn't fit scrolls at once, as scrolling answers nothing.
-                if ask.view.key(key.code)
-                    || !matches!(key.code, KeyCode::Enter | KeyCode::Esc)
-                    || ask.shown.elapsed() < ASK_ARMS
-                    // A project's folder is what's approved, so not before all of it has shown.
-                    || (key.code == KeyCode::Enter
-                        && ask.project.as_ref().is_some_and(|p| !p.seen))
-                {
+                // It ends the line begun in a session, for the dialogs after this one too.
+                if key.code == KeyCode::Enter {
+                    self.line = None;
+                }
+                if !ask.guard.lets(&key, &mut ask.view, None) {
+                    return;
+                }
+                let all = key.modifiers == KeyModifiers::CONTROL && key.code == DECLINE_ALL;
+                let yes = key.code == KeyCode::Enter && key.modifiers.is_empty();
+                // What's approved is what was read, so not before all of it has shown.
+                if !(all || key.code == KeyCode::Esc || yes && ask.seen.all()) {
                     return;
                 }
                 let Mode::ConfirmAgent(ask) = std::mem::replace(&mut self.mode, Mode::Normal)
                 else {
                     unreachable!()
                 };
-                self.answer_ask(*ask, key.code == KeyCode::Enter);
+                if all {
+                    self.decline_all(*ask);
+                } else {
+                    self.answer_ask(*ask, yes);
+                }
                 return;
             }
             Mode::Links(_) => {
@@ -307,8 +315,7 @@ impl App {
             }
             #[cfg(target_os = "linux")]
             Mode::OfferConfig(offer) => {
-                // A list that doesn't fit scrolls at once, as scrolling answers nothing.
-                if offer.view.key(key.code) || offer.shown.elapsed() < ASK_ARMS {
+                if !offer.guard.lets(&key, &mut offer.view, Some('y')) {
                     return;
                 }
                 // Links, which may be a session's, are kept by a key nothing else takes, once
@@ -514,6 +521,7 @@ impl App {
         if !sent {
             self.warn(NOT_SENT);
         }
+        self.line = super::ask::line_after(self.line, key);
         true
     }
 
@@ -525,6 +533,7 @@ impl App {
         }
         let Some(s) = self.tickets[i].session.as_ref() else { return };
         s.reset_scroll();
+        self.line = Some(std::time::Instant::now());
         if !s.paste(text) {
             self.warn(NOT_SENT);
         }
@@ -915,7 +924,11 @@ impl App {
                 self.paste_into_session(self.sel, text);
             }
             Mode::Answer(_) if !self.prefix => self.answer_paste(text),
-            _ => {}
+            _ => {
+                if let Some(guard) = self.guard() {
+                    guard.pasted();
+                }
+            }
         }
     }
 

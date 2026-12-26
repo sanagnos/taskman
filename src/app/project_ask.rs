@@ -18,15 +18,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// What the dialog for a project asks the user to approve.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProjectAsk {
     new: NewProject,
     /// Whether the folder is a git repository.
     pub git: bool,
-    /// Whether every row of the folder has been on screen: Enter approves nothing before.
-    pub seen: bool,
-    /// How many of its rows have been, from the first on, in a dialog this many columns wide.
-    read: (usize, usize),
 }
 
 impl ProjectAsk {
@@ -38,29 +34,11 @@ impl ProjectAsk {
         &self.new.name
     }
 
-    /// Notes that `rows` of the dialog's body, `width` columns wide, are on screen, the folder
-    /// being the first `folder` of them. Rows jumped over, to the end say, aren't seen, and a
-    /// new width breaks the path elsewhere, so it's read again.
-    pub fn drawn(&mut self, rows: std::ops::Range<usize>, folder: usize, width: usize) {
-        if self.read.1 != width {
-            self.read = (0, width);
-        }
-        if rows.start <= self.read.0 {
-            self.read.0 = self.read.0.max(rows.end);
-        }
-        self.seen |= self.read.0 >= folder;
-    }
-
     /// One to draw, whose folder isn't there.
     #[cfg(test)]
     pub fn mock(folder: &str, name: &str, git: bool) -> Self {
         let new = NewProject { repo: folder.into(), name: name.into() };
-        ProjectAsk { new, git, seen: false, read: (0, 0) }
-    }
-
-    /// Whether `other` is the same project to add, seen or not.
-    fn same(&self, other: &ProjectAsk) -> bool {
-        self.new == other.new && self.git == other.git
+        ProjectAsk { new, git }
     }
 }
 
@@ -310,14 +288,14 @@ impl App {
             match found {
                 Err(e) => self.project_refused(&id, &req, e),
                 Ok((_, at)) if req.asks_for_project() => {
-                    self.asking.push_back(Asking { id, req, closed, folder: Some(at) });
+                    self.ask_user(Asking { id, req, closed, folder: Some(at) });
                 }
                 Ok((ask, _)) => self.add_asked(&id, &req, ask, closed),
             }
             return;
         };
         let why = match found {
-            Ok((now, _)) if now.same(&shown) => return self.add_asked(&id, &req, now, closed),
+            Ok((now, _)) if now == shown => return self.add_asked(&id, &req, now, closed),
             Ok(_) => {
                 let folder = untrusted::path(shown.folder());
                 format!("{folder} isn't as it was when the user was asked")
@@ -345,7 +323,7 @@ impl App {
             ));
         }
         let new = wanted_project(&self.projects, at, name, req.from.is_some())?;
-        Ok(ProjectAsk { new, git: at.git, seen: false, read: (0, 0) })
+        Ok(ProjectAsk { new, git: at.git })
     }
 
     /// Says a project wasn't added, `why`: to the command, or to the user when it has stopped

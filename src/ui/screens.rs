@@ -5,6 +5,7 @@
 //! Most are 80 by 24, where the sidebar folds and the panels hide; the panels and the agents' board
 //! need a wider screen, 160 by 40.
 
+use crate::app::ask::Guard;
 use crate::app::test_support::{
     acme_app, answer_folders, attach, attach_asleep, attach_crashed, attach_ended, ctrl, draw,
     draw_colours, key, long_sidebar, new_project_form, offline,
@@ -14,7 +15,6 @@ use crate::store::Saved;
 use crate::worktree::RemoveCheck;
 use crossterm::event::KeyCode;
 use insta::assert_snapshot;
-use std::time::Instant;
 
 const SESSION: &str = "\x1b[1m✻ Welcome to Claude Code\x1b[0m\n\n> Add the magic link sign-in\n\n\
 ● I'll start with the token table.\n\n  ⎿  Wrote src/auth/link.rs\n\n> ";
@@ -953,7 +953,7 @@ fn sandbox_config_offer() {
             absent,
             links: links.iter().map(|(n, t)| (n.into(), t.into())).collect(),
             first: false,
-            shown: std::time::Instant::now(),
+            guard: Guard::new(false),
             view: Default::default(),
             seen: Default::default(),
         }))
@@ -990,7 +990,7 @@ fn sandbox_config_offer_on_small_terminals() {
             absent: vec!["CLAUDE.md", "agents", "keybindings.json", "ide"],
             links,
             first: false,
-            shown: std::time::Instant::now(),
+            guard: Guard::new(false),
             view: Default::default(),
             seen: Default::default(),
         }))
@@ -1145,8 +1145,16 @@ fn ask(app: &mut crate::app::App, from: &str, items: &serde_json::Value) {
         "repo": "/src/acme", "from": from, "reply_by": 0, "items": items,
     }))
     .unwrap();
-    let (id, shown, view) = ("0001".into(), Instant::now(), Default::default());
-    let ask = AgentAsk { id, req, open: false, shown, closed: false, project: None, view };
+    let ask = AgentAsk {
+        id: "0001".into(),
+        req,
+        open: false,
+        guard: Guard::new(false),
+        closed: false,
+        project: None,
+        view: Default::default(),
+        seen: Default::default(),
+    };
     app.mode = Mode::ConfirmAgent(Box::new(ask));
 }
 

@@ -18,9 +18,7 @@ fn ask(app: &mut App, req: add::Request) {
         folder: None,
     });
     app.ask_next();
-    let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog") };
-    // As if it had been open a while.
-    ask.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    armed(app);
 }
 
 #[test]
@@ -56,9 +54,8 @@ fn an_agent_waits_for_the_users_approval() {
     // An Enter typed for the session just as the dialog opens doesn't answer it.
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::ConfirmAgent(_)));
-    let Mode::ConfirmAgent(ask) = &mut app.mode else { unreachable!() };
-    ask.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
-    app.on_key(key(KeyCode::Char('y')));
+    armed(&mut app);
+    app.on_key(key(KeyCode::Tab));
     assert!(matches!(app.mode, Mode::ConfirmAgent(_)), "only Enter and Esc answer it");
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::Normal));
@@ -177,8 +174,7 @@ fn an_agent_queued_while_taskman_was_closed_says_so_when_approved() {
     );
     app.take_inbox();
     app.ask_next();
-    let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog") };
-    ask.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    armed(&mut app);
     app.on_key(key(KeyCode::Enter));
     assert_eq!(toast(&app), Some("✦ lead added ✦ tester while taskman was closed"));
 }
@@ -191,7 +187,7 @@ fn a_long_role_scrolls_and_scrolling_does_not_answer() {
     let role = "Review every pull request in the acme repository and report findings. ".repeat(8);
     ask(&mut app, agent_request(&role));
     let Mode::ConfirmAgent(asked) = &mut app.mode else { unreachable!() };
-    asked.shown = std::time::Instant::now();
+    asked.guard = crate::app::ask::Guard::new(false);
     let screen = draw(&mut app, 80, 24);
     assert!(screen.contains("more lines") && screen.contains("↑/↓ scroll"), "{screen}");
     for code in [KeyCode::Down, KeyCode::PageDown, KeyCode::End] {
@@ -200,7 +196,7 @@ fn a_long_role_scrolls_and_scrolling_does_not_answer() {
     let Mode::ConfirmAgent(asked) = &app.mode else { panic!("scrolling answered it") };
     assert!(asked.view.top > 0 && asked.view.top == asked.view.max);
     let screen = draw(&mut app, 80, 24);
-    assert!(screen.contains("findings.") && screen.contains("Enter approve"), "{screen}");
+    assert!(screen.contains("findings.") && screen.contains("↑/↓ scroll"), "{screen}");
     // On a screen it fits, the keys scroll nothing and the dialog doesn't say they do.
     let screen = draw(&mut app, 120, 60);
     assert!(!screen.contains("↑/↓ scroll"), "{screen}");
@@ -522,9 +518,9 @@ fn linear(app: &mut App) -> crate::replay::Server {
 fn asked_to_create(app: &mut App) {
     app.take_inbox();
     app.ask_next();
-    let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog") };
+    let Mode::ConfirmAgent(ask) = &app.mode else { panic!("no dialog") };
     assert_eq!(ask.req.new_tickets(), [("Build log", "API_KEY=sk-mock-123")]);
-    ask.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    armed(app);
 }
 
 #[test]

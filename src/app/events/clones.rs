@@ -735,7 +735,7 @@ fn a_sandboxed_ticket_starts_no_session() {
         absent: Vec::new(),
         links: Vec::new(),
         first: true,
-        shown: std::time::Instant::now(),
+        guard: crate::app::ask::Guard::new(false),
         view: Default::default(),
         seen: Default::default(),
     }));

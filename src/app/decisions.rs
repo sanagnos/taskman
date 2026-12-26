@@ -23,7 +23,7 @@ impl App {
         match self.decision_asked(&req) {
             Ok((from, item)) => {
                 (req.from, req.items) = (Some(from), vec![item]);
-                self.asking.push_back(Asking { id, req, closed: false, folder: None });
+                self.ask_user(Asking { id, req, closed: false, folder: None });
             }
             Err(e) => add::reply(&id, &req, &[add::Line::err(e)]),
         }

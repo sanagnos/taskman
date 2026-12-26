@@ -41,6 +41,7 @@ pub use toasts::{Level, Toast};
 mod accounts;
 mod add_form;
 mod answer;
+pub mod ask;
 // Linux only, as sandboxed sessions are (`clone::folder`).
 #[cfg(target_os = "linux")]
 mod clones;
@@ -175,45 +176,11 @@ pub struct ConfigOffer {
     pub links: Vec<(std::ffi::OsString, PathBuf)>,
     /// Made for a session, not from the project's settings, which show again after it.
     pub first: bool,
-    /// When it opened: keys are ignored for `ASK_ARMS`, so an Enter held or typed ahead on the
-    /// form that opened it doesn't make anything unseen.
-    pub shown: Instant,
+    /// Keeps an Enter held or typed ahead on the form that opened it from making anything unseen.
+    pub guard: ask::Guard,
     /// The list, scrolled when it doesn't fit between the question and the keys.
     pub view: Scroll,
-    pub seen: Seen,
-}
-
-/// How much of a dialog's body has been drawn, whatever the keys scrolled past meanwhile: several
-/// can come between two frames, and End skips what's between.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Seen {
-    /// The rows drawn so far, from the first with none left out, of `total`, at this width.
-    rows: usize,
-    total: usize,
-    width: u16,
-    /// The last frame had no room to show a row between its edge rows.
-    short: bool,
-}
-
-#[cfg(target_os = "linux")]
-impl Seen {
-    /// A frame `width` wide drew rows `drawn` of `total`, in a view `height` rows tall.
-    pub fn drew(&mut self, width: u16, drawn: std::ops::Range<usize>, total: usize, height: usize) {
-        // Wrapped otherwise, its rows are others.
-        if (self.width, self.total) != (width, total) {
-            *self = Seen { width, total, ..Seen::default() };
-        }
-        if drawn.start <= self.rows {
-            self.rows = self.rows.max(drawn.end);
-        }
-        self.short = width == 0 || height < 3 && height < total;
-    }
-
-    /// Whether every row has been drawn; false before the first frame.
-    fn all(&self) -> bool {
-        self.total > 0 && self.rows >= self.total
-    }
+    pub seen: ask::Seen,
 }
 
 #[cfg(target_os = "linux")]
@@ -227,8 +194,8 @@ impl ConfigOffer {
     /// Scrolls to the first row not seen yet, under the edge row; false when the screen is too
     /// short to show any.
     fn show_unseen(&mut self) -> bool {
-        self.view.top = self.seen.rows.saturating_sub(1).min(self.view.max);
-        !self.seen.short
+        self.view.top = self.seen.next().saturating_sub(1).min(self.view.max);
+        !self.seen.short()
     }
 }
 
@@ -266,9 +233,9 @@ pub struct AgentAsk {
     pub req: add::Request,
     /// Whether the agent is open already, so the request only changes its role.
     pub open: bool,
-    /// When the dialog opened: keys are ignored for `ASK_ARMS`, so typing meant for a session, an
-    /// Enter above all, can't answer a dialog that just appeared.
-    pub shown: Instant,
+    /// Keeps typing meant for a session, an Enter above all, from answering a dialog that just
+    /// appeared.
+    pub guard: ask::Guard,
     /// Whether the request was queued while taskman was closed: decided as it was taken, since by
     /// the time the user answers, the command has usually stopped waiting either way.
     pub closed: bool,
@@ -277,6 +244,8 @@ pub struct AgentAsk {
     /// How far the body (a role, or a new ticket's title and description) is scrolled, when the
     /// dialog doesn't fit it.
     pub view: Scroll,
+    /// How much of the body has been on screen: Enter approves nothing until all of it has.
+    pub seen: ask::Seen,
 }
 
 /// A view scrolled by `top` rows: the notices, an approval dialog's body, and a form taller than
@@ -330,7 +299,8 @@ fn detach_reply(step: Step, ok: bool) -> Option<Msg> {
         .then(|| Msg::Toast(Level::Warn, "Couldn't detach: press tmux's prefix, then d".into()))
 }
 
-/// How long a dialog that opened by itself ignores keys.
+/// How long the keyboard must be quiet before a dialog that opened by itself takes an answer
+/// (`ask::Guard`).
 pub const ASK_ARMS: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -527,6 +497,13 @@ pub struct App {
     /// Agents and new tickets `taskman add` asked for, and projects, oldest first, each waiting
     /// for its dialog.
     asking: std::collections::VecDeque<Asking>,
+    /// The sessions whose requests are refused for now, and since when: the user declined all of
+    /// them (`decline_all`).
+    refusing: Vec<(ask::Asker, Instant)>,
+    /// Whose request the user declined last.
+    declined: Option<ask::Asker>,
+    /// When text was last typed into a session, until an Enter ends the line (`ask::line_after`).
+    line: Option<Instant>,
     /// Looks at the folders `taskman project add` requests name (`project_ask`).
     looks: project_ask::Looks,
     /// The threads writing to message boards, each waiting for the one before (`on_board`); a quit
@@ -761,6 +738,9 @@ impl App {
             close_unchecked: None,
             close_checking: None,
             asking: Default::default(),
+            refusing: Vec::new(),
+            declined: None,
+            line: None,
             looks: Default::default(),
             posting: Vec::new(),
             closing: Default::default(),
@@ -1282,10 +1262,16 @@ impl App {
     /// the threads' replies (`sync::Sender`) and the sessions' output do wake it.
     pub fn tick_in(&self) -> Duration {
         let again = self.asking_again.as_ref().and_then(|a| a.next_in(Instant::now()));
-        [self.selection_scrolls_in(), self.drag_scrolls_in(), again, self.answer_arms_in()]
-            .into_iter()
-            .flatten()
-            .fold(due_in(Some(self.last_status_poll), STATUS_EVERY), Duration::min)
+        [
+            self.selection_scrolls_in(),
+            self.drag_scrolls_in(),
+            again,
+            self.answer_arms_in(),
+            self.guard_ends_in(),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(due_in(Some(self.last_status_poll), STATUS_EVERY), Duration::min)
     }
 
     pub fn tick(&mut self, screen: Rect) {
@@ -1313,6 +1299,7 @@ impl App {
         self.sleep_tick(Instant::now());
         self.ask_colours_again(Instant::now());
         self.follow_answer();
+        self.follow_guard();
         self.take_clipboards();
         self.mark_in_view_seen();
         self.expire_toast();
