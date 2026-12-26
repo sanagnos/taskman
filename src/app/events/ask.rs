@@ -60,8 +60,13 @@ fn type_text(app: &mut App, text: &str) {
     text.chars().for_each(|c| app.on_key(key(KeyCode::Char(c))));
 }
 
+/// Presses Enter, and waits for the thread that posts a decision it approved: one still writing as
+/// the test ends could leave its folder behind.
 fn enter(app: &mut App) {
     app.on_key(key(KeyCode::Enter));
+    for posting in app.posting.drain(..) {
+        posting.join().unwrap();
+    }
 }
 
 /// A sentence typed through the dialog as it opens, a pause in it or before its Enter: that Enter
