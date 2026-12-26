@@ -65,7 +65,7 @@ Codex's voice stops after a few seconds with Ubuntu 24.04's sound plugin, probab
 ./undo.sh box    # the box only, such as before moving to another one
 ```
 
-**This hasn't been run on a real box yet,** only rehearsed with stand-ins. It removes the packages it added, and stops if that would take others along. Read apt's list before you say yes. It doesn't undo the microphone permission you gave your terminal, or Claude's own `/voice` setting on the box (`/voice off`).
+It removes the packages it added, and stops if that would take others along. Read apt's list before you say yes. It doesn't undo the microphone permission you gave your terminal, or Claude's own `/voice` setting on the box (`/voice off`).
 
 ## What it changes
 

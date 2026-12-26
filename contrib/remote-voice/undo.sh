@@ -55,6 +55,16 @@ main() {
         if cmp -s "$HOME/.asoundrc" "$d/asoundrc"; then rm -f "$HOME/.asoundrc"
         else echo "Left ~/.asoundrc: it isn't as setup.sh wrote it."; fi
     fi
+    p=$HOME/.config/pulse
+    if [ -f "$d/no-pulse-folder" ] && [ -d "$p" ]; then
+        for l in "$p"/*-runtime; do
+            [ -L "$l" ] || continue
+            case $(readlink "$l") in /tmp/pulse-*) rmdir "$(readlink "$l")" 2>/dev/null || true ;; esac
+            rm -f "$l"
+        done
+        rm -f "$p/cookie"
+        rmdir "$p" 2>/dev/null || echo "Left ~/.config/pulse: it has files these scripts didn't make."
+    fi
     if [ ! -f "$d/had-voice-setting" ] && grep -qs '"voice"' "$HOME/.claude/settings.json"; then
         echo "Claude on the box now has a voice setting it didn't have before: run /voice off there."
     fi

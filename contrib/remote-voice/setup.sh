@@ -144,6 +144,9 @@ if printf '%s\n' "$plan" | grep -q '^Inst '; then
     [ "$r" = 0 ] || { echo "Stopped: the install failed (above). undo.sh removes what it did install." >&2; exit 1; }
 fi
 
+# A program that looks for sound outside `setup.sh shell` makes PulseAudio's own folder: undo removes
+# it if it wasn't there before.
+if [ ! -e "$HOME/.config/pulse" ]; then : > "$d/no-pulse-folder"; fi
 if grep -qs '"voice"' "$HOME/.claude/settings.json"; then : > "$d/had-voice-setting"; fi
 
 cat > "$d/client.conf" <<'END'
