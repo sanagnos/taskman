@@ -1,1 +1,1 @@
-- Scripts to use `/voice` on a remote box with your Mac's microphone and speakers, over ssh: see `contrib/remote-voice` in the repository. They're run by hand, and don't work in the background service's sessions yet.
+- A script to use `/voice` on a remote box with your Mac's microphone and speakers, over ssh: `voice.sh`, in `contrib/remote-voice` in the repository. It's run by hand, apart from taskman.

@@ -506,7 +506,7 @@ On a Mac, `taskman service install` sets taskman up as a LaunchAgent, `~/Library
 
 ### Voice on a server
 
-Claude Code and Codex record on the machine they run on, so `/voice` on a server finds no microphone. The scripts in [contrib/remote-voice](../contrib/remote-voice/README.md) lend a server your Mac's microphone and speakers over ssh, for as long as you keep them open. They're a stopgap, apart from taskman: they work in a shell they start for you, not in sessions of the background service.
+Claude Code and Codex record on the machine they run on, so `/voice` on a server finds no microphone. `voice.sh` in [contrib/remote-voice](../contrib/remote-voice/README.md), run on your Mac, lends a server your Mac's microphone and speakers over ssh for as long as you keep it open. It's a stopgap, apart from taskman, and hasn't been tried with taskman's sessions yet, the background service's included.
 
 ## Worktrees
 
