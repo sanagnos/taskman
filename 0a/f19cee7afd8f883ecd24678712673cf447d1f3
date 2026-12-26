@@ -1,0 +1,23 @@
+contrib/remote-voice/README.md
+  s_88687977d27417::t_0462e0e4e57e6d 68
+contrib/remote-voice/setup.sh
+  s_88687977d27417::t_0462e0e4e57e6d 147-149
+contrib/remote-voice/undo.sh
+  s_88687977d27417::t_0462e0e4e57e6d 58-67
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0af19cee7afd8f883ecd24678712673cf447d1f3",
+  "prompts": {},
+  "sessions": {
+    "s_88687977d27417": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7f180ad9-9492-4f6d-8376-a8e86144f0fe",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    }
+  }
+}
