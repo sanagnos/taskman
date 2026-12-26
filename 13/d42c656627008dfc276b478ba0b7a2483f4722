@@ -1,0 +1,118 @@
+src/app/events/limit.rs
+  s_91eb3b3836cf68::t_76218353e11930 691
+src/app/events/mod.rs
+  s_91eb3b3836cf68::t_76218353e11930 20,306-311
+  s_91eb3b3836cf68::t_8c47b3e1fcd9ae 312
+src/app.rs
+  s_91eb3b3836cf68::t_782a20033dba28 44,179-180,183,197-198,236-238,247-248,302-303,500-506,741-743,1302
+  s_91eb3b3836cf68::t_dc7647fcb3f537 1265-1274
+src/app/offer.rs
+  s_91eb3b3836cf68::t_782a20033dba28 60-62,64
+src/app/inbox.rs
+  s_91eb3b3836cf68::t_b3aa5742d05e81 127,141,497
+  s_91eb3b3836cf68::t_782a20033dba28 7,437-438,443,447,504-506
+changelog.d/approval-dialogs.md
+  s_91eb3b3836cf68::t_a7f89168a9fece 1-3
+src/app/ask.rs
+  s_91eb3b3836cf68::t_6e3df7506e2994 327-329
+  s_91eb3b3836cf68::t_b3aa5742d05e81 172-176,233-239,241-246,251-253,258-267,269-275,278,283-290,294
+  s_91eb3b3836cf68::t_8dbc353f3e0ebe 103-108
+  s_91eb3b3836cf68::t_782a20033dba28 1-20,23-57,60-102,109-171,177-232,240,247-250,254-257,268,276-277,279-282,291-293,295-326,330-345
+  s_91eb3b3836cf68::t_797a43aac91d5a 21-22,58-59
+docs/roadmap.md
+  s_91eb3b3836cf68::t_a7f89168a9fece 68-76,152-153
+src/app/events/project_ask.rs
+  s_91eb3b3836cf68::t_6335cb3ed70c6a 532-540
+  s_91eb3b3836cf68::t_76218353e11930 279,281,287,295
+  s_91eb3b3836cf68::t_dc7647fcb3f537 48,278
+  s_91eb3b3836cf68::t_64a0d945948c6b 198
+src/app/events/ask.rs
+  s_91eb3b3836cf68::t_d3fe1a6bd2fbb9 136-155
+  s_91eb3b3836cf68::t_6335cb3ed70c6a 246-249
+  s_91eb3b3836cf68::t_8dbc353f3e0ebe 76,162
+  s_91eb3b3836cf68::t_2bfcab09c10312 109-110
+  s_91eb3b3836cf68::t_b8e435aca288a1 1-75,77-108,111-135,156-161,163-245,250-372
+src/app/events/decisions.rs
+  s_91eb3b3836cf68::t_76218353e11930 62-63,70,182-183
+docs/guide.md
+  s_91eb3b3836cf68::t_a7f89168a9fece 782,784,800,811-822,834
+src/app/decisions.rs
+  s_91eb3b3836cf68::t_b3aa5742d05e81 26
+src/untrusted.rs
+  s_91eb3b3836cf68::t_dc7647fcb3f537 377-378,394-395
+  s_91eb3b3836cf68::t_797a43aac91d5a 334-376,379-393,396-418
+docs/architecture.md
+  s_91eb3b3836cf68::t_a7f89168a9fece 113,295
+docs/message-board.md
+  s_91eb3b3836cf68::t_a7f89168a9fece 44,54-58,112,197
+src/app/project_ask.rs
+  s_91eb3b3836cf68::t_782a20033dba28 21,41,298,326
+  s_91eb3b3836cf68::t_b3aa5742d05e81 291
+src/ui/screens.rs
+  s_91eb3b3836cf68::t_6e3df7506e2994 8
+  s_91eb3b3836cf68::t_dc7647fcb3f537 956,993,1148-1157
+src/app/events/clones.rs
+  s_91eb3b3836cf68::t_372cbcf63ece9f 738
+changelog.d/message-board.md
+  s_91eb3b3836cf68::t_a7f89168a9fece 1
+src/app/events/projects.rs
+  s_91eb3b3836cf68::t_dc7647fcb3f537 691,715,738,883,934
+  s_91eb3b3836cf68::t_b3aa5742d05e81 698-699,1010,1046
+  s_91eb3b3836cf68::t_6e3df7506e2994 767-771
+  s_91eb3b3836cf68::t_52443908593f1a 1043
+src/ui/dialogs.rs
+  s_91eb3b3836cf68::t_dc7647fcb3f537 7-8,1109-1110,1126
+  s_91eb3b3836cf68::t_b3aa5742d05e81 270-279
+  s_91eb3b3836cf68::t_797a43aac91d5a 934,939,989-990,992,998,1084-1102,1104-1108,1111-1125,1127-1136,1160-1172,1234,1246,1261,1266
+  s_91eb3b3836cf68::t_6e3df7506e2994 1103
+src/app/input.rs
+  s_91eb3b3836cf68::t_797a43aac91d5a 5
+  s_91eb3b3836cf68::t_d3fe1a6bd2fbb9 268-271
+  s_91eb3b3836cf68::t_782a20033dba28 9,16,272-278,285-289,318,524,536,927-931
+src/app/events/inbox.rs
+  s_91eb3b3836cf68::t_6335cb3ed70c6a 199
+  s_91eb3b3836cf68::t_76218353e11930 21,57-58,177,521,523
+  s_91eb3b3836cf68::t_6e3df7506e2994 190
+src/app/test_support.rs
+  s_91eb3b3836cf68::t_b8e435aca288a1 462-472
+src/app/events/fork.rs
+  s_91eb3b3836cf68::t_76218353e11930 442,465
+src/posts.rs
+  s_91eb3b3836cf68::t_797a43aac91d5a 52-53,56-57,191-192,206-207,212-213,266-270,416,456-481,496-498,527-532,923,1015-1016,1226-1227
+  s_91eb3b3836cf68::t_b8e435aca288a1 1359-1406,1413-1416,1418-1445,1465-1466
+  s_91eb3b3836cf68::t_76218353e11930 1336,1344-1345,1450-1452
+  s_91eb3b3836cf68::t_a3e8edfae80ccf 196,208-211,1407-1412,1417
+tests/posts.rs
+  s_91eb3b3836cf68::t_d3fe1a6bd2fbb9 313-324
+  s_91eb3b3836cf68::t_372cbcf63ece9f 254-255
+docs/design.md
+  s_91eb3b3836cf68::t_a7f89168a9fece 455-456,489-491
+src/ui/snapshots/taskman__ui__screens__agent_approval_with_a_long_role.snap
+  s_91eb3b3836cf68::t_82c999ecf5651c 18,24-25
+src/ui/snapshots/taskman__ui__screens__decision_approval_scrolled_to_the_end.snap
+  s_91eb3b3836cf68::t_2e8d9a1f7e9e59 11,15,19-21
+src/ui/snapshots/taskman__ui__screens__new_ticket_approval_with_a_long_description.snap
+  s_91eb3b3836cf68::t_c50bc0f30b6dca 17,24-25
+src/ui/snapshots/taskman__ui__screens__new_ticket_approval_with_a_long_description_scrolled_to_the_end.snap
+  s_91eb3b3836cf68::t_fa5e213bd22982 10-15,24-25
+src/ui/snapshots/taskman__ui__screens__project_approval_on_a_small_screen.snap
+  s_91eb3b3836cf68::t_a9c62e9e2dd346 13,15,19-21
+src/ui/snapshots/taskman__ui__screens__project_approval_with_a_long_path_and_text_posing_as_taskmans.snap
+  s_91eb3b3836cf68::t_bf9f220b6fefec 13-15,19-20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "13d42c656627008dfc276b478ba0b7a2483f4722",
+  "prompts": {},
+  "sessions": {
+    "s_91eb3b3836cf68": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ec6303a2-9b3f-4f9b-b4bc-69fc093a5442",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    }
+  }
+}
