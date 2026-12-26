@@ -1,6 +1,6 @@
 # Voice on a remote box, with your Mac's microphone
 
-Use `/voice` in Claude Code or Codex on a Linux box you reach over SSH, with the microphone and speakers of the Mac in front of you. The box needs no sound card.
+Use `/voice` in Claude Code or Codex on a Linux box you reach over SSH, with the microphone and speakers of the Mac in front of you. It's for boxes without a sound card.
 
 **This is a stopgap:** scripts to run by hand, apart from taskman itself. They've been used on one Mac (Apple silicon) with one box (Ubuntu 24.04, arm64).
 
@@ -55,7 +55,7 @@ Codex's voice stops after a few seconds with Ubuntu 24.04's sound plugin, probab
 | `voice audio session stopped unexpectedly` (Codex) | See [Codex](#codex) |
 | `macOS gives only silence` | In System Settings, Privacy & Security, Microphone, turn on your terminal app |
 | `PulseAudio didn't answer` or `ended by itself` | Run `./setup.sh open` again. If it repeats, look in `~/.voice-test/pulseaudio.log` |
-| `this test is already set up on another box` | It handles one box at a time: `./undo.sh box`, then set up the new one |
+| `this is already set up on another box` | It handles one box at a time: `./undo.sh box`, then set up the new one |
 | Your headset isn't used | Connect it before you open |
 
 ## Remove it
@@ -65,10 +65,10 @@ Codex's voice stops after a few seconds with Ubuntu 24.04's sound plugin, probab
 ./undo.sh box    # the box only, such as before moving to another one
 ```
 
-It removes the packages it added, and stops if that would take others along. Read apt's list before you say yes. It doesn't undo the microphone permission you gave your terminal, or Claude's own `/voice` setting on the box (`/voice off`).
+**This hasn't been run on a real box yet,** only rehearsed with stand-ins. It removes the packages it added, and stops if that would take others along. Read apt's list before you say yes. It doesn't undo the microphone permission you gave your terminal, or Claude's own `/voice` setting on the box (`/voice off`).
 
 ## What it changes
 
 - **On the Mac:** one folder, `~/.voice-test`, with its own copy of Homebrew and PulseAudio (about 900 MB). Your own Homebrew isn't touched.
-- **On the box:** the packages it lists (63 on ours), `~/.asoundrc` and `~/.voice-test`. It stops if you already have a `~/.asoundrc`, or if installing would change packages that are already there.
+- **On the box:** the packages it lists (63 on ours), `~/.asoundrc` and `~/.voice-test`. It stops if the box has a sound card of its own, as this would take over its default sound device, if you already have a `~/.asoundrc`, or if installing would change packages that are already there.
 - **The link:** PulseAudio listens on the Mac's 127.0.0.1 only, and SSH carries it to a private socket on the box. Every opening makes a new key, and a wrong key is tried from both ends before it says `OPEN:`.

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Takes the voice test away again, from the box and then this Mac. Run on the Mac.
+# Takes the remote voice setup away again, from the box and then this Mac. Run on the Mac.
 #
 #   undo.sh                  both
 #   undo.sh box              the box only, such as before trying another; PulseAudio stays built
@@ -12,8 +12,8 @@ set -euo pipefail
 what=${1:-both}
 case $what in both | box | mac | keep-packages) ;; *) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 2 ;; esac
 [ -e "$D" ] || { say "Nothing to undo: there's no $D on this Mac."; exit 0; }
-[ -f "$D/made-by-voice-test" ] || die "$D isn't this test's, so it was left alone."
-if is_open; then die "the test is still open. Press ctrl+c in its window, then run this again."; fi
+[ -f "$D/made-by-voice-test" ] || die "$D isn't from these scripts, so it was left alone."
+if is_open; then die "the microphone is still open. Press ctrl+c in its window, then run this again."; fi
 clear_leftovers
 
 if [ "$what" != mac ] && [ -f "$D/ssh-args" ]; then
@@ -40,12 +40,12 @@ main() {
             printf '%s\n' "$sim" | sed -En 's/^(Purg|Remv|Inst) ([^ ]*).*/\2/p' | named |
                 LC_ALL=C comm -13 "$d/remove" - > "$d/others"
             if [ -s "$d/others" ]; then
-                echo "Stopped: removing the test's packages would also change these, which it didn't install:" >&2
+                echo "Stopped: removing the packages setup.sh installed would also change these, which it didn't install:" >&2
                 sed 's/^/  /' "$d/others" >&2
                 echo "Nothing was removed. To undo the rest and leave the packages: undo.sh keep-packages" >&2
                 exit 1
             fi
-            echo "Removing the packages the test installed. Check apt's list before you say yes:"
+            echo "Removing the packages setup.sh installed. Check apt's list before you say yes:"
             $s apt-get purge $(cat "$d/remove")
             left=$(installed | LC_ALL=C comm -12 "$d/remove" -)
             [ -z "$left" ] || { echo "Stopped: still installed:" $left >&2; exit 1; }
@@ -53,7 +53,7 @@ main() {
     fi
     if [ -f "$HOME/.asoundrc" ]; then
         if cmp -s "$HOME/.asoundrc" "$d/asoundrc"; then rm -f "$HOME/.asoundrc"
-        else echo "Left ~/.asoundrc: it isn't as the test wrote it."; fi
+        else echo "Left ~/.asoundrc: it isn't as setup.sh wrote it."; fi
     fi
     if [ ! -f "$d/had-voice-setting" ] && grep -qs '"voice"' "$HOME/.claude/settings.json"; then
         echo "Claude on the box now has a voice setting it didn't have before: run /voice off there."
@@ -72,4 +72,4 @@ if [ "$what" = box ]; then say "This Mac: PulseAudio stays built in ~/.voice-tes
 
 rm -rf "${HOME:?}/.voice-test"
 say "This Mac: ~/.voice-test is gone."
-say "If you allowed your terminal the microphone only for this test, turn it off in System Settings, Privacy & Security, Microphone."
+say "If you allowed your terminal the microphone only for this, turn it off in System Settings, Privacy & Security, Microphone."

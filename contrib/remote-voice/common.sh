@@ -7,7 +7,7 @@ PORT=4713
 say() { printf '%s\n' "$*"; }
 die() { printf 'Stopped: %s\n' "$*" >&2; exit 1; }
 
-# This test's sound server, recorder and tunnel, a line each: process id and name. Found by how
+# These scripts' sound server, recorder and tunnel, a line each: process id and name. Found by how
 # their command lines start, never by a saved id: ids get reused, and a script that was killed
 # may not have saved one.
 leftovers() {
@@ -49,7 +49,7 @@ clear_leftovers() {
     local found
     found=$(leftovers)
     [ -n "$found" ] || return 0
-    say "An earlier test was cut off and left these running, so the microphone may have stayed open:"
+    say "An earlier \`setup.sh open\` was cut off and left these running, so the microphone may have stayed open:"
     say "$found"
     stop_leftovers || die "couldn't stop them all. Still running: $(leftovers | tr '\n' ' ')"
     say "They're stopped now."

@@ -19,7 +19,7 @@ SSH_OPTS=(-o ControlMaster=no -o ControlPath=none -o ForwardAgent=no -o ForwardX
 
 own_folder() {
     if [ -e "$D" ] && [ ! -f "$D/$MARK" ]; then
-        die "$D exists and isn't this test's. Move it away first."
+        die "$D exists and isn't from these scripts. Move it away first."
     fi
     mkdir -p "$D"
     chmod 700 "$D"
@@ -89,10 +89,10 @@ box() {
     BOX=("$@")
     # One box at a time: undo reaches only the one saved here.
     if [ -f "$D/ssh-args" ] && ! printf '%s\n' "$@" | cmp -s - "$D/ssh-args"; then
-        die "this test is already set up on another box ($(tr '\n' ' ' < "$D/ssh-args")). Run \`undo.sh box\` first."
+        die "this is already set up on another box ($(tr '\n' ' ' < "$D/ssh-args")). Run \`undo.sh box\` first."
     fi
     own_folder
-    on_box 'sh -c "umask 077; d=\$HOME/.voice-test; if [ -e \$d ] && [ ! -f \$d/made-by-voice-test ]; then echo \"~/.voice-test on the box is not from this test\" >&2; exit 1; fi; mkdir -p \$d && : > \$d/made-by-voice-test && cat > \$d/setup-box.sh"' <<'BOX_END'
+    on_box 'sh -c "umask 077; d=\$HOME/.voice-test; if [ -e \$d ] && [ ! -f \$d/made-by-voice-test ]; then echo \"~/.voice-test on the box is not from these scripts\" >&2; exit 1; fi; mkdir -p \$d && : > \$d/made-by-voice-test && cat > \$d/setup-box.sh"' <<'BOX_END'
 set -eu
 umask 077
 d=${HOME:?}/.voice-test
@@ -111,6 +111,11 @@ trim() {
 command -v apt-get > /dev/null || { echo "Stopped: this box has no apt-get." >&2; exit 1; }
 if [ -e "$HOME/.asoundrc" ] && ! cmp -s "$HOME/.asoundrc" "$d/asoundrc"; then
     echo "Stopped: ~/.asoundrc exists already. Nothing was installed." >&2; exit 1
+fi
+
+# ~/.asoundrc would take the default sound device from the box's own sound until undo.
+if grep -Eq '^ *[0-9]+ \[' /proc/asound/cards 2>/dev/null; then
+    echo "Stopped: this box has a sound card of its own, and setting this up would take its default sound away. Nothing was installed." >&2; exit 1
 fi
 
 want="pulseaudio-utils alsa-utils sox libsox-fmt-pulse libasound2-plugins"
@@ -153,14 +158,14 @@ export PULSE_CLIENTCONFIG='$d/client.conf'
 export AUDIODRIVER=pulseaudio
 END
 cat > "$d/asoundrc" <<'END'
-# Written by the voice test (~/.voice-test); its undo script removes this file.
+# Written by taskman's contrib/remote-voice/setup.sh; its undo.sh removes this file.
 pcm.!default { type pulse }
 ctl.!default { type pulse }
 END
 cp "$d/asoundrc" "$HOME/.asoundrc"
 cat > "$d/shell.sh" <<'END'
 . "$HOME/.voice-test/env"
-echo "This shell can use the Mac's microphone and speakers while the test is open."
+echo "This shell can use the Mac's microphone and speakers while \`setup.sh open\` runs."
 exec "${SHELL:-/bin/sh}" -l
 END
 cat > "$d/try.sh" <<'END'
@@ -344,7 +349,7 @@ from=/usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so
 to=$d/libasound_module_pcm_pulse.so
 sum() { sha256sum "$1" | cut -d' ' -f1; }
 [ -f "$d/made-by-voice-test" ] || { echo "Stopped: run setup.sh box first." >&2; exit 1; }
-cmp -s "$HOME/.asoundrc" "$d/asoundrc" || { echo "Stopped: ~/.asoundrc isn't as the test wrote it." >&2; exit 1; }
+cmp -s "$HOME/.asoundrc" "$d/asoundrc" || { echo "Stopped: ~/.asoundrc isn't as setup.sh wrote it." >&2; exit 1; }
 if [ "$(sum "$from")" != 423f599c49a9d9a0d960e403c6af1387585f6f2dd46cb96469527757bce511c9 ]; then
     echo "Stopped: the box's plugin isn't the version this fix is for. Nothing was changed." >&2; exit 1
 fi
@@ -354,7 +359,7 @@ if [ "$(sum "$to")" != 4fccc8984bdec050d21e33224482ba277f221749604b88e1b9befa62b
     rm -f "$to"; echo "Stopped: the corrected copy came out wrong. Nothing was changed." >&2; exit 1
 fi
 cat > "$d/asoundrc" <<END
-# Written by the voice test (~/.voice-test); its undo script removes this file.
+# Written by taskman's contrib/remote-voice/setup.sh; its undo.sh removes this file.
 pcm_type.pulse { lib "$to" }
 pcm.!default { type pulse }
 ctl.!default { type pulse }
