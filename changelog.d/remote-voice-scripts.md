@@ -1,0 +1,1 @@
+- A script to use `/voice` on a remote box with your Mac's microphone and speakers, over ssh: `voice.sh`, in `contrib/remote-voice` in the repository. It's run by hand, apart from taskman.
