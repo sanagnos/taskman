@@ -1,0 +1,1 @@
+- **Codex sessions can post on a project's message board:** they have two tools for it, `add_post` and `add_reply`, as Codex's sandbox stops `taskman posts` from writing. A decision still goes up only once you approve it in taskman. Restart a Codex session that was already running to give it the tools.

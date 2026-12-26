@@ -1,4 +1,4 @@
-//! The TUI's side of `taskman posts add decision`: a session's decision goes on the project's
+//! The TUI's side of `taskman posts add decision` and Codex's `add_post` tool: a session's decision goes on the project's
 //! message board (`posts`) only once the user approves it in the dialog. This is the one place
 //! that marks one approved, and it posts the text the dialog showed.
 
@@ -123,7 +123,7 @@ impl App {
         }
         let ((repo, old), new, now) = (old.clone(), t.key.clone(), util::now());
         let failed =
-            format!("Couldn't move the posts of {} to its new name", untrusted::line(&from));
+            format!("Couldn't move all the posts of {} to its new name", untrusted::line(&from));
         let said = failed.clone();
         self.on_board(
             format!("moving the posts of {}", untrusted::line(&from)),

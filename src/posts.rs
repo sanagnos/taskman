@@ -2,8 +2,9 @@
 //! flat list of replies, and `taskman posts`, which reads and writes them. Off by default
 //! (`Project::message_board`). The command writes claims, findings, questions and replies itself,
 //! so they work while taskman is closed; a session's decision goes up only once the user approves
-//! it in the TUI (`app/decisions.rs`), the one caller of `Board::approve`. See
-//! docs/message-board.md.
+//! it in the TUI (`app/decisions.rs`), the one caller of `Board::approve`. A Codex session, whose
+//! commands can't write there, posts with two tools instead (`add_post` and `add_reply`, in
+//! `mcp`), which come through the same code (`Caller`, `carry_out`). See docs/message-board.md.
 //!
 //! One file a post, `posts/<project id>/<number>.json`, in the state folder, each written whole
 //! under the folder's lock. Readers take no lock: a file is always the old one or the new one.
@@ -11,7 +12,7 @@
 use crate::add::{self, Item, Line, Request};
 use crate::cli::{self, Arg, Lexer};
 use crate::status::{self, Here};
-use crate::store::{self, Project, Saved, Ticket};
+use crate::store::{self, Cli, Project, Saved, Ticket};
 use crate::{events, untrusted, util};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -56,6 +57,9 @@ const MAX_FILE: u64 = 1024 * 1024;
 const MAX_INPUT: u64 = 64 * 1024;
 /// How long a writer waits for the others: each holds the lock for one save.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How long the `add_post` tool waits for the user to answer a decision: short of the time Codex
+/// gives the tool (`mcp::codex_config`), so the session hears that they haven't rather than an error.
+pub const TOOL_WAIT: Duration = Duration::from_secs(45);
 const DAY: i64 = 24 * 60 * 60;
 
 /// What a session hears when nobody can approve its decision.
@@ -73,6 +77,11 @@ enum Kind {
 
 impl Kind {
     const ALL: [Kind; 4] = [Kind::Claim, Kind::Finding, Kind::Question, Kind::Decision];
+
+    fn named(word: &str) -> Result<Kind, String> {
+        (Kind::ALL.into_iter().find(|k| k.word() == word))
+            .ok_or_else(|| format!("{word} isn't a claim, finding, question or decision"))
+    }
 
     fn word(self) -> &'static str {
         match self {
@@ -401,7 +410,8 @@ impl Board {
 
     /// Puts what the agent with key `old` wrote up to `until`, when it was renamed, under its new
     /// key. Not what's later, which is by a new agent with the old name: the old key was free
-    /// from then on, and no command still writes under it for the renamed one (`posts`).
+    /// from then on, and no command still writes under it for the renamed one (`posts`). An error
+    /// also when all it could read is moved but some posts can't be read, which may be the agent's.
     pub fn rename(&self, old: &str, new: &str, until: i64, now: i64) -> Result<(), String> {
         if !self.dir.exists() {
             return Ok(());
@@ -419,6 +429,13 @@ impl Board {
             if moved != *post {
                 locked.save(&moved)?;
             }
+        }
+        if !locked.posts.unread.is_empty() {
+            let ids: Vec<_> = locked.posts.unread.iter().map(|(id, _)| id.to_string()).collect();
+            return Err(format!(
+                "anything it wrote in posts that can't be read stays under the old one ({})",
+                ids.join(", ")
+            ));
         }
         Ok(())
     }
@@ -615,11 +632,12 @@ fn shown(p: &Post, names: &Names, now: i64) -> String {
     out
 }
 
-/// What's said once a post is up.
-fn posted(id: u64, kind: Kind, claims: &[Post], names: &Names) -> String {
+/// What's said once a post is up; `deletes`: who posted it can delete it (`Caller::deletes`).
+fn posted(id: u64, kind: Kind, claims: &[Post], names: &Names, deletes: bool) -> String {
     let mut out = format!("Posted {id}, a {}.", kind.word());
     match kind {
-        Kind::Claim => out += " It expires in 1 day; delete it when you're done.",
+        Kind::Claim if deletes => out += " It expires in 1 day; delete it when you're done.",
+        Kind::Claim => out += " It expires in 1 day; reply to it when you're done.",
         Kind::Finding | Kind::Question => {
             out += &format!(" It expires in {} days.", kind.days().unwrap_or_default());
         }
@@ -631,7 +649,11 @@ fn posted(id: u64, kind: Kind, claims: &[Post], names: &Names) -> String {
             let by = names.short(p.by.as_deref());
             out += &format!("\n  {} ({by}) {}", p.id, first_line(&p.text, 100));
         }
-        out += "\nIf one covers the same work, delete yours and message that session.";
+        out += if deletes {
+            "\nIf one covers the same work, delete yours and message that session."
+        } else {
+            "\nIf one covers the same work, reply to yours that you leave it, and message that session."
+        };
     }
     out
 }
@@ -674,13 +696,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         [Some("show"), n] => Command::Show(post(n)?),
         [Some("delete"), n] => Command::Delete(post(n)?),
         [Some("reply"), n, t] => Command::Reply(post(n)?, text(t)),
-        [Some("add"), k, t] => {
-            let kind = Kind::ALL.into_iter().find(|kind| *k == Some(kind.word()));
-            let kind = kind.ok_or_else(|| {
-                format!("{} isn't a claim, finding, question or decision", k.unwrap_or("-"))
-            })?;
-            Command::Add(kind, text(t))
-        }
+        [Some("add"), k, t] => Command::Add(Kind::named(k.unwrap_or("-"))?, text(t)),
         [Some("add" | "reply"), _, _, ..] => {
             return Err("pass the text as one argument, in quotes, or - to read it from standard \
                         input"
@@ -712,6 +728,37 @@ pub fn run(args: &[String]) -> i32 {
     cli::done_or_failed("posts", USAGE, args, posts)
 }
 
+/// Who reads or writes the board. Never what a post's text or a tool's arguments say.
+#[derive(Clone, Copy)]
+enum Caller<'a> {
+    /// `taskman posts`: the session its environment names, or a shell.
+    Command,
+    /// A tool of the session `key` in project `repo`, as taskman started its server (`mcp`).
+    Tool { repo: &'a Path, key: &'a str },
+}
+
+impl Caller<'_> {
+    fn session(self) -> (Option<String>, Option<PathBuf>) {
+        match self {
+            Caller::Command => store::session_env(),
+            Caller::Tool { repo, key } => (Some(key.into()), Some(repo.into())),
+        }
+    }
+
+    /// Whether it can delete a post: there's no tool for it, and Codex's sandbox stops the command.
+    fn deletes(self) -> bool {
+        matches!(self, Caller::Command)
+    }
+
+    /// How long it waits for the user's answer to a decision.
+    fn patience(self) -> Duration {
+        match self {
+            Caller::Command => add::ASK_WAIT,
+            Caller::Tool { .. } => TOOL_WAIT,
+        }
+    }
+}
+
 /// Where a command runs, by the state as saved: the project, whose board is on, and the ticket or
 /// agent of the session it runs in.
 struct Place {
@@ -723,9 +770,9 @@ struct Place {
 }
 
 impl Place {
-    fn find() -> Result<Place, String> {
+    fn find(caller: Caller) -> Result<Place, String> {
         let saved = store::load()?;
-        let (session, repo) = store::session_env();
+        let (session, repo) = caller.session();
         let me = session
             .as_deref()
             .and_then(|s| store::session_ticket(&saved.tickets, s, repo.as_deref()));
@@ -743,8 +790,8 @@ impl Place {
     }
 
     /// `find`, for a command that writes: not one of a session whose ticket is gone.
-    fn to_write() -> Result<Place, String> {
-        let place = Place::find()?;
+    fn to_write(caller: Caller) -> Result<Place, String> {
+        let place = Place::find(caller)?;
         if place.session && place.me.is_none() {
             return Err(
                 "this session's ticket is no longer in taskman, so nothing is changed".into()
@@ -777,48 +824,92 @@ fn posts(args: &[String]) -> Result<bool, String> {
     };
     match &command {
         Command::List { full } => {
-            let (place, now) = (Place::find()?, util::now());
+            let (place, now) = (Place::find(Caller::Command)?, util::now());
             let posts = Board::of(&place.project().repo).read(now)?;
             cli::out!("{}", listed(&posts, &place.names(), *full, now));
             return Ok(true);
         }
         Command::Show(id) => {
-            let (place, now) = (Place::find()?, util::now());
+            let (place, now) = (Place::find(Caller::Command)?, util::now());
             let posts = Board::of(&place.project().repo).read(now)?;
             cli::out!("{}", shown(posts.find(*id)?, &place.names(), now));
             return Ok(true);
         }
         Command::Add(..) | Command::Reply(..) | Command::Delete(_) => {}
     }
-    let place = Place::to_write()?;
-    let codex = std::env::var(status::CODEX_NO_NETWORK).is_ok_and(|v| v == "1");
+    let mut all_ok = true;
+    for line in carry_out(&command, Caller::Command)? {
+        all_ok &= line.ok;
+        if line.ok {
+            cli::out!("{}", line.text);
+        } else {
+            eprintln!("{}", line.text);
+        }
+    }
+    Ok(all_ok)
+}
+
+/// The `add_post` tool, for session `key` of project `repo`: what to tell it, or why nothing was
+/// posted.
+pub fn add_post(repo: &Path, key: &str, kind: &str, text: &str) -> Result<String, String> {
+    let command = Command::Add(Kind::named(kind)?, Some(text.into()));
+    told(carry_out(&command, Caller::Tool { repo, key })?)
+}
+
+/// The `add_reply` tool, as `add_post`.
+pub fn add_reply(repo: &Path, key: &str, id: u64, text: &str) -> Result<String, String> {
+    told(carry_out(&Command::Reply(id, Some(text.into())), Caller::Tool { repo, key })?)
+}
+
+fn told(lines: Vec<Line>) -> Result<String, String> {
+    let ok = lines.iter().all(|l| l.ok);
+    let text = lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+    if ok { Ok(text) } else { Err(text) }
+}
+
+/// Does a command that writes, its text read, for `caller`; what to tell it.
+fn carry_out(command: &Command, caller: Caller) -> Result<Vec<Line>, String> {
+    let place = Place::to_write(caller)?;
     let board = Board::of(&place.project().repo);
-    if let (Command::Add(Kind::Decision, text), Some(me)) = (&command, place.me()) {
+    if let (Command::Add(Kind::Decision, text), Some(me)) = (command, place.me()) {
         let text = decision_text(text.as_deref().unwrap_or_default())?;
         // Before the user is asked for nothing; checked again as it's posted.
         board.read(util::now())?.takes_decision()?;
-        return propose(place.project(), me, text, codex);
+        return propose(place.project(), me, text, caller.patience())
+            .map_err(|e| blocked(e, command, &place, caller));
     }
     // Before the lock's file is made for it.
-    if let Command::Add(_, text) | Command::Reply(_, text) = &command {
+    if let Command::Add(_, text) | Command::Reply(_, text) = command {
         checked(text.as_deref().unwrap_or_default())?;
     }
-    let done =
-        write(&board, &command).map_err(|e| match codex && e.starts_with("couldn't write") {
-            true => format!("{e}; Codex's sandbox blocks writing there: tell the user instead"),
-            false => e,
-        })?;
-    cli::out!("{done}");
-    Ok(true)
+    let done = write(&board, command, caller).map_err(|e| blocked(e, command, &place, caller))?;
+    Ok(vec![Line::ok(done)])
+}
+
+/// `e`, with what to do instead when it can be Codex's sandbox that keeps a command from writing.
+fn blocked(e: String, command: &Command, place: &Place, caller: Caller) -> String {
+    // By the ticket too: the variable is only there while the sandbox also blocks the network.
+    let own = place.me().is_some_and(|t| t.cli == Cli::Codex);
+    let codex = own || std::env::var(status::CODEX_NO_NETWORK).is_ok_and(|v| v == "1");
+    if !codex || !matches!(caller, Caller::Command) || !e.starts_with("couldn't write") {
+        return e;
+    }
+    // Only a Codex session of taskman's own has the tools.
+    let instead = match command {
+        Command::Add(..) if own => "use the add_post tool instead",
+        Command::Reply(..) if own => "use the add_reply tool instead",
+        _ => "tell the user instead",
+    };
+    format!("{e}; Codex's sandbox may block writing there: {instead}")
 }
 
 /// Does `command` on `board` under its lock; what to print. The state is read again there, after
 /// the time: the wait may have been long, and once a rename is saved nothing is written under the
 /// agent's old key, which `Board::rename` relies on.
-fn write(board: &Board, command: &Command) -> Result<String, String> {
+fn write(board: &Board, command: &Command, caller: Caller) -> Result<String, String> {
     let held = board.hold()?;
     let now = util::now();
-    let place = Place::to_write()?;
+    let place = Place::to_write(caller)?;
     if Board::of(&place.project().repo).dir != board.dir {
         return Err("the project changed meanwhile; try again".into());
     }
@@ -827,7 +918,7 @@ fn write(board: &Board, command: &Command) -> Result<String, String> {
     Ok(match command {
         Command::Add(kind, text) => {
             let (id, claims) = locked.add(*kind, by, text.as_deref().unwrap_or_default())?;
-            posted(id, *kind, &claims, &place.names())
+            posted(id, *kind, &claims, &place.names(), caller.deletes())
         }
         Command::Reply(id, text) => {
             locked.reply(*id, by, text.as_deref().unwrap_or_default())?;
@@ -843,11 +934,15 @@ fn write(board: &Board, command: &Command) -> Result<String, String> {
 
 /// Asks the user, through the running taskman, to approve a session's decision, and says what
 /// came of it.
-fn propose(project: &Project, me: &Ticket, text: String, codex: bool) -> Result<bool, String> {
+fn propose(
+    project: &Project,
+    me: &Ticket,
+    text: String,
+    patience: Duration,
+) -> Result<Vec<Line>, String> {
     // Never queued: the session is told it wasn't posted, so it mustn't go up later.
     if !add::tui_running() {
-        eprintln!("{CLOSED}");
-        return Ok(false);
+        return Ok(vec![Line::err(CLOSED)]);
     }
     let req = Request {
         repo: project.repo.clone(),
@@ -859,17 +954,10 @@ fn propose(project: &Project, me: &Ticket, text: String, codex: bool) -> Result<
         reply_by: 0,
         close: None,
     };
-    let mut all_ok = true;
-    for line in add::submit(req, add::ASK_WAIT, codex)? {
-        all_ok &= line.ok;
-        let text = untrusted::clean(&line.text);
-        if line.ok {
-            cli::out!("{text}");
-        } else {
-            eprintln!("{text}");
-        }
-    }
-    Ok(all_ok)
+    // Not told of a sandbox there: `blocked` says what to do about it here.
+    let mut lines = add::submit(req, patience, false)?;
+    lines.iter_mut().for_each(|l| l.text = untrusted::clean(&l.text));
+    Ok(lines)
 }
 
 /// What a session is told of its decision when no answer came in time: `alive` when taskman still
@@ -1045,6 +1133,46 @@ mod tests {
         assert!(b.add(Kind::Finding, None, "Six", NOW).unwrap_err().contains("run out"));
     }
 
+    /// The tool gives up on an answer sooner than the command, and hears what the command does: the
+    /// request stays with taskman, which posts it if the user approves later.
+    #[test]
+    fn a_decision_nobody_answers_in_time_still_waits() {
+        // As if taskman ran, with nobody at it.
+        std::fs::create_dir_all(store::state_dir().join("inbox")).unwrap();
+        assert!(add::heartbeat());
+        let s = saved();
+        let wait = Duration::from_millis(200);
+        let said = propose(&s.projects[0], &s.tickets[0], "Use JSON".into(), wait).unwrap();
+        assert_eq!(said, [unanswered(true)]);
+        assert!(said[0].ok && said[0].text.contains("hasn't answered yet"));
+        let left = add::take();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].1.decision(), Some(("ENG-61", "Use JSON")));
+        assert!(TOOL_WAIT < Duration::from_secs(60) && TOOL_WAIT < add::ASK_WAIT);
+    }
+
+    /// A Codex session is sent to its tools; one that isn't taskman's has none.
+    #[test]
+    fn a_command_codexs_sandbox_stops_names_the_tool() {
+        let place = |cli| {
+            let mut saved = saved();
+            saved.tickets[0].cli = cli;
+            Place { saved, project: 0, me: Some(0), session: true }
+        };
+        let failed = || "couldn't write to ~/posts: Operation not permitted".to_string();
+        let add = Command::Add(Kind::Claim, None);
+        let reply = Command::Reply(1, None);
+        let said = |command, cli| blocked(failed(), command, &place(cli), Caller::Command);
+        assert!(said(&add, Cli::Codex).ends_with(": use the add_post tool instead"));
+        assert!(said(&reply, Cli::Codex).ends_with(": use the add_reply tool instead"));
+        assert!(said(&Command::Delete(1), Cli::Codex).ends_with(": tell the user instead"));
+        let tool = Caller::Tool { repo: Path::new("/src/acme"), key: "ENG-61" };
+        assert_eq!(blocked(failed(), &add, &place(Cli::Codex), tool), failed());
+        let other = "the board is full".to_string();
+        let codex = place(Cli::Codex);
+        assert_eq!(blocked(other.clone(), &add, &codex, Caller::Command), other);
+    }
+
     /// A writer killed part-way leaves a file beside the post's, which is as it was.
     #[test]
     fn a_crash_part_way_loses_nothing_and_is_cleared_away() {
@@ -1094,15 +1222,18 @@ mod tests {
         let s = saved();
         let names = Names { project: &s.projects[0], tickets: &s.tickets };
         assert_eq!(
-            posted(id, Kind::Claim, &claims, &names),
+            posted(id, Kind::Claim, &claims, &names, true),
             "Posted 4, a claim. It expires in 1 day; delete it when you're done.\nOther claims:\n  \
              1 (ENG-58) The login test\nIf one covers the same work, delete yours and message that \
              session."
         );
         assert_eq!(
-            posted(5, Kind::Question, &[], &names),
+            posted(5, Kind::Question, &[], &names, true),
             "Posted 5, a question. It expires in 7 days."
         );
+        // From a tool, which can't delete one.
+        let tool = posted(id, Kind::Claim, &claims, &names, false);
+        assert!(!tool.contains("delete") && tool.contains("1 (ENG-58) The login test"), "{tool}");
         let (_, none) = b.add(Kind::Finding, Some("ENG-61"), "Fast", NOW).unwrap();
         assert!(none.is_empty());
     }
@@ -1249,7 +1380,9 @@ mod tests {
         b.reply(2, Some("acme-lead"), "Hello", NOW + 1).unwrap();
         let newer = r#"{"format":2,"id":9,"by":"acme-lead"}"#;
         std::fs::write(b.file(9), newer).unwrap();
-        b.rename("acme-lead", "acme-boss", NOW, NOW + 2).unwrap();
+        // What it can't read is said, once the rest is moved.
+        let e = b.rename("acme-lead", "acme-boss", NOW, NOW + 2).unwrap_err();
+        assert_eq!(e, "anything it wrote in posts that can't be read stays under the old one (9)");
         let posts = b.read(NOW + 2).unwrap();
         let by: Vec<_> = posts.live.iter().map(|p| p.by.as_deref().unwrap()).collect();
         assert_eq!(by, ["acme-boss", "ENG-61", "acme-boss", "acme-lead"]);

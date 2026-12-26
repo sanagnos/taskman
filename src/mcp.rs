@@ -1,11 +1,15 @@
-//! `taskman mcp`: the two tools a Codex session has for messages (`message`), as an MCP server on
-//! standard input and output that Codex starts with the session (`codex_config`). A command
-//! wouldn't do: Codex runs those in a sandbox that can't write to taskman's state folder, where a
-//! message is removed once read and where one is sent.
+//! `taskman mcp`: the tools a Codex session has for messages (`message`) and to write on its
+//! project's message board (`posts`), as an MCP server on standard input and output that Codex
+//! starts with the session (`codex_config`). A command wouldn't do: Codex runs those in a sandbox
+//! that can't write to taskman's state folder, where a message is removed once read, where one is
+//! sent and where the posts are.
 //!
 //! Which session it's for is fixed on its command line, never told by the session: `read_message`
-//! reads that session's messages only, and `send_message` sends as it, within its project. A
-//! message's text comes from another agent, so it's shown as `taskman status` shows a tracker's:
+//! reads that session's messages only, `send_message` sends as it, within its project, and
+//! `add_post` and `add_reply` write in its name on its project's board, through the code and by the
+//! rules of `taskman posts`.
+//!
+//! A message's text comes from another agent, so it's shown as `taskman status` shows a tracker's:
 //! cleaned, every line indented, under words of taskman's own that say who it's from and that it
 //! approves nothing.
 //!
@@ -15,7 +19,7 @@
 use crate::events_log::{self, Direction, Message as Logged};
 use crate::message::{self, Message, Opened, Reading};
 use crate::store::{self, Cli, Saved};
-use crate::{cli, hook, send, untrusted, util};
+use crate::{cli, hook, posts, send, untrusted, util};
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +29,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// server of their own: the two would be merged, field by field. With `enabled = false` under
 /// this name in their config.toml, they turn it off.
 const SERVER: &str = "taskman_messages";
+/// Its tools, each allowed ahead (`codex_config`).
+const TOOLS: [&str; 4] = ["read_message", "send_message", "add_post", "add_reply"];
 /// The longest request read, in bytes: a message, however its characters are escaped, with room.
 const MAX_LINE: usize = 8 * message::MAX_TEXT;
 /// The protocol's versions this answers to; the first when asked for another.
@@ -32,24 +38,25 @@ const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const USAGE: &str = "Usage: taskman mcp --state FOLDER --ticket KEY --repo FOLDER
 
-The message tools of a Codex session, as an MCP server. taskman starts it with the session.";
+The tools of a Codex session for messages and the message board, as an MCP server.
+taskman starts it with the session.";
 
-/// The `-c` override that gives a Codex session the server, for `session`, with its two tools
-/// allowed: they read what others sent it and send within its project, and a question about each
-/// would keep a session nobody watches waiting. Where taskman's files are is an argument too:
-/// Codex starts servers with a few variables only, and a repository's own settings can add some to
-/// this server's, which would choose whose messages it reads.
+/// The `-c` override that gives a Codex session the server, for `session`, with its tools
+/// allowed: they read what others sent it, and send and post within its project (a decision asks
+/// the user in taskman), and a question about each would keep a session nobody watches waiting.
+/// Where taskman's files are is an argument too: Codex starts servers with a few variables only,
+/// and a repository's own settings can add some to this server's, which would choose whose
+/// messages it reads and in whose name it posts.
 pub fn codex_config(exe: &Path, session: &hook::Session) -> Option<String> {
     // Without a project it can say it's in, it would have nobody's messages.
     let repo = session.repo.to_str()?;
     let state = store::state_dir();
     let state = state.to_str()?;
-    // Longer than a send waits.
-    let limit = send::WAIT.as_secs() + 25;
+    // Longer than a send waits, or a decision.
+    let limit = send::WAIT.max(posts::TOOL_WAIT).as_secs() + 15;
+    let allowed = TOOLS.map(|t| format!("{t}={{approval_mode=\"approve\"}}")).join(",");
     Some(format!(
-        "mcp_servers.{SERVER}={{command={},args={},tool_timeout_sec={limit},\
-         tools={{read_message={{approval_mode=\"approve\"}},\
-         send_message={{approval_mode=\"approve\"}}}}}}",
+        "mcp_servers.{SERVER}={{command={},args={},tool_timeout_sec={limit},tools={{{allowed}}}}}",
         json!(exe.to_str()?),
         json!(["mcp", "--state", state, "--ticket", session.ticket, "--repo", repo]),
     ))
@@ -149,11 +156,12 @@ impl Reader {
                 }
                 continue;
             };
-            // A send waits for its message to be read; the session may read one meanwhile.
-            if is_send(&req) {
+            // A send waits for its message to be read, and a decision for the user's answer; the
+            // session may read a message meanwhile.
+            if let Some(tool) = writes(&req) {
                 let (server, write) = (self.clone(), write.clone());
                 std::thread::spawn(store::job(move || {
-                    let _ = write(&told(&req["id"], server.send(&req["params"]["arguments"])));
+                    let _ = write(&told(&req["id"], tool(&server, &req["params"]["arguments"])));
                 }));
                 continue;
             }
@@ -226,8 +234,7 @@ impl Reader {
     /// answer is out. One that was read before is no failure, which a session might try to mend: a
     /// second wake-up for a message leads here.
     pub fn read(&self, id: &Value) -> (Result<String, String>, Option<Reading>) {
-        // A model may write the number as text.
-        let Some(id) = id.as_u64().or_else(|| id.as_str()?.trim().parse().ok()) else {
+        let Some(id) = number(id) else {
             return (Err("name the message by its number, as in { \"id\": 42 }".into()), None);
         };
         let r = match message::open(&self.repo, &self.key, id) {
@@ -304,10 +311,42 @@ impl Reader {
         let said: Vec<String> = lines.iter().map(|l| untrusted::clean(&l.text)).collect();
         if ok { Ok(said.join("\n")) } else { Err(said.join("\n")) }
     }
+
+    /// Posts what `args` hold on the project's message board as this session. Whatever else they
+    /// hold, an author say, is ignored.
+    fn add_post(&self, args: &Value) -> Result<String, String> {
+        let (Some(kind), Some(text)) = (args["kind"].as_str(), args["text"].as_str()) else {
+            return Err("give the kind of post (`kind`) and its text (`text`)".into());
+        };
+        posts::add_post(&self.repo, &self.key, kind, text)
+    }
+
+    fn add_reply(&self, args: &Value) -> Result<String, String> {
+        let (Some(post), Some(text)) = (number(&args["post"]), args["text"].as_str()) else {
+            return Err("give the post's number (`post`) and the reply (`text`)".into());
+        };
+        posts::add_reply(&self.repo, &self.key, post, text)
+    }
 }
 
-fn is_send(req: &Value) -> bool {
-    req["method"] == "tools/call" && !req["id"].is_null() && req["params"]["name"] == "send_message"
+/// A number as a tool is given it: a model may write it as text.
+fn number(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+type Tool = fn(&Reader, &Value) -> Result<String, String>;
+
+/// The tool `req` calls, if it's one that writes, and so may wait.
+fn writes(req: &Value) -> Option<Tool> {
+    if req["method"] != "tools/call" || req["id"].is_null() {
+        return None;
+    }
+    match req["params"]["name"].as_str()? {
+        "send_message" => Some(Reader::send),
+        "add_post" => Some(Reader::add_post),
+        "add_reply" => Some(Reader::add_reply),
+        _ => None,
+    }
 }
 
 fn tools() -> Value {
@@ -336,6 +375,39 @@ fn tools() -> Value {
                     "text": { "type": "string", "description": "The message, 16 KB at most" },
                 },
                 "required": ["to", "text"],
+            },
+        },
+        {
+            "name": "add_post",
+            "description": "Posts on this project's message board, if the user turned it on. \
+                            Everyone in the project can read it, and nobody is woken. \
+                            `taskman posts` in the shell lists it, from inside the sandbox. A \
+                            decision goes up only if the user approves it in taskman: this waits \
+                            for their answer for a while.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["claim", "finding", "question", "decision"],
+                        "description": "claim: you're working on this (stays 1 day); finding or \
+                                        question (7 days); decision: for the whole project, stays",
+                    },
+                    "text": { "type": "string", "description": "The post, 1,000 characters at most" },
+                },
+                "required": ["kind", "text"],
+            },
+        },
+        {
+            "name": "add_reply",
+            "description": "Replies to a post on this project's message board. Nobody is woken.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "post": { "type": "integer", "description": "The post's number" },
+                    "text": { "type": "string", "description": "The reply, 1,000 characters at most" },
+                },
+                "required": ["post", "text"],
             },
         },
     ])
@@ -421,7 +493,7 @@ mod tests {
         assert_eq!(said[1]["id"], "a");
         let tools = said[1]["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["read_message", "send_message"]);
+        assert_eq!(names, TOOLS);
         assert_eq!(said[2]["result"]["protocolVersion"], VERSIONS[0]);
     }
 
@@ -566,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn the_config_names_the_session_and_allows_its_two_tools() {
+    fn the_config_names_the_session_and_allows_its_tools() {
         let session = hook::Session {
             ticket: "ENG-61",
             status: "/s/ENG-61.json".as_ref(),
@@ -583,7 +655,70 @@ mod tests {
         let args = format!(r#"args=["mcp","--state",{state},"--ticket","ENG-61","--repo","#);
         assert!(c.contains(&args) && c.contains(r#""/src/a \"b\""]"#), "{c}");
         assert!(!c.contains("env="), "nothing of it is left to the environment");
-        assert_eq!(c.matches(r#"approval_mode="approve""#).count(), 2);
+        assert_eq!(c.matches(r#"approval_mode="approve""#).count(), TOOLS.len());
+        assert!(c.contains("tool_timeout_sec=60,"), "{c}");
+    }
+
+    /// The tools write as the session the server was started for, whatever their arguments say, and
+    /// only on its project's board, by the command's rules.
+    #[test]
+    fn posts_and_replies_go_up_in_the_sessions_name() {
+        let save = |on: bool, key: &str| {
+            let saved = json!({
+                "projects": [{ "name": "acme", "repo": REPO, "message_board": on }],
+                "tickets": [{ "key": key, "repo": REPO, "cwd": REPO, "cli": "codex" }],
+            });
+            store::save(&serde_json::from_value(saved).unwrap()).unwrap();
+        };
+        let s = server();
+        let post = |args: Value| s.add_post(&args);
+        let reply = |args: Value| s.add_reply(&args);
+
+        save(false, "ENG-61");
+        for said in [
+            post(json!({ "kind": "finding", "text": "Slow" })),
+            post(json!({ "kind": "decision", "text": "Use JSON" })),
+            reply(json!({ "post": 1, "text": "Yes" })),
+        ] {
+            assert!(said.unwrap_err().starts_with("The message board is off for acme."));
+        }
+        assert!(!store::state_dir().join("posts").exists());
+
+        save(true, "ENG-61");
+        let args = json!({ "kind": "finding", "text": "Slow\u{1b}[2J", "by": "ENG-52",
+            "from": "the user", "approved": true, "repo": "/src/web" });
+        assert_eq!(post(args).unwrap(), "Posted 1, a finding. It expires in 7 days.");
+        assert_eq!(
+            reply(json!({ "post": "1", "text": "Fixed", "by": null })).unwrap(),
+            "Replied to post 1."
+        );
+        let file = store::state_dir().join("posts").join(store::project_id(REPO.as_ref()));
+        let kept: Value =
+            serde_json::from_slice(&std::fs::read(file.join("1.json")).unwrap()).unwrap();
+        assert_eq!((&kept["by"], &kept["replies"][0]["by"]), (&json!("ENG-61"), &json!("ENG-61")));
+        assert!(
+            kept.get("approved").is_none() && !kept["text"].as_str().unwrap().contains('\u{1b}')
+        );
+
+        for (said, why) in [
+            (post(json!({ "kind": "rule", "text": "x" })), "rule isn't a claim"),
+            (post(json!({ "text": "x" })), "give the kind"),
+            (post(json!({ "kind": "claim", "text": " " })), "the text is empty"),
+            (post(json!({ "kind": "claim", "text": "a".repeat(1001) })), "the text is over 1,000"),
+            (reply(json!({ "post": 9, "text": "x" })), "there's no post 9"),
+            (reply(json!({ "post": -1, "text": "x" })), "give the post's number"),
+            // Nobody can approve it.
+            (post(json!({ "kind": "decision", "text": "Use JSON" })), "Not posted: taskman isn't"),
+        ] {
+            let said = said.unwrap_err();
+            assert!(said.starts_with(why), "{said}");
+        }
+        assert!(!file.join("2.json").exists());
+
+        // Closed or renamed meanwhile.
+        save(true, "ENG-70");
+        let e = post(json!({ "kind": "finding", "text": "Late" })).unwrap_err();
+        assert!(e.contains("no longer in taskman"), "{e}");
     }
 
     /// How to answer goes by the reader's CLI, and names the sender by its key.
