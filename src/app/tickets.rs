@@ -933,7 +933,10 @@ impl App {
         let log = |t: &Ticket| events_log::log_path(&store::status_file(&t.repo, &t.key));
         let _ = std::fs::rename(log(&old_t), log(&self.tickets[i].t));
         let new_key = self.tickets[i].t.key.clone();
-        self.rename_messages(&(old_t.repo.clone(), old_t.key.clone()), &new_key);
+        let old_id = (old_t.repo.clone(), old_t.key.clone());
+        self.rename_messages(&old_id, &new_key);
+        let new_t = self.tickets[i].t.clone();
+        self.rename_posts(&old_id, &new_t);
         // It's the same conversation, which has read what it has.
         events::rename_place(&old_t.repo, &old_t.key, &new_key);
         self.remove_files(&old_t);

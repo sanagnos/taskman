@@ -229,8 +229,8 @@ fn status_line(exe: &Path, line: &Line) -> Option<Value> {
 
 /// The `--settings` JSON that wires every relevant hook event to `taskman hook`, telling it of
 /// `session`, lets `taskman status`, `taskman events`, `taskman add`, `taskman project add`,
-/// `taskman move`, `taskman wake`, `taskman send` and `taskman read` run without a prompt, keeps
-/// the session's file tools off `guarded`, and adds the status line that reads the account's usage
+/// `taskman move`, `taskman wake`, `taskman send`, `taskman read` and `taskman posts` run without a
+/// prompt, keeps the session's file tools off `guarded`, and adds the status line that reads the account's usage
 /// limits (`status_line`). The hooks its version may not know are added only when it does
 /// (`add_newer_hooks`).
 pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Line) -> String {
@@ -245,7 +245,9 @@ pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Li
     // text a session read may be what asked for it; project add waits for them too, whatever it
     // asks for (`add::Request::asks_for_project`); wake starts a sleeping ticket session again, as
     // selecting it does; send leaves another session a message, which that one is told is an agent's
-    // and approves nothing, and read shows the session those sent to it. The rest keep to the
+    // and approves nothing, and read shows the session those sent to it; posts reads and writes the
+    // project's message board, where a session's decision waits for the user too and it deletes
+    // only its own posts (`posts::Board`). The rest keep to the
     // session's own project (`cli::confine`), since the rules can't tell arguments apart, and so
     // does the session once a project was added. `taskman close` is left out on purpose: it stops
     // sessions and removes worktrees, so the session's own permission settings decide. So is
@@ -260,7 +262,8 @@ pub fn settings_json(exe: &Path, guarded: &Guarded, session: &Session, line: &Li
             "Bash(taskman move:*)",
             "Bash(taskman wake:*)",
             "Bash(taskman send:*)",
-            "Bash(taskman read:*)"
+            "Bash(taskman read:*)",
+            "Bash(taskman posts:*)"
         ],
         "deny": guarded.deny_rules(),
     }});
@@ -2216,7 +2219,8 @@ mod tests {
                 "Bash(taskman move:*)",
                 "Bash(taskman wake:*)",
                 "Bash(taskman send:*)",
-                "Bash(taskman read:*)"
+                "Bash(taskman read:*)",
+                "Bash(taskman posts:*)"
             ])
         );
         assert_eq!(
@@ -2298,7 +2302,7 @@ mod tests {
                 "Read(//srv/cfg/tokens/**)",
             ])
         );
-        assert_eq!(v["permissions"]["allow"].as_array().unwrap().len(), 8);
+        assert_eq!(v["permissions"]["allow"].as_array().unwrap().len(), 9);
     }
 
     #[test]

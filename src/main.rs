@@ -46,6 +46,7 @@ mod message;
 mod net;
 mod notify;
 mod outbox;
+mod posts;
 mod proc;
 mod process;
 mod proctree;
@@ -435,6 +436,7 @@ fn taskman() -> anyhow::Result<()> {
         Some("wake") => Some(wake::run),
         Some("send") => Some(send::run),
         Some("read") => Some(read::run),
+        Some("posts") => Some(posts::run),
         Some("mcp") => Some(mcp::run),
         Some("resume") => Some(resume::run),
         Some("update") => Some(update::run),
@@ -571,6 +573,12 @@ fn taskman() -> anyhow::Result<()> {
             cli::out!("                            (--project NAME; --help for more)");
             cli::out!(
                 "       taskman read N       in a session: read message N, sent to it that way"
+            );
+            cli::out!(
+                "       taskman posts        the project's message board: short posts its sessions and you"
+            );
+            cli::out!(
+                "                            leave each other (show, add, reply, delete; --help for more)"
             );
             cli::out!(
                 "       taskman resume KEY   continue a ticket's or agent's session in this terminal, as"

@@ -335,6 +335,12 @@ fn possessive(name: &str) -> String {
     if name.ends_with('s') { format!("{name}'") } else { format!("{name}'s") }
 }
 
+/// Whether the project has a message board (`posts`).
+const BOARD: &str = "Posts";
+const BOARD_OFF: &str = "Off";
+const BOARD_ON: &str = "On";
+const BOARD_HINT: &str = "On: this project's sessions, and you, can leave each other short posts \
+     with taskman posts; a session's decision asks you first";
 pub(super) const SANDBOX_OFF: &str = "Off";
 pub(super) const SANDBOX_ON: &str = "On";
 const ALSO_READABLE: &str = "Also readable";
@@ -704,6 +710,9 @@ impl App {
         fields.push(Field::choice("Sandbox", choices, on, "").under("Sessions"));
         fields.push(Field::text(ALSO_READABLE, proj.sandbox_readable.join(", "), ""));
         fields.push(Field::text(ALSO_REACHABLE, proj.sandbox_hosts.join(", "), ""));
+        let board = if proj.message_board { BOARD_ON } else { BOARD_OFF };
+        let choices = vec![BOARD_OFF.into(), BOARD_ON.into()];
+        fields.push(Field::choice(BOARD, choices, board, BOARD_HINT).under("Message board"));
         let mut form = Form::new(FormKind::ProjectSettings(p), "Project", fields);
         let n = self.tickets.iter().filter(|tv| tv.t.repo == proj.repo).count();
         let gh = self.gh(&proj.repo);
@@ -1216,6 +1225,7 @@ impl App {
             sandbox_readable: Vec::new(),
             sandbox_hosts: Vec::new(),
             sandbox_links: Vec::new(),
+            message_board: false,
             extra: Default::default(),
         });
         let Some(a) = agent else { return Ok(None) };
@@ -1357,6 +1367,7 @@ impl App {
             sandbox_links: existing
                 .map(|p| self.projects[p].sandbox_links.clone())
                 .unwrap_or_default(),
+            message_board: form.value(BOARD) == BOARD_ON,
             extra: existing.map(|p| self.projects[p].extra.clone()).unwrap_or_default(),
         };
         if let Some(board) = tracker.as_ref().and_then(|t| t.board(&project.repo)) {

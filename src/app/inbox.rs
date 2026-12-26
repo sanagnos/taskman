@@ -116,6 +116,10 @@ impl App {
                 self.close_requested(id, req);
                 continue;
             }
+            if req.decision().is_some() {
+                self.decision_requested(id, req, closed);
+                continue;
+            }
             // Answered once the user has, so the session hears what became of its ticket.
             if !req.new_tickets().is_empty() {
                 match self.creates_in(&req) {
@@ -264,7 +268,8 @@ impl App {
                     // The command never closes one, but anything can write to the inbox.
                     add::Item::Title { key, .. }
                     | add::Item::Wake { key }
-                    | add::Item::Send { to: key, .. } => (untrusted::line(key), None),
+                    | add::Item::Send { to: key, .. }
+                    | add::Item::Decision { by: key, .. } => (untrusted::line(key), None),
                     add::Item::Project { .. } => (untrusted::path(&req.repo), None),
                 })
                 .collect()
@@ -420,6 +425,13 @@ impl App {
                 return;
             }
         };
+        // The board can have been turned off while it waited.
+        if req.decision().is_some()
+            && let Err(e) = self.takes_decisions(&req)
+        {
+            add::reply(&id, &req, &[add::Line::err(e)]);
+            return;
+        }
         let open = self.agent_open(&req);
         self.selection = None;
         let shown = Instant::now();
@@ -435,8 +447,8 @@ impl App {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Answers the projects and new tickets still waiting for the user: taskman is quitting, and
-    /// what waits is only in its memory. An agent's request was answered as it came.
+    /// Answers the projects, new tickets and decisions still waiting for the user: taskman is
+    /// quitting, and what waits is only in its memory. An agent's request was answered as it came.
     pub(super) fn end_asks(&mut self) {
         let open = match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::ConfirmAgent(ask) => Some((ask.id, ask.req)),
@@ -455,6 +467,13 @@ impl App {
             if waiting > 0 {
                 add::reply(&id, &req, &vec![line; waiting]);
             }
+            if req.decision().is_some() {
+                add::reply(&id, &req, &[add::Line::err(super::decisions::QUIT)]);
+            }
+        }
+        // One the user approved is posted, and its command told so, before taskman is gone.
+        for posting in self.posting.drain(..) {
+            let _ = posting.join();
         }
     }
 
@@ -482,6 +501,8 @@ impl App {
     pub(super) fn answer_ask(&mut self, mut ask: AgentAsk, yes: bool) {
         if let Some(shown) = ask.project.take() {
             self.answer_project(ask, shown, yes);
+        } else if ask.req.decision().is_some() {
+            self.answer_decision(ask.id, ask.req, yes);
         } else if ask.req.new_tickets().is_empty() {
             self.answer_agent(&ask, yes);
         } else {
@@ -742,6 +763,10 @@ impl App {
                 // Likewise (`send_requested`).
                 add::Item::Send { to, .. } => {
                     add::Line::err(format!("{} wasn't messaged", untrusted::line(to)))
+                }
+                // Likewise (`decision_requested`), which takes one alone in its request.
+                add::Item::Decision { .. } => {
+                    add::Line::err("the decision wasn't posted: a request holds one alone")
                 }
                 // Likewise (`project_requested`).
                 add::Item::Project { .. } => {

@@ -225,6 +225,7 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
         Mode::ConfirmSwitch(_) => draw_switch_ask(f, app),
         Mode::ConfirmAgent(ask) if !ask.req.new_tickets().is_empty() => draw_new_ask(f, app),
         Mode::ConfirmAgent(ask) if ask.project.is_some() => draw_project_ask(f, app),
+        Mode::ConfirmAgent(ask) if ask.req.decision().is_some() => draw_decision_ask(f, app),
         Mode::ConfirmAgent(_) => draw_agent_ask(f, app),
         #[cfg(target_os = "linux")]
         Mode::OfferConfig(_) => draw_config_offer(f, app),
@@ -1149,6 +1150,30 @@ fn draw_ask(
 /// needs, and it scrolls, but drawing stays quick whatever a request holds. A longer one says how
 /// much is left out.
 const NEW_SHOWN: usize = 20_000;
+
+const DECISION_NOTE: &str = "Text a session read can tell it to ask for this. Approve it only if it's what you want \
+     the other sessions to go by.";
+
+/// The dialog for a decision a session asks to post on the message board: who asks, and all of
+/// the text, which is what an approval posts (`posts::decision_text` leaves nothing for `quoted`
+/// to change).
+fn draw_decision_ask(f: &mut Frame, app: &mut App) {
+    let Mode::ConfirmAgent(ask) = &app.mode else { return };
+    let project = app.projects.iter().find(|p| p.repo == ask.req.repo);
+    let name = project.map(|p| untrusted::line(&p.name)).unwrap_or_default();
+    let Mode::ConfirmAgent(ask) = &mut app.mode else { return };
+    let Some((_, text)) = ask.req.decision() else { return };
+    let keys = [("Enter", "post"), ("Esc", "decline")];
+    let inner = usize::from(ask_width(f, &keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
+    let from = truncate(&untrusted::line(ask.req.from.as_deref().unwrap_or_default()), FROM_SHOWN);
+    let question = format!("{from} asks to post a decision on {name}'s message board");
+    let intro =
+        "Every session in the project can read it there, as approved by you, until you delete it.";
+    let mut body: Vec<Line> = wrap_words(intro, inner).into_iter().map(Line::from).collect();
+    body.push(Line::from(""));
+    body.extend(quoted(text, inner));
+    draw_ask(f, &question, body, DECISION_NOTE, &keys, &mut ask.view);
+}
 
 const NEW_ASK_NOTE: &str = "Sessions run taskman add without asking you, and text they read, such as an issue or \
      a PR comment, can tell them to put a secret in a ticket. Approve it only if you expect it and it holds nothing \
@@ -2338,6 +2363,24 @@ mod tests {
 
     fn rows(keys: &[(&str, &str)], width: usize) -> Vec<String> {
         key_rows(keys, width).iter().map(|l| l.to_string()).collect()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// What the user approves is what's posted: but for where rows wrap, the dialog shows a
+        /// decision's text to the character.
+        #[test]
+        fn a_decision_is_shown_as_its_posted(
+            text in "([ \t\n\r\u{a0}\u{2028}\u{200b}\u{200e}\u{200d}\u{fe0f}\u{1160}\u{1b}]|\\PC|[a-z ]{1,9}){0,40}"
+        ) {
+            if let Ok(text) = crate::posts::decision_text(&text) {
+                let rows = quoted(&text, 10_000);
+                let rows: Vec<String> =
+                    rows.iter().map(|l| l.to_string().trim_start_matches("│ ").into()).collect();
+                proptest::prop_assert_eq!(rows.join("\n"), text);
+            }
+        }
     }
 
     #[test]
