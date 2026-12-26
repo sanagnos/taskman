@@ -936,6 +936,7 @@ impl App {
         let old_id = (old_t.repo.clone(), old_t.key.clone());
         self.rename_messages(&old_id, &new_key);
         let new_t = self.tickets[i].t.clone();
+        self.rename_asker(&old_t, &new_t);
         self.rename_posts(&old_id, &new_t);
         // It's the same conversation, which has read what it has.
         events::rename_place(&old_t.repo, &old_t.key, &new_key);

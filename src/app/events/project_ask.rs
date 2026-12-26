@@ -293,6 +293,7 @@ fn enter_waits_for_the_dialog_and_for_the_whole_folder() {
         screen = draw(&mut app, 60, 20);
     }
     assert!(screen.contains("Enter add") && !screen.contains("once all"), "{screen}");
+    app.guard().unwrap().quiet();
     approve(&mut app);
     assert!(is_project(&app, &deep));
 }
@@ -538,6 +539,7 @@ fn a_long_role_scrolls_to_its_end() {
         app.on_key(key(KeyCode::PageDown));
     }
     draw(&mut app, 100, 40);
+    app.guard().unwrap().quiet();
     approve(&mut app);
     let tv = &app.tickets[index(&app, "web-lead")];
     assert_eq!((tv.t.cli, tv.t.role.as_deref()), (store::Cli::Codex, Some(role.as_str())));

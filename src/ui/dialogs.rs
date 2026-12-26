@@ -2,7 +2,6 @@
 
 use super::sidebar::{Mark, more_line, scroll_to_show, shown_rows};
 use super::{accent, asleep, badge, dim, selection_bg, spinner, yellow};
-use crate::add::ROLE_SHOWN;
 use crate::app::{
     AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, ask::Waits,
     toasts,
@@ -929,7 +928,7 @@ fn draw_switch_ask(f: &mut Frame, app: &mut App) {
 }
 
 /// The dialog for an agent `taskman add` asked for: who asks, the agent, and its role in full
-/// (up to `ROLE_SHOWN`), since the role goes into the agent's system prompt.
+/// since the role goes into the agent's system prompt.
 fn draw_agent_ask(f: &mut Frame, app: &mut App) {
     let all = app.declines_all();
     let Mode::ConfirmAgent(ask) = &mut app.mode else { return };
@@ -966,20 +965,8 @@ fn agent_ask_text(ask: &AgentAsk, width: usize) -> (String, Vec<Line<'static>>) 
         (false, None) => "Its session starts at once in the project's main checkout.",
     };
     let mut body: Vec<Line> = wrap_words(intro, width).into_iter().map(Line::from).collect();
-    body.extend(role.map(|r| role_rows(r, width)).unwrap_or_default());
+    body.extend(role.map(|r| quoted(r, width)).unwrap_or_default());
     (question, body)
-}
-
-/// An agent's role as a dialog shows it, up to `ROLE_SHOWN`.
-fn role_rows(role: &str, width: usize) -> Vec<Line<'static>> {
-    let shown: String = role.chars().take(ROLE_SHOWN).collect();
-    let mut rows = quoted(&shown, width);
-    let more = role.chars().count().saturating_sub(ROLE_SHOWN);
-    if more > 0 {
-        let more = format!("… and {more} more characters, not shown");
-        rows.push(Line::from(Span::styled(more, Style::new().bold())));
-    }
-    rows
 }
 
 const PROJECT_ASK_NOTE: &str = "Text a session read can tell it to ask for this. Sessions in the project work in this \
@@ -1052,7 +1039,7 @@ fn project_ask_text(
     if let Some(agent) = &agent {
         let with = if wanted.role.is_some() { ", with this role" } else { "" };
         rest.extend(says(&format!("✦ {agent} starts at once in {}{with}", ask.req.cli.product())));
-        rest.extend(wanted.role.map(|r| role_rows(r, width)).unwrap_or_default());
+        rest.extend(wanted.role.map(|r| quoted(r, width)).unwrap_or_default());
     }
     Some((question, folder, rest))
 }
@@ -1111,12 +1098,20 @@ fn draw_request(
     // What counts as seen is what the frame with the longest hint shows: the others, with no more
     // rows of hints, show at least as much.
     let drawn = draw(f, UNSEEN, &mut ask.view);
-    ask.seen.drew(drawn.width, drawn.rows, drawn.total, drawn.height);
+    ask.seen.drew(drawn.width, drawn.rows.clone(), drawn.total, drawn.height);
+    // A row of the body for each on screen, as it's wrapped already.
+    let rows = body.get(drawn.rows).filter(|_| drawn.total == body.len()).unwrap_or(body);
+    if !rows.iter().all(|l| drawn_whole(l, drawn.width)) {
+        ask.seen.hid();
+    }
     if ask.seen.short() {
         let area = f.area();
         f.render_widget(Clear, area);
         let says = format!("{TOO_SMALL} {} {}.", esc.0, esc.1);
         f.render_widget(Paragraph::new(says).wrap(Wrap { trim: true }), area);
+    } else if ask.seen.hidden() {
+        *f.buffer_mut() = under;
+        draw(f, HIDDEN, &mut ask.view);
     } else if ask.seen.all() {
         let waits = match ask.guard.waits() {
             Some(Waits::Line) => TYPED,
@@ -1128,9 +1123,22 @@ fn draw_request(
     }
 }
 
-/// What Enter waits for, after what it does. The longest of the three.
+/// Whether the cells of row `line`, drawn `width` columns wide, hold all of its text. Each way to
+/// hide text is refused where it's known (`untrusted::undrawn`); this is for the ones that aren't.
+fn drawn_whole(line: &Line, width: u16) -> bool {
+    let mut row = ratatui::buffer::Buffer::empty(Rect { width, height: 1, ..Rect::default() });
+    let text = Paragraph::new(line.clone()).wrap(Wrap { trim: false });
+    ratatui::widgets::Widget::render(text, row.area, &mut row);
+    let seen = |c: &char| !c.is_whitespace() && !untrusted::by_design(*c);
+    let cells = row.content.iter().flat_map(|c| c.symbol().chars());
+    let text = line.spans.iter().flat_map(|s| s.content.chars());
+    cells.filter(seen).eq(text.filter(seen))
+}
+
+/// What Enter waits for, after what it does. The longest of them.
 const UNSEEN: &str = ", once all of it has been on screen";
-const TYPED: &str = ": press it twice, as you were typing";
+const TYPED: &str = ": press it, pause, press it again";
+const HIDDEN: &str = ": can't, as some of it won't show";
 /// Instead of a dialog with no room for its text.
 const TOO_SMALL: &str = "A session asks for something. Make the terminal larger to read it.";
 
@@ -1216,11 +1224,6 @@ fn draw_ask_at(
     draw_scrolled(f, below, &text, view)
 }
 
-/// The most of a new ticket's title or description the dialog shows: far more than a ticket
-/// needs, and it scrolls, but drawing stays quick whatever a request holds. A longer one says how
-/// much is left out.
-const NEW_SHOWN: usize = 20_000;
-
 const DECISION_NOTE: &str = "Text a session read can tell it to ask for this. Approve it only if it's what you want \
      the other sessions to go by.";
 
@@ -1281,24 +1284,15 @@ fn new_ask_text(ask: &AgentAsk, place: &str, width: usize) -> (String, Vec<Line<
     };
     let intro = "taskman creates it with the project's account, as you, then adds it and starts its session.";
     let mut body: Vec<Line> = wrap_words(intro, width).into_iter().map(Line::from).collect();
-    let quote = |text: &str, body: &mut Vec<Line<'static>>| {
-        let shown: String = text.chars().take(NEW_SHOWN).collect();
-        body.extend(quoted(&shown, width));
-        let more = text.chars().count().saturating_sub(NEW_SHOWN);
-        if more > 0 {
-            let more = format!("… and {more} more characters, not shown");
-            body.push(Line::from(Span::styled(more, Style::new().bold())));
-        }
-    };
     for (title, description) in wanted {
         body.push(Line::from(""));
         body.push(Line::from(Span::styled("Title", dim())));
-        quote(title, &mut body);
+        body.extend(quoted(title, width));
         body.push(Line::from(Span::styled("Description", dim())));
         if description.trim().is_empty() {
             body.push(Line::from(Span::styled("(none)", dim())));
         } else {
-            quote(description, &mut body);
+            body.extend(quoted(description, width));
         }
     }
     (question, body)

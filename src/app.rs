@@ -191,11 +191,9 @@ impl ConfigOffer {
         !self.links.is_empty() && !self.seen.all()
     }
 
-    /// Scrolls to the first row not seen yet, under the edge row; false when the screen is too
-    /// short to show any.
+    /// `Seen::show_next`.
     fn show_unseen(&mut self) -> bool {
-        self.view.top = self.seen.next().saturating_sub(1).min(self.view.max);
-        !self.seen.short()
+        self.seen.show_next(&mut self.view)
     }
 }
 
@@ -502,8 +500,8 @@ pub struct App {
     refusing: Vec<(ask::Asker, Instant)>,
     /// Whose request the user declined last.
     declined: Option<ask::Asker>,
-    /// When text was last typed into a session, until an Enter ends the line (`ask::line_after`).
-    line: Option<Instant>,
+    /// The line being typed into a session, until an Enter ends it.
+    line: Option<ask::Line>,
     /// Looks at the folders `taskman project add` requests name (`project_ask`).
     looks: project_ask::Looks,
     /// The threads writing to message boards, each waiting for the one before (`on_board`); a quit

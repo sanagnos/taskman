@@ -2,7 +2,7 @@
 //! form or list (`Mode`), or while text is selected. The prefix commands, the links list
 //! (`prefix l`) and opening the session's history (`prefix v`).
 
-use super::ask::DECLINE_ALL;
+use super::ask::{DECLINE_ALL, Line};
 use super::sync::Msg;
 use super::ticket::merged_head;
 use super::tickets::{Closed, left_open};
@@ -272,10 +272,19 @@ impl App {
                 if !ask.guard.lets(&key, &mut ask.view, None) {
                     return;
                 }
-                let all = key.modifiers == KeyModifiers::CONTROL && key.code == DECLINE_ALL;
+                let seen = ask.seen.all();
+                let all = key.modifiers == KeyModifiers::CONTROL
+                    && key.code == DECLINE_ALL
+                    && self.declines_all().is_some();
                 let yes = key.code == KeyCode::Enter && key.modifiers.is_empty();
                 // What's approved is what was read, so not before all of it has shown.
-                if !(all || key.code == KeyCode::Esc || yes && ask.seen.all()) {
+                if !(all || key.code == KeyCode::Esc || yes && seen) {
+                    let Mode::ConfirmAgent(ask) = &mut self.mode else { return };
+                    // It shows what's left instead, and never approves in the same go.
+                    if yes && !ask.seen.hidden() {
+                        ask.seen.show_next(&mut ask.view);
+                    }
+                    ask.guard.missed();
                     return;
                 }
                 let Mode::ConfirmAgent(ask) = std::mem::replace(&mut self.mode, Mode::Normal)
@@ -333,7 +342,10 @@ impl App {
                     }
                     KeyCode::Char('y') if links => true,
                     KeyCode::Enter if !links => true,
-                    _ => return,
+                    _ => {
+                        offer.guard.missed();
+                        return;
+                    }
                 };
                 let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)
                 else {
@@ -521,7 +533,11 @@ impl App {
         if !sent {
             self.warn(NOT_SENT);
         }
-        self.line = super::ask::line_after(self.line, key);
+        // The Enter that sends a line, not one that answers a menu.
+        if self.line.is_some() && key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            self.wrote_to(i);
+        }
+        self.line = Line::after(self.line, key);
         true
     }
 
@@ -533,7 +549,7 @@ impl App {
         }
         let Some(s) = self.tickets[i].session.as_ref() else { return };
         s.reset_scroll();
-        self.line = Some(std::time::Instant::now());
+        self.line = Line::pasted(self.line, text);
         if !s.paste(text) {
             self.warn(NOT_SENT);
         }

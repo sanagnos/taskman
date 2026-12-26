@@ -336,6 +336,10 @@ const MARKS: usize = 6;
 /// The most pictures joined into one: a family of four.
 const JOINED: usize = 4;
 
+/// The most columns one letter with all that goes with it takes: a long conjunct with its vowel
+/// signs in Devanagari takes seven. ratatui draws nothing of one wider than the row.
+const COLUMNS: usize = 8;
+
 /// A letter drawn small above or below the one before it, as in medieval manuscripts: Latin,
 /// Cyrillic and Glagolitic have them. On a terminal nobody makes a word of them out, and a model
 /// reads one.
@@ -384,10 +388,16 @@ pub fn undrawn(s: &str) -> Option<char> {
     })
 }
 
+/// Whether `c` draws nothing and is fine so: a direction mark, a joiner or a selector.
+pub fn by_design(c: char) -> bool {
+    mark(c) || joiner(c) || selector(c)
+}
+
 fn undrawn_in(g: &str) -> Option<char> {
-    let by_design = |c: char| mark(c) || joiner(c) || selector(c);
-    if crate::util::width(g) == 0 {
-        return g.chars().find(|&c| !by_design(c));
+    match crate::util::width(g) {
+        0 => return g.chars().find(|&c| !by_design(c)),
+        w if w > COLUMNS => return g.chars().nth(1),
+        _ => {}
     }
     let (mut prev, mut marks, mut joined) = (None, 0, 1);
     for c in g.chars() {
@@ -522,6 +532,20 @@ pub fn block(s: &str, width: usize) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// A letter with a run of what takes columns is wider than a row, and none of it is drawn.
+    #[test]
+    fn finds_a_letter_too_wide_to_draw() {
+        for run in ["\u{93e}", "\u{e33}", "\u{600}", "\u{1106}", "\u{1100}"] {
+            for n in [9, 20, 62] {
+                assert!(undrawn(&format!("a{}b", run.repeat(n))).is_some(), "{run:?} {n}");
+            }
+        }
+        for fine in ["र्त्स्न्याः", "क्षि", "ന്ത്ര്യ", "น้ำ", "ㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋ", "한국어", "👩‍👩‍👧‍👦"]
+        {
+            assert_eq!(undrawn(fine), None, "{fine}");
+        }
+    }
 
     #[test]
     fn block_indents_what_follows_a_line_separator() {

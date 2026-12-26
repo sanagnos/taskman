@@ -2,11 +2,11 @@
 //! one: `app/ask.rs`.
 
 use super::*;
-use crate::app::ask::{MAX_WAITING, Waits};
+use crate::app::ask::{Line, MAX_WAITING, Waits};
 use crate::app::test_support::cells;
 use crossterm::event::{KeyEvent, KeyEventKind};
 use proptest::prelude::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn board_app() -> App {
     let mut app = acme_app();
@@ -93,7 +93,7 @@ fn the_enter_that_ends_a_typed_line_approves_nothing() {
             quiet(&mut app);
             type_text(&mut app, after);
             let screen = draw(&mut app, 120, 60);
-            assert!(screen.contains("press it twice, as you were typing"), "{screen}");
+            assert!(screen.contains("press it, pause, press it again"), "{screen}");
             enter(&mut app);
             assert!(open(&app), "{before:?} {after:?}: {item}");
             enter(&mut app);
@@ -123,6 +123,23 @@ fn a_line_begun_before_the_dialog_opened_is_ended_by_its_enter() {
     };
     assert!(begun(&|app| type_text(app, "fix it")));
     assert!(begun(&|app| app.on_paste("fix it")));
+    // An answer to the CLI's own prompt or menu, or a line deleted again, is none.
+    for keys in ["1", "y", " ", "a\u{8}", "fix\u{8}\u{8}\u{8}", "fix it\u{1b}", "fix it\u{17}"] {
+        assert!(
+            !begun(&|app| {
+                for c in keys.chars() {
+                    app.on_key(match c {
+                        '\u{8}' => key(KeyCode::Backspace),
+                        '\u{1b}' => key(KeyCode::Esc),
+                        '\u{17}' => ctrl('w'),
+                        c => key(KeyCode::Char(c)),
+                    });
+                }
+            }),
+            "{keys:?}"
+        );
+    }
+    assert!(begun(&|app| app.on_paste("y")));
     // Sent, cleared, or left a while ago: nothing for the Enter to end.
     assert!(!begun(&|app| {
         type_text(app, "fix it");
@@ -134,7 +151,7 @@ fn a_line_begun_before_the_dialog_opened_is_ended_by_its_enter() {
     }));
     assert!(!begun(&|app| {
         type_text(app, "fix it");
-        app.line = ago(31.0);
+        app.line = ago(31.0).map(Line::typed_at);
     }));
 }
 
@@ -142,7 +159,7 @@ fn a_line_begun_before_the_dialog_opened_is_ended_by_its_enter() {
 #[test]
 fn a_typed_line_ends_once_for_the_dialogs_in_a_row() {
     let mut app = board_app();
-    app.line = ago(1.0);
+    app.line = ago(1.0).map(Line::typed_at);
     for n in 0..2 {
         asks(&format!("{n:04}"), "ENG-61", &decision("ENG-61", &format!("Rule {n}")));
     }
@@ -171,6 +188,7 @@ fn a_held_enter_answers_nothing() {
     quiet(&mut app);
     app.on_key(KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat));
     assert!(open(&app));
+    quiet(&mut app);
     enter(&mut app);
     assert!(!open(&app));
 }
@@ -244,8 +262,11 @@ proptest! {
     /// What's posted is drawn: each character of a decision that isn't refused is in a cell.
     #[test]
     fn a_decision_is_drawn_whole(
-        text in "([a-z]{1,8}|[ \n]|[\u{300}-\u{36f}\u{1dc0}-\u{1dff}]|[\u{1100}-\u{11ff}\u{ac00}-\u{ac40}]|[\u{900}-\u{97f}\u{e00}-\u{e7f}]|[\u{590}-\u{6ff}]|[\u{200b}-\u{200f}\u{fe0f}\u{2800}\u{3164}]|👩|\\PC){1,60}"
+        text in "([a-z]{1,8}|[ \n]|[\u{300}-\u{36f}\u{1dc0}-\u{1dff}]|[\u{1100}-\u{11ff}\u{ac00}-\u{ac40}]|[\u{900}-\u{97f}\u{e00}-\u{e7f}]|[\u{590}-\u{6ff}]|[\u{200b}-\u{200f}\u{fe0f}\u{2800}\u{3164}]|👩|\\PC){1,60}",
+        long in "[ेाำ\u{600}ᄀᄆ가각a\u{301}👩]", n in 0usize..80,
     ) {
+        // A run of one character too, which can make a letter wider than the dialog.
+        let text = text + &long.repeat(n) + " z";
         prop_assume!(!text.contains('│'));
         if let Ok(kept) = crate::posts::decision_text(&text) {
             // A direction mark draws nothing, by design, and can't come in a run.
@@ -269,9 +290,9 @@ fn one_session_cant_fill_the_line() {
     asks("0061", "ENG-52", &decision("ENG-52", "Mine"));
     app.take_inbox();
     assert_eq!(app.asking.len(), MAX_WAITING + 1);
-    for id in ["0005", "0059", "0060"] {
+    for id in ["0010", "0059", "0060"] {
         let [line] = &reply(id)[..] else { panic!("one line") };
-        assert!(!line.ok && line.text.starts_with("5 requests from this session"), "{line:?}");
+        assert!(!line.ok && line.text.starts_with("10 requests from this session"), "{line:?}");
     }
     app.ask_next();
     asks("0070", "ENG-61", &decision("ENG-61", "One more"));
@@ -288,7 +309,7 @@ fn one_session_cant_fill_the_line() {
 #[test]
 fn a_shells_requests_arent_counted() {
     let mut app = acme_app();
-    for n in 0..8 {
+    for n in 0..MAX_WAITING + 3 {
         request(
             &format!("{n:04}"),
             &serde_json::json!({
@@ -298,7 +319,7 @@ fn a_shells_requests_arent_counted() {
         );
     }
     app.take_inbox();
-    assert_eq!(app.asking.len(), 8);
+    assert_eq!(app.asking.len(), MAX_WAITING + 3);
 }
 
 /// Asked again while it waits, in line or in its dialog, a request is asked about once, and the
@@ -344,7 +365,9 @@ fn all_of_a_sessions_requests_can_be_declined_at_once() {
     app.on_key(ctrl('x'));
     assert_eq!(
         toast(&app),
-        Some("Declined all 3 requests from ENG-61, and any more for 5 minutes")
+        Some(
+            "Declined all 3 requests from ENG-61, and any more for 5 minutes or until you write to it"
+        )
     );
     for id in ["0000", "0001", "0002"] {
         assert!(reply(id)[0].text.starts_with("the user declined everything"), "{id}");
@@ -374,4 +397,241 @@ fn a_session_that_keeps_asking_can_be_declined_for_a_while() {
     armed(&mut app);
     let screen = draw(&mut app, 120, 60);
     assert!(screen.contains("ctrl+x decline it and any more"), "{screen}");
+}
+
+/// Every key starts the wait again, not only text: an Enter straight after one that does nothing
+/// here was meant for a session, as were arrows pressed since the dialog opened.
+#[test]
+fn an_enter_straight_after_another_key_approves_nothing() {
+    let long = decision("ENG-61", &"Use JSON.\n".repeat(60));
+    let other = [
+        key(KeyCode::Backspace),
+        ctrl('w'),
+        key(KeyCode::Down),
+        key(KeyCode::Left),
+        key(KeyCode::Tab),
+        KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+    ];
+    for k in other {
+        let mut app = opened(&decision("ENG-61", "Use JSON"));
+        armed(&mut app);
+        app.on_key(k);
+        enter(&mut app);
+        assert!(open(&app), "{k:?}, then Enter");
+        assert!(draw(&mut app, 120, 60).contains("Enter post, after a pause"));
+        quiet(&mut app);
+        enter(&mut app);
+        assert!(!open(&app), "{k:?}, a pause, then Enter");
+    }
+    // Scrolling: nothing starts again once the dialog has been let alone, but at an end does.
+    let mut app = opened(&long);
+    draw(&mut app, 80, 40);
+    app.guard().unwrap().nearly_quiet();
+    app.on_key(key(KeyCode::Down));
+    assert!(app.guard_ends_in().unwrap() > Duration::from_millis(1400), "not since it opened");
+    draw(&mut app, 80, 40);
+    quiet(&mut app);
+    for _ in 0..10 {
+        app.on_key(key(KeyCode::PageDown));
+        draw(&mut app, 80, 40);
+    }
+    enter(&mut app);
+    assert!(open(&app), "the last PageDown scrolled nothing");
+    quiet(&mut app);
+    app.on_key(key(KeyCode::PageUp));
+    enter(&mut app);
+    assert!(!open(&app), "scrolling at will held it up");
+    // An Enter before all of it has shown starts it too.
+    let mut app = opened(&long);
+    draw(&mut app, 80, 24);
+    quiet(&mut app);
+    enter(&mut app);
+    assert!(app.guard_ends_in().unwrap() > Duration::from_millis(1400));
+}
+
+/// ctrl+x is a shell's and an editor's too, so it declines all only where the dialog says so, and
+/// never in a line being typed.
+#[test]
+fn ctrl_x_declines_only_when_its_offered() {
+    let mut app = opened(&decision("ENG-61", "Rule 0"));
+    armed(&mut app);
+    app.on_key(ctrl('x'));
+    assert!(open(&app) && app.refusing.is_empty(), "it wasn't offered");
+    asks("0002", "ENG-61", &decision("ENG-61", "Rule 1"));
+    app.take_inbox();
+    armed(&mut app);
+    assert!(draw(&mut app, 120, 60).contains("ctrl+x decline all 2"));
+    type_text(&mut app, "hey");
+    quiet(&mut app);
+    assert!(!draw(&mut app, 120, 60).contains("ctrl+x"));
+    app.on_key(ctrl('x'));
+    app.on_key(ctrl('e'));
+    assert!(open(&app) && app.refusing.is_empty(), "in the middle of a line");
+    for _ in 0..2 {
+        quiet(&mut app);
+        assert!(open(&app));
+        app.on_key(if app.declines_all().is_some() { ctrl('x') } else { key(KeyCode::Enter) });
+    }
+    assert!(!open(&app) && app.refusing.len() == 1);
+}
+
+/// Declining all covers the session's requests for projects, which name another folder, and ends
+/// when the user writes to it; a key for one of its menus isn't that.
+#[test]
+fn declining_all_covers_projects_and_ends_when_the_user_writes() {
+    let mut app = board_app();
+    let from = |app: &App, name: &str| {
+        let req: add::Request = serde_json::from_value(serde_json::json!({
+            "repo": "/src/new", "from": name, "reply_by": 0,
+            "items": [{ "kind": "project" }],
+        }))
+        .unwrap();
+        app.asker(&req)
+    };
+    let ticket = |from: &str| add::Request {
+        repo: "/src/acme".into(),
+        ..serde_json::from_value(serde_json::json!({
+            "repo": "", "from": from, "reply_by": 0, "items": [],
+        }))
+        .unwrap()
+    };
+    let project = crate::untrusted::line(&app.projects[0].name);
+    assert_eq!(from(&app, &format!("ENG-52 ({project})")), app.asker(&ticket("ENG-52")));
+    assert_eq!(from(&app, &format!("✦ lead ({project})")), app.asker(&ticket("✦ lead")));
+    assert_ne!(from(&app, "ENG-52 (another)"), app.asker(&ticket("ENG-52")));
+
+    for n in 0..2 {
+        asks(&format!("{n:04}"), "ENG-52", &decision("ENG-52", &format!("Rule {n}")));
+    }
+    app.take_inbox();
+    app.ask_next();
+    armed(&mut app);
+    app.on_key(ctrl('x'));
+    assert_eq!(app.refusing.len(), 1);
+    attach(&mut app, "ENG-52", SCREEN);
+    app.sel = index(&app, "ENG-52");
+    enter(&mut app);
+    assert_eq!(app.refusing.len(), 1, "an Enter alone");
+    type_text(&mut app, "go on");
+    assert_eq!(app.refusing.len(), 1);
+    enter(&mut app);
+    assert!(app.refusing.is_empty());
+}
+
+/// What was queued while taskman was closed is asked about, however much: each command was told.
+#[test]
+fn all_that_was_queued_while_closed_is_asked_about() {
+    let mut app = acme_app();
+    for n in 0..MAX_WAITING + 3 {
+        request(
+            &format!("{n:04}"),
+            &serde_json::json!({
+                "repo": "/src/acme", "from": "ENG-61", "reply_by": crate::util::now() - 60,
+                "items": [{ "kind": "agent", "name": format!("tester{n}") }],
+            }),
+        );
+    }
+    app.take_inbox();
+    assert_eq!(app.asking.len(), MAX_WAITING + 3);
+}
+
+/// A text longer than its dialog shows can't be read whole, so nobody is asked to approve it.
+#[test]
+fn a_text_too_long_to_show_is_refused() {
+    for (item, what) in each_kind(&"x".repeat(20_001)).into_iter().zip(["", "role", "description"])
+    {
+        let mut app = board_app();
+        asks("0001", "ENG-61", &item);
+        app.take_inbox();
+        assert!(app.asking.is_empty(), "{what}");
+        let said = &reply("0001")[0];
+        assert!(!said.ok && said.text.contains(what), "{said:?}");
+    }
+}
+
+/// Whatever hides it, a text whose rows aren't drawn whole can't be approved.
+#[test]
+fn a_text_that_isnt_drawn_whole_cant_be_approved() {
+    let wide = format!("Review PRs.\na{}\nb", "\u{93e}".repeat(90));
+    for item in &each_kind(&wide)[1..] {
+        let mut app = opened(item);
+        armed(&mut app);
+        let screen = draw(&mut app, 120, 60);
+        assert!(screen.contains("can't, as some of it won't show"), "{screen}");
+        enter(&mut app);
+        assert!(open(&app), "{item}");
+        quiet(&mut app);
+        app.on_key(key(KeyCode::Esc));
+        assert!(!open(&app));
+    }
+}
+
+/// Text pasted at the dialog is typed, as far as the next Enter goes.
+#[test]
+fn a_paste_at_the_dialog_makes_the_next_enter_its_end() {
+    let mut app = opened(&decision("ENG-61", "Use JSON"));
+    armed(&mut app);
+    app.on_paste("fix it");
+    quiet(&mut app);
+    enter(&mut app);
+    assert!(open(&app));
+}
+
+/// The loop wakes for the end of the wait, not only for the next status poll.
+#[test]
+fn the_loop_wakes_as_the_wait_ends() {
+    let mut app = opened(&decision("ENG-61", "Use JSON"));
+    app.last_status_poll = Instant::now();
+    assert!(app.tick_in() > Duration::from_millis(100));
+    quiet(&mut app);
+    assert_eq!(app.tick_in(), Duration::ZERO);
+}
+
+/// The wheel scrolls, and Enter goes to the first row not seen instead of approving: pressed again
+/// and again, it reads the text through before it answers.
+#[test]
+fn the_wheel_scrolls_and_enter_shows_what_was_skipped() {
+    let text = (0..90).map(|n| format!("Rule {n}.\n")).collect::<String>();
+    let mut app = opened(&decision("ENG-61", &text));
+    draw(&mut app, 80, 24);
+    mouse(&mut app, MouseEventKind::ScrollDown, 40, 12);
+    let Mode::ConfirmAgent(ask) = &app.mode else { unreachable!() };
+    assert_eq!(ask.view.top, 3);
+    app.on_key(key(KeyCode::End));
+    assert!(draw(&mut app, 80, 24).contains("Rule 89."));
+    let mut seen = String::new();
+    let mut presses = 0;
+    while open(&app) {
+        quiet(&mut app);
+        enter(&mut app);
+        if open(&app) {
+            enter(&mut app);
+            assert!(open(&app), "the Enter that scrolls, pressed twice");
+            seen += &draw(&mut app, 80, 24);
+        }
+        presses += 1;
+        assert!(presses < 40, "never read through");
+    }
+    assert!(presses > 5, "{presses}");
+    assert!((10..90).all(|n| seen.contains(&format!("Rule {n}."))));
+}
+
+/// A renamed agent's requests, the limit on it and a decline of all of them follow it.
+#[test]
+fn a_renamed_agent_keeps_what_it_asked_for() {
+    let mut app = board_app();
+    let i = app.tickets.iter().position(|tv| tv.t.agent.as_deref() == Some("lead")).unwrap();
+    asks("0001", "✦ lead", &serde_json::json!({ "kind": "agent", "name": "tester" }));
+    asks("0002", "✦ lead", &serde_json::json!({ "kind": "agent", "name": "helper" }));
+    app.take_inbox();
+    app.rename_agent(i, "boss").unwrap();
+    assert!(app.asking.iter().all(|a| a.req.from.as_deref() == Some("✦ boss")));
+    app.ask_next();
+    armed(&mut app);
+    app.on_key(ctrl('x'));
+    let i = app.tickets.iter().position(|tv| tv.t.agent.as_deref() == Some("boss")).unwrap();
+    app.rename_agent(i, "chief").unwrap();
+    asks("0003", "✦ chief", &serde_json::json!({ "kind": "agent", "name": "third" }));
+    app.take_inbox();
+    assert!(app.asking.is_empty() && !reply("0003")[0].ok);
 }

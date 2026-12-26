@@ -5,6 +5,7 @@
 
 use super::hold::KeyHold;
 use super::{ASK_ARMS, AgentAsk, App, Asking, Mode, Scroll};
+use crate::store::Ticket;
 use crate::{add, untrusted, util};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::path::PathBuf;
@@ -14,20 +15,26 @@ use std::time::{Duration, Instant};
 /// How long after the last key of a line typed into a session a dialog that opens still takes
 /// that line for unfinished.
 const LINE: Duration = Duration::from_secs(30);
+/// How many letters make a line: fewer answer a CLI's own menu or prompt, which takes no Enter.
+const LETTERS: usize = 3;
 /// The most requests of one session that wait for the user at a time.
-pub(super) const MAX_WAITING: usize = 5;
+pub(super) const MAX_WAITING: usize = 10;
 /// How long a session's requests are refused once the user has declined all of them.
 const NO_MORE: Duration = Duration::from_secs(5 * 60);
 /// With ctrl, declines all that a session asks for: no letter alone, which text would hold.
 pub(super) const DECLINE_ALL: KeyCode = KeyCode::Char('x');
 
 /// Keeps keys typed for a session, or for the form before it, from answering a dialog that just
-/// opened. It takes no answer until the keyboard has been quiet for `ASK_ARMS`. That alone lets
-/// through the Enter that ends a sentence after a pause, so text typed at the dialog, or into a
-/// session just before it opened, makes the next Enter the end of that text and not an answer.
+/// opened. It takes no answer until the keyboard has been quiet for `ASK_ARMS`: every key starts
+/// that wait again, whatever it's for, except one that scrolls a dialog the keyboard has been
+/// quiet at before. That alone lets through the Enter that ends a sentence after a pause, so text
+/// typed at the dialog, or into a session just before it opened, makes the next Enter the end of
+/// that text and not an answer.
 #[derive(Clone, Copy, Debug)]
 pub struct Guard {
     hold: KeyHold,
+    /// The keyboard has been quiet once since it opened: what scrolls it now is meant for it.
+    met: bool,
     /// Text was typed, and no Enter since.
     typed: bool,
     /// A key was dropped, so the dialog says what it waits for.
@@ -46,50 +53,65 @@ pub enum Waits {
 impl Guard {
     /// For a dialog that opens now; `typing`: a line typed elsewhere is unfinished.
     pub fn new(typing: bool) -> Guard {
-        Guard { hold: KeyHold::from_now(ASK_ARMS), typed: typing, dropped: false }
+        Guard { hold: KeyHold::from_now(ASK_ARMS), met: false, typed: typing, dropped: false }
     }
 
-    /// Whether `key` may answer the dialog. One that scrolls `view` never does, and nor does text,
-    /// but for the letter `yes` where the dialog takes one.
+    /// Whether `key` may answer the dialog: one that then doesn't is `missed`. One that scrolls
+    /// `view` never does, and nor does text, but for the letter `yes` where the dialog takes one.
     pub fn lets(&mut self, key: &KeyEvent, view: &mut Scroll, yes: Option<char>) -> bool {
-        self.hold.settle();
+        self.settle();
+        // Shift alone, as some terminals report it.
+        if matches!(key.code, KeyCode::Modifier(_)) {
+            return false;
+        }
         let text = match key.code {
             KeyCode::Char(_) => !key.modifiers.contains(KeyModifiers::CONTROL),
             // With a modifier it starts another line of the same text.
             KeyCode::Enter => !key.modifiers.is_empty(),
             _ => false,
         };
-        if self.hold.held() {
-            // Scrolling answers nothing, so reading can start at once; letters are text until the
-            // keyboard has been quiet.
-            if !text && view.key(key.code) {
-                return false;
+        let was = view.top;
+        // Reading can start at once. Letters are text, though `view` takes some.
+        if !text && view.key(key.code) {
+            if !self.met || view.top == was {
+                self.missed();
             }
-            self.hold.hold_key();
-            self.dropped = true;
-            self.typed = text || self.typed && key.code != KeyCode::Enter;
             return false;
         }
-        if view.key(key.code) {
+        if text
+            && !self.typed
+            && !self.hold.held()
+            && yes.is_some_and(|c| key.code == KeyCode::Char(c))
+        {
+            return true;
+        }
+        let ends = key.code == KeyCode::Enter && self.typed && !text;
+        // Or a key held down since before the dialog opened.
+        if text || ends || self.hold.held() || key.kind == KeyEventKind::Repeat {
+            self.typed = text || self.typed && !ends;
+            self.missed();
             return false;
         }
-        if text {
-            let answers = !self.typed && yes.is_some_and(|c| key.code == KeyCode::Char(c));
-            self.typed |= !answers;
-            return answers;
-        }
-        if key.code == KeyCode::Enter && self.typed {
-            *self = Guard { dropped: true, ..Guard::new(false) };
-            return false;
-        }
-        // A key held down since before the dialog opened.
-        key.kind != KeyEventKind::Repeat
+        true
+    }
+
+    /// A key came that did nothing here: the wait starts again.
+    pub fn missed(&mut self) {
+        self.hold = KeyHold::from_now(ASK_ARMS);
+        self.dropped = true;
+    }
+
+    /// Whether the wait ends now.
+    fn settle(&mut self) -> bool {
+        let over = self.hold.settle();
+        self.met |= over;
+        over
     }
 
     /// Text was pasted at the dialog: typed, as far as the next Enter goes.
     pub fn pasted(&mut self) {
-        self.hold.hold_key();
-        (self.typed, self.dropped) = (true, true);
+        self.missed();
+        self.typed = true;
     }
 
     pub fn waits(&self) -> Option<Waits> {
@@ -123,9 +145,20 @@ pub struct Seen {
     width: u16,
     /// The last frame had no room to show a row between its edge rows.
     short: bool,
+    /// A row, at this width, held something a terminal didn't draw.
+    hidden: bool,
 }
 
 impl Seen {
+    /// The last frame didn't draw all of a row's text (`dialogs::drawn_whole`).
+    pub fn hid(&mut self) {
+        self.hidden = true;
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.hidden
+    }
+
     /// A frame `width` wide drew rows `drawn` of `total`, in a view `height` rows tall.
     pub fn drew(&mut self, width: u16, drawn: std::ops::Range<usize>, total: usize, height: usize) {
         // Wrapped otherwise, its rows are others.
@@ -141,33 +174,25 @@ impl Seen {
     /// Whether every row has been drawn, and the screen still has room for some; false before the
     /// first frame.
     pub fn all(&self) -> bool {
-        self.total > 0 && self.rows >= self.total && !self.short
+        self.total > 0 && self.rows >= self.total && !self.short && !self.hidden
     }
 
     pub fn short(&self) -> bool {
         self.short
     }
 
-    /// The first row not drawn yet.
-    #[cfg(target_os = "linux")]
-    pub fn next(&self) -> usize {
-        self.rows
+    /// Scrolls `view` to the first row not drawn yet, under the edge row; false when the screen is
+    /// too short to show any.
+    pub fn show_next(&self, view: &mut Scroll) -> bool {
+        view.top = self.rows.saturating_sub(1).min(view.max);
+        !self.short
     }
 }
 
-/// Who asks: the name the request gives, and its project. A project to add names its own folder
-/// there, and says the session's project in the name. None from the user's own shell.
+/// Who asks: the name the request gives, and its project. None there for one asking for a project
+/// that isn't a session in taskman, as its request names only the new folder.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Asker(String, Option<PathBuf>);
-
-fn asker(req: &add::Request) -> Option<Asker> {
-    let repo = req.project().is_none().then(|| req.repo.clone());
-    Some(Asker(req.from.clone()?, repo))
-}
-
-fn by_same(a: &add::Request, b: &add::Request) -> bool {
-    asker(a).is_some_and(|a| Some(a) == asker(b))
-}
 
 /// Whether they ask for the same, whenever each came.
 fn same(a: &add::Request, b: &add::Request) -> bool {
@@ -179,20 +204,50 @@ fn declined_all() -> String {
     let mins = NO_MORE.as_secs() / 60;
     format!(
         "the user declined everything this session asked for, and taskman takes no more requests \
-         from it for {mins} minutes: tell them in your reply instead"
+         from it for {mins} minutes, or until they write to you: tell them in your reply instead"
     )
 }
 
-/// The line after a key or a paste went to a session: when text was last typed, while no Enter has
-/// ended it. An Enter with a modifier starts another line of the same text.
-pub(super) fn line_after(line: Option<Instant>, key: &KeyEvent) -> Option<Instant> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    match key.code {
-        KeyCode::Enter if key.modifiers.is_empty() => None,
-        // Both empty the prompt.
-        KeyCode::Char('c' | 'u') if ctrl => None,
-        KeyCode::Char(_) if !ctrl => Some(Instant::now()),
-        _ => line,
+/// The line being typed into a session, as far as its keys tell.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Line {
+    /// When text was last typed.
+    at: Instant,
+    letters: usize,
+}
+
+impl Line {
+    /// The line after `key` went to a session: none once it's sent or emptied. An Enter with a
+    /// modifier starts another line of the same text.
+    pub(super) fn after(line: Option<Line>, key: &KeyEvent) -> Option<Line> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Enter if key.modifiers.is_empty() => None,
+            KeyCode::Esc => None,
+            // A word gone may leave some, but whoever deletes isn't about to send it.
+            KeyCode::Char('c' | 'u' | 'w') if ctrl => None,
+            KeyCode::Backspace if !key.modifiers.is_empty() => None,
+            KeyCode::Backspace => {
+                line.map(|l| Line { letters: l.letters - 1, ..l }).filter(|l| l.letters > 0)
+            }
+            KeyCode::Char(_) if !ctrl => Some(Line::of(line, 1)),
+            _ => line,
+        }
+    }
+
+    /// The line after `text` was pasted: for someone's to send, however short.
+    pub(super) fn pasted(line: Option<Line>, text: &str) -> Option<Line> {
+        if text.is_empty() { line } else { Some(Line::of(line, text.chars().count().max(LETTERS))) }
+    }
+
+    fn of(line: Option<Line>, more: usize) -> Line {
+        Line { at: Instant::now(), letters: line.map_or(0, |l| l.letters) + more }
+    }
+
+    /// For tests: a line of a few words last typed at `at`.
+    #[cfg(test)]
+    pub(super) fn typed_at(at: Instant) -> Line {
+        Line { at, letters: 20 }
     }
 }
 
@@ -200,11 +255,11 @@ impl App {
     /// Whether a line typed into a session is unfinished, so a dialog that opens now takes the
     /// Enter that ends it for that.
     pub(super) fn typing(&self) -> bool {
-        self.line.is_some_and(|t| t.elapsed() < LINE)
+        self.line.is_some_and(|l| l.letters >= LETTERS && l.at.elapsed() < LINE)
     }
 
     /// The guard of the dialog open now, if it has one.
-    pub(super) fn guard(&mut self) -> Option<&mut Guard> {
+    pub(crate) fn guard(&mut self) -> Option<&mut Guard> {
         match &mut self.mode {
             Mode::ConfirmAgent(ask) => Some(&mut ask.guard),
             #[cfg(target_os = "linux")]
@@ -225,8 +280,66 @@ impl App {
     }
 
     pub(super) fn follow_guard(&mut self) {
-        if self.guard().is_some_and(|g| g.hold.settle()) {
+        if self.guard().is_some_and(|g| g.settle()) {
             self.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The session that made `req`, None from the user's own shell. A request for a project names
+    /// its folder in place of the session's project, whose name comes after the session's
+    /// (`project::asker`), so it's found by the two.
+    pub(super) fn asker(&self, req: &add::Request) -> Option<Asker> {
+        let from = req.from.clone()?;
+        if req.project().is_none() {
+            return Some(Asker(from, Some(req.repo.clone())));
+        }
+        let session = self.tickets.iter().map(|tv| &tv.t).find_map(|t| {
+            let p = self.projects.iter().find(|p| p.repo == t.repo)?;
+            let name = add::from(&t.key, Some(t));
+            (from == format!("{name} ({})", untrusted::line(&p.name)))
+                .then(|| Asker(name, Some(t.repo.clone())))
+        });
+        Some(session.unwrap_or(Asker(from, None)))
+    }
+
+    fn by_same(&self, a: &add::Request, b: &add::Request) -> bool {
+        self.asker(a).is_some_and(|a| Some(a) == self.asker(b))
+    }
+
+    /// Agent `old` is `new` from now: what it asked for goes by its new name, as do the limit on
+    /// it and an answer to all of it.
+    pub(super) fn rename_asker(&mut self, old: &Ticket, new: &Ticket) {
+        let (was, is) = (add::from(&old.key, Some(old)), add::from(&new.key, Some(new)));
+        let project = self.projects.iter().find(|p| p.repo == old.repo);
+        let of_project = project.map(|p| format!(" ({})", untrusted::line(&p.name)));
+        let open = match &mut self.mode {
+            Mode::ConfirmAgent(ask) => Some(&mut ask.req),
+            _ => None,
+        };
+        let asking = self.asking.iter_mut().map(|a| &mut a.req).chain(open);
+        for req in asking.chain(self.looks.requests()) {
+            // As `asker` reads them.
+            let after = if req.project().is_some() { of_project.as_deref() } else { Some("") };
+            if (req.project().is_some() || req.repo == old.repo)
+                && after.is_some_and(|after| req.from == Some(format!("{was}{after}")))
+            {
+                req.from = Some(format!("{is}{}", after.unwrap_or_default()));
+            }
+        }
+        let was = Asker(was, Some(old.repo.clone()));
+        for who in self.refusing.iter_mut().map(|(who, _)| who).chain(&mut self.declined) {
+            if *who == was {
+                who.0.clone_from(&is);
+            }
+        }
+    }
+
+    /// The user wrote to session `i`: what it asks for is put to them again.
+    pub(super) fn wrote_to(&mut self, i: usize) {
+        if !self.refusing.is_empty() {
+            let t = &self.tickets[i].t;
+            let to = Asker(add::from(&t.key, Some(t)), Some(t.repo.clone()));
+            self.refusing.retain(|(who, _)| *who != to);
         }
     }
 
@@ -234,7 +347,7 @@ impl App {
     /// again takes the place of the one that waits, so the user is asked once: the command that
     /// asked last is the one still waiting for the answer.
     pub(super) fn ask_user(&mut self, asking: Asking) {
-        if let Err(why) = self.takes_ask(&asking.req) {
+        if let Err(why) = self.takes_ask(&asking.req, asking.closed) {
             self.ask_refused(&asking.id, &asking.req, why);
             return;
         }
@@ -260,10 +373,12 @@ impl App {
         self.asking.push_back(asking);
     }
 
-    /// Whether another request of the session that made `req` may wait for the user.
-    fn takes_ask(&mut self, req: &add::Request) -> Result<(), String> {
+    /// Whether another request of the session that made `req` may wait for the user. One queued
+    /// while taskman was `closed` may, however many wait: its command was told they'd be asked.
+    fn takes_ask(&mut self, req: &add::Request, closed: bool) -> Result<(), String> {
+        add::check_shown(req)?;
         self.refusing.retain(|(_, since)| since.elapsed() < NO_MORE);
-        if asker(req).is_some_and(|a| self.refusing.iter().any(|(r, _)| *r == a)) {
+        if self.asker(req).is_some_and(|a| self.refusing.iter().any(|(r, _)| *r == a)) {
             return Err(declined_all());
         }
         let open = match &self.mode {
@@ -271,10 +386,15 @@ impl App {
             _ => None,
         };
         let again = self.asking.iter().map(|a| &a.req).chain(open).any(|r| same(r, req));
-        if !again && self.waiting_with(req) >= MAX_WAITING {
+        if !again && !closed && self.waiting_with(req) >= MAX_WAITING {
+            // The commands that add an agent don't hear what became of it.
+            let heard = match req.agent() {
+                Some(_) => " (`taskman status` lists the agents they've approved)",
+                None => "",
+            };
             return Err(format!(
                 "{MAX_WAITING} requests from this session already wait for the user, the most \
-                 there can be: ask again once they've answered"
+                 there can be: ask again once they've answered{heard}"
             ));
         }
         Ok(())
@@ -301,31 +421,35 @@ impl App {
             Mode::ConfirmAgent(ask) => Some(&ask.req),
             _ => None,
         };
-        self.asking.iter().map(|a| &a.req).chain(open).filter(|r| by_same(r, req)).count()
+        self.asking.iter().map(|a| &a.req).chain(open).filter(|r| self.by_same(r, req)).count()
     }
 
     /// How many requests the dialog offers to decline at once: those that wait from its session.
     /// None when it's the only one, unless the user has just declined one from there: a session
-    /// that asks again and again has one waiting at a time.
+    /// that asks again and again has one waiting at a time. Nor while a line is unfinished: in one,
+    /// ctrl+x is a shell's or an editor's.
     pub fn declines_all(&self) -> Option<usize> {
         let Mode::ConfirmAgent(ask) = &self.mode else { return None };
+        if ask.guard.typed {
+            return None;
+        }
         let n = self.waiting_with(&ask.req);
-        let again = self.declined.is_some() && self.declined == asker(&ask.req);
+        let again = self.declined.is_some() && self.declined == self.asker(&ask.req);
         (n > 1 || n == 1 && again).then_some(n)
     }
 
     /// Notes whose request the user declined.
     pub(super) fn note_declined(&mut self, req: &add::Request) {
-        self.declined = asker(req);
+        self.declined = self.asker(req);
     }
 
     /// Declines what the dialog asks for with all else its session asked for, and what it asks for
     /// in the next minutes.
     pub(super) fn decline_all(&mut self, ask: AgentAsk) {
-        let Some(who) = asker(&ask.req) else { return self.answer_ask(ask, false) };
+        let Some(who) = self.asker(&ask.req) else { return self.answer_ask(ask, false) };
         let waiting = std::mem::take(&mut self.asking);
         let (theirs, others): (Vec<_>, Vec<_>) =
-            waiting.into_iter().partition(|a| by_same(&a.req, &ask.req));
+            waiting.into_iter().partition(|a| self.by_same(&a.req, &ask.req));
         self.asking = others.into();
         let n = theirs.len() + 1;
         for (id, req) in theirs.into_iter().map(|a| (a.id, a.req)).chain([(ask.id, ask.req)]) {
@@ -336,7 +460,7 @@ impl App {
         }
         let what = if n == 1 { "the request".into() } else { format!("all {n} requests") };
         self.toast(format!(
-            "Declined {what} from {}, and any more for {} minutes",
+            "Declined {what} from {}, and any more for {} minutes or until you write to it",
             untrusted::line(&who.0),
             NO_MORE.as_secs() / 60
         ));

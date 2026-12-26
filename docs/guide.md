@@ -812,13 +812,15 @@ Agents' startup instructions mention it, and Claude sessions run it without aski
 
 A dialog for what a session asks for (an agent, a new ticket, a project, a decision for the message board) opens by itself, perhaps while you type. So Enter approves only what you've seen and meant:
 
-- **After a pause.** It takes no answer until you've pressed no key for 1.5 seconds. Each key you press meanwhile starts the wait again, but for the arrows and paging keys that scroll it.
-- **Not with the Enter that ends a sentence.** If you typed text at the dialog, or into a session in the 30 seconds before it opened, the first Enter counts as the end of that text, however long you paused. Pause, and press Enter again to approve. The dialog says so: `press it twice, as you were typing`.
-- **Once all of it has been on screen.** Scroll a long one with ↑/↓ or PageUp/PageDown; a jump to the end skips what's between. If you make the terminal narrower or wider, it starts over, and in one too small to show the text it asks you to make it larger.
+- **After a pause.** It takes no answer until you've pressed no key for 1.5 seconds, and any key starts that wait again. Scrolling doesn't, once the first 1.5 seconds have passed.
+- **Not with the Enter that ends a sentence.** If you typed text at the dialog, or left a line unfinished in a session in the 30 seconds before it opened, the first Enter counts as the end of that text, however long you paused. Pause, and press Enter again to approve. The dialog says so: `press it, pause, press it again`. A letter or two that answered a CLI's own prompt doesn't count, nor does a line you deleted.
+- **Once all of it has been on screen.** Scroll a long one with ↑/↓, PageUp/PageDown or the mouse wheel; a jump to the end skips what's between. Until you've seen it all, Enter goes to the first part you haven't, and approves nothing. If you make the terminal narrower or wider, it starts over, and in one too small to show the text it asks you to make it larger.
 
 Esc declines after the same pause, with no need to read it all.
 
-One session can have 5 requests waiting for you at a time; more are refused, and it's told to ask again once you've answered. The same request made again is shown once. When several from one session wait, or you've just declined one from it, `ctrl+x` declines them all, and whatever else it asks for in the next 5 minutes.
+A text the dialog can't show whole can't be approved: a role, a title or a description over 20,000 characters is refused before you're asked, and if something in one wouldn't show on your terminal, the dialog says so and only Esc answers it.
+
+One session can have 10 requests waiting for you at a time, of every kind together; more are refused, and it's told to ask again once you've answered. What was queued while taskman was closed is all asked about. The same request made again is shown once. When several from one session wait, or you've just declined one from it, the dialog offers `ctrl+x`: it declines them all, and whatever else that session asks for in the next 5 minutes, or until you send it a line.
 
 ## Adding a project from a shell or a session: `taskman project add`
 

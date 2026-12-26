@@ -68,9 +68,10 @@ const ALIVE: Duration = Duration::from_secs(3);
 /// rather than renaming a new one over it, so a read can catch it between the two.
 const ALIVE_RETRY: Duration = Duration::from_millis(50);
 const ALIVE_RETRIES: u32 = 10;
-/// The most of a role the dialog that asks about it shows, which scrolls: far more than a role
-/// needs, but drawing stays quick whatever a request holds.
-pub(crate) const ROLE_SHOWN: usize = 20_000;
+/// The most of a role, or of a new ticket's title or description, that the dialog asking about it
+/// takes: it scrolls, and that's far more than one needs, but drawing stays quick whatever a
+/// request holds. A longer one is refused, as the user approves only what they can read.
+pub(crate) const SHOWN: usize = 20_000;
 /// Replies the command stopped waiting for are removed after this.
 const STALE_REPLY: Duration = Duration::from_secs(60);
 /// A request is a few lines; a file this big isn't one, and isn't read.
@@ -299,6 +300,29 @@ impl Request {
             })
             .collect()
     }
+}
+
+/// Refuses `text`, the request's `what`, when it's longer than its dialog shows; `instead` says
+/// what to do about it.
+pub(crate) fn shown_whole(what: &str, text: &str, instead: &str) -> Result<(), String> {
+    match text.chars().count() {
+        n if n > SHOWN => Err(format!(
+            "the {what} is {n} characters, more than the {SHOWN} taskman shows whole{instead}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a request whose dialog couldn't show all of what the user would approve.
+pub(crate) fn check_shown(req: &Request) -> Result<(), String> {
+    if let Some((_, Some(role))) = req.agent() {
+        crate::app::check_role(role)?;
+    }
+    for (title, description) in req.new_tickets() {
+        shown_whole("title", title, "; shorten it")?;
+        shown_whole("description", description, "; shorten it")?;
+    }
+    Ok(())
 }
 
 /// The reply to a request to create tickets the user declined.
@@ -887,6 +911,9 @@ fn add(args: &[String]) -> Result<bool, String> {
         reply_by: 0,
         close: None,
     };
+    for wanted in [&items, &asks] {
+        check_shown(&req(wanted.clone())).map_err(|e| not_added(e, &created))?;
+    }
     if !items.is_empty() {
         let lines = submit(req(items), WAIT, codex).map_err(|e| not_added(e, &created))?;
         for line in lines {

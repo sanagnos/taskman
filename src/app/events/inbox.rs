@@ -57,6 +57,7 @@ fn an_agent_waits_for_the_users_approval() {
     armed(&mut app);
     app.on_key(key(KeyCode::Tab));
     assert!(matches!(app.mode, Mode::ConfirmAgent(_)), "only Enter and Esc answer it");
+    app.guard().unwrap().quiet();
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::Normal));
     let tv = &app.tickets[index(&app, "acme-tester")];

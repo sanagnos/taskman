@@ -314,7 +314,7 @@ fn a_sessions_decision_waits_for_the_user() {
     let typed = propose("Use tabs");
     asked(&tui, "Use tabs");
     tui.send(b"fix the login test");
-    tui.wait_text("press it twice, as you were typing");
+    tui.wait_text("press it, pause, press it again");
     tui.send(b"\r");
     tui.wait_text("Enter post, after a pause");
     tui.wait_text("Enter post   Esc decline");

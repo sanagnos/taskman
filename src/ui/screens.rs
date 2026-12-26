@@ -1211,6 +1211,7 @@ fn agent_approval_with_a_long_role_scrolled_to_the_end() {
     let mut app = acme_app();
     ask_for_agent(&mut app, &long_role());
     draw(&mut app, 80, 24);
+    app.guard().unwrap().quiet();
     app.on_key(key(KeyCode::End));
     assert_snapshot!(draw(&mut app, 80, 24));
 }

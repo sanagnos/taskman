@@ -122,6 +122,12 @@ impl Looks {
         running.into_iter().chain(&self.waiting).any(|a| a.shown.is_some())
     }
 
+    /// The requests whose folders are looked at.
+    pub(super) fn requests(&mut self) -> impl Iterator<Item = &mut add::Request> {
+        let running = self.running.as_mut().map(|l| &mut l.asked);
+        running.into_iter().chain(&mut self.waiting).map(|a| &mut a.req)
+    }
+
     /// The requests not looked at yet, for a quit, which drops them.
     pub(super) fn drain(&mut self) -> Vec<(String, add::Request)> {
         let running = self.running.take().map(|l| l.asked);
@@ -146,15 +152,7 @@ pub fn check_project_name(name: &str) -> Result<(), String> {
 /// Refuses a role too long for the dialog to show whole: it goes into a system prompt, so the
 /// user must be able to read all they approve.
 pub fn check_role(role: &str) -> Result<(), String> {
-    let long = role.chars().count();
-    if long > add::ROLE_SHOWN {
-        return Err(format!(
-            "the role is {long} characters, more than the {} taskman shows whole; put the rest in \
-             a file the agent can read",
-            add::ROLE_SHOWN
-        ));
-    }
-    Ok(())
+    add::shown_whole("role", role, "; put the rest in a file the agent can read")
 }
 
 /// The project a request for the folder looked at adds beside `projects`. Err says why it can't

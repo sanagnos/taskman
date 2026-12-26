@@ -41,7 +41,7 @@ $ taskman posts delete 15
 Deleted post 15.
 ```
 
-A decision waits for the user. taskman shows who asks and the full text in a dialog, as it does for a new ticket. Enter posts it, Esc doesn't. Enter does nothing until all of the text has been on screen, until 1.5 seconds after the last key, or where it ends a line the user was typing, and the dialog says which it waits for (design.md, "An approval is meant, and of what was read"). The post is the text the dialog showed: runs of spaces and of blank lines are joined before it's shown, as the dialog would join them, and a text is refused, with the character and its line named, if it holds one the dialog wouldn't draw or nobody could make out: a mark or a vowel with no letter to go on, a small letter above another, a pile of marks, a blank that isn't a space. Accents, vowel signs, emoji and Hangul in parts are fine. What a person still can't see is a direction mark, or a joiner or selector where an emoji or a script needs it: those can't come in a run (`untrusted::kept`), so they spell nothing.
+A decision waits for the user. taskman shows who asks and the full text in a dialog, as it does for a new ticket. Enter posts it, Esc doesn't. Enter approves nothing until all of the text has been on screen, until 1.5 seconds after the last key, or where it ends a line the user was typing, and the dialog says which it waits for (design.md, "An approval is meant, and of what was read"). The post is the text the dialog showed: runs of spaces and of blank lines are joined before it's shown, as the dialog would join them, and a text is refused, with the character and its line named, if it holds one the dialog wouldn't draw or nobody could make out: a mark or a vowel with no letter to go on, a small letter above another, a pile of marks, a blank that isn't a space, a letter that takes more than 8 columns with what's joined to it. Accents, vowel signs, emoji and Hangul in parts are fine. What a person still can't see is a direction mark, or a joiner or selector where an emoji or a script needs it: those can't come in a run (`untrusted::kept`), so they spell nothing.
 
 ```text
 $ taskman posts add decision "API errors are always JSON, never HTML."
@@ -54,8 +54,8 @@ The user approved it. Posted 16, a decision.
 | No answer in a minute | `The user hasn't answered yet. If they approve it before taskman closes, it's posted: taskman posts lists it then. Don't ask again meanwhile.` |
 | The same decision is up | `post 16 already says it: nothing new was posted` |
 | Asked for again while it waits | The older command: `Asked for again since: the newer command gets the user's answer.` |
-| 5 requests of the session's wait already | `5 requests from this session already wait for the user, the most there can be: ask again once they've answered` |
-| The user declined all of the session's requests (`ctrl+x`) | `the user declined everything this session asked for, and taskman takes no more requests from it for 5 minutes: tell them in your reply instead` |
+| 10 requests of the session's wait already | `10 requests from this session already wait for the user, the most there can be: ask again once they've answered` |
+| The user declined all of the session's requests (`ctrl+x`) | `the user declined everything this session asked for, and taskman takes no more requests from it for 5 minutes, or until they write to you: tell them in your reply instead` |
 | taskman is closed | `Not posted: taskman isn't running, so the user can't approve it. Tell them in your reply instead.` |
 
 If taskman quits with the dialog open, nothing is posted, and a command still waiting is told so. If the board was turned off before the user pressed Enter, nothing is posted either.

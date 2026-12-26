@@ -458,6 +458,8 @@ impl Locked<'_> {
         let all: Vec<&Post> = self.posts.live.iter().filter(|p| !p.decision()).collect();
         let own = all.iter().filter(|p| p.by.as_deref() == by).count();
         let room = match (own, deletes) {
+            // The user's own shell deletes any.
+            _ if by.is_none() => "delete those you no longer need (taskman posts delete N)",
             (0, _) => "ask the user to delete some",
             (_, true) => {
                 "delete those of yours you no longer need (taskman posts delete N), or ask the \
@@ -1338,8 +1340,10 @@ mod tests {
         let e = b.add(Kind::Finding, Some("ENG-58"), "Mine", NOW).unwrap_err();
         assert!(e.starts_with("the board is full, with 100 claims, findings and questions"), "{e}");
         // A tool can't delete one.
-        let e = b.lock(NOW).unwrap().add(Kind::Finding, None, "Mine", false).unwrap_err();
-        assert!(e.ends_with(": ask the user to delete some"), "{e}");
+        let e = b.lock(NOW).unwrap().add(Kind::Finding, Some("ENG-58"), "Mine", false);
+        assert!(e.unwrap_err().ends_with(": ask the user to delete some"));
+        let e = b.add(Kind::Finding, None, "Mine", NOW).unwrap_err();
+        assert!(e.ends_with(": delete those you no longer need (taskman posts delete N)"), "{e}");
         let first = b.approve("ENG-58", "Use JSON", NOW).unwrap();
         for n in 1..MAX_DECISIONS {
             add(&b, Kind::Decision, "", &format!("No. {n}"), NOW);
@@ -1371,7 +1375,11 @@ mod tests {
         let tool = b.lock(NOW).unwrap().add(Kind::Claim, Some("ENG-61"), "Again", false);
         assert!(tool.unwrap_err().contains(": wait until some of yours expire, or ask"));
         add(&b, Kind::Claim, "acme-lead", "Mine", NOW);
-        add(&b, Kind::Claim, "", "Mine", NOW);
+        for _ in 0..MAX_POSTS_EACH {
+            add(&b, Kind::Claim, "", "Mine", NOW);
+        }
+        let shell = b.add(Kind::Claim, None, "Mine", NOW).unwrap_err();
+        assert!(shell.ends_with(": delete those you no longer need (taskman posts delete N)"));
         b.approve("ENG-61", "Use JSON", NOW).unwrap();
         b.delete(1, Some("ENG-61"), NOW).unwrap();
         add(&b, Kind::Claim, "ENG-61", "Again", NOW);
