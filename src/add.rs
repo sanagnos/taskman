@@ -11,6 +11,7 @@ use crate::tracker::{Client, FetchError, Text};
 use crate::{local, posts, untrusted, util};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 const USAGE: &str = "Usage: taskman add KEY... [options]
@@ -1097,11 +1098,15 @@ pub(crate) fn from(session: &str, me: Option<&Ticket>) -> String {
     }
 }
 
-/// Leaves the request in the inbox; returns its id. Ids sort in the order they were made.
+/// Leaves the request in the inbox; returns its id. Ids sort in the order they were made. The count
+/// keeps apart what one process sends at once, as a Codex session's tools can (`mcp`): the clock
+/// can give two threads the same time, and one would then get the other's answer.
 fn send(req: &Request, codex: bool) -> Result<String, String> {
     let nanos =
         SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let id = format!("{nanos:020}-{}", std::process::id());
+    static SENT: AtomicU64 = AtomicU64::new(0);
+    let n = SENT.fetch_add(1, Ordering::Relaxed);
+    let id = format!("{nanos:020}-{}-{n:06}", std::process::id());
     let json = serde_json::to_vec_pretty(req).map_err(|e| e.to_string())?;
     store::write_atomic(&inbox().join(format!("{id}.json")), &json).map_err(|e| {
         let hint = if codex {

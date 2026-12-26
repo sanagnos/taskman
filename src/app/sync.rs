@@ -142,7 +142,7 @@ pub(super) enum Msg {
     Created(String, add::Request, Vec<Result<crate::tracker::Created, String>>),
     /// A decision the user approved is posted, or couldn't be: the request, and its number.
     Decided(add::Request, Result<u64, String>),
-    /// A renamed agent's posts are under its new key, or why they aren't.
+    /// A renamed agent's posts are under its new key, or why some may not be.
     PostsMoved(Result<(), String>),
     /// Whether a project's folder can show PRs, checked again, and the GitHub account of the
     /// project's it was checked for (`Project::github_account`), with the remotes' hosts it went

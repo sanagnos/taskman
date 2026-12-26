@@ -1,10 +1,10 @@
 //! `taskman posts`: a project's message board, read and written by a shell and by sessions, with
 //! taskman closed or running. A session's decision waits for the user's answer in taskman's dialog,
-//! and nothing else posts one for it.
+//! and nothing else posts one for it. A Codex session's tools (`taskman mcp`) go the same ways.
 
 mod common;
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -43,6 +43,42 @@ fn result(out: &Output) -> (bool, String) {
 
 fn posts(dir: &Path, repo: &Path, session: Option<&str>, args: &[&str]) -> (bool, String) {
     result(&command(dir, repo, session, args).output().unwrap())
+}
+
+/// What the tool `name` of `session`'s server answers, on a thread: whether it succeeded, and what
+/// it said. The environment says it's another session's, as a repository's settings could.
+fn tool(
+    dir: &Path,
+    repo: &Path,
+    session: &str,
+    name: &str,
+    args: &serde_json::Value,
+) -> std::thread::JoinHandle<(bool, String)> {
+    let call = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": name, "arguments": args } });
+    let mut child = common::taskman(dir)
+        .args(["mcp", "--state"])
+        .arg(dir.join("state/taskman"))
+        .args(["--ticket", session, "--repo"])
+        .arg(repo)
+        .env("TASKMAN_TICKET", "acme-lead")
+        .env("TASKMAN_REPO", "/elsewhere")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::spawn(move || {
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{call}").unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let result = &answer["result"];
+        let text = result["content"][0]["text"].as_str().unwrap().to_string();
+        (!result["isError"].as_bool().unwrap(), text)
+    })
 }
 
 fn ok(text: &str) -> (bool, String) {
@@ -134,7 +170,44 @@ fn a_board_that_is_off_says_so_to_every_command() {
             );
         }
     }
+    for (name, args) in [
+        ("add_post", serde_json::json!({ "kind": "claim", "text": "Mine" })),
+        ("add_post", serde_json::json!({ "kind": "decision", "text": "Use JSON" })),
+        ("add_reply", serde_json::json!({ "post": 1, "text": "Yes" })),
+    ] {
+        let (done, said) = tool(&dir, &repo, "ENG-1", name, &args).join().unwrap();
+        assert!(!done && said.starts_with("The message board is off for acme."), "{said}");
+    }
     assert!(!dir.join("state/taskman/posts").exists());
+}
+
+#[test]
+fn a_codex_sessions_tools_post_in_its_name() {
+    let dir = common::scratch_dir("posts-tools");
+    let repo = acme(&dir, true);
+    let call = |name, args| tool(&dir, &repo, "ENG-1", name, &args).join().unwrap();
+    let args = serde_json::json!({ "kind": "claim", "text": "The login test", "by": "acme-lead" });
+    let said = call("add_post", args);
+    assert_eq!(
+        said,
+        (true, "Posted 1, a claim. It expires in 1 day; reply to it when you're done.".into())
+    );
+    let said = call("add_reply", serde_json::json!({ "post": 1, "text": "Done" }));
+    assert_eq!(said, (true, "Replied to post 1.".into()));
+    let (_, shown) = posts(&dir, &repo, Some("acme-lead"), &["show", "1"]);
+    assert_eq!(shown.matches("in the name of ENG-1").count(), 2, "{shown}");
+    let decision = serde_json::json!({ "kind": "decision", "text": "Use JSON" });
+    let (done, said) = call("add_post", decision);
+    assert!(!done && said.starts_with("Not posted: taskman isn't running"), "{said}");
+    // What a command would do about a project that's gone, a tool can't.
+    let gone = dir.join("gone");
+    for (name, args) in [
+        ("add_post", serde_json::json!({ "kind": "claim", "text": "Mine" })),
+        ("send_message", serde_json::json!({ "to": "lead", "text": "Hello" })),
+    ] {
+        let (done, said) = tool(&dir, &gone, "ENG-1", name, &args).join().unwrap();
+        assert!(!done && !said.contains("env -u"), "{name}: {said}");
+    }
 }
 
 /// A text that takes its time on standard input is posted only if the board is still on by then.
@@ -211,7 +284,7 @@ fn a_sessions_decision_waits_for_the_user() {
         tui.wait_text(text);
         let shown = Instant::now();
         tui.wait_until("the dialog to take keys", || shown.elapsed() > Duration::from_millis(1700));
-        assert_eq!(posts(&dir, &repo, None, &["show", "1"]).0, text == "Use tabs", "{text}");
+        assert!(!posts(&dir, &repo, None, &[]).1.contains(text), "{text} is posted already");
     };
 
     tui.step("declining one");
@@ -235,6 +308,23 @@ fn a_sessions_decision_waits_for_the_user() {
     tui.wait_text("Posted 1, a decision from");
     let (_, list) = posts(&dir, &repo, Some("ENG-1"), &[]);
     assert!(list.contains("1  decision  approved by the user  just now  Use JSON"), "{list}");
+
+    tui.step("a Codex session's tool, declined, then approved");
+    let decision = |text| {
+        let args = serde_json::json!({ "kind": "decision", "text": text });
+        tool(&dir, &repo, "ENG-1", "add_post", &args)
+    };
+    let declined = decision("Use spaces");
+    tui.wait_text("ENG-1 asks to post a decision");
+    asked(&tui, "Use spaces");
+    tui.send(b"\x1b");
+    let said = "The user declined this decision. It wasn't posted.";
+    assert_eq!(declined.join().unwrap(), (false, said.into()));
+    let approved = decision("Use UTC");
+    asked(&tui, "Use UTC");
+    tui.send(b"\r");
+    let said = "The user approved it. Posted 2, a decision.";
+    assert_eq!(approved.join().unwrap(), (true, said.into()));
 
     tui.step("quitting with one open");
     let open = propose("Use tabs");
