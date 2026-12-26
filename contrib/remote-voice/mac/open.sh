@@ -7,8 +7,10 @@ watcher=
 box_open=
 close() {
     # Ignored, not reset: a second ctrl+c would end this before the microphone is closed.
-    trap '' INT TERM HUP
+    trap '' INT TERM HUP PIPE
     trap - EXIT
+    # The window may be gone, and a message that can't be written mustn't end this.
+    set +e
     # A signal can arrive during a command whose output is thrown away; bash 3.2 then runs this so too.
     exec 1>&3 2>&4
     local gone=1 p
@@ -181,8 +183,9 @@ END
         'sh -c "umask 077; cd \$HOME/.voice-test && rm -f pulse.sock && cat > cookie && echo voice-test-home=\$HOME"' \
         < "$D/cookie" > "$D/answer" || die "couldn't reach the box."
     home=$(box_home "$D/answer") || die "the box's home folder isn't a plain path, so nothing was opened."
-    # The tunnel lasts as long as something can write to this pipe, which only this script does: if
-    # it's killed, watcher and all, the box's cat ends, and the tunnel with it.
+    # The box's cat ends when nothing can write to this pipe any more, which only this script does: if
+    # it's killed, watcher and all, the tunnel ends too, but only once no program on the box is
+    # connected through it, as ssh waits for those.
     rm -f "$D/run/hold"
     mkfifo "$D/run/hold"
     ssh -T "${SSH_OPTS[@]}" -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \

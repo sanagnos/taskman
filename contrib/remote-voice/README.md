@@ -23,7 +23,7 @@ One box can be open at a time. To check the sound without Claude, run `./voice.s
 
 ## Who can listen
 
-While it's open, **any program running as your user on the box can use your microphone**, coding agents included, and so can the box's administrators. Open it only for a box you trust, and close it when you're done. If `voice.sh` is killed, the box loses the microphone too, but PulseAudio may be left running on the Mac: the next `./voice.sh` stops it.
+While it's open, **any program running as your user on the box can use your microphone**, coding agents included, and so can the box's administrators. Open it only for a box you trust, and close it when you're done. If `voice.sh` alone is killed, a second process of its own closes everything. After something that kills both, such as `pkill -9 -f voice.sh`, a program on the box that's recording can keep the microphone, with no time limit: run `./voice.sh mybox` or `./voice.sh undo` to be sure it's closed.
 
 ## What you need
 
@@ -45,7 +45,7 @@ The fix is for that exact version of the plugin. On any other box the setup leav
 ./voice.sh undo mybox    # that box only
 ```
 
-It removes the packages it added, after listing them. It leaves any that you've asked apt or Homebrew for yourself since. On the box, it stops if that would take others along: read apt's list before you say yes. On the Mac, it also leaves any that another package now needs, and it can't take back Homebrew's upgrades of packages you already had. `./voice.sh undo --keep-packages` leaves the packages on both, and `./voice.sh undo --forget mybox` is for a box that's gone.
+It removes the packages it added, after listing them. It leaves any that you've asked apt or Homebrew for yourself since, except the ones it asks for itself, where it can't tell: `pulseaudio-utils`, `alsa-utils`, `sox`, `libsox-fmt-pulse` and `libasound2-plugins` on the box, and `pulseaudio` on the Mac. On the box, it stops if that would take others along: read apt's list before you say yes. On the Mac, it also leaves any that another package now needs, and it can't take back Homebrew's upgrades of packages you already had. `./voice.sh undo --keep-packages` leaves the packages on both, and `./voice.sh undo --forget mybox` is for a box that's gone.
 
 It doesn't undo the microphone permission you gave your terminal, or Claude's own `/voice` setting on the box (`/voice off`).
 

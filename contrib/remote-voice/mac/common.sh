@@ -14,7 +14,9 @@ MARK=made-by-voice-test
 READY=3
 SSH_OPTS=(-o ControlMaster=no -o ControlPath=none -o ForwardAgent=no -o ForwardX11=no -o RemoteCommand=none -o ConnectTimeout=15)
 
-say() { printf '%s\n' "$*"; }
+# Not bash's own printf: what that can't write, as when the window is gone, bash 3.2 keeps and puts
+# into the next $(...).
+say() { /usr/bin/printf '%s\n' "$*"; }
 die() { printf 'Stopped: %s\n' "$*" >&2; exit 1; }
 
 # The user's own Homebrew, with their umask: under 077, what it writes could be unreadable to the
