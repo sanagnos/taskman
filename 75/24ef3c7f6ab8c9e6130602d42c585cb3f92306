@@ -1,0 +1,41 @@
+contrib/remote-voice/box/common.sh
+  s_91eb3b3836cf68::t_1982c09327ed69 9
+contrib/remote-voice/box/undo.sh
+  s_91eb3b3836cf68::t_bef19ec46983a5 3-17,20,26,65-72
+contrib/remote-voice/mac/common.sh
+  s_88687977d27417::t_da24326c109933 8-11,15,22,56-58,73,82-83,85-87,91,110,114-137,140
+contrib/remote-voice/mac/install.sh
+  s_91eb3b3836cf68::t_44d22aaac19621 4-7,24,31,41,45-46,57-59,61-66
+contrib/remote-voice/mac/open.sh
+  s_88687977d27417::t_9e57a6ceb4b8fe 5,12-14,16-17,19,24,28-70,73-78,83-84,90-107,110,115-120,123,125,132-134,137,144,146,149-150,152,161,164,168-171,178,180-190,193-194,196-199,202-208,213-216
+contrib/remote-voice/mac/undo.sh
+  s_88687977d27417::t_18e1ce742b271b 6-7,10-14,24,31,33,40,69-70
+contrib/remote-voice/voice.sh
+  s_88687977d27417::t_5e7924548c8eb5 52-56
+contrib/remote-voice/README.md
+  s_88687977d27417::t_e6b2d9bef6f4c3 26,48,60-61,68
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7524ef3c7f6ab8c9e6130602d42c585cb3f92306",
+  "prompts": {},
+  "sessions": {
+    "s_88687977d27417": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7f180ad9-9492-4f6d-8376-a8e86144f0fe",
+        "model": "unknown"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    },
+    "s_91eb3b3836cf68": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ec6303a2-9b3f-4f9b-b4bc-69fc093a5442",
+        "model": "unknown"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    }
+  }
+}
