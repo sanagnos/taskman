@@ -239,7 +239,7 @@ One thread draws the screen and feeds every session's terminal; everything slow 
 | `scripts/ci-mac-service.sh` | CI's `service-macos` job: the background service on a GitHub macOS runner's real launchd, with its user logged in (refuses outside CI): install, the agent's program and `plutil -lint`, a crash restarted, a quit, attach, an unload as at logout, a forced stop (with the debug builds' test settings, through `launchctl setenv`), the give-up, uninstall |
 | `scripts/ci-junit-report.py` | CI's report of a nextest run: the failed tests, and those that passed only on their rerun, in the run's summary, with a warning on the pull request for each of the latter |
 | `scripts/coverage.sh` | coverage per file through cargo-llvm-cov: the unit tests, `tests/` and test-install.sh; CI reports it on Linux |
-| `contrib/remote-voice/` | scripts to run by hand, no part of taskman: a Mac's microphone and speakers for `/voice` in Claude Code or Codex on a remote box, through PulseAudio and an ssh reverse tunnel. `voice.sh` is the one to run; `mac/` is its Mac side (what's shared, install, open, undo), `box/` what it sends to the box (set up, sound test, Codex fix, undo), each with `box/common.sh` in front |
+| `contrib/remote-voice/` | scripts to run by hand, no part of taskman: a Mac's microphone and speakers for `/voice` in Claude Code or Codex on a remote box, through PulseAudio and an ssh reverse tunnel. `voice.sh` is the one to run; `mac/` is its Mac side (what's shared, install, open, undo), `box/` what it sends to the box (set up, with the fix for Codex's voice in `plugin.sh`, sound test, undo) |
 
 ### Specs
 

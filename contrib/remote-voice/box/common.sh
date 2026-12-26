@@ -1,4 +1,4 @@
-# Put in front of each script here when it's sent to the box. For sh, not bash.
+# Put in front of each script here, with plugin.sh, when it's sent to the box. For sh, not bash.
 set -eu
 umask 077
 d=${HOME:?}/.voice-test

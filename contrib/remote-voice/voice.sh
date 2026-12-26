@@ -5,7 +5,6 @@
 #   voice.sh BOX               open the microphone to the box, until ctrl+c; sets both up the first time
 #   voice.sh --hours N BOX     the same, but closing after N hours rather than 8
 #   voice.sh test              (second window, while it's open) record 5 seconds on the box and play them
-#   voice.sh codex-fix BOX     optional: a corrected copy of the box's sound plugin, for Codex
 #   voice.sh undo              remove everything, from every box and this Mac
 #   voice.sh undo BOX          remove it from that box only
 #   voice.sh undo --forget BOX forget a box that's gone, without reaching it
@@ -21,13 +20,13 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/mac/open.sh"
 . "$HERE/mac/undo.sh"
 
-usage() { sed -n '2,15s/^# \{0,1\}//p' "$HERE/voice.sh"; exit 2; }
+usage() { sed -n '2,14s/^# \{0,1\}//p' "$HERE/voice.sh"; exit 2; }
 
 [ "$(uname)" = Darwin ] || die "run this on the Mac, not on the box."
 hours=8 separate= keep= forget=
 cmd=open
 case ${1:-} in
-    test | codex-fix | undo) cmd=$1; shift ;;
+    test | undo) cmd=$1; shift ;;
     '' | help | -h | --help) usage ;;
 esac
 while [ $# -gt 0 ]; do
@@ -58,11 +57,6 @@ case $cmd in
         is_open && [ -f "$D/open-box" ] || die "open it first: voice.sh BOX, in another window."
         read_box "$D/open-box"
         run_on_box test
-        ;;
-    codex-fix)
-        [ $# -gt 0 ] || usage
-        set_up_box
-        run_on_box codex-fix
         ;;
     undo) undo ;;
 esac

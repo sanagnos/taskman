@@ -63,11 +63,13 @@ enable-memfd = no
 END
 mkdir -p "$p"
 cp "$d/client.conf" "$p/client.conf"
-cat > "$d/asoundrc" <<'END'
-# Written by taskman's contrib/remote-voice; its undo removes this file.
-pcm.!default { type pulse }
-ctl.!default { type pulse }
-END
+fix_plugin
+{
+    echo "# Written by taskman's contrib/remote-voice; its undo removes this file."
+    [ -z "$plugin" ] || echo "pcm_type.pulse { lib \"$plugin\" }"
+    echo "pcm.!default { type pulse }"
+    echo "ctl.!default { type pulse }"
+} > "$d/asoundrc"
 cp "$d/asoundrc" "$HOME/.asoundrc"
 # From the first version, which needed a shell of its own.
 rm -f "$d/env" "$d/shell.sh" "$d/try.sh" "$d/setup-box.sh"

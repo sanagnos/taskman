@@ -34,7 +34,9 @@ If Homebrew is in its standard folder (`/opt/homebrew`, or `/usr/local` on an In
 
 ## Codex
 
-Codex's voice stops after a few seconds with Ubuntu 24.04's sound plugin, probably because of [a bug that's fixed upstream but not released yet](https://github.com/alsa-project/alsa-plugins/issues/65). `./voice.sh codex-fix mybox` makes a corrected copy of the plugin for your user on the box and leaves the system's file alone. It works only for the exact version in Ubuntu 24.04 on arm64, and stops on any other. With it, a short Codex chat worked; long ones haven't been tried.
+Codex's voice stops after a few seconds with Ubuntu 24.04's sound plugin, probably because of [a bug that's fixed upstream but not released yet](https://github.com/alsa-project/alsa-plugins/issues/65). So on Ubuntu 24.04 on arm64, the setup makes a corrected copy of the plugin, one byte changed, which your user's programs on the box then use. The system's own file stays as it is. A short Codex chat worked with it; long ones haven't been tried.
+
+The fix is for that exact version of the plugin. On any other box the setup leaves it out and says so: Codex's voice may stop there.
 
 ## Remove it
 

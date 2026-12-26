@@ -8,8 +8,8 @@ if [ -s "$D/brew-prefix" ]; then BREW=$(cat "$D/brew-prefix"); fi
 # Rehearsals must set another: a tunnel on this port is taken for one of ours, and stopped.
 PORT=${VOICE_TEST_PORT:-4713}
 MARK=made-by-voice-test
-# What box/setup.sh leaves on a box that's ready; raise both when boxes must be set up again.
-READY=2
+# What box/setup.sh leaves on a box that's ready; raise it when boxes must be set up again.
+READY=3
 SSH_OPTS=(-o ControlMaster=no -o ControlPath=none -o ForwardAgent=no -o ForwardX11=no -o ConnectTimeout=15)
 
 say() { printf '%s\n' "$*"; }
@@ -53,7 +53,7 @@ on_box() { ssh "${SSH_OPTS[@]}" "${BOX[@]}" "$@"; }
 run_on_box() { # NAME ARGS...
     local name=$1
     shift
-    cat "$HERE/box/common.sh" "$HERE/box/$name.sh" |
+    cat "$HERE/box/common.sh" "$HERE/box/plugin.sh" "$HERE/box/$name.sh" |
         on_box 'sh -c "umask 077; d=\$HOME/.voice-test; if [ -e \$d ] && [ ! -f \$d/made-by-voice-test ]; then echo \"~/.voice-test on the box is not from these scripts\" >&2; exit 1; fi; mkdir -p \$d && : > \$d/made-by-voice-test && cat > \$d/run.sh"' || return
     ssh -t "${SSH_OPTS[@]}" "${BOX[@]}" "sh ~/.voice-test/run.sh $*"
 }
