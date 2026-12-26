@@ -58,7 +58,7 @@ const MAX_INPUT: u64 = 64 * 1024;
 /// How long a writer waits for the others: each holds the lock for one save.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// How long the `add_post` tool waits for the user to answer a decision: short of the time Codex
-/// gives the tool (`mcp::codex_config`), so the session hears that they haven't rather than an error.
+/// gives the tool (`mcp::codex_config`), so the session hears that they haven't, not an error.
 pub const TOOL_WAIT: Duration = Duration::from_secs(45);
 const DAY: i64 = 24 * 60 * 60;
 
@@ -79,8 +79,10 @@ impl Kind {
     const ALL: [Kind; 4] = [Kind::Claim, Kind::Finding, Kind::Question, Kind::Decision];
 
     fn named(word: &str) -> Result<Kind, String> {
-        (Kind::ALL.into_iter().find(|k| k.word() == word))
-            .ok_or_else(|| format!("{word} isn't a claim, finding, question or decision"))
+        (Kind::ALL.into_iter().find(|k| k.word() == word)).ok_or_else(|| {
+            let word = util::truncate(&untrusted::line(word), 40);
+            format!("{word} isn't a claim, finding, question or decision")
+        })
     }
 
     fn word(self) -> &'static str {
@@ -410,11 +412,11 @@ impl Board {
 
     /// Puts what the agent with key `old` wrote up to `until`, when it was renamed, under its new
     /// key. Not what's later, which is by a new agent with the old name: the old key was free
-    /// from then on, and no command still writes under it for the renamed one (`posts`). An error
-    /// also when all it could read is moved but some posts can't be read, which may be the agent's.
-    pub fn rename(&self, old: &str, new: &str, until: i64, now: i64) -> Result<(), String> {
+    /// from then on, and no command still writes under it for the renamed one (`posts`).
+    /// Returns how many posts can't be read, and so weren't looked at: anyone may have written them.
+    pub fn rename(&self, old: &str, new: &str, until: i64, now: i64) -> Result<usize, String> {
         if !self.dir.exists() {
-            return Ok(());
+            return Ok(0);
         }
         let locked = self.lock(now)?;
         for post in &locked.posts.live {
@@ -430,21 +432,20 @@ impl Board {
                 locked.save(&moved)?;
             }
         }
-        if !locked.posts.unread.is_empty() {
-            let ids: Vec<_> = locked.posts.unread.iter().map(|(id, _)| id.to_string()).collect();
-            return Err(format!(
-                "anything it wrote in posts that can't be read stays under the old one ({})",
-                ids.join(", ")
-            ));
-        }
-        Ok(())
+        Ok(locked.posts.unread.len())
     }
 }
 
 impl Locked<'_> {
     /// Posts `text`; its number, and the claims of others that were there before it. A session's
-    /// decision is refused: only `approve` posts one.
-    fn add(&self, kind: Kind, by: Option<&str>, text: &str) -> Result<(u64, Vec<Post>), String> {
+    /// decision is refused: only `approve` posts one. `deletes` as `posted` has it.
+    fn add(
+        &self,
+        kind: Kind,
+        by: Option<&str>,
+        text: &str,
+        deletes: bool,
+    ) -> Result<(u64, Vec<Post>), String> {
         if kind == Kind::Decision && by.is_some() {
             return Err("a session's decision waits for the user's approval".into());
         }
@@ -452,9 +453,13 @@ impl Locked<'_> {
         if kind == Kind::Decision {
             self.posts.takes_decision()?;
         } else if self.posts.live.len() - self.posts.decisions() >= MAX_POSTS {
+            let room = if deletes {
+                "delete those you no longer need (taskman posts delete N), or ask the user to"
+            } else {
+                "ask the user to delete some"
+            };
             return Err(format!(
-                "the board is full, with {MAX_POSTS} claims, findings and questions: delete those \
-                 you no longer need (taskman posts delete N), or ask the user to"
+                "the board is full, with {MAX_POSTS} claims, findings and questions: {room}"
             ));
         }
         let by = by.map(String::from);
@@ -917,7 +922,8 @@ fn write(board: &Board, command: &Command, caller: Caller) -> Result<String, Str
     let locked = held.read(now)?;
     Ok(match command {
         Command::Add(kind, text) => {
-            let (id, claims) = locked.add(*kind, by, text.as_deref().unwrap_or_default())?;
+            let (id, claims) =
+                locked.add(*kind, by, text.as_deref().unwrap_or_default(), caller.deletes())?;
             posted(id, *kind, &claims, &place.names(), caller.deletes())
         }
         Command::Reply(id, text) => {
@@ -993,7 +999,7 @@ mod tests {
             text: &str,
             now: i64,
         ) -> Result<(u64, Vec<Post>), String> {
-            self.lock(now)?.add(kind, by, text)
+            self.lock(now)?.add(kind, by, text, true)
         }
 
         fn reply(&self, id: u64, by: Option<&str>, text: &str, now: i64) -> Result<(), String> {
@@ -1041,6 +1047,8 @@ mod tests {
         assert_eq!(args(&["add", "decision", "-"]), Ok(Command::Add(Kind::Decision, None)));
         assert_eq!(args(&["reply", "14", "Yes"]), Ok(Command::Reply(14, Some("Yes".into()))));
         assert!(args(&["add", "rule", "x"]).unwrap_err().starts_with("rule isn't a claim"));
+        let long = Kind::named(&format!("a\u{1b}[2J\n{}", "b".repeat(5000))).unwrap_err();
+        assert!(long.len() < 120 && !long.contains(char::is_control), "{long:?}");
         assert!(args(&["reply", "x", "y"]).unwrap_err().starts_with("x isn't a post's number"));
         assert!(args(&["add", "claim", "two", "words"]).unwrap_err().contains("in quotes"));
         for bad in
@@ -1151,6 +1159,45 @@ mod tests {
         assert!(TOOL_WAIT < Duration::from_secs(60) && TOOL_WAIT < add::ASK_WAIT);
     }
 
+    /// One server sends them all, from one process, and perhaps at the same nanosecond: each still
+    /// gets its own answer, and has only the tool's time for it.
+    #[test]
+    fn decisions_at_once_each_get_their_own_answer() {
+        std::fs::create_dir_all(store::state_dir().join("inbox")).unwrap();
+        let mut s = saved();
+        s.tickets[0].cli = Cli::Codex;
+        store::save(&s).unwrap();
+        for round in 0..6 {
+            assert!(add::heartbeat());
+            let start = std::sync::Arc::new(std::sync::Barrier::new(16));
+            let asking: Vec<_> = (0..16)
+                .map(|n| {
+                    let start = start.clone();
+                    std::thread::spawn(store::job(move || {
+                        start.wait();
+                        add_post(Path::new("/src/acme"), "ENG-61", "decision", &format!("No. {n}"))
+                    }))
+                })
+                .collect();
+            let (mut taken, began) = (0, Instant::now());
+            while taken < 16 {
+                assert!(began.elapsed() < Duration::from_secs(20), "{round}: {taken} of 16 came");
+                for (id, req) in add::take() {
+                    taken += 1;
+                    let left = req.reply_by - util::now();
+                    let most = TOOL_WAIT.as_secs().cast_signed() + 1;
+                    assert!((most - 20..=most).contains(&left), "it waits {left} s");
+                    let text = req.decision().unwrap().1;
+                    add::reply(&id, &req, &[Line::ok(format!("Answer to {text}"))]);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for (n, t) in asking.into_iter().enumerate() {
+                assert_eq!(t.join().unwrap(), Ok(format!("Answer to No. {n}")));
+            }
+        }
+    }
+
     /// A Codex session is sent to its tools; one that isn't taskman's has none.
     #[test]
     fn a_command_codexs_sandbox_stops_names_the_tool() {
@@ -1247,6 +1294,9 @@ mod tests {
         }
         let e = b.add(Kind::Finding, Some("ENG-58"), "Mine", NOW).unwrap_err();
         assert!(e.starts_with("the board is full, with 100 claims, findings and questions"), "{e}");
+        // A tool can't delete one.
+        let e = b.lock(NOW).unwrap().add(Kind::Finding, None, "Mine", false).unwrap_err();
+        assert!(e.ends_with(": ask the user to delete some"), "{e}");
         let first = b.approve("ENG-58", "Use JSON", NOW).unwrap();
         for _ in 1..MAX_DECISIONS {
             add(&b, Kind::Decision, "", "Tuesdays", NOW);
@@ -1381,8 +1431,7 @@ mod tests {
         let newer = r#"{"format":2,"id":9,"by":"acme-lead"}"#;
         std::fs::write(b.file(9), newer).unwrap();
         // What it can't read is said, once the rest is moved.
-        let e = b.rename("acme-lead", "acme-boss", NOW, NOW + 2).unwrap_err();
-        assert_eq!(e, "anything it wrote in posts that can't be read stays under the old one (9)");
+        assert_eq!(b.rename("acme-lead", "acme-boss", NOW, NOW + 2), Ok(1));
         let posts = b.read(NOW + 2).unwrap();
         let by: Vec<_> = posts.live.iter().map(|p| p.by.as_deref().unwrap()).collect();
         assert_eq!(by, ["acme-boss", "ENG-61", "acme-boss", "acme-lead"]);

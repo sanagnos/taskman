@@ -264,6 +264,31 @@ fn a_renamed_agent_keeps_its_posts_and_its_waiting_decision() {
     assert_eq!(by, ["acme-chief", "acme-chief"]);
 }
 
+/// Posts that can't be read are counted, not listed nor called the agent's; with the board off
+/// they're nobody's concern.
+#[test]
+fn a_rename_says_how_many_posts_it_couldnt_read() {
+    for on in [true, false] {
+        let mut app = board_app();
+        app.projects[0].message_board = on;
+        Board::of("/src/acme".as_ref()).approve("acme-lead", "Use JSON", 1).unwrap();
+        let dir = store::state_dir().join("posts").join(store::project_id("/src/acme".as_ref()));
+        for n in 1000..1300 {
+            std::fs::write(dir.join(format!("{n}.json")), "junk").unwrap();
+        }
+        let i = app.tickets.iter().position(|tv| tv.t.key == "acme-lead").unwrap();
+        app.rename_agent(i, "boss").unwrap();
+        for posting in app.posting.drain(..) {
+            posting.join().unwrap();
+        }
+        app.drain_messages();
+        let said = "Posts on the message board that can't be read: 300 (taskman posts lists them). \
+                    Any that ✦ boss wrote stay under its old name";
+        assert_eq!(toast(&app) == Some(said), on, "{:?}", toast(&app));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// An agent closed and added again under its name is the same one to taskman, which gives it its
 /// role and conversation back, and so its posts.
 #[test]

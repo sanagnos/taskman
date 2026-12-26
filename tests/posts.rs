@@ -199,6 +199,15 @@ fn a_codex_sessions_tools_post_in_its_name() {
     let decision = serde_json::json!({ "kind": "decision", "text": "Use JSON" });
     let (done, said) = call("add_post", decision);
     assert!(!done && said.starts_with("Not posted: taskman isn't running"), "{said}");
+    // What a command would do about a project that's gone, a tool can't.
+    let gone = dir.join("gone");
+    for (name, args) in [
+        ("add_post", serde_json::json!({ "kind": "claim", "text": "Mine" })),
+        ("send_message", serde_json::json!({ "to": "lead", "text": "Hello" })),
+    ] {
+        let (done, said) = tool(&dir, &gone, "ENG-1", name, &args).join().unwrap();
+        assert!(!done && !said.contains("env -u"), "{name}: {said}");
+    }
 }
 
 /// A text that takes its time on standard input is posted only if the board is still on by then.

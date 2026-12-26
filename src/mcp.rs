@@ -161,7 +161,9 @@ impl Reader {
             if let Some(tool) = writes(&req) {
                 let (server, write) = (self.clone(), write.clone());
                 std::thread::spawn(store::job(move || {
-                    let _ = write(&told(&req["id"], tool(&server, &req["params"]["arguments"])));
+                    let res =
+                        tool(&server, &req["params"]["arguments"]).map_err(|e| for_a_tool(&e));
+                    let _ = write(&told(&req["id"], res));
                 }));
                 continue;
             }
@@ -329,9 +331,14 @@ impl Reader {
     }
 }
 
-/// A number as a tool is given it: a model may write it as text.
+/// A number as a tool is given it: a model may write it as text, and as `#14`.
 fn number(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())
+    v.as_u64().or_else(|| v.as_str()?.trim().trim_start_matches('#').parse().ok())
+}
+
+/// Why a tool did nothing, without the advice for a command, which a tool can't follow.
+fn for_a_tool(e: &str) -> String {
+    e.replace(cli::WIDER, "Tell the user: this tool can't do more")
 }
 
 type Tool = fn(&Reader, &Value) -> Result<String, String>;
@@ -692,6 +699,7 @@ mod tests {
             reply(json!({ "post": "1", "text": "Fixed", "by": null })).unwrap(),
             "Replied to post 1."
         );
+        assert!(reply(json!({ "post": " #1", "text": "Again" })).is_ok());
         let file = store::state_dir().join("posts").join(store::project_id(REPO.as_ref()));
         let kept: Value =
             serde_json::from_slice(&std::fs::read(file.join("1.json")).unwrap()).unwrap();
@@ -719,6 +727,57 @@ mod tests {
         save(true, "ENG-70");
         let e = post(json!({ "kind": "finding", "text": "Late" })).unwrap_err();
         assert!(e.contains("no longer in taskman"), "{e}");
+    }
+
+    /// A decision can wait most of a minute for the user; the session reads its messages meanwhile.
+    #[test]
+    fn a_message_is_read_while_a_decision_waits() {
+        struct Out(std::sync::mpsc::Sender<Value>, Vec<u8>);
+        impl Write for Out {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                // A line comes in parts.
+                self.1.extend(b);
+                if self.1.ends_with(b"\n") {
+                    let line = std::mem::take(&mut self.1);
+                    let _ = self.0.send(serde_json::from_slice(&line).unwrap());
+                }
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let saved = json!({
+            "projects": [{ "name": "acme", "repo": REPO, "message_board": true }],
+            "tickets": [{ "key": "ENG-61", "repo": REPO, "cwd": REPO, "cli": "codex" }],
+        });
+        store::save(&serde_json::from_value(saved).unwrap()).unwrap();
+        std::fs::create_dir_all(store::state_dir().join("inbox")).unwrap();
+        assert!(crate::add::heartbeat());
+        let m = message("the API is merged");
+
+        let (input, mut to) = std::io::pipe().unwrap();
+        let (tx, answers) = std::sync::mpsc::channel();
+        std::thread::spawn(store::job(move || {
+            server().serve(std::io::BufReader::new(input), Out(tx, Vec::new()));
+        }));
+        let decision = json!({ "id": 1, "method": "tools/call", "params": { "name": "add_post",
+            "arguments": { "kind": "decision", "text": "Use JSON" } } });
+        writeln!(to, "{decision}").unwrap();
+        let began = std::time::Instant::now();
+        let limit = std::time::Duration::from_secs(20);
+        let (id, req) = loop {
+            assert!(began.elapsed() < limit, "the decision never came");
+            if let Some(asked) = crate::add::take().pop() {
+                break asked;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        to.write_all(call(&json!(m.id)).as_bytes()).unwrap();
+        let read = answers.recv_timeout(limit).expect("the message, with the decision waiting");
+        assert!(text_of(&read).0.contains("the API is merged"), "{read}");
+        crate::add::reply(&id, &req, &[crate::add::Line::ok("Posted")]);
+        assert_eq!(text_of(&answers.recv_timeout(limit).unwrap()), ("Posted", false));
     }
 
     /// How to answer goes by the reader's CLI, and names the sender by its key.
