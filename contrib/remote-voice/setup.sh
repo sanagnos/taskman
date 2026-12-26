@@ -112,16 +112,17 @@ brew_added() { "$BREW/bin/brew" list --formula -1 | LC_ALL=C sort | LC_ALL=C com
 mac_separate() {
     say "This downloads a separate copy of Homebrew into $D and builds PulseAudio there."
     say "Your own Homebrew isn't touched. PulseAudio and all it needs are compiled here, which may take a long time."
-    say "Leave the window open until it says Done."
+    say "Leave this window and the Mac's lid open until it says Done."
     ask "Go ahead?"
     own_folder
     mkdir -p "$D/brew-cache" "$D/brew-logs" "$D/brew-temp"
     [ -x "$BREW/bin/brew" ] || git clone --depth 1 https://github.com/Homebrew/brew "$BREW"
+    # caffeinate: a Mac that goes to sleep by itself stops the build.
     env -u HOMEBREW_PREFIX -u HOMEBREW_CELLAR -u HOMEBREW_REPOSITORY \
         PATH="$BREW/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
         HOMEBREW_CACHE="$D/brew-cache" HOMEBREW_LOGS="$D/brew-logs" HOMEBREW_TEMP="$D/brew-temp" \
         HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1 \
-        "$BREW/bin/brew" install pulseaudio
+        caffeinate -i "$BREW/bin/brew" install pulseaudio
 }
 
 box() {

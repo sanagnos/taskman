@@ -21,7 +21,7 @@ cd contrib/remote-voice
 ./setup.sh box mybox     # installs sound packages on the box, after listing them
 ```
 
-If Homebrew is in its standard folder (`/opt/homebrew`, or `/usr/local` on an Intel Mac), PulseAudio is installed with it, after showing what that adds and upgrades. Otherwise, or with `./setup.sh mac separate`, it's compiled in a folder of its own, which took about 15 minutes on our Mac: Homebrew has few ready-made packages for other folders.
+If Homebrew is in its standard folder (`/opt/homebrew`, or `/usr/local` on an Intel Mac), PulseAudio is installed with it, after showing what that adds and upgrades. Otherwise, or with `./setup.sh mac separate`, it's compiled in a folder of its own, which took about 15 minutes on our Mac (keep the lid open, as a sleeping Mac stops the build): Homebrew has few ready-made packages for other folders.
 
 ## Use it
 
