@@ -498,14 +498,14 @@ fn rotated(lines: &[&str]) -> Option<Vec<String>> {
 }
 
 /// How many times, and how often, a log's writer tries for its turn: a write takes far less.
-const TURN_TRIES: u32 = 20;
+pub(crate) const TURN_TRIES: u32 = 20;
 const TURN_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Waits for the other processes writing a log in `dir`, so a line added between a rewrite's read
 /// and its rename isn't lost, and has them wait until what it returns is dropped. The lock is on
 /// the folder, as a rewrite replaces the log. Err after `most` tries, or where folders can't be
 /// locked: the line is written all the same, as no hook, nor the TUI, hangs on this.
-fn turn_to_write(dir: &Path, most: u32) -> io::Result<Turned> {
+pub(crate) fn turn_to_write(dir: &Path, most: u32) -> io::Result<Turned> {
     let dir = std::fs::File::open(dir)?;
     let mut tries = 0;
     // SAFETY: flock on a descriptor this function owns; it reads or writes no memory.
@@ -520,7 +520,7 @@ fn turn_to_write(dir: &Path, most: u32) -> io::Result<Turned> {
     Ok(Turned(dir))
 }
 
-struct Turned(std::fs::File);
+pub(crate) struct Turned(std::fs::File);
 
 impl Drop for Turned {
     fn drop(&mut self) {

@@ -80,6 +80,11 @@ pub struct Record {
     /// only when there are some. A release from before it reads the record as one without it.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub background: Option<u32>,
+    /// What the session does beside this permission prompt, a background subagent's, which stays
+    /// open (`hook::still_asked`): "done" once a turn has ended since, "working" once one has
+    /// begun. The record is that event's too, and no new prompt.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub beside: Option<HookState>,
     /// What a permission prompt asks to run: the tool's command, path or input, as the CLI's
     /// PermissionRequest hook gave it, cut short. Untrusted text; written for "needs" only.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
@@ -120,10 +125,6 @@ pub struct Record {
     /// When the hook wrote it, in seconds since the epoch.
     #[serde(default, deserialize_with = "lenient")]
     pub ts: i64,
-    /// A turn has ended with this permission prompt still open, a background subagent's
-    /// (`hook::still_asked`): the record is that end's too, and no new prompt.
-    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "std::ops::Not::not")]
-    pub turn_over: bool,
 }
 
 impl Record {
@@ -306,8 +307,8 @@ mod tests {
         if r.stopped {
             v["stopped"] = json!(true);
         }
-        if r.turn_over {
-            v["turn_over"] = json!(true);
+        if let Some(beside) = r.beside {
+            v["beside"] = json!(beside);
         }
         v.to_string()
     }
@@ -500,7 +501,7 @@ mod tests {
                 )| {
                     Record {
                         agent: name.clone(),
-                        turn_over: stopped,
+                        beside: stopped.then_some(HookState::Done),
                         background,
                         state,
                         session_id,

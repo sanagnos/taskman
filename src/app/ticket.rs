@@ -541,13 +541,13 @@ impl TicketView {
     /// Returns whether it started waiting on the user (`App::started_waiting`).
     pub(super) fn hook_reported(&mut self, rec: Record, selected: bool) -> bool {
         let mut state = AgentState::from(rec.state);
-        // The turn's end, written beside a prompt it left open (`hook::still_asked`), which a key
-        // here has answered since it was asked: only the end is news.
+        // A turn's end or start, written beside a prompt that stays open (`hook::still_asked`),
+        // which a key here has answered since it was asked: only that is news.
         if state == AgentState::Needs
-            && rec.turn_over
+            && let Some(beside) = rec.beside
             && self.status.answered(rec.ts, rec.tool.as_deref(), rec.input.as_deref())
         {
-            state = AgentState::Done;
+            state = beside.into();
         }
         // Codex runs the hook before its reviewer, which may answer the request instead of the
         // user: working until the screen shows whose it is (`Status::review`).

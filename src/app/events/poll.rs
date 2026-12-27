@@ -145,7 +145,7 @@ fn asks_approval_at(app: &mut App, key: &str, ts: i64, turn_over: bool) {
         ts,
     );
     rec.reason = Some(crate::status_file::Reason::Permission);
-    rec.turn_over = turn_over;
+    rec.beside = turn_over.then_some(crate::status_file::HookState::Done);
     let path = store::status_file("/src/acme".as_ref(), key);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, rec.to_string()).unwrap();

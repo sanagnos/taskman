@@ -100,7 +100,7 @@ pub struct Status {
     /// record; none when it waits without one having said so (`queue`).
     pub waiting_since: Option<i64>,
     /// The time on the last record of a permission prompt, which a reminder of it moves on, unlike
-    /// `waiting_since`, and a turn's end keeps (`hook::still_asked`): the prompt a key answers.
+    /// `waiting_since`, and a turn beside it keeps (`hook::still_asked`): the prompt a key answers.
     pub(super) asked_at: Option<i64>,
     /// What the permission prompt asks to use and run (`Record::tool`, `Record::input`):
     /// untrusted text.

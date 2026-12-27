@@ -570,23 +570,15 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
             touch(&path.with_extension("gh"));
         }
     }
-    let prev = status_file::read(path).unwrap_or_default();
     // Which CLI the hook runs for, from what it was told; a session a much older taskman started
     // doesn't say.
     let cli = told.cli.as_deref().map(Cli::from_label);
     let (name, launch) = (told.name.as_deref(), told.launch.as_deref());
-    let Some(out) = next_record(state_arg, &v, &prev, cli, name, launch) else {
+    if record_event(path, state_arg, &v, cli, name, launch, sandboxed).is_none() {
         save_limits(path, cli, &v);
         return;
-    };
-    // A prompt still open is left as it stands, so the TUI, which may have seen a key answer it,
-    // reads nothing new; but for a turn's end, whose tasks it needs.
-    let stopped = v["hook_event_name"] == "Stop";
-    if stopped || !still_asked(&v, &prev, cli, launch) {
-        let _ = status_file::write(path, &out);
     }
-    if let Some(outbox) = sandboxed {
-        let _ = crate::outbox::publish(outbox, &out, stopped);
+    if sandboxed.is_some() {
         return;
     }
     // Before the turn's log, whose git calls can use up what time the CLI gives a hook.
@@ -599,6 +591,41 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
     let dir = session_dir(told.cwd.clone(), &v);
     let stop_by = begun + stop_deadline(told.cli.as_deref());
     log_turn(path, &v, told.repo.as_deref(), dir.as_deref(), stop_by);
+}
+
+/// Writes the record of event `v` over the one at `path`, and what a sandboxed session's says in
+/// its `outbox`. None when the event leaves the record as it is.
+pub(crate) fn record_event(
+    path: &Path,
+    state_arg: &str,
+    v: &Value,
+    cli: Option<Cli>,
+    name: Option<&str>,
+    launch: Option<&str>,
+    outbox: Option<&Path>,
+) -> Option<Record> {
+    in_turn(path, crate::events_log::TURN_TRIES, |prev| {
+        let next = next_record(state_arg, v, prev, cli, name, launch)?;
+        let stopped = v["hook_event_name"] == "Stop";
+        // A prompt left open as it stood isn't written again, so the TUI, which may have seen a
+        // key answer it, reads nothing new; but for a turn's end, which it hears of each time.
+        if stopped || next != *prev || !still_asked(v, prev, cli, launch) {
+            let _ = status_file::write(path, &next);
+        }
+        if let Some(outbox) = outbox {
+            let _ = crate::outbox::publish(outbox, &next, stopped);
+        }
+        Some(next)
+    })
+}
+
+/// Gives `f` the record at `path`, to write the next one over it. Hooks can run at once, as a
+/// subagent's permission prompt and the end of the turn that started it do, so each waits for the
+/// one before (`events_log::turn_to_write`), or the one that read first and wrote last would undo
+/// the other. After `tries` it goes on all the same: a hook never hangs on this.
+fn in_turn<T>(path: &Path, tries: u32, f: impl FnOnce(&Record) -> T) -> T {
+    let _turn = path.parent().map(|dir| crate::events_log::turn_to_write(dir, tries));
+    f(&status_file::read(path).unwrap_or_default())
 }
 
 /// The record a hook writes over `prev` for its event `v`; None leaves that as it is.
@@ -614,7 +641,11 @@ pub(crate) fn next_record(
         // With the time it had, which tells it from a prompt since (`Status::answered`).
         return Some(Record {
             background: background(cli, v, launch, prev),
-            turn_over: prev.turn_over || v["hook_event_name"] == "Stop",
+            beside: match v["hook_event_name"].as_str() {
+                Some("Stop") => Some(HookState::Done),
+                Some("UserPromptSubmit") => Some(HookState::Working),
+                _ => prev.beside,
+            },
             ..prev.clone()
         });
     }
@@ -641,21 +672,21 @@ pub(crate) fn next_record(
 /// What the asker does next ends it: the tool it asked for ran, or it was declined and went on.
 fn still_asked(v: &Value, prev: &Record, cli: Option<Cli>, launch: Option<&str>) -> bool {
     let Some(cli) = cli.filter(|c| c.tells_prompts_apart()) else { return false };
-    // A record from a prompt's reminder alone doesn't say what was asked.
-    if prev.state != HookState::Needs
-        || !prev.permission()
-        || prev.tool.is_none()
-        || prev.launch.as_deref() != launch
-    {
+    if prev.state != HookState::Needs || !prev.permission() || prev.launch.as_deref() != launch {
         return false;
     }
     // Declined, it can end without another call.
     if prev.agent.as_deref().is_some_and(|id| cli.subagent_over(v, id)) {
         return false;
     }
+    // A record from a prompt's reminder alone (another hook wrote over the prompt's own) names no
+    // tool or asker: a subagent's calls leave it open, the session's own don't.
     let others = v["agent_id"].as_str() != prev.agent.as_deref();
     match v["hook_event_name"].as_str() {
+        // Compacting starts the session again and answers nothing.
+        Some("SessionStart") => v["source"] == "compact",
         Some("PreToolUse") => others,
+        Some("PostToolUse") if prev.tool.is_none() => others,
         Some("PostToolUse") => {
             others
                 || v["tool_name"].as_str() != prev.tool.as_deref()
@@ -2191,19 +2222,79 @@ mod tests {
             "tool_input": { "description": "Review", "prompt": "Review" } });
         let back = json!({ "hook_event_name": "UserPromptSubmit",
             "prompt": "<task-notification>\n<task-id>a82dfc466</task-id>" });
-        for v in [&call, &ended, &same, &task, &back] {
+        let compacted = json!({ "hook_event_name": "SessionStart", "source": "compact" });
+        for v in [&call, &ended, &same, &task, &compacted] {
             assert_eq!(next("working", v, &first), first, "{v}");
         }
+        // A turn begins beside it.
+        let begun = Record { beside: Some(HookState::Working), ..first.clone() };
+        assert_eq!(next("working", &back, &first), begun);
         // The turn ends with the subagent that asked still running.
         let stop = |tasks: &[&str]| {
             let tasks: Vec<Value> = tasks.iter().map(|id| json!({ "id": id })).collect();
             json!({ "hook_event_name": "Stop", "background_tasks": tasks })
         };
         let over = next("done", &stop(&[id, "b1"]), &first);
-        assert_eq!(over, Record { background: Some(2), turn_over: true, ..first.clone() });
+        assert_eq!(
+            over,
+            Record { background: Some(2), beside: Some(HookState::Done), ..first.clone() }
+        );
+        assert_eq!(next("working", &back, &over).beside, Some(HookState::Working));
         // Without it, nothing is left to answer.
         assert_eq!(next("done", &stop(&["b1"]), &first).state, HookState::Done);
         assert_eq!(next("done", &stop(&[]), &first).state, HookState::Done);
+    }
+
+    /// Claude's reminder, once something wrote over the prompt's own record, says only that one
+    /// waits: subagents' calls leave it, and the session's own next call or turn ends it.
+    #[test]
+    fn a_reminder_of_a_prompt_outlasts_subagents_calls() {
+        let reminder = json!({ "hook_event_name": "Notification",
+            "notification_type": "permission_prompt", "message": "Claude needs your permission" });
+        let first = next("needs", &reminder, &Record::default());
+        assert_eq!((first.permission(), &first.tool, &first.agent), (true, &None, &None));
+        for event in ["PreToolUse", "PostToolUse"] {
+            let mut call = recorded("claude-subagent-pre-tool.json");
+            call["hook_event_name"] = json!(event);
+            assert_eq!(next("working", &call, &first), first, "{event}");
+            call.as_object_mut().unwrap().remove("agent_id");
+            assert_eq!(next("working", &call, &first).state, HookState::Working, "{event}");
+        }
+        let prompt = json!({ "hook_event_name": "UserPromptSubmit", "prompt": "Go on" });
+        assert_eq!(next("working", &prompt, &first).state, HookState::Working);
+        let stop = json!({ "hook_event_name": "Stop" });
+        assert_eq!(next("done", &stop, &first).state, HookState::Done);
+    }
+
+    /// A subagent's prompt and the end of the turn that started it run their hooks at once: the
+    /// one that waited sees what the other wrote. One that waits too long writes all the same.
+    #[test]
+    fn hooks_that_run_at_once_take_turns() {
+        let dir = crate::store::state_dir().join("hooks-at-once");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ENG-52.json");
+        let asked = next("needs", &recorded("claude-subagent-permission.json"), &Record::default());
+        let id = asked.agent.clone().unwrap();
+        let stop = json!({ "hook_event_name": "Stop", "background_tasks": [{ "id": id }] });
+        let ends = |tries| {
+            in_turn(&path, tries, |prev| {
+                let over = next("done", &stop, prev);
+                status_file::write(&path, &over).unwrap();
+                over
+            })
+        };
+        let other = crate::events_log::turn_to_write(&dir, 1).unwrap();
+        std::thread::scope(|s| {
+            let end = s.spawn(|| ends(u32::MAX));
+            std::thread::sleep(Duration::from_millis(100));
+            status_file::write(&path, &asked).unwrap();
+            drop(other);
+            assert_eq!(end.join().unwrap().state, HookState::Needs);
+        });
+        std::fs::remove_file(&path).unwrap();
+        let _other = crate::events_log::turn_to_write(&dir, 1).unwrap();
+        assert_eq!(ends(2).state, HookState::Done);
+        assert_eq!(status_file::read(&path).unwrap().state, HookState::Done);
     }
 
     #[test]
