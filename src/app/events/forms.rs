@@ -389,7 +389,7 @@ fn a_rename_that_can_not_be_saved_changes_nothing() {
     let hold =
         resume::take(&resume::owner_file("/src/acme".as_ref(), "acme-lead")).unwrap().unwrap();
     app.tickets[i].hold = Some(hold.taskman());
-    // An agent closed under the new name, which the rename would drop.
+    // An agent closed under the new name, whose chat stays, renamed or not.
     let closed = store::ClosedAgent {
         name: "planner".into(),
         session_id: "sid-planner".into(),
@@ -417,6 +417,7 @@ fn a_rename_that_can_not_be_saved_changes_nothing() {
     app.on_key(key(KeyCode::Enter));
     assert_eq!(toast(&app), Some("Renamed ✦ lead to ✦ planner"));
     assert!(saved().tickets.iter().any(|t| t.key == "acme-planner"));
+    assert_eq!(saved().projects[0].closed_agents[0].session_id, "sid-planner");
     assert_eq!(owner("acme-lead"), resume::Owner::Free);
 }
 

@@ -2,6 +2,7 @@
 
 use super::sidebar::{Mark, more_line, scroll_to_show, shown_rows};
 use super::{accent, asleep, badge, dim, selection_bg, spinner, yellow};
+use crate::app::add_form::resume_choice;
 use crate::app::{
     AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, ask::Waits,
     toasts,
@@ -80,8 +81,19 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 || app.close_check.is_some()
                 || app.close_unchecked.is_some();
             if agent {
-                let detail = "Stops its session. Its conversation is kept: add an agent with the same name to resume it.";
-                return draw_confirm(f, &question, detail);
+                let detail = match app.close_chat {
+                    Some(cli) => format!(
+                        "Stops its session. Its {} chat is kept: add an agent called {name} and \
+                         choose \"{}\" to go on with it.",
+                        cli.label(),
+                        resume_choice(cli)
+                    ),
+                    None => {
+                        "Stops its session. It has no chat yet, so there's nothing to resume later."
+                            .into()
+                    }
+                };
+                return draw_confirm(f, &question, &detail);
             }
             // A sandboxed ticket's clone is kept, or, never made ready, taken away: no worktree to
             // check.

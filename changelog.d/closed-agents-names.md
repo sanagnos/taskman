@@ -1,0 +1,2 @@
+- Adding an agent under a closed one's name starts a new session, in Claude or Codex, instead of bringing the old conversation back or being refused. When that name has an old chat, the Add form shows a Chat row: "Start new", or ←/→ to resume the chat, with its CLI and role. `taskman add --agent` starts new too.
+- An old chat is never forgotten: closing a second agent of the same name, or renaming one to a closed agent's name, used to drop the chat kept under it. An agent can now be forked into a closed agent's name as well.

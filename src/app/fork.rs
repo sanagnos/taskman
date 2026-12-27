@@ -124,12 +124,6 @@ impl App {
         if self.tickets.iter().any(|tv| tv.t.is_agent(&ask.repo, &name)) {
             return Err(format!("✦ {name} is already open: fork into another name"));
         }
-        // That name would resume the closed agent's own conversation instead.
-        if self.projects[p].closed_agents.iter().any(|c| c.name == name) {
-            return Err(format!(
-                "✦ {name} was closed with a conversation of its own, which that name resumes: pick another name"
-            ));
-        }
         Ok((p, i))
     }
 

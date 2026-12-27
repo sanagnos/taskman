@@ -8,9 +8,10 @@ use super::ticket::Added;
 use super::{App, Field, Form, FormKind, List, Mode, SettingsItem};
 use crate::store::{self, Cli, Provider, Tracker};
 use crate::tracker::{self, Access, Listed};
-use crate::{github, keys, local, ticket_key, untrusted, worktree};
+use crate::{github, keys, local, ticket_key, untrusted, util, worktree};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A project's open issues, which the Add form lists when its tracker can
 /// (`Tracker::lists_open`).
@@ -46,6 +47,10 @@ const OPEN_ISSUES_SHOWN: usize = 5;
 
 const CREATE: &str = "Create";
 pub(super) const NO_WORKTREE: &str = "Don't create";
+/// The Chat row's default: a new conversation, the name's old ones kept.
+pub(super) const START_NEW: &str = "Start new";
+/// The agent added with Name left empty.
+const DEFAULT_AGENT: &str = "main";
 
 /// What the Add form's ticket field names in a Local files project whose prefix is `prefix`.
 #[derive(Debug, PartialEq)]
@@ -116,6 +121,35 @@ pub(super) fn focus_text(form: &mut Form) {
     if let Some(i) = form.fields.iter().position(|f| matches!(f.label, "Ticket" | "Name")) {
         form.focus = i;
     }
+}
+
+/// Looks up when each of `chats` was last written, but for those in `seen`, and adds it there.
+fn look_up_chats(chats: &[store::ClosedAgent], seen: &mut HashMap<String, Option<SystemTime>>) {
+    for cli in Cli::ALL {
+        let new = chats.iter().filter(|c| c.cli == cli && !seen.contains_key(&c.session_id));
+        let sids: Vec<&str> = new.map(|c| c.session_id.as_str()).collect();
+        for (sid, path) in sids.iter().zip(cli.transcripts(&sids)) {
+            let written = path.and_then(|p| p.metadata().ok()?.modified().ok());
+            seen.insert((*sid).to_string(), written);
+        }
+    }
+}
+
+/// How the Chat row offers to resume `chats[i]`, of a name's old chats. Those in one CLI are
+/// numbered, 1 the last closed.
+fn resume_text(chats: &[store::ClosedAgent], i: usize) -> String {
+    let cli = chats[i].cli;
+    let same = |chats: &[store::ClosedAgent]| chats.iter().filter(|c| c.cli == cli).count();
+    let text = resume_choice(cli);
+    match same(chats) {
+        1 => text,
+        n => format!("{text} ({} of {n})", same(&chats[..=i])),
+    }
+}
+
+/// The Chat row's choice that resumes a chat in `cli`, which the close dialog names too.
+pub fn resume_choice(cli: Cli) -> String {
+    format!("Resume the {} chat", cli.label())
 }
 
 impl App {
@@ -565,20 +599,80 @@ impl App {
         self.mode = Mode::Form(f);
     }
 
-    pub(super) fn update_ticket_hint(&self, form: &mut Form) {
-        let cli = Cli::from_label(&form.value("CLI"));
-        if let Some(f) = form.field_mut("CLI") {
-            f.hint = if cli.messages_agents() {
-                "the coding CLI the session runs"
-            } else {
-                "messages to and from it go through taskman"
-            }
-            .into();
+    /// The Add form's Chat row, under Name: start new, or resume a chat a closed agent of that name
+    /// left in project `p`; no row when there's none, or with `p` None (Type is Ticket). Resuming
+    /// sets CLI to the one the chat is in, as only that one can open it, and choosing another CLI
+    /// goes back to starting new. A choice is known by the chat's session id, so it never carries
+    /// over to another name's or project's chat.
+    fn update_chat_row(&self, form: &mut Form, p: Option<usize>) {
+        let typed = form.field("Name").or_else(|| form.field("Ticket")).map(|f| f.value.trim());
+        let name = typed.filter(|n| !n.is_empty()).unwrap_or(DEFAULT_AGENT);
+        let mut chats = p.map(|p| self.old_chats(p, name)).unwrap_or_default();
+        let name = store::slug(name);
+        look_up_chats(&chats, &mut form.chats_seen);
+        chats.retain(|c| form.chats_seen.get(&c.session_id).is_some_and(Option::is_some));
+        let picked = form.field("Chat").and_then(Field::chosen_id).unwrap_or_default();
+        let mut picked = chats.iter().find(|c| c.session_id == picked);
+        let cli = form.value("CLI");
+        // Still on the chat that set CLI, which says another now: the user changed it.
+        if let (Some(c), Some((sid, _))) = (picked, &form.resuming)
+            && *sid == c.session_id
+            && cli != c.cli.label()
+        {
+            (picked, form.resuming) = (None, None);
         }
-        // Said once, the first time someone picks Codex.
-        form.note = (!cli.is_default() && !self.prefs.codex_explained).then(|| {
-            "Keep a project's tickets on one CLI; use the other for one-offs, like a review.".into()
-        });
+        let before = form.resuming.take().map(|(_, cli)| cli);
+        match picked {
+            Some(c) => {
+                form.set("CLI", c.cli.label());
+                form.resuming = Some((c.session_id.clone(), before.unwrap_or(cli)));
+            }
+            None => {
+                if let Some(before) = before {
+                    form.set("CLI", before);
+                }
+            }
+        }
+        let at = form.fields.iter().position(|f| f.label == "Chat");
+        if chats.is_empty() {
+            if let Some(at) = at {
+                form.fields.remove(at);
+                form.focus = form.focus.min(form.fields.len() - 1);
+            }
+            return;
+        }
+        let texts: Vec<String> = (0..chats.len()).map(|i| resume_text(&chats, i)).collect();
+        let hint = match (picked, &chats[..]) {
+            (Some(c), _) => {
+                let written = form.chats_seen.get(&c.session_id).copied().flatten();
+                let age = written.and_then(|at| at.elapsed().ok());
+                let secs = age.unwrap_or_default().as_secs().cast_signed();
+                let used = format!("last used {}", util::ago_words(secs));
+                match &c.role {
+                    Some(_) => format!("{used}; its role comes back too, unless you give one"),
+                    None => used,
+                }
+            }
+            (None, [c]) => {
+                format!("\"{name}\" has an old {} chat; ←/→ to resume it", c.cli.label())
+            }
+            (None, _) => format!("\"{name}\" has {} old chats; ←/→ to resume one", chats.len()),
+        };
+        let value = picked
+            .and_then(|c| chats.iter().position(|o| o.session_id == c.session_id))
+            .map_or_else(|| START_NEW.to_string(), |i| texts[i].clone());
+        let choices = std::iter::once(START_NEW.to_string()).chain(texts).collect();
+        let mut row = Field::choice("Chat", choices, value, hint);
+        row.ids = std::iter::once(String::new())
+            .chain(chats.iter().map(|c| c.session_id.clone()))
+            .collect();
+        match at {
+            Some(at) => form.fields[at] = row,
+            None => form.fields.push(row),
+        }
+    }
+
+    pub(super) fn update_ticket_hint(&self, form: &mut Form) {
         // Tickets come from a tracker: without one, a project has agents only.
         let tracker = self
             .projects
@@ -600,7 +694,7 @@ impl App {
             f.choices = kinds;
         }
         // Agents run in the main checkout, so the Worktree and Base rows are the agent's role
-        // instead; the Ticket or Name field stays last.
+        // instead; the Ticket or Name field stays after them, with only an old chat's row below.
         let agent = form.value("Type") == "Agent";
         if agent != form.field("Role").is_some() {
             let focused = form.fields[form.focus].label;
@@ -627,6 +721,20 @@ impl App {
             form.focus_on(focused);
         }
         let p = self.projects.iter().position(|p| p.name == form.value("Project"));
+        self.update_chat_row(form, p.filter(|_| agent));
+        let cli = Cli::from_label(&form.value("CLI"));
+        if let Some(f) = form.field_mut("CLI") {
+            f.hint = if cli.messages_agents() {
+                "the coding CLI the session runs"
+            } else {
+                "messages to and from it go through taskman"
+            }
+            .into();
+        }
+        // Said once, the first time someone picks Codex.
+        form.note = (!cli.is_default() && !self.prefs.codex_explained).then(|| {
+            "Keep a project's tickets on one CLI; use the other for one-offs, like a review.".into()
+        });
         // The ticket's key, or the agent's name: one field, relabelled with the type.
         let lists = |p: &usize| self.projects[*p].tracker.as_ref().is_some_and(Tracker::lists_open);
         let listing = p.filter(|p| !agent && lists(p));
@@ -685,14 +793,15 @@ impl App {
         let input = form.value(if agent { "Name" } else { "Ticket" });
         let cli = Cli::from_label(&form.value("CLI"));
         if agent {
-            let name = if input.is_empty() { "main" } else { &input };
+            let name = if input.is_empty() { DEFAULT_AGENT } else { &input };
+            let chat = form.field("Chat").and_then(Field::chosen_id).filter(|id| !id.is_empty());
             let role = Some(form.value("Role")).filter(|r| !r.is_empty());
             let new_role = if role.is_some() {
                 format!("; its new role applies when its session restarts ({} R)", keys::prefix())
             } else {
                 String::new()
             };
-            match self.add_agent_as(p, name, cli, role, true, Self::sandbox_chosen(form))? {
+            match self.add_agent_as(p, name, cli, role, true, Self::sandbox_chosen(form), chat)? {
                 Added::Open(_) => self.toast(format!(
                     "✦ {} is already open in {}; switched to it{new_role}",
                     store::slug(name),

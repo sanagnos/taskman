@@ -33,7 +33,9 @@ to a minute for the user's answer.
                   title and description and creates the ticket only once they approve
   --description TEXT
                   with one --new: the new ticket's description (Markdown)
-  --agent NAME    a project agent instead of a ticket
+  --agent NAME    a project agent instead of a ticket. It starts a new conversation, also when an
+                  agent closed earlier had the name: that one's chat is kept, for the user to
+                  resume from taskman's Add form
   --role TEXT     with --agent: a standing instruction added to the agent's startup brief, such
                   as \"Test PRs against their tickets\". Not a first message: the agent waits until
                   messaged. On an agent that's already open, it replaces the role from its next
