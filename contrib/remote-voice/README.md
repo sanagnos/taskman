@@ -40,9 +40,16 @@ The fix is for that exact version of the plugin. On any other box the setup leav
 
 ## Remove it
 
+For every box, then the Mac:
+
 ```bash
-./voice.sh undo          # every box, then the Mac
-./voice.sh undo mybox    # that box only
+./voice.sh undo
+```
+
+For one box only:
+
+```bash
+./voice.sh undo mybox
 ```
 
 It removes the packages it added, after listing them. It leaves any that you've asked apt or Homebrew for yourself since, except the ones it asks for itself, where it can't tell: `pulseaudio-utils`, `alsa-utils`, `sox`, `libsox-fmt-pulse` and `libasound2-plugins` on the box, and `pulseaudio` on the Mac. On the box, it stops if that would take others along: read apt's list before you say yes. On the Mac, it also leaves any that another package now needs, and it can't take back Homebrew's upgrades of packages you already had. `./voice.sh undo --keep-packages` leaves the packages on both, and `./voice.sh undo --forget mybox` is for a box that's gone.
