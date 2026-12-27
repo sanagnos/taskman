@@ -344,6 +344,12 @@ impl Gh {
         }
     }
 
+    /// Whether gh or its login is what's missing, not something of the folder's: installing it or
+    /// logging in is what brings PRs back, and `ctrl+a r` then looks again.
+    pub fn lost(self) -> bool {
+        matches!(self, Gh::Missing | Gh::LoggedOut | Gh::NotAccount | Gh::TooOld)
+    }
+
     /// Whether this is worth saving as the last known answer: what gh said, not that it didn't.
     pub fn saved(self) -> bool {
         self != Gh::Unanswered
@@ -563,7 +569,12 @@ fn remotes(text: &str) -> Vec<Remote> {
         if out.iter().any(|r| r.name == name) {
             continue;
         }
-        if let (Some(host), Some(repo)) = (remote_host(url), remote_repo(url)) {
+        if let (Some(mut host), Some(repo)) = (remote_host(url), remote_repo(url)) {
+            // An SSH alias like github-work: gh resolves it in a remote's URL, but not in the
+            // `--hostname` taskman passes. Read as github.com, as the readiness check does.
+            if host.contains("github") && !host.contains('.') && !url.starts_with("http") {
+                host = "github.com".into();
+            }
             out.push(Remote { name: name.into(), host, repo });
         }
     }
@@ -575,7 +586,8 @@ fn remotes(text: &str) -> Vec<Remote> {
 pub struct DefaultRepo {
     /// `acme/web`.
     pub name: String,
-    /// Its remote's host as gh resolves it: `github.com` for an SSH alias like `github.com-work`.
+    /// Its remote's host as gh resolves it: `github.com` for an SSH alias like `github.com-work`
+    /// or `github-work`.
     pub host: String,
     /// Whether the GitHub remotes name more than one repository, so `gh repo set-default` matters.
     pub several: bool,
@@ -1863,6 +1875,14 @@ mod tests {
             host(&remotes("origin\tgit@git.acme.example:acme/web.git (fetch)\n"), "").as_deref(),
             Some("git.acme.example")
         );
+        // gh takes `--hostname` as it is, unlike a remote's host, so an alias is never passed on.
+        let of = |url: &str| host(&remotes(&format!("origin\t{url} (fetch)\n")), "");
+        for url in ["git@github-work:acme/web.git", "ssh://git@acme-github/acme/web"] {
+            assert_eq!(of(url).as_deref(), Some("github.com"), "{url}");
+        }
+        // Not a server's own name, nor a host in an https URL, where ssh's aliases don't apply.
+        assert_eq!(of("git@github.acme.example:a/b.git").as_deref(), Some("github.acme.example"));
+        assert_eq!(of("https://github/acme/web.git").as_deref(), Some("github"));
     }
 
     fn numbers((best, closed): (Option<&Candidate>, Option<u64>)) -> (Option<u64>, Option<u64>) {

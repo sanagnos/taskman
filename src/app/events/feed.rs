@@ -137,6 +137,31 @@ fn prs_of_another_repository_or_an_unknown_one_have_no_events() {
     assert_eq!(noted().len(), 1);
 }
 
+/// A merge noted just before its ticket closes is still told to an agent whose next wait starts
+/// after that: the command takes the keys of tickets closed lately too.
+#[test]
+fn a_ticket_closed_after_its_merge_is_still_told_of() {
+    let mut app = acme_app();
+    let repo = Path::new("/src/acme");
+    found(&mut app, "ENG-52", pr_52());
+    found(&mut app, "ENG-52", crate::github::Pr { state: PrState::Merged, ..pr_52() });
+    let i = index(&app, "ENG-52");
+    assert!(app.close_at(i).is_ok());
+    let told = |saved: &Saved, key: &str| events::keys_of(saved, repo).iter().any(|k| k == key);
+    assert!(told(&saved(), "ENG-52"));
+    assert!(!events::keys_of(&saved(), Path::new("/src/notes")).contains(&"ENG-52".to_string()));
+    // Agents have no events, closed or not.
+    let i = index(&app, "acme-lead");
+    assert!(app.close_at(i).is_ok());
+    assert!(!told(&saved(), "acme-lead"));
+    // Only the newest are kept.
+    let project = &mut app.projects[0];
+    for n in 1..=100 {
+        project.note_closed(&format!("OPS-{n}"));
+    }
+    assert_eq!((project.closed_tickets.len(), project.closed_tickets[0].as_str()), (100, "OPS-1"));
+}
+
 /// ENG-52's PR as number `number`, with no checks: only its opening and closing are news.
 fn pr_52_as(number: u64) -> crate::github::Pr {
     crate::github::Pr { number, checks: Vec::new(), ..pr_52() }

@@ -604,6 +604,76 @@ fn the_pr_panel_draws_from_the_saved_gh_check_until_the_new_one_answers() {
     assert_eq!(saved().ui.github, [(acme.clone(), Gh::LoggedOut)].into());
 }
 
+/// A login that goes while taskman runs takes the PR rows and panel with it, so it's said, once,
+/// with what brings them back; not for a folder that showed none.
+#[test]
+fn losing_gh_says_that_prs_are_hidden_and_how_to_get_them_back() {
+    use crate::github::Gh;
+    let acme = std::path::PathBuf::from("/src/acme");
+    let lost = "PRs are hidden: gh isn't logged in; run gh auth login, then ctrl+a r";
+    let fails = |app: &mut App| {
+        app.fetches += 1;
+        let (n, i) = (app.fetches, index(app, "ENG-52"));
+        app.tickets[i].pr.start(n);
+        let id = (acme.clone(), "ENG-52".to_string());
+        app.tx.send(Msg::Pr(n, id, Box::new(Err(Gh::LoggedOut.why().into())), None)).unwrap();
+        app.drain_messages();
+    };
+    let mut app = acme_app();
+    assert!(app.panels().1);
+    fails(&mut app);
+    assert!(!app.panels().1);
+    assert_eq!(toast(&app), Some(lost));
+    // Until a key, as whoever is away would miss a few seconds of it, and once.
+    assert_eq!(app.toast.as_ref().map(|t| t.level), Some(crate::app::toasts::Level::Error));
+    app.toast = None;
+    fails(&mut app);
+    app.tx.send(Msg::Gh(acme.clone(), None, None, Gh::LoggedOut)).unwrap();
+    app.drain_messages();
+    assert_eq!(toast(&app), None);
+
+    // A check that finds gh gone says it too, but one that never found it has nothing to say.
+    let check = |app: &mut App, gh: Gh| {
+        app.tx.send(Msg::Gh(acme.clone(), None, None, gh)).unwrap();
+        app.drain_messages();
+    };
+    check(&mut app, Gh::Ready);
+    check(&mut app, Gh::Missing);
+    assert_eq!(
+        toast(&app),
+        Some(
+            "PRs are hidden: gh isn't installed; get it from https://cli.github.com, then ctrl+a r"
+        )
+    );
+    // The login of a project's own gh account too.
+    app.toast = None;
+    check(&mut app, Gh::Ready);
+    check(&mut app, Gh::NotAccount);
+    let said = toast(&app).unwrap_or_default();
+    assert!(said.starts_with("PRs are hidden: gh isn't logged in as the project's"), "{said}");
+    let mut app = offline(crate::app::test_support::acme());
+    check(&mut app, Gh::LoggedOut);
+    assert_eq!(toast(&app), None);
+}
+
+/// `ctrl+a r` after logging in again checks every project that lost gh, not only the selected one.
+#[test]
+fn a_refresh_checks_every_project_that_lost_gh() {
+    use crate::github::Gh;
+    let mut app = acme_app();
+    let notes = std::path::PathBuf::from("/src/notes");
+    app.gh_checks.clear();
+    app.github.insert(notes.clone(), Gh::NoRemote);
+    app.refresh_selected();
+    assert!(!app.gh_checks.contains_key(&notes));
+    for gh in [Gh::LoggedOut, Gh::Missing, Gh::NotAccount] {
+        app.gh_checks.clear();
+        app.github.insert(notes.clone(), gh);
+        app.refresh_selected();
+        assert!(app.gh_checks.contains_key(&notes), "{gh:?}");
+    }
+}
+
 /// gh not answering (a locked keyring, a stalled proxy) says nothing about the setup: a folder
 /// keeps the answer it had, saved and shown, and only one never answered for says gh didn't.
 #[test]
