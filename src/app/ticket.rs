@@ -58,6 +58,8 @@ pub struct TicketView {
     pub status: Status,
     pub jira: Remote<Issue>,
     pub pr: Remote<Option<Pr>>,
+    /// Whether that PR is the ticket's own (`Lookup::own`).
+    pub(super) own_pr: bool,
     /// When no PR is shown: the newest one closed without merging, for a note.
     pub closed_pr: Option<u64>,
     pub jira_scroll: u16,
@@ -228,6 +230,7 @@ impl TicketView {
             status: Status::new(),
             jira: Remote::new(),
             pr: Remote::new(),
+            own_pr: false,
             closed_pr: None,
             jira_scroll: 0,
             latest_message: None,
@@ -619,6 +622,7 @@ impl TicketView {
         let worktree = worktree.filter(|_| !own);
         let res = res.map(|found| {
             self.feed_pr(&found);
+            self.own_pr = found.own;
             // Adopt an open PR's branch; forget a remembered branch that's gone. A fork's branch
             // isn't the ticket's: anyone can open a PR that says it closes the issue.
             if let Some(p) = &found.pr
@@ -1466,7 +1470,7 @@ mod tests {
     }
 
     fn found(pr: Option<Pr>, closed: Option<u64>, branch_gone: bool) -> Result<Lookup, String> {
-        Ok(Lookup { pr, closed, weighed: Vec::new(), elsewhere: false, branch_gone })
+        Ok(Lookup { pr, closed, weighed: Vec::new(), elsewhere: false, own: true, branch_gone })
     }
 
     #[test]

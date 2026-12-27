@@ -1035,7 +1035,10 @@ impl App {
         {
             return gh_auth::not_a_login(&login);
         }
-        gh.why().to_string()
+        match gh.lost() {
+            true => format!("{}, then {} r", gh.why(), crate::keys::prefix()),
+            false => gh.why().to_string(),
+        }
     }
 
     /// Asks gh which accounts it's logged into on `host`, in the background, unless it's listing
@@ -1219,6 +1222,7 @@ impl App {
             tracker: None,
             collapsed: false,
             closed_agents: Vec::new(),
+            closed_tickets: Vec::new(),
             worktrees: WorktreePrefs::default(),
             github_account: None,
             sandboxed: false,
@@ -1352,12 +1356,15 @@ impl App {
             .map(String::from);
         let closed_agents =
             existing.map(|p| self.projects[p].closed_agents.clone()).unwrap_or_default();
+        let closed_tickets =
+            existing.map(|p| self.projects[p].closed_tickets.clone()).unwrap_or_default();
         let project = Project {
             name,
             repo,
             tracker: tracker.clone(),
             collapsed,
             closed_agents,
+            closed_tickets,
             worktrees,
             github_account,
             sandboxed: sandbox.on,

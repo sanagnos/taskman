@@ -303,12 +303,13 @@ impl App {
             let tv = &self.tickets[i];
             let merged =
                 matches!(&tv.pr.data, Some(Some(pr)) if pr.state == github::PrState::Merged);
-            if close.merged && tv.t.agent.is_none() && !merged {
-                let not = match &tv.pr.error {
-                    Some(e) => close::Outcome::Unchecked(e.clone()),
-                    None => close::Outcome::NotMerged(
-                        tv.pr.data.as_ref().and_then(|d| d.as_ref()).map(|pr| pr.number),
-                    ),
+            if close.merged && tv.t.agent.is_none() && !(merged && tv.own_pr) {
+                let shown = tv.pr.data.as_ref().and_then(|d| d.as_ref()).map(|pr| pr.number);
+                let not = match (&tv.pr.error, shown) {
+                    (Some(e), _) => close::Outcome::Unchecked(e.clone()),
+                    // Another's, which says nothing of this one's work.
+                    (None, Some(n)) if merged => close::Outcome::OnlyMentioned(n),
+                    (None, shown) => close::Outcome::NotMerged(shown),
                 };
                 steps.push((name, Step::Done(not)));
                 continue;

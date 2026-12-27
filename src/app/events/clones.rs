@@ -2001,6 +2001,9 @@ fn a_close_mid_turn_brings_its_commits_and_keeps_its_files() {
     let path = crate::untrusted::path(&r.path);
     let said = toast(&app).unwrap_or_default();
     assert!(said.contains(&format!("kept at {path}")) && said.contains("chmod"), "{said}");
+    // Beside the command that deletes it: what the fetch didn't bring.
+    let only = "Uncommitted files, stashes and other branches are only in the clone. It's closed";
+    assert!(said.contains(only), "{said}");
     let listed = app.closed_clones(&r.owner.repo).unwrap_or_default();
     assert!(listed.contains("Kept clones, closed off") && listed.contains(&path), "{listed}");
     assert_eq!(mode_of(&r.path), 0, "not closed off");

@@ -28,7 +28,7 @@ the tickets close when it starts.
   KEY             a ticket number (52), key (ENG-52) or link, each a whole argument: a key
                   inside a phrase is refused. On GitHub Issues also '#52', quoted so the shell
                   keeps it. Several at once
-  --merged        only tickets whose PR has merged; without KEY, every such ticket in the
+  --merged        only tickets whose own PR has merged; without KEY, every such ticket in the
                   project (in every project, run outside one)
   --keep-worktree close without removing any worktree
   --agent NAME    close a project agent instead
@@ -225,6 +225,8 @@ pub enum Outcome {
     NotOpen,
     /// With `--merged`: its PR, if it has one, hasn't merged.
     NotMerged(Option<u64>),
+    /// With `--merged`: this PR merged, but it only mentions the ticket (`Lookup::own`).
+    OnlyMentioned(u64),
     /// With `--merged`: its PR couldn't be looked up, so it stays open.
     Unchecked(String),
     /// Its session runs in another terminal (`taskman resume`), which holds its worktree.
@@ -341,6 +343,9 @@ pub fn line(name: &str, project: &str, o: &Outcome) -> Line {
             Line::ok(format!("{name}'s PR #{n} isn't merged: not closed"))
         }
         Outcome::NotMerged(None) => Line::ok(format!("{name} has no PR: not closed")),
+        Outcome::OnlyMentioned(n) => Line::ok(format!(
+            "PR #{n} merged, but it mentions {name} from another branch: not closed"
+        )),
         Outcome::Unchecked(e) => {
             Line::err(format!("couldn't look up {name}'s PR, so it stays open: {e}"))
         }
@@ -428,6 +433,7 @@ mod tests {
             }),
             collapsed: false,
             closed_agents: vec![],
+            closed_tickets: vec![],
             worktrees: Default::default(),
             github_account: None,
             sandboxed: false,
@@ -703,6 +709,10 @@ mod tests {
         assert_eq!(
             text(Outcome::NotMerged(Some(12))),
             Line::ok("ENG-52's PR #12 isn't merged: not closed")
+        );
+        assert_eq!(
+            text(Outcome::OnlyMentioned(30)),
+            Line::ok("PR #30 merged, but it mentions ENG-52 from another branch: not closed")
         );
         assert_eq!(text(Outcome::NotMerged(None)), Line::ok("ENG-52 has no PR: not closed"));
         assert!(!text(Outcome::Unchecked("gh isn't logged in".into())).ok);

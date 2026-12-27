@@ -537,6 +537,10 @@ impl App {
                     resume::Owner::Back if tv.away == Some(Away::HandedOff) => {
                         Some(Away::HandedOff)
                     }
+                    // The user brought it back, and its start waits for its CLI's version or gh's
+                    // token (`start_session`), so the file still says the last run. Marked back
+                    // again, that start would be refused.
+                    resume::Owner::Back if tv.away.is_none() && tv.start => None,
                     resume::Owner::Back => Some(Away::Back),
                     // `start_session` says why it can't start yet. Stopping is this TUI's own
                     // claim, kept above until the handed-off CLI is gone: nothing new.

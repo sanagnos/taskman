@@ -1141,7 +1141,8 @@ fn take_terminal(enhanced: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Undoes `take_terminal`: on quit, on a signal, on a panic, and while the editor runs.
+/// Undoes `take_terminal`: on quit, on a signal, on a panic, and while the editor runs. Also
+/// what the box's tmux took, when `taskman remote attach` loses its connection.
 fn release_terminal(enhanced: bool) {
     if enhanced {
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);

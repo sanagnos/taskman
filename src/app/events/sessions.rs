@@ -532,6 +532,41 @@ fn restarting_a_session_that_works_or_needs_you_asks_first() {
     assert_eq!(sent(&to_session), "", "the keys answered the dialog");
 }
 
+/// Handing a session off stops its CLI, so `prefix t` asks as `prefix R` does while a turn is
+/// under way or a question waits; idle, it hands off at once.
+#[test]
+fn handing_off_a_session_that_works_or_needs_you_asks_first() {
+    let (mut app, to_session) = at_eng_52();
+    let i = app.sel;
+    for state in [AgentState::Working, AgentState::Needs] {
+        app.tickets[i].status.state = state;
+        prefix(&mut app, KeyCode::Char('t'));
+        assert!(app.tickets[i].away.is_none(), "{state:?}: stopped without asking");
+        let screen = draw(&mut app, 80, 24);
+        assert!(screen.contains("Hand off ENG-52?"), "{screen}");
+        // A stray key doesn't answer it.
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(!matches!(app.mode, Mode::Normal));
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal) && app.tickets[i].away.is_none());
+    }
+    // Enter hands off the ticket it asked about, whatever is selected by then.
+    prefix(&mut app, KeyCode::Char('t'));
+    let other = index(&app, "ENG-53");
+    app.select(other);
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.tickets[i].away, Some(Away::Leaving(_))));
+    assert!(app.tickets[other].away.is_none());
+    assert_eq!(sent(&to_session), "", "the keys answered the dialog");
+
+    let (mut app, _) = at_eng_52();
+    let i = app.sel;
+    app.tickets[i].status.state = AgentState::Done;
+    prefix(&mut app, KeyCode::Char('t'));
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(matches!(app.tickets[i].away, Some(Away::Leaving(_))));
+}
+
 /// The dialog holds the ticket, not its place in the list: Enter restarts that one, and nothing
 /// once it's gone.
 #[test]

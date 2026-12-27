@@ -14,17 +14,15 @@ Then read [docs/design.md](docs/design.md). Several choices look simplifiable an
 
 Rust 1.88 or newer (edition 2024; the code uses `let` chains). With rustup, a clone builds with the Rust that `rust-toolchain.toml` names, the one CI uses.
 
-```bash
-cargo build                 # debug build: target/debug/taskman
-cargo test                  # unit tests live next to the code; tests/ drives the binary in a pty
-cargo nextest run --profile ci  # the tests as CI runs them, if you have cargo-nextest (.config/nextest.toml)
-cargo fmt                   # CI fails on unformatted code (rustfmt.toml)
-cargo clippy --all-targets -- -D warnings  # as CI runs it: zero warnings
-scripts/test-install.sh     # install.sh and `taskman update` against fake releases (after cargo build)
-scripts/test-release.sh     # release.sh against a local origin, with gh and cargo faked
-scripts/coverage.sh         # coverage per file, test-install.sh included (cargo install cargo-llvm-cov)
-cargo about generate --locked --fail about.hbs -o LICENSE-THIRD-PARTY   # after a dependency change (cargo install cargo-about@0.9.2 --locked --features cli, the version CI uses)
-```
+- `cargo build`: the debug build, `target/debug/taskman`
+- `cargo test`: unit tests live next to the code; `tests/` drives the binary in a pty
+- `cargo nextest run --profile ci`: the tests as CI runs them, if you have cargo-nextest (`.config/nextest.toml`)
+- `cargo fmt`: CI fails on unformatted code (`rustfmt.toml`)
+- `cargo clippy --all-targets -- -D warnings`: as CI runs it, zero warnings
+- `scripts/test-install.sh`: `install.sh` and `taskman update` against fake releases (after `cargo build`)
+- `scripts/test-release.sh`: `release.sh` against a local origin, with gh and cargo faked
+- `scripts/coverage.sh`: coverage per file, `test-install.sh` included (`cargo install cargo-llvm-cov`)
+- `cargo about generate --locked --fail about.hbs -o LICENSE-THIRD-PARTY`: after a dependency change (`cargo install cargo-about@0.9.2 --locked --features cli`, the version CI uses)
 
 CI runs fmt, clippy, the tests and the install and release scripts' tests on Linux and macOS (the tests weekly too), checks the oldest supported Rust on Linux, lints the workflows themselves with actionlint and zizmor (pinned versions, in ci.yml's `workflows` job; what actionlint is told to leave is in `.github/actionlint.yaml`, with why), runs `cargo deny` (deny.toml) for advisories, bans (wildcard versions; duplicate versions warn), licences and sources, and checks that `LICENSE-THIRD-PARTY` (the notices of the crates in the binary, which the release archives carry and `taskman --licenses` prints) matches `Cargo.lock`: after a dependency change, regenerate it with the `cargo about` command above and commit it. It also reports coverage on Linux, in the run's summary and as a notice on the pull request; nothing fails on the figure, and a failed coverage job leaves the run green, but a change to logic should come with tests that run it.
 
@@ -38,25 +36,25 @@ The TUI has unit tests that need no terminal. `src/app/test_support.rs` builds t
 
 ### Updating snapshots
 
-A change to what's drawn fails the screens' tests, each showing the difference, and leaves a `.snap.new` file beside the snapshot. If the new screen is what you meant:
+A change to what's drawn fails the screens' tests, each showing the difference, and leaves a `.snap.new` file beside the snapshot. If the new screen is what you meant, rewrite the snapshots (or run `cargo insta review`, with cargo-insta installed) and check each change:
 
 ```bash
-INSTA_UPDATE=always cargo test screens   # or `cargo insta review`, with cargo-insta installed
-git diff src/ui/snapshots/               # check each change
+INSTA_UPDATE=always cargo test screens
+git diff src/ui/snapshots/
 ```
 
 Commit the updated `.snap` files with the change, so reviewers see the screens it changes. A new screen gets its snapshot the same way.
 
 ## Trying the TUI
 
-To look at something by hand, drive the real binary in a detached tmux session, with its state and config kept away from your own:
+To look at something by hand, drive the real binary in a detached tmux session, with its state and config kept away from your own. `send-keys` presses keys, and `capture-pane` reads the screen (`-e` for colours):
 
 ```bash
 S=$(mktemp -d); mkdir -p $S/state/taskman
 tmux new-session -d -s tmtest -x 160 -y 40 \
   "env XDG_STATE_HOME=$S/state TASKMAN_CONFIG=$S/config.json target/debug/taskman"
-tmux send-keys -t tmtest C-a ,        # keys
-tmux capture-pane -p -t tmtest        # read the screen (-e for colours)
+tmux send-keys -t tmtest C-a ,
+tmux capture-pane -p -t tmtest
 ```
 
 Seed `$S/state/taskman/tickets.json` and `$S/config.json` to set up a scenario. Use `TASKMAN_CONFIG`, not `XDG_CONFIG_HOME`, to isolate the accounts file: `gh` keeps its login under `XDG_CONFIG_HOME` too. Quit with `ctrl+a q`, Enter, so the sessions it started stop. In tmux, send Escape on its own: Escape followed by a key arrives as Alt+key.

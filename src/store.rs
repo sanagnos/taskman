@@ -95,6 +95,10 @@ pub struct Project {
     /// Agents closed in this project, with their conversations, so adding the name again resumes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed_agents: Vec<ClosedAgent>,
+    /// Keys of the tickets closed lately, newest last (`Project::note_closed`): `taskman events`
+    /// still tells what was noted of them before they closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_tickets: Vec<String>,
     #[serde(default, skip_serializing_if = "WorktreePrefs::is_default")]
     pub worktrees: WorktreePrefs,
     /// The gh account its GitHub calls and sessions use, by login (`gh_auth`); None for gh's
@@ -129,6 +133,17 @@ pub struct Project {
 }
 
 impl Project {
+    /// How many closed tickets' keys are kept: far more than close between two of an agent's turns.
+    const CLOSED_KEPT: usize = 100;
+
+    /// Notes that ticket `key` closed, forgetting the oldest past `CLOSED_KEPT`.
+    pub fn note_closed(&mut self, key: &str) {
+        self.closed_tickets.retain(|k| k != key);
+        self.closed_tickets.push(key.to_string());
+        let over = self.closed_tickets.len().saturating_sub(Self::CLOSED_KEPT);
+        self.closed_tickets.drain(..over);
+    }
+
     /// Why a ticket can't be added to a project without a tracker.
     pub fn agents_only(&self) -> String {
         format!(
@@ -3011,6 +3026,7 @@ pub(crate) mod tests {
             tracker: None,
             collapsed: false,
             closed_agents: Vec::new(),
+            closed_tickets: Vec::new(),
             worktrees,
             github_account: None,
             sandboxed: false,

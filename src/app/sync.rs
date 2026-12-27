@@ -722,7 +722,12 @@ impl App {
         // A sandboxed ticket's branch, brought in from its clone.
         #[cfg(target_os = "linux")]
         self.want_import(self.sel, true);
-        let repos = self.selected().map(|tv| vec![tv.t.repo.clone()]).unwrap_or_default();
+        // And each project that lost gh: one login brings them all back (`gh_checked`).
+        let selected = self.selected().map(|tv| tv.t.repo.clone());
+        let lost = |repo: &PathBuf| self.github.get(repo).is_some_and(|gh| gh.lost());
+        let others = self.projects.iter().map(|p| p.repo.clone());
+        let others = others.filter(|repo| selected.as_ref() != Some(repo) && lost(repo));
+        let repos = selected.iter().cloned().chain(others).collect();
         self.check_github(repos);
     }
 
@@ -779,7 +784,9 @@ impl App {
     /// Takes a check's answer for `repo`; true if it changed what's known. gh not answering says
     /// nothing about the setup, so a folder with an answer keeps it, saved and shown (a PR panel
     /// isn't hidden for a keyring locked a moment), and only one without is `Unanswered`: never
-    /// answered for, or its answer dropped as its remotes had changed (`drain_messages`).
+    /// answered for, or its answer dropped as its remotes had changed (`drain_messages`). A folder
+    /// that could show PRs and has lost gh says so: they go from the screen, and nothing asks gh
+    /// again by itself. As an error, which stays until a key, since it's said once.
     fn gh_checked(&mut self, repo: PathBuf, gh: github::Gh) -> bool {
         use github::Gh;
         match (gh, self.github.get(&repo).copied().filter(|g| g.saved())) {
@@ -792,7 +799,11 @@ impl App {
             }
             _ => {
                 self.gh_unanswered.remove(&repo);
-                self.github.insert(repo, gh) != Some(gh)
+                let before = self.github.insert(repo.clone(), gh);
+                if before == Some(Gh::Ready) && gh.lost() {
+                    self.error(format!("PRs are hidden: {}", self.no_pr_panel(&repo)));
+                }
+                before != Some(gh)
             }
         }
     }
