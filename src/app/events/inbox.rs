@@ -297,6 +297,11 @@ fn close_merged_leaves_a_ticket_another_prs_title_mentions() {
     let said = reply("0005")[0].text.clone();
     assert_eq!(said, "PR #30 merged, but it mentions ENG-52 from another branch: not closed");
     assert!(!close("0006", true), "its own PR merged");
+    // Its worktree's removal replies once done: waited for, so it doesn't write after the test.
+    for (_, removal) in app.removing.drain(..) {
+        removal.join().unwrap();
+    }
+    assert!(reply("0006")[0].text.starts_with("Closed ENG-52"));
 }
 
 #[test]
