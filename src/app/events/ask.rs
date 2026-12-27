@@ -859,3 +859,28 @@ fn a_request_from_before_the_start_does_not_notify() {
     });
     assert!(!app.bell && shown.lock().unwrap().is_empty());
 }
+
+/// Two projects with an agent called lead: the dialogs say whose asks, and where a ticket goes.
+#[test]
+fn the_dialogs_name_the_project_that_asks() {
+    let asked = |item: &serde_json::Value| {
+        let mut app = board_app();
+        let oss = serde_json::json!({ "name": "oss", "repo": "/src/oss",
+            "tracker": { "provider": "github", "site": "acme/oss", "key": "OSS" } });
+        app.projects.push(serde_json::from_value(oss).unwrap());
+        request(
+            "0001",
+            &serde_json::json!({ "repo": "/src/oss", "from": "✦ lead",
+            "reply_by": crate::util::now() + 60, "items": [item] }),
+        );
+        app.take_inbox();
+        app.ask_next();
+        draw(&mut app, 120, 60)
+    };
+    let [_, agent, new] = each_kind("Run the tests");
+    let screen = asked(&new);
+    assert!(screen.contains("✦ lead asks to create a ticket in oss: GitHub Issues"), "{screen}");
+    assert!(screen.contains("(acme/oss)"), "{screen}");
+    let screen = asked(&agent);
+    assert!(screen.contains("✦ lead asks to add agent ✦ tester to oss"), "{screen}");
+}

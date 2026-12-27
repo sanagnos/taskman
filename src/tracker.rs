@@ -1045,6 +1045,24 @@ impl Provider {
 }
 
 impl Tracker {
+    /// Where its tickets are, for the user to tell it from another project's: the provider and the
+    /// site, workspace, repository or folder, with the project's key where a site has several.
+    pub fn place(&self) -> String {
+        let at = match self.provider {
+            Provider::Jira => format!("{}, {}", store::site_host(&self.site), self.key),
+            Provider::Linear => format!("{}, {}", self.site, self.key),
+            Provider::Github => self.site.clone(),
+            Provider::Local => self.folder.clone().unwrap_or_default(),
+        };
+        let at = at.trim_matches([',', ' ']);
+        let label = self.provider.label();
+        if at.is_empty() {
+            label.into()
+        } else {
+            crate::untrusted::line(&format!("{label} ({at})"))
+        }
+    }
+
     /// A ticket's page on this tracker; Local files have none.
     pub fn issue_url(&self, key: &str) -> Option<String> {
         match self.provider {
@@ -1132,6 +1150,32 @@ impl Tracker {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_trackers_place_tells_it_from_anothers() {
+        let place = |v: serde_json::Value| serde_json::from_value::<Tracker>(v).unwrap().place();
+        for (v, says) in [
+            (
+                serde_json::json!({ "provider": "jira", "site": "https://example.atlassian.net", "key": "ENG" }),
+                "Jira (example.atlassian.net, ENG)",
+            ),
+            (
+                serde_json::json!({ "provider": "linear", "site": "acme", "key": "ENG" }),
+                "Linear (acme, ENG)",
+            ),
+            (
+                serde_json::json!({ "provider": "github", "site": "acme/web", "key": "WEB" }),
+                "GitHub Issues (acme/web)",
+            ),
+            (
+                serde_json::json!({ "provider": "local", "site": "", "folder": "workplan", "key": "WP" }),
+                "Local files (workplan)",
+            ),
+            (serde_json::json!({ "provider": "local", "site": "", "key": "WP" }), "Local files"),
+        ] {
+            assert_eq!(place(v), says);
+        }
+    }
+
     /// A hand-edited config can leave ids empty: two accounts sharing one on a host each keep a
     /// client of their own, so neither signs in as the other, whichever else they differ in.
     #[test]
