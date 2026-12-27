@@ -1442,6 +1442,7 @@ fn close_dialog_for_an_agent() {
     let i = app.tickets.iter().position(|tv| tv.t.key == "acme-lead").unwrap();
     app.select(i);
     app.tickets[i].t.session_id = Some("sid-lead".into());
+    Cli::Claude.leave_transcript("sid-lead");
     app.on_key(crate::app::test_support::ctrl('a'));
     app.on_key(key(KeyCode::Char('x')));
     assert_snapshot!(draw(&mut app, 80, 24));

@@ -9,8 +9,9 @@ use super::{App, Field, Form, FormKind, List, Mode, SettingsItem};
 use crate::store::{self, Cli, Provider, Tracker};
 use crate::tracker::{self, Access, Listed};
 use crate::{github, keys, local, ticket_key, untrusted, util, worktree};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A project's open issues, which the Add form lists when its tracker can
 /// (`Tracker::lists_open`).
@@ -119,6 +120,18 @@ fn names_ticket(prefix: &str, input: &str) -> bool {
 pub(super) fn focus_text(form: &mut Form) {
     if let Some(i) = form.fields.iter().position(|f| matches!(f.label, "Ticket" | "Name")) {
         form.focus = i;
+    }
+}
+
+/// Looks up when each of `chats` was last written, but for those in `seen`, and adds it there.
+fn look_up_chats(chats: &[store::ClosedAgent], seen: &mut HashMap<String, Option<SystemTime>>) {
+    for cli in Cli::ALL {
+        let new = chats.iter().filter(|c| c.cli == cli && !seen.contains_key(&c.session_id));
+        let sids: Vec<&str> = new.map(|c| c.session_id.as_str()).collect();
+        for (sid, path) in sids.iter().zip(cli.transcripts(&sids)) {
+            let written = path.and_then(|p| p.metadata().ok()?.modified().ok());
+            seen.insert((*sid).to_string(), written);
+        }
     }
 }
 
@@ -594,8 +607,10 @@ impl App {
     fn update_chat_row(&self, form: &mut Form, p: Option<usize>) {
         let typed = form.field("Name").or_else(|| form.field("Ticket")).map(|f| f.value.trim());
         let name = typed.filter(|n| !n.is_empty()).unwrap_or(DEFAULT_AGENT);
-        let chats = p.map(|p| self.old_chats(p, name)).unwrap_or_default();
+        let mut chats = p.map(|p| self.old_chats(p, name)).unwrap_or_default();
         let name = store::slug(name);
+        look_up_chats(&chats, &mut form.chats_seen);
+        chats.retain(|c| form.chats_seen.get(&c.session_id).is_some_and(Option::is_some));
         let picked = form.field("Chat").and_then(Field::chosen_id).unwrap_or_default();
         let mut picked = chats.iter().find(|c| c.session_id == picked);
         let cli = form.value("CLI");
@@ -629,8 +644,8 @@ impl App {
         let texts: Vec<String> = (0..chats.len()).map(|i| resume_text(&chats, i)).collect();
         let hint = match (picked, &chats[..]) {
             (Some(c), _) => {
-                let written = c.cli.transcript(&c.session_id).and_then(|t| t.metadata().ok());
-                let age = written.and_then(|m| m.modified().ok()?.elapsed().ok());
+                let written = form.chats_seen.get(&c.session_id).copied().flatten();
+                let age = written.and_then(|at| at.elapsed().ok());
                 let secs = age.unwrap_or_default().as_secs().cast_signed();
                 let used = format!("last used {}", util::ago_words(secs));
                 match &c.role {

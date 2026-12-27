@@ -795,35 +795,56 @@ impl Cli {
     /// Where it keeps the transcript for conversation `sid`, if it still has one. Codex's is the
     /// rollout file whose end holds its limits (`limits::last_in`).
     pub fn transcript(self, sid: &str) -> Option<PathBuf> {
+        self.transcripts(&[sid]).pop().flatten()
+    }
+
+    /// The same for each of `sids`, in their order, in one look through its folder: Codex's has one
+    /// for every day it was used.
+    pub fn transcripts(self, sids: &[&str]) -> Vec<Option<PathBuf>> {
         let base = self.home();
+        let mut found = vec![None; sids.len()];
+        if sids.is_empty() {
+            return found;
+        }
+        let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
         match self {
-            Cli::Claude => std::fs::read_dir(base.join("projects"))
-                .ok()?
-                .flatten()
-                .map(|d| d.path().join(format!("{sid}.jsonl")))
-                .find(|p| p.exists()),
+            Cli::Claude => {
+                for dir in entries(&base.join("projects")).map(|d| d.path()) {
+                    for (sid, at) in sids.iter().zip(&mut found).filter(|(_, at)| at.is_none()) {
+                        *at = Some(dir.join(format!("{sid}.jsonl"))).filter(|p| p.exists());
+                    }
+                    if found.iter().all(Option::is_some) {
+                        break;
+                    }
+                }
+            }
             // Codex keeps sessions/YYYY/MM/DD/rollout-<timestamp>-<id>.jsonl.
             Cli::Codex => {
-                let suffix = format!("-{sid}.jsonl");
                 let mut dirs = vec![base.join("sessions")];
                 for _ in 0..3 {
                     dirs = dirs
                         .iter()
-                        .filter_map(|d| std::fs::read_dir(d).ok())
-                        .flatten()
-                        .flatten()
+                        .flat_map(|d| entries(d))
                         .map(|e| e.path())
                         .filter(|p| p.is_dir())
                         .collect();
                 }
-                dirs.iter()
-                    .filter_map(|d| std::fs::read_dir(d).ok())
-                    .flatten()
-                    .flatten()
-                    .find(|e| e.file_name().to_string_lossy().ends_with(&suffix))
-                    .map(|e| e.path())
+                let suffixes: Vec<String> = sids.iter().map(|s| format!("-{s}.jsonl")).collect();
+                for e in dirs.iter().flat_map(|d| entries(d)) {
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    if let Some(i) = suffixes.iter().position(|s| name.ends_with(s))
+                        && found[i].is_none()
+                    {
+                        found[i] = Some(e.path());
+                        if found.iter().all(Option::is_some) {
+                            break;
+                        }
+                    }
+                }
             }
         }
+        found
     }
 
     /// Leaves a transcript for conversation `sid` where it keeps them (`home`), for a project at
@@ -1228,5 +1249,14 @@ mod tests {
         assert_eq!(Cli::Codex.transcript("sid-3"), None);
         assert!(!Cli::Codex.has_conversation("d-2"), "only the whole id");
         assert!(!Cli::Claude.has_conversation("sid-2"));
+    }
+
+    #[test]
+    fn finds_several_transcripts_in_one_look() {
+        for cli in Cli::ALL {
+            let (a, b) = (cli.leave_transcript("sid-a"), cli.leave_transcript("sid-b"));
+            assert_eq!(cli.transcripts(&["sid-b", "sid-gone", "sid-a"]), [Some(b), None, Some(a)]);
+            assert!(cli.has_conversation("sid-a") && !cli.has_conversation("sid-gone"));
+        }
     }
 }

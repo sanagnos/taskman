@@ -1164,4 +1164,39 @@ fn a_new_agent_takes_nothing_the_closed_one_left() {
     let mut own = record.clone();
     own["session_id"] = "sid-new".into();
     assert_eq!(restart(&own).as_deref(), Some("sid-new"));
+    // With a chat of its own, the old one is where the user moved it (`taskman resume`, then the
+    // CLI's own /resume, with taskman closed).
+    let i = index(&app, "acme-planner");
+    app.tickets[i].t.session_id = Some("sid-new".into());
+    app.save();
+    assert_eq!(restart(&record).as_deref(), Some("sid-planner"));
+}
+
+/// Claude Code reports an id as it starts, before there's a transcript: nothing to resume, so the
+/// close dialog promises nothing.
+#[test]
+fn closing_an_agent_promises_a_chat_only_when_there_is_one() {
+    let mut app = acme_app();
+    let i = index(&app, "acme-lead");
+    app.select(i);
+    app.tickets[i].t.session_id = Some("sid-lead".into());
+    prefix(&mut app, KeyCode::Char('x'));
+    let screen = draw(&mut app, 100, 30);
+    assert!(screen.contains("It has no chat yet") && !screen.contains("is kept"), "{screen}");
+    app.on_key(key(KeyCode::Esc));
+    store::Cli::Claude.leave_transcript("sid-lead");
+    prefix(&mut app, KeyCode::Char('x'));
+    assert!(draw(&mut app, 100, 30).contains("Its Claude chat is kept"));
+}
+
+/// Looking for transcripts walks the CLI's folders, so an open form does it once for each chat.
+#[test]
+fn the_form_looks_an_old_chat_up_once() {
+    let mut app = acme_app();
+    old_chat(&mut app, "main", store::Cli::Codex, "sid-main", None);
+    prefix(&mut app, KeyCode::Char('n'));
+    assert!(chat(&app).is_some());
+    std::fs::remove_file(store::Cli::Codex.transcript("sid-main").unwrap()).unwrap();
+    type_text(&mut app, "main");
+    assert!(chat(&app).is_some(), "looked up again");
 }

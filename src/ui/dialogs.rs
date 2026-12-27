@@ -77,12 +77,11 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 })
                 .unwrap_or_default();
             let question = format!("Close {name}?");
-            let chat = app.selected().filter(|tv| tv.t.session_id.is_some()).map(|tv| tv.t.cli);
             let checked = app.close_checking.is_some()
                 || app.close_check.is_some()
                 || app.close_unchecked.is_some();
             if agent {
-                let detail = match chat {
+                let detail = match app.close_chat {
                     Some(cli) => format!(
                         "Stops its session. Its {} chat is kept: add an agent called {name} and \
                          choose \"{}\" to go on with it.",

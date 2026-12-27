@@ -13,6 +13,8 @@ use super::{App, Mode};
 use crate::keys;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::time::SystemTime;
 
 /// A form field: free text, with a cursor, or a choice cycled with ←/→ when `choices` is
 /// non-empty.
@@ -307,6 +309,10 @@ pub struct Form {
     /// The Add form, while Chat is on an old chat: its session id, and the CLI chosen before it,
     /// which comes back when Chat leaves it (`App::update_chat_row`).
     pub(super) resuming: Option<(String, String)>,
+    /// The Add form: when each old chat looked up so far was last written, by its session id; None
+    /// for one whose transcript is gone. Kept while the form is open, as looking on every key
+    /// would hold them up (`Cli::transcripts`).
+    pub(super) chats_seen: HashMap<String, Option<SystemTime>>,
     /// How far a form taller than its pane is scrolled: kept from frame to frame, as `Field::view`
     /// is, so the form moves only when the focused field would leave the view.
     pub view: Cell<super::Scroll>,
@@ -331,6 +337,7 @@ impl Form {
             gh_host: None,
             spent: None,
             resuming: None,
+            chats_seen: HashMap::new(),
             view: Cell::default(),
         }
     }

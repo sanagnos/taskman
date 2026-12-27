@@ -491,6 +491,9 @@ pub struct App {
     /// While the close dialog is open: why the ticket's worktree couldn't be checked (git failed),
     /// so the dialog offers nothing and says so; the worktree stays.
     pub close_unchecked: Option<String>,
+    /// The CLI of the chat the agent in the close dialog leaves to resume, if it has one: looked
+    /// up as the dialog opens.
+    pub close_chat: Option<store::Cli>,
     /// While the close dialog waits for its worktree check (`confirm_close`): the check's id and
     /// the ticket it's for. Its answer counts only while both still match.
     pub close_checking: Option<(u64, Id)>,
@@ -739,6 +742,7 @@ impl App {
             gh_checks: Default::default(),
             close_check: None,
             close_unchecked: None,
+            close_chat: None,
             close_checking: None,
             asking: Default::default(),
             refusing: Vec::new(),

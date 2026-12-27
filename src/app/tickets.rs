@@ -425,7 +425,8 @@ impl App {
             None => None,
             Some(sid) => {
                 let chat = self.old_chats(p, &name).into_iter().find(|c| c.session_id == sid);
-                let Some(chat) = chat else {
+                let there = |c: &store::ClosedAgent| c.cli.has_conversation(sid);
+                let Some(chat) = chat.filter(there) else {
                     return Err(format!("✦ {name}'s old chat is gone: set Chat to {START_NEW}"));
                 };
                 self.projects[p].closed_agents.retain(|c| !c.is_chat(chat.cli, sid));
@@ -474,10 +475,10 @@ impl App {
         Ok(Added::New(self.show_added(p, focus)))
     }
 
-    /// The chats of project `p`'s closed agents called `name` that can be resumed, the last closed
-    /// first: those whose transcript is still there and that no session has now (one can have
-    /// moved onto a closed agent's with its CLI's own `/resume`). None while an agent by that name
-    /// is open, as adding it only switches to it. Looks for the transcripts on the disk.
+    /// The chats of project `p`'s closed agents called `name`, the last closed first, but for those
+    /// a session has now (one can have moved onto a closed agent's with its CLI's own `/resume`).
+    /// None while an agent by that name is open, as adding it only switches to it. Whether each can
+    /// be resumed is up to its transcript still being there.
     pub(super) fn old_chats(&self, p: usize, name: &str) -> Vec<store::ClosedAgent> {
         let (name, project) = (store::slug(name), &self.projects[p]);
         if self.tickets.iter().any(|tv| tv.t.is_agent(&project.repo, &name)) {
@@ -486,11 +487,7 @@ impl App {
         let open =
             |sid: &str| self.tickets.iter().any(|tv| tv.t.session_id.as_deref() == Some(sid));
         let named = project.closed_agents.iter().rev().filter(|c| c.name == name);
-        named
-            .filter(|c| !c.session_id.is_empty() && !open(&c.session_id))
-            .filter(|c| c.cli.has_conversation(&c.session_id))
-            .cloned()
-            .collect()
+        named.filter(|c| !c.session_id.is_empty() && !open(&c.session_id)).cloned().collect()
     }
 
     /// Whether a normal ticket `t` would run what a sandboxed session committed, which the user
@@ -635,6 +632,11 @@ impl App {
             return self.warn(e);
         }
         (self.close_check, self.close_unchecked, self.close_checking) = (None, None, None);
+        // An agent's CLI reports its id as it starts, before it has written a transcript to resume.
+        self.close_chat = self.tickets.get(self.sel).and_then(|tv| {
+            let sid = tv.t.session_id.as_deref().filter(|_| tv.t.agent.is_some())?;
+            tv.t.cli.has_conversation(sid).then_some(tv.t.cli)
+        });
         self.mode = Mode::ConfirmClose;
         // Not a worktree of taskman's, or a sandboxed ticket, whose clone the close keeps (or,
         // never ready, takes away): the dialog offers nothing.
@@ -750,8 +752,8 @@ impl App {
         {
             self.projects[p].note_closed(&tv.t.key);
         }
-        // Beside the chats of others closed under its name, never in place of one. Without a chat
-        // there's nothing to resume, so nothing to keep.
+        // Beside the chats of others closed under its name, never in place of one. Kept also when
+        // its transcript isn't found, which may be only for now; without an id there's no chat.
         if let Some(name) = &tv.t.agent
             && let Some(session_id) = tv.t.session_id.clone()
             && let Some(p) = p
