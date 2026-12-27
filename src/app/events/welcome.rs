@@ -376,7 +376,7 @@ fn another_session_is_not_held_while_the_first_starts() {
     enter(&mut app);
     let first = attach(&mut app, "home-main", "");
     assert!(draw(&mut app, 80, 24).contains("Starting Claude"));
-    app.add_agent_as(0, "tester", Cli::Claude, None, false, false).unwrap();
+    app.add_agent_as(0, "tester", Cli::Claude, None, false, false, None).unwrap();
     let to_other = attach(&mut app, "home-tester", "Do you want to proceed?");
     let other = app.tickets.iter().position(|tv| tv.t.key == "home-tester").unwrap();
     app.tickets[other].status.state = AgentState::Needs;

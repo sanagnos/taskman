@@ -39,7 +39,7 @@ use tickets::ClosedCreating;
 pub use toasts::{Level, Toast};
 
 mod accounts;
-mod add_form;
+pub mod add_form;
 mod answer;
 pub mod ask;
 // Linux only, as sandboxed sessions are (`clone::folder`).
@@ -491,6 +491,9 @@ pub struct App {
     /// While the close dialog is open: why the ticket's worktree couldn't be checked (git failed),
     /// so the dialog offers nothing and says so; the worktree stays.
     pub close_unchecked: Option<String>,
+    /// The CLI of the chat the agent in the close dialog leaves to resume, if it has one: looked
+    /// up as the dialog opens.
+    pub close_chat: Option<store::Cli>,
     /// While the close dialog waits for its worktree check (`confirm_close`): the check's id and
     /// the ticket it's for. Its answer counts only while both still match.
     pub close_checking: Option<(u64, Id)>,
@@ -627,6 +630,7 @@ impl App {
                     resume::Owner::Outside(_)
                 )
             },
+            |sid| saved.projects.iter().any(|p| p.closed_chat(sid)),
         );
         let mut app = Self::from_saved(exe, saved, config, update::Updater::new(exe), wake);
         // From here the guard goes by the records in memory, not the file.
@@ -738,6 +742,7 @@ impl App {
             gh_checks: Default::default(),
             close_check: None,
             close_unchecked: None,
+            close_chat: None,
             close_checking: None,
             asking: Default::default(),
             refusing: Vec::new(),
@@ -1618,7 +1623,7 @@ mod tests {
         std::fs::write(old("ENG-52").with_extension("gh"), "1").unwrap();
         std::fs::write(old("acme-lead"), record("sid-lead", 10)).unwrap();
         let in_dir = |t: &Ticket| store::status_file_in(&status, &t.repo, &t.key);
-        assert!(take_leftover_status(&mut saved.tickets, in_dir, old, |_| false));
+        assert!(take_leftover_status(&mut saved.tickets, in_dir, old, |_| false, |_| false));
         let ids: Vec<_> = saved.tickets.iter().map(|t| t.session_id.as_deref()).collect();
         assert_eq!(ids, [Some("sid-52-new"), Some("sid-53"), Some("sid-lead"), None]);
         assert!(
@@ -1660,7 +1665,7 @@ mod tests {
         std::fs::write(old("WP-1"), record("sid-wp", 30)).unwrap();
         std::fs::create_dir_all(in_dir(&saved.tickets[4]).parent().unwrap()).unwrap();
         std::fs::write(in_dir(&saved.tickets[4]), record("sid-acme-wp", 40)).unwrap();
-        assert!(take_leftover_status(&mut saved.tickets, in_dir, old, |_| false));
+        assert!(take_leftover_status(&mut saved.tickets, in_dir, old, |_| false, |_| false));
         assert_eq!(saved.tickets[3].session_id, None);
         assert_eq!(saved.tickets[4].session_id.as_deref(), Some("sid-acme-wp"));
         assert!(!old("WP-1").exists());
@@ -1668,7 +1673,7 @@ mod tests {
         // The agent's last session switched onto ENG-52's conversation (a Claude Code race): the
         // agent keeps its own, so the two never resume one conversation.
         std::fs::write(in_dir(&saved.tickets[2]), record("sid-52-new", 50)).unwrap();
-        assert!(!take_leftover_status(&mut saved.tickets, in_dir, old, |_| false));
+        assert!(!take_leftover_status(&mut saved.tickets, in_dir, old, |_| false, |_| false));
         assert_eq!(saved.tickets[2].session_id.as_deref(), Some("sid-lead"));
         let _ = std::fs::remove_dir_all(&dir);
     }

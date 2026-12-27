@@ -428,13 +428,20 @@ fn inferred_state(s: &Seen) -> Option<AgentState> {
 /// no longer running, so they go, but first each ticket takes the latest session id from them, in
 /// case its conversation changed after taskman last saved (a crash, say). A file at the old path,
 /// by key alone, is from a session an older taskman started; it's the ticket's only when no other
-/// project has that key. Returns whether a session id changed or a fork ended, either of which
-/// needs saving.
+/// project has that key.
+///
+/// None takes one of the chats `closed` says a closed agent left: that agent's last hook may have
+/// written after another took its name, and one that had just resumed a chat would lose it for
+/// this. So a move to an old chat made with taskman closed (the CLI's own `/resume`) isn't
+/// followed; both chats are kept.
+///
+/// Returns whether a session id changed or a fork ended, either of which needs saving.
 pub(super) fn take_leftover_status(
     tickets: &mut [Ticket],
     status: impl Fn(&Ticket) -> PathBuf,
     legacy: impl Fn(&str) -> PathBuf,
     outside: impl Fn(&Ticket) -> bool,
+    closed: impl Fn(&str) -> bool,
 ) -> bool {
     let mut changed = false;
     for i in 0..tickets.len() {
@@ -454,6 +461,7 @@ pub(super) fn take_leftover_status(
         if let Some(sid) = latest.and_then(|r| r.session_id)
             && (tickets[i].session_id.as_ref() != Some(&sid) || tickets[i].fork.is_some())
             && !session_ids::forks_source(&tickets[i], &sid)
+            && (keep || !closed(&sid))
             && session_ids::claim(&*tickets, &tickets[i], &sid) == Claim::Adopt
         {
             // A fork stays one until its own transcript is there (see `App::poll_status`).
