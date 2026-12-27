@@ -50,7 +50,7 @@ esac
 fn the_pr_panel_shows_once_gh_is_logged_in() {
     let dir = scratch_dir("pr");
     let repo = project(&dir, &["ENG-52"]);
-    sh(&repo, "git init -q && git remote add origin https://github.com/acme/web.git");
+    sh(&repo, "git init -q && git remote add origin git@github-work:acme/web.git");
     stub_gh(&dir);
     let mut cmd = stubbed(&dir);
     // Any git command that would reach the network fails instead.
