@@ -1054,9 +1054,9 @@ Sandboxed sessions can't be messaged. The board marks Codex tickets `codex · ta
 
 taskman is a layer on top of the Claude Code and Codex you already have installed: it runs them and adds to them, and doesn't replace or change them. So they work as they do in a terminal, with your own settings and plugins, and new features, models and commands work in taskman as soon as you update the CLI, without waiting for a taskman release.
 
-What taskman adds relies on a few things the CLIs provide. If an update changes one of them, the session itself normally goes on, and so do the ticket and PR panels, on their regular refresh. What can lag, be wrong or stop until taskman is updated is what taskman adds: the state in the sidebar, panels refreshing the moment a session pushes, resuming a conversation from taskman, messages between sessions and the usage numbers. The exception is a command-line option taskman starts the CLI with: if an update drops or renames one, sessions may not start from taskman until taskman is updated, though the CLI still runs on its own.
+What taskman adds relies on a few things the CLIs provide. If an update changes one of them, the session itself normally goes on, and so do the ticket and PR panels, on their regular refresh. What can lag, be wrong or stop until taskman is updated is what taskman adds: the state in the sidebar, panels refreshing the moment a session pushes, resuming a conversation from taskman, messages between sessions, the usage numbers and the rules that keep sessions off taskman's files. If an update drops or renames a command-line option taskman starts the CLI with, sessions may not start from taskman until taskman is updated, though the CLI still runs on its own.
 
-If you see that after a CLI update:
+If something is off after a CLI update:
 
 1. Run `taskman update`, then restart taskman (`ctrl+a q`, Enter, and start it again): there may be a fix already.
 2. If it's still wrong, [open an issue](https://github.com/sanagnos/taskman/issues/new/choose) with `taskman --version` and `claude --version` or `codex --version`, or use **Report a bug** in Settings → Help & feedback, which fills them in.
