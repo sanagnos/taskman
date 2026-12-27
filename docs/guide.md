@@ -1058,25 +1058,25 @@ What taskman adds relies on a few things the CLIs provide. If an update changes 
 
 If you see that after a CLI update:
 
-1. Run `taskman update`, then restart taskman (`ctrl+a q`, Enter, and start it again).
+1. Run `taskman update`, then restart taskman (`ctrl+a q`, Enter, and start it again): there may be a fix already.
 2. If it's still wrong, [open an issue](https://github.com/sanagnos/taskman/issues/new/choose) with `taskman --version` and `claude --version` or `codex --version`, or use **Report a bug** in Settings → Help & feedback, which fills them in.
-3. Meanwhile, you can carry on without taskman. Conversations are saved by the CLI, in its usual place: quit taskman, then run `claude --resume` or `codex resume` in the ticket's folder and pick the conversation. (Not for a [sandboxed session](#sandboxed-sessions-experimental-linux-only), whose conversation is kept with its clone.)
+3. Meanwhile, you can carry on without taskman. Conversations are saved by the CLI, in its usual place: quit taskman, then run `claude --resume` or `codex resume` in the session's folder (the ticket's worktree, or the project's folder for an agent) and pick the conversation. (Not for a [sandboxed session](#sandboxed-sessions-experimental-linux-only), whose conversation is kept with its clone.)
 
 What taskman relies on, and the newest versions each was checked with:
 
 | What the CLI provides | What taskman uses it for | Claude Code | Codex |
 |---|---|---|---|
-| Hooks | the state in the sidebar, refreshing at once, which conversation to resume | 2.1.358 | 0.179.0 |
+| Hooks | the state in the sidebar, refreshing the panels at once, which conversation to resume | 2.1.358 | 0.179.0 |
 | Its output on screen | what no hook reports, such as a session that has gone quiet or asks to trust a folder | 2.1.296 (trusting a folder: 2.1.308) | 0.162 |
 | Command-line options | starting and resuming sessions | 2.1.355 | 0.179.0 |
-| Its own messaging | messages between Claude sessions | 2.1.319 | |
-| A hook that wakes a session; Codex's queue and MCP servers | `taskman send` | 2.1.355 | 0.179.0 |
-| Permission rules for paths | keeping sessions' file tools off taskman's own files | 2.1.331 | |
-| The usage limits and costs it reports | the footer, and a limit of your own | 2.1.332 (limits), 2.1.333 (costs) | 0.172 (limits) |
+| Its own messaging | messages between Claude sessions | 2.1.319 | has none |
+| A way to tell a session of a message (Claude Code's FileChanged hook, `codex queue` and MCP servers) | `taskman send` | 2.1.355 | 0.179.0 |
+| Permission rules for paths | keeping sessions' file tools off taskman's own files | 2.1.331 | not used |
+| The usage limits and costs it reports | the footer, and a limit of your own | 2.1.332 (limits), 2.1.333 (costs) | 0.172 (limits; it reports no costs) |
 
-These are the versions with a recorded check, not the only ones that work. If one of these changes, you'd usually notice. Two cases could pass unnoticed:
+These are the versions with a recorded check, not the only ones that work. Two changes matter more than the rest, as nothing on screen would tell you:
 
-- **The path rules could stop matching.** Claude sessions' file tools would then no longer be refused taskman's files, its saved tickets and settings and any tokens kept in files, and only your own permission settings would stand in the way. ([These rules are hardening, not a boundary](../SECURITY.md#what-a-sessions-file-tools-cant-touch), and Codex sessions have none.)
+- **The path rules could stop matching.** Claude sessions' file tools could then edit taskman's saved tickets and settings, and read tokens you keep in its files, with only your own permission settings in the way. ([These rules are hardening, not a boundary](../SECURITY.md#what-a-sessions-file-tools-cant-touch), and Codex sessions have none.)
 - **A usage number could be wrong.** If a CLI changed what a number means, the footer would show the wrong one, and [a limit of your own](#a-limit-of-your-own), which goes by it, could stop sessions too early or too late, or not at all. Check what you've spent with the CLI or your provider if it matters.
 
 What happens in each case is in [design.md](design.md#what-taskman-relies-on-in-the-clis-and-what-a-change-would-do), and what hasn't been checked in the [roadmap's known gaps](roadmap.md#known-gaps).
