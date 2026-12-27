@@ -1,0 +1,43 @@
+changelog.d/approval-dialogs.md
+  s_91eb3b3836cf68::t_b045f9a4ddb041 2
+docs/design.md
+  s_91eb3b3836cf68::t_17db46a7941d34 490-491
+docs/guide.md
+  s_91eb3b3836cf68::t_b9110e6c508339 816,821-822,825
+docs/roadmap.md
+  s_91eb3b3836cf68::t_e1693567f81b9b 76
+src/add.rs
+  s_91eb3b3836cf68::t_5af09621c3d184 269-292,346-348
+src/app.rs
+  s_91eb3b3836cf68::t_955c32066252df 501-502,742
+src/app/ask.rs
+  s_91eb3b3836cf68::t_390720eb2ea533 217-218,223,228-233,235,245,251,338-364,370-377,381-382
+src/app/events/ask.rs
+  s_91eb3b3836cf68::t_c53b4292281a82 127-129,136,145-155,491-566,727-796
+src/app/events/inbox.rs
+  s_91eb3b3836cf68::t_b8d8140923bf2d 562-598
+src/app/input.rs
+  s_91eb3b3836cf68::t_9746bd45b94c5f 536-541,559
+src/app/projects.rs
+  s_91eb3b3836cf68::t_54ef9b19fb215f 1386-1390
+src/main.rs
+  s_91eb3b3836cf68::t_3af3452222885e 1051-1053
+src/untrusted.rs
+  s_91eb3b3836cf68::t_5b1c9a32fb8f49 297-321
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1d98b4dd49ce037e22f3c0b0555bdba256998d17",
+  "prompts": {},
+  "sessions": {
+    "s_91eb3b3836cf68": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ec6303a2-9b3f-4f9b-b4bc-69fc093a5442",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    }
+  }
+}
