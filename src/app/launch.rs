@@ -279,9 +279,9 @@ fn agent_brief_head(
     tickets: bool,
 ) -> Vec<String> {
     let purpose = if tickets {
-        "You aren't tied to a ticket: this session is for conversation and for coordinating the project's ticket sessions."
+        "You aren't tied to a ticket: this session is for conversation and for coordinating the project's tickets."
     } else {
-        "The project has no tracker, so it has no ticket sessions: this session is for the work the user brings, and for \
+        "The project has no tracker, so it has no tickets: this session is for the work the user brings, and for \
          coordinating any helper agents."
     };
     let mut lines = vec![format!(
@@ -363,8 +363,21 @@ fn agent_brief_head(
                says so, and `taskman status` lists the ticket once they approve."
             + if t.cli.sandboxed() { SANDBOX_STATE_NOTE } else { "" },
     );
+    lines.push(close_line(t.cli));
     lines.push(add_project_line(t.cli));
     lines
+}
+
+/// How an agent clears up merged tickets, which it would otherwise do by hand with git. Only what
+/// the command is for: it stays off the allow-list (`hook::settings_json`), so the session's
+/// permission settings decide whether it runs.
+fn close_line(cli: Cli) -> String {
+    "When the user asks to clear, clean up, close or remove merged tickets, or their sessions or worktrees, run \
+     `taskman close --merged`, not git by hand: it closes each ticket whose PR merged, stopping its session and removing \
+     its worktree and branch where nothing would be lost. `taskman close <KEY>` closes that one, merged or not. Neither changes the ticket \
+     in the tracker: if \"close the ticket\" could mean that instead, ask which."
+        .to_string()
+        + if cli.sandboxed() { SANDBOX_STATE_NOTE } else { "" }
 }
 
 /// That an agent can set up another folder as a project. Agents only, not tickets' sessions: a
@@ -428,10 +441,10 @@ fn events_line(cli: Cli) -> String {
 }
 
 /// What an agent in a project with a tracker does with work that changes code or files: it goes to
-/// a ticket session, unless the user asks for it here or the agent's role says otherwise. Without
-/// a tracker there are no ticket sessions, and the agent does the work itself.
+/// a ticket's session, unless the user asks for it here or the agent's role says otherwise. Without
+/// a tracker there are no tickets, and the agent does the work itself.
 fn file_changes() -> &'static str {
-    "Work that changes code or files goes to a ticket session, not this one: create a ticket for it (`taskman add \
+    "Work that changes code or files goes to a ticket's session, not this one: create a ticket for it (`taskman add \
      --new \"Title\"` creates one, once the user approves it, and adds its session), then brief that session. Make the change here yourself only when the \
      user asks you to, or your role says you may."
 }
@@ -920,7 +933,7 @@ impl App {
     }
 
     /// Startup instructions for a project agent: what it is, its role, how to reach the
-    /// project's ticket sessions, and a snapshot of them.
+    /// project's tickets, and a snapshot of them.
     fn agent_brief(&self, t: &Ticket, name: &str, session: &str) -> String {
         let project = self.project_of(t).map(|p| &self.projects[p]);
         let name_of = project.map(|p| p.name.clone()).unwrap_or_default();
@@ -960,7 +973,7 @@ impl App {
             ));
         }
         if has_tickets && tickets.is_empty() {
-            lines.push("The project has no ticket sessions yet.".into());
+            lines.push("The project has no tickets in taskman yet.".into());
         }
         for i in tickets {
             let tv = &self.tickets[i];
@@ -2039,12 +2052,14 @@ pub(in crate::app) mod tests {
         let mut app = acme_app();
         // Notes has no tracker: its agent is for the user's own work, and lists nothing.
         let b = brief(&launch_of(&app, "notes-writer"));
-        assert!(b.contains("The project has no tracker, so it has no ticket sessions"), "{b}");
-        assert!(!b.lines().any(|l| l.starts_with("- ")) && !b.contains("no ticket sessions yet"));
+        assert!(b.contains("The project has no tracker, so it has no tickets"), "{b}");
+        assert!(
+            !b.lines().any(|l| l.starts_with("- ")) && !b.contains("no tickets in taskman yet")
+        );
         // Acme has a tracker but, once its tickets are closed, no sessions for them.
         app.tickets.retain(|tv| tv.t.agent.is_some());
         let b = brief(&launch_of(&app, "acme-lead"));
-        assert!(b.ends_with("\nThe project has no ticket sessions yet."), "{b}");
+        assert!(b.ends_with("\nThe project has no tickets in taskman yet."), "{b}");
     }
 
     #[test]
@@ -2066,10 +2081,33 @@ pub(in crate::app) mod tests {
         assert!(!brief(&launch_of(&app, "ENG-52")).contains("taskman events"));
     }
 
+    /// For Claude and Codex agents alike, and only where there can be tickets. A ticket's own
+    /// session isn't told: clearing up is the user's or an agent's to do.
+    #[test]
+    fn an_agents_brief_says_how_to_close_merged_tickets() {
+        let mut app = acme_app();
+        for cli in [Cli::Claude, Cli::Codex] {
+            let i = app.tickets.iter().position(|tv| tv.t.key == "acme-lead").unwrap();
+            app.tickets[i].t.cli = cli;
+            let b = brief(&launch_of(&app, "acme-lead"));
+            let lines: Vec<&str> = b.lines().filter(|l| l.contains("taskman close")).collect();
+            assert_eq!(lines.len(), 1, "{b}");
+            assert!(lines[0].contains("run `taskman close --merged`, not git by hand"), "{b}");
+            assert!(lines[0].contains("closes that one, merged or not"), "{b}");
+            assert!(lines[0].contains("Neither changes the ticket in the tracker"), "{b}");
+            assert!(lines[0].contains("ask which"), "{b}");
+            assert_eq!(lines[0].ends_with(SANDBOX_STATE_NOTE), cli == Cli::Codex, "{b}");
+        }
+        for key in ["notes-writer", "ENG-52"] {
+            let b = brief(&launch_of(&app, key));
+            assert!(!b.contains("taskman close"), "{key}: {b}");
+        }
+    }
+
     #[test]
     fn an_agents_brief_leaves_file_changes_to_ticket_sessions() {
         let app = acme_app();
-        let rule = "Work that changes code or files goes to a ticket session";
+        let rule = "Work that changes code or files goes to a ticket's session";
         let b = brief(&launch_of(&app, "acme-lead"));
         assert!(b.contains(rule) && b.contains("or your role says you may"), "{b}");
         // Without a tracker the agent does the work itself.

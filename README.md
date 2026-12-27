@@ -32,7 +32,7 @@ Prebuilt binaries cover macOS and Linux on x86_64 and arm64, WSL included ([Plat
 
 ## Quick start
 
-1. Run `taskman` and press Enter to start Claude in your home folder. Or press `ctrl+a P` and enter the path of a folder you work in, then give its first agent a name, or just press Enter to call it `main`: an agent is a session in that folder.
+1. Run `taskman` and press Enter to start Claude in your home folder. Or press `ctrl+a P` and enter the path of a folder you work in, then give its first agent a name, or just press Enter to call it `main`: an agent is a named helper with a session in that folder.
 2. Every command starts with the prefix, `ctrl+a`, which shows the command keys; other keys go to the session. `ctrl+a ?` explains them. Claude asks once per repository you haven't trusted in Claude Code; answer in the pane.
 3. For tickets, pick a tracker in the same form, or later with `ctrl+a ,`: Jira Cloud, Linear, GitHub Issues or Local files. A Jira or Linear token goes in your keychain, or a file only you can read where there's none, never in the config ([Storing a token](docs/guide.md#storing-a-token)). Then `ctrl+a n` adds a ticket by number, key or link.
 4. `ctrl+a [` / `]` switch tickets, `ctrl+a /` finds one by name or key, and `ctrl+a ctrl+a` jumps to the next one waiting on you.
@@ -73,7 +73,7 @@ taskman organises the work the way you think about it, **project → ticket**, a
 - **Prefix:** every key goes to the session except after `ctrl+a`; `ctrl+a ?` lists what follows it.
 - **Where you're needed:** `▲ needs you` when a session asks for permission or a decision, `● your turn` when it finished while you were elsewhere; `ctrl+a ctrl+a` jumps to the next one.
 - **Links:** ctrl+click (cmd+click on macOS) opens a session's links, the issue, the PR, a check or a review; `ctrl+a l` lists them.
-- **Agents:** sessions with no ticket, for planning, reviewing or coordinating; a role gives one a standing job.
+- **Agents:** named helpers with no ticket, each with its own session, for planning, reviewing or coordinating; a role gives one a standing job.
 - **Messaging:** sessions are named after their ticket (`ENG-52`) or agent, so any Claude session can message any other: "ENG-52, your e2e check fails; can you fix it?" Between Codex and Claude, and from one Codex session to another, `taskman send` carries the message, within a project and for sessions that aren't sandboxed.
 - **Fan out:** a planner adds tickets with `taskman add`, each with its own session it can direct, and hears of their merges, failing checks and reviews with `taskman events --wait`; agents it adds wait for your OK.
 
@@ -81,7 +81,7 @@ None of the integrations are needed to start. A project is just a folder, and ta
 
 | The project has | You get |
 |---|---|
-| a folder | agents: sessions in that folder |
+| a folder | agents, whose sessions run in that folder |
 | + a tracker (Jira, Linear, GitHub Issues or Local files) | tickets, each with its own session and the issue beside it; in a git repository, each in its own worktree |
 | + a GitHub remote, with `gh` logged in | the PR panel on its tickets |
 
