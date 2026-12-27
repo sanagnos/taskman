@@ -1,1 +1,0 @@
-- PRs load in a repository whose remote uses an SSH alias such as `git@github-work:acme/web.git`: the PR panel and `taskman status` said "error connecting to github-work".

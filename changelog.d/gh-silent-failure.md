@@ -1,1 +1,0 @@
-- When `gh` fails without printing anything, a GitHub Issues ticket's panel and `taskman status` say so, rather than showing an empty error.

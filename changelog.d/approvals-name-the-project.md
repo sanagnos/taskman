@@ -1,1 +1,0 @@
-- The dialogs for a session's new ticket or agent name the project, and for a ticket where it would be created (`acme: GitHub Issues (acme/web)`), so agents called the same in two projects can't be mistaken for each other.

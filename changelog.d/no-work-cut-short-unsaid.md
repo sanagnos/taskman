@@ -1,6 +1,0 @@
-- `taskman close --merged` closes a ticket only when its own PR merged. It also closed one still being worked on when another ticket's merged PR mentioned its key; it now says so and leaves the ticket open.
-- `ctrl+a t` asks before handing off a session that is working or needs you, as `ctrl+a R` does: its current turn ends there. It used to stop it at once.
-- The quit dialog names the sessions that are working or need you, whose turns quitting cuts short. It said only that sessions resume.
-- Adding a closed agent back in the other CLI is refused, naming the one its conversation is in. It started a new conversation and forgot the old one, which happened to Codex agents by default, as the form starts on Claude.
-- Enter on a session that is back from another terminal starts it even when `claude --version` is slow to answer. It did nothing when that took longer than about 0.3 seconds.
-- Closing a sandboxed ticket says that uncommitted files, stashes and other branches are only in its kept clone, in the dialog and beside the command that deletes it.

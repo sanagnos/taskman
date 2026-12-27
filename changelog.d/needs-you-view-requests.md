@@ -1,1 +1,0 @@
-- `ctrl+a W` says how many requests wait for your approval (new tickets, agents, projects, decisions), rather than "Nothing needs you now" while their dialogs wait for you to leave the view.

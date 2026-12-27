@@ -2,6 +2,27 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.72 - 2026-12-27
+
+- When the connection to your box drops, `taskman remote attach` puts your terminal back before it says so. It used to leave the box's screen up with the cursor hidden, and moving the mouse typed codes into your shell until you ran `reset`.
+- A Local files board with the usual columns works in a clone, where git leaves out the empty columns: `taskman move` makes the column it needs, a new ticket goes in `todo/` and never in `done/`, and the Add form lists the open tickets.
+- `taskman events` still tells, after a ticket closes, what changed before it did, so an agent hears of a merge whose ticket was closed before its next `taskman events --wait`.
+- When `gh` is logged out or removed while taskman runs, a notice says that PRs are hidden and what to do, rather than the PR rows and panel going without a word. `ctrl+a r` then brings them back in every project, not only the selected one.
+- When `gh` fails without printing anything, a GitHub Issues ticket's panel and `taskman status` say so, rather than showing an empty error.
+- PRs load in a repository whose remote uses an SSH alias such as `git@github-work:acme/web.git`: the PR panel and `taskman status` said "error connecting to github-work".
+- `taskman add --new Fix login`, without quotes, is refused and says to quote the title, rather than creating a ticket called "Fix" first. So is an option in the title's place (`--new --codex "Fix login"`), and nothing is created when a ticket named beside `--new` is wrong.
+- `taskman close --merged` closes a ticket only when its own PR merged. It also closed one still being worked on when another ticket's merged PR mentioned its key; it now says so and leaves the ticket open.
+- `ctrl+a t` asks before handing off a session that is working or needs you, as `ctrl+a R` does: its current turn ends there. It used to stop it at once.
+- The quit dialog names the sessions that are working or need you, whose turns quitting cuts short. It said only that sessions resume.
+- Adding a closed agent back in the other CLI is refused, naming the one its conversation is in. It started a new conversation and forgot the old one, which happened to Codex agents by default, as the form starts on Claude.
+- Enter on a session that is back from another terminal starts it even when `claude --version` is slow to answer. It did nothing when that took longer than about 0.3 seconds.
+- Closing a sandboxed ticket says that uncommitted files, stashes and other branches are only in its kept clone, in the dialog and beside the command that deletes it.
+- The dialogs for a session's new ticket or agent name the project, and for a ticket where it would be created (`acme: GitHub Issues (acme/web)`), so agents called the same in two projects can't be mistaken for each other.
+- When a session asks you to approve a new ticket, an agent, a project or a message board decision, taskman rings the bell and, if you're away, shows a desktop notification (`ENG-61 needs you: a new ticket to approve`), as it does for a permission prompt. Before, nothing told you, and the session's command gave up after a minute.
+- `ctrl+a W` says how many requests wait for your approval (new tickets, agents, projects, decisions), rather than "Nothing needs you now" while their dialogs wait for you to leave the view.
+- A Claude session with a permission prompt open stays "needs you" while its other subagents and background tasks go on. When one subagent waited on a prompt and another finished meanwhile, the session went to "working" or "your turn", `ctrl+a w` said nothing needed you, and the session could be put to sleep with the prompt open. A tool that the one asking runs beside its prompt can still show it as working for a few seconds, until Claude's reminder; if the session itself then goes on, the prompt can still be missed.
+- `taskman status` gives a session's state as the sidebar shows it: "working" once you've approved a permission prompt, not "needs you" until the command ends, and "exited" once its CLI was killed or crashed, not "working" for good.
+
 ## 0.1.71 - 2026-12-27
 
 - **A message board for a project (`taskman posts`):** sessions and you can leave each other short posts with replies: claims, findings, questions and decisions. A session's decision goes up only once you approve it in taskman, which shows the full text. One session can fill only its share of the board. Off by default: turn it on in the project's settings, under Message board. Agents aren't told of it yet, so ask one to use it.

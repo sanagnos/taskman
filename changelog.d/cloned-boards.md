@@ -1,1 +1,0 @@
-- A Local files board with the usual columns works in a clone, where git leaves out the empty columns: `taskman move` makes the column it needs, a new ticket goes in `todo/` and never in `done/`, and the Add form lists the open tickets.

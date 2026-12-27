@@ -1,1 +1,0 @@
-- `taskman add --new Fix login`, without quotes, is refused and says to quote the title, rather than creating a ticket called "Fix" first. So is an option in the title's place (`--new --codex "Fix login"`), and nothing is created when a ticket named beside `--new` is wrong.

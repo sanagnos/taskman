@@ -1,1 +1,0 @@
-- When the connection to your box drops, `taskman remote attach` puts your terminal back before it says so. It used to leave the box's screen up with the cursor hidden, and moving the mouse typed codes into your shell until you ran `reset`.

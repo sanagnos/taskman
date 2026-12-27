@@ -1,1 +1,0 @@
-- When `gh` is logged out or removed while taskman runs, a notice says that PRs are hidden and what to do, rather than the PR rows and panel going without a word. `ctrl+a r` then brings them back in every project, not only the selected one.
