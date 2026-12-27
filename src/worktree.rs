@@ -844,10 +844,16 @@ fn unseen(repo: &Path, path: &Path) -> Result<Unseen, String> {
     Ok(Unseen { hidden: changed, nested, unlisted })
 }
 
-/// Whether the folder at `path` is empty or not there; one that can't be read may hold anything.
+/// Whether the folder at `path` is empty, but for the OS's folder metadata (`OS_METADATA`), or not
+/// there; one that can't be read may hold anything.
 fn holds_nothing(path: &Path) -> bool {
     match std::fs::read_dir(path) {
-        Ok(mut entries) => entries.next().is_none(),
+        Ok(mut entries) => entries.all(|e| {
+            e.is_ok_and(|e| {
+                OS_METADATA.iter().any(|name| e.file_name() == *name)
+                    && e.file_type().is_ok_and(|t| t.is_file())
+            })
+        }),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
@@ -855,8 +861,8 @@ fn holds_nothing(path: &Path) -> bool {
 /// The operation stopped part-way in the worktree at `path` that holds work in the worktree's own
 /// git folder, which goes with it: a rebase (its `--autostash` edits are in `rebase-merge` or
 /// `rebase-apply`), a `git am` (the patches still to apply) or a merge that stashed edits. No
-/// `git status` line or stash shows them. A merge without any, a cherry-pick or a revert holds
-/// nothing that isn't in the files or in a commit. Err when it can't be told, with why.
+/// `git status` line or stash shows them. A merge without any, a cherry-pick or a revert keeps
+/// no edits there, only which commits it's working through. Err when it can't be told, with why.
 fn stopped(repo: &Path, path: &Path) -> Result<Option<&'static str>, String> {
     use std::os::unix::ffi::OsStrExt;
     let o = checked_in(repo, path, &["rev-parse", "--absolute-git-dir"])?;
@@ -2498,6 +2504,16 @@ mod tests {
             let check = removal_check(&repo, &wt, None).unwrap().unwrap();
             assert_eq!(check.problems, ["1 uncommitted file"], "{key}");
             sh(&wt, "git checkout -q notes");
+            // A merge stopped with nothing stashed holds no edits, so it doesn't keep it.
+            if start == "merge" {
+                sh(
+                    &wt,
+                    &format!(
+                        "! git {id} merge origin/main && git checkout -q --ours f && git add f && \
+                         git rev-parse -q --verify MERGE_HEAD"
+                    ),
+                );
+            }
             let check = removal_check(&repo, &wt, None).unwrap().unwrap();
             remove(&repo, &check, None, &lock).unwrap();
             assert!(!wt.exists(), "{key}");
@@ -2537,9 +2553,16 @@ mod tests {
         let unread = check().problems;
         std::fs::set_permissions(&vendor, PermissionsExt::from_mode(0o755)).unwrap();
         assert_eq!(unread, [why]);
-        // Emptied, or gone altogether, it's nothing to lose.
+        // Emptied, or gone altogether, it's nothing to lose; nor is what Finder leaves there, a
+        // file only.
         std::fs::remove_file(vendor.join("new.c")).unwrap();
         assert!(check().safe());
+        std::fs::create_dir(vendor.join(".DS_Store")).unwrap();
+        assert_eq!(check().problems, [why]);
+        std::fs::remove_dir(vendor.join(".DS_Store")).unwrap();
+        std::fs::write(vendor.join(".DS_Store"), "").unwrap();
+        assert!(check().safe());
+        std::fs::remove_file(vendor.join(".DS_Store")).unwrap();
         std::fs::remove_dir(&vendor).unwrap();
         assert!(!check().problems.contains(&why.to_string()));
         std::fs::create_dir(&vendor).unwrap();
