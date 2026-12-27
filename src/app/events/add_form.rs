@@ -1164,12 +1164,11 @@ fn a_new_agent_takes_nothing_the_closed_one_left() {
     let mut own = record.clone();
     own["session_id"] = "sid-new".into();
     assert_eq!(restart(&own).as_deref(), Some("sid-new"));
-    // With a chat of its own, the old one is where the user moved it (`taskman resume`, then the
-    // CLI's own /resume, with taskman closed).
+    // Nor does one that has just resumed another chat lose it for that.
     let i = index(&app, "acme-planner");
-    app.tickets[i].t.session_id = Some("sid-new".into());
+    app.tickets[i].t.session_id = Some("sid-resumed".into());
     app.save();
-    assert_eq!(restart(&record).as_deref(), Some("sid-planner"));
+    assert_eq!(restart(&record).as_deref(), Some("sid-resumed"));
 }
 
 /// Claude Code reports an id as it starts, before there's a transcript: nothing to resume, so the
