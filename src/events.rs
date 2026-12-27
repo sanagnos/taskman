@@ -2284,13 +2284,19 @@ mod tests {
     fn a_session_has_one_wait_whose_lock_goes_with_it() {
         let w = Waits::new().begun();
         let (repo, key) = (Path::new("/src/acme"), "acme-lead");
-        assert_eq!(waiter(repo, key), None, "a lock file with nobody holding it");
+        // A process another test starts has a copy of the lock from its fork to its exec, so one let
+        // go of may be held a moment longer.
         let lock = lock_file(&w.place);
-        let held = Waiting::claim(&lock, Duration::ZERO).unwrap().unwrap();
+        let began = Instant::now();
+        while waiter(repo, key).is_some() && began.elapsed() < LOCK_WAIT {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(waiter(repo, key), None, "a lock file with nobody holding it");
+        let held = Waiting::claim(&lock, LOCK_WAIT).unwrap().unwrap();
         assert_eq!(waiter(repo, key), Some(std::process::id()));
         assert!(Waiting::claim(&lock, Duration::from_millis(60)).unwrap().is_none());
         drop(held);
-        assert!(Waiting::claim(&lock, Duration::ZERO).unwrap().is_some());
+        assert!(Waiting::claim(&lock, LOCK_WAIT).unwrap().is_some());
         // A link in its place is refused, and what it points to left as it was.
         std::fs::remove_file(&lock).unwrap();
         let theirs = store::state_dir().join("theirs");
