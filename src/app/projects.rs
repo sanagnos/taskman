@@ -1035,7 +1035,10 @@ impl App {
         {
             return gh_auth::not_a_login(&login);
         }
-        gh.why().to_string()
+        match gh.lost() {
+            true => format!("{}, then {} r", gh.why(), crate::keys::prefix()),
+            false => gh.why().to_string(),
+        }
     }
 
     /// Asks gh which accounts it's logged into on `host`, in the background, unless it's listing

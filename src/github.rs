@@ -344,6 +344,12 @@ impl Gh {
         }
     }
 
+    /// Whether gh or its login is what's missing, not something of the folder's: installing it or
+    /// logging in is what brings PRs back, and `ctrl+a r` then looks again.
+    pub fn lost(self) -> bool {
+        matches!(self, Gh::Missing | Gh::LoggedOut | Gh::NotAccount | Gh::TooOld)
+    }
+
     /// Whether this is worth saving as the last known answer: what gh said, not that it didn't.
     pub fn saved(self) -> bool {
         self != Gh::Unanswered

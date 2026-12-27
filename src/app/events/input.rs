@@ -383,7 +383,10 @@ fn first_prefix_g_on_a_ticket_without_a_pr_panel_says_why() {
     draw(&mut app, 160, 40);
     app.github.insert("/src/acme".into(), crate::github::Gh::LoggedOut);
     prefix(&mut app, KeyCode::Char('g'));
-    assert_eq!(toast(&app), Some("No PR panel: gh isn't logged in; run gh auth login"));
+    assert_eq!(
+        toast(&app),
+        Some("No PR panel: gh isn't logged in; run gh auth login, then ctrl+a r")
+    );
     assert!(app.prefs.show_gh);
     // Where it does show, the key still turns it off.
     app.github.insert("/src/acme".into(), crate::github::Gh::Ready);
@@ -404,7 +407,10 @@ fn prefix_g_toggles_the_pr_panel_and_says_why_it_does_not_show() {
     app.prefs.show_gh = false;
     prefix(&mut app, KeyCode::Char('g'));
     assert!(app.prefs.show_gh);
-    assert_eq!(toast(&app), Some("No PR panel: gh isn't logged in; run gh auth login"));
+    assert_eq!(
+        toast(&app),
+        Some("No PR panel: gh isn't logged in; run gh auth login, then ctrl+a r")
+    );
 }
 
 /// On an agent, the panel keys say what they change for tickets, as its board shows in its

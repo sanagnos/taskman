@@ -1,7 +1,7 @@
 //! The PR panel, against the binary in a pty with a gh that answers from the recorded fixtures: it
 //! stays hidden while gh is logged out, and `ctrl+a r` after logging in brings it up with the
-//! ticket's PR. The repository's remote is on GitHub, but nothing leaves the machine: gh is the
-//! stub, and git may use local repositories only.
+//! ticket's PR, until gh is logged out again, which is said. The repository's remote is on GitHub,
+//! but nothing leaves the machine: gh is the stub, and git may use local repositories only.
 
 mod common;
 
@@ -80,6 +80,15 @@ fn the_pr_panel_shows_once_gh_is_logged_in() {
     assert!(calls.lines().any(|l| l.starts_with(details)), "{calls}");
     let unexpected = std::fs::read_to_string(dir.join("gh.unexpected")).unwrap_or_default();
     assert!(unexpected.is_empty(), "gh calls the stub has no answer for:\n{unexpected}");
+    // The remote's host is an SSH alias, which gh doesn't resolve in `--hostname`.
+    let mut lookups = calls.lines().filter(|l| l.starts_with("api "));
+    assert!(lookups.all(|l| l.contains("--hostname github.com ")), "{calls}");
+
+    tui.step("notice once logged out");
+    std::fs::remove_file(dir.join("gh-logged-in")).unwrap();
+    tui.send(b"\x01r");
+    tui.wait_text("PRs are hidden: gh isn't logged in; run gh auth login, then ctrl+a r");
+    tui.wait_until("the panel hidden", || saved().contains(r#""logged_out""#));
 
     tui.send(b"\x01q");
     tui.wait_text("Quit taskman?");

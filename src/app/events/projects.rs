@@ -411,7 +411,8 @@ fn a_gh_account_that_isnt_a_login_says_so() {
     let note = app.project_settings_form(0).note.unwrap_or_default();
     assert!(note.contains(&format!("No PR panel: {why}")), "{note}");
     app.projects[0].github_account = Some("you-gone".into());
-    assert_eq!(app.no_pr_panel(&acme), crate::github::Gh::NotAccount.why());
+    let why = format!("{}, then ctrl+a r", crate::github::Gh::NotAccount.why());
+    assert_eq!(app.no_pr_panel(&acme), why);
 }
 
 /// A gh that can't list its accounts says why, and keeps the project's own.
