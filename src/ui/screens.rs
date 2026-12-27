@@ -7,8 +7,8 @@
 
 use crate::app::ask::Guard;
 use crate::app::test_support::{
-    acme_app, answer_folders, attach, attach_asleep, attach_crashed, attach_ended, ctrl, draw,
-    draw_colours, key, long_sidebar, new_project_form, offline,
+    acme_app, answer_folders, ask_to_add, attach, attach_asleep, attach_crashed, attach_ended,
+    ctrl, draw, draw_colours, key, long_sidebar, new_project_form, offline,
 };
 use crate::app::{AgentAsk, AgentState, Mode, SettingsItem};
 use crate::store::Saved;
@@ -2216,6 +2216,24 @@ fn needs_you_view_with_nothing_left() {
     app.on_key(crate::app::test_support::ctrl('a'));
     app.on_key(crate::app::test_support::key(KeyCode::Esc));
     assert_snapshot!(draw(&mut app, 120, 30));
+}
+
+/// Requests wait while the view is open: it never says nothing does, and says how to get to them.
+#[test]
+fn needs_you_view_with_requests_waiting() {
+    let mut app = answering(120, 30, true);
+    ask_to_add(&mut app, "tester");
+    let screen = draw(&mut app, 120, 30);
+    assert!(screen.lines().last().unwrap().contains("back, to a request"), "{screen}");
+    ask_to_add(&mut app, "reviewer");
+    for tv in &mut app.tickets {
+        tv.status.state = AgentState::Idle;
+    }
+    app.on_key(crate::app::test_support::ctrl('a'));
+    app.on_key(crate::app::test_support::key(KeyCode::Esc));
+    let screen = draw(&mut app, 120, 30);
+    assert!(!screen.contains("Nothing needs you"), "{screen}");
+    assert_snapshot!(screen);
 }
 
 #[test]

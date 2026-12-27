@@ -493,7 +493,8 @@ fn explain_gh(e: String, codex: bool) -> String {
 /// taskman, woken (`taskman wake`) or, in Codex, sent a message.
 const ASLEEP: &str = "asleep";
 
-/// A session's state, from the status file its hooks write.
+/// A session's state, from the status file its hooks write, corrected by what they can't say
+/// (`session_state_in`).
 struct SessionState {
     record: Record,
     /// Put to sleep (`TicketView::sleep`): the record says only what the stopped CLI's last hook
@@ -507,12 +508,31 @@ fn session_state(t: &Ticket, saved: &Saved) -> Option<SessionState> {
 
 /// `t`'s session state, from the status folder `dir`. A session an older taskman started writes
 /// its file by key alone, which counts for a key only one project has.
+///
+/// The record is as the last hook left it. A CLI that was killed ran none, so one that nothing
+/// holds (`resume::runs`) has ended, whatever it says; and no hook says that a permission prompt
+/// was answered, which the TUI notes beside it (`status_file::shown`).
 fn session_state_in(dir: &Path, t: &Ticket, saved: &Saved) -> Option<SessionState> {
     let read = |path: PathBuf| {
         let asleep = path.with_extension("asleep").exists();
         Some(SessionState { record: status_file::read(&path)?, asleep })
     };
-    read(store::status_file_in(dir, &t.repo, &t.key)).or_else(|| {
+    let path = store::status_file_in(dir, &t.repo, &t.key);
+    let corrected = |mut s: SessionState| {
+        let state = if !resume::runs(&resume::owner_file_in(dir, &t.repo, &t.key)) {
+            Some(HookState::Ended)
+        } else if s.record.state == HookState::Needs && s.record.permission() {
+            status_file::shown_instead(&path)
+        } else {
+            None
+        };
+        if let Some(state) = state.filter(|state| *state != s.record.state) {
+            // What it waited for is over.
+            s.record = Record { state, message: String::new(), ..s.record };
+        }
+        s
+    };
+    read(path.clone()).map(corrected).or_else(|| {
         let unique = saved.tickets.iter().filter(|o| o.key == t.key).count() == 1;
         unique.then(|| read(store::legacy_status_file_in(dir, &t.key))).flatten()
     })
@@ -2176,6 +2196,8 @@ mod tests {
             1,
         );
         write(store::status_file_in(&dir, &alpha_wp1.repo, "WP-1"), record.to_string());
+        let owner = resume::owner_file_in(&dir, &alpha_wp1.repo, "WP-1");
+        let _hold = resume::take(&owner).unwrap().unwrap().taskman();
         let state = session_state_in(&dir, alpha_wp1, &s).unwrap();
         assert_eq!(
             (state.record.state, state.record.name.as_deref()),
@@ -2221,6 +2243,62 @@ mod tests {
         assert!(name.ends_with("/WP-2"), "{name}");
         drop(hold);
         assert_eq!(session_name_in(&dir, wp2, None, &s), "WP-2");
+    }
+
+    /// A CLI that was killed ran no end hook, so its record says "working" for good: what says it
+    /// runs is that a process holds it.
+    #[test]
+    fn a_session_whose_cli_was_killed_has_exited() {
+        let dir = store::scratch::dir().join("status-killed");
+        let s = boards();
+        let t = &s.tickets[0];
+        let file = store::status_file_in(&dir, &t.repo, &t.key);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for state in [HookState::Working, HookState::Needs, HookState::Done, HookState::Idle] {
+            let mut record = crate::hook::status_record(state, None, None, "Run the build", 1);
+            record.background = Some(1);
+            std::fs::write(&file, record.to_string()).unwrap();
+            let hold = resume::take(&resume::owner_file_in(&dir, &t.repo, &t.key));
+            let hold = hold.unwrap().unwrap().taskman();
+            assert_eq!(state_label(session_state_in(&dir, t, &s).as_ref()), state.word());
+            drop(hold);
+            let v = session_json(session_state_in(&dir, t, &s).as_ref());
+            assert_eq!(
+                (&v["state"], &v["message"], &v["background"]),
+                (&json!("exited"), &Value::Null, &Value::Null)
+            );
+        }
+    }
+
+    /// No hook says a permission prompt was answered: the TUI does, beside the record.
+    #[test]
+    fn an_answered_prompt_is_as_the_sidebar_shows_it() {
+        let dir = store::scratch::dir().join("status-answered");
+        let s = boards();
+        let t = &s.tickets[0];
+        let file = store::status_file_in(&dir, &t.repo, &t.key);
+        let hold = resume::take(&resume::owner_file_in(&dir, &t.repo, &t.key));
+        let _hold = hold.unwrap().unwrap().taskman();
+        let mut record = crate::hook::status_record(HookState::Needs, None, None, "Build", 1);
+        record.reason = Some(status_file::Reason::Permission);
+        let says = |record: &Record| {
+            status_file::write(&file, record).unwrap();
+            // As the TUI's next poll does, for whatever the record says.
+            std::fs::write(status_file::shown(&file), "working").unwrap();
+            let v = session_json(session_state_in(&dir, t, &s).as_ref());
+            (v["state"].as_str().unwrap().to_string(), v["message"].clone())
+        };
+        assert_eq!(says(&record), ("working".into(), Value::Null));
+        // A prompt since: what was said of the last one is older.
+        let old = std::fs::File::open(status_file::shown(&file)).unwrap();
+        old.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let v = session_json(session_state_in(&dir, t, &s).as_ref());
+        assert_eq!((&v["state"], &v["message"]), (&json!("needs you"), &json!("Build")));
+        // Only over a prompt a key answers.
+        record.reason = Some(status_file::Reason::Question);
+        assert_eq!(says(&record).0, "needs you");
+        record.state = HookState::Done;
+        assert_eq!(says(&record).0, "your turn");
     }
 
     /// A session put to sleep says so, whatever the stopped CLI's last hook wrote, and its name is

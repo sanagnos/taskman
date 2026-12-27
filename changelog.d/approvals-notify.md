@@ -1,0 +1,1 @@
+- When a session asks you to approve a new ticket, an agent, a project or a message board decision, taskman rings the bell and, if you're away, shows a desktop notification (`ENG-61 needs you: a new ticket to approve`), as it does for a permission prompt. Before, nothing told you, and the session's command gave up after a minute.

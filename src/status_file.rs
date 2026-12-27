@@ -68,6 +68,11 @@ pub enum Reason {
 /// struct, so the file is the same byte for byte.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Record {
+    /// The subagent whose permission prompt it is (the hook's `agent_id`); none for the session's
+    /// own. It tells what answers the prompt from what else the session does meanwhile
+    /// (`hook::still_asked`).
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// How many tasks the CLI said it still ran in the background as its turn ended
     /// (`Cli::background_tasks`): subagents and the like, which have no process under it, so
     /// the session isn't put to sleep under them (`app::sleep`). Only a turn's end sets or
@@ -75,6 +80,11 @@ pub struct Record {
     /// only when there are some. A release from before it reads the record as one without it.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub background: Option<u32>,
+    /// What the session does beside this permission prompt, a background subagent's, which stays
+    /// open (`hook::still_asked`): "done" once a turn has ended since, "working" once one has
+    /// begun. The record is that event's too, and no new prompt.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub beside: Option<HookState>,
     /// What a permission prompt asks to run: the tool's command, path or input, as the CLI's
     /// PermissionRequest hook gave it, cut short. Untrusted text; written for "needs" only.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
@@ -151,6 +161,24 @@ pub fn parse(text: &str) -> Option<Record> {
         v @ Value::Object(_) => Some(lenient_value(v)),
         _ => Some(Record::default()),
     }
+}
+
+/// The file beside the status file `path` where the TUI says what the sidebar shows instead of the
+/// record's "needs you" (`TicketView::note_shown`), a word as the record has it: no hook runs when
+/// a permission prompt is answered. For `taskman status`, which has no screen or keys to go by.
+pub fn shown(path: &Path) -> PathBuf {
+    path.with_extension("shown")
+}
+
+/// What the file `shown` says of the record at `path`: nothing when it's older, from a prompt
+/// before this one, as when taskman quit since or `taskman resume` runs the session.
+pub fn shown_instead(path: &Path) -> Option<HookState> {
+    let file = shown(path);
+    let at = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if at(&file)? < at(path)? {
+        return None;
+    }
+    Some(HookState::from_word(std::fs::read_to_string(file).ok()?.trim()))
 }
 
 /// The record at `path`, if there's one to read.
@@ -265,7 +293,7 @@ mod tests {
             v["launch"] = json!(launch);
         }
         // Added since: fields an older release never wrote, so absent when none.
-        for (field, value) in [("tool", &r.tool), ("input", &r.input)] {
+        for (field, value) in [("tool", &r.tool), ("input", &r.input), ("agent", &r.agent)] {
             if let Some(value) = value {
                 v[field] = json!(value);
             }
@@ -278,6 +306,9 @@ mod tests {
         }
         if r.stopped {
             v["stopped"] = json!(true);
+        }
+        if let Some(beside) = r.beside {
+            v["beside"] = json!(beside);
         }
         v.to_string()
     }
@@ -469,6 +500,8 @@ mod tests {
                     stopped,
                 )| {
                     Record {
+                        agent: name.clone(),
+                        beside: stopped.then_some(HookState::Done),
                         background,
                         state,
                         session_id,

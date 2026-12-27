@@ -1,0 +1,1 @@
+- `taskman status` gives a session's state as the sidebar shows it: "working" once you've approved a permission prompt, not "needs you" until the command ends, and "exited" once its CLI was killed or crashed, not "working" for good.

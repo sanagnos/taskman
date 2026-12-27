@@ -227,7 +227,11 @@ fn draw_answer(f: &mut Frame, app: &mut App, inner: Rect) {
     f.render_widget(Paragraph::new(title), Rect { height: 1, ..inner });
     let view = Rect { y: inner.y + 2, height: inner.height.saturating_sub(3), ..inner };
     if rows.is_empty() {
-        let line = Line::from(Span::styled(truncate(" Nothing now", w), dim()));
+        let says = match app.requests_waiting() {
+            0 => " Nothing now".to_string(),
+            n => format!(" {}", super::pane::requests_wait(n)),
+        };
+        let line = Line::from(Span::styled(truncate(&says, w), dim()));
         f.render_widget(Paragraph::new(line), Rect { height: 1.min(view.height), ..view });
         return;
     }

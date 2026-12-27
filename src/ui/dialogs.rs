@@ -946,16 +946,25 @@ fn draw_switch_ask(f: &mut Frame, app: &mut App) {
 /// The dialog for an agent `taskman add` asked for: who asks, the agent, and its role in full
 /// since the role goes into the agent's system prompt.
 fn draw_agent_ask(f: &mut Frame, app: &mut App) {
+    let Mode::ConfirmAgent(ask) = &app.mode else { return };
+    let project = asking_project(app, ask);
     let all = app.declines_all();
     let Mode::ConfirmAgent(ask) = &mut app.mode else { return };
     let keys = [("Enter", "approve"), ("Esc", "decline")];
     let inner = usize::from(ask_width(f, &keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
-    let (question, body) = agent_ask_text(ask, inner);
+    let (question, body) = agent_ask_text(ask, &project, inner);
     draw_request(f, &question, &body, AGENT_ASK_NOTE, &keys, ask, all);
 }
 
-/// The question and the body, in rows `width` columns wide.
-fn agent_ask_text(ask: &AgentAsk, width: usize) -> (String, Vec<Line<'static>>) {
+/// The name of the project a request is for, which its dialog says: two can have an agent or a
+/// ticket called the same.
+fn asking_project(app: &App, ask: &AgentAsk) -> String {
+    let project = app.projects.iter().find(|p| p.repo == ask.req.repo);
+    project.map_or_else(|| "a project".into(), |p| untrusted::line(&p.name))
+}
+
+/// The question, naming `project`, and the body, in rows `width` columns wide.
+fn agent_ask_text(ask: &AgentAsk, project: &str, width: usize) -> (String, Vec<Line<'static>>) {
     let (name, role) = ask.req.agent().unwrap_or_default();
     let name = crate::store::slug(name);
     let from = ask
@@ -965,9 +974,11 @@ fn agent_ask_text(ask: &AgentAsk, width: usize) -> (String, Vec<Line<'static>>) 
         .map_or("taskman add".to_string(), |f| truncate(&untrusted::line(f), FROM_SHOWN));
     let source = ask.req.fork().map(|s| truncate(&untrusted::line(s), FROM_SHOWN));
     let question = match (ask.open, role, &source) {
-        (_, _, Some(source)) => format!("{from} asks to fork {source} into agent ✦ {name}"),
-        (true, Some(_), None) => format!("{from} asks to change ✦ {name}'s role"),
-        _ => format!("{from} asks to add agent ✦ {name}"),
+        (_, _, Some(source)) => {
+            format!("{from} asks to fork {source} into agent ✦ {name} in {project}")
+        }
+        (true, Some(_), None) => format!("{from} asks to change ✦ {name}'s role in {project}"),
+        _ => format!("{from} asks to add agent ✦ {name} to {project}"),
     };
     let intro = match (ask.open, role) {
         _ if source.is_some() => &format!(
@@ -1248,8 +1259,7 @@ const DECISION_NOTE: &str = "Text a session read can tell it to ask for this. Ap
 /// to change).
 fn draw_decision_ask(f: &mut Frame, app: &mut App) {
     let Mode::ConfirmAgent(ask) = &app.mode else { return };
-    let project = app.projects.iter().find(|p| p.repo == ask.req.repo);
-    let name = project.map(|p| untrusted::line(&p.name)).unwrap_or_default();
+    let name = asking_project(app, ask);
     let all = app.declines_all();
     let Mode::ConfirmAgent(ask) = &mut app.mode else { return };
     let Some((_, text)) = ask.req.decision() else { return };
@@ -1275,17 +1285,21 @@ const NEW_ASK_NOTE: &str = "Sessions run taskman add without asking you, and tex
 fn draw_new_ask(f: &mut Frame, app: &mut App) {
     let Mode::ConfirmAgent(ask) = &app.mode else { return };
     let project = app.projects.iter().find(|p| p.repo == ask.req.repo);
-    let tracker = project.and_then(|p| p.tracker.as_ref()).map(|t| t.provider.label());
-    let place = tracker.unwrap_or("the tracker");
+    let tracker = project.and_then(|p| p.tracker.as_ref());
+    let name = asking_project(app, ask);
+    let place = match tracker {
+        Some(t) => format!("{name}: {}", t.place()),
+        None => name,
+    };
     let all = app.declines_all();
     let Mode::ConfirmAgent(ask) = &mut app.mode else { return };
     let keys = [("Enter", "create"), ("Esc", "decline")];
     let inner = usize::from(ask_width(f, &keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
-    let (question, body) = new_ask_text(ask, place, inner);
+    let (question, body) = new_ask_text(ask, &place, inner);
     draw_request(f, &question, &body, NEW_ASK_NOTE, &keys, ask, all);
 }
 
-/// The question and the body for tickets to create in `place` (the tracker), in rows `width`
+/// The question and the body for tickets to create in `place` (the project's tracker), in rows `width`
 /// columns wide.
 fn new_ask_text(ask: &AgentAsk, place: &str, width: usize) -> (String, Vec<Line<'static>>) {
     let wanted = ask.req.new_tickets();

@@ -133,6 +133,9 @@ pub struct TicketView {
     /// A sandboxed session's Stop counter as the poll last read it from its outbox (`outbox`):
     /// any change is a turn's end.
     pub(super) outbox_stop: Option<u64>,
+    /// What the file beside its status file says it shows, and over which record, by the record's
+    /// time (`note_shown`).
+    shown: Option<(&'static str, Option<std::time::SystemTime>)>,
     /// Why its session didn't start the last time it was tried: the owner lock couldn't be taken
     /// (`start_session`), as "<file>: <error>". Enter tries again.
     pub lock_error: Option<String>,
@@ -257,6 +260,7 @@ impl TicketView {
             opening: Default::default(),
             deaf: None,
             outbox_stop: None,
+            shown: None,
             lock_error: None,
             gone: None,
             away: None,
@@ -344,6 +348,28 @@ impl TicketView {
         self.stop_session();
         self.last_screen = screen;
         self.asleep = true;
+    }
+
+    /// Notes what it shows for `taskman status` (`status_file::shown`) while its hooks' record at
+    /// `path` still says it waits on a permission prompt: a key answered it, or Codex's reviewer
+    /// has it. Removed once the two agree, and written again for each record, as one older than
+    /// the record says nothing of it.
+    pub(super) fn note_shown(&mut self, path: &std::path::Path) {
+        let shown = match self.status.state {
+            AgentState::Working if self.status.permission => Some("working"),
+            AgentState::Done if self.status.permission => Some("done"),
+            _ => None,
+        };
+        let shown = shown.map(|word| (word, self.status.mtime));
+        if shown == self.shown {
+            return;
+        }
+        let file = crate::status_file::shown(path);
+        let _ = match shown {
+            Some((word, _)) => crate::status_file::write_whole(&file, word),
+            None => std::fs::remove_file(file),
+        };
+        self.shown = shown;
     }
 
     /// No longer asleep: it started again, was handed off or stopped some other way. The screen
@@ -518,6 +544,14 @@ impl TicketView {
     /// Returns whether it started waiting on the user (`App::started_waiting`).
     pub(super) fn hook_reported(&mut self, rec: Record, selected: bool) -> bool {
         let mut state = AgentState::from(rec.state);
+        // A turn's end or start, written beside a prompt that stays open (`hook::still_asked`),
+        // which a key here has answered since it was asked: only that is news.
+        if state == AgentState::Needs
+            && let Some(beside) = rec.beside
+            && self.status.answered(rec.ts, rec.tool.as_deref(), rec.input.as_deref())
+        {
+            state = beside.into();
+        }
         // Codex runs the hook before its reviewer, which may answer the request instead of the
         // user: working until the screen shows whose it is (`Status::review`).
         if state == AgentState::Needs && rec.permission() && self.t.cli.reviews_approvals() {
@@ -551,6 +585,7 @@ impl TicketView {
         // last record that says so, so the time runs only once no hook comes.
         self.watch.background = rec.background.filter(|tasks| *tasks > 0).map(|_| Instant::now());
         self.status.permission = rec.permission();
+        self.status.asked_at = rec.permission().then_some(rec.ts);
         self.status.stopped = if self.t.cli.told_by_hook() {
             // Until the user's next prompt, whatever runs in between: another session's message
             // starts a turn too. The record carries what the Interrupt hook said; what the screen

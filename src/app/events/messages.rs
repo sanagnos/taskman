@@ -1021,6 +1021,54 @@ fn others_turn(app: &mut App, rung: &Rung) {
     }
 }
 
+/// A background subagent runs a command the user approved, and the turn is over. A message starts
+/// a new one, which shows as working: its sender isn't told it finished with no reply while it
+/// runs. Compacting in it asks for nothing again.
+#[test]
+fn a_turn_beside_an_approved_command_shows_as_working() {
+    let (mut app, _rung) = claude_app();
+    runs(&mut app, "ENG-61", Opening::Resumed);
+    let i = index(&app, "ENG-61");
+    let ran = |app: &mut App, state: &str, v: serde_json::Value| {
+        ran_hook(app, "ENG-61", state, &v);
+        app.poll_status();
+        app.tickets[i].status.state
+    };
+    let asks = serde_json::json!({ "hook_event_name": "PermissionRequest", "agent_id": "a1",
+        "tool_name": "Bash", "tool_input": { "command": "make test" } });
+    assert_eq!(ran(&mut app, "needs", asks), AgentState::Needs);
+    app.tickets[i].status.key(Cli::Claude, &key(KeyCode::Enter), || 0);
+    let stop =
+        serde_json::json!({ "hook_event_name": "Stop", "background_tasks": [{ "id": "a1" }] });
+    assert_eq!(ran(&mut app, "done", stop.clone()), AgentState::Done);
+
+    send("0001", "acme-boss", "ENG-61", "how is it going?");
+    pass(&mut app);
+    let begins = serde_json::json!({ "hook_event_name": "UserPromptSubmit",
+        "prompt": "<task-notification>\nx" });
+    assert_eq!(ran(&mut app, "working", begins), AgentState::Working);
+    read("ENG-61", waiting("ENG-61")[0].id);
+    pass(&mut app);
+    pass(&mut app);
+    assert_eq!(waiting("acme-boss"), [], "told while the turn runs");
+    app.bell = false;
+    let compacts = serde_json::json!({ "hook_event_name": "SessionStart", "source": "compact" });
+    assert_eq!((ran(&mut app, "idle", compacts), app.bell), (AgentState::Working, false));
+    assert_eq!(ran(&mut app, "done", stop), AgentState::Done);
+    pass(&mut app);
+    assert_eq!(waiting("acme-boss").len(), 1, "the turn ended with no reply");
+}
+
+/// Runs the hook for event `v` in `key`'s session, as its CLI does.
+fn ran_hook(app: &App, key: &str, state: &str, v: &serde_json::Value) {
+    let path = store::status_file(REPO.as_ref(), key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let tv = &app.tickets[index(app, key)];
+    // The poll tells records apart by the file's time.
+    std::thread::sleep(Duration::from_millis(5));
+    crate::hook::record_event(&path, state, v, Some(tv.t.cli), None, tv.launch.as_deref(), None);
+}
+
 /// The hook runs and answers, and nothing wakes the session: the user hears that the message
 /// isn't read, and at last that it's theirs to have it read. It's kept all the while.
 #[test]

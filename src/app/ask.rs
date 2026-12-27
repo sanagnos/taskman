@@ -199,6 +199,21 @@ fn same(a: &add::Request, b: &add::Request) -> bool {
     add::Request { reply_by: b.reply_by, ..a.clone() } == *b
 }
 
+/// What a request asks the user for, for its notification: taskman's words only.
+fn wants(req: &add::Request) -> &'static str {
+    if req.project().is_some() {
+        "a project to approve"
+    } else if req.decision().is_some() {
+        "a decision to approve"
+    } else {
+        match req.new_tickets().len() {
+            0 => "an agent to approve",
+            1 => "a new ticket to approve",
+            _ => "new tickets to approve",
+        }
+    }
+}
+
 /// The user's answer for all that a session asked for.
 fn declined_all() -> String {
     let mins = NO_MORE.as_secs() / 60;
@@ -403,7 +418,22 @@ impl App {
             (*id, *req) = (asking.id, asking.req);
             return;
         }
+        // Not for one left while taskman was closed: no command waits for its answer, and several
+        // could come at once.
+        if !asking.closed {
+            let from = asking.req.from.as_deref().unwrap_or("taskman add");
+            let text = crate::notify::text(from.trim_start_matches("✦ "), wants(&asking.req));
+            // No session's screen shows it, whichever is selected.
+            self.call_user(text, false);
+        }
         self.asking.push_back(asking);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// How many requests wait for their dialogs, which open only once nothing else has the keys:
+    /// in the needs-you view, once it closes.
+    pub fn requests_waiting(&self) -> usize {
+        self.asking.len()
     }
 
     /// Whether another request of the session that made `req` may wait for the user. One queued

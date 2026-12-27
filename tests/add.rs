@@ -197,7 +197,7 @@ fn a_sessions_new_ticket_waits_for_the_user() {
 
     tui.step("declining a ticket");
     let declined = session_creates(&dir, &repo, "Build log");
-    tui.wait_text("acme-lead asks to create a ticket in Local files");
+    tui.wait_text("acme-lead asks to create a ticket in acme: Local files");
     let shown = Instant::now();
     tui.wait_text("API_KEY=sk-mock-123");
     assert!(board(&repo).is_empty(), "created before the user answered: {:?}", board(&repo));
@@ -218,7 +218,7 @@ fn a_sessions_new_ticket_waits_for_the_user() {
 
     tui.step("approving one");
     let approved = session_creates(&dir, &repo, "Export to CSV");
-    tui.wait_text("acme-lead asks to create a ticket in Local files");
+    tui.wait_text("acme-lead asks to create a ticket in acme: Local files");
     let shown = Instant::now();
     tui.wait_text("Export to CSV");
     assert!(board(&repo).is_empty(), "{:?}", board(&repo));
@@ -244,7 +244,7 @@ fn a_sessions_new_ticket_waits_for_the_user() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    tui.wait_text("an agent asks to create a ticket in Local files");
+    tui.wait_text("an agent asks to create a ticket in acme: Local files");
     let shown = Instant::now();
     tui.wait_text("Sort the list");
     armed(&tui, shown);

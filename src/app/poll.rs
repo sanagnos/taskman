@@ -99,6 +99,9 @@ pub struct Status {
     /// When the session began waiting on the user, in seconds since the epoch, from the hook's
     /// record; none when it waits without one having said so (`queue`).
     pub waiting_since: Option<i64>,
+    /// The time on the last record of a permission prompt, which a reminder of it moves on, unlike
+    /// `waiting_since`, and a turn beside it keeps (`hook::still_asked`): the prompt a key answers.
+    pub(super) asked_at: Option<i64>,
     /// What the permission prompt asks to use and run (`Record::tool`, `Record::input`):
     /// untrusted text.
     pub tool: Option<String>,
@@ -139,6 +142,7 @@ impl Status {
             stopped: false,
             prompted: None,
             waiting_since: None,
+            asked_at: None,
             tool: None,
             input: None,
             amending: false,
@@ -176,6 +180,15 @@ impl Status {
             self.answered_at = None;
             self.interrupted_lines = interrupted_lines();
         }
+    }
+
+    /// Whether the permission prompt asked at `ts` for `tool` and `input` is the last one here, and
+    /// the session has moved on from it: a key answered it.
+    pub(super) fn answered(&self, ts: i64, tool: Option<&str>, input: Option<&str>) -> bool {
+        self.permission
+            && self.state != AgentState::Needs
+            && self.asked_at == Some(ts)
+            && (self.tool.as_deref(), self.input.as_deref()) == (tool, input)
     }
 
     /// The session started (again): nothing its last run left counts, but for a stopped turn in a
@@ -482,10 +495,11 @@ pub(super) fn remove_log_at(status: &Path) {
 }
 
 /// Removes a status file and what's beside it for one start of the session: the refresh signal
-/// files, the asleep marker, and the wake file with its answer (`ring`).
+/// files, the asleep marker, what it showed (`status_file::shown`), and the wake file with its answer (`ring`).
 pub(super) fn remove_status_at(path: &Path) {
     let beside = ["jira", "gh", "asleep", "wake", "woken"].map(|ext| path.with_extension(ext));
-    for p in std::iter::once(path.to_path_buf()).chain(beside) {
+    let shown = status_file::shown(path);
+    for p in [path.to_path_buf(), shown].into_iter().chain(beside) {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -700,6 +714,7 @@ impl App {
                 tv.status.seen = in_view;
                 self.dirty.store(true, Ordering::Relaxed);
             }
+            tv.note_shown(&path);
             // Ended in the pane: `taskman resume` may take it now.
             if let Some(s) = tv.session.as_mut().filter(|s| s.exited()) {
                 // Each poll until the exit's code is known.
@@ -801,13 +816,19 @@ impl App {
     /// notification if the user is away from taskman (`notify::wanted`). Once per wait, as a
     /// reminder of the same prompt isn't a change of state.
     pub(super) fn started_waiting(&mut self, i: usize) {
-        let selected = self.in_view() == Some(i);
+        let tv = &self.tickets[i];
+        let why = if tv.status.permission { "a permission prompt" } else { "a question" };
+        let text = crate::notify::text(tv.t.display(), why);
+        self.call_user(text, self.in_view() == Some(i));
+    }
+
+    /// Something started waiting on the user, `selected` saying whether it's the session on
+    /// screen: the bell unless it is, and the notification `text` if they're away.
+    pub(super) fn call_user(&mut self, text: String, selected: bool) {
         self.bell |= !selected;
         if !crate::notify::wanted(self.config.notify, self.focused, selected) {
             return;
         }
-        let tv = &self.tickets[i];
-        let text = crate::notify::text(tv.t.display(), tv.status.permission);
         let (tx, notifier, setting) = (self.tx.clone(), self.notifier.clone(), self.config.notify);
         std::thread::spawn(crate::store::job(move || {
             if notifier(setting, &text) {

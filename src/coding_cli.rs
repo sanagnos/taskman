@@ -461,6 +461,42 @@ impl Cli {
         }
     }
 
+    /// Whether the `input` of its Stop hook lists task `id` as running still. A subagent's is its
+    /// `agent_id` (seen in Claude Code 2.1.358).
+    pub fn still_runs(self, input: &serde_json::Value, id: &str) -> bool {
+        match self {
+            Cli::Claude => input["background_tasks"]
+                .as_array()
+                .is_some_and(|tasks| tasks.iter().any(|t| t["id"] == id)),
+            Cli::Codex => false,
+        }
+    }
+
+    /// Whether its hook's `input` says that subagent `id` has ended: the call that ran it returned,
+    /// or its result starts a turn (both seen in Claude Code 2.1.358). A call that left it running
+    /// in the background returns at once.
+    pub fn subagent_over(self, input: &serde_json::Value, id: &str) -> bool {
+        match self {
+            Cli::Claude => {
+                let ran = &input["tool_response"];
+                let task = format!("<task-id>{id}</task-id>");
+                ran["agentId"] == id && ran["isAsync"] != true
+                    || input["prompt"].as_str().is_some_and(|p| p.contains(&task))
+            }
+            Cli::Codex => false,
+        }
+    }
+
+    /// Whether its hooks tell what answers a permission prompt from the rest of what the session
+    /// does while the prompt waits (`hook::still_asked`): seen in Claude Code 2.1.358. Codex's
+    /// aren't known to run beside a prompt.
+    pub fn tells_prompts_apart(self) -> bool {
+        match self {
+            Cli::Claude => true,
+            Cli::Codex => false,
+        }
+    }
+
     /// Whether process `pid`, a shell it started, runs a wait for events and nothing else.
     pub fn runs_only_a_wait(self, pid: u32) -> bool {
         let Ok(pid) = i32::try_from(pid) else { return false };
