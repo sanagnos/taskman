@@ -127,6 +127,43 @@ fn board(repo: &Path) -> Vec<String> {
     files
 }
 
+/// A title without its quotes, or with an option before it, is refused before anything is created:
+/// on a tracker the ticket would be published, and have to be deleted by hand.
+#[test]
+fn a_mistake_beside_a_new_ticket_creates_nothing() {
+    let dir = common::scratch_dir("add-unquoted");
+    let repo = common::project(&dir, &[]);
+    std::fs::write(repo.join("workplan/todo/ENG-1-login.md"), "# Fix the login\n").unwrap();
+    let run = |args: &[&str], session: bool| {
+        let mut cmd = common::taskman(&dir);
+        cmd.arg("add").args(args).arg("--no-worktree").current_dir(&repo).stdin(Stdio::null());
+        if session {
+            cmd.env("TASKMAN_REPO", &repo).env("TASKMAN_TICKET", "acme-lead");
+        }
+        let out = cmd.output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    for (args, says) in [
+        (&["--new", "Fix", "login"][..], "put the title in quotes"),
+        (&["--new", "--codex", "Fix login"], "the ticket's title right after it"),
+        (&["--new", "Fix login", "ENG-9"], "ENG-9 not found"),
+        (&["--new", "Fix login", "--new", " "], "give the new ticket a title"),
+    ] {
+        for session in [false, true] {
+            let (code, err) = run(args, session);
+            assert_eq!(code, Some(1), "{args:?}: {err}");
+            assert!(err.contains(says) && err.contains("othing was created"), "{args:?}: {err}");
+            assert_eq!(board(&repo), ["ENG-1-login.md"], "{args:?}");
+            assert!(inbox(&dir).is_empty(), "{args:?}: {}", inbox(&dir));
+        }
+    }
+    // With nothing wrong, both are added.
+    let (code, err) = run(&["--new", "Add export", "ENG-1"], false);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(board(&repo), ["ENG-1-login.md", "ENG-2-add-export.md"]);
+    assert!(inbox(&dir).contains("\"ENG-1\"") && inbox(&dir).contains("\"ENG-2\""));
+}
+
 /// `taskman add --new` as the lead agent's session runs it, started without waiting for it.
 fn session_creates(dir: &Path, repo: &Path, title: &str) -> std::process::Child {
     common::taskman(dir)

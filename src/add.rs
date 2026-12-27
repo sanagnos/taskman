@@ -838,11 +838,67 @@ fn add(args: &[String]) -> Result<bool, String> {
         }
         let client = Client::for_project(&store::load_config()?, project);
         let mut warned = false;
+        // The tickets named first: a mistake in one is found before `--new` creates anything, as
+        // what's created in a tracker is published there.
+        let mut refused = false;
+        for input in &a.inputs {
+            let key = match resolve_key(input, p, &saved.projects, quiet) {
+                Ok(k) => k,
+                Err(e) if !a.new.is_empty() => {
+                    let e = e.trim_end_matches('.');
+                    return Err(format!(
+                        "{e}. If it's part of the new ticket's title, put the title in quotes: \
+                         taskman add --new \"Fix login\". Nothing was created"
+                    ));
+                }
+                Err(e) => {
+                    show(Line::err(e));
+                    continue;
+                }
+            };
+            if items.iter().any(|i| matches!(i, Item::Ticket { key: k, .. } if *k == key)) {
+                continue;
+            }
+            if base.as_ref() == Some(&key) {
+                show(Line::err(format!("{key} can't stack on itself")));
+                refused = true;
+                continue;
+            }
+            if is_open(&saved, &project.repo, &key) {
+                show(Line::ok(format!("{key} is already open in taskman")));
+                continue;
+            }
+            // A key that doesn't exist is refused, so a typo doesn't add a dead ticket; when the
+            // tracker can't be asked, the key is added unchecked.
+            let checked = match &client {
+                Ok(Some(c)) => c.fetch(&key, Text::Markdown),
+                Ok(None) => Err(FetchError::Other(String::new())),
+                Err(e) => Err(e.clone()),
+            };
+            let title = match checked {
+                Ok(issue) => issue.summary,
+                Err(FetchError::NotFound(e)) => {
+                    show(Line::err(e));
+                    refused = true;
+                    continue;
+                }
+                Err(e) => {
+                    if project.tracker.is_some() && !std::mem::replace(&mut warned, true) {
+                        eprintln!(
+                            "taskman add: couldn't check the ticket in the tracker, adding it anyway: {}",
+                            untrusted::clean(&status::explain_fetch(e, codex))
+                        );
+                    }
+                    String::new()
+                }
+            };
+            items.push(Item::Ticket { key, title });
+        }
+        if refused && !a.new.is_empty() {
+            return Err("nothing was created: put that right, then run it again".into());
+        }
         if !a.new.is_empty() && (session_repo.is_some() || a.by_agent) {
             for title in &a.new {
-                if title.is_empty() {
-                    return Err("give the new ticket a title".into());
-                }
                 let description = a.description.clone().unwrap_or_default();
                 asks.push(Item::New { title: title.clone(), description });
             }
@@ -877,50 +933,6 @@ fn add(args: &[String]) -> Result<bool, String> {
                     }
                 }
             }
-        }
-        for input in &a.inputs {
-            let key = match resolve_key(input, p, &saved.projects, quiet) {
-                Ok(k) => k,
-                Err(e) => {
-                    show(Line::err(e));
-                    continue;
-                }
-            };
-            if items.iter().any(|i| matches!(i, Item::Ticket { key: k, .. } if *k == key)) {
-                continue;
-            }
-            if base.as_ref() == Some(&key) {
-                show(Line::err(format!("{key} can't stack on itself")));
-                continue;
-            }
-            if is_open(&saved, &project.repo, &key) {
-                show(Line::ok(format!("{key} is already open in taskman")));
-                continue;
-            }
-            // A key that doesn't exist is refused, so a typo doesn't add a dead ticket; when the
-            // tracker can't be asked, the key is added unchecked.
-            let checked = match &client {
-                Ok(Some(c)) => c.fetch(&key, Text::Markdown),
-                Ok(None) => Err(FetchError::Other(String::new())),
-                Err(e) => Err(e.clone()),
-            };
-            let title = match checked {
-                Ok(issue) => issue.summary,
-                Err(FetchError::NotFound(e)) => {
-                    show(Line::err(e));
-                    continue;
-                }
-                Err(e) => {
-                    if project.tracker.is_some() && !std::mem::replace(&mut warned, true) {
-                        eprintln!(
-                            "taskman add: couldn't check the ticket in the tracker, adding it anyway: {}",
-                            untrusted::clean(&status::explain_fetch(e, codex))
-                        );
-                    }
-                    String::new()
-                }
-            };
-            items.push(Item::Ticket { key, title });
         }
     }
     // A fork runs in its source's CLI.
@@ -1014,6 +1026,22 @@ struct Args {
     by_agent: bool,
 }
 
+/// The command's options, none of which is a `--new` title: the title was left out or put later.
+const OPTIONS: [&str; 12] = [
+    "--codex",
+    "--claude",
+    "--worktree",
+    "--no-worktree",
+    "--agent",
+    "--role",
+    "--fork",
+    "--project",
+    "--on",
+    "--new",
+    "--description",
+    "--asked-by-agent",
+];
+
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut a = Args::default();
     let mut lex = Lexer::new(args, USAGE);
@@ -1035,6 +1063,19 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             Arg::Option("--asked-by-agent") => a.by_agent = true,
             Arg::Option(_) => return Err(lex.unknown()),
             Arg::Word(w) => a.inputs.push(w.to_string()),
+        }
+    }
+    for title in &a.new {
+        // `--on=52` too, but not a title about an option: `--on=KEY is ignored`.
+        let option = title.split('=').next().unwrap_or_default();
+        if OPTIONS.contains(&option) && !title.contains(char::is_whitespace) {
+            return Err(format!(
+                "{option} is an option, and --new needs the ticket's title right after it, like \
+                 taskman add --new \"Fix login\" --codex. Nothing was created"
+            ));
+        }
+        if title.is_empty() {
+            return Err("give the new ticket a title; nothing was created".into());
         }
     }
     if a.agent.is_some() && !(a.inputs.is_empty() && a.new.is_empty()) {
@@ -1329,6 +1370,14 @@ mod tests {
         assert_eq!((a.new, a.description.as_deref()), (vec!["Fix".to_string()], Some("Steps")));
         assert!(args("52 --description Steps").unwrap_err().contains("goes with --new"));
         assert!(args("--new A --new B --description C").unwrap_err().contains("one new ticket"));
+        // An option where the title should be: a title left out, or put after it.
+        for s in ["--new --codex Fix", "--new --description Steps", "--new --on=52 Fix"] {
+            let e = args(s).unwrap_err();
+            assert!(e.contains("--new needs the ticket's title right after it"), "{s}: {e}");
+        }
+        for title in ["--verbose", "--codex is ignored", "--on=KEY is ignored"] {
+            assert_eq!(parse_args(&["--new".into(), title.into()]).unwrap().new, [title]);
+        }
     }
 
     #[test]
