@@ -1,2 +1,3 @@
 - `taskman close --merged` closes a ticket only when its own PR merged. It also closed one still being worked on when another ticket's merged PR mentioned its key; it now says so and leaves the ticket open.
 - `ctrl+a t` asks before handing off a session that is working or needs you, as `ctrl+a R` does: its current turn ends there. It used to stop it at once.
+- The quit dialog names the sessions that are working or need you, whose turns quitting cuts short. It said only that sessions resume.

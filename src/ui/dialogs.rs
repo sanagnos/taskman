@@ -189,8 +189,17 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
             } else {
                 "Running sessions stop; they resume when you reopen taskman."
             };
+            // Read as it's drawn, as the restart dialog's: a turn may end while it's open.
+            let busy = |state| {
+                let of = app.tickets.iter().filter(|tv| tv.busy() && tv.status.state == state);
+                of.map(|tv| tv.t.display().to_string()).collect::<Vec<_>>()
+            };
+            let resume = match cut_short(&busy(AgentState::Working), &busy(AgentState::Needs)) {
+                Some(cut) => format!("{resume} {cut}"),
+                None => resume.to_string(),
+            };
             let quit = match app.quit_would_wait_for().as_slice() {
-                [] => resume.to_string(),
+                [] => resume,
                 [one] => format!("{resume} It quits once {one}'s worktree is removed."),
                 many => format!(
                     "{resume} It quits once the worktrees of {} are removed.",
@@ -1525,6 +1534,28 @@ fn closes_too(agents: usize, tickets: usize) -> String {
     }
 }
 
+/// What quitting cuts short: the turns of the sessions `working`, and of those that need the user.
+fn cut_short(working: &[String], needs: &[String]) -> Option<String> {
+    // A few by name, so the dialog stays short with many running.
+    let who = |names: &[String], one: &str, many: &str| match names {
+        [] => None,
+        [name] => Some(format!("{name} {one}")),
+        [a, b, _, _, ..] => Some(format!("{a}, {b} and {} more {many}", names.len() - 2)),
+        _ => Some(format!("{} {many}", join_and(names))),
+    };
+    let said: Vec<String> =
+        [who(working, "is working", "are working"), who(needs, "needs you", "need you")]
+            .into_iter()
+            .flatten()
+            .collect();
+    let turns = match working.len() + needs.len() {
+        0 => return None,
+        1 => "that turn is",
+        _ => "those turns are",
+    };
+    Some(format!("{}: {turns} cut short.", said.join(", and ")))
+}
+
 /// `a`, `a and b`, `a, b and c`.
 fn join_and(items: &[String]) -> String {
     match items {
@@ -2431,6 +2462,25 @@ mod tests {
 
     fn rows(keys: &[(&str, &str)], width: usize) -> Vec<String> {
         key_rows(keys, width).iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn says_whose_turns_a_quit_cuts_short() {
+        let said = |working: &[&str], needs: &[&str]| {
+            let own = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+            cut_short(&own(working), &own(needs)).unwrap_or_default()
+        };
+        assert_eq!(said(&[], &[]), "");
+        assert_eq!(said(&["ENG-1"], &[]), "ENG-1 is working: that turn is cut short.");
+        assert_eq!(said(&[], &["ENG-2"]), "ENG-2 needs you: that turn is cut short.");
+        assert_eq!(
+            said(&["ENG-1", "ENG-3", "ENG-4"], &["ENG-2"]),
+            "ENG-1, ENG-3 and ENG-4 are working, and ENG-2 needs you: those turns are cut short."
+        );
+        assert_eq!(
+            said(&["ENG-1", "ENG-2", "ENG-3", "ENG-4", "ENG-5"], &[]),
+            "ENG-1, ENG-2 and 3 more are working: those turns are cut short."
+        );
     }
 
     proptest::proptest! {
