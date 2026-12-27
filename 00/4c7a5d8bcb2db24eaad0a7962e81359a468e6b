@@ -1,0 +1,75 @@
+changelog.d/worktree-failed-needs-you.md
+  s_f389fa5daae0fe::t_1b27841cca3843 1
+docs/architecture.md
+  s_f389fa5daae0fe::t_b9b2c88ac2f649 92
+src/app/events/queue.rs
+  s_cda8f118d72fc9::t_dff3e27c949ebd 126-183
+src/app/input.rs
+  s_cda8f118d72fc9::t_738cde36fe185c 9,119-121
+src/app/queue.rs
+  s_cda8f118d72fc9::t_1c599671beb84e 6,28,33-34,47
+src/app/ticket.rs
+  s_cda8f118d72fc9::t_fe5ac3ef13f6a9 643-662,664-666
+src/app/tiles.rs
+  s_cda8f118d72fc9::t_01a6faff9c0563 12,96,132,609
+src/ui.rs
+  s_cda8f118d72fc9::t_9a6c6655f1a79d 299,309-311,406-407,409-412,420-428
+src/ui/dialogs.rs
+  s_cda8f118d72fc9::t_39230049905146 456-461,471
+src/ui/pane.rs
+  s_cda8f118d72fc9::t_d395a4b6f24987 414-415,419,422-428,433
+src/ui/panels.rs
+  s_324edce4601381::t_5bdb162fd882d6 589-595,598
+src/ui/screens.rs
+  s_92c2e0a51f23c2::t_c7dbad3c7d045c 2102-2117
+src/ui/sidebar.rs
+  s_cda8f118d72fc9::t_e10ef145b31f7d 267,276,278
+src/ui/snapshots/taskman__ui__screens__waiting_queue_with_a_worktree_that_failed.snap
+  s_92c2e0a51f23c2::t_03eb9b6ab605c4 1-38
+docs/design.md
+  s_92c2e0a51f23c2::t_8b8473ab1cbdd3 546
+docs/guide.md
+  s_92c2e0a51f23c2::t_b578b2a342d19d 250,256,385,520,731
+src/status.rs
+  s_92c2e0a51f23c2::t_ba36f482b73c3b 562-563,578-605,683,880-890,1167,1198-1199,1237-1238,1409-1414,2358,2376-2424
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "004c7a5d8bcb2db24eaad0a7962e81359a468e6b",
+  "prompts": {},
+  "sessions": {
+    "s_324edce4601381": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3c4232f6-194e-45f3-8b9c-7df132f4c7a1",
+        "model": "unknown"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    },
+    "s_92c2e0a51f23c2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "24c14269-6ba9-4ffb-8426-19419651c2e3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    },
+    "s_cda8f118d72fc9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c87ccb9d-963c-4ed1-b1c0-71ccce2b50ca",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    },
+    "s_f389fa5daae0fe": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f375a1e0-d207-4755-b50d-38ddac080ae5",
+        "model": "unknown"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    }
+  }
+}
