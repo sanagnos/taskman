@@ -570,10 +570,11 @@ pub fn some_of(names: &[String]) -> String {
 
 /// Checks the worktree at `path` for anything removing it would lose: uncommitted, untracked or
 /// ignored files (`git status` leaves ignored ones out, and `git worktree remove` deletes them
-/// without asking), and commits that are on no remote (with no remote at all, not on the main
-/// checkout's branch, or on no other branch while that's detached) and not in `merged`, the head
-/// commit of the ticket's merged PR (a squash merge leaves the branch's own commits on no remote
-/// once GitHub deletes the branch, but commits made after the merge are in neither). Ok(None) when
+/// without asking), what an operation stopped part-way holds (`stopped`), and commits that are on
+/// no remote (with no remote at all, not on the main checkout's branch, or on no other branch
+/// while that's detached) and not in `merged`, the head commit of the ticket's merged PR (a squash
+/// merge leaves the branch's own commits on no remote once GitHub deletes the branch, but commits
+/// made after the merge are in neither). Ok(None) when
 /// there's no worktree there to remove; Err when git couldn't be run or failed, with what went
 /// wrong, since the folder stays then and the reply says why. Local git only, but a dozen calls,
 /// some reading the whole index or every ignored folder: seconds on a big worktree, so the dialog
@@ -599,7 +600,8 @@ pub fn removal_check(
     let status = String::from_utf8_lossy(&status.stdout);
     let untracked = status.lines().filter(|l| l.starts_with("??")).count();
     let changed = status.lines().count() - untracked;
-    let Unseen { hidden, nested } = unseen(repo, path)?;
+    let Unseen { hidden, nested, unlisted } = unseen(repo, path)?;
+    let stopped = stopped(repo, path)?;
     let ignored = ignored(repo, path)?;
     // A PR head this clone never fetched proves nothing: count against the remotes alone.
     let pr_head = merged
@@ -644,6 +646,11 @@ pub fn removal_check(
         1 => problems.push("1 nested repository (not checked)".into()),
         n => problems.push(format!("{n} nested repositories (not checked)")),
     }
+    if !unlisted.is_empty() {
+        let folders = if unlisted.len() == 1 { "a submodule folder" } else { "submodule folders" };
+        problems.push(format!("files in {folders} never checked out ({})", some_of(&unlisted)));
+    }
+    problems.extend(stopped.map(str::to_string));
     if unpushed > 0 {
         problems.push(match (local, &base) {
             (false, _) => plural(unpushed, "unpushed commit"),
@@ -745,20 +752,24 @@ struct Unseen {
     /// that's checked out, or a repository made in the worktree and added. git wasn't asked
     /// what's in them (`STATUS`), so they can't be called safe to remove.
     nested: Vec<PathBuf>,
+    /// Folders of submodules never checked out that hold something all the same, or can't be
+    /// read: git shows nothing of what's in one, whatever it's asked.
+    unlisted: Vec<String>,
 }
 
 /// Reads the index of the worktree at `path` for what `git status` leaves out (`Unseen`). git never
 /// looks at a hidden file, but `git worktree remove` deletes it like any other, so each one on
 /// disk is read and hashed against the index; one that isn't on disk (a sparse checkout leaves
 /// most skip-worktree files out) holds nothing to lose. A nested repository counts once it has a
-/// `.git` of its own; one that was never checked out holds nothing either. Err when git fails,
-/// with why.
+/// `.git` of its own; the folder of one that was never checked out holds nothing while it's empty,
+/// as git makes it, but a file written there is in no `git status`. Err when git fails, with why.
 fn unseen(repo: &Path, path: &Path) -> Result<Unseen, String> {
     use std::os::unix::ffi::OsStrExt;
     let o = checked_in(repo, path, &["ls-files", "-z", "-v", "-s"])?;
     // `h 100644 <blob> 0\t<file>`: a lowercase tag is assume-unchanged, `S` skip-worktree.
     let mut flagged = Vec::new();
     let mut nested = Vec::new();
+    let mut unlisted = Vec::new();
     for entry in o.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else { continue };
         let head = String::from_utf8_lossy(&entry[..tab]);
@@ -769,8 +780,11 @@ fn unseen(repo: &Path, path: &Path) -> Result<Unseen, String> {
         let file = PathBuf::from(std::ffi::OsStr::from_bytes(&entry[tab + 1..]));
         // A repository's entry, whatever its tag: never hashed, and never entered.
         if mode == "160000" {
-            if path.join(&file).join(".git").symlink_metadata().is_ok() {
+            let folder = path.join(&file);
+            if folder.join(".git").symlink_metadata().is_ok() {
                 nested.push(file);
+            } else if !holds_nothing(&folder) {
+                unlisted.push(file.to_string_lossy().into_owned());
             }
             continue;
         }
@@ -827,7 +841,45 @@ fn unseen(repo: &Path, path: &Path) -> Result<Unseen, String> {
             }
         }
     }
-    Ok(Unseen { hidden: changed, nested })
+    Ok(Unseen { hidden: changed, nested, unlisted })
+}
+
+/// Whether the folder at `path` is empty or not there; one that can't be read may hold anything.
+fn holds_nothing(path: &Path) -> bool {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The operation stopped part-way in the worktree at `path` that holds work in the worktree's own
+/// git folder, which goes with it: a rebase (its `--autostash` edits are in `rebase-merge` or
+/// `rebase-apply`), a `git am` (the patches still to apply) or a merge that stashed edits. No
+/// `git status` line or stash shows them. A merge without any, a cherry-pick or a revert holds
+/// nothing that isn't in the files or in a commit. Err when it can't be told, with why.
+fn stopped(repo: &Path, path: &Path) -> Result<Option<&'static str>, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let o = checked_in(repo, path, &["rev-parse", "--absolute-git-dir"])?;
+    let dir = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
+    let dir = Path::new(std::ffi::OsStr::from_bytes(dir));
+    for (state, what) in [
+        ("rebase-merge", "a rebase in progress"),
+        ("rebase-apply", "a rebase or git am in progress"),
+    ] {
+        match dir.join(state).symlink_metadata() {
+            Ok(_) => return Ok(Some(what)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not read the worktree's {state}: {e}")),
+        }
+    }
+    // A ref, so asked of git: a reftable repository has no file for it.
+    let args = ["rev-parse", "--verify", "--quiet", "MERGE_AUTOSTASH"];
+    match git::run_in(repo, path, &args, GIT_LIMIT) {
+        Ok(o) if o.status.success() => Ok(Some("edits stashed by a merge in progress")),
+        Ok(o) if o.status.code() == Some(1) => Ok(None),
+        Ok(o) => Err(format!("git rev-parse failed: {}", git_error(&o))),
+        Err(e) => Err(git::why(&e)),
+    }
 }
 
 /// The id git gives `content` as a blob, in the repository's own hash.
@@ -2010,7 +2062,7 @@ mod tests {
     /// what that names. A session can make one, so the check has git look at none: the commands
     /// stay unrun, and the worktree is kept, as nobody looked at what the repository holds. One
     /// that's untracked or ignored is a file like any other; one the index names that was never
-    /// checked out holds nothing.
+    /// checked out holds nothing while its folder is empty.
     #[test]
     fn never_looks_inside_a_nested_repository() {
         let (root, repo) = scratch_repo("nested");
@@ -2386,6 +2438,113 @@ mod tests {
         assert_eq!(problems(&wt), ["2 changed files hidden from git status (assume-unchanged)"]);
         assert!(remove(&repo, &clean, None, &lock).unwrap_err().contains("hidden from git status"));
         assert_eq!(std::fs::read_to_string(wt.join("config.ini")).unwrap(), "a=2\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A rebase or merge that stopped part-way keeps the edits it stashed (`--autostash`) in the
+    /// worktree's git folder alone, which goes with the worktree: with the conflict resolved to
+    /// what HEAD has, `git status` shows nothing and no stash lists them.
+    #[test]
+    fn keeps_edits_a_stopped_rebase_or_merge_stashed() {
+        let (root, repo) = scratch_repo("autostash");
+        let lock = hold(&root);
+        let sh = |dir: &Path, cmd: &str| {
+            let o = Command::new("sh").arg("-c").arg(cmd).current_dir(dir).output().unwrap();
+            assert!(o.status.success(), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        let id = "-c user.name=t -c user.email=t@example.com";
+        let theirs = |text: &str| {
+            sh(
+                &root.join("other"),
+                &format!(
+                    "echo {text} > f && echo base > notes && git add -A && \
+                     git {id} commit -q -m {text} && git push -q origin main"
+                ),
+            );
+        };
+        for (key, start, end, why) in [
+            ("ENG-1", "rebase --merge", "rebase --abort", "a rebase in progress"),
+            ("ENG-2", "rebase --apply", "rebase --abort", "a rebase or git am in progress"),
+            ("ENG-3", "merge", "merge --abort", "edits stashed by a merge in progress"),
+        ] {
+            theirs(&format!("before-{key}"));
+            let wt =
+                create(&repo, &folder_path(BESIDE, &repo, key), key, None, false).unwrap().path;
+            sh(
+                &wt,
+                &format!(
+                    "echo mine > f && git {id} commit -q -a -m mine && git push -q origin {key}"
+                ),
+            );
+            let clean = removal_check(&repo, &wt, None).unwrap().unwrap();
+            assert!(clean.safe(), "{key}: {clean:?}");
+            theirs(&format!("after-{key}"));
+            sh(
+                &wt,
+                &format!(
+                    "echo edit >> notes && git fetch -q origin && \
+                     ! git {id} {start} --autostash origin/main && \
+                     git checkout -q --ours f && git add f"
+                ),
+            );
+            let status = git(&wt, &STATUS).unwrap().stdout;
+            assert!(status.is_empty(), "{key}: {}", String::from_utf8_lossy(&status));
+            let check = removal_check(&repo, &wt, None).unwrap().unwrap();
+            assert_eq!(check.problems, [why], "{key}");
+            // Removing checks again, and stops there too, whatever the dialog was shown.
+            assert!(remove(&repo, &clean, None, &lock).unwrap_err().contains(why), "{key}");
+            // Ended, it puts the edits back where the check sees them; without them it can go.
+            sh(&wt, &format!("git {id} {end}"));
+            let check = removal_check(&repo, &wt, None).unwrap().unwrap();
+            assert_eq!(check.problems, ["1 uncommitted file"], "{key}");
+            sh(&wt, "git checkout -q notes");
+            let check = removal_check(&repo, &wt, None).unwrap().unwrap();
+            remove(&repo, &check, None, &lock).unwrap();
+            assert!(!wt.exists(), "{key}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// git shows nothing of what's in the folder of a submodule that was never checked out, and
+    /// `git worktree remove` deletes it: only an empty one, as git makes it, holds nothing.
+    #[test]
+    fn keeps_files_in_a_submodule_folder_never_checked_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, repo) = scratch_repo("submodule-files");
+        let lock = hold(&root);
+        let wt =
+            create(&repo, &folder_path(BESIDE, &repo, "ENG-5"), "ENG-5", None, false).unwrap().path;
+        let sh = |cmd: &str| {
+            let o = Command::new("sh").arg("-c").arg(cmd).current_dir(&wt).output().unwrap();
+            assert!(o.status.success(), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        sh("git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),vendor && \
+            git -c user.name=t -c user.email=t@example.com commit -q -m vendor && \
+            git push -q origin ENG-5 && mkdir vendor");
+        let check = || removal_check(&repo, &wt, None).unwrap().unwrap();
+        let empty = check();
+        assert!(empty.safe(), "{empty:?}");
+        let vendor = wt.join("vendor");
+        std::fs::write(vendor.join("new.c"), "work").unwrap();
+        let status = git(&wt, &["status", "--porcelain", "--untracked-files=all"]).unwrap().stdout;
+        assert!(status.is_empty(), "{}", String::from_utf8_lossy(&status));
+        let why = "files in a submodule folder never checked out (vendor)";
+        assert_eq!(check().problems, [why]);
+        assert!(remove(&repo, &empty, None, &lock).unwrap_err().contains(why));
+        assert!(vendor.join("new.c").exists());
+        // One that can't be read can't be called empty (root reads it all the same).
+        std::fs::set_permissions(&vendor, PermissionsExt::from_mode(0o000)).unwrap();
+        let unread = check().problems;
+        std::fs::set_permissions(&vendor, PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(unread, [why]);
+        // Emptied, or gone altogether, it's nothing to lose.
+        std::fs::remove_file(vendor.join("new.c")).unwrap();
+        assert!(check().safe());
+        std::fs::remove_dir(&vendor).unwrap();
+        assert!(!check().problems.contains(&why.to_string()));
+        std::fs::create_dir(&vendor).unwrap();
+        remove(&repo, &check(), None, &lock).unwrap();
+        assert!(!wt.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
