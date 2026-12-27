@@ -1,0 +1,1 @@
+- A Claude session with a permission prompt open stays "needs you" until the prompt is answered. When one subagent or tool waited on a prompt and another finished meanwhile, the session went to "working" or "your turn", `ctrl+a w` said nothing needed you, and the session could be put to sleep with the prompt open.

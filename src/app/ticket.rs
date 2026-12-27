@@ -515,6 +515,14 @@ impl TicketView {
     /// Returns whether it started waiting on the user (`App::started_waiting`).
     pub(super) fn hook_reported(&mut self, rec: Record, selected: bool) -> bool {
         let mut state = AgentState::from(rec.state);
+        // The turn's end, written beside a prompt it left open (`hook::still_asked`), which a key
+        // here has answered since it was asked: only the end is news.
+        if state == AgentState::Needs
+            && rec.turn_over
+            && self.status.answered(rec.ts, rec.tool.as_deref(), rec.input.as_deref())
+        {
+            state = AgentState::Done;
+        }
         // Codex runs the hook before its reviewer, which may answer the request instead of the
         // user: working until the screen shows whose it is (`Status::review`).
         if state == AgentState::Needs && rec.permission() && self.t.cli.reviews_approvals() {
@@ -548,6 +556,7 @@ impl TicketView {
         // last record that says so, so the time runs only once no hook comes.
         self.watch.background = rec.background.filter(|tasks| *tasks > 0).map(|_| Instant::now());
         self.status.permission = rec.permission();
+        self.status.asked_at = rec.permission().then_some(rec.ts);
         self.status.stopped = if self.t.cli.told_by_hook() {
             // Until the user's next prompt, whatever runs in between: another session's message
             // starts a turn too. The record carries what the Interrupt hook said; what the screen

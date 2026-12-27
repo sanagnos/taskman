@@ -579,9 +579,14 @@ pub fn run(state_arg: &str, args: &[String], sandboxed: Option<&Path>) {
         save_limits(path, cli, &v);
         return;
     };
-    let _ = status_file::write(path, &out);
+    // A prompt still open is left as it stands, so the TUI, which may have seen a key answer it,
+    // reads nothing new; but for a turn's end, whose tasks it needs.
+    let stopped = v["hook_event_name"] == "Stop";
+    if stopped || !still_asked(&v, &prev, cli, launch) {
+        let _ = status_file::write(path, &out);
+    }
     if let Some(outbox) = sandboxed {
-        let _ = crate::outbox::publish(outbox, &out, v["hook_event_name"] == "Stop");
+        let _ = crate::outbox::publish(outbox, &out, stopped);
         return;
     }
     // Before the turn's log, whose git calls can use up what time the CLI gives a hook.
@@ -605,18 +610,63 @@ pub(crate) fn next_record(
     name: Option<&str>,
     launch: Option<&str>,
 ) -> Option<Record> {
+    if still_asked(v, prev, cli, launch) {
+        // With the time it had, which tells it from a prompt since (`Status::answered`).
+        return Some(Record {
+            background: background(cli, v, launch, prev),
+            turn_over: prev.turn_over || v["hook_event_name"] == "Stop",
+            ..prev.clone()
+        });
+    }
     let entry = entry_for(HookState::from_word(state_arg), v, prev)?;
     let sid = v["session_id"].as_str();
     let mut out = status_record(entry.state, sid, name, &entry.message, crate::util::now());
     out.reason = entry.reason;
     out.tool = entry.tool;
     out.input = entry.input;
+    out.agent = entry.agent;
     out.launch = launch.filter(|l| !l.is_empty()).map(str::to_string);
     out.background = background(cli, v, out.launch.as_deref(), prev);
     if let Some(cli) = cli.filter(|c| c.told_by_hook()) {
         (out.prompted, out.stopped) = stop(cli, v, prev, out.launch.as_deref());
     }
     Some(out)
+}
+
+/// Whether the permission prompt `prev` records is still open after event `v`, which came from
+/// something else the session does meanwhile: another subagent's tool call, one the asker ran
+/// beside it, a background task's end, or the end of a turn that leaves the subagent that asks
+/// running. Claude's reminder of a prompt comes once, so nothing would bring it back.
+///
+/// What the asker does next ends it: the tool it asked for ran, or it was declined and went on.
+fn still_asked(v: &Value, prev: &Record, cli: Option<Cli>, launch: Option<&str>) -> bool {
+    let Some(cli) = cli.filter(|c| c.tells_prompts_apart()) else { return false };
+    // A record from a prompt's reminder alone doesn't say what was asked.
+    if prev.state != HookState::Needs
+        || !prev.permission()
+        || prev.tool.is_none()
+        || prev.launch.as_deref() != launch
+    {
+        return false;
+    }
+    // Declined, it can end without another call.
+    if prev.agent.as_deref().is_some_and(|id| cli.subagent_over(v, id)) {
+        return false;
+    }
+    let others = v["agent_id"].as_str() != prev.agent.as_deref();
+    match v["hook_event_name"].as_str() {
+        Some("PreToolUse") => others,
+        Some("PostToolUse") => {
+            others
+                || v["tool_name"].as_str() != prev.tool.as_deref()
+                || input_text(&v["tool_input"]) != prev.input
+        }
+        Some("UserPromptSubmit") => {
+            prev.agent.is_some() && !cli.typed_by_user(v["prompt"].as_str().unwrap_or(""))
+        }
+        Some("Stop") => prev.agent.as_deref().is_some_and(|id| cli.still_runs(v, id)),
+        _ => false,
+    }
 }
 
 /// The user's last prompt and whether they stopped a turn since (`Record::prompted`,
@@ -1046,6 +1096,8 @@ struct Entry {
     /// What a permission prompt asks to use and run (`Record::tool`, `Record::input`).
     tool: Option<String>,
     input: Option<String>,
+    /// The subagent that asks (`Record::agent`).
+    agent: Option<String>,
 }
 
 /// The longest input a record keeps, in characters: enough to read what a command does.
@@ -1088,6 +1140,7 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
         message: message.into(),
         tool: None,
         input: None,
+        agent: None,
     };
     let (needs, asking) = (HookState::Needs, Some(Reason::Question));
     let event = v["hook_event_name"].as_str().unwrap_or("");
@@ -1099,9 +1152,9 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
         // so at a usage limit the hour bounds them as it does any work left running, where
         // "working" would keep the session up until the subagent finished. A question too: a
         // background subagent's fails, with nothing on screen, and it carries on. Not over
-        // "needs you": a call after it is most likely the answer, and keeping it would bring the
-        // prompt back once answered. A background subagent's call while a prompt of the
-        // session's own waits isn't one, and reads as working, as before. With no task listed
+        // "needs you": a call that isn't known to leave the prompt open (`still_asked`) is most
+        // likely the answer, and keeping it would bring the prompt back once answered. With no
+        // task listed
         // (a Claude Code that lists none), a call writes as any other.
         "PreToolUse" | "PostToolUse"
             if v["agent_id"].is_string()
@@ -1125,6 +1178,7 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
             Entry {
                 tool: Some(tool).filter(|t| !t.is_empty()).map(str::to_string),
                 input: input_text(&v["tool_input"]),
+                agent: v["agent_id"].as_str().map(str::to_string),
                 ..entry(needs, Some(Reason::Permission), &message)
             }
         }
@@ -1148,6 +1202,7 @@ fn entry_for(state_arg: HookState, v: &Value, prev: &Record) -> Option<Entry> {
                         .into(),
                     tool: prev.tool.clone(),
                     input: prev.input.clone(),
+                    agent: prev.agent.clone(),
                 },
                 Some("permission_prompt") => entry(needs, Some(Reason::Permission), message),
                 _ => entry(needs, asking, message),
@@ -1173,6 +1228,7 @@ fn kept(prev: &Record) -> Entry {
         message: prev.message.clone(),
         tool: prev.tool.clone(),
         input: prev.input.clone(),
+        agent: prev.agent.clone(),
     }
 }
 
@@ -2057,7 +2113,8 @@ mod tests {
     /// record as it is, its question too: they're that work, not a turn. Not "needs you", which
     /// a call most likely answers (one a background subagent makes while the prompt still waits
     /// doesn't, and reads as working, as before). With no task known they write working, as
-    /// before; and the session's own calls, with no `agent_id`, as ever.
+    /// before; and the session's own calls, with no `agent_id`, as ever. (`still_asked` decides
+    /// first, for a prompt that says what it asks.)
     #[test]
     fn a_background_subagents_tool_calls_leave_its_session_as_it_was() {
         let pre = recorded("claude-subagent-pre-tool.json");
@@ -2105,6 +2162,105 @@ mod tests {
         let mut odd = pre.clone();
         odd["agent_id"] = json!(7);
         assert_eq!(written("working", &odd, &tasks(done.clone()))["state"], "working");
+    }
+
+    /// The record after `v`, as Claude's hook for start 41-7 writes it over `prev`.
+    fn next(state_arg: &str, v: &Value, prev: &Record) -> Record {
+        next_record(state_arg, v, prev, Some(Cli::Claude), Some("ENG-52"), Some("41-7")).unwrap()
+    }
+
+    /// What Claude Code 2.1.358 ran while one of two subagents waited on a permission prompt and
+    /// the other finished: none of it answers the prompt, so the record stays as it was, but for
+    /// the tasks a turn's end lists.
+    #[test]
+    fn a_permission_prompt_outlasts_what_else_the_session_does() {
+        let asked = recorded("claude-subagent-permission.json");
+        let mut first = next("needs", &asked, &Record::default());
+        first.ts = 7; // Asked a while ago.
+        let id = asked["agent_id"].as_str().unwrap();
+        assert_eq!((first.agent.as_deref(), first.permission()), (Some(id), true));
+
+        let mut call = recorded("claude-subagent-pre-tool.json");
+        call["agent_id"] = json!("a82dfc466");
+        let mut ended = call.clone();
+        ended["hook_event_name"] = json!("PostToolUse");
+        // Another subagent asked to run the very same command.
+        let mut same = ended.clone();
+        same["tool_input"] = asked["tool_input"].clone();
+        let task = json!({ "hook_event_name": "PostToolUse", "tool_name": "Agent",
+            "tool_input": { "description": "Review", "prompt": "Review" } });
+        let back = json!({ "hook_event_name": "UserPromptSubmit",
+            "prompt": "<task-notification>\n<task-id>a82dfc466</task-id>" });
+        for v in [&call, &ended, &same, &task, &back] {
+            assert_eq!(next("working", v, &first), first, "{v}");
+        }
+        // The turn ends with the subagent that asked still running.
+        let stop = |tasks: &[&str]| {
+            let tasks: Vec<Value> = tasks.iter().map(|id| json!({ "id": id })).collect();
+            json!({ "hook_event_name": "Stop", "background_tasks": tasks })
+        };
+        let over = next("done", &stop(&[id, "b1"]), &first);
+        assert_eq!(over, Record { background: Some(2), turn_over: true, ..first.clone() });
+        // Without it, nothing is left to answer.
+        assert_eq!(next("done", &stop(&["b1"]), &first).state, HookState::Done);
+        assert_eq!(next("done", &stop(&[]), &first).state, HookState::Done);
+    }
+
+    #[test]
+    fn a_permission_prompt_is_over_once_its_asker_goes_on() {
+        let asked = recorded("claude-subagent-permission.json");
+        let first = next("needs", &asked, &Record::default());
+        let own = |event: &str, tool: &str| {
+            let mut v = asked.clone();
+            (v["hook_event_name"], v["tool_name"]) = (json!(event), json!(tool));
+            v
+        };
+        // Approved, the tool ended; declined, the subagent called another.
+        assert_eq!(next("working", &own("PostToolUse", "Bash"), &first).state, HookState::Working);
+        assert_eq!(next("working", &own("PreToolUse", "Read"), &first).state, HookState::Working);
+        // Declined, it ended: its call returned, or its result starts a turn. The call that left
+        // it running in the background returned with it still asking.
+        let id = asked["agent_id"].as_str().unwrap();
+        let task = |response: Value| {
+            json!({ "hook_event_name": "PostToolUse", "tool_name": "Agent",
+                "tool_input": { "prompt": "Review" }, "tool_response": response })
+        };
+        let over = task(json!({ "status": "completed", "agentId": id }));
+        assert_eq!(next("working", &over, &first).state, HookState::Working);
+        let left = task(json!({ "isAsync": true, "status": "async_launched", "agentId": id }));
+        assert_eq!(next("working", &left, &first), first);
+        let back = json!({ "hook_event_name": "UserPromptSubmit",
+            "prompt": format!("<task-notification>\n<task-id>{id}</task-id>") });
+        assert_eq!(next("working", &back, &first).state, HookState::Working);
+        let prompt = json!({ "hook_event_name": "UserPromptSubmit", "prompt": "Go on" });
+        assert_eq!(next("working", &prompt, &first).state, HookState::Working);
+        let interrupt = json!({ "hook_event_name": "Interrupt" });
+        assert_eq!(next("done", &interrupt, &first).state, HookState::Done);
+
+        // The session's own prompt, beside another of its tools run at the same time.
+        let mut asked = asked.clone();
+        asked.as_object_mut().unwrap().remove("agent_id");
+        let first = next("needs", &asked, &Record::default());
+        let post = |command: &str| {
+            json!({ "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                "tool_input": { "command": command } })
+        };
+        assert_eq!(next("working", &post("cargo test"), &first), first);
+        assert_eq!(next("working", &post("touch report.txt"), &first).state, HookState::Working);
+        let stop = recorded("claude-stop-background.json");
+        assert_eq!(next("done", &stop, &first).state, HookState::Done);
+        // Another start's prompt went with it, and Codex's is written over, as before.
+        let late = Record { launch: Some("40-1".into()), ..first.clone() };
+        assert_eq!(next("working", &post("cargo test"), &late).state, HookState::Working);
+        let codex = next_record(
+            "working",
+            &post("cargo test"),
+            &first,
+            Some(Cli::Codex),
+            None,
+            Some("41-7"),
+        );
+        assert_eq!(codex.unwrap().state, HookState::Working);
     }
 
     #[test]

@@ -64,18 +64,56 @@ fn notifications_turned_off_send_none() {
     assert!(shown.lock().unwrap().is_empty() && app.notify_out.is_empty());
 }
 
+// ---- a permission prompt that outlasts its turn (`hook::still_asked`) -----------------------------
+
+/// A turn's end beside a subagent's prompt writes the prompt again, with the time on its record:
+/// still "needs you" while it waits, with no second bell, and once a key answered it, the end it
+/// is, however many turns end before the command does. Claude's reminder moved that time on.
+#[test]
+fn a_turns_end_brings_no_answered_prompt_back() {
+    for answered in [false, true] {
+        let mut app = acme_app();
+        lay_out(&mut app, 160, 40);
+        attach(&mut app, "ENG-53", SCREEN);
+        let i = index(&app, "ENG-53");
+        app.tickets[i].status.state = AgentState::Working;
+        asks_approval_at(&mut app, "ENG-53", 100, false);
+        asks_approval_at(&mut app, "ENG-53", 106, false);
+        assert_eq!(app.tickets[i].status.state, AgentState::Needs);
+        app.bell = false;
+        if answered {
+            app.tickets[i].status.key(Cli::Claude, &key(KeyCode::Enter), || 0);
+            assert_eq!(app.tickets[i].status.state, AgentState::Working);
+        }
+        let want = if answered { AgentState::Done } else { AgentState::Needs };
+        for _ in 0..2 {
+            asks_approval_at(&mut app, "ENG-53", 106, true);
+            assert_eq!((app.tickets[i].status.state, app.bell), (want, false), "{answered}");
+        }
+        // The same command asked for again, however soon.
+        asks_approval_at(&mut app, "ENG-53", 106, false);
+        assert_eq!(app.tickets[i].status.state, AgentState::Needs);
+    }
+}
+
 // ---- an approval Codex's reviewer may answer (`Status::review`) ---------------------------------
 
 /// Writes the record Codex's PermissionRequest hook writes for `key`, and polls it.
 fn asks_approval(app: &mut App, key: &str) {
+    asks_approval_at(app, key, 1, false);
+}
+
+/// `asks_approval`, with `ts` the record's time, and `turn_over` as a turn's end writes it again.
+fn asks_approval_at(app: &mut App, key: &str, ts: i64, turn_over: bool) {
     let mut rec = crate::hook::status_record(
         crate::status_file::HookState::Needs,
         Some("sid-1"),
         None,
         "Run the tests",
-        1,
+        ts,
     );
     rec.reason = Some(crate::status_file::Reason::Permission);
+    rec.turn_over = turn_over;
     let path = store::status_file("/src/acme".as_ref(), key);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, rec.to_string()).unwrap();

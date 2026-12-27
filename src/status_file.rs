@@ -68,6 +68,11 @@ pub enum Reason {
 /// struct, so the file is the same byte for byte.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Record {
+    /// The subagent whose permission prompt it is (the hook's `agent_id`); none for the session's
+    /// own. It tells what answers the prompt from what else the session does meanwhile
+    /// (`hook::still_asked`).
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// How many tasks the CLI said it still ran in the background as its turn ended
     /// (`Cli::background_tasks`): subagents and the like, which have no process under it, so
     /// the session isn't put to sleep under them (`app::sleep`). Only a turn's end sets or
@@ -115,6 +120,10 @@ pub struct Record {
     /// When the hook wrote it, in seconds since the epoch.
     #[serde(default, deserialize_with = "lenient")]
     pub ts: i64,
+    /// A turn has ended with this permission prompt still open, a background subagent's
+    /// (`hook::still_asked`): the record is that end's too, and no new prompt.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "std::ops::Not::not")]
+    pub turn_over: bool,
 }
 
 impl Record {
@@ -265,7 +274,7 @@ mod tests {
             v["launch"] = json!(launch);
         }
         // Added since: fields an older release never wrote, so absent when none.
-        for (field, value) in [("tool", &r.tool), ("input", &r.input)] {
+        for (field, value) in [("tool", &r.tool), ("input", &r.input), ("agent", &r.agent)] {
             if let Some(value) = value {
                 v[field] = json!(value);
             }
@@ -278,6 +287,9 @@ mod tests {
         }
         if r.stopped {
             v["stopped"] = json!(true);
+        }
+        if r.turn_over {
+            v["turn_over"] = json!(true);
         }
         v.to_string()
     }
@@ -469,6 +481,8 @@ mod tests {
                     stopped,
                 )| {
                     Record {
+                        agent: name.clone(),
+                        turn_over: stopped,
                         background,
                         state,
                         session_id,
