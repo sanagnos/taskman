@@ -664,6 +664,14 @@ pub(crate) fn browser(app: &mut App) -> Opened {
     opened
 }
 
+/// ENG-61's session asks to add agent `name`, which waits for the user.
+pub(crate) fn ask_to_add(app: &mut App, name: &str) {
+    let req = serde_json::json!({ "repo": "/src/acme", "from": "ENG-61", "reply_by": 0,
+        "items": [{ "kind": "agent", "name": name }] });
+    let req = serde_json::from_value(req).unwrap();
+    app.ask_user(super::Asking { id: "0001".into(), req, closed: false, folder: None });
+}
+
 /// Gives the App a notifier that reaches no desktop and notes each notification's text, leaving
 /// each to the terminal (`Msg::Notify`); returns them. Without it, an App from `offline` shows
 /// none.

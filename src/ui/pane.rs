@@ -190,16 +190,30 @@ pub(super) fn draw_welcome(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(centred(after), below);
 }
 
+/// `1 request waits`, `2 requests wait`: what sessions asked taskman for, which its dialogs ask
+/// the user about.
+pub(super) fn requests_wait(n: usize) -> String {
+    if n == 1 { "1 request waits".into() } else { format!("{n} requests wait") }
+}
+
 pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
     if matches!(app.mode, Mode::Answer(_)) && app.viewed().is_none() {
+        let p = prefix();
+        let (says, how) = match app.requests_waiting() {
+            0 => (
+                "Nothing needs you now".to_string(),
+                format!("A session that asks you something shows here. {p} W goes back."),
+            ),
+            n => (
+                format!("{} for your approval", requests_wait(n)),
+                format!("No session has a question for you. {p} W goes back, where taskman asks."),
+            ),
+        };
         let text = vec![
             Line::from(""),
-            Line::from("Nothing needs you now".bold()),
+            Line::from(says.bold()),
             Line::from(""),
-            Line::from(Span::styled(
-                format!("A session that asks you something shows here. {} W goes back.", prefix()),
-                dim(),
-            )),
+            Line::from(Span::styled(how, dim())),
         ];
         f.render_widget(
             Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
@@ -927,7 +941,7 @@ const LIMITS_GAP: usize = 3;
 
 pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     // The needs-you view's keys, made only while it's open, which the line borrows.
-    let (to_shown, choose, go, back): (String, String, String, String);
+    let (to_shown, choose, go, back, requests): (String, String, String, String, String);
     // The tiles' keys that name the prefix, made only while they show.
     let (next, layout, help): (String, String, String);
     let line = if app.prefix && matches!(app.mode, Mode::Answer(_)) {
@@ -964,7 +978,16 @@ pub(super) fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     } else if let Mode::Answer(q) = &app.mode {
         let p = prefix().short();
         (choose, go, back) = (format!("{p} ↑/↓"), format!("{p} Enter"), format!("{p} W"));
-        let queue_keys = [(&*choose, "choose"), (&*go, "go to it"), (&*back, "back")];
+        // The dialogs of what sessions ask taskman for wait for the view to close.
+        let leaves = match app.requests_waiting() {
+            0 => "back",
+            1 => "back, to a request",
+            n => {
+                requests = format!("back, to {n} requests");
+                &requests
+            }
+        };
+        let queue_keys = [(&*choose, "choose"), (&*go, "go to it"), (&*back, leaves)];
         // Where the keys go, first: they reach a session only once it's armed.
         let first = match app.viewed() {
             None => None,

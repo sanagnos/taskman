@@ -430,6 +430,12 @@ impl App {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
+    /// How many requests wait for their dialogs, which open only once nothing else has the keys:
+    /// in the needs-you view, once it closes.
+    pub fn requests_waiting(&self) -> usize {
+        self.asking.len()
+    }
+
     /// Whether another request of the session that made `req` may wait for the user. One queued
     /// while taskman was `closed` may, however many wait: its command was told they'd be asked.
     fn takes_ask(&mut self, req: &add::Request, closed: bool) -> Result<(), String> {
