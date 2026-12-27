@@ -791,6 +791,8 @@ pub struct Wanted {
     /// Its branch is its own, a sandboxed ticket's clone's: no worktree git finds for its key
     /// stands in for it (`app::sync::pr_lookups`).
     pub own_branch: bool,
+    /// The folders other open tickets work in (`store::taken`), never this one's.
+    pub taken: Vec<PathBuf>,
 }
 
 /// What the PR list query found for one ticket: the PRs on its branch, and those that mention its
@@ -981,6 +983,7 @@ pub fn fetch(
         closes: closes.cloned(),
         shown: None,
         own_branch: false,
+        taken: Vec::new(),
     };
     let mut found = fetch_all(repo, std::slice::from_ref(&wanted), gh);
     found.pop().unwrap_or_else(|| Err("no lookup ran".into()))
@@ -1520,31 +1523,50 @@ pub fn main_checkout_within(path: &Path, limit: Duration) -> std::io::Result<Opt
 
 /// Finds the worktree whose branch belongs to the ticket: one ending in `/<KEY>`, as workflows that
 /// create their own worktrees name them (`change/ENG-52`), or any branch containing the key.
-/// Unfinished ones are left out: `worktree::create` makes them again.
-pub fn find_worktree(repo: &Path, key: &str) -> Option<(PathBuf, String)> {
-    pick_worktree(&worktrees(repo)?, key)
+/// Unfinished ones are left out: `worktree::create` makes them again. So are the folders `taken`
+/// by the other open tickets (`store::taken`): two sessions would edit the same files.
+pub fn find_worktree(repo: &Path, key: &str, taken: &[PathBuf]) -> Option<(PathBuf, String)> {
+    pick_worktree(&worktrees(repo)?, key, taken)
 }
 
-pub fn pick_worktree(list: &[Worktree], key: &str) -> Option<(PathBuf, String)> {
+pub fn pick_worktree(list: &[Worktree], key: &str, taken: &[PathBuf]) -> Option<(PathBuf, String)> {
+    let free = |w: &Worktree| !taken.iter().any(|t| crate::worktree::same_path(t, &w.path));
     let mut best = None;
     for w in list.iter().filter(|w| !w.unfinished()) {
         let Some(b) = &w.branch else { continue };
         match names_ticket(b, key) {
-            Some(true) => return Some((w.path.clone(), b.clone())),
-            Some(false) => _ = best.get_or_insert((w.path.clone(), b.clone())),
-            None => {}
+            Some(true) if free(w) => return Some((w.path.clone(), b.clone())),
+            Some(false) if best.is_none() && free(w) => best = Some((w.path.clone(), b.clone())),
+            _ => {}
         }
     }
     best
 }
 
 /// Whether the branch names the ticket, ignoring case: `Some(true)` when it ends in `/<KEY>` or is
-/// the key, `Some(false)` when it only `mentions` it.
+/// the key, `Some(false)` when it only `mentions` it, unless it's another ticket's
+/// (`leads_with_another`).
 fn names_ticket(branch: &str, key: &str) -> Option<bool> {
     if branch.rsplit('/').next().is_some_and(|last| last.eq_ignore_ascii_case(key)) {
         return Some(true);
     }
-    mentions(branch, key).then_some(false)
+    (mentions(branch, key) && !leads_with_another(branch, key)).then_some(false)
+}
+
+/// Whether a part of the branch (between slashes) starts with another key of the ticket's prefix,
+/// and none with the ticket's own: `ENG-60-follow-up-to-eng-52` is ENG-60's, whose title names
+/// ENG-52, while `ENG-10/ENG-52-login` is ENG-52's. Only of the ticket's prefix, as a word and a
+/// number read as a key too (`phase-2`).
+fn leads_with_another(branch: &str, key: &str) -> bool {
+    let (branch, key) = (branch.to_uppercase(), key.to_uppercase());
+    let Some((prefix, number)) = key.rsplit_once('-') else { return false };
+    let mut leads = branch.split('/').filter_map(|part| {
+        let rest = part.strip_prefix(prefix)?.strip_prefix('-')?;
+        let n = rest.split(|c: char| !c.is_alphanumeric()).next()?;
+        crate::ticket_key::is_number(n).then_some(n)
+    });
+    let first = leads.next();
+    first.is_some_and(|n| n != number) && leads.all(|n| n != number)
 }
 
 /// Whether `text` (a branch or a PR title) has the key as a whole, ignoring case: not after a
@@ -2102,6 +2124,7 @@ mod tests {
             closes: closes.cloned(),
             shown: None,
             own_branch: false,
+            taken: Vec::new(),
         };
         let mut found = lookups(repo, &acme_web(), &[wanted], gh);
         (found.pop().unwrap(), calls.into_inner().unwrap())
@@ -2130,6 +2153,7 @@ mod tests {
             closes: Some(closes.clone()),
             shown: None,
             own_branch: false,
+            taken: Vec::new(),
         };
         let mut found = lookups(Path::new("/src/acme"), here, &[wanted], gh);
         (found.pop().unwrap(), calls.into_inner().unwrap())
@@ -2709,9 +2733,9 @@ mod tests {
         let unfinished: Vec<_> = list.iter().map(Worktree::unfinished).collect();
         assert_eq!(unfinished, [false, true, false, false]);
         // The half-made worktree is no ticket's; one locked for another reason still is.
-        assert_eq!(pick_worktree(&list, "ENG-52"), None);
+        assert_eq!(pick_worktree(&list, "ENG-52", &[]), None);
         assert_eq!(
-            pick_worktree(&list, "ENG-5"),
+            pick_worktree(&list, "ENG-5", &[]),
             Some(("/src/acme-ENG-5".into(), "eng-5-signup".into()))
         );
     }
@@ -2724,6 +2748,18 @@ mod tests {
         assert_eq!(names_ticket("worktree-ENG-52", "ENG-52"), Some(false));
         assert_eq!(names_ticket("eng-52-login", "ENG-5"), None);
         assert_eq!(names_ticket("xeng-52", "ENG-52"), None);
+        // Another ticket's, whose title names this one.
+        assert_eq!(names_ticket("ENG-60-follow-up-to-eng-52", "ENG-52"), None);
+        assert_eq!(names_ticket("you/eng-60-follow-up-to-eng-52", "ENG-52"), None);
+        assert_eq!(names_ticket("ENG-60-follow-up-to-eng-52", "ENG-60"), Some(false));
+        assert_eq!(names_ticket("eng-52-after-eng-60", "ENG-52"), Some(false));
+        // Under another's, an epic's say, and after what only starts like a key.
+        assert_eq!(names_ticket("you/ENG-10/ENG-52-login", "ENG-52"), Some(false));
+        assert_eq!(names_ticket("eng-2fa-eng-52", "ENG-52"), Some(false));
+        // The key at the end is the ticket's whatever comes first, and so is one after a word and
+        // a number that only read as a key.
+        assert_eq!(names_ticket("ENG-60/ENG-52", "ENG-52"), Some(true));
+        assert_eq!(names_ticket("phase-2-eng-52", "ENG-52"), Some(false));
         let list = parse_worktrees(
             "worktree /src/acme\nHEAD 1\nbranch refs/heads/main\n\n\
              worktree /src/acme-52\nHEAD 2\nbranch refs/heads/eng-52-login\n\n\
@@ -2735,19 +2771,26 @@ mod tests {
         assert_eq!(list[3].path, PathBuf::from("/src/acme-tmp"));
         assert_eq!(list[3].branch, None);
         assert_eq!(
-            pick_worktree(&list, "ENG-52"),
+            pick_worktree(&list, "ENG-52", &[]),
             Some(("/src/acme-52".into(), "eng-52-login".into()))
         );
         assert_eq!(
-            pick_worktree(&list, "ENG-5"),
+            pick_worktree(&list, "ENG-5", &[]),
             Some(("/src/acme-5".into(), "feat/ENG-5".into()))
         );
-        assert_eq!(pick_worktree(&list, "ENG-6"), None);
+        assert_eq!(pick_worktree(&list, "ENG-6", &[]), None);
         // A branch ending in /<KEY>, as a workflow that makes its own worktrees names it, wins
         // over one that only contains the key.
         assert_eq!(
-            pick_worktree(&list, "ENG-61"),
+            pick_worktree(&list, "ENG-61", &[]),
             Some(("/src/acme-change".into(), "change/ENG-61".into()))
         );
+        // Not where another open ticket works, however its branch is named: the next best, if any.
+        let change = PathBuf::from("/src/acme-change");
+        assert_eq!(
+            pick_worktree(&list, "ENG-61", std::slice::from_ref(&change)),
+            Some(("/src/acme-61".into(), "eng-61-login".into()))
+        );
+        assert_eq!(pick_worktree(&list, "ENG-61", &[change, "/src/acme-61".into()]), None);
     }
 }

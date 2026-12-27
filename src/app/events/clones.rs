@@ -252,7 +252,10 @@ fn a_sandboxed_ticket_always_gets_a_clone() {
     let (p, repo) = web(&mut app, "web");
     let wt = repo.with_file_name("worktrees").join("eng-5");
     sh(&repo, &format!("git worktree add -q -b eng-5 {}", wt.display()));
-    assert!(crate::github::find_worktree(&repo, "ENG-5").is_some(), "git lists none for ENG-5");
+    assert!(
+        crate::github::find_worktree(&repo, "ENG-5", &[]).is_some(),
+        "git lists none for ENG-5"
+    );
     let refused = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, false, None, true);
     let Err(why) = refused else { panic!("added without a clone") };
     assert!(
@@ -276,7 +279,10 @@ fn a_clones_folder_is_never_adopted_as_a_worktree() {
     app.projects[p].sandboxed = false;
     let wt = repo.with_file_name("web-ENG-5");
     sh(&repo, &format!("git worktree add -q -b eng-5 {}", wt.display()));
-    assert!(crate::github::find_worktree(&repo, "ENG-5").is_some(), "git lists none for ENG-5");
+    assert!(
+        crate::github::find_worktree(&repo, "ENG-5", &[]).is_some(),
+        "git lists none for ENG-5"
+    );
     let mut r = crate::clone::tests::record(Stage::Ready);
     (r.path, r.real) = (wt.clone(), std::fs::canonicalize(&wt).unwrap());
     app.clones.push(r);

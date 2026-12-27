@@ -413,6 +413,28 @@ impl Ticket {
     }
 }
 
+/// The folders the open `tickets` other than ticket `key` of the project at `repo` work in, or have
+/// a worktree being made in: never where that one's goes. Main checkouts aren't among them, which
+/// tickets share, nor a folder the ticket itself works in.
+pub fn taken<'a>(
+    tickets: impl Iterator<Item = &'a Ticket>,
+    repo: &Path,
+    key: &str,
+) -> Vec<PathBuf> {
+    let (mut own, mut taken) = (None, Vec::new());
+    for t in tickets {
+        if t.is(repo, key) {
+            own = Some(&t.cwd);
+        } else if t.cwd != t.repo {
+            taken.push(t.cwd.clone());
+        } else if let Some(w) = &t.pending_worktree {
+            taken.extend(w.making.clone());
+        }
+    }
+    taken.retain(|f| own.is_none_or(|own| !crate::worktree::same_path(own, f)));
+    taken
+}
+
 /// The key of an agent being added to, or renamed in, project `project`: `<project>-<name>`.
 /// Only for that: an agent added before its project was renamed keeps the key it had, so a
 /// lookup goes by name (`find_agent`).
@@ -2053,6 +2075,29 @@ pub fn project_name(repo: &Path) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_taken_by_the_other_tickets_only() {
+        let ticket = |key: &str, cwd: &str, making: Option<&str>| -> Ticket {
+            serde_json::from_value(serde_json::json!({
+                "key": key, "repo": "/src/acme", "cwd": cwd,
+                "pending_worktree": making.map(|m| serde_json::json!({ "making": m })),
+            }))
+            .unwrap()
+        };
+        let tickets = [
+            ticket("ENG-1", "/src/acme-ENG-1", None),
+            ticket("ENG-2", "/src/acme", Some("/src/acme-ENG-2")),
+            ticket("ENG-3", "/src/acme", None),
+            // Two in one folder, from before a worktree was one ticket's.
+            ticket("ENG-4", "/src/shared", None),
+            ticket("ENG-5", "/src/shared", None),
+        ];
+        let taken = |key| taken(tickets.iter(), Path::new("/src/acme"), key);
+        let paths = |p: &[&str]| p.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(taken("ENG-1"), paths(&["/src/acme-ENG-2", "/src/shared", "/src/shared"]));
+        assert_eq!(taken("ENG-4"), paths(&["/src/acme-ENG-1", "/src/acme-ENG-2"]));
+    }
 
     /// A strict write whose folder can't be synced says so: the file is replaced, but it's no
     /// success. One that can't be made at all leaves the file as it was.

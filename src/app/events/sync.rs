@@ -284,6 +284,44 @@ fn a_hand_made_worktree_found_as_the_ticket_is_added_stays_when_it_closes() {
     closes_keeping(&mut app, &wt);
 }
 
+/// ENG-6 works in its own worktree, on a branch that names ENG-5: ENG-5 is offered, and gets, one
+/// of its own rather than ENG-6's folder.
+#[test]
+fn a_ticket_never_takes_the_worktree_another_open_ticket_works_in() {
+    let mut app = acme_app();
+    let (p, repo) = web_project(&mut app);
+    let folder = |key| crate::worktree::folder_path(crate::worktree::BESIDE, &repo, key);
+    let six = folder("ENG-6");
+    sh(&repo, &format!("git worktree add -q -b fix/ENG-5 {}", six.display()));
+    let added = app.add_ticket(p, "ENG-6".into(), store::Cli::Claude, false, None, true);
+    assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
+    (app.tickets[app.sel].t.cwd, app.tickets[app.sel].t.branch) =
+        (six.clone(), Some("fix/ENG-5".into()));
+
+    // With a tracker while the form is open, which offers tickets only then.
+    app.projects[p].tracker = app.projects[0].tracker.clone();
+    open_ticket_form_on_ticket(&mut app, p);
+    let Mode::Form(f) = &mut app.mode else { panic!("no form open") };
+    f.set("Ticket", "ENG-5");
+    type_text(&mut app, " ");
+    let Mode::Form(f) = &app.mode else { panic!("no form open") };
+    assert_eq!(f.value("Worktree"), "Create");
+    (app.mode, app.projects[p].tracker) = (Mode::Normal, None);
+
+    let added = app.add_ticket(p, "ENG-5".into(), store::Cli::Claude, true, None, true);
+    assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
+    // The form's listing of open issues may report first.
+    let five = app.sel;
+    settle_until(&mut app, |app| !app.tickets[five].creating);
+    let t = &saved().tickets[app.sel];
+    assert_eq!((&*t.key, &t.cwd, t.branch.as_deref()), ("ENG-5", &folder("ENG-5"), Some("ENG-5")));
+    assert!(t.created_worktree);
+    // ENG-6's own lookup still finds its folder, which only the others are kept out of.
+    let six = six.canonicalize().unwrap();
+    assert!(!app.taken(&repo, "ENG-6").iter().any(|f| crate::worktree::same_path(f, &six)));
+    assert!(app.taken(&repo, "ENG-5").iter().any(|f| crate::worktree::same_path(f, &six)));
+}
+
 #[test]
 fn a_hand_made_worktree_found_by_git_stays_when_the_ticket_closes() {
     // Made by hand where git failed, then tried again: git finds it already the branch's.

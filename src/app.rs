@@ -1048,6 +1048,11 @@ impl App {
         crate::clone::guards(&self.clones, &self.held)
     }
 
+    /// The folders other open tickets work in (`store::taken`), for ticket `key` of `repo`.
+    pub(crate) fn taken(&self, repo: &Path, key: &str) -> Vec<PathBuf> {
+        store::taken(self.tickets.iter().map(|tv| &tv.t), repo, key)
+    }
+
     pub fn project_of(&self, t: &Ticket) -> Option<usize> {
         self.projects.iter().position(|p| p.repo == t.repo)
     }

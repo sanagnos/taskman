@@ -4,10 +4,12 @@
 use crate::resume::{self, Hold};
 use crate::store::Provider;
 use crate::{git, github, proc, untrusted};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The tracker's own branch name: Linear's `branchName`, or `{KEY}-{slug}` for Jira.
 pub const TRACKER: &str = "{tracker}";
@@ -1160,20 +1162,61 @@ const FETCH_LIMIT: Duration = Duration::from_secs(30);
 /// Long enough for a big checkout and the hooks it runs; it only stops a git that hangs.
 const GIT_LIMIT: Duration = Duration::from_secs(300);
 
-/// Fetches origin, or says why it couldn't and what to do about it.
+/// A repository's last fetch by `fetch`: when it began, and its result.
+type LastFetch = Option<(Instant, Result<(), String>)>;
+/// Each repository's, locked while one runs.
+static FETCHES: Mutex<BTreeMap<PathBuf, Arc<Mutex<LastFetch>>>> = Mutex::new(BTreeMap::new());
+
+/// Fetches origin, or says why it couldn't and what to do about it. One at a time in a repository,
+/// as two at once fail on each other's lock of a ref that moved; those that waited share the next
+/// one, so an origin that doesn't answer isn't waited for once a ticket.
 fn fetch(repo: &Path) -> Result<(), String> {
+    let asked = Instant::now();
+    let last = {
+        let mut all = FETCHES.lock().unwrap_or_else(PoisonError::into_inner);
+        all.entry(repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf())).or_default().clone()
+    };
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((began, res)) = &*last
+        && *began >= asked
+    {
+        return res.clone();
+    }
+    let began = Instant::now();
+    // Once more when another git had the lock: a session's own fetch, which nothing here holds up.
+    let res = match fetch_once(repo) {
+        Err(e) if e.locked => fetch_once(repo),
+        res => res,
+    };
+    let res = res.map_err(|e| e.why);
+    *last = Some((began, res.clone()));
+    res
+}
+
+/// Why `fetch_once` failed.
+struct FetchFailed {
+    why: String,
+    /// Another git was writing the same ref.
+    locked: bool,
+}
+
+fn fetch_once(repo: &Path) -> Result<(), FetchFailed> {
+    let failed = |why| FetchFailed { why, locked: false };
     // In English, which `fetch_error` reads. The repository's own branches only: fetching a
     // submodule runs git in its folder under `.git/modules`, with that folder's own configuration,
     // which a session can write (see `STATUS`).
-    let mut fetch = git::command(repo).map_err(|e| git::why(&e))?;
+    let mut fetch = git::command(repo).map_err(|e| failed(git::why(&e)))?;
     fetch.args(["fetch", "--quiet", "--no-recurse-submodules", "origin"]).env("LC_ALL", "C");
     match proc::run(&mut fetch, FETCH_LIMIT) {
         Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err(fetch_error(&String::from_utf8_lossy(&o.stderr))),
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-            Err(format!("origin didn't answer within {}s", FETCH_LIMIT.as_secs()))
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            Err(FetchFailed { why: fetch_error(&err), locked: err.contains("cannot lock ref") })
         }
-        Err(e) => Err(format!("could not run git: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(failed(format!("origin didn't answer within {}s", FETCH_LIMIT.as_secs())))
+        }
+        Err(e) => Err(failed(format!("could not run git: {e}"))),
     }
 }
 
@@ -1471,7 +1514,7 @@ mod tests {
         stop_slow_checkout(&root);
         let _ = adding.wait();
         assert!(listed().is_some_and(|w| w.unfinished()));
-        assert_eq!(github::find_worktree(&repo, "ENG-52"), None);
+        assert_eq!(github::find_worktree(&repo, "ENG-52", &[]), None);
         std::fs::remove_file(root.join("slow")).unwrap();
         let c = create(&repo, &folder, "eng-52-slow", None, false).unwrap();
         assert!(c.made);
@@ -2895,6 +2938,69 @@ mod tests {
         let note = c.note.unwrap();
         assert!(note.contains("local HEAD"), "{note}");
         assert!(note.ends_with("'/nonexistent/origin.git' does not appear to be a git repository"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Has `repo`'s fetches from origin run `script` in place of `git-upload-pack`.
+    fn upload_pack(root: &Path, repo: &Path, script: &str) {
+        let up = root.join("up");
+        std::fs::write(&up, format!("#!/bin/sh\n{script}\nexec git-upload-pack \"$@\"\n")).unwrap();
+        std::fs::set_permissions(&up, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let up = up.to_string_lossy();
+        assert!(ok(&git(repo, &["config", "remote.origin.uploadpack", &up])));
+    }
+
+    /// Fetches at the same moment fail on each other's lock of `origin/main`: tickets added
+    /// together once started from the local HEAD for that.
+    #[test]
+    fn worktrees_made_together_all_start_from_the_latest_main() {
+        let (root, repo) = scratch_repo("together");
+        // Long enough for all of them to ask at once. Only taskman's own fetches are noted, by the
+        // command: a tool that follows every git on the machine can fetch here too.
+        let note = "case \"$(ps -o args= -p $PPID)\" in *' fetch --quiet '*) \
+                    echo >> \"${0%/*}/fetches\";; esac; sleep 1";
+        upload_pack(&root, &repo, note);
+        std::fs::write(root.join("fetches"), "").unwrap();
+        let latest = rev(&root.join("other"), "HEAD").unwrap();
+        let keys = ["ENG-1", "ENG-2", "ENG-3", "ENG-4"];
+        let start = std::sync::Barrier::new(keys.len());
+        let made: Vec<Created> = std::thread::scope(|s| {
+            let making = keys.map(|key| {
+                let (start, repo) = (&start, &repo);
+                s.spawn(move || {
+                    let folder = folder_path(BESIDE, repo, key);
+                    start.wait();
+                    create(repo, &folder, key, None, false).unwrap()
+                })
+            });
+            making.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for c in made {
+            assert_eq!(c.note, None, "{}", c.branch);
+            assert_eq!(rev(&c.path, "HEAD"), Some(latest.clone()), "{}", c.branch);
+        }
+        // Those that waited share a fetch, so an origin that doesn't answer isn't waited for once a
+        // ticket. How many depends on how busy the machine is.
+        let fetches = std::fs::read_to_string(root.join("fetches")).unwrap().lines().count();
+        assert!(fetches < keys.len(), "{fetches} fetches");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A fetch of a session's own can hold the lock too.
+    #[test]
+    fn a_fetch_that_meets_anothers_lock_is_tried_again() {
+        let (root, repo) = scratch_repo("locked-ref");
+        let lock = repo.join(".git/refs/remotes/origin/main.lock");
+        let lock = lock.display();
+        // The other fetch has the lock during the first try, and is done by the second.
+        let script = format!(
+            "if [ -e \"$0.ran\" ]; then rm -f '{lock}'; else touch \"$0.ran\" '{lock}'; fi"
+        );
+        upload_pack(&root, &repo, &script);
+        let c =
+            create(&repo, &folder_path(BESIDE, &repo, "ENG-52"), "ENG-52", None, false).unwrap();
+        assert_eq!(c.note, None);
+        assert_eq!(rev(&c.path, "HEAD"), rev(&root.join("other"), "HEAD"));
         let _ = std::fs::remove_dir_all(root);
     }
 
