@@ -229,7 +229,10 @@ impl App {
                 }
             });
         }
-        let found = if sandboxed { None } else { github::find_worktree(&repo, &key) };
+        let found = match sandboxed {
+            true => None,
+            false => github::find_worktree(&repo, &key, &self.taken(&repo, &key)),
+        };
         if let Some((path, _)) = &found
             && let Some(r) = crate::clone::owner_of(path, &self.guards())?
         {

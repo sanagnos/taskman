@@ -510,7 +510,7 @@ impl App {
                 *cache =
                     Some((proj.repo.clone(), github::worktrees(&proj.repo).unwrap_or_default()));
             }
-            github::pick_worktree(&cache.as_ref()?.1, k)
+            github::pick_worktree(&cache.as_ref()?.1, k, &self.taken(&proj.repo, k))
         });
         let f = &mut form.fields[i];
         if let Some((path, branch)) = existing {
