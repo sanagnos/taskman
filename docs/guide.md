@@ -1,6 +1,6 @@
 # taskman guide
 
-Everything beyond the [README](../README.md)'s quick start: setting projects and accounts up, the keys, worktrees and stacked tickets, agents, the `taskman` commands, Local files, Codex and how it all works. taskman runs the Claude Code and Codex you already have installed and adds to them; it doesn't replace or change them. Why things are built the way they are is in [design.md](design.md).
+Everything beyond the [README](../README.md)'s quick start: setting projects and accounts up, the keys, worktrees and stacked tickets, agents, the `taskman` commands, Local files, Codex and how it all works. taskman runs the Claude Code and Codex you already have installed and adds to them; it doesn't replace them or change your settings. Why things are built the way they are is in [design.md](design.md).
 
 - [Install](#install): [platforms](#platforms), [updates](#updates), [by hand](#from-a-release-by-hand), [from source](#from-source), [uninstall](#uninstall)
 - [First run](#first-run) and [Set up](#set-up): projects, trackers and accounts
@@ -1052,9 +1052,9 @@ Sandboxed sessions can't be messaged. The board marks Codex tickets `codex · ta
 
 ## When Claude Code or Codex changes
 
-taskman is a layer on top of the Claude Code and Codex you already have installed: it runs them and adds to them, and doesn't replace or change them. So they work as they do in a terminal, with your own settings and plugins, and new features, models and commands work in taskman as soon as you update the CLI, without waiting for a taskman release.
+taskman is a layer on top of the Claude Code and Codex you already have installed: it runs them and adds to them, and doesn't replace them or change your settings. So a session works as it does in a terminal, with your own settings and plugins, and new features, models and commands work in taskman as soon as you update the CLI, without waiting for a taskman release.
 
-What taskman adds relies on a few things the CLIs provide. If an update changes one of them, the session itself normally goes on, and so do the ticket and PR panels, on their regular refresh. What can lag, be wrong or stop until taskman is updated is what taskman adds: the state in the sidebar, panels refreshing the moment a session pushes, resuming a conversation from taskman, messages between sessions, the usage numbers and the rules that keep sessions off taskman's files. If an update drops or renames a command-line option taskman starts the CLI with, sessions may not start from taskman until taskman is updated, though the CLI still runs on its own.
+taskman starts each session with hooks and options of its own, for that session only, and what it adds relies on these and a few other things the CLIs provide. If an update changes one of them, the session itself normally goes on, and so do the ticket and PR panels, on their regular refresh. What can lag, be wrong or stop until taskman is updated is what taskman adds: the state in the sidebar, panels refreshing the moment a session pushes, resuming a conversation from taskman, messages between sessions, the usage numbers and the rules that keep sessions off taskman's files. If an update drops or renames a command-line option taskman starts the CLI with, sessions may not start from taskman until taskman is updated, though the CLI still runs on its own.
 
 If something is off after a CLI update:
 
