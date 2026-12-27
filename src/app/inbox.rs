@@ -172,7 +172,10 @@ impl App {
         // All in the request's repository: one query lists their PRs.
         let (mut ids, mut wanted) = (Vec::new(), Vec::new());
         let projects = &self.projects;
-        for tv in &mut self.tickets {
+        for i in 0..self.tickets.len() {
+            let t = &self.tickets[i].t;
+            let taken = self.taken(&t.repo, &t.key);
+            let tv = &mut self.tickets[i];
             let asked = || {
                 req.items
                     .iter()
@@ -201,6 +204,7 @@ impl App {
                     closes,
                     shown,
                     own_branch,
+                    taken,
                 });
             }
         }

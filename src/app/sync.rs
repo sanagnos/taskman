@@ -362,7 +362,7 @@ fn picked(
 ) -> Vec<Option<(PathBuf, String)>> {
     let ordinary = |path: &PathBuf| matches!(crate::clone::owner_of(path, clones), Ok(None));
     (wanted.iter())
-        .map(|w| if w.own_branch { None } else { github::pick_worktree(list, &w.key) })
+        .map(|w| if w.own_branch { None } else { github::pick_worktree(list, &w.key, &w.taken) })
         .map(|wt| wt.filter(|(path, _)| ordinary(path)))
         .collect()
 }
@@ -656,7 +656,8 @@ impl App {
         for (repo, batch) in self.due_lookups() {
             let (mut ids, mut wanted) = (Vec::new(), Vec::new());
             for i in batch {
-                let closes = self.closes(&self.tickets[i].t);
+                let t = &self.tickets[i].t;
+                let (closes, taken) = (self.closes(t), self.taken(&t.repo, &t.key));
                 self.fetches += 1;
                 let n = self.fetches;
                 let tv = &mut self.tickets[i];
@@ -673,6 +674,7 @@ impl App {
                     closes,
                     shown,
                     own_branch,
+                    taken,
                 });
             }
             let report = report.clone();
@@ -981,6 +983,7 @@ mod tests {
             closes: None,
             shown: None,
             own_branch,
+            taken: Vec::new(),
         };
         let wanted = [wanted("ENG-7", false), wanted("ENG-8", false), wanted("ENG-8", true)];
         let eng8 = Some(("/work/eng-8".into(), "eng-8".to_string()));
@@ -988,6 +991,10 @@ mod tests {
         let ordinary = picked(&list, &wanted, &[]);
         assert_eq!(ordinary[0], Some(("/work/clones/ENG-52".into(), "eng-7-spike".to_string())));
         assert_eq!(ordinary[1..], [eng8, None]);
+        // Nor one in the folder of another open ticket, whose branch's PR it would take too.
+        let mut wanted = wanted;
+        wanted[1].taken = vec!["/work/eng-8".into()];
+        assert_eq!(picked(&list, &wanted, &[])[1], None);
     }
 
     #[test]

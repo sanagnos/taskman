@@ -299,7 +299,8 @@ fn ticket_here<'a>(saved: &'a Saved, here: &Here) -> Option<&'a Ticket> {
     for t in saved.tickets.iter().filter(|t| t.agent.is_none()) {
         let repo = real(&t.repo);
         let branch_worktree = if main.as_ref() == Some(&repo) {
-            github::pick_worktree(&here.worktrees, &t.key).map(|(p, _)| p)
+            let taken = store::taken(saved.tickets.iter(), &t.repo, &t.key);
+            github::pick_worktree(&here.worktrees, &t.key, &taken).map(|(p, _)| p)
         } else {
             None
         };
@@ -639,7 +640,8 @@ fn fetch_report(
             })
         });
         let list = github::worktrees(&project.repo);
-        let wt = worktree_of(ticket, &project.repo, list.as_deref().unwrap_or(&[]), key);
+        let taken = store::taken(saved.tickets.iter(), &project.repo, key);
+        let wt = worktree_of(ticket, &project.repo, list.as_deref().unwrap_or(&[]), key, &taken);
         let pr = match &list {
             None => Err(github::Gh::NotGit.why().to_string()),
             Some(_) => github::fetch(
@@ -857,20 +859,21 @@ fn session_line(s: Option<&SessionState>) -> String {
 /// The worktree the report names and the branch its PR is looked up on. The one taskman created
 /// for the ticket, when it did: another with the key, a workflow's `change/ENG-52`, is someone
 /// else's, though the lookup would prefer it. Else the one git finds for the key (`worktrees`,
-/// git's list with each one's branch), else the folder the ticket was added in, when that isn't
+/// git's list with each one's branch, but for those `taken` by other open tickets), else the folder the ticket was added in, when that isn't
 /// the main checkout, with the branch the ticket remembers.
 fn worktree_of(
     ticket: Option<&Ticket>,
     repo: &Path,
     worktrees: &[Worktree],
     key: &str,
+    taken: &[PathBuf],
 ) -> (Option<PathBuf>, Option<String>) {
     if let Some(t) = ticket.filter(|t| t.created_worktree && t.cwd != repo) {
         let listed = worktrees.iter().find(|w| worktree::same_path(&w.path, &t.cwd));
         let branch = listed.and_then(|w| w.branch.clone()).or_else(|| t.branch.clone());
         return (Some(t.cwd.clone()), branch);
     }
-    if let Some((path, branch)) = github::pick_worktree(worktrees, key) {
+    if let Some((path, branch)) = github::pick_worktree(worktrees, key, taken) {
         return (Some(path), Some(branch));
     }
     let cwd = ticket.map(|t| t.cwd.clone()).filter(|c| c != repo);
@@ -1748,31 +1751,34 @@ mod tests {
         };
         let own = ticket("/src/acme-web-ENG-52", true);
         assert_eq!(
-            worktree_of(Some(&own), &repo, &list, "ENG-52"),
+            worktree_of(Some(&own), &repo, &list, "ENG-52", &[]),
             (Some("/src/acme-web-ENG-52".into()), Some("eng-52-login".into()))
         );
         // Its branch comes from git's list when the ticket's record is behind.
         let renamed = Ticket { branch: Some("stale".into()), ..own };
         assert_eq!(
-            worktree_of(Some(&renamed), &repo, &list, "ENG-52").1.as_deref(),
+            worktree_of(Some(&renamed), &repo, &list, "ENG-52", &[]).1.as_deref(),
             Some("eng-52-login")
         );
         // Without one of its own, the lookup's choice: the branch ending in the key.
         let added = ticket("/src/acme-web", false);
         let workflows = (Some(PathBuf::from("/src/wf/ENG-52")), Some("change/ENG-52".to_string()));
-        assert_eq!(worktree_of(Some(&added), &repo, &list, "ENG-52"), workflows);
-        assert_eq!(worktree_of(None, &repo, &list, "ENG-52"), workflows);
+        assert_eq!(worktree_of(Some(&added), &repo, &list, "ENG-52", &[]), workflows);
+        assert_eq!(worktree_of(None, &repo, &list, "ENG-52", &[]), workflows);
         // Nothing with the key: the folder the ticket was added in, unless the main checkout.
         let elsewhere = ticket("/src/elsewhere", false);
         assert_eq!(
-            worktree_of(Some(&elsewhere), &repo, &list, "ENG-7"),
+            worktree_of(Some(&elsewhere), &repo, &list, "ENG-7", &[]),
             (Some("/src/elsewhere".into()), Some("eng-52-login".into()))
         );
         assert_eq!(
-            worktree_of(Some(&added), &repo, &list, "ENG-7"),
+            worktree_of(Some(&added), &repo, &list, "ENG-7", &[]),
             (None, Some("eng-52-login".into()))
         );
-        assert_eq!(worktree_of(None, &repo, &[], "ENG-7"), (None, None));
+        assert_eq!(worktree_of(None, &repo, &[], "ENG-7", &[]), (None, None));
+        // Nor the folder another open ticket works in.
+        let taken = ["/src/wf/ENG-52".into(), "/src/acme-web-ENG-52".into()];
+        assert_eq!(worktree_of(None, &repo, &list, "ENG-52", &taken), (None, None));
     }
 
     #[test]
