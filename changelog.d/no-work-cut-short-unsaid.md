@@ -1,0 +1,1 @@
+- `taskman close --merged` closes a ticket only when its own PR merged. It also closed one still being worked on when another ticket's merged PR mentioned its key; it now says so and leaves the ticket open.

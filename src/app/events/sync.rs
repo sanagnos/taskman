@@ -163,6 +163,7 @@ fn a_pr_found_for_a_closed_ticket_is_not_the_reopened_tickets() {
             pr: Some(crate::app::test_support::pr(146, "eng-70-export")),
             closed: None,
             weighed: Vec::new(),
+            own: true,
             elsewhere: false,
             branch_gone: false,
         })
@@ -534,6 +535,7 @@ fn a_pr_lookup_never_moves_a_ticket_out_of_the_worktree_taskman_made() {
             pr: None,
             closed: None,
             weighed: Vec::new(),
+            own: true,
             elsewhere: false,
             branch_gone: false,
         })

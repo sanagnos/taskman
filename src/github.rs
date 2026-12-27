@@ -760,6 +760,10 @@ pub struct Lookup {
     /// included: so `taskman events` hears of a PR merged or closed while another is shown in its
     /// place (an open one that mentions the key, an older merged one).
     pub weighed: Weighed,
+    /// Whether `pr` is the ticket's own: linked as closing its issue, or on its branch, or, for a
+    /// ticket with no branch, named after it (`owns`). Another only mentions its key, as the PR of
+    /// a ticket it builds on may, so `taskman close --merged` doesn't go by it.
+    pub own: bool,
     /// Whether `pr` and `weighed` can't be taken as PRs of the checkout's own repository: the
     /// issue's (`Closes::repo`) is another, whose numbers name other PRs. `taskman events` tells
     /// nothing of such a lookup, as an event's PR number must be one `gh pr view` finds in the
@@ -1091,7 +1095,8 @@ fn linked(
     let weighed = weighed(&found);
     let Some(best) = pick(&found).0 else { return (None, weighed) };
     let pr = details(gh, best, w.shown.as_ref());
-    let lookup = pr.map(|pr| Lookup { pr: Some(pr), weighed, elsewhere, ..Lookup::default() });
+    let lookup =
+        pr.map(|pr| Lookup { pr: Some(pr), weighed, own: true, elsewhere, ..Lookup::default() });
     (Some(lookup), Vec::new())
 }
 
@@ -1138,8 +1143,25 @@ fn settle(
         Some(c) => Some(details(gh, c, w.shown.as_ref())?),
         None => None,
     };
+    let own = best.zip(pr.as_ref()).is_some_and(|(c, pr)| owns(w, pr, c.exact));
     let shown = if best.is_none() { closed } else { None };
-    Ok(Lookup { pr, closed: shown, weighed, branch_gone, ..Lookup::default() })
+    Ok(Lookup { pr, closed: shown, weighed, own, branch_gone, ..Lookup::default() })
+}
+
+/// Whether `pr`, on the branch `w` names when `exact`, is the ticket's own (`Lookup::own`). A branch
+/// or title that starts with another ticket's key is that ticket's, even on this one's branch: a
+/// ticket with none takes the branch of any open PR it shows (`TicketView::take_pr`).
+fn owns(w: &Wanted, pr: &Pr, exact: bool) -> bool {
+    if names_ticket(&pr.head, &w.key).is_some() {
+        return exact || w.branch.is_none();
+    }
+    // The title's first word, as a branch's parts: `[ENG-51]`, `feat(ENG-51):`.
+    let word = pr.title.split_whitespace().next().unwrap_or_default();
+    let lead = word.replace(|c: char| !c.is_alphanumeric() && c != '-', "/");
+    if leads_with_another(&pr.head, &w.key) || leads_with_another(&lead, &w.key) {
+        return false;
+    }
+    exact || w.branch.is_none() && mentions(&lead, &w.key)
 }
 
 /// The PR found, in full: the one shown when it hasn't changed, else fetched.
@@ -2254,6 +2276,53 @@ mod tests {
         let found = res.unwrap();
         assert_eq!(found.pr.unwrap().number, 45);
         assert!(!found.branch_gone);
+    }
+
+    /// A merged PR is the ticket's own on its branch, or, once that's forgotten, when its branch
+    /// or title is named after it. One that only mentions its key is another's, though it's shown,
+    /// and though the ticket took its branch while it was open (`TicketView::take_pr`).
+    #[test]
+    fn tells_a_tickets_own_pr_from_one_that_mentions_it() {
+        let own = |branch: Option<&str>, head: &str, title: &str| {
+            let node = json!({ "number": 30, "title": title, "headRefName": head,
+                               "url": "https://github.com/acme/web/pull/30",
+                               "state": "MERGED", "updatedAt": "t" });
+            let on_branch = if branch == Some(head) { vec![&node] } else { vec![] };
+            let list = json!({ "data": {
+                "repository": { "b0": { "nodes": on_branch } }, "q0": { "nodes": [&node] },
+            } });
+            let (list, details) = (list.to_string(), reply(node.clone()).to_string());
+            let replies = [("list", Ok(list.as_str())), ("details", Ok(details.as_str()))];
+            let (res, _) = lookup(Path::new("/src/acme"), branch, None, &replies);
+            let found = res.unwrap();
+            assert_eq!(found.pr.unwrap().number, 30);
+            found.own
+        };
+        let theirs = "ENG-51: Models, groundwork for ENG-52";
+        assert!(own(Some("login"), "login", "Sign in with a link"));
+        assert!(own(Some("eng-52-login"), "eng-52-login", theirs));
+        assert!(!own(Some("eng-52-login"), "eng-51-models", theirs));
+        // Its branch has no PR: an earlier one of its own on another branch doesn't stand for it.
+        assert!(!own(Some("eng-52-more"), "eng-52-first", "ENG-52: First part"));
+        // Another ticket's branch, taken as this one's while that PR was open.
+        assert!(!own(Some("eng-51-models"), "eng-51-models", "Groundwork for ENG-52"));
+        for title in [theirs, "[ENG-51] For ENG-52", "feat(ENG-51): for ENG-52"] {
+            assert!(!own(Some("models"), "models", title), "{title}");
+        }
+        // No branch, or none any more.
+        assert!(own(None, "eng-52-login", theirs));
+        for title in ["ENG-52: Login", "[eng-52] Login", "feat(ENG-52): login"] {
+            assert!(own(None, "login", title), "{title}");
+        }
+        for head in ["eng-51-models", "eng-51-for-eng-52", "models"] {
+            assert!(!own(None, head, theirs), "{head}");
+        }
+        assert!(!own(None, "models", "Groundwork for ENG-52"));
+        // Linked as closing its issue, whatever its branch.
+        let linked = CLOSING_JSON.replace("eng-52-login", "login");
+        let replies = [("closing", Ok(linked.as_str())), ("details", Ok(PR_DETAILS))];
+        let (res, _) = lookup_in(&acme_web(), &acme_web_12(), &replies);
+        assert!(res.unwrap().own);
     }
 
     #[test]

@@ -269,6 +269,36 @@ fn a_close_request_naming_nothing_closes_nothing() {
     assert!(app.closing.is_empty() && app.removing.is_empty());
 }
 
+/// `--merged` closes a ticket whose own PR merged, never one that another ticket's merged PR only
+/// mentions: its session may be part-way through a turn.
+#[test]
+fn close_merged_leaves_a_ticket_another_prs_title_mentions() {
+    use crate::github::{Lookup, PrState};
+    let (mut app, _sent) = at_eng_52();
+    let mut close = |id: &str, own: bool| {
+        app.fetches += 1;
+        let (n, i) = (app.fetches, index(&app, "ENG-52"));
+        app.tickets[i].pr.start(n);
+        let mut pr = crate::app::test_support::pr(30, "eng-51-models");
+        pr.state = PrState::Merged;
+        let lookup = Lookup { pr: Some(pr), own, ..Lookup::default() };
+        let of = ("/src/acme".into(), "ENG-52".into());
+        app.tx.send(Msg::Pr(n, of, Box::new(Ok(lookup)), None)).unwrap();
+        let req = serde_json::json!({
+            "repo": "/src/acme", "reply_by": crate::util::now() + 60, "close": { "merged": true },
+            "items": [{ "kind": "ticket", "key": "ENG-52" }],
+        });
+        app.tx.send(Msg::Close(id.into(), serde_json::from_value(req).unwrap())).unwrap();
+        app.drain_messages();
+        app.close_next();
+        app.tickets.iter().any(|tv| tv.t.key == "ENG-52" && tv.session.is_some())
+    };
+    assert!(close("0005", false), "closed for another ticket's PR");
+    let said = reply("0005")[0].text.clone();
+    assert_eq!(said, "PR #30 merged, but it mentions ENG-52 from another branch: not closed");
+    assert!(!close("0006", true), "its own PR merged");
+}
+
 #[test]
 fn a_request_for_a_project_that_is_gone_says_so() {
     let mut app = acme_app();
