@@ -102,9 +102,11 @@ Two liveness properties at once ran far slower than one (a run of `turnsPublishe
 
 ## Running it
 
+The design (safety, observations, liveness, and the known counterexamples) takes about 2 hours on 8 cores; `--all` also checks that each broken rule fails its property:
+
 ```bash
-specs/clone_import_check.sh          # the design: safety, observations, liveness, and the known counterexamples: about 2 hours on 8 cores
-specs/clone_import_check.sh --all    # and each broken rule fails its property
+specs/clone_import_check.sh
+specs/clone_import_check.sh --all
 ```
 
 It needs Quint 0.34.0 and Java 21 or newer on `PATH`. Quint's release page has a binary for each system (`quint-linux-amd64` and so on) that needs nothing else installed; on first use it downloads its evaluator and the model checker into `~/.quint` (`QUINT_HOME` moves that). Runs go one at a time, with up to `SPECS_HEAP` of memory (5G unless set), beside Apalache's server, which Quint starts with 4 GB; the checker's working files go under `SPECS_TMP`, else `/dev/shm`, and are removed at the end. So a machine with 16 GB does: 5 GB of heap, 4 GB for the server, and the rest for the system and, unless `SPECS_TMP` names a folder on disk, the working files in `/dev/shm`, which is memory. A bigger heap goes faster: `--all` took 1 hour 18 minutes with `SPECS_HEAP=24G` on 8 cores and 64 GB (the last check, above).

@@ -40,20 +40,20 @@ To go back to an earlier release, say after a breaking one, set Settings → Gen
 
 ### From a release, by hand
 
-What the quick install does, step by step. Pick your build and download it with the release's checksums:
+What the quick install does, step by step. Pick your build and download it with the release's checksums. The first line is for a Mac with Apple silicon; put yours in its place: `x86_64-apple-darwin` for an Intel Mac, `x86_64-unknown-linux-gnu` for Linux or WSL, or `aarch64-unknown-linux-gnu` on ARM, with `-musl` in place of `-gnu` on Alpine or with glibc before 2.34:
 
 ```bash
-target=aarch64-apple-darwin     # Intel Mac: x86_64-apple-darwin; Linux or WSL: x86_64-unknown-linux-gnu, or aarch64-unknown-linux-gnu on ARM; Alpine or glibc before 2.34: -musl in place of -gnu
+target=aarch64-apple-darwin
 cd "$(mktemp -d)"
 curl -fsSLO https://github.com/sanagnos/taskman/releases/latest/download/SHA256SUMS
 archive="$(grep -o "taskman-v[0-9.]*-$target.tar.gz" SHA256SUMS)"
 curl -fsSLO "https://github.com/sanagnos/taskman/releases/latest/download/$archive"
 ```
 
-Check the download against its checksum, then unpack the binary into `~/.local/bin`. The archive also holds taskman's license files and `LICENSE-THIRD-PARTY`, the notices of the open-source code built into it, which `taskman --licenses` prints from any installed copy:
+Check the download against its checksum, then unpack the binary into `~/.local/bin`. The archive also holds taskman's license files and `LICENSE-THIRD-PARTY`, the notices of the open-source code built into it, which `taskman --licenses` prints from any installed copy. On Linux, put `sha256sum -c` in place of `shasum -a 256 -c`:
 
 ```bash
-grep " $archive\$" SHA256SUMS | shasum -a 256 -c     # Linux: sha256sum -c instead of shasum -a 256 -c
+grep " $archive\$" SHA256SUMS | shasum -a 256 -c
 mkdir -p ~/.local/bin && tar xzf "$archive" -C ~/.local/bin taskman
 ```
 
@@ -67,14 +67,21 @@ It updates itself like the quick install does (see [Updates](#updates)), or run 
 
 Needs Rust 1.88 or newer (through rustup) and a C compiler for the build.
 
+The C compiler on macOS comes with the command line tools (skip this if you have them):
+
 ```bash
-# macOS: the command line tools, for the C compiler
-xcode-select --install                     # skip if the command line tools are installed
+xcode-select --install
+```
 
-# Linux / WSL (Ubuntu): the C compiler
+On Linux or WSL (Ubuntu):
+
+```bash
 sudo apt update && sudo apt install -y build-essential
+```
 
-# Both: Rust through rustup's own installer, then taskman
+Then, on both, Rust through rustup's own installer, and taskman:
+
+```bash
 curl https://sh.rustup.rs -sSf | sh -s -- -y && . ~/.cargo/env
 cargo install --locked --git https://github.com/sanagnos/taskman
 ```
@@ -122,7 +129,7 @@ Start `taskman`. With no projects yet, the screen offers two keys:
 
 While your home folder is a project, no project inside it can have a sandboxed ticket (see [Sandboxed sessions](#sandboxed-sessions-experimental-linux-only)): delete the project `home` in Settings before you use them.
 
-For a folder you work in, a repository or not, press `ctrl+a P` and enter its path; the form lists your home folder's folders to choose from (see [Set up](#set-up)). Then press `ctrl+a n` to add an agent: a session in that folder. Claude Code asks once per repository you haven't trusted in it whether to trust it, and Codex asks too; answer in the pane, where the session shows as needing you until you do. To work on tickets, connect Jira or Linear in the same form or later in the project's settings (`ctrl+a ,`): enter the site or workspace, sign in on the spot if you have no account for it yet, and pick the Jira project or Linear team from the list taskman finds. Or pick Local files to keep tickets as markdown files in the project, with no account (see [Local files](#local-files-tickets-without-an-account)), or GitHub Issues to work on the repository's own issues through `gh` (see [GitHub Issues](#github-issues-the-repositorys-own-issues)). Setup details are below.
+For a folder you work in, a repository or not, press `ctrl+a P` and enter its path; the form lists your home folder's folders to choose from (see [Set up](#set-up)). The form to add an agent, a session in that folder, then opens by itself: give it a name, or just press Enter to call it `main`. Claude Code asks once per repository you haven't trusted in it whether to trust it, and Codex asks too; answer in the pane, where the session shows as needing you until you do. To work on tickets, connect Jira or Linear in the same form or later in the project's settings (`ctrl+a ,`): enter the site or workspace, sign in on the spot if you have no account for it yet, and pick the Jira project or Linear team from the list taskman finds. Or pick Local files to keep tickets as markdown files in the project, with no account (see [Local files](#local-files-tickets-without-an-account)), or GitHub Issues to work on the repository's own issues through `gh` (see [GitHub Issues](#github-issues-the-repositorys-own-issues)). Setup details are below.
 
 The prefix is `ctrl+a` (`ctrl+a a` sends a literal one). Use tmux or screen with `ctrl+a`? Change it in Settings (see [Another prefix](#another-prefix)).
 
@@ -449,10 +456,10 @@ The tracker and GitHub panels are linked the same way: the ticket's title opens 
 
 ### Links on WSL with Windows Terminal
 
-WSL doesn't pass on `WT_SESSION`, so the CLIs don't know links are clickable and print them as plain text. The quickest fix, for Claude only (right here, since Windows Terminal supports links):
+WSL doesn't pass on `WT_SESSION`, so the CLIs don't know links are clickable and print them as plain text. The quickest fix, for Claude only (right here, since Windows Terminal supports links; to try it once, run `FORCE_HYPERLINK=1 taskman`):
 
 ```bash
-echo 'export FORCE_HYPERLINK=1' >> ~/.bashrc    # or to try it once: FORCE_HYPERLINK=1 taskman
+echo 'export FORCE_HYPERLINK=1' >> ~/.bashrc
 ```
 
 For every tool, Codex too, run once in PowerShell: `setx WSLENV "WT_SESSION:WT_PROFILE_ID"`. Windows Terminal can keep running in the background (launch on startup, quake mode), so closing its windows isn't enough: end it in Task Manager, or sign out and in. `echo $WT_SESSION` in a new WSL tab should then print an id.
@@ -467,12 +474,14 @@ When you quit it there (`/exit`, `ctrl+d`, or closing the terminal), the ticket 
 
 On a Linux machine with systemd that you reach over ssh, taskman can run as a background service: in a tmux session of its own that starts when the machine boots, with nobody logged in, and runs on when your connection drops or sshd restarts. Its sessions keep working while you're away. On a Mac it runs while you're logged in to the Mac (see [On macOS](#on-macos)).
 
+Set it up and start it, then attach to it (`ctrl+a q`, then `d`, detaches):
+
 ```bash
-taskman service install   # set it up and start it
-taskman attach            # attach to it; ctrl+a q, then d, detaches
-taskman service status    # whether it runs, and since when
-taskman service uninstall # stop it, as quitting would, and remove it
+taskman service install
+taskman attach
 ```
+
+`taskman service status` says whether it runs, and since when. `taskman service uninstall` stops it, as quitting would, and removes it.
 
 It needs tmux 3.2 or newer, and systemd on Linux or launchd on macOS. On WSL with systemd on, it installs and runs while WSL does, but WSL shuts its VM down when idle, so nothing runs from boot, and it isn't tested there. Run it as yourself, not with sudo, from a plain ssh login, and uninstall it from outside the service: a shell in the service's tmux would end with it.
 
@@ -772,9 +781,11 @@ taskman notes the changes while it runs, in a file per project under `~/.local/s
 
 A project can have a message board, where its sessions and you leave each other short posts, each with replies: a **claim** ("I'm splitting the API client in two"), a **finding**, a **question** or a **decision** the whole project follows. It's off until you turn it on: **Posts**, under Message board in the project's settings (`ctrl+a ,`). Sessions aren't told of it yet, so ask one to look at it or post there.
 
+`taskman posts` lists decisions first, then the newest; with `--full`, every post whole, with its replies.
+
 ```bash
-taskman posts                                   # decisions first, then the newest
-taskman posts --full                            # every post whole, with its replies
+taskman posts
+taskman posts --full
 taskman posts show 14
 taskman posts add finding "The API returns 429 without a Retry-After header."
 taskman posts reply 14 "Fixed in PR #97."
@@ -915,7 +926,7 @@ Next: `taskman remote up` starts it and attaches.
   - **A payment or the month's cap:** a start the service refuses for one of these exits 5 with the service's reason.
   - **How long it waits:** about 2 minutes after a start begins, taskman stops waiting (exit 7), whatever the service did meanwhile, having tried again after a busy answer or a dropped connection while waiting; the start carries on, and `up` again joins it. A box being created takes longer, so `up` waits up to 13 minutes for one, whether it asked for it or joined it. When a step takes a while, a line a minute says taskman is still waiting. A service it can't reach at all fails sooner (exit 1), saying why: at once when offline, for a name that doesn't exist or a connection refused, and within about 20 seconds for a host that doesn't answer at all.
 - **Before your first box is created,** `taskman remote up` shows its type and price an hour, as the service gives them, and asks; anything but yes creates nothing (exit 10). The hourly price is for the box while it runs; when the service also gives a price a month for the box's drives, the question adds it, and it's charged on top while there's a box, running or stopped. Only a line you end with Enter counts as a yes. The type is the first the service offers, or the one `--type ID` names, and the very one shown is what `up` asks for. When the service gives no price, or no type, or a first type this taskman can't read, `up` says so, and that running time is charged, and asks all the same, never with the next type in its place; when the account can't be read at all, it stops with nothing created. With `--no-input`, or without a terminal to ask in, nothing is created: it says the price and exits 4. `--create` says the price and creates the box without asking; with a box already there it changes nothing, and it doesn't answer the question about a faster type. A box that's being created already, and one that's only started, aren't asked about.
-- **Attaching:** `taskman remote attach` takes you into taskman on your running box, over ssh; detach as in any tmux and taskman carries on there. It never starts a stopped box (`taskman remote up` does): it says when and why the box stopped. Each attach asks the service to sign this PC's key for the box, which also moves the box's deadline and opens its ssh port to your address, then runs your own `ssh` with a config of taskman's in the `remote` folder: the box's own host keys, checked strictly (a box whose key doesn't match is refused, never trusted on the spot), no ssh agent and no forwarding back to your PC, IPv4 unless the box's address is an IPv6 one, 15 seconds to connect, your `LANG` and `LC_*` passed on, and a connection of its own for each attach, so one that died as your PC slept or changed network can't hold up the next. `~/.ssh` is left alone, a link in the `remote` folder to a file there included: each file is replaced, never written through. The config folder's path must be a full one with no `$`, `\`, `"` or line break in it, as ssh would read the paths otherwise. When the connection ends with an error, ssh says why above taskman's line (closing the terminal says nothing, and exits 129), and `taskman remote status` says why the box stopped, if it did. It needs OpenSSH's client.
+- **Attaching:** `taskman remote attach` takes you into taskman on your running box, over ssh; detach as in any tmux and taskman carries on there. It never starts a stopped box (`taskman remote up` does): it says when and why the box stopped. Each attach asks the service to sign this PC's key for the box, which also moves the box's deadline and opens its ssh port to your address, then runs your own `ssh` with a config of taskman's in the `remote` folder: the box's own host keys, checked strictly (a box whose key doesn't match is refused, never trusted on the spot), no ssh agent and no forwarding back to your PC, IPv4 unless the box's address is an IPv6 one, 15 seconds to connect, your `LANG` and `LC_*` passed on, and a connection of its own for each attach, so one that died as your PC slept or changed network can't hold up the next. `~/.ssh` is left alone, a link in the `remote` folder to a file there included: each file is replaced, never written through. The config folder's path must be a full one with no `$`, `\`, `"` or line break in it, as ssh would read the paths otherwise. When the connection can't be made, ssh says why above taskman's line; when it drops, taskman puts your terminal back as it was, then says so (closing the terminal says nothing, and exits 129), and `taskman remote status` says why the box stopped, if it did. It needs OpenSSH's client.
 - **Running a command there:** `taskman remote run -- status --json` runs one of taskman's own commands on your running box and gives you its output and exit code, for an agent or a script on this PC as much as for you. `status`, `events`, `add`, `close` and `wake` can be run, with any of their arguments, which arrive exactly as given, whether your shell there is bash or fish; anything else is refused before the service is asked. It starts in your home folder there, so name the project (`--project acme`) when the box has more than one. It gets no terminal and reads no input. It runs through a login shell there, so what your login files on the box print comes before the output, `--json` included, and one that exits gives its own code. It never starts a stopped box, and it leaves the box's deadline alone, so an agent that runs it often doesn't keep the box on: with less than a minute left the service refuses, and a service too old to leave the deadline where it is gets no command sent: taskman says so, with the new deadline if it moved.
   - **Follow, don't poll.** Each command has the service look at your box, and an attach waits behind it. To hear of changes, keep one `taskman remote run -- events --follow` open rather than ask `status` again and again, and leave a minute or more between two commands that ask the same. That's for you and for scripts: an agent's tools end a follow after a while, and `events --wait` runs only in a session on the box itself, so an agent on this PC runs `taskman remote run -- events` when it needs to know, which prints the newest 20 with how long ago each was. When the service says you ask too often, taskman waits up to 30 seconds and says so; for longer it stops, saying when to try again, with the command not sent. A follow you stop here, however you do, stops on the box too; an `add`, `close` or `wake` may carry on there, which taskman says. If this PC loses power or its network, it ends there once the box notices, which can take hours and doesn't keep the box on.
   - **From an agent,** a new ticket or agent (`add --new`, `add --agent`) waits for your yes in the box's taskman, as it does for a session there: run in a session, taskman's or a CLI's own, `run` adds `--asked-by-agent`. A taskman on the box from before that option refuses it, and adds nothing: update it there. It's a guard against accidents. A session's limits to its own project don't apply through `run`, as the box sees a plain shell; so it isn't among the commands sessions run without asking you.
