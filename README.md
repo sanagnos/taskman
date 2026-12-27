@@ -69,7 +69,7 @@ taskman organises the work the way you think about it, **project → ticket**, a
 ![taskman: three projects on Jira, Linear and Local files, a stacked ticket, a session waiting on you, and a project agent messaging a ticket](https://github.com/sanagnos/taskman/raw/main/docs/taskman.gif)
 
 - **Ticket:** an issue with its own session, git worktree and PR; the session reads them with `taskman status`, so it needs no tracker tools.
-- **Session:** the real `claude` (or `codex`) CLI, not a wrapper, so every command, skill and plugin works, and it resumes after a restart.
+- **Session:** the real `claude` (or `codex`) CLI, not a wrapper, so every command, skill and plugin works, new features and models as soon as you update the CLI, and it resumes after a restart.
 - **Prefix:** every key goes to the session except after `ctrl+a`; `ctrl+a ?` lists what follows it.
 - **Where you're needed:** `▲ needs you` when a session asks for permission or a decision, `● your turn` when it finished while you were elsewhere; `ctrl+a ctrl+a` jumps to the next one.
 - **Links:** ctrl+click (cmd+click on macOS) opens a session's links, the issue, the PR, a check or a review; `ctrl+a l` lists them.
@@ -99,9 +99,9 @@ With one or two sessions and no tracker, tmux or a few terminal tabs running `cl
 
 ## When Claude Code or Codex changes
 
-Each session is the real CLI, so a new Claude Code or Codex version works in taskman as it does in a terminal. If a CLI changes the hooks, output or options taskman relies on (last checked with Claude Code 2.1.296 and Codex 0.162), the sidebar's state can lag or be wrong and resuming or messaging can fail; the [guide](docs/guide.md#when-claude-code-or-codex-changes) has the details.
+taskman runs the Claude Code and Codex you already have installed and adds to them; it doesn't replace them or change your settings: what it needs, such as its hooks, it passes to each session as it starts it. So a session that isn't sandboxed works as it does in a terminal, and new features and models work in sessions started after you update the CLI. If an update changes something taskman relies on, the session itself normally goes on; what can be wrong or stop until taskman is updated is what taskman adds, such as the sidebar's state, resuming, messages between sessions and the usage numbers. If it drops an option taskman starts the CLI with, sessions may not start from taskman until then, but you can continue the conversation by running the CLI directly (except a sandboxed session's).
 
-If you see that after a CLI update, [open an issue](https://github.com/sanagnos/taskman/issues/new/choose) with `taskman --version` and `claude --version` or `codex --version`, or use **Report a bug** in Settings → Help & feedback, which fills them in.
+If you see that, run `taskman update` and restart taskman. If it's still wrong, [open an issue](https://github.com/sanagnos/taskman/issues/new/choose) with `taskman --version` and `claude --version` or `codex --version`, or use **Report a bug** in Settings → Help & feedback, which fills them in. The [guide](docs/guide.md#when-claude-code-or-codex-changes) says what taskman relies on and which versions each part was checked with.
 
 ## Learn more
 

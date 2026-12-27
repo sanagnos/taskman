@@ -1,6 +1,6 @@
 # taskman guide
 
-Everything beyond the [README](../README.md)'s quick start: setting projects and accounts up, the keys, worktrees and stacked tickets, agents, the `taskman` commands, Local files, Codex and how it all works. Why things are built the way they are is in [design.md](design.md).
+Everything beyond the [README](../README.md)'s quick start: setting projects and accounts up, the keys, worktrees and stacked tickets, agents, the `taskman` commands, Local files, Codex and how it all works. taskman runs the Claude Code and Codex you already have installed and adds to them; it doesn't replace them or change your settings. Why things are built the way they are is in [design.md](design.md).
 
 - [Install](#install): [platforms](#platforms), [updates](#updates), [by hand](#from-a-release-by-hand), [from source](#from-source), [uninstall](#uninstall)
 - [First run](#first-run) and [Set up](#set-up): projects, trackers and accounts
@@ -1061,21 +1061,31 @@ Sandboxed sessions can't be messaged. The board marks Codex tickets `codex · ta
 
 ## When Claude Code or Codex changes
 
-Each session is the real CLI, so a new Claude Code or Codex version works in taskman as it does in a terminal. What taskman adds depends on a few things the CLIs provide:
+taskman is a layer on top of the Claude Code and Codex you already have installed: it runs them and adds to them, and doesn't replace them or change your settings. So a session works as it does in a terminal, with your own settings and plugins, and new features, models and commands work in sessions started after you update the CLI, without waiting for a taskman release. ([Sandboxed sessions](#sandboxed-sessions-experimental-linux-only) are the exception: plugins and some other features are off there.)
 
-- **Hooks**, passed to Claude with `--settings` and to Codex with `-c` (with the hook trust Codex expects), which tell taskman when a session is working, waiting on you or done, and which conversation to resume.
-- **The session's output**, for what fires no hook: Claude's "Interrupted" line after Esc or ctrl+c (before Claude Code 2.1.335), and a working session that's gone quiet for 8 seconds.
-- **Claude's permission rules for paths** (`Edit(//path/**)`), which keep sessions' file tools off taskman's files: if Claude changes how a path in a rule reads, they could stop matching without a word.
-- **The command-line options** taskman starts sessions with (`--settings`, `--name`, `--resume`; `-c` and `codex resume`): one a CLI drops or renames needs a taskman update.
-- **Claude Code's own session messaging,** for agents.
-- **`codex queue` and Codex's MCP servers,** for `taskman send` (checked with Codex 0.179.0): if either changes, messages to Codex sessions may not arrive.
-- **Claude Code's FileChanged hook, and that it can wake a session,** for messages to Claude ones (checked with 2.1.355): each is documented, the two together aren't. If the hook stops running, the sender is told that the session couldn't be told of the message. If it runs and no longer wakes the session, taskman can't tell: the message stays unread and is kept, taskman tells the session again after 5 minutes and then after longer waits, and toasts tell you that it hasn't been read, and at last to ask the session yourself to read it.
-- **Where each CLI reports its usage limits:** the `rate_limits` Claude Code gives a status line command, and the last `token_count` line of the rollout file Codex's hooks name, or that taskman finds by the conversation's id as it resumes it (seen with Claude Code 2.1.332 and Codex 0.171 and 0.172). If either renames or reshapes those fields, the footer shows no limits. For Claude, a cost that then comes with no limits reads as a login that has none: where no reading is saved (a fresh install, or only new tickets), the limit's row in Settings turns to dollars at the first response and a monthly cap you had set comes into use; a session it stops names the cap, and Settings removes it. If one changed what a field means (a percent left instead of used, say), the footer would show the wrong number until taskman is updated.
-- **What Claude Code says a session cost:** `cost.total_cost_usd` and `session_id` in a status line command's input, and how the cost behaves: restored when a conversation resumes, zero after `/clear`, a fork starting at its source's (seen with Claude Code 2.1.333). If the field goes or is renamed, the estimate against a cap stops growing; if a cost started going down inside one running session, that session would be counted too high or too low by up to what it held.
+taskman starts each session with hooks and options of its own, for that session only, and what it adds relies on these and a few other things the CLIs provide. If an update changes one of them, the session itself normally goes on, and so do the ticket and PR panels, on their regular refresh. What can lag, be wrong or stop until taskman is updated is what taskman adds: the state in the sidebar, panels refreshing the moment a session pushes, resuming a conversation from taskman, messages between sessions, the usage numbers and the rules that keep sessions off taskman's files. If an update drops or renames a command-line option taskman starts the CLI with, sessions may not start from taskman until taskman is updated, though the CLI still runs on its own.
 
-These were last checked with Claude Code 2.1.296 and Codex 0.162 on Linux; [design.md](design.md#status-comes-from-hooks-passed-with---settings) has the details and the [roadmap's known gaps](roadmap.md#known-gaps) what hasn't been checked. If a CLI changes its hooks, its output or its messaging:
+If something is off after a CLI update:
 
-- **Keeps working:** the session itself, with every command, prompt and plugin, and the ticket and PR panels on their regular refresh.
-- **Degrades:** the state in the sidebar ("needs you", "your turn", working) can lag or be wrong, an interrupt may show only once the session has gone quiet, panels no longer refresh the moment a session pushes, a restart may start a new conversation instead of resuming, and agents may not reach other sessions.
+1. Run `taskman update`, then restart taskman (`ctrl+a q`, Enter, and start it again): there may be a fix already.
+2. If it's still wrong, [open an issue](https://github.com/sanagnos/taskman/issues/new/choose) with `taskman --version` and `claude --version` or `codex --version`, or use **Report a bug** in Settings → Help & feedback, which fills them in.
+3. Meanwhile, you can carry on without taskman. Conversations are saved by the CLI, in its usual place: quit taskman, then run `claude --resume` or `codex resume` in the session's folder (the ticket's worktree, or the project's folder for an agent or a ticket without a worktree) and pick the conversation. (Not for a [sandboxed session](#sandboxed-sessions-experimental-linux-only), whose conversation is kept with its clone.)
 
-If you see that after a CLI update, [open an issue](https://github.com/sanagnos/taskman/issues/new/choose) with `taskman --version` and `claude --version` or `codex --version`.
+What taskman relies on, and the newest versions each was checked with:
+
+| What the CLI provides | What taskman uses it for | Claude Code | Codex |
+|---|---|---|---|
+| Hooks | the state in the sidebar, refreshing the panels at once, which conversation to resume | 2.1.358 (permission prompts), 2.1.355 (resuming), 2.1.296 (the full set) | 0.179.0 (a turn's end, Esc, resuming), 0.162 (the full set) |
+| Its output on screen | what no hook reports, such as a session that has gone quiet or asks to trust a folder | 2.1.296 (trusting a folder: 2.1.308) | 0.162 |
+| Command-line options | starting and resuming sessions | 2.1.355 | 0.179.0 |
+| Its own messaging | messages between Claude sessions | 2.1.319 | has none |
+| A way to tell a session of a message (Claude Code's FileChanged hook, `codex queue` and MCP servers) | `taskman send` | 2.1.355 | 0.179.0 |
+| Permission rules for paths | keeping sessions' file tools off taskman's own files | 2.1.331 | not used |
+| The usage limits and costs it reports | the footer, and a limit of your own | 2.1.332 (limits), 2.1.333 (costs) | 0.172 (limits; it reports no costs) |
+
+These are the versions with a recorded check, not the only ones that work. Two changes matter more than the rest, as little or nothing on screen would tell you:
+
+- **The path rules could stop matching.** Claude sessions' file tools could then edit taskman's saved tickets and settings, and read tokens you keep in its files, with only your own permission settings in the way. ([These rules are hardening, not a boundary](../SECURITY.md#what-a-sessions-file-tools-cant-touch), and Codex sessions have none.)
+- **A usage number could be wrong or missing.** If a CLI changed what a number means, the footer would show the wrong one, and [a limit of your own](#a-limit-of-your-own), which goes by it, could stop sessions too early or too late. If it stopped reporting the number, your limit would stop nothing. Check what you've spent with the CLI or your provider if it matters.
+
+What happens in each case is in [design.md](design.md#what-taskman-relies-on-in-the-clis-and-what-a-change-would-do), and what hasn't been checked in the [roadmap's known gaps](roadmap.md#known-gaps).
