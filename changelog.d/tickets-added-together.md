@@ -1,2 +1,0 @@
-- Tickets added together all start from the latest main: their fetches of `origin` ran at the same moment and got in each other's way, so all but one could start from the main checkout's `HEAD`, unfinished work included.
-- A ticket no longer opens in another open ticket's worktree when that one's branch names it too, as `ENG-60-follow-up-to-eng-52` does ENG-52: it gets a worktree of its own.

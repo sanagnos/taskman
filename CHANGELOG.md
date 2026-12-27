@@ -2,6 +2,19 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.71 - 2026-12-27
+
+- **A message board for a project (`taskman posts`):** sessions and you can leave each other short posts with replies: claims, findings, questions and decisions. A session's decision goes up only once you approve it in taskman, which shows the full text. One session can fill only its share of the board. Off by default: turn it on in the project's settings, under Message board. Agents aren't told of it yet, so ask one to use it.
+- **Codex sessions can post on a project's message board:** they have two tools for it, `add_post` and `add_reply`, as Codex's sandbox stops `taskman posts` from writing. A decision still goes up only once you approve it in taskman. Restart a Codex session that was already running to give it the tools.
+- A script to use `/voice` on a remote box with your Mac's microphone and speakers, over ssh: `voice.sh`, in `contrib/remote-voice` in the repository. It's run by hand, apart from taskman.
+- **Typing can't approve a session's request by accident:** the dialog for an agent, a new ticket or a project counted 1.5 seconds from when it opened, so if you were typing a sentence as it appeared, the Enter at its end could approve it. It now waits until you've pressed no key for 1.5 seconds, and takes the Enter that ends a sentence for just that: pause, and press it again to approve.
+- **Enter approves a request only once all of its text has been on screen,** in every such dialog. Until then it goes to the first part you haven't seen, and the mouse wheel scrolls too. A role, title or description over 20,000 characters, too long to show whole, is refused. What a dialog shows is what is used: characters in a new ticket or a role that no terminal draws no longer reach the tracker or the agent. In a terminal too small to show the text, taskman asks you to make it larger.
+- **One session can't keep you in dialogs:** at most 10 of its requests wait for you at a time, and the same one is asked about once. When several wait, `ctrl+x` declines all of them, and any more for 5 minutes or until you send that session a line.
+- **Closing a ticket no longer deletes two kinds of work without a word:** edits stashed by a rebase or merge that stopped part-way (`--autostash`), and files in the folder of a submodule that was never checked out. `git status` shows neither. The worktree now stays, and taskman says why; any rebase or `git am` still in progress keeps it, with edits stashed or not.
+- Tickets added together all start from the latest main: their fetches of `origin` ran at the same moment and got in each other's way, so all but one could start from the main checkout's `HEAD`, unfinished work included.
+- A ticket no longer opens in another open ticket's worktree when that one's branch names it too, as `ENG-60-follow-up-to-eng-52` does ENG-52: it gets a worktree of its own.
+- A ticket whose worktree couldn't be made shows `▲ needs you`, counts as such and is listed by `ctrl+a w` with the reason, rather than looking new or idle; `taskman status` says why and what to do, also in `--json` (`worktree_error`, `worktree_note`).
+
 ## 0.1.70 - 2026-12-22
 
 - When making a ticket's worktree takes longer than 5 minutes and taskman stops it, the half-made folder is removed, even a big one. It could stay behind, and trying again then said that the folder already exists. If something can't be removed, the error now says what is left and what to do.

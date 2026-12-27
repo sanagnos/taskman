@@ -1,1 +1,0 @@
-- A ticket whose worktree couldn't be made shows `▲ needs you`, counts as such and is listed by `ctrl+a w` with the reason, rather than looking new or idle; `taskman status` says why and what to do, also in `--json` (`worktree_error`, `worktree_note`).
