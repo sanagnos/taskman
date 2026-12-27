@@ -459,6 +459,7 @@ fn saving_a_project_keeps_fields_this_build_doesnt_know() {
     app.unknown = unknown(json!({ "layout": { "sidebar": 30 } }));
     let acme = &mut app.projects[0];
     acme.extra = unknown(json!({ "colour": "teal" }));
+    acme.note_closed("ENG-40");
     acme.worktrees.extra = unknown(json!({ "sparse": ["src"] }));
     acme.tracker.as_mut().unwrap().extra = unknown(json!({ "team_id": "t-1" }));
     app.tickets[2].t.extra = unknown(json!({ "priority": 2 }));
@@ -474,6 +475,7 @@ fn saving_a_project_keeps_fields_this_build_doesnt_know() {
     let acme = &saved["projects"][0];
     assert_eq!((&acme["colour"], &acme["tracker"]["team_id"]), (&json!("teal"), &json!("t-1")));
     assert_eq!(acme["worktrees"], json!({ "sparse": ["src"] }));
+    assert_eq!(acme["closed_tickets"], json!(["ENG-40"]));
     assert_eq!(saved["tickets"][2]["priority"], 2);
     assert_eq!(saved["ui"]["theme"], "light");
 }

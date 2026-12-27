@@ -1222,6 +1222,7 @@ impl App {
             tracker: None,
             collapsed: false,
             closed_agents: Vec::new(),
+            closed_tickets: Vec::new(),
             worktrees: WorktreePrefs::default(),
             github_account: None,
             sandboxed: false,
@@ -1355,12 +1356,15 @@ impl App {
             .map(String::from);
         let closed_agents =
             existing.map(|p| self.projects[p].closed_agents.clone()).unwrap_or_default();
+        let closed_tickets =
+            existing.map(|p| self.projects[p].closed_tickets.clone()).unwrap_or_default();
         let project = Project {
             name,
             repo,
             tracker: tracker.clone(),
             collapsed,
             closed_agents,
+            closed_tickets,
             worktrees,
             github_account,
             sandboxed: sandbox.on,

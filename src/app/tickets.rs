@@ -717,7 +717,15 @@ impl App {
         #[cfg(target_os = "linux")]
         self.close_clone(&tv.t);
         let (sel, p) = (self.sel, self.projects.iter().position(|p| p.repo == tv.t.repo));
-        let closed = p.map(|p| (p, self.projects[p].closed_agents.clone()));
+        let closed = p.map(|p| {
+            let project = &self.projects[p];
+            (p, project.closed_agents.clone(), project.closed_tickets.clone())
+        });
+        if let Some(p) = p
+            && tv.t.agent.is_none()
+        {
+            self.projects[p].note_closed(&tv.t.key);
+        }
         if let Some(name) = &tv.t.agent
             && (tv.t.session_id.is_some() || tv.t.role.is_some())
             && let Some(p) = p
@@ -739,8 +747,9 @@ impl App {
         }
         self.sel = self.sel.min(self.tickets.len().saturating_sub(1));
         if let Err(e) = self.try_save() {
-            if let Some((p, closed)) = closed {
-                self.projects[p].closed_agents = closed;
+            if let Some((p, agents, tickets)) = closed {
+                self.projects[p].closed_agents = agents;
+                self.projects[p].closed_tickets = tickets;
             }
             self.clones = clones;
             self.tickets.insert(i, tv);

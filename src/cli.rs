@@ -508,6 +508,7 @@ pub(crate) mod tests {
             tracker,
             collapsed: false,
             closed_agents: vec![],
+            closed_tickets: vec![],
             worktrees: Default::default(),
             github_account: None,
             sandboxed: false,

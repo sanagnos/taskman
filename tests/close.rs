@@ -63,6 +63,14 @@ fn stop_taskman(
     let _ = reader.join();
 }
 
+/// The tickets saved as open in the state folder `state`, as text. Not the whole of tickets.json,
+/// which keeps the keys of those closed lately too.
+fn open_tickets(state: &Path) -> String {
+    let text = std::fs::read_to_string(state.join("tickets.json")).unwrap_or_default();
+    let saved: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    saved["tickets"].to_string()
+}
+
 #[test]
 fn closes_tickets_and_removes_only_safe_worktrees() {
     // Real paths: git lists worktrees by them, and macOS's temp folder is behind a symlink.
@@ -100,7 +108,7 @@ fn closes_tickets_and_removes_only_safe_worktrees() {
         "tickets": [in_worktree("ENG-1", &wt1), in_worktree("ENG-2", &wt2), in_checkout("ENG-3"), in_checkout("ENG-5"), in_worktree("ENG-6", &wt6), in_worktree("ENG-7", &wt7)],
     });
     std::fs::write(state.join("tickets.json"), tickets.to_string()).unwrap();
-    let open = || std::fs::read_to_string(state.join("tickets.json")).unwrap_or_default();
+    let open = || open_tickets(&state);
     let close = |args: &[&str]| -> Output {
         taskman(&dir).arg("close").args(args).current_dir(&repo).output().unwrap()
     };
@@ -190,8 +198,10 @@ fn closes_tickets_and_removes_only_safe_worktrees() {
     );
     assert!(!out.status.success());
     // The close dialog doesn't open for it, so r closes and removes nothing.
-    let selected =
-        || serde_json::from_str::<serde_json::Value>(&open()).unwrap()["selected"].as_u64();
+    let selected = || {
+        let saved = std::fs::read_to_string(state.join("tickets.json")).unwrap();
+        serde_json::from_str::<serde_json::Value>(&saved).unwrap()["selected"].as_u64()
+    };
     tui.step("select ENG-6");
     tui.send(b"\x01]");
     tui.wait_until("ENG-6 wasn't selected", || selected() == Some(1));
@@ -302,7 +312,7 @@ fn a_ticket_comes_back_only_after_its_worktree_is_removed() {
         "tickets": [in_worktree("ENG-7", &wt7), in_worktree("ENG-8", &wt8)],
     });
     std::fs::write(state.join("tickets.json"), tickets.to_string()).unwrap();
-    let open = || std::fs::read_to_string(state.join("tickets.json")).unwrap_or_default();
+    let open = || open_tickets(&state);
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let add = |key: &str| -> (bool, String) {
         let out =
@@ -437,7 +447,7 @@ fn a_removal_keeps_the_ticket_out_after_taskman_ends() {
         )
         .unwrap()
     };
-    let open = || std::fs::read_to_string(state.join("tickets.json")).unwrap_or_default();
+    let open = || open_tickets(&state);
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let add = |key: &str| -> (bool, String) {
         let out =
@@ -634,8 +644,7 @@ fn a_worktree_created_after_its_ticket_closed_goes() {
         slow_add_git,
     );
     let (wt11, wt12) = (dir.join("acme-ENG-11"), dir.join("acme-ENG-12"));
-    let open =
-        || std::fs::read_to_string(dir.join("state/taskman/tickets.json")).unwrap_or_default();
+    let open = || open_tickets(&dir.join("state/taskman"));
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let run = |args: &[&str]| -> String {
         let out = taskman(&dir).args(args).current_dir(&repo).output().unwrap();
@@ -678,8 +687,7 @@ fn a_quit_waits_for_a_closed_tickets_worktree() {
     let (repo, mut tui) =
         held_at_add(&dir, "a_quit_waits_for_a_closed_tickets_worktree", &["ENG-13"], slow_add_git);
     let wt13 = dir.join("acme-ENG-13");
-    let open =
-        || std::fs::read_to_string(dir.join("state/taskman/tickets.json")).unwrap_or_default();
+    let open = || open_tickets(&dir.join("state/taskman"));
     let added = taskman(&dir).args(["add", "ENG-13"]).current_dir(&repo).output().unwrap();
     assert!(added.status.success());
     tui.wait_until("git never reached worktree add", || dir.join("adding-acme-ENG-13").exists());

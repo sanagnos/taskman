@@ -1059,11 +1059,11 @@ fn events(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The tickets whose events the command prints: the project's as taskman has them, but the
-/// session's own. Only their keys, so a line someone else wrote in the file can't spell words with
-/// its key; agents have no events. Read again when a line names a key it doesn't have and
-/// tickets.json changed since, so a ticket added while following is told of: taskman saves it
-/// before it can have an event.
+/// The tickets whose events the command prints: the project's as taskman has them, those closed
+/// lately too (`keys_of`), but the session's own. Only their keys, so a line someone else wrote in
+/// the file can't spell words with its key; agents have no events. Read again when a line names a
+/// key it doesn't have and tickets.json changed since, so a ticket added while following is told
+/// of: taskman saves it before it can have an event.
 struct Shown {
     repo: PathBuf,
     own: Option<String>,
@@ -1107,14 +1107,12 @@ fn saved_at() -> Option<Stamp> {
     Some((m.ino(), m.modified().ok()))
 }
 
-/// The keys of the tickets in project `repo`.
-fn keys_of(saved: &Saved, repo: &Path) -> Vec<String> {
-    saved
-        .tickets
-        .iter()
-        .filter(|t| t.repo == repo && t.agent.is_none())
-        .map(|t| t.key.clone())
-        .collect()
+/// The keys of the tickets in project `repo`, and of those closed lately: a merge noted just before
+/// its ticket closed is told to a wait that starts after.
+pub(crate) fn keys_of(saved: &Saved, repo: &Path) -> Vec<String> {
+    let open = saved.tickets.iter().filter(|t| t.repo == repo && t.agent.is_none());
+    let closed = saved.projects.iter().filter(|p| p.repo == repo).flat_map(|p| &p.closed_tickets);
+    open.map(|t| &t.key).chain(closed).cloned().collect()
 }
 
 /// What the command says of taskman itself, or of a wait, in words of its own (or `--json`'s

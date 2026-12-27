@@ -1,0 +1,1 @@
+- `taskman events` still tells, after a ticket closes, what changed before it did, so an agent hears of a merge whose ticket was closed before its next `taskman events --wait`.
