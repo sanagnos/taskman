@@ -656,7 +656,8 @@ impl App {
     }
 
     /// Enter on a session that's handed off or back: resumes it in the pane, with whatever it did
-    /// outside. Started now, as the next poll would mark it back again.
+    /// outside. Started now, as the next poll would mark it back again but for a start that waits
+    /// for an answer (`start`).
     pub(super) fn bring_back(&mut self) {
         // The user's own ask for it, at its CLI's usage limit too.
         self.ask_for(self.sel);

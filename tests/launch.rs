@@ -586,3 +586,37 @@ fn the_pane_says_its_starting_while_the_version_is_awaited() {
     tui.wait_text("stub ready");
     tui.quit();
 }
+
+/// Enter on a session that's back starts it however long its CLI takes to say its version, asked
+/// before each start: the status poll meanwhile, every 300 ms, doesn't mark it back again.
+#[test]
+fn a_session_thats_back_starts_with_a_cli_slow_to_say_its_version() {
+    let dir = scratch_dir("launch-slow-version");
+    fixture(&dir);
+    let start = |slow: bool| {
+        let mut cmd = stubbed(&dir);
+        let cli = recording_cli(&dir);
+        if slow {
+            // Several polls go by before it answers.
+            let text = std::fs::read_to_string(&cli).unwrap();
+            let text = text.replacen("= --version ] && {", "= --version ] && { sleep 1;", 1);
+            assert!(text.contains("sleep 1;"));
+            script(&dir, "claude", &text);
+        }
+        cmd.env("TASKMAN_CLAUDE", &cli).env("CLAUDE_CONFIG_DIR", dir.join("claude-config"));
+        Tui::start("launch-slow-version", &dir, cmd, Duration::from_secs(60))
+    };
+    let mut tui = start(false);
+    args(&tui, 0);
+    tui.wait_text("stub ready");
+    tui.send(b"\x01t");
+    tui.wait_text("ENG-1 is handed off");
+    tui.quit();
+
+    let mut tui = start(true);
+    tui.wait_text("ENG-1 is back");
+    tui.send(b"\r");
+    assert_eq!(args(&tui, 1)[..2], ["--resume", SID]);
+    tui.wait_text("stub ready");
+    tui.quit();
+}
