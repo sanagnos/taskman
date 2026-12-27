@@ -296,7 +296,7 @@ pub fn drop_colours(buf: &mut Buffer) {
 fn sidebar_badge(tv: &TicketView) -> Span<'static> {
     let b = state_badge(tv);
     let waiting = tv.away.is_none() && !tv.asleep && tv.status.state == AgentState::Needs;
-    match tv.status.waiting_since.map(crate::util::ago) {
+    match tv.waiting_since().map(crate::util::ago) {
         Some(age) if waiting && age != "now" => Span::styled(format!("▲ {age}"), b.style),
         _ => b,
     }
@@ -306,6 +306,9 @@ fn sidebar_badge(tv: &TicketView) -> Span<'static> {
 /// means it's there and idle; one that came back waits for Enter.
 fn state_badge(tv: &TicketView) -> Span<'static> {
     let outside = || Span::styled("↗ outside", Style::new().fg(accent()));
+    if tv.stuck().is_some() {
+        return badge(AgentState::Needs, false, false);
+    }
     match tv.away {
         // A finished turn you haven't looked at is still news, asleep or not.
         None if tv.asleep && !(tv.status.state == AgentState::Done && !tv.status.seen) => asleep(),
@@ -400,12 +403,26 @@ fn total_wording(n: usize) -> String {
 }
 
 /// What a session waiting on the user asks, as `prefix w` and its project's tile say it: the tool
-/// and its input, else the hook's message. The session's text: draw it through `untrusted`.
+/// and its input, else the hook's message, or why it has no worktree. The session's text, or
+/// git's: draw it through `untrusted`.
 fn asks(tv: &TicketView) -> String {
+    if let Some(why) = tv.stuck() {
+        let what = if tv.t.sandboxed || tv.t.clone_id.is_some() { "clone" } else { "worktree" };
+        return format!("couldn't create its {what}: {why}");
+    }
     match (&tv.status.tool, &tv.status.input) {
         (Some(tool), Some(input)) => format!("{tool}: {input}"),
         (None, Some(input)) => input.clone(),
         _ => tv.status.message.clone(),
+    }
+}
+
+/// What kind of answer it waits for, as `prefix w` and the needs-you view say it.
+fn asks_for(tv: &TicketView) -> &'static str {
+    match tv.stuck() {
+        Some(_) => "worktree",
+        None if tv.status.permission => "permission",
+        None => "question",
     }
 }
 

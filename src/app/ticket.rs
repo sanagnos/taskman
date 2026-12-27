@@ -640,7 +640,30 @@ impl TicketView {
             && matches!(self.status.state, AgentState::Working | AgentState::Needs)
     }
 
+    /// Why its worktree (its clone, when sandboxed) couldn't be made, while its session waits for
+    /// the user to try again or choose otherwise, as its pane says. None while one is being made.
+    /// git's words, or the tracker's: draw it through `untrusted`.
+    pub fn stuck(&self) -> Option<&str> {
+        let pending = self.t.pending_worktree.as_ref();
+        let waits = !self.creating && !self.switching && self.session.is_none();
+        pending.and_then(|w| w.error.as_deref()).filter(|_| waits)
+    }
+
+    /// Whether it asks the user something: its session does, or it's `stuck`.
+    pub fn asks_you(&self) -> bool {
+        self.stuck().is_some() || self.status.state == AgentState::Needs && self.needs_attention()
+    }
+
+    /// When its session began waiting on the user. None when that isn't known, as for one that's
+    /// `stuck`, whose last session may have waited before its worktree went.
+    pub fn waiting_since(&self) -> Option<i64> {
+        self.status.waiting_since.filter(|_| self.stuck().is_none())
+    }
+
     pub fn needs_attention(&self) -> bool {
+        if self.stuck().is_some() {
+            return true;
+        }
         // Outside, it can still be waiting on you; handed off or back, it waits for Enter alone.
         match self.away {
             Some(Away::Outside) if self.status.state == AgentState::Exited => return false,

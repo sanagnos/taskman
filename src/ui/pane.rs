@@ -411,19 +411,26 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 format!("Couldn't create a worktree for {}", tv.t.display())
             };
+            // At most a few rows, so what to press stays on screen.
+            let error = truncate(&untrusted::line(error), 5 * usize::from(area.width));
             let mut text = vec![
                 Line::from(""),
                 Line::from(title.bold()),
-                Line::from(Span::styled(error.clone(), Style::new().fg(Color::Red))),
+                Line::from(Span::styled(error, Style::new().fg(Color::Red))),
                 Line::from(""),
-                Line::from("Press Enter to try again once it's fixed."),
             ];
-            if sandboxed {
+            // In the needs-you view the keys below would act on the selected ticket, not this one.
+            let viewed = matches!(app.mode, Mode::Answer(_));
+            text.push(Line::from(match viewed {
+                true => format!("Press {} Enter to go to it and choose what to do.", prefix()),
+                false => "Press Enter to try again once it's fixed.".into(),
+            }));
+            if sandboxed && !viewed {
                 text.push(Line::from(Span::styled(
                     format!("Or {} S to run it normally, in a worktree.", prefix()),
                     dim(),
                 )));
-            } else {
+            } else if !viewed {
                 text.push(Line::from(Span::styled(
                     format!(
                         "Or {} M to run the {} session in the main checkout {}, shared with other sessions.",

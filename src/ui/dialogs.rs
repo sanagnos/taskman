@@ -453,8 +453,12 @@ fn draw_queue(f: &mut Frame, app: &mut App) {
             None => tv.t.key.clone(),
         };
         let project = app.project_of(&tv.t).map(|p| app.projects[p].name.as_str()).unwrap_or("");
-        let age = tv.status.waiting_since.map_or_else(|| "?".to_string(), crate::util::ago);
-        let why = if tv.status.permission { "permission" } else { "question" };
+        let age = match tv.waiting_since() {
+            Some(since) => crate::util::ago(since),
+            // When its worktree failed isn't kept.
+            None if tv.stuck().is_some() => String::new(),
+            None => "?".into(),
+        };
         let mut style = Style::new().bold();
         if chosen {
             style = style.add_modifier(ratatui::style::Modifier::REVERSED);
@@ -464,7 +468,7 @@ fn draw_queue(f: &mut Frame, app: &mut App) {
             Span::styled(truncate(&untrusted::line(&label), 28), style),
             Span::styled(format!("  {}", truncate(&untrusted::line(project), 20)), dim()),
             Span::styled(format!("  {age:>3}  "), Style::new().fg(super::yellow()).bold()),
-            Span::raw(why),
+            Span::raw(super::asks_for(tv)),
         ]));
         let ask = super::asks(tv);
         text.push(Line::from(vec![

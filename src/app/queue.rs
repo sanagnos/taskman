@@ -3,7 +3,7 @@
 //! Claude prompt has more choices than yes and no, and one key approving across sessions would
 //! widen what a key approves.
 
-use super::{AgentState, App, Mode};
+use super::{App, Mode};
 use crate::keys;
 use crossterm::event::{KeyCode, KeyEvent};
 
@@ -25,16 +25,13 @@ pub fn oldest_first(waiting: &[(usize, Option<i64>)]) -> Vec<usize> {
 
 impl App {
     /// The sessions waiting on the user, oldest first, as indexes into `tickets`. Only those that
-    /// ask something: a finished turn you haven't looked at is news, not a request.
+    /// ask something, and the tickets whose worktree couldn't be made: a finished turn you haven't looked at is news, not a request.
     pub fn queue(&self) -> Vec<usize> {
         let waiting: Vec<_> = self
             .ordered(false)
             .into_iter()
-            .filter(|&i| {
-                let tv = &self.tickets[i];
-                tv.status.state == AgentState::Needs && tv.needs_attention()
-            })
-            .map(|i| (i, self.tickets[i].status.waiting_since))
+            .filter(|&i| self.tickets[i].asks_you())
+            .map(|i| (i, self.tickets[i].waiting_since()))
             .collect();
         oldest_first(&waiting)
     }
@@ -47,7 +44,7 @@ impl App {
         let on_screen = if matches!(self.mode, Mode::Answer(_)) { None } else { self.in_view() };
         let others = self.tickets.iter().enumerate();
         let wanting = others.filter(|&(i, tv)| Some(i) != on_screen && tv.needs_attention());
-        let needs = wanting.clone().filter(|(_, tv)| tv.status.state == AgentState::Needs).count();
+        let needs = wanting.clone().filter(|(_, tv)| tv.asks_you()).count();
         (needs, wanting.count() - needs)
     }
 

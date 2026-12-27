@@ -9,7 +9,7 @@
 
 use super::answer::PICK_ARMS;
 use super::hold::KeyHold;
-use super::{ASK_ARMS, AgentState, App, Hit, Id, TicketView};
+use super::{ASK_ARMS, App, Hit, Id, TicketView};
 use crate::keys;
 use crate::store::Layout;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -93,8 +93,7 @@ pub fn tally(tv: &TicketView) -> Option<Tally> {
         return Some(Tally::Working);
     }
     if tv.needs_attention() {
-        let asks = tv.status.state == AgentState::Needs;
-        return Some(if asks { Tally::Needs } else { Tally::Turn });
+        return Some(if tv.asks_you() { Tally::Needs } else { Tally::Turn });
     }
     (tv.away.is_none() && tv.asleep).then_some(Tally::Asleep)
 }
@@ -130,7 +129,7 @@ impl Counts {
 pub fn urgent(tickets: &[TicketView], members: &[usize]) -> Option<usize> {
     let of =
         |want: Tally| members.iter().copied().filter(move |&i| tally(&tickets[i]) == Some(want));
-    let waiting: Vec<_> = of(Tally::Needs).map(|i| (i, tickets[i].status.waiting_since)).collect();
+    let waiting: Vec<_> = of(Tally::Needs).map(|i| (i, tickets[i].waiting_since())).collect();
     super::queue::oldest_first(&waiting)
         .first()
         .copied()
@@ -607,6 +606,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::AgentState;
     use crate::app::Away;
     use crate::app::test_support::acme_app;
 
