@@ -299,7 +299,11 @@ impl GithubConfig {
         // one line.
         let one_line = || {
             let lines = e.lines().map(crate::untrusted::line).filter(|l| !l.is_empty());
-            lines.collect::<Vec<_>>().join("; ")
+            let said = lines.collect::<Vec<_>>().join("; ");
+            match said.is_empty() {
+                true => "gh failed without saying why; try gh auth status".to_string(),
+                false => said,
+            }
         };
         if lower.contains("could not resolve to an issue") {
             FetchError::NotFound(one_line())
@@ -789,6 +793,19 @@ pub(crate) mod tests {
         assert_eq!(t.issue_url("WEB-12").as_deref(), Some("https://github.com/acme/web/issues/12"));
     }
 
+    /// gh can fail and print nothing (killed, say), or only what `untrusted` drops.
+    #[test]
+    fn a_gh_that_says_nothing_readable_still_has_a_message() {
+        let (cfg, _) = replay("acme/web", vec![]);
+        for gh in ["", " \n", "\u{180b}"] {
+            assert_eq!(
+                cfg.explain(gh),
+                Other("gh failed without saying why; try gh auth status".into()),
+                "{gh:?}"
+            );
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(200))]
 
@@ -813,7 +830,7 @@ pub(crate) mod tests {
             match cfg.explain(&gh) {
                 NotFound(_) => prop_assert!(lower.contains("could not resolve to an issue"), "{gh:?}"),
                 Unreachable(_) => prop_assert!(lower.contains("error connecting to"), "{gh:?}"),
-                Auth(m) | Other(m) => prop_assert!(!m.is_empty() || gh.trim().is_empty(), "{gh:?}"),
+                Auth(m) | Other(m) => prop_assert!(!m.is_empty(), "{gh:?}"),
                 Server(_) => prop_assert!(false, "gh's words never read as a status: {gh:?}"),
             }
         }
