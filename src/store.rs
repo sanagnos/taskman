@@ -92,7 +92,8 @@ pub struct Project {
     pub tracker: Option<Tracker>,
     #[serde(default)]
     pub collapsed: bool,
-    /// Agents closed in this project, with their conversations, so adding the name again resumes.
+    /// The chats of the agents closed in this project, the last closed at the end, for the Add form
+    /// to resume. A name can have several: a new agent may take a closed one's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed_agents: Vec<ClosedAgent>,
     /// Keys of the tickets closed lately, newest last (`Project::note_closed`): `taskman events`
@@ -142,6 +143,11 @@ impl Project {
         self.closed_tickets.push(key.to_string());
         let over = self.closed_tickets.len().saturating_sub(Self::CLOSED_KEPT);
         self.closed_tickets.drain(..over);
+    }
+
+    /// Whether conversation `sid` is one a closed agent left.
+    pub fn closed_chat(&self, sid: &str) -> bool {
+        self.closed_agents.iter().any(|c| c.session_id == sid)
     }
 
     /// Why a ticket can't be added to a project without a tracker.
@@ -194,7 +200,8 @@ impl WorktreePrefs {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ClosedAgent {
     pub name: String,
-    /// Empty when it closed before its session reported one; kept anyway for its role.
+    /// Empty in a record of an older taskman's, of an agent closed before its session reported
+    /// one: there's no chat to resume.
     #[serde(default)]
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Cli::is_default")]
@@ -206,6 +213,13 @@ pub struct ClosedAgent {
     pub prompt_snapshot_off: bool,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+impl ClosedAgent {
+    /// Whether this is the chat `cli` keeps as `session_id`.
+    pub fn is_chat(&self, cli: Cli, session_id: &str) -> bool {
+        self.cli == cli && self.session_id == session_id
+    }
 }
 
 /// The coding CLI a session runs. What each does differently is in `coding_cli.rs`.

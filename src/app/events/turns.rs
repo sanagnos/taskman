@@ -260,6 +260,7 @@ fn a_start_of_taskman_keeps_the_log() {
         |t| store::status_file(&t.repo, &t.key),
         store::legacy_status_file,
         |_| false,
+        |_| false,
     );
     open(&mut app);
     assert_eq!(shown(&app).1, Some(vec!["Done.".into()]));

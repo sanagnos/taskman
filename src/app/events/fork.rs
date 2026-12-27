@@ -107,21 +107,29 @@ fn a_fork_needs_a_name_of_its_own() {
         assert_eq!(form.error.as_deref(), Some(error));
         app.on_key(key(KeyCode::Esc));
     }
-    // A closed agent's name resumes its own conversation, not a copy.
+    assert_eq!(app.tickets.len(), agents);
+}
+
+/// A fork may take a closed agent's name, as a new agent may: that one's chat is kept.
+#[test]
+fn a_fork_under_a_closed_agents_name_keeps_its_chat() {
+    let mut app = acme_app();
+    has_conversation(&mut app, "ENG-52", "sid-52");
     app.projects[0].closed_agents.push(store::ClosedAgent {
         name: "tester".into(),
         session_id: "sid-tester".into(),
         cli: Cli::Claude,
-        role: None,
+        role: Some("Test PRs".into()),
         prompt_snapshot_off: false,
         extra: Default::default(),
     });
-    prefix(&mut app, KeyCode::Char('f'));
-    type_text(&mut app, "tester");
-    app.on_key(key(KeyCode::Enter));
-    let Mode::Form(form) = &app.mode else { panic!("the form closed") };
-    assert!(form.error.as_deref().unwrap().contains("which that name resumes"), "{:?}", form.error);
-    assert_eq!(app.tickets.len(), agents);
+    Cli::Claude.leave_transcript("sid-tester");
+    fork_with_key(&mut app, "ENG-52", "tester");
+    let t = &app.tickets[index(&app, "acme-tester")].t;
+    assert_eq!(t.fork.as_ref().map(|f| f.from.as_str()), Some("sid-52"));
+    assert_eq!(t.role, None);
+    assert_ne!(t.session_id.as_deref(), Some("sid-tester"));
+    assert_eq!(saved().projects[0].closed_agents[0].session_id, "sid-tester");
 }
 
 #[test]
@@ -232,7 +240,7 @@ fn a_claude_forks_first_report_makes_it_an_agent_like_any_other() {
     assert!(fork.prompt_snapshot_off);
 }
 
-/// A fork closed and added again resumes its own conversation, which still carries the source's
+/// A fork closed and then resumed goes on with its own conversation, which still carries the source's
 /// recorded system prompt: its starts still turn recording off.
 #[test]
 fn a_fork_added_again_still_keeps_its_own_system_prompt() {
@@ -249,7 +257,7 @@ fn a_fork_added_again_still_keeps_its_own_system_prompt() {
     assert!(!app.tickets.iter().any(|tv| tv.t.key == "acme-deep-dive"));
     assert!(saved().projects[0].closed_agents[0].prompt_snapshot_off);
 
-    let added = app.add_agent(0, "deep-dive", Cli::Claude, None, true);
+    let added = app.add_agent_as(0, "deep-dive", Cli::Claude, None, true, false, Some(&id));
     assert!(matches!(added, Ok(crate::app::ticket::Added::New(_))));
     let t = app.tickets[index(&app, "acme-deep-dive")].t.clone();
     let argv: Vec<String> = app
@@ -395,6 +403,7 @@ fn leftover_status_gives_a_fork_its_own_id_only() {
             tickets,
             |_| file.clone(),
             |_| dir.join("x"),
+            |_| false,
             |_| false,
         )
     };
