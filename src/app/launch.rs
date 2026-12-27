@@ -181,7 +181,7 @@ impl Gone {
 /// takes it, a folder and `/` where two columns share a name. A brief is the session's system
 /// prompt.
 fn column_names(board: &Path) -> String {
-    local::columns_listed(&local::columns(board)).join(", ")
+    local::columns_listed(&local::usable_columns(board)).join(", ")
 }
 
 /// What a Local files ticket's brief says about its file: where the board is, and that only the
