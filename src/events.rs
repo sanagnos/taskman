@@ -33,7 +33,7 @@ saw them, and exits; with --wait, waits for the next ones and exits once it has 
   ENG-52  session needs you             ENG-52  session finished its turn
 
 PRs: opened, closed, merged, checks passed or failed (all of them), approved, changes requested,
-new comments (a count). Ticket sessions: needs you, finished its turn, ended. Never a title or the
+new comments (a count). Tickets' sessions: needs you, finished its turn, ended. Never a title or the
 text of a review or comment: `taskman status KEY` shows those. Only the project's tickets have
 events, not its agents.
 
