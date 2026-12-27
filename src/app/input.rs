@@ -264,6 +264,7 @@ impl App {
             | Mode::ConfirmDeleteAccount(_)
             | Mode::ConfirmQuit
             | Mode::ConfirmRestart(_)
+            | Mode::ConfirmHandOff(_)
                 if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) =>
             {
                 return;
@@ -429,6 +430,19 @@ impl App {
                     && let Some(i) = self.tickets.iter().position(|tv| tv.t.is(&id.0, &id.1))
                 {
                     self.restart_with_toast(i);
+                }
+                return;
+            }
+            Mode::ConfirmHandOff(_) => {
+                let Mode::ConfirmHandOff(id) = std::mem::replace(&mut self.mode, Mode::Normal)
+                else {
+                    unreachable!()
+                };
+                // By its id, as a restart.
+                if key.code == KeyCode::Enter
+                    && let Some(i) = self.tickets.iter().position(|tv| tv.t.is(&id.0, &id.1))
+                {
+                    self.hand_off(i);
                 }
                 return;
             }
@@ -731,7 +745,15 @@ impl App {
                 }
             }
             KeyCode::Char('S') if !self.tickets.is_empty() => self.ask_switch(),
-            KeyCode::Char('t') if !self.tickets.is_empty() => self.hand_off(),
+            KeyCode::Char('t') if !self.tickets.is_empty() => {
+                let tv = &self.tickets[self.sel];
+                // As for a restart; a sandboxed one is refused, so there's nothing to ask.
+                if tv.away.is_none() && tv.busy() && !self.sandboxed(&tv.t) {
+                    self.mode = Mode::ConfirmHandOff((tv.t.repo.clone(), tv.t.key.clone()));
+                } else {
+                    self.hand_off(self.sel);
+                }
+            }
             KeyCode::Char('f') if !self.tickets.is_empty() => self.open_fork_form(),
             #[cfg(target_os = "linux")]
             KeyCode::Char('F') => self.open_kept(),

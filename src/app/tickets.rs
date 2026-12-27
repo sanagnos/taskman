@@ -415,13 +415,21 @@ impl App {
                 "✦ {key} is already a session name in this project: pick another name"
             ));
         }
-        // An agent closed earlier under this name picks its conversation back up, if it ran in
-        // the same CLI, and its role.
-        let resumed = self.projects[p]
-            .closed_agents
-            .iter()
-            .position(|c| c.name == name)
-            .map(|j| self.projects[p].closed_agents.remove(j));
+        // An agent closed earlier under this name picks its conversation back up, and its role.
+        let closed = self.projects[p].closed_agents.iter().position(|c| c.name == name);
+        // Not in the other CLI, which can't resume it: this record is all taskman has of it, and
+        // the form starts on Claude whatever the agent ran in.
+        if let Some(c) = closed.map(|j| &self.projects[p].closed_agents[j])
+            && c.cli != cli
+            && c.cli.has_conversation(&c.session_id)
+        {
+            let ran = c.cli.label();
+            return Err(format!(
+                "✦ {name} was closed with a conversation in {ran}: add it in {ran} to resume it, or \
+                 pick another name"
+            ));
+        }
+        let resumed = closed.map(|j| self.projects[p].closed_agents.remove(j));
         let role = role.or_else(|| resumed.as_ref().and_then(|c| c.role.clone()));
         // A fork's conversation still carries its source's recorded system prompt.
         let (session_id, prompt_snapshot_off) = resumed

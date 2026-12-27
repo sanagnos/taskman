@@ -854,6 +854,24 @@ fn quit_dialog() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
+/// Quitting cuts short the turns under way and the questions waiting, so the dialog names their
+/// sessions; those with nothing under way, or no CLI running, aren't named.
+#[test]
+fn quit_dialog_names_the_turns_it_cuts_short() {
+    let mut app = acme_app();
+    draw(&mut app, 80, 24);
+    let mut set = |key: &str, state| {
+        attach(&mut app, key, "");
+        let i = app.tickets.iter().position(|tv| tv.t.key == key).unwrap();
+        app.tickets[i].status.state = state;
+    };
+    set("ENG-52", AgentState::Working);
+    set("ENG-53", AgentState::Needs);
+    set("ENG-61", AgentState::Done);
+    app.mode = Mode::ConfirmQuit;
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
 /// In the background service, the quit dialog offers to detach first.
 #[test]
 fn quit_dialog_in_the_service() {
@@ -887,6 +905,16 @@ fn restart_dialog_while_working() {
 fn restart_dialog_while_it_needs_you() {
     let mut app = acme_app();
     app.mode = Mode::ConfirmRestart(("/src/acme".into(), "ENG-53".into()));
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// `prefix t` on a session that's working asks as `prefix R` does.
+#[test]
+fn hand_off_dialog_while_working() {
+    let mut app = acme_app();
+    let i = app.sel;
+    app.tickets[i].status.state = AgentState::Working;
+    app.mode = Mode::ConfirmHandOff(("/src/acme".into(), "ENG-52".into()));
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 

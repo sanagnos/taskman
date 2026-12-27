@@ -656,7 +656,8 @@ impl App {
     }
 
     /// Enter on a session that's handed off or back: resumes it in the pane, with whatever it did
-    /// outside. Started now, as the next poll would mark it back again.
+    /// outside. Started now, as the next poll would mark it back again but for a start that waits
+    /// for an answer (`start`).
     pub(super) fn bring_back(&mut self) {
         // The user's own ask for it, at its CLI's usage limit too.
         self.ask_for(self.sel);
@@ -667,10 +668,10 @@ impl App {
         self.start_session(self.sel);
     }
 
-    /// `ctrl+a t`: stops the session in the pane, so it can continue in another terminal with
-    /// `taskman resume`. The CLI is asked to quit and given time to; see `handed_off`.
-    pub(super) fn hand_off(&mut self) {
-        let Some(tv) = self.tickets.get(self.sel) else { return };
+    /// `ctrl+a t`: stops ticket `i`'s session in the pane, so it can continue in another terminal
+    /// with `taskman resume`. The CLI is asked to quit and given time to; see `handed_off`.
+    pub(super) fn hand_off(&mut self, i: usize) {
+        let Some(tv) = self.tickets.get(i) else { return };
         let name = tv.t.display().to_string();
         // `taskman resume` refuses it, so it would have nowhere to go: not offered either, for one
         // handed off before Sandbox went on.
@@ -679,13 +680,13 @@ impl App {
                 "{name} is sandboxed, and a sandboxed session can't be handed off yet"
             ));
         }
-        let Some(tv) = self.tickets.get_mut(self.sel) else { return };
+        let Some(tv) = self.tickets.get_mut(i) else { return };
         match tv.away {
             Some(Away::Leaving(_)) => return,
             Some(Away::Outside) => {
                 return self.warn(format!("{name} is already running in another terminal"));
             }
-            Some(Away::HandedOff | Away::Back) => return self.offer_resume(self.sel),
+            Some(Away::HandedOff | Away::Back) => return self.offer_resume(i),
             None => {}
         }
         let unstarted = format!("{name}'s session hasn't started: there's nothing to hand off yet");
@@ -698,7 +699,7 @@ impl App {
                 tv.away = Some(Away::Leaving(Instant::now()));
             }
             _ if tv.t.session_id.as_deref().is_some_and(|sid| tv.t.cli.has_conversation(sid)) => {
-                self.handed_off(self.sel);
+                self.handed_off(i);
             }
             _ => self.warn(unstarted),
         }
