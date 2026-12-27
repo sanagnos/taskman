@@ -204,7 +204,7 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 draw_confirm(f, "Quit taskman?", &quit);
             }
         }
-        Mode::ConfirmRestart((repo, key)) => {
+        Mode::ConfirmRestart((repo, key)) | Mode::ConfirmHandOff((repo, key)) => {
             let Some(tv) = app.tickets.iter().find(|tv| tv.t.is(repo, key)) else { return };
             // Read as it's drawn: the turn may end while the dialog is open.
             let lost = match tv.status.state {
@@ -216,11 +216,13 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
                 }
                 _ => "Its turn has ended, so nothing is cut short.",
             };
-            draw_confirm(
-                f,
-                &format!("Restart {}?", tv.t.display()),
-                &format!("{lost} The conversation resumes."),
-            );
+            let (ask, then) = match &app.mode {
+                Mode::ConfirmHandOff(_) => {
+                    ("Hand off", "The conversation continues in the other terminal.")
+                }
+                _ => ("Restart", "The conversation resumes."),
+            };
+            draw_confirm(f, &format!("{ask} {}?", tv.t.display()), &format!("{lost} {then}"));
         }
         Mode::ConfirmSwitch(_) => draw_switch_ask(f, app),
         Mode::ConfirmAgent(ask) if !ask.req.new_tickets().is_empty() => draw_new_ask(f, app),

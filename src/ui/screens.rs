@@ -890,6 +890,16 @@ fn restart_dialog_while_it_needs_you() {
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
+/// `prefix t` on a session that's working asks as `prefix R` does.
+#[test]
+fn hand_off_dialog_while_working() {
+    let mut app = acme_app();
+    let i = app.sel;
+    app.tickets[i].status.state = AgentState::Working;
+    app.mode = Mode::ConfirmHandOff(("/src/acme".into(), "ENG-52".into()));
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
 /// `prefix S` on a ticket in a worktree: what restarting it sandboxed does, held while its
 /// worktree has a file that isn't committed, said with what to do.
 #[test]
