@@ -2,6 +2,7 @@
 //! `taskman close` all end here. Also stacking (the bases a ticket can start from, where a stacked
 //! ticket stands) and renaming an agent.
 
+use super::add_form::START_NEW;
 use super::poll::{remove_log_at, remove_status_at};
 use super::sync::Msg;
 use super::ticket::{Added, clean_label, merged_head, own_worktree};
@@ -372,12 +373,16 @@ impl App {
         role: Option<String>,
         focus: bool,
     ) -> Result<Added, String> {
-        self.add_agent_as(p, name, cli, role, focus, false)
+        self.add_agent_as(p, name, cli, role, focus, false, None)
     }
 
     /// Adds a project agent: a session in the repo's main checkout, with no ticket. `focus` as
-    /// for `add_ticket`. A `role` replaces the agent's, open or closed; its session picks it up
-    /// at its next start.
+    /// for `add_ticket`. A `role` replaces the agent's; its session picks it up at its next start.
+    ///
+    /// It starts a new conversation, also under a closed agent's name: that one's chat stays in
+    /// `closed_agents`. Only `resume`, the session id of one of the name's `old_chats`, picks a
+    /// chat back up, in the CLI it's in whatever `cli` says, with its role unless one is given.
+    #[expect(clippy::too_many_arguments, reason = "each is a choice of the Add form")]
     pub(super) fn add_agent_as(
         &mut self,
         p: usize,
@@ -386,6 +391,7 @@ impl App {
         role: Option<String>,
         focus: bool,
         sandboxed: bool,
+        resume: Option<&str>,
     ) -> Result<Added, String> {
         let name = store::slug(name);
         if name.is_empty() {
@@ -415,36 +421,24 @@ impl App {
                 "✦ {key} is already a session name in this project: pick another name"
             ));
         }
-        // An agent closed earlier under this name picks its conversation back up, and its role.
-        let closed = self.projects[p].closed_agents.iter().position(|c| c.name == name);
-        // Not in the other CLI, which can't resume it: this record is all taskman has of it, and
-        // the form starts on Claude whatever the agent ran in.
-        if let Some(c) = closed.map(|j| &self.projects[p].closed_agents[j])
-            && c.cli != cli
-            && c.cli.has_conversation(&c.session_id)
-        {
-            let ran = c.cli.label();
-            return Err(format!(
-                "✦ {name} was closed with a conversation in {ran}: add it in {ran} to resume it, or \
-                 pick another name"
-            ));
-        }
-        let resumed = closed.map(|j| self.projects[p].closed_agents.remove(j));
+        let resumed = match resume {
+            None => None,
+            Some(sid) => {
+                let chat = self.old_chats(p, &name).into_iter().find(|c| c.session_id == sid);
+                let Some(chat) = chat else {
+                    return Err(format!("✦ {name}'s old chat is gone: set Chat to {START_NEW}"));
+                };
+                self.projects[p].closed_agents.retain(|c| !c.is_chat(chat.cli, sid));
+                self.toast(format!("Resuming ✦ {name}'s {} chat", chat.cli.label()));
+                Some(chat)
+            }
+        };
+        let cli = resumed.as_ref().map_or(cli, |c| c.cli);
         let role = role.or_else(|| resumed.as_ref().and_then(|c| c.role.clone()));
         // A fork's conversation still carries its source's recorded system prompt.
-        let (session_id, prompt_snapshot_off) = resumed
-            .filter(|c| c.cli == cli)
-            .map(|c| (c.session_id, c.prompt_snapshot_off))
-            .filter(|(sid, _)| !sid.is_empty() && cli.has_conversation(sid))
-            .unzip();
-        if session_id.is_some() {
-            self.toast(format!("Resuming ✦ {name}'s earlier conversation"));
-        }
+        let prompt_snapshot_off = resumed.as_ref().is_some_and(|c| c.prompt_snapshot_off);
+        let session_id = resumed.map(|c| c.session_id);
         let repo = self.projects[p].repo.clone();
-        // What a hook of its last session wrote after the agent closed (see `TicketView::takes`).
-        remove_status_at(&store::status_file(&repo, &key));
-        events::forget_place(&repo, &key);
-        remove_log_at(&store::status_file(&repo, &key));
         let t = Ticket {
             key,
             repo: repo.clone(),
@@ -462,19 +456,41 @@ impl App {
             pending_worktree: None,
             fork: None,
             clone_id: None,
-            prompt_snapshot_off: prompt_snapshot_off.unwrap_or(false),
+            prompt_snapshot_off,
             sandboxed,
             made_branch: None,
             review: false,
             extra: Default::default(),
         };
         self.prefs.codex_explained |= !cli.is_default();
+        // What an agent closed under this name left, or a hook of its last session wrote after it
+        // closed (see `TicketView::takes`): none of it is this one's.
+        self.remove_files(&t);
         let mut tv = TicketView::new(t);
-        // Closed a moment ago, its CLI may still be stopping, on the conversation this one
-        // resumes: the new session waits for it.
+        // Closed a moment ago, its CLI may still be stopping, and this one may resume its
+        // conversation: the new session waits for it.
         tv.reaper = self.take_reaper(&tv.t.repo, &tv.t.key);
         self.tickets.push(tv);
         Ok(Added::New(self.show_added(p, focus)))
+    }
+
+    /// The chats of project `p`'s closed agents called `name` that can be resumed, the last closed
+    /// first: those whose transcript is still there and that no session has now (one can have
+    /// moved onto a closed agent's with its CLI's own `/resume`). None while an agent by that name
+    /// is open, as adding it only switches to it. Looks for the transcripts on the disk.
+    pub(super) fn old_chats(&self, p: usize, name: &str) -> Vec<store::ClosedAgent> {
+        let (name, project) = (store::slug(name), &self.projects[p]);
+        if self.tickets.iter().any(|tv| tv.t.is_agent(&project.repo, &name)) {
+            return Vec::new();
+        }
+        let open =
+            |sid: &str| self.tickets.iter().any(|tv| tv.t.session_id.as_deref() == Some(sid));
+        let named = project.closed_agents.iter().rev().filter(|c| c.name == name);
+        named
+            .filter(|c| !c.session_id.is_empty() && !open(&c.session_id))
+            .filter(|c| c.cli.has_conversation(&c.session_id))
+            .cloned()
+            .collect()
     }
 
     /// Whether a normal ticket `t` would run what a sandboxed session committed, which the user
@@ -677,7 +693,7 @@ impl App {
     }
 
     /// Closes ticket `i`: its session stops (its CLI is hung up and reaped, `Closed::reaper`)
-    /// and it leaves the list; a closed agent is remembered so adding it again resumes it.
+    /// and it leaves the list; a closed agent's chat is kept, to resume from the Add form.
     /// Removing its worktree is the caller's, after this and after the reaper, holding the
     /// session's owner lock this returns until it's done: while it's held (`Owner::Closing`) the
     /// ticket can't be added again nor its session started, here or with `taskman resume`, so the
@@ -734,13 +750,14 @@ impl App {
         {
             self.projects[p].note_closed(&tv.t.key);
         }
+        // Beside the chats of others closed under its name, never in place of one. Without a chat
+        // there's nothing to resume, so nothing to keep.
         if let Some(name) = &tv.t.agent
-            && (tv.t.session_id.is_some() || tv.t.role.is_some())
+            && let Some(session_id) = tv.t.session_id.clone()
             && let Some(p) = p
         {
             let closed = &mut self.projects[p].closed_agents;
-            closed.retain(|c| &c.name != name);
-            let session_id = tv.t.session_id.clone().unwrap_or_default();
+            closed.retain(|c| !c.is_chat(tv.t.cli, &session_id));
             closed.push(store::ClosedAgent {
                 name: name.clone(),
                 session_id,
@@ -920,14 +937,11 @@ impl App {
         };
         // Saved before anything that's hard to undo: until the new name is, `taskman resume`
         // finds the agent under the old one, which must stay claimed while its CLI runs.
-        let closed = self.projects[p].closed_agents.clone();
-        self.projects[p].closed_agents.retain(|c| c.name != name);
         let tv = &mut self.tickets[i];
         let old_t = tv.t.clone();
         let old = tv.t.agent.replace(name.clone()).unwrap_or_default();
         tv.t.key = key;
         if let Err(e) = self.try_save() {
-            self.projects[p].closed_agents = closed;
             let tv = &mut self.tickets[i];
             tv.t = old_t;
             if from_pane {

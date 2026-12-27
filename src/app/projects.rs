@@ -1235,7 +1235,7 @@ impl App {
         let Some(a) = agent else { return Ok(None) };
         // Normal: agents work in the main checkout, where a sandboxed session never runs.
         let (Added::New(i) | Added::Open(i)) =
-            self.add_agent_as(p, a.name, a.cli, a.role, focus, false)?;
+            self.add_agent_as(p, a.name, a.cli, a.role, focus, false, None)?;
         Ok(Some(i))
     }
 

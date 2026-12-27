@@ -304,6 +304,9 @@ pub struct Form {
     /// What the General form's "Spent so far" showed when it opened, taskman's own estimate: only
     /// another value is a correction to it.
     pub(super) spent: Option<String>,
+    /// The Add form, while Chat is on an old chat: its session id, and the CLI chosen before it,
+    /// which comes back when Chat leaves it (`App::update_chat_row`).
+    pub(super) resuming: Option<(String, String)>,
     /// How far a form taller than its pane is scrolled: kept from frame to frame, as `Field::view`
     /// is, so the form moves only when the focused field would leave the view.
     pub view: Cell<super::Scroll>,
@@ -327,6 +330,7 @@ impl Form {
             suggested: None,
             gh_host: None,
             spent: None,
+            resuming: None,
             view: Cell::default(),
         }
     }
@@ -538,7 +542,15 @@ impl App {
         if ticket_form
             && matches!(
                 label,
-                "Project" | "Type" | "CLI" | "Sandbox" | "Ticket" | "Name" | "Worktree" | "Base"
+                "Project"
+                    | "Type"
+                    | "CLI"
+                    | "Sandbox"
+                    | "Ticket"
+                    | "Name"
+                    | "Chat"
+                    | "Worktree"
+                    | "Base"
             )
         {
             let mut f = std::mem::replace(form, Box::new(Form::new(FormKind::Ticket, "", vec![])));

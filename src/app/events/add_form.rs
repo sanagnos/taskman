@@ -902,57 +902,266 @@ fn a_sandboxed_agent_from_before_says_how_to_switch() {
     assert!(tv.session.is_none() && tv.preflight.is_none());
 }
 
-/// A closed agent's name keeps its conversation. The form's CLI starts on Claude, so adding a
-/// Codex agent back by its name alone is refused, saying so, rather than dropping taskman's only
-/// record of the conversation; in its own CLI it resumes.
-#[test]
-fn a_closed_agent_isnt_added_back_in_the_other_cli() {
-    let mut app = acme_app();
+// ---- a closed agent's name, and its old chats -----------------------------------------------
+
+/// A chat agent `name` was closed with in project acme, its transcript still there.
+fn old_chat(app: &mut App, name: &str, cli: store::Cli, sid: &str, role: Option<&str>) {
+    cli.leave_transcript(sid);
     app.projects[0].closed_agents.push(store::ClosedAgent {
-        name: "planner".into(),
-        session_id: "sid-planner".into(),
-        cli: store::Cli::Codex,
-        role: Some("Plan the work".into()),
+        name: name.into(),
+        session_id: sid.into(),
+        cli,
+        role: role.map(String::from),
         prompt_snapshot_off: false,
         extra: Default::default(),
     });
-    let add = |app: &mut App, cli| app.add_agent(0, "planner", cli, None, false).err();
-    store::Cli::Codex.leave_transcript("sid-planner");
-    prefix(&mut app, KeyCode::Char('n'));
-    focus(&mut app, "Name");
-    type_text(&mut app, "planner");
-    app.on_key(key(KeyCode::Enter));
-    let Mode::Form(form) = &app.mode else { panic!("added in Claude") };
-    let said = "✦ planner was closed with a conversation in Codex: add it in Codex to resume it, or \
-                pick another name";
-    assert_eq!(form.error.as_deref(), Some(said));
-    assert_eq!(app.projects[0].closed_agents.len(), 1);
-    assert!(!app.tickets.iter().any(|tv| tv.t.key == "acme-planner"));
-    // The same for `taskman add --agent planner`.
-    assert_eq!(add(&mut app, store::Cli::Claude).as_deref(), Some(said));
+}
 
+/// The session ids of the chats project acme keeps, as saved.
+fn kept() -> Vec<String> {
+    saved().projects[0].closed_agents.iter().map(|c| c.session_id.clone()).collect()
+}
+
+/// The Add form's Chat row: its value and hint, if it's there.
+fn chat(app: &App) -> Option<(String, String)> {
+    let Mode::Form(f) = &app.mode else { panic!("no form open") };
+    f.field("Chat").map(|f| (f.value.clone(), f.hint.clone()))
+}
+
+fn name_agent(app: &mut App, name: &str) {
+    prefix(app, KeyCode::Char('n'));
+    focus(app, "Name");
+    type_text(app, name);
+}
+
+fn agent<'a>(app: &'a App, key: &str) -> &'a store::Ticket {
+    &app.tickets[index(app, key)].t
+}
+
+fn close_agent(app: &mut App, key: &str) {
+    app.select(index(app, key));
+    prefix(app, KeyCode::Char('x'));
+    app.on_key(key_enter());
+    assert!(!app.tickets.iter().any(|tv| tv.t.key == key));
+    // The Add form opens on the selected card's project, and the next card may be another's.
+    app.select(index(app, "ENG-52"));
+}
+
+fn key_enter() -> crossterm::event::KeyEvent {
+    key(KeyCode::Enter)
+}
+
+/// Enter with the Chat row left alone starts new, in either CLI, and forgets nothing: neither the
+/// chat nor that its role was that agent's.
+#[test]
+fn a_closed_agents_name_starts_new_and_keeps_the_old_chat() {
+    for cli in store::Cli::ALL {
+        let mut app = acme_app();
+        old_chat(&mut app, "planner", store::Cli::Codex, "sid-planner", Some("Plan the work"));
+        name_agent(&mut app, "planner");
+        let (value, hint) = chat(&app).unwrap();
+        assert_eq!(value, "Start new");
+        assert_eq!(hint, "\"planner\" has an old Codex chat; ←/→ to resume it");
+        focus(&mut app, "CLI");
+        while field(&app, "CLI") != cli.label() {
+            app.on_key(key(KeyCode::Right));
+        }
+        app.on_key(key_enter());
+        let t = agent(&app, "acme-planner");
+        assert_eq!((t.cli, t.session_id.as_deref(), t.role.as_deref()), (cli, None, None));
+        assert_eq!(kept(), ["sid-planner"]);
+    }
+}
+
+#[test]
+fn resuming_a_closed_agents_chat_takes_its_cli_and_role() {
+    let mut app = acme_app();
+    old_chat(&mut app, "planner", store::Cli::Codex, "sid-planner", Some("Plan the work"));
+    name_agent(&mut app, "planner");
+    focus(&mut app, "Chat");
+    app.on_key(key(KeyCode::Right));
+    let (value, hint) = chat(&app).unwrap();
+    assert_eq!((value.as_str(), field(&app, "CLI").as_str()), ("Resume the Codex chat", "Codex"));
+    assert_eq!(hint, "last used just now; its role comes back too, unless you give one");
+    app.on_key(key_enter());
+    let t = agent(&app, "acme-planner");
+    assert_eq!((t.cli, t.session_id.as_deref()), (store::Cli::Codex, Some("sid-planner")));
+    assert_eq!(t.role.as_deref(), Some("Plan the work"));
+    assert!(kept().is_empty(), "it's the open agent's now");
+}
+
+/// Resuming sets CLI, so leaving it gives back the CLI chosen before, and choosing another CLI,
+/// which can't open the chat, leaves it.
+#[test]
+fn the_chat_row_and_the_cli_follow_each_other() {
+    let mut app = acme_app();
+    old_chat(&mut app, "planner", store::Cli::Claude, "sid-planner", None);
+    name_agent(&mut app, "planner");
     focus(&mut app, "CLI");
     app.on_key(key(KeyCode::Right));
     assert_eq!(field(&app, "CLI"), "Codex");
-    app.on_key(key(KeyCode::Enter));
-    let t = &app.tickets[index(&app, "acme-planner")].t;
-    assert_eq!((t.cli, t.session_id.as_deref()), (store::Cli::Codex, Some("sid-planner")));
-    assert_eq!(t.role.as_deref(), Some("Plan the work"));
-    assert!(app.projects[0].closed_agents.is_empty());
+    let now = |app: &App| (field(app, "CLI"), field(app, "Chat"));
+    let is = |cli: &str, chat: &str| (cli.to_string(), chat.to_string());
+    focus(&mut app, "Chat");
+    app.on_key(key(KeyCode::Right));
+    assert_eq!(now(&app), is("Claude", "Resume the Claude chat"));
+    app.on_key(key(KeyCode::Right));
+    assert_eq!(now(&app), is("Codex", "Start new"));
+    app.on_key(key(KeyCode::Left));
+    assert_eq!(now(&app), is("Claude", "Resume the Claude chat"));
+    focus(&mut app, "CLI");
+    app.on_key(key(KeyCode::Right));
+    assert_eq!(now(&app), is("Codex", "Start new"));
+    app.on_key(key_enter());
+    assert_eq!(agent(&app, "acme-planner").cli, store::Cli::Codex);
+    assert_eq!(kept(), ["sid-planner"]);
 }
 
-/// With its transcript gone there's nothing to resume, so the name is free for either CLI.
+/// A choice is for the name it was made for: typing on goes back to starting new, also when the
+/// longer name has a chat of its own.
 #[test]
-fn a_closed_agent_whose_conversation_is_gone_is_added_in_any_cli() {
+fn another_name_drops_the_chosen_chat() {
     let mut app = acme_app();
-    app.projects[0].closed_agents.push(store::ClosedAgent {
-        name: "planner".into(),
-        session_id: "sid-gone".into(),
-        cli: store::Cli::Codex,
-        role: None,
-        prompt_snapshot_off: false,
-        extra: Default::default(),
+    old_chat(&mut app, "plan", store::Cli::Codex, "sid-plan", None);
+    old_chat(&mut app, "plans", store::Cli::Codex, "sid-plans", None);
+    name_agent(&mut app, "plan");
+    focus(&mut app, "Chat");
+    app.on_key(key(KeyCode::Right));
+    assert_eq!(field(&app, "CLI"), "Codex");
+    // Typed on Chat, it goes to the name, as on any of the form's choices.
+    type_text(&mut app, "s");
+    assert_eq!((focused(&app), field(&app, "Name").as_str()), ("Name", "plans"));
+    assert_eq!(chat(&app).unwrap().0, "Start new");
+    assert_eq!(field(&app, "CLI"), "Claude");
+    type_text(&mut app, "x");
+    assert_eq!(chat(&app), None);
+}
+
+/// The row is there only for an agent's name with a chat to resume; Name left empty is main.
+#[test]
+fn the_chat_row_is_there_only_with_a_chat_to_resume() {
+    let mut app = acme_app();
+    old_chat(&mut app, "main", store::Cli::Claude, "sid-main", None);
+    old_chat(&mut app, "lead", store::Cli::Claude, "sid-old-lead", None);
+    old_chat(&mut app, "gone", store::Cli::Claude, "sid-gone", None);
+    let gone = store::Cli::Claude.transcript("sid-gone").unwrap();
+    std::fs::remove_file(gone).unwrap();
+    prefix(&mut app, KeyCode::Char('n'));
+    assert_eq!(chat(&app).unwrap().1, "\"main\" has an old Claude chat; ←/→ to resume it");
+    app.on_key(key(KeyCode::Left));
+    assert_eq!((field(&app, "Type").as_str(), chat(&app)), ("Ticket", None));
+    app.on_key(key(KeyCode::Left));
+    assert!(chat(&app).is_some());
+    app.on_key(key(KeyCode::Esc));
+    // `lead` is open, so its name only switches to it.
+    for name in ["gone", "lead", "other"] {
+        name_agent(&mut app, name);
+        assert_eq!(chat(&app), None, "{name}");
+        app.on_key(key(KeyCode::Esc));
+    }
+    // Another agent moved onto main's old chat with its CLI's own /resume: resuming it too would
+    // run two copies.
+    let i = index(&app, "acme-lead");
+    app.tickets[i].t.session_id = Some("sid-main".into());
+    name_agent(&mut app, "main");
+    assert_eq!(chat(&app), None);
+}
+
+/// The chat went while the form was open: said, rather than starting new unasked.
+#[test]
+fn a_chosen_chat_that_is_gone_is_refused() {
+    let mut app = acme_app();
+    old_chat(&mut app, "planner", store::Cli::Claude, "sid-planner", None);
+    name_agent(&mut app, "planner");
+    focus(&mut app, "Chat");
+    app.on_key(key(KeyCode::Right));
+    std::fs::remove_file(store::Cli::Claude.transcript("sid-planner").unwrap()).unwrap();
+    app.on_key(key_enter());
+    assert_eq!(add_error(&app), Some("✦ planner's old chat is gone: set Chat to Start new"));
+    assert_eq!(app.projects[0].closed_agents.len(), 1);
+}
+
+/// Claude main closed, Codex main added and closed, then either chat resumed: closing keeps a chat
+/// beside those the name has already, and the row offers each, the last closed first.
+#[test]
+fn every_chat_closed_under_a_name_can_be_resumed() {
+    let mut app = acme_app();
+    for (cli, sid) in
+        [(store::Cli::Claude, "sid-1"), (store::Cli::Codex, "sid-2"), (store::Cli::Claude, "sid-3")]
+    {
+        app.add_agent(0, "main", cli, None, false).unwrap();
+        let i = index(&app, "acme-main");
+        app.tickets[i].t.session_id = Some(sid.into());
+        cli.leave_transcript(sid);
+        close_agent(&mut app, "acme-main");
+    }
+    assert_eq!(kept(), ["sid-1", "sid-2", "sid-3"]);
+    name_agent(&mut app, "main");
+    assert_eq!(chat(&app).unwrap().1, "\"main\" has 3 old chats; ←/→ to resume one");
+    let Mode::Form(f) = &app.mode else { panic!("no form") };
+    assert_eq!(
+        f.field("Chat").unwrap().choices,
+        [
+            "Start new",
+            "Resume the Claude chat (1 of 2)",
+            "Resume the Codex chat",
+            "Resume the Claude chat (2 of 2)"
+        ]
+    );
+    focus(&mut app, "Chat");
+    app.on_key(key(KeyCode::Left));
+    app.on_key(key_enter());
+    assert_eq!(agent(&app, "acme-main").session_id.as_deref(), Some("sid-1"));
+    assert_eq!(kept(), ["sid-2", "sid-3"]);
+    // Closed again, it's there once, now the last.
+    close_agent(&mut app, "acme-main");
+    assert_eq!(kept(), ["sid-2", "sid-3", "sid-1"]);
+}
+
+/// `taskman add --agent` has no form: it starts new, with the old chat and its role kept.
+#[test]
+fn an_agent_added_from_a_command_starts_new() {
+    let mut app = acme_app();
+    old_chat(&mut app, "planner", store::Cli::Claude, "sid-planner", Some("Plan the work"));
+    app.add_agent(0, "planner", store::Cli::Claude, None, false).unwrap();
+    let t = agent(&app, "acme-planner");
+    assert_eq!((t.session_id.as_deref(), t.role.as_deref()), (None, None));
+    assert_eq!(app.projects[0].closed_agents.len(), 1);
+}
+
+/// What the closed agent's session left under the name isn't the new one's: its status, history,
+/// log and usage readings, nor, at taskman's next start, the conversation its last hook reported.
+#[test]
+fn a_new_agent_takes_nothing_the_closed_one_left() {
+    let mut app = acme_app();
+    old_chat(&mut app, "planner", store::Cli::Claude, "sid-planner", None);
+    let status = store::status_file("/src/acme".as_ref(), "acme-planner");
+    let mut left = left_behind("/src/acme", "acme-planner").to_vec();
+    left.extend([crate::events_log::log_path(&status), crate::limits::file(&status)]);
+    left.iter().for_each(|f| std::fs::write(f, "").unwrap());
+    app.add_agent(0, "planner", store::Cli::Claude, None, false).unwrap();
+    for f in &left {
+        assert!(!f.exists(), "{} is left", f.display());
+    }
+
+    // Its CLI, still stopping, reports its end after the new agent was added.
+    let record = serde_json::json!({
+        "state": "ended", "session_id": "sid-planner", "message": "", "ts": 5,
     });
-    assert!(app.add_agent(0, "planner", store::Cli::Claude, None, false).is_ok());
-    assert_eq!(app.tickets[index(&app, "acme-planner")].t.session_id, None);
+    let restart = |record: &serde_json::Value| {
+        std::fs::write(&status, record.to_string()).unwrap();
+        let mut left = saved();
+        crate::app::poll::take_leftover_status(
+            &mut left.tickets,
+            |t| store::status_file(&t.repo, &t.key),
+            store::legacy_status_file,
+            |_| false,
+            |sid| left.projects.iter().any(|p| p.closed_chat(sid)),
+        );
+        left.tickets.into_iter().find(|t| t.key == "acme-planner").unwrap().session_id
+    };
+    assert_eq!(restart(&record), None);
+    let mut own = record.clone();
+    own["session_id"] = "sid-new".into();
+    assert_eq!(restart(&own).as_deref(), Some("sid-new"));
 }

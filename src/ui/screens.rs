@@ -10,8 +10,8 @@ use crate::app::test_support::{
     acme_app, answer_folders, ask_to_add, attach, attach_asleep, attach_crashed, attach_ended,
     ctrl, draw, draw_colours, key, long_sidebar, new_project_form, offline,
 };
-use crate::app::{AgentAsk, AgentState, Mode, SettingsItem};
-use crate::store::Saved;
+use crate::app::{AgentAsk, AgentState, App, Mode, SettingsItem};
+use crate::store::{Cli, Saved};
 use crate::worktree::RemoveCheck;
 use crossterm::event::KeyCode;
 use insta::assert_snapshot;
@@ -1399,6 +1399,51 @@ fn add_form() {
     let mut app = acme_app();
     app.on_key(crate::app::test_support::ctrl('a'));
     app.on_key(key(KeyCode::Char('n')));
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// The form on the name of an agent closed with a chat in `Codex`, last written 3 hours ago.
+fn add_form_with_an_old_chat() -> App {
+    let mut app = acme_app();
+    let written = Cli::Codex.leave_transcript("sid-main");
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600 + 1800);
+    std::fs::File::options().write(true).open(written).unwrap().set_modified(then).unwrap();
+    app.projects[0].closed_agents.push(crate::store::ClosedAgent {
+        name: "main".into(),
+        session_id: "sid-main".into(),
+        cli: Cli::Codex,
+        role: Some("Coordinate the tickets".into()),
+        prompt_snapshot_off: false,
+        extra: Default::default(),
+    });
+    app.on_key(crate::app::test_support::ctrl('a'));
+    app.on_key(key(KeyCode::Char('n')));
+    "main".chars().for_each(|c| app.on_key(key(KeyCode::Char(c))));
+    app.on_key(key(KeyCode::Down));
+    app
+}
+
+#[test]
+fn add_form_offering_an_old_chat() {
+    assert_snapshot!(draw(&mut add_form_with_an_old_chat(), 100, 30));
+}
+
+#[test]
+fn add_form_resuming_an_old_chat() {
+    let mut app = add_form_with_an_old_chat();
+    app.on_key(key(KeyCode::Right));
+    assert_snapshot!(draw(&mut app, 80, 24));
+}
+
+/// Closing an agent says how to go on with its chat, in the Add form's words.
+#[test]
+fn close_dialog_for_an_agent() {
+    let mut app = acme_app();
+    let i = app.tickets.iter().position(|tv| tv.t.key == "acme-lead").unwrap();
+    app.select(i);
+    app.tickets[i].t.session_id = Some("sid-lead".into());
+    app.on_key(crate::app::test_support::ctrl('a'));
+    app.on_key(key(KeyCode::Char('x')));
     assert_snapshot!(draw(&mut app, 80, 24));
 }
 
