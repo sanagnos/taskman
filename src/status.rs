@@ -560,6 +560,8 @@ struct Report {
     issue: Option<Result<Issue, String>>,
     worktree: Option<PathBuf>,
     branch: Option<String>,
+    /// Its worktree couldn't be made, so its session doesn't start.
+    stuck: Option<Stuck>,
     pr: Result<Lookup, String>,
     /// Whether taskman has the ticket; only those have sessions.
     tracked: bool,
@@ -572,6 +574,34 @@ struct Report {
     /// The fetch of the base's PR failed in taskman itself (its thread panicked): the stack line
     /// says so, the JSON lists it under `failed`, and the report isn't whole.
     base_failed: bool,
+}
+
+/// Why a ticket's worktree couldn't be made (its clone, when it's sandboxed).
+struct Stuck {
+    /// Cleaned and cut: git's words.
+    why: String,
+    sandboxed: bool,
+}
+
+/// How much of git's words `Stuck` keeps: room for the command some of them give to run.
+const STUCK_WHY: usize = 500;
+
+impl Stuck {
+    fn of(t: &Ticket) -> Option<Stuck> {
+        let why = t.pending_worktree.as_ref()?.error.as_ref()?;
+        let why = util::truncate(&untrusted::line(why), STUCK_WHY);
+        Some(Stuck { why, sandboxed: t.sandboxed || t.clone_id.is_some() })
+    }
+
+    /// What to do about it, as its pane says.
+    fn fix(&self) -> String {
+        let p = crate::keys::prefix();
+        let or = match self.sandboxed {
+            true => format!("{p} S to run it normally, in a worktree"),
+            false => format!("{p} M to run its session in the main checkout"),
+        };
+        format!("select it in taskman and press Enter to try again once it's fixed, or {or}")
+    }
 }
 
 impl Report {
@@ -652,6 +682,7 @@ fn fetch_report(
         issue,
         worktree,
         branch,
+        stuck: ticket.and_then(Stuck::of),
         pr,
         tracked: ticket.is_some(),
         session,
@@ -847,6 +878,17 @@ fn worktree_of(
     }
     let cwd = ticket.map(|t| t.cwd.clone()).filter(|c| c != repo);
     (cwd, ticket.and_then(|t| t.branch.clone()))
+}
+
+/// Why the ticket has no worktree of its own, when it couldn't be made, then where it is, if
+/// that's known all the same: its branch, or a worktree made by hand since.
+fn where_lines(r: &Report) -> Vec<String> {
+    let stuck = r.stuck.as_ref().map(|s| {
+        let what = if s.sandboxed { "Clone" } else { "Worktree" };
+        format!("{what}: couldn't be created: {}. To go on, {}.", s.why, s.fix())
+    });
+    let known = r.stuck.is_none() || r.worktree.is_some() || r.branch.is_some();
+    stuck.into_iter().chain(known.then(|| where_line(r))).collect()
 }
 
 fn where_line(r: &Report) -> String {
@@ -1125,7 +1167,7 @@ impl Report {
             }
         }
         out.push(String::new());
-        out.push(where_line(self));
+        out.extend(where_lines(self));
         out.extend(self.stack.as_ref().map(|(_, hint)| hint.clone()));
         out.extend(pr_lines(&self.pr, true));
         if with_session && self.tracked {
@@ -1156,8 +1198,8 @@ impl Report {
             ),
             Some(Err(e)) => format!("{} · couldn't fetch the ticket: {e}", self.key),
         };
-        let mut lines =
-            vec![head, format!("  {}", self.session_line()), format!("  {}", where_line(self))];
+        let mut lines = vec![head, format!("  {}", self.session_line())];
+        lines.extend(where_lines(self).into_iter().map(|l| format!("  {l}")));
         lines.extend(self.stack.as_ref().map(|(_, hint)| format!("  {hint}")));
         lines.extend(pr_lines(&self.pr, false).into_iter().map(|l| format!("  {l}")));
         lines.join("\n")
@@ -1195,6 +1237,8 @@ impl Report {
             "issue_error": self.issue.as_ref().and_then(|r| r.as_ref().err()),
             "worktree": self.worktree.as_deref().map(untrusted::exact),
             "branch": self.branch.as_deref().map(untrusted::line),
+            "worktree_error": self.stuck.as_ref().map(|s| &s.why),
+            "worktree_note": self.stuck.as_ref().map(Stuck::fix),
             "stacked_on": self.stack.as_ref().map(|(b, hint)| json!({ "key": b.key, "branch": untrusted::line(&b.branch), "note": hint })),
             "failed": match (&self.stack, self.base_failed) {
                 (Some((b, _)), true) => {
@@ -1365,7 +1409,12 @@ impl Report {
         [
             self.key.clone(),
             status,
-            state_label(self.session.as_ref()).into(),
+            // As its card says.
+            match self.stuck {
+                Some(_) => HookState::Needs.word(),
+                None => state_label(self.session.as_ref()),
+            }
+            .into(),
             pr_short(&self.pr),
             title,
         ]
@@ -2312,6 +2361,7 @@ mod tests {
             issue,
             worktree: Some("/src/acme-web-ENG-52".into()),
             branch: Some("eng-52-login".into()),
+            stuck: None,
             pr,
             tracked: true,
             session: Some(SessionState {
@@ -2327,6 +2377,55 @@ mod tests {
             stack: None,
             base_failed: false,
         }
+    }
+
+    /// A ticket whose worktree couldn't be made says why, git's words cleaned and cut, and what to
+    /// do, in every form of the report.
+    #[test]
+    fn says_why_a_ticket_has_no_worktree() {
+        let ticket = |sandboxed: bool, error: Option<&str>| -> Ticket {
+            serde_json::from_value(json!({
+                "key": "ENG-52", "repo": "/src/acme-web", "cwd": "/src/acme-web",
+                "sandboxed": sandboxed, "pending_worktree": { "error": error },
+            }))
+            .unwrap()
+        };
+        let stuck = |t: &Ticket| Report {
+            worktree: None,
+            branch: None,
+            session: None,
+            stuck: Stuck::of(t),
+            ..report(Ok(issue(0)), Ok(Lookup::default()))
+        };
+        let long = format!("\u{1b}[31mbad\nfolder {}", "x".repeat(2000));
+        let r = stuck(&ticket(false, Some(&long)));
+        let text = r.text(true);
+        let line = text.lines().find(|l| l.starts_with("Worktree: ")).unwrap();
+        assert!(line.starts_with("Worktree: couldn't be created: "), "{line}");
+        assert!(line.contains("Enter to try again") && line.contains(" M to run"), "{line}");
+        assert!(!text.contains('\u{1b}') && line.len() < 800, "{line}");
+        assert!(r.summary().contains("couldn't be created"), "{}", r.summary());
+        assert_eq!(r.columns(None)[2], "needs you");
+        let v = r.to_json();
+        assert!(v["worktree_error"].as_str().unwrap().contains("folder x"), "{v}");
+        assert!(v["worktree_note"].as_str().unwrap().contains("Enter to try again"), "{v}");
+        // The branch of one that was there before is said too.
+        let known = Report { branch: Some("eng-52-login".into()), ..r };
+        assert!(known.text(true).contains("\nBranch: eng-52-login (no worktree found)\n"));
+        // A sandboxed one has a clone, and never the main checkout.
+        let text = stuck(&ticket(true, Some("no space left"))).text(true);
+        assert!(text.contains("Clone: couldn't be created: no space left. "), "{text}");
+        assert!(
+            text.contains(" S to run it normally") && !text.contains("main checkout"),
+            "{text}"
+        );
+        // One still being made isn't stuck.
+        let r = stuck(&ticket(false, None));
+        assert!(r.text(true).contains("Worktree: none found"));
+        assert_eq!(
+            (&r.to_json()["worktree_error"], r.columns(None)[2].as_str()),
+            (&Value::Null, "not started")
+        );
     }
 
     fn issue(comments: usize) -> Issue {

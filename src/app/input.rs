@@ -6,7 +6,7 @@ use super::ask::{DECLINE_ALL, Line};
 use super::sync::Msg;
 use super::ticket::merged_head;
 use super::tickets::{Closed, left_open};
-use super::{AgentState, App, Away, FormKind, HelpView, LinkList, Mode, SettingsItem};
+use super::{App, Away, FormKind, HelpView, LinkList, Mode, SettingsItem};
 use crate::selection;
 use crate::service::detach;
 use crate::session::Session;
@@ -116,7 +116,11 @@ impl App {
         let all = self.ordered(false);
         // As the footer counts them: a session handed off or back waits for Enter alone.
         let attention = |i: usize| self.tickets[i].needs_attention();
-        let needs = |i: usize| self.tickets[i].status.state == AgentState::Needs && attention(i);
+        // One stuck without its worktree can stay so for hours: from it, on to the others in turn,
+        // finished ones included, rather than round those that are stuck.
+        let stuck = |i: usize| self.tickets.get(i).is_some_and(|tv| tv.stuck().is_some());
+        let from_stuck = stuck(self.sel);
+        let needs = |i: usize| self.tickets[i].asks_you() && !(from_stuck && stuck(i));
         match next_attention_in(&all, self.sel, needs, attention) {
             Some(i) => {
                 self.select(i);

@@ -586,11 +586,16 @@ pub(super) fn draw_board(f: &mut Frame, app: &mut App, area: Rect) {
             lines
                 .push(Line::from(vec![indent(), Span::raw(truncate(&untrusted::line(&title), w))]));
         }
-        // Why Claude is waiting, in its own words.
-        if tv.status.state == AgentState::Needs && !tv.status.message.is_empty() {
+        // Why Claude is waiting, in its own words, or why the ticket has no worktree.
+        let why = match tv.stuck() {
+            Some(_) => untrusted::line(&super::asks(tv)),
+            None if tv.status.state == AgentState::Needs => tv.status.message.clone(),
+            None => String::new(),
+        };
+        if !why.is_empty() {
             lines.push(Line::from(vec![
                 indent(),
-                Span::styled(truncate(&tv.status.message, w), Style::new().fg(yellow())),
+                Span::styled(truncate(&why, w), Style::new().fg(yellow())),
             ]));
         }
         if let Some(b) = &tv.t.branch {

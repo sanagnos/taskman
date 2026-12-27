@@ -264,7 +264,7 @@ fn draw_answer(f: &mut Frame, app: &mut App, inner: Rect) {
     for (n, &i) in rows.iter().enumerate().skip(top).take(fit) {
         let tv = &app.tickets[i];
         let label = app.answer_name(i);
-        let age = tv.status.waiting_since.map_or_else(String::new, crate::util::ago);
+        let age = tv.waiting_since().map_or_else(String::new, crate::util::ago);
         let room = w.saturating_sub(width(&age) + 3);
         let label = truncate(&untrusted::line(&label), room);
         let pad = w.saturating_sub(1 + width(&label) + width(&age) + 1);
@@ -273,13 +273,9 @@ fn draw_answer(f: &mut Frame, app: &mut App, inner: Rect) {
             Span::raw(" ".repeat(pad)),
             Span::styled(age, Style::new().fg(yellow()).bold()),
         ]);
-        let why = if tv.status.permission { "permission" } else { "question" };
+        let why = super::asks_for(tv);
         let project = app.project_of(&tv.t).map(|p| app.projects[p].name.as_str()).unwrap_or("");
-        let ask = match (&tv.status.tool, &tv.status.input) {
-            (Some(tool), Some(input)) => format!("{tool}: {input}"),
-            (None, Some(input)) => input.clone(),
-            _ => tv.status.message.clone(),
-        };
+        let ask = super::asks(tv);
         let second = untrusted::line(&format!("{why} · {project} · {ask}"));
         let second =
             Line::from(Span::styled(format!(" {}", truncate(&second, w.saturating_sub(1))), dim()));

@@ -2099,6 +2099,22 @@ fn waiting_queue_oldest_first() {
     assert_snapshot!(draw(&mut app, 120, 30));
 }
 
+/// A ticket whose worktree couldn't be made, on its card and in the list, while another is shown.
+#[test]
+fn waiting_queue_with_a_worktree_that_failed() {
+    let mut app = waiting_app();
+    let tv = app.tickets.iter_mut().find(|tv| tv.t.key == "ENG-70").unwrap();
+    (tv.t.cwd, tv.t.branch, tv.t.created_worktree) = (tv.t.repo.clone(), None, false);
+    tv.t.pending_worktree = Some(crate::store::PendingWorktree {
+        error: Some("/src/acme-ENG-70 already exists; move it".into()),
+        ..Default::default()
+    });
+    draw(&mut app, 120, 34);
+    app.on_key(crate::app::test_support::ctrl('a'));
+    app.on_key(crate::app::test_support::key(crossterm::event::KeyCode::Char('w')));
+    assert_snapshot!(draw(&mut app, 120, 34));
+}
+
 #[test]
 fn waiting_queue_on_a_narrow_screen() {
     let mut app = waiting_app();

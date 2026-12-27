@@ -123,3 +123,70 @@ fn a_session_that_stops_waiting_leaves_the_open_queue() {
     app.on_key(key(KeyCode::Enter));
     assert_eq!(selected(&app), "notes-writer");
 }
+
+/// A ticket whose worktree couldn't be made waits for the user as a session that asks something
+/// does: on its card, in the counts, the jump and the list. Not while the worktree is being made.
+#[test]
+fn a_ticket_whose_worktree_failed_needs_you() {
+    let mut app = acme_app();
+    let before = rows(&app).len();
+    let (i, folder) = failed_worktree(&mut app);
+    assert!(rows(&app).contains(&"ENG-5"), "{:?}", rows(&app));
+    assert_eq!(rows(&app).len(), before + 1);
+    let badge = crate::ui::badge_of(&app.tickets[i]);
+    assert_eq!(badge, Some(crate::app::tiles::Tally::Needs), "its card");
+    let needs = app.wanting().0;
+    app.select(index(&app, "ENG-61"));
+    assert_eq!(app.wanting().0, needs + 1, "another ticket's now");
+    // The reason comes from git: cut, and shown as text only.
+    let pending = app.tickets[i].t.pending_worktree.as_mut().unwrap();
+    pending.error = Some(format!("\u{1b}[31mbad\u{202e} {}", "x".repeat(400)));
+    prefix(&mut app, KeyCode::Char('w'));
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("couldn't create its worktree: "), "{screen}");
+    assert!(!screen.contains('\u{1b}') && !screen.contains('\u{202e}'), "{screen}");
+    app.on_key(key(KeyCode::Esc));
+
+    // A wait of its session's before the worktree went isn't this one's.
+    app.tickets[i].status.waiting_since = Some(1);
+    assert_eq!(rows(&app).last(), Some(&"ENG-5"));
+    // In the needs-you view its pane names no key that would act on the selected ticket.
+    let others: Vec<usize> = app.queue().into_iter().filter(|&n| n != i).collect();
+    for n in others {
+        app.tickets[n].status.state = AgentState::Idle;
+    }
+    prefix(&mut app, KeyCode::Char('W'));
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("Couldn't create a worktree for ENG-5"), "{screen}");
+    assert!(screen.contains("Enter to go to it"), "{screen}");
+    assert!(!screen.contains("try again") && !screen.contains("main checkout"), "{screen}");
+    prefix(&mut app, KeyCode::Enter);
+    assert_eq!(selected(&app), "ENG-5");
+    // The jump to the next goes on from it to a finished turn, rather than staying.
+    let done = index(&app, "ENG-61");
+    (app.tickets[done].status.state, app.tickets[done].status.seen) = (AgentState::Done, false);
+    let also = index(&app, "ENG-70");
+    let error = Some("no space left on device".into());
+    app.tickets[also].t.pending_worktree =
+        Some(store::PendingWorktree { error, ..Default::default() });
+    app.select(i);
+    let mut went = Vec::new();
+    for _ in 0..app.tickets.len() {
+        prefix(&mut app, KeyCode::Tab);
+        went.push(selected(&app).to_string());
+    }
+    assert!(went.iter().any(|k| k == "ENG-61"), "{went:?}");
+    app.tickets[also].t.pending_worktree = None;
+
+    // Tried again: nothing to ask while git runs, nor once it's made.
+    app.select(i);
+    std::fs::remove_dir(&folder).unwrap();
+    app.on_key(key(KeyCode::Enter));
+    assert!(!rows(&app).contains(&"ENG-5"));
+    app.resume_worktrees();
+    assert!(app.tickets[i].creating);
+    assert!(!rows(&app).contains(&"ENG-5") && !app.tickets[i].needs_attention());
+    settle_until(&mut app, |app| !app.tickets[i].creating);
+    assert!(app.tickets[i].t.pending_worktree.is_none());
+    assert!(!rows(&app).contains(&"ENG-5") && !app.tickets[i].needs_attention());
+}
