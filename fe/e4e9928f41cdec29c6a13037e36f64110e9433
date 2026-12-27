@@ -1,0 +1,19 @@
+src/app/events/projects.rs
+  s_91eb3b3836cf68::t_e91e3c7f2735bd 985-992
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fee4e9928f41cdec29c6a13037e36f64110e9433",
+  "prompts": {},
+  "sessions": {
+    "s_91eb3b3836cf68": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ec6303a2-9b3f-4f9b-b4bc-69fc093a5442",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Stelios Anagnos <subparsec@gmail.com>"
+    }
+  }
+}
