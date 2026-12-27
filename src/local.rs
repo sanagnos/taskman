@@ -203,6 +203,22 @@ pub fn columns(board: &Path) -> Vec<Column> {
         .collect()
 }
 
+/// The columns `taskman move` takes and a brief names: the board's, and on a board with none but
+/// usual ones (`COLUMNS`), the rest of those too, made once a ticket goes in one (`write_new`,
+/// `move_file`). git keeps no empty folders, so a cloned board lacks the columns that held no file.
+/// Not one with something else in its place, a link say.
+pub fn usable_columns(board: &Path) -> Vec<Column> {
+    let cols = columns(board);
+    if !is_folder(board) || cols.iter().any(|c| !COLUMNS.contains(&folder(c).as_str())) {
+        return cols;
+    }
+    let free = |dir: &Path| std::fs::symlink_metadata(dir).is_err();
+    (COLUMNS.iter())
+        .map(|c| Column { name: c.to_string(), dir: board.join(c) })
+        .filter(|c| cols.contains(c) || free(&c.dir))
+        .collect()
+}
+
 /// The column `name` names: the one whose folder or column name it is exactly, as named or as
 /// taskman prints it (`column_shown`; briefs and errors show column names), so a column whose name
 /// `untrusted::path` escapes (`~done`, `a\b`, one with a hidden character) can be typed back as
@@ -576,13 +592,16 @@ pub fn fetch(
 }
 
 /// The board's tickets in columns that aren't done (`category`, or the last column on a board
-/// with none named done), in column order. A ticket's assignee is free text that taskman can't
-/// tell is you, so none is `mine`.
+/// with none named done, unless it's another of the usual ones), in column order. A
+/// ticket's assignee is free text that taskman can't tell is you, so none is `mine`.
 pub fn open_issues(board: &Path) -> Vec<Listed> {
     let cols = columns(board);
     let named = cols.iter().any(|c| category(&c.name) == "done");
-    let done =
-        |c: &Column| if named { category(&c.name) == "done" } else { cols.last() == Some(c) };
+    let usual = |c: &Column| COLUMNS.iter().any(|u| u.eq_ignore_ascii_case(&c.name));
+    let done = |c: &Column| match named {
+        true => category(&c.name) == "done",
+        false => cols.last() == Some(c) && !usual(c),
+    };
     let open: Vec<Column> = cols.iter().filter(|c| !done(c)).cloned().collect();
     files_in(&open)
         .into_iter()
@@ -607,7 +626,8 @@ pub fn read_no_follow(path: &Path) -> std::io::Result<String> {
 }
 
 /// Writes a new ticket titled `title`, with `description` under it, into the board's `todo/` (else
-/// its first column) and returns its file. A lock in the state folder keeps two at once from taking the same number.
+/// its first column that isn't done) and returns its file. A lock in the state folder keeps two at
+/// once from taking the same number.
 pub fn create(
     board: &Path,
     prefix: &str,
@@ -628,12 +648,15 @@ pub fn create(
     ensure_columns(board)
         .map_err(|e| WriteError::io(&format!("couldn't create {}", untrusted::path(board)), &e))?;
     let _lock = Lock::take(board)?;
-    let cols = columns(board);
+    let cols = usable_columns(board);
     // Several columns named alike (`todo` and `Todo`): the first, as the board sorts them.
     let col = column(&cols, NEW_IN)
         .unwrap_or_else(|several| several.first().copied())
-        .or(cols.first())
-        .ok_or_else(|| format!("{} has no columns", untrusted::path(board)))?;
+        .or(cols.iter().find(|c| category(&c.name) != "done"))
+        .ok_or_else(|| {
+            let board = untrusted::path(board);
+            format!("{board} has no column for a new ticket; make a folder {NEW_IN} in it")
+        })?;
     let key = next_key(&files_in(&cols), prefix);
     let slug = crate::worktree::slug(title);
     let name = if slug.is_empty() { format!("{key}.md") } else { format!("{key}-{slug}.md") };
@@ -645,9 +668,12 @@ pub fn create(
 
 /// Writes `text` to a new file at `path`, in a column of a board, through the folders as they were
 /// listed (`beneath`): never over a file that's there, whatever made it, and never through a link.
+/// The column is made if it isn't there (`usable_columns`).
 fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
     let (board, column, name) = beneath::parts(path)?;
-    let col = beneath::folder(&beneath::board(board)?, column)?;
+    let dir = beneath::board(board)?;
+    beneath::mkdir(&dir, column)?;
+    let col = beneath::folder(&dir, column)?;
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
     beneath::file(&col, name, flags)?.write_all(text.as_bytes())
 }
@@ -663,7 +689,7 @@ fn ticket_text(title: &str, description: &str) -> String {
 /// Moves ticket `key` to `column`. Returns the file where it is now and the column it left.
 pub fn move_to(board: &Path, key: &str, column_name: &str) -> Result<(File, String), WriteError> {
     let file = find(board, key)?;
-    let cols = columns(board);
+    let cols = usable_columns(board);
     let names = || columns_listed(&cols).join(", ");
     if column_name.trim().trim_matches('/').is_empty() {
         return Err(format!("name a column; its columns are {}", names()).into());
@@ -703,7 +729,7 @@ pub fn move_to(board: &Path, key: &str, column_name: &str) -> Result<(File, Stri
 }
 
 /// Moves the ticket file at `from` to `to`, another column of the same board, through the folders
-/// as they were listed (`beneath`).
+/// as they were listed (`beneath`), the other made if it isn't there (`usable_columns`).
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     let (board, from_col, name) = beneath::parts(from)?;
     let (to_board, to_col, to_name) = beneath::parts(to)?;
@@ -711,6 +737,7 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
     let dir = beneath::board(board)?;
+    beneath::mkdir(&dir, to_col)?;
     beneath::rename(&beneath::folder(&dir, from_col)?, name, &beneath::folder(&dir, to_col)?)
 }
 
@@ -941,6 +968,66 @@ mod tests {
         std::fs::rename(dir.join("todo-was/WP-1-fix.md"), dir.join("board-was/done/WP-1-fix.md"))
             .unwrap();
         assert!(outside.join("WP-1-fix.md").exists());
+    }
+
+    /// git keeps no empty folders, so a cloned board has only the columns that held a ticket.
+    #[test]
+    fn a_cloned_board_has_its_usual_columns() {
+        let dir = crate::store::state_dir().join("cloned-board");
+        let cloned = |name: &str, files: &[&str]| {
+            let board = board(&dir.join(name), FOLDER);
+            for f in files {
+                std::fs::create_dir_all(board.join(f).parent().unwrap()).unwrap();
+                std::fs::write(board.join(f), "# Fix\n").unwrap();
+            }
+            board
+        };
+        // Only `todo` came along: it isn't the done column, and a move makes the one it names.
+        let b = cloned("todo", &["todo/WP-1-fix.md"]);
+        assert_eq!(open_issues(&b).len(), 1);
+        let e = move_to(&b, "WP-1", "nowhere").unwrap_err().message;
+        assert!(e.contains("its columns are backlog, todo, doing, review, done"), "{e}");
+        let (file, from) = move_to(&b, "WP-1", "doing").unwrap();
+        assert_eq!((file.column.as_str(), from.as_str()), ("doing", "todo"));
+        assert!(b.join("doing/WP-1-fix.md").exists() && !b.join("review").exists());
+        // Only `done` did, or a file beside the columns: a new ticket goes in `todo`.
+        for (name, files) in [("done", ["done/WP-1-fix.md"]), ("readme", ["README.md"])] {
+            let b = cloned(name, &files);
+            let new = create(&b, "WP", "Add export", "").unwrap();
+            assert_eq!(new.column, "todo", "{name}");
+            assert!(new.path.starts_with(b.join("todo")) && new.path.exists());
+        }
+        // A link where a usual column would be is no column, and nothing is made through it.
+        let b = cloned("linked", &["done/WP-1-fix.md"]);
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, b.join("todo")).unwrap();
+        assert!(move_to(&b, "WP-1", "todo").is_err());
+        assert_ne!(create(&b, "WP", "Add export", "").unwrap().column, "done");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    /// A board with columns of its own gets none of the usual ones, but a new ticket is never put
+    /// in its done column, nor is `todo` taken for that.
+    #[test]
+    fn a_board_with_its_own_columns_keeps_them() {
+        let dir = crate::store::state_dir().join("own-columns");
+        let b = board(&dir, FOLDER);
+        std::fs::create_dir_all(b.join("03-done")).unwrap();
+        let e = create(&b, "WP", "Fix", "").unwrap_err().message;
+        assert!(e.contains("has no column for a new ticket"), "{e}");
+        assert!(!b.join("todo").exists());
+        std::fs::remove_dir(b.join("03-done")).unwrap();
+        std::fs::create_dir_all(b.join("01-todo")).unwrap();
+        assert_eq!(create(&b, "WP", "Fix", "").unwrap().column, "todo");
+        assert_eq!(open_issues(&b).len(), 1);
+        assert!(move_to(&b, "WP-1", "doing").is_err());
+        // The last of its own still counts as done, and the first still takes new tickets.
+        std::fs::rename(b.join("01-todo"), b.join("ideas")).unwrap();
+        std::fs::create_dir_all(b.join("shipped")).unwrap();
+        assert_eq!(create(&b, "WP", "Next", "").unwrap().column, "ideas");
+        std::fs::write(b.join("shipped/WP-9-old.md"), "# Old\n").unwrap();
+        assert_eq!(open_issues(&b).len(), 2);
     }
 
     #[test]
