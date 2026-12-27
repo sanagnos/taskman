@@ -25,10 +25,6 @@ pub fn can_attach(dir: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// ssh's own exit code for a failure of its own: it couldn't connect or log in, or the connection
-/// was lost.
-const SSH_FAILED: i32 = 255;
-
 /// How long `up` waits for the ssh of a box it has just started.
 pub const SSH_WAIT: Duration = Duration::from_secs(60);
 
@@ -88,10 +84,11 @@ pub fn deadline_stays(c: &SshCertificate) -> Option<String> {
 fn ended_as(ended: Ended) -> Result<i32, Failure> {
     match ended {
         Ended::Code(0) => Ok(0),
-        // ssh says why itself, a box whose key doesn't match included.
-        Ended::Code(SSH_FAILED) => Err(Failure::from(
-            "the connection to the box ended, or couldn't be made (ssh says why above): if the box \
-             stopped, `taskman remote status` says why",
+        // ssh says why itself, a box whose key doesn't match included. Of a connection that dropped
+        // it said so on the box's screen, which went as the terminal was put back.
+        Ended::Code(ssh::FAILED) => Err(Failure::from(
+            "the connection to the box ended, or couldn't be made (then ssh says why above): if the \
+             box stopped, `taskman remote status` says why",
         )),
         Ended::Code(code) => Err(Failure::from(format!(
             "the session on the box ended with code {code}: if taskman didn't start there, run \
@@ -246,7 +243,7 @@ mod tests {
     #[test]
     fn says_how_ssh_ended() {
         assert_eq!(ended_as(Ended::Code(0)).unwrap(), 0);
-        let e = ended_as(Ended::Code(SSH_FAILED)).unwrap_err();
+        let e = ended_as(Ended::Code(ssh::FAILED)).unwrap_err();
         assert!(e.message.contains("ended, or couldn't be made"), "{}", e.message);
         assert!(!e.message.contains("don't trust"), "ssh says that itself: {}", e.message);
         // A closed terminal has nobody to tell; another signal is named.
