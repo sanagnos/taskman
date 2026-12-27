@@ -541,6 +541,10 @@ fn says_ssh(addr: &std::net::SocketAddr, limit: Duration) -> bool {
     false
 }
 
+/// ssh's own exit code for a failure of its own: it couldn't connect or log in, or the connection
+/// was lost.
+pub const FAILED: i32 = 255;
+
 /// How ssh ended.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ended {
@@ -564,15 +568,63 @@ pub fn attach(config: &Path) -> Result<Ended, Failure> {
     for sig in [libc::SIGINT, libc::SIGQUIT] {
         let _ = signal_hook::flag::register(sig, std::sync::Arc::default());
     }
+    let line = line_settings();
     let mut child = cmd.spawn().map_err(|e| not_started(&e))?;
     let status = child.wait().map_err(|e| format!("lost ssh: {e}"))?;
     use std::os::unix::process::ExitStatusExt;
-    Ok(match (status.code(), status.signal()) {
+    let ended = match (status.code(), status.signal()) {
         // taskman's own hangup only: ssh ended by one alone is said like any signal.
         _ if hung_up.load(std::sync::atomic::Ordering::Relaxed) => Ended::HungUp,
         (Some(code), _) => Ended::Code(code),
         (None, signal) => Ended::Signal(signal.unwrap_or(0)),
-    })
+    };
+    if matches!(ended, Ended::Code(FAILED) | Ended::Signal(_)) {
+        put_terminal_back(line.as_ref());
+    }
+    Ok(ended)
+}
+
+/// The settings of the terminal's line (echo, line by line or raw), if stdin is one.
+fn line_settings() -> Option<libc::termios> {
+    // SAFETY: a termios is plain integers; tcgetattr fills it.
+    let mut line: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: tcgetattr writes one termios, into `line`, which outlives the call.
+    (unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut line) } == 0).then_some(line)
+}
+
+/// Undoes what the box's tmux switched on in the terminal, once ssh ended without tmux doing it: a
+/// connection that dropped leaves the alternate screen and the mouse reports on, and ssh puts back
+/// only the line's settings (`line`, as they were before it), and not those when it was killed. A
+/// terminal tmux never took, as the connection wasn't made, looks as it did.
+fn put_terminal_back(line: Option<&libc::termios>) {
+    use crossterm::cursor::{RestorePosition, SavePosition, Show};
+    use crossterm::style::Print;
+    use crossterm::terminal::EnterAlternateScreen;
+    use std::io::{IsTerminal, stdout};
+    if cfg!(test) {
+        return;
+    }
+    if let Some(line) = line {
+        // SAFETY: tcsetattr reads one termios, from `line`, which outlives the call.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, line) };
+    }
+    if !stdout().is_terminal() {
+        return;
+    }
+    // The left and right margins, theme reports and the scroll region, whose reset moves the
+    // cursor. Then onto the alternate screen, where the terminal isn't on it already: leaving it
+    // moves the cursor to where it was on entering, in tmux and xterm even when it isn't on it, and
+    // that may be from a program before, above what ssh said.
+    let _ = crossterm::execute!(
+        stdout(),
+        SavePosition,
+        Print("\x1b[?69l\x1b[?2031l\x1b[r"),
+        RestorePosition,
+        EnterAlternateScreen
+    );
+    crate::release_terminal(false);
+    // The arrow keys' and the keypad's usual codes, xterm's modifyOtherKeys off, no colours.
+    let _ = crossterm::execute!(stdout(), Print("\x1b[?1l\x1b>\x1b[>4m\x1b[0m"), Show);
 }
 
 /// The ssh that runs `command` on the box, with the config at `config` and no terminal there.
