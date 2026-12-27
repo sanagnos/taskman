@@ -72,6 +72,21 @@ impl App {
             }
             return;
         }
+        // Reading what a dialog asks about answers nothing.
+        let asks = match &mut self.mode {
+            Mode::ConfirmAgent(ask) => Some(&mut ask.view),
+            #[cfg(target_os = "linux")]
+            Mode::OfferConfig(offer) => Some(&mut offer.view),
+            _ => None,
+        };
+        if let Some(view) = asks {
+            match ev.kind {
+                MouseEventKind::ScrollUp => view.top = view.top.saturating_sub(3),
+                MouseEventKind::ScrollDown => view.top = (view.top + 3).min(view.max),
+                _ => {}
+            }
+            return;
+        }
         if let Mode::Log(v) = &mut self.mode {
             match ev.kind {
                 MouseEventKind::ScrollUp => v.top = v.top.saturating_sub(3),

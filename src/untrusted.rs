@@ -294,6 +294,31 @@ pub fn clean(s: &str) -> String {
     visible(s.chars().filter(|&c| c == '\n' || c == '\t' || !c.is_control()))
 }
 
+/// `s` as a dialog that asks about it shows it, to be used as it was approved: cleaned, the line
+/// separators as line breaks, a space of any kind a plain one, none at a line's end and no more
+/// than one blank line in a row, as those could spell something nobody sees. A line's indent
+/// stays, which Markdown needs, though the dialog's wrapping leaves it out.
+pub fn shown(s: &str) -> String {
+    let s = clean(s).replace(['\u{2028}', '\u{2029}'], "\n");
+    let mut out = String::new();
+    let mut blank = false;
+    for line in s.lines() {
+        let line: String =
+            line.chars().map(|c| if c.is_whitespace() && c != '\t' { ' ' } else { c }).collect();
+        if line.trim().is_empty() {
+            blank = true;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank { "\n\n" } else { "\n" });
+        }
+        blank = false;
+        out.push_str(line.trim_end());
+    }
+    // A space in place of another kind can leave a joiner with nothing to join.
+    if clean(&out) == out { out } else { shown(&out) }
+}
+
 /// Whether `c` is one a reader can't see or one that breaks or acts on a line: a control
 /// character, one that hides text (`hidden`), a selector, joiner, direction mark or jamo filler,
 /// or the line and paragraph separators. Stricter than `kept`, which leaves a selector, joiner,
@@ -329,6 +354,101 @@ pub fn seen(s: &str) -> String {
         // What's left may have had its column from what went: a jamo vowel from its filler.
         s = left;
     }
+}
+
+/// The most marks on one letter: Hebrew with its vowels and accents takes five.
+const MARKS: usize = 6;
+/// The most pictures joined into one: a family of four.
+const JOINED: usize = 4;
+
+/// The most columns one letter with all that goes with it takes: a long conjunct with its vowel
+/// signs in Devanagari takes seven. ratatui draws nothing of one wider than the row.
+const COLUMNS: usize = 8;
+
+/// A letter drawn small above or below the one before it, as in medieval manuscripts: Latin,
+/// Cyrillic and Glagolitic have them. On a terminal nobody makes a word of them out, and a model
+/// reads one.
+fn small_letter(c: char) -> bool {
+    matches!(c,
+        '\u{363}'..='\u{36F}' | '\u{1ABF}' | '\u{1AC0}' | '\u{1ACC}'..='\u{1ACE}' | '\u{1DCA}'
+        | '\u{1DD3}'..='\u{1DF4}' | '\u{2DE0}'..='\u{2DFF}' | '\u{A674}'..='\u{A67B}'
+        | '\u{A69E}' | '\u{A69F}' | '\u{1E000}'..='\u{1E02A}' | '\u{1E08F}')
+}
+
+/// A character with a column of its own and nothing drawn in it, that isn't a space.
+fn blank(c: char) -> bool {
+    matches!(c, BLANK_BRAILLE | '\u{1D159}' | '\u{13441}' | '\u{13442}')
+}
+
+/// Braille's space, which stands between two of its cells.
+const BLANK_BRAILLE: char = '\u{2800}';
+
+/// A Hangul syllable written whole: whether it has a last consonant.
+fn whole_syllable(c: char) -> Option<bool> {
+    let n = u32::from(c).checked_sub(0xAC00).filter(|n| *n < 11172)?;
+    Some(n % 28 != 0)
+}
+
+fn jamo_last(c: char) -> bool {
+    matches!(c, '\u{11A8}'..='\u{11FF}' | '\u{D7CB}'..='\u{D7FB}')
+}
+
+/// The first character of `s`, already cleaned (`clean`), that a terminal doesn't draw, or draws
+/// so that a person can't make it out: for text the user approves by reading it. It's drawn word
+/// by word, so each is judged by itself: a mark at a word's start may come first on a row, with
+/// nothing to be drawn on. Accents, vowel signs, emoji and Hangul written in parts stay fine.
+/// What `clean` leaves that draws nothing by design (a direction mark, a joiner) isn't one: it
+/// can't come in a run, so it spells nothing.
+pub fn undrawn(s: &str) -> Option<char> {
+    s.split_whitespace().find_map(|word| {
+        word.graphemes(true).find_map(undrawn_in).or_else(|| {
+            let chars: Vec<char> = word.chars().collect();
+            let braille =
+                |c: Option<&char>| c.is_some_and(|c| matches!(c, '\u{2801}'..='\u{28FF}'));
+            (0..chars.len()).find_map(|i| {
+                let between = i > 0 && braille(chars.get(i - 1)) && braille(chars.get(i + 1));
+                (blank(chars[i]) && !(chars[i] == BLANK_BRAILLE && between)).then_some(chars[i])
+            })
+        })
+    })
+}
+
+/// Whether `c` draws nothing and is fine so: a direction mark, a joiner or a selector.
+pub fn by_design(c: char) -> bool {
+    mark(c) || joiner(c) || selector(c)
+}
+
+fn undrawn_in(g: &str) -> Option<char> {
+    match crate::util::width(g) {
+        0 => return g.chars().find(|&c| !by_design(c)),
+        w if w > COLUMNS => return g.chars().nth(1),
+        _ => {}
+    }
+    let (mut prev, mut marks, mut joined) = (None, 0, 1);
+    for c in g.chars() {
+        let after_vowel = prev
+            .is_some_and(|p| jamo_vowel(p) || p == NO_VOWEL || whole_syllable(p) == Some(false));
+        let first = prev.is_some_and(|p| jamo_consonant(p) || p == NO_CONSONANT);
+        // One of each in a syllable: a terminal draws the first and drops the rest.
+        let hangul = if jamo_vowel(c) || c == NO_VOWEL {
+            Some(first)
+        } else if jamo_last(c) {
+            Some(after_vowel)
+        } else {
+            None
+        };
+        joined += usize::from(c == '\u{200D}');
+        let zero = prev.is_some()
+            && hangul.is_none()
+            && !by_design(c)
+            && crate::util::width(c.encode_utf8(&mut [0; 4])) == 0;
+        marks += usize::from(zero);
+        if small_letter(c) || hangul == Some(false) || marks > MARKS || joined > JOINED {
+            return Some(c);
+        }
+        prev = Some(c);
+    }
+    None
 }
 
 /// Whether `s`, a file's name, shows on a line as it is: nothing in it is dropped (`clean`) or
@@ -437,6 +557,20 @@ pub fn block(s: &str, width: usize) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// A letter with a run of what takes columns is wider than a row, and none of it is drawn.
+    #[test]
+    fn finds_a_letter_too_wide_to_draw() {
+        for run in ["\u{93e}", "\u{e33}", "\u{600}", "\u{1106}", "\u{1100}"] {
+            for n in [9, 20, 62] {
+                assert!(undrawn(&format!("a{}b", run.repeat(n))).is_some(), "{run:?} {n}");
+            }
+        }
+        for fine in ["र्त्स्न्याः", "क्षि", "ന്ത്ര്യ", "น้ำ", "ㅋㅋㅋㅋㅋㅋㅋㅋㅋㅋ", "한국어", "👩‍👩‍👧‍👦"]
+        {
+            assert_eq!(undrawn(fine), None, "{fine}");
+        }
+    }
 
     #[test]
     fn block_indents_what_follows_a_line_separator() {

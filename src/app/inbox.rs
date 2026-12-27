@@ -4,6 +4,7 @@
 //! approval, closes waiting until nothing refers to a ticket by its place in the list, and the
 //! replies (see `add.rs`, `close.rs` and `title.rs` for the commands).
 
+use super::ask::{Guard, Seen};
 use super::sync::Msg;
 use super::ticket::{Added, merged_head, own_worktree};
 use super::tickets::Closed;
@@ -123,7 +124,7 @@ impl App {
             // Answered once the user has, so the session hears what became of its ticket.
             if !req.new_tickets().is_empty() {
                 match self.creates_in(&req) {
-                    Ok(_) => self.asking.push_back(Asking { id, req, closed, folder: None }),
+                    Ok(_) => self.ask_user(Asking { id, req, closed, folder: None }),
                     Err(e) => add::reply(&id, &req, &[add::Line::err(e)]),
                 }
                 continue;
@@ -137,8 +138,7 @@ impl App {
                 continue;
             }
             if req.agent().is_some() {
-                add::reply(&id, &req, &add::asked(&req, self.agent_open(&req)));
-                self.asking.push_back(Asking { id, req, closed, folder: None });
+                self.ask_user(Asking { id, req, closed, folder: None });
                 continue;
             }
             // No dialog, so nobody asked for its session but the agent: held at the limit.
@@ -434,15 +434,17 @@ impl App {
         }
         let open = self.agent_open(&req);
         self.selection = None;
-        let shown = Instant::now();
+        // Its Enter ends that line, whichever dialog is open by then.
+        let guard = Guard::new(self.typing());
         self.mode = Mode::ConfirmAgent(Box::new(AgentAsk {
             id,
             req,
             open,
-            shown,
+            guard,
             closed,
             project,
             view: Scroll::default(),
+            seen: Seen::default(),
         }));
         self.dirty.store(true, Ordering::Relaxed);
     }
@@ -492,13 +494,16 @@ impl App {
     }
 
     /// Whether the agent request `req` asks for is open already.
-    fn agent_open(&self, req: &add::Request) -> bool {
+    pub(super) fn agent_open(&self, req: &add::Request) -> bool {
         req.agent()
             .is_some_and(|(name, _)| self.tickets.iter().any(|tv| tv.t.is_agent(&req.repo, name)))
     }
 
     /// The user's answer to what `taskman add` asked for.
     pub(super) fn answer_ask(&mut self, mut ask: AgentAsk, yes: bool) {
+        if !yes {
+            self.note_declined(&ask.req);
+        }
         if let Some(shown) = ask.project.take() {
             self.answer_project(ask, shown, yes);
         } else if ask.req.decision().is_some() {

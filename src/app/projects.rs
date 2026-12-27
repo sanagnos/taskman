@@ -1383,7 +1383,11 @@ impl App {
         #[cfg(target_os = "linux")]
         let repo = project.repo.clone();
         match existing {
-            Some(p) => self.update_project(p, project),
+            Some(p) => {
+                let old = self.projects[p].name.clone();
+                self.update_project(p, project);
+                self.rename_asking_project(&old, &name);
+            }
             None => {
                 let p = self.add_project(project);
                 self.open_ticket_form(Some(p));

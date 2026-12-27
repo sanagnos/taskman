@@ -688,8 +688,7 @@ fn what_the_user_adds_at_the_limit_starts() {
         folder: None,
     });
     app.ask_next();
-    let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog") };
-    ask.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
+    armed(&mut app);
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(started(&mut app, "acme-tester"), (true, true));

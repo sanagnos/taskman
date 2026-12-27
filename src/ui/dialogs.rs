@@ -2,9 +2,9 @@
 
 use super::sidebar::{Mark, more_line, scroll_to_show, shown_rows};
 use super::{accent, asleep, badge, dim, selection_bg, spinner, yellow};
-use crate::add::ROLE_SHOWN;
 use crate::app::{
-    AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, toasts,
+    AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, ask::Waits,
+    toasts,
 };
 use crate::events_log::{Entry, Message, Turn};
 use crate::keys::prefix;
@@ -265,6 +265,16 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
         (false, true) => &[("y", "keep as mine"), ("Esc", "don't keep")],
         (false, false) => &[("y", "make and keep"), ("Esc", "neither")],
         (true, _) => &[("Enter", "make them"), ("Esc", "not now")],
+    };
+    // A key that waits says for what, as the approval dialogs' do.
+    let waits;
+    let keys = match (offer.guard.waits(), keys) {
+        (Some(Waits::Line), [_, esc]) => &[("Enter", "first, as you were typing"), *esc],
+        (Some(Waits::Quiet), [(key, does), esc]) => {
+            waits = format!("{does}, after a pause");
+            &[(*key, waits.as_str()), *esc]
+        }
+        _ => keys,
     };
     let width = usize::from(ask_width(f, keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
     let prose = |text: &str, body: &mut Vec<Line<'static>>| {
@@ -918,13 +928,14 @@ fn draw_switch_ask(f: &mut Frame, app: &mut App) {
 }
 
 /// The dialog for an agent `taskman add` asked for: who asks, the agent, and its role in full
-/// (up to `ROLE_SHOWN`), since the role goes into the agent's system prompt.
+/// since the role goes into the agent's system prompt.
 fn draw_agent_ask(f: &mut Frame, app: &mut App) {
+    let all = app.declines_all();
     let Mode::ConfirmAgent(ask) = &mut app.mode else { return };
     let keys = [("Enter", "approve"), ("Esc", "decline")];
     let inner = usize::from(ask_width(f, &keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
     let (question, body) = agent_ask_text(ask, inner);
-    draw_ask(f, &question, body, AGENT_ASK_NOTE, &keys, &mut ask.view);
+    draw_request(f, &question, &body, AGENT_ASK_NOTE, &keys, ask, all);
 }
 
 /// The question and the body, in rows `width` columns wide.
@@ -954,43 +965,24 @@ fn agent_ask_text(ask: &AgentAsk, width: usize) -> (String, Vec<Line<'static>>) 
         (false, None) => "Its session starts at once in the project's main checkout.",
     };
     let mut body: Vec<Line> = wrap_words(intro, width).into_iter().map(Line::from).collect();
-    body.extend(role.map(|r| role_rows(r, width)).unwrap_or_default());
+    body.extend(role.map(|r| quoted(r, width)).unwrap_or_default());
     (question, body)
-}
-
-/// An agent's role as a dialog shows it, up to `ROLE_SHOWN`.
-fn role_rows(role: &str, width: usize) -> Vec<Line<'static>> {
-    let shown: String = role.chars().take(ROLE_SHOWN).collect();
-    let mut rows = quoted(&shown, width);
-    let more = role.chars().count().saturating_sub(ROLE_SHOWN);
-    if more > 0 {
-        let more = format!("… and {more} more characters, not shown");
-        rows.push(Line::from(Span::styled(more, Style::new().bold())));
-    }
-    rows
 }
 
 const PROJECT_ASK_NOTE: &str = "Text a session read can tell it to ask for this. Sessions in the project work in this \
      folder. Approve it only if you expect it.";
 
 /// The dialog for a project `taskman project add` asked for: who asks, the folder in full, its
-/// name, and the agent that starts there with its role. The folder comes first, so it's seen
-/// however short the screen is, and Enter approves nothing until the whole of it has been
-/// (`ProjectAsk::seen`).
+/// name, and the agent that starts there with its role. The folder comes first, so it's what a
+/// short screen shows before anything is scrolled.
 fn draw_project_ask(f: &mut Frame, app: &mut App) {
+    let all = app.declines_all();
     let Mode::ConfirmAgent(ask) = &mut app.mode else { return };
     let approve = [("Enter", "add"), ("Esc", "decline")];
     let inner = usize::from(ask_width(f, &approve).saturating_sub(2 + DIALOG_PAD_W)).max(1);
     let Some((question, folder, rest)) = project_ask_text(ask, inner) else { return };
-    let folder_rows = folder.len();
     let body: Vec<Line> = folder.into_iter().chain(rest).collect();
-    let drawn = draw_ask(f, &question, body.clone(), PROJECT_ASK_NOTE, &approve, &mut ask.view);
-    let Some(project) = &mut ask.project else { return };
-    project.drawn(drawn.rows, folder_rows, inner);
-    if !project.seen {
-        let read = [("Enter", "add, after the whole folder"), ("Esc", "decline")];
-        draw_ask(f, &question, body, PROJECT_ASK_NOTE, &read, &mut ask.view);
-    }
+    draw_request(f, &question, &body, PROJECT_ASK_NOTE, &approve, ask, all);
 }
 
 /// The question, the folder's rows and the rest of the body, in rows `width` columns wide. What
@@ -1047,7 +1039,7 @@ fn project_ask_text(
     if let Some(agent) = &agent {
         let with = if wanted.role.is_some() { ", with this role" } else { "" };
         rest.extend(says(&format!("✦ {agent} starts at once in {}{with}", ask.req.cli.product())));
-        rest.extend(wanted.role.map(|r| role_rows(r, width)).unwrap_or_default());
+        rest.extend(wanted.role.map(|r| quoted(r, width)).unwrap_or_default());
     }
     Some((question, folder, rest))
 }
@@ -1076,6 +1068,80 @@ fn quoted(text: &str, width: usize) -> Vec<Line<'static>> {
     rows
 }
 
+/// A dialog for what a session asks for (`draw_ask`), `keys` being Enter's and Esc's. Enter
+/// approves only once all of `body` has been on screen and nothing typed for a session is left to
+/// end (`AgentAsk::seen`, `Guard`), and its hint says what it waits for. `all`: how many requests
+/// ctrl+x declines, when it's offered.
+fn draw_request(
+    f: &mut Frame,
+    question: &str,
+    body: &[Line<'static>],
+    note: &str,
+    keys: &[(&str, &str); 2],
+    ask: &mut AgentAsk,
+    all: Option<usize>,
+) {
+    let w = ask_width(f, keys);
+    let [(enter, does), esc] = *keys;
+    let all = all.map(|n| match n {
+        1 => "decline it and any more".to_string(),
+        n => format!("decline all {n}"),
+    });
+    let draw = |f: &mut Frame, waits: &str, view: &mut Scroll| {
+        let does = format!("{does}{waits}");
+        let all = all.as_deref().map(|all| ("ctrl+x", all));
+        let keys: Vec<_> = [(enter, does.as_str()), esc].into_iter().chain(all).collect();
+        draw_ask_at(f, w, question, body.to_vec(), note, &keys, view)
+    };
+    // Drawn again below, perhaps smaller.
+    let under = f.buffer_mut().clone();
+    // What counts as seen is what the frame with the longest hint shows: the others, with no more
+    // rows of hints, show at least as much.
+    let drawn = draw(f, UNSEEN, &mut ask.view);
+    ask.seen.drew(drawn.width, drawn.rows.clone(), drawn.total, drawn.height);
+    // A row of the body for each on screen, as it's wrapped already.
+    let rows = body.get(drawn.rows).filter(|_| drawn.total == body.len()).unwrap_or(body);
+    if !rows.iter().all(|l| drawn_whole(l, drawn.width)) {
+        ask.seen.hid();
+    }
+    if ask.seen.short() {
+        let area = f.area();
+        f.render_widget(Clear, area);
+        let says = format!("{TOO_SMALL} {} {}.", esc.0, esc.1);
+        f.render_widget(Paragraph::new(says).wrap(Wrap { trim: true }), area);
+    } else if ask.seen.hidden() {
+        *f.buffer_mut() = under;
+        draw(f, HIDDEN, &mut ask.view);
+    } else if ask.seen.all() {
+        let waits = match ask.guard.waits() {
+            Some(Waits::Line) => TYPED,
+            Some(Waits::Quiet) => ", after a pause",
+            None => "",
+        };
+        *f.buffer_mut() = under;
+        draw(f, waits, &mut ask.view);
+    }
+}
+
+/// Whether the cells of row `line`, drawn `width` columns wide, hold all of its text. Each way to
+/// hide text is refused where it's known (`untrusted::undrawn`); this is for the ones that aren't.
+fn drawn_whole(line: &Line, width: u16) -> bool {
+    let mut row = ratatui::buffer::Buffer::empty(Rect { width, height: 1, ..Rect::default() });
+    let text = Paragraph::new(line.clone()).wrap(Wrap { trim: false });
+    ratatui::widgets::Widget::render(text, row.area, &mut row);
+    let seen = |c: &char| !c.is_whitespace() && !untrusted::by_design(*c);
+    let cells = row.content.iter().flat_map(|c| c.symbol().chars());
+    let text = line.spans.iter().flat_map(|s| s.content.chars());
+    cells.filter(seen).eq(text.filter(seen))
+}
+
+/// What Enter waits for, after what it does. The longest of them.
+const UNSEEN: &str = ", once all of it has been on screen";
+const TYPED: &str = ": press it, pause, press it again";
+const HIDDEN: &str = ": can't, as some of it won't show";
+/// Instead of a dialog with no room for its text.
+const TOO_SMALL: &str = "A session asks for something. Make the terminal larger to read it.";
+
 /// The hints of a dialog whose body scrolls: the scroll keys before `keys`.
 fn with_scroll<'a>(keys: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     std::iter::once(("↑/↓", "scroll")).chain(keys.iter().copied()).collect()
@@ -1099,7 +1165,19 @@ fn draw_ask(
     keys: &[(&str, &str)],
     view: &mut Scroll,
 ) -> Drawn {
-    let w = ask_width(f, keys);
+    draw_ask_at(f, ask_width(f, keys), question, body, note, keys, view)
+}
+
+/// `draw_ask`, `w` columns wide.
+fn draw_ask_at(
+    f: &mut Frame,
+    w: u16,
+    question: &str,
+    body: Vec<Line<'static>>,
+    note: &str,
+    keys: &[(&str, &str)],
+    view: &mut Scroll,
+) -> Drawn {
     let inner = usize::from(w.saturating_sub(2 + DIALOG_PAD_W)).max(1);
     let head: Vec<Line> =
         wrap_words(question, inner).into_iter().map(|l| Line::from(l.bold())).collect();
@@ -1146,11 +1224,6 @@ fn draw_ask(
     draw_scrolled(f, below, &text, view)
 }
 
-/// The most of a new ticket's title or description the dialog shows: far more than a ticket
-/// needs, and it scrolls, but drawing stays quick whatever a request holds. A longer one says how
-/// much is left out.
-const NEW_SHOWN: usize = 20_000;
-
 const DECISION_NOTE: &str = "Text a session read can tell it to ask for this. Approve it only if it's what you want \
      the other sessions to go by.";
 
@@ -1161,6 +1234,7 @@ fn draw_decision_ask(f: &mut Frame, app: &mut App) {
     let Mode::ConfirmAgent(ask) = &app.mode else { return };
     let project = app.projects.iter().find(|p| p.repo == ask.req.repo);
     let name = project.map(|p| untrusted::line(&p.name)).unwrap_or_default();
+    let all = app.declines_all();
     let Mode::ConfirmAgent(ask) = &mut app.mode else { return };
     let Some((_, text)) = ask.req.decision() else { return };
     let keys = [("Enter", "post"), ("Esc", "decline")];
@@ -1172,7 +1246,7 @@ fn draw_decision_ask(f: &mut Frame, app: &mut App) {
     let mut body: Vec<Line> = wrap_words(intro, inner).into_iter().map(Line::from).collect();
     body.push(Line::from(""));
     body.extend(quoted(text, inner));
-    draw_ask(f, &question, body, DECISION_NOTE, &keys, &mut ask.view);
+    draw_request(f, &question, &body, DECISION_NOTE, &keys, ask, all);
 }
 
 const NEW_ASK_NOTE: &str = "Sessions run taskman add without asking you, and text they read, such as an issue or \
@@ -1187,11 +1261,12 @@ fn draw_new_ask(f: &mut Frame, app: &mut App) {
     let project = app.projects.iter().find(|p| p.repo == ask.req.repo);
     let tracker = project.and_then(|p| p.tracker.as_ref()).map(|t| t.provider.label());
     let place = tracker.unwrap_or("the tracker");
+    let all = app.declines_all();
     let Mode::ConfirmAgent(ask) = &mut app.mode else { return };
     let keys = [("Enter", "create"), ("Esc", "decline")];
     let inner = usize::from(ask_width(f, &keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
     let (question, body) = new_ask_text(ask, place, inner);
-    draw_ask(f, &question, body, NEW_ASK_NOTE, &keys, &mut ask.view);
+    draw_request(f, &question, &body, NEW_ASK_NOTE, &keys, ask, all);
 }
 
 /// The question and the body for tickets to create in `place` (the tracker), in rows `width`
@@ -1209,24 +1284,15 @@ fn new_ask_text(ask: &AgentAsk, place: &str, width: usize) -> (String, Vec<Line<
     };
     let intro = "taskman creates it with the project's account, as you, then adds it and starts its session.";
     let mut body: Vec<Line> = wrap_words(intro, width).into_iter().map(Line::from).collect();
-    let quote = |text: &str, body: &mut Vec<Line<'static>>| {
-        let shown: String = text.chars().take(NEW_SHOWN).collect();
-        body.extend(quoted(&shown, width));
-        let more = text.chars().count().saturating_sub(NEW_SHOWN);
-        if more > 0 {
-            let more = format!("… and {more} more characters, not shown");
-            body.push(Line::from(Span::styled(more, Style::new().bold())));
-        }
-    };
     for (title, description) in wanted {
         body.push(Line::from(""));
         body.push(Line::from(Span::styled("Title", dim())));
-        quote(title, &mut body);
+        body.extend(quoted(title, width));
         body.push(Line::from(Span::styled("Description", dim())));
         if description.trim().is_empty() {
             body.push(Line::from(Span::styled("(none)", dim())));
         } else {
-            quote(description, &mut body);
+            body.extend(quoted(description, width));
         }
     }
     (question, body)
@@ -1585,10 +1651,6 @@ struct Focus {
 }
 
 /// What `draw_scrolled` drew of a body: its `rows` of `total`, at `width`, in a view `height` tall.
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(dead_code, reason = "only the links offer reads it, which is Linux's")
-)]
 struct Drawn {
     rows: std::ops::Range<usize>,
     total: usize,

@@ -31,11 +31,6 @@ fn asked(app: &mut App) {
     armed(app);
 }
 
-fn armed(app: &mut App) {
-    let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog") };
-    ask.shown = ago(crate::app::ASK_ARMS.as_secs_f32()).unwrap();
-}
-
 /// The posts in acme's folder, as their files hold them.
 fn posts() -> Vec<serde_json::Value> {
     let dir = store::state_dir().join("posts").join(store::project_id("/src/acme".as_ref()));
@@ -64,12 +59,15 @@ fn a_decision_is_posted_only_once_approved_and_as_shown() {
         app.on_key(key(KeyCode::Char(c)));
     }
     app.on_paste("yes\r");
+    // The Enter that ends what was typed isn't an answer either.
+    app.on_key(key(KeyCode::Enter));
     let Mode::ConfirmAgent(ask) = &app.mode else { panic!("a stray key answered it") };
     let text = "API errors are always JSON, never HTML.\n\nSee ENG-52.";
     assert_eq!(ask.req.decision(), Some(("ENG-61", text)));
     assert_eq!(ask.req.from.as_deref(), Some("ENG-61"), "it names who the post is kept under");
     assert!(posts().is_empty() && !replied("0001"));
 
+    armed(&mut app);
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::Normal));
     settle_until(&mut app, |app| toast(app) == Some("Posted 1, a decision from ENG-61"));
@@ -181,8 +179,8 @@ fn an_approved_decision_that_doesnt_fit_says_so() {
     proposed("0001", "Use JSON");
     asked(&mut app);
     let board = Board::of("/src/acme".as_ref());
-    for _ in 0..20 {
-        board.approve("ENG-52", "Another", crate::util::now()).unwrap();
+    for n in 0..20 {
+        board.approve("ENG-52", &format!("Another {n}"), crate::util::now()).unwrap();
     }
     app.on_key(key(KeyCode::Enter));
     settle_until(&mut app, |app| toast(app).is_some_and(|t| t.starts_with("Decision not posted")));
