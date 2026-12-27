@@ -982,6 +982,14 @@ fn a_sessions_links_are_kept_only_once_seen() {
         draw(&mut app, 80, 24);
     }
     assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept by Enter");
+    // Nor does a y straight after one, which did nothing: the wait starts again.
+    app.on_key(key(KeyCode::Char('y')));
+    assert!(matches!(app.mode, Mode::OfferConfig(_)) && links(&app) == 1, "kept without a pause");
+    // That y was text, so an Enter ends it first, as the hint says.
+    app.guard().unwrap().quiet();
+    assert!(draw(&mut app, 80, 24).contains("first, as you were typing"));
+    app.on_key(key(KeyCode::Enter));
+    app.guard().unwrap().quiet();
     app.on_key(key(KeyCode::Char('y')));
     assert!(matches!(app.mode, Mode::Normal), "never answered");
     for n in 0..20 {
