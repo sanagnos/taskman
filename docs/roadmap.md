@@ -73,6 +73,7 @@ Small things found in review, not done:
 - A board goes by its project's folder, so it stays behind when the repository moves.
 - A decision asked for while taskman is paused (stopped with a signal) is dropped when it goes on, though its command may have said it can still be approved.
 - The other approval dialogs can't be approved with a letter that isn't drawn, but don't name it, nor point out marks that can't be made out; only a decision with one is refused, with its line.
+- A line's indent, or a run of spaces in it, isn't shown in a dialog as the ticket or role will have it.
 - In a terminal 12 rows tall or less, no request can be approved until it's made larger.
 
 ## `taskman add`: what's next

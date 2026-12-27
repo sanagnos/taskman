@@ -533,9 +533,12 @@ impl App {
         if !sent {
             self.warn(NOT_SENT);
         }
-        // The Enter that sends a line, not one that answers a menu.
-        if self.line.is_some() && key.code == KeyCode::Enter && key.modifiers.is_empty() {
-            self.wrote_to(i);
+        match key.code {
+            KeyCode::Enter if key.modifiers.is_empty() => self.entered(i),
+            KeyCode::Char(_) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.typed_into(i);
+            }
+            _ => {}
         }
         self.line = Line::after(self.line, key);
         true
@@ -553,6 +556,7 @@ impl App {
         if !s.paste(text) {
             self.warn(NOT_SENT);
         }
+        self.typed_into(i);
     }
 
     /// What a key does to the selection (see `selection::key_action`); true when it used the key

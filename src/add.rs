@@ -266,6 +266,30 @@ impl Request {
         self.project().is_some_and(|w| self.from.is_some() || w.agent.is_some())
     }
 
+    /// The request with the texts its dialog shows as it shows them, which is what an approval
+    /// then uses: what the dialog leaves out reaches neither a tracker nor a role. A decision's
+    /// text (`posts::decision_text`), a project's name (`check_project_name`) and an agent's (a
+    /// slug) are checked where they're taken, and a folder's path shows every character.
+    pub fn into_shown(mut self) -> Request {
+        for item in &mut self.items {
+            match item {
+                Item::New { title, description } => {
+                    *title = untrusted::line(title);
+                    *description = untrusted::shown(description);
+                }
+                Item::Agent { role, .. } | Item::Project { role, .. } => {
+                    *role = role.take().map(|r| untrusted::shown(&r)).filter(|r| !r.is_empty());
+                }
+                Item::Ticket { .. }
+                | Item::Title { .. }
+                | Item::Wake { .. }
+                | Item::Send { .. }
+                | Item::Decision { .. } => {}
+            }
+        }
+        self
+    }
+
     /// The command that left it, for a message that isn't an answer to its items.
     pub fn command(&self) -> &'static str {
         if self.project().is_some() {
@@ -319,6 +343,9 @@ pub(crate) fn check_shown(req: &Request) -> Result<(), String> {
         crate::app::check_role(role)?;
     }
     for (title, description) in req.new_tickets() {
+        if title.trim().is_empty() {
+            return Err("give the new ticket a title with letters in it".into());
+        }
         shown_whole("title", title, "; shorten it")?;
         shown_whole("description", description, "; shorten it")?;
     }

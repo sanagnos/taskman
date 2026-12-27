@@ -498,6 +498,8 @@ pub struct App {
     /// The sessions whose requests are refused for now, and since when: the user declined all of
     /// them (`decline_all`).
     refusing: Vec<(ask::Asker, Instant)>,
+    /// The sessions with text typed into them since their last Enter.
+    typed_in: std::collections::HashSet<Id>,
     /// Whose request the user declined last.
     declined: Option<ask::Asker>,
     /// The line being typed into a session, until an Enter ends it.
@@ -737,6 +739,7 @@ impl App {
             close_checking: None,
             asking: Default::default(),
             refusing: Vec::new(),
+            typed_in: std::collections::HashSet::new(),
             declined: None,
             line: None,
             looks: Default::default(),

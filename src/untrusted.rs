@@ -294,6 +294,31 @@ pub fn clean(s: &str) -> String {
     visible(s.chars().filter(|&c| c == '\n' || c == '\t' || !c.is_control()))
 }
 
+/// `s` as a dialog that asks about it shows it, to be used as it was approved: cleaned, the line
+/// separators as line breaks, a space of any kind a plain one, none at a line's end and no more
+/// than one blank line in a row, as those could spell something nobody sees. A line's indent
+/// stays, which Markdown needs, though the dialog's wrapping leaves it out.
+pub fn shown(s: &str) -> String {
+    let s = clean(s).replace(['\u{2028}', '\u{2029}'], "\n");
+    let mut out = String::new();
+    let mut blank = false;
+    for line in s.lines() {
+        let line: String =
+            line.chars().map(|c| if c.is_whitespace() && c != '\t' { ' ' } else { c }).collect();
+        if line.trim().is_empty() {
+            blank = true;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank { "\n\n" } else { "\n" });
+        }
+        blank = false;
+        out.push_str(line.trim_end());
+    }
+    // A space in place of another kind can leave a joiner with nothing to join.
+    if clean(&out) == out { out } else { shown(&out) }
+}
+
 /// Whether `c` is one a reader can't see or one that breaks or acts on a line: a control
 /// character, one that hides text (`hidden`), a selector, joiner, direction mark or jamo filler,
 /// or the line and paragraph separators. Stricter than `kept`, which leaves a selector, joiner,

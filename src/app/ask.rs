@@ -214,24 +214,25 @@ pub(super) struct Line {
     /// When text was last typed.
     at: Instant,
     letters: usize,
+    /// The last key was Esc.
+    esc: bool,
 }
 
 impl Line {
     /// The line after `key` went to a session: none once it's sent or emptied. An Enter with a
-    /// modifier starts another line of the same text.
+    /// modifier starts another line of the same text, and deleting a word may leave others.
     pub(super) fn after(line: Option<Line>, key: &KeyEvent) -> Option<Line> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Enter if key.modifiers.is_empty() => None,
-            KeyCode::Esc => None,
-            // A word gone may leave some, but whoever deletes isn't about to send it.
-            KeyCode::Char('c' | 'u' | 'w') if ctrl => None,
-            KeyCode::Backspace if !key.modifiers.is_empty() => None,
-            KeyCode::Backspace => {
-                line.map(|l| Line { letters: l.letters - 1, ..l }).filter(|l| l.letters > 0)
-            }
+            // Twice clears a prompt; once leaves it, as in the CLIs' vim mode.
+            KeyCode::Esc => line.filter(|l| !l.esc).map(|l| Line { esc: true, ..l }),
+            KeyCode::Char('c' | 'u') if ctrl => None,
+            KeyCode::Backspace if key.modifiers.is_empty() => line
+                .map(|l| Line { letters: l.letters - 1, esc: false, ..l })
+                .filter(|l| l.letters > 0),
             KeyCode::Char(_) if !ctrl => Some(Line::of(line, 1)),
-            _ => line,
+            _ => line.map(|l| Line { esc: false, ..l }),
         }
     }
 
@@ -241,13 +242,13 @@ impl Line {
     }
 
     fn of(line: Option<Line>, more: usize) -> Line {
-        Line { at: Instant::now(), letters: line.map_or(0, |l| l.letters) + more }
+        Line { at: Instant::now(), letters: line.map_or(0, |l| l.letters) + more, esc: false }
     }
 
     /// For tests: a line of a few words last typed at `at`.
     #[cfg(test)]
     pub(super) fn typed_at(at: Instant) -> Line {
-        Line { at, letters: 20 }
+        Line { at, letters: 20, esc: false }
     }
 }
 
@@ -334,19 +335,51 @@ impl App {
         }
     }
 
-    /// The user wrote to session `i`: what it asks for is put to them again.
-    pub(super) fn wrote_to(&mut self, i: usize) {
-        if !self.refusing.is_empty() {
-            let t = &self.tickets[i].t;
+    /// The project called `old` is `new` from now: requests for projects name their
+    /// session's after it.
+    pub(super) fn rename_asking_project(&mut self, old: &str, new: &str) {
+        let [old, new] = [old, new].map(|name| format!(" ({})", untrusted::line(name)));
+        let open = match &mut self.mode {
+            Mode::ConfirmAgent(ask) => Some(&mut ask.req),
+            _ => None,
+        };
+        let asking = self.asking.iter_mut().map(|a| &mut a.req).chain(open);
+        for req in asking.chain(self.looks.requests()).filter(|r| r.project().is_some()) {
+            if let Some(session) = req.from.as_deref().and_then(|f| f.strip_suffix(&old)) {
+                req.from = Some(format!("{session}{new}"));
+            }
+        }
+    }
+
+    /// Text was typed or pasted into session `i`.
+    pub(super) fn typed_into(&mut self, i: usize) {
+        let t = &self.tickets[i].t;
+        self.typed_in.insert((t.repo.clone(), t.key.clone()));
+    }
+
+    /// An Enter went to session `i`. One that sends what was typed there, and not one that answers
+    /// a menu, is the user writing to it: what it asks for is put to them again.
+    pub(super) fn entered(&mut self, i: usize) {
+        let t = &self.tickets[i].t;
+        if self.typed_in.remove(&(t.repo.clone(), t.key.clone())) {
             let to = Asker(add::from(&t.key, Some(t)), Some(t.repo.clone()));
             self.refusing.retain(|(who, _)| *who != to);
+        }
+    }
+
+    /// The input read next was held back in the terminal: what's in it was typed before now,
+    /// perhaps before the dialog opened.
+    pub fn input_was_held(&mut self) {
+        if let Some(guard) = self.guard() {
+            guard.missed();
         }
     }
 
     /// Puts a request in line for its dialog, or tells its command why not. The same one asked for
     /// again takes the place of the one that waits, so the user is asked once: the command that
     /// asked last is the one still waiting for the answer.
-    pub(super) fn ask_user(&mut self, asking: Asking) {
+    pub(super) fn ask_user(&mut self, mut asking: Asking) {
+        asking.req = asking.req.into_shown();
         if let Err(why) = self.takes_ask(&asking.req, asking.closed) {
             self.ask_refused(&asking.id, &asking.req, why);
             return;

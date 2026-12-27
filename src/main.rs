@@ -1048,6 +1048,9 @@ fn run(
             Input::Woken => {}
         }
         if std::mem::take(&mut input) {
+            if misses >= 2 && event::poll(Duration::ZERO)? {
+                app.input_was_held();
+            }
             misses = if read_input(app)? { 0 } else { misses.saturating_add(1) };
         }
         if let Some(path) = app.edit.take() {
