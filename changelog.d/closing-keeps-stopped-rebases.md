@@ -1,0 +1,1 @@
+- **Closing a ticket no longer deletes two kinds of work without a word:** edits stashed by a rebase or merge that stopped part-way (`--autostash`), and files in the folder of a submodule that was never checked out. `git status` shows neither. The worktree now stays, and taskman says why; any rebase or `git am` still in progress keeps it, with edits stashed or not.
