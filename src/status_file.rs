@@ -162,6 +162,24 @@ pub fn parse(text: &str) -> Option<Record> {
     }
 }
 
+/// The file beside the status file `path` where the TUI says what the sidebar shows instead of the
+/// record's "needs you" (`TicketView::note_shown`), a word as the record has it: no hook runs when
+/// a permission prompt is answered. For `taskman status`, which has no screen or keys to go by.
+pub fn shown(path: &Path) -> PathBuf {
+    path.with_extension("shown")
+}
+
+/// What the file `shown` says of the record at `path`: nothing when it's older, from a prompt
+/// before this one, as when taskman quit since or `taskman resume` runs the session.
+pub fn shown_instead(path: &Path) -> Option<HookState> {
+    let file = shown(path);
+    let at = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if at(&file)? < at(path)? {
+        return None;
+    }
+    Some(HookState::from_word(std::fs::read_to_string(file).ok()?.trim()))
+}
+
 /// The record at `path`, if there's one to read.
 pub fn read(path: &Path) -> Option<Record> {
     parse(&std::fs::read_to_string(path).ok()?)

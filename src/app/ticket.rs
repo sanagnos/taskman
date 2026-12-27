@@ -131,6 +131,9 @@ pub struct TicketView {
     /// A sandboxed session's Stop counter as the poll last read it from its outbox (`outbox`):
     /// any change is a turn's end.
     pub(super) outbox_stop: Option<u64>,
+    /// What the file beside its status file says it shows, and over which record, by the record's
+    /// time (`note_shown`).
+    shown: Option<(&'static str, Option<std::time::SystemTime>)>,
     /// Why its session didn't start the last time it was tried: the owner lock couldn't be taken
     /// (`start_session`), as "<file>: <error>". Enter tries again.
     pub lock_error: Option<String>,
@@ -254,6 +257,7 @@ impl TicketView {
             opening: Default::default(),
             deaf: None,
             outbox_stop: None,
+            shown: None,
             lock_error: None,
             gone: None,
             away: None,
@@ -341,6 +345,28 @@ impl TicketView {
         self.stop_session();
         self.last_screen = screen;
         self.asleep = true;
+    }
+
+    /// Notes what it shows for `taskman status` (`status_file::shown`) while its hooks' record at
+    /// `path` still says it waits on a permission prompt: a key answered it, or Codex's reviewer
+    /// has it. Removed once the two agree, and written again for each record, as one older than
+    /// the record says nothing of it.
+    pub(super) fn note_shown(&mut self, path: &std::path::Path) {
+        let shown = match self.status.state {
+            AgentState::Working if self.status.permission => Some("working"),
+            AgentState::Done if self.status.permission => Some("done"),
+            _ => None,
+        };
+        let shown = shown.map(|word| (word, self.status.mtime));
+        if shown == self.shown {
+            return;
+        }
+        let file = crate::status_file::shown(path);
+        let _ = match shown {
+            Some((word, _)) => crate::status_file::write_whole(&file, word),
+            None => std::fs::remove_file(file),
+        };
+        self.shown = shown;
     }
 
     /// No longer asleep: it started again, was handed off or stopped some other way. The screen

@@ -495,10 +495,11 @@ pub(super) fn remove_log_at(status: &Path) {
 }
 
 /// Removes a status file and what's beside it for one start of the session: the refresh signal
-/// files, the asleep marker, and the wake file with its answer (`ring`).
+/// files, the asleep marker, what it showed (`status_file::shown`), and the wake file with its answer (`ring`).
 pub(super) fn remove_status_at(path: &Path) {
     let beside = ["jira", "gh", "asleep", "wake", "woken"].map(|ext| path.with_extension(ext));
-    for p in std::iter::once(path.to_path_buf()).chain(beside) {
+    let shown = status_file::shown(path);
+    for p in [path.to_path_buf(), shown].into_iter().chain(beside) {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -709,6 +710,7 @@ impl App {
                 tv.status.seen = in_view;
                 self.dirty.store(true, Ordering::Relaxed);
             }
+            tv.note_shown(&path);
             // Ended in the pane: `taskman resume` may take it now.
             if let Some(s) = tv.session.as_mut().filter(|s| s.exited()) {
                 // Each poll until the exit's code is known.

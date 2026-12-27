@@ -96,6 +96,38 @@ fn a_turns_end_brings_no_answered_prompt_back() {
     }
 }
 
+/// `taskman status` reads the hooks' record, which no hook changes as a prompt is answered: what
+/// the sidebar shows instead goes beside it while the two differ.
+#[test]
+fn an_answered_prompt_is_noted_for_taskman_status() {
+    let mut app = acme_app();
+    lay_out(&mut app, 160, 40);
+    attach(&mut app, "ENG-53", SCREEN);
+    let i = index(&app, "ENG-53");
+    app.tickets[i].status.state = AgentState::Working;
+    let shown = crate::status_file::shown(&store::status_file("/src/acme".as_ref(), "ENG-53"));
+    let said = || std::fs::read_to_string(&shown).ok();
+    asks_approval(&mut app, "ENG-53");
+    assert_eq!(said(), None);
+    app.tickets[i].status.key(Cli::Claude, &key(KeyCode::Enter), || 0);
+    app.poll_status();
+    assert_eq!(said().as_deref(), Some("working"));
+    // A turn's end writes the prompt's record again: noted for that one too.
+    let path = store::status_file("/src/acme".as_ref(), "ENG-53");
+    asks_approval_at(&mut app, "ENG-53", 1, true);
+    assert_eq!(crate::status_file::shown_instead(&path), Some(crate::status_file::HookState::Done));
+    asks_approval_at(&mut app, "ENG-53", 1, true);
+    assert_eq!(crate::status_file::shown_instead(&path), Some(crate::status_file::HookState::Done));
+    // The prompt still waits after all.
+    app.tickets[i].status.state = AgentState::Needs;
+    app.poll_status();
+    assert_eq!(said(), None);
+    // It ended, or a new start's status files are cleared.
+    std::fs::write(&shown, "working").unwrap();
+    remove_status_at(&store::status_file("/src/acme".as_ref(), "ENG-53"));
+    assert_eq!(said(), None);
+}
+
 // ---- an approval Codex's reviewer may answer (`Status::review`) ---------------------------------
 
 /// Writes the record Codex's PermissionRequest hook writes for `key`, and polls it.
