@@ -1,7 +1,8 @@
-//! Desktop notifications for a session that starts waiting on you while you're away from taskman:
-//! when the terminal says it lost the focus (focus reports, CSI ?1004), or, in a terminal that
-//! never says, when the session isn't the one on screen, as for the bell. One per wait: they're
-//! sent as a session turns "needs you", and a reminder of the same prompt isn't a turn.
+//! Desktop notifications for a session that starts waiting on you, or asks you to approve something
+//! (`App::ask_user`), while you're away from taskman: when the terminal says it lost the focus
+//! (focus reports, CSI ?1004), or, in a terminal that never says, when the session isn't the one on
+//! screen, as for the bell. One per wait: they're sent as a session turns "needs you", and a
+//! reminder of the same prompt isn't a turn.
 //!
 //! They go out through the terminal's own notifications (OSC 9) in a terminal known to show them
 //! and over SSH, where a command would notify the far machine's desktop; otherwise through the
@@ -67,10 +68,10 @@ pub fn wanted(setting: Setting, focused: Option<bool>, selected: bool) -> bool {
         }
 }
 
-/// What a notification says: `label` (a key, or an agent's name) and why it waits.
-pub fn text(label: &str, permission: bool) -> String {
+/// What a notification says: `label` (a key, or an agent's name) and `why` it waits, in taskman's
+/// words.
+pub fn text(label: &str, why: &str) -> String {
     let label = crate::util::truncate(&untrusted::line(label), 60);
-    let why = if permission { "a permission prompt" } else { "a question" };
     format!("{label} needs you: {why}")
 }
 
@@ -240,10 +241,10 @@ mod tests {
 
     #[test]
     fn says_the_key_and_why() {
-        assert_eq!(text("ENG-52", true), "ENG-52 needs you: a permission prompt");
-        assert_eq!(text("lead", false), "lead needs you: a question");
+        assert_eq!(text("ENG-52", "a permission prompt"), "ENG-52 needs you: a permission prompt");
+        assert_eq!(text("lead", "a question"), "lead needs you: a question");
         assert_eq!(
-            text("ENG\x1b]52;c;x\x07-1\nnext", false),
+            text("ENG\x1b]52;c;x\x07-1\nnext", "a question"),
             "ENG ]52;c;x -1 next needs you: a question"
         );
         assert_eq!(
@@ -319,7 +320,7 @@ mod tests {
 
         #[test]
         fn the_escape_carries_no_controls_of_the_label(label in "\\PC*|[\\x00-\\x1f\\x7f-\\x9f]*") {
-            let osc = escape(&text(&label, false), false);
+            let osc = escape(&text(&label, "a question"), false);
             let inner = osc.strip_prefix("\x1b]9;").unwrap().strip_suffix('\x07').unwrap();
             prop_assert!(!inner.chars().any(char::is_control), "{inner:?}");
         }

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::app::ask::{Line, MAX_WAITING, Waits};
-use crate::app::test_support::cells;
+use crate::app::test_support::{cells, notifications};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
@@ -793,4 +793,69 @@ fn an_agents_role_is_the_one_shown() {
     let role = app.tickets[index(&app, "acme-tester")].t.role.clone().unwrap();
     assert_eq!(letters(&role), drawn);
     assert_eq!(role, "Steps.\n\nThat is all.\n\n- end\u{e000}");
+}
+
+// ---- telling the user that a request waits (`App::ask_user`) ------------------------------------
+
+/// Each kind of request rings the bell and, with the user away, notifies: its command gives up in
+/// a minute. Once each, though asked for again, and those queued behind an open dialog too.
+#[test]
+fn a_request_rings_and_notifies_while_you_are_away() {
+    let mut app = board_app();
+    let shown = notifications(&mut app);
+    app.focused = Some(false);
+    let [decision, agent, new] = each_kind("Use JSON");
+    let said = [
+        "ENG-61 needs you: a decision to approve",
+        "lead needs you: an agent to approve",
+        "ENG-61 needs you: a new ticket to approve",
+    ];
+    for (n, (from, item)) in
+        [("ENG-61", &decision), ("✦ lead", &agent), ("ENG-61", &new)].into_iter().enumerate()
+    {
+        app.bell = false;
+        asks(&format!("000{n}"), from, item);
+        app.take_inbox();
+        app.ask_next();
+        settle(&mut app);
+        assert!(app.bell, "{item}");
+        assert_eq!(*shown.lock().unwrap(), said[..=n]);
+    }
+    app.bell = false;
+    asks("0009", "ENG-61", &new);
+    app.take_inbox();
+    assert!(!app.bell && shown.lock().unwrap().len() == 3, "asked for again");
+}
+
+/// At taskman the dialog shows it, with the bell; with notifications off, only the bell.
+#[test]
+fn a_request_only_rings_while_you_are_here_or_want_no_notification() {
+    for (focused, setting) in
+        [(Some(true), crate::notify::Setting::Auto), (Some(false), crate::notify::Setting::Off)]
+    {
+        let mut app = board_app();
+        let shown = notifications(&mut app);
+        (app.focused, app.config.notify) = (focused, setting);
+        asks("0001", "ENG-61", &decision("ENG-61", "Use JSON"));
+        app.take_inbox();
+        assert!(app.bell && shown.lock().unwrap().is_empty());
+    }
+}
+
+/// One left while taskman was closed has no command waiting: its dialog opens at the start, and
+/// ten of them don't notify ten times.
+#[test]
+fn a_request_from_before_the_start_does_not_notify() {
+    let mut app = board_app();
+    let shown = notifications(&mut app);
+    app.focused = Some(false);
+    let item = serde_json::json!({ "kind": "agent", "name": "tester" });
+    let req = serde_json::json!({ "repo": "/src/acme", "from": "ENG-61", "reply_by": 0, "items": [item] });
+    app.ask_user(crate::app::Asking {
+        id: "0001".into(),
+        req: serde_json::from_value(req).unwrap(),
+        closed: true,
+        folder: None,
+    });
+    assert!(!app.bell && shown.lock().unwrap().is_empty());
 }

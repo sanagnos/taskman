@@ -810,13 +810,19 @@ impl App {
     /// notification if the user is away from taskman (`notify::wanted`). Once per wait, as a
     /// reminder of the same prompt isn't a change of state.
     pub(super) fn started_waiting(&mut self, i: usize) {
-        let selected = self.in_view() == Some(i);
+        let tv = &self.tickets[i];
+        let why = if tv.status.permission { "a permission prompt" } else { "a question" };
+        let text = crate::notify::text(tv.t.display(), why);
+        self.call_user(text, self.in_view() == Some(i));
+    }
+
+    /// Something started waiting on the user, `selected` saying whether it's the session on
+    /// screen: the bell unless it is, and the notification `text` if they're away.
+    pub(super) fn call_user(&mut self, text: String, selected: bool) {
         self.bell |= !selected;
         if !crate::notify::wanted(self.config.notify, self.focused, selected) {
             return;
         }
-        let tv = &self.tickets[i];
-        let text = crate::notify::text(tv.t.display(), tv.status.permission);
         let (tx, notifier, setting) = (self.tx.clone(), self.notifier.clone(), self.config.notify);
         std::thread::spawn(crate::store::job(move || {
             if notifier(setting, &text) {
