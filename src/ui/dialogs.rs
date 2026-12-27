@@ -87,7 +87,8 @@ pub(super) fn draw_dialog(f: &mut Frame, app: &mut App) {
             // check.
             if clone == Some(crate::clone::Stage::Ready) {
                 let detail = "Stops its session and fetches its work to its branch. Its sandboxed \
-                              clone is kept, closed off.";
+                              clone is kept, closed off: uncommitted files, stashes and other \
+                              branches are only there.";
                 return draw_confirm(f, &question, detail);
             }
             if clone.is_some() {

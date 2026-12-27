@@ -606,9 +606,9 @@ The project's Sandbox row in Settings lists its kept clones by path, and the one
 To look at a kept clone without running git there:
 
 - **Open it:** `chmod u+rwx /src/acme-ENG-52`. The files inside keep their own permissions.
-- **Look from outside it,** with `ls`, `cp` or `diff -r`: copy out what you need, such as uncommitted changes and files the repository ignores (`.env`). Committed work is already in your repository.
+- **Look from outside it,** with `ls`, `cp` or `diff -r`: copy out what you need, such as uncommitted changes, stashes, commits on other branches and files the repository ignores (`.env`). What was committed on the ticket's branch is already in your repository.
 - **Don't run git in it,** nor anything that does on its own: a shell prompt that shows git, or an editor, runs git there, with the session's settings, just by entering or opening the folder.
-- **Delete it** when you're done: `chmod -R u+rwx /src/acme-ENG-52`, then `rm -rf /src/acme-ENG-52`.
+- **Delete it** when you're done, as what you didn't copy out goes with it: `chmod -R u+rwx /src/acme-ENG-52`, then `rm -rf /src/acme-ENG-52`.
 
 A kept clone you delete is forgotten at taskman's next start, or within a minute (`ENG-52's kept clone at /src/acme-ENG-52 is gone, so it's forgotten; ENG-52 can be added again`). Until then the ticket can't be added again, as the clone still holds its folder and branch. One that's missing while its project's repository is missing too, or whose folder's drive has changed, is kept instead, as a drive that isn't mounted looks the same.
 

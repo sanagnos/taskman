@@ -1149,6 +1149,8 @@ impl App {
         if self.tickets.iter().any(waits) {
             said.push_str(&format!("; {key} {}", super::switch::WAITS));
         }
+        // Whatever the clone holds, which isn't looked at: how to delete it comes next.
+        said.push_str(". Uncommitted files, stashes and other branches are only in the clone");
         self.imports(id).kept_said = Some(said);
         self.recover_step(r, Step::Seal(At::Path));
     }
