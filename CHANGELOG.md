@@ -2,6 +2,13 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.73 - 2026-12-28
+
+- Adding an agent under a closed one's name starts a new session, in Claude or Codex, instead of bringing the old conversation back or being refused. When that name has an old chat, the Add form shows a Chat row: "Start new", or ←/→ to resume the chat, with its CLI and role. `taskman add --agent` starts new too.
+- An old chat is never forgotten: closing a second agent of the same name, or renaming one to a closed agent's name, used to drop the chat kept under it. An agent can now be forked into a closed agent's name as well.
+- Ask a project's agent to "clear the merged tickets" and it knows the command: its startup instructions now name `taskman close --merged`, which stops the merged tickets' sessions and removes their worktrees and branches where nothing would be lost. They also say that closing in taskman changes nothing in the tracker, so the agent asks when "close the ticket" could mean either. Whether it may run the command is still up to the session's permission settings.
+- The guide defines ticket, agent and session once, near the start, and taskman uses the three words the same way in the guide, the README, on screen and in agents' instructions.
+
 ## 0.1.72 - 2026-12-27
 
 - When the connection to your box drops, `taskman remote attach` puts your terminal back before it says so. It used to leave the box's screen up with the cursor hidden, and moving the mouse typed codes into your shell until you ran `reset`.
