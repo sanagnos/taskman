@@ -901,3 +901,58 @@ fn a_sandboxed_agent_from_before_says_how_to_switch() {
     );
     assert!(tv.session.is_none() && tv.preflight.is_none());
 }
+
+/// A closed agent's name keeps its conversation. The form's CLI starts on Claude, so adding a
+/// Codex agent back by its name alone is refused, saying so, rather than dropping taskman's only
+/// record of the conversation; in its own CLI it resumes.
+#[test]
+fn a_closed_agent_isnt_added_back_in_the_other_cli() {
+    let mut app = acme_app();
+    app.projects[0].closed_agents.push(store::ClosedAgent {
+        name: "planner".into(),
+        session_id: "sid-planner".into(),
+        cli: store::Cli::Codex,
+        role: Some("Plan the work".into()),
+        prompt_snapshot_off: false,
+        extra: Default::default(),
+    });
+    let add = |app: &mut App, cli| app.add_agent(0, "planner", cli, None, false).err();
+    store::Cli::Codex.leave_transcript("sid-planner");
+    prefix(&mut app, KeyCode::Char('n'));
+    focus(&mut app, "Name");
+    type_text(&mut app, "planner");
+    app.on_key(key(KeyCode::Enter));
+    let Mode::Form(form) = &app.mode else { panic!("added in Claude") };
+    let said = "✦ planner was closed with a conversation in Codex: add it in Codex to resume it, or \
+                pick another name";
+    assert_eq!(form.error.as_deref(), Some(said));
+    assert_eq!(app.projects[0].closed_agents.len(), 1);
+    assert!(!app.tickets.iter().any(|tv| tv.t.key == "acme-planner"));
+    // The same for `taskman add --agent planner`.
+    assert_eq!(add(&mut app, store::Cli::Claude).as_deref(), Some(said));
+
+    focus(&mut app, "CLI");
+    app.on_key(key(KeyCode::Right));
+    assert_eq!(field(&app, "CLI"), "Codex");
+    app.on_key(key(KeyCode::Enter));
+    let t = &app.tickets[index(&app, "acme-planner")].t;
+    assert_eq!((t.cli, t.session_id.as_deref()), (store::Cli::Codex, Some("sid-planner")));
+    assert_eq!(t.role.as_deref(), Some("Plan the work"));
+    assert!(app.projects[0].closed_agents.is_empty());
+}
+
+/// With its transcript gone there's nothing to resume, so the name is free for either CLI.
+#[test]
+fn a_closed_agent_whose_conversation_is_gone_is_added_in_any_cli() {
+    let mut app = acme_app();
+    app.projects[0].closed_agents.push(store::ClosedAgent {
+        name: "planner".into(),
+        session_id: "sid-gone".into(),
+        cli: store::Cli::Codex,
+        role: None,
+        prompt_snapshot_off: false,
+        extra: Default::default(),
+    });
+    assert!(app.add_agent(0, "planner", store::Cli::Claude, None, false).is_ok());
+    assert_eq!(app.tickets[index(&app, "acme-planner")].t.session_id, None);
+}
