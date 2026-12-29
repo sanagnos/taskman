@@ -7,19 +7,12 @@
 //! session and marks nothing seen. A session is in front of the user only at the session level
 //! (`App::shown`), so one that finishes while the user looks at the tiles stays news.
 
-use super::answer::PICK_ARMS;
-use super::hold::KeyHold;
-use super::{ASK_ARMS, App, Hit, Id, TicketView};
+use super::{App, Hit, TicketView};
 use crate::keys;
 use crate::store::Layout;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Position, Rect};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
-
-/// How long at most keys wait for the session the welcome screen's Enter started to show something,
-/// so one that shows nothing can still be typed into.
-const STARTS_WITHIN: Duration = Duration::from_secs(10);
 
 /// How far in the Tiles layout is zoomed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -57,14 +50,6 @@ pub struct Tiles {
     pinned: Option<(PathBuf, Option<(PathBuf, String)>)>,
     /// The tile or card the last click pointed at: a second click on it opens it.
     pointed: Option<Hit>,
-    /// The keys and pastes a session opened from the tiles holds back, and whether a frame has
-    /// shown it since: they go to it once it's been drawn and the keyboard quiet
-    /// (`App::tiles_holds_key`).
-    pub hold: KeyHold,
-    pub hold_drawn: bool,
-    /// The session the hold is for, when the welcome screen's Enter has just started it: keys wait
-    /// for it to show something too, but no longer than this (`App::awaits_output`).
-    pub(super) starting: Option<(Id, Instant)>,
     /// The tiles and cards drawn, where they're drawn, for clicks.
     pub hits: Vec<(Rect, Hit)>,
     /// The breadcrumb's levels drawn above a project or a session, for clicks.
@@ -194,92 +179,6 @@ impl App {
         Some(zoom)
     }
 
-    /// Whether the session the tiles hid and that's now shown, by opening it or by switching to
-    /// the sidebar layout, still holds keys back (`tiles_holds_key`), without counting this as a
-    /// key: for the wheel, which a CLI that asked for the mouse would take as input.
-    pub(super) fn tiles_held(&mut self) -> bool {
-        if self.session_hidden() || self.holds_another() {
-            return false;
-        }
-        if self.tiles.hold_drawn {
-            self.tiles.hold.settle();
-        }
-        self.tiles.hold.held()
-    }
-
-    /// Whether a key or paste for the session the tiles hid and that's now shown is dropped: until
-    /// a frame has shown it and the keyboard has been quiet for `PICK_ARMS`, as for one picked in
-    /// the needs-you view, what's typed was typed ahead, at the tiles (an Enter above all, which
-    /// would answer the prompt of the session that needs you). Each one dropped starts the wait
-    /// again (`KeyHold`), and the footer says why, once. In either layout: `prefix L` from the
-    /// tiles shows the session too, and keeps a hold under way.
-    pub(super) fn tiles_holds_key(&mut self) -> bool {
-        if !self.tiles_held() || !self.tiles.hold.hold_key() {
-            return false;
-        }
-        let held = match self.awaits_output() {
-            true => "Keys ignored: the session is still starting",
-            false => "Keys held a moment: the session just opened",
-        };
-        if self.toast.as_ref().is_none_or(|t| t.msg != held) {
-            self.warn(held);
-        }
-        true
-    }
-
-    /// Whether the hold is for the session the welcome screen's Enter started and another is on
-    /// screen, whose keys it leaves alone.
-    fn holds_another(&self) -> bool {
-        let shown = |(repo, key): &Id| self.viewed().is_some_and(|tv| tv.t.is(repo, key));
-        self.tiles.starting.as_ref().is_some_and(|(id, _)| !shown(id))
-    }
-
-    /// Whether the session on screen is the one the welcome screen's Enter started, still to show
-    /// anything: a key typed now would wait in its terminal, and could answer its first question
-    /// before that's on screen. Over once it ends or can't start, and after `STARTS_WITHIN`.
-    pub fn awaits_output(&self) -> bool {
-        !self.tiles.hold_drawn
-            && !self.holds_another()
-            && self.tiles.starting.as_ref().is_some_and(|(_, by)| Instant::now() < *by)
-            && self.viewed().is_some_and(|tv| match &tv.session {
-                Some(s) => !s.exited() && s.blank(),
-                None => tv.end.is_none() && tv.lock_error.is_none() && tv.gone.is_none(),
-            })
-    }
-
-    /// A frame shows the session: the wait for a quiet keyboard counts from the first that does,
-    /// or for the welcome screen's, from the first that shows something of it.
-    pub(crate) fn session_drawn(&mut self) {
-        if !self.tiles.hold_drawn && !self.holds_another() && !self.awaits_output() {
-            self.tiles.hold_drawn = true;
-            self.tiles.hold.restart();
-        }
-    }
-
-    /// The selected session comes into sight, from behind the tiles or the welcome screen: keys
-    /// wait for it to be drawn and the keyboard quiet for `quiet` (`tiles_holds_key`).
-    pub(super) fn arm_hold(&mut self, quiet: Duration) {
-        // Zoomed out of and back into, the welcome screen's is held as it was until it's drawn.
-        let selected = self.selected().map(|tv| (&tv.t.repo, &tv.t.key));
-        let starting = self.tiles.starting.as_ref();
-        if !self.tiles.hold_drawn && starting.is_some_and(|((r, k), _)| selected == Some((r, k))) {
-            return;
-        }
-        self.tiles.starting = None;
-        self.tiles.hold = KeyHold::from_now(quiet);
-        self.tiles.hold_drawn = false;
-    }
-
-    /// The welcome screen's Enter started the selected session: what's typed next waits for it to
-    /// show something and the keyboard quiet for `ASK_ARMS`. That's as long as a dialog that opens
-    /// by itself waits: a held key repeats only after most of a second on some desktops, and the
-    /// CLI may ask to trust the folder.
-    pub(super) fn hold_first(&mut self) {
-        self.arm_hold(ASK_ARMS);
-        let id = self.selected().map(|tv| (tv.t.repo.clone(), tv.t.key.clone()));
-        self.tiles.starting = id.map(|id| (id, Instant::now() + STARTS_WITHIN));
-    }
-
     /// The view changed level or project: what was drawn for clicks is another view's, and a
     /// click handled before the next frame must find none of it.
     fn view_changed(&mut self) {
@@ -402,12 +301,7 @@ impl App {
         if layout == self.config.layout {
             return;
         }
-        let was_hidden = self.session_hidden();
         self.config.layout = layout;
-        // The sidebar shows the session the tiles hid: keys typed on are held as when opening it.
-        if was_hidden && !self.session_hidden() {
-            self.arm_hold(PICK_ARMS);
-        }
         self.view_changed();
         // Neither layout draws the other's click targets: a click must not find them.
         self.sidebar_hits.clear();
@@ -437,9 +331,6 @@ impl App {
     pub(super) fn zoom_to_selected(&mut self) {
         if !self.tiled() || self.tickets.get(self.sel).is_none() {
             return;
-        }
-        if self.session_hidden() {
-            self.arm_hold(PICK_ARMS);
         }
         self.tiles.zoom = Zoom::Session;
         self.view_changed();

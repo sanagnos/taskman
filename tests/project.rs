@@ -6,7 +6,7 @@ mod common;
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn project_add(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = common::taskman(dir);
@@ -53,18 +53,11 @@ fn a_sessions_project_waits_for_the_user() {
     );
     let alive = dir.join("state/taskman/inbox/alive");
     tui.wait_until("taskman's inbox heartbeat", || alive.exists());
-    // The dialog ignores keys for its first 1.5 s, so a key sent sooner is lost.
-    let armed = |tui: &common::Tui, shown: Instant| {
-        tui.wait_until("the dialog to take keys", || shown.elapsed() > Duration::from_millis(1700));
-    };
-
     tui.step("declining a project");
     let declined = session_asks(&dir, &repo, &["web"]);
     tui.wait_text("acme-lead (acme) asks to add a project");
-    let shown = Instant::now();
     tui.wait_text("Folder, a git repository");
     assert_eq!(projects(&dir).len(), 1, "added before the user answered");
-    armed(&tui, shown);
     tui.send(b"\x1b");
     let out = declined.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
@@ -74,8 +67,6 @@ fn a_sessions_project_waits_for_the_user() {
     tui.step("approving one, named by a folder inside it, with its first agent");
     let approved = session_asks(&dir, &repo, &["web/sub", "--agent", "lead", "--role", "Plan"]);
     tui.wait_text("asks to add a project with agent");
-    let shown = Instant::now();
-    armed(&tui, shown);
     tui.send(b"\r");
     let out = approved.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", said(&out));

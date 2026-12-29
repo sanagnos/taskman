@@ -76,7 +76,7 @@ pub(super) fn free_folder(base: PathBuf, taken: &[PathBuf]) -> PathBuf {
 }
 
 /// What's said of a ticket that a normal restart leaves waiting (`Ticket::held`).
-pub(super) const WAITS: &str = "waits for Enter, so you can look at what was committed first";
+pub(super) const WAITS: &str = "waits for y, so you can look at what was committed first";
 
 /// `, stacked on ENG-60` for a folder still to make on another ticket's branch.
 fn stacked(pending: Option<&PendingWorktree>) -> String {
@@ -263,7 +263,7 @@ impl App {
                     let b = untrusted::line(&r.branch);
                     says.push(format!(
                         "Its clone's work is fetched to {b} one last time, and a worktree made on \
-                         {b} once you press Enter in its pane."
+                         {b} once you press y in its pane."
                     ));
                     says.push(format!(
                         "The clone is kept at {}, closed off, with anything not committed in it.",
@@ -313,7 +313,7 @@ impl App {
         // As `make_normal` holds it; one out of a Ready clone has its own words above.
         let unrecorded = t.clone_id.is_some() && record.is_none() && t.cwd != t.repo;
         if !sandboxed && ready.is_none() && (self.clone_worked(t) || unrecorded) {
-            says.push("It then waits for Enter, so you can look at its branch first.".into());
+            says.push("It then waits for y, so you can look at its branch first.".into());
         }
         if t.agent.is_none() && (sandboxed || !stays(t)) {
             says.push("Its conversation starts fresh, in the new folder.".into());
@@ -522,7 +522,7 @@ impl App {
         let said = match (&ready, &branch) {
             (Some(r), Some(b)) => format!(
                 "restarts normally, in a worktree on {} once its clone's work is fetched and you \
-                 press Enter; the clone is kept at {}, closed off",
+                 press y; the clone is kept at {}, closed off",
                 untrusted::line(b),
                 untrusted::path(&r.path)
             ),

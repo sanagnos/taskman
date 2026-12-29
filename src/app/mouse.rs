@@ -125,14 +125,7 @@ impl App {
                     self.scroll_selection(if up { -step } else { step });
                     return;
                 }
-                if a.claude.contains(pos) && self.tiles_held() {
-                    // While keys are held, as in the needs-you view: a CLI that asked for the
-                    // mouse gets no wheel, though one that didn't scrolls here.
-                    let session = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref());
-                    if let Some(s) = session.filter(|s| !s.wants_mouse()) {
-                        s.scroll(if up { 3 } else { -3 });
-                    }
-                } else if a.claude.contains(pos) {
+                if a.claude.contains(pos) {
                     self.scroll_claude_at(self.sel, pos, up);
                 } else if a.sidebar.contains(pos) {
                     // The selection stays put, even once it's scrolled out of view; the list
@@ -174,9 +167,6 @@ impl App {
                         self.header_project = Some(repo.clone());
                         self.press(Piece::Project(repo), grip, pos);
                     }
-                    // A selection holds the pane as it is: made on a session with nothing to show
-                    // yet, it would hide the first thing it does.
-                    None if a.claude.contains(pos) && self.awaits_output() => {}
                     None => {
                         if let Some((pane, rect)) = self.pane_at(pos) {
                             let snapshot =

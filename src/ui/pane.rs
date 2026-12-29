@@ -395,21 +395,6 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    // Started by the welcome screen's Enter: keys wait for it to show something, so the pane says
-    // it's on its way rather than sit empty.
-    if tv.session.is_some() && app.awaits_output() {
-        let text = vec![
-            Line::from(""),
-            Line::from(format!("{} Starting {}…", spinner(), tv.t.cli.label()).bold()),
-            Line::from(""),
-            Line::from(Span::styled("Keys pressed before it's on screen are ignored.", dim())),
-        ];
-        f.render_widget(
-            Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
-            margins(area),
-        );
-        return;
-    }
     if let Some(parser) = tv.screen() {
         draw_session(f, app, tv, parser, area);
         return;
@@ -474,7 +459,7 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
                 let next = match app.sandboxed(&tv.t) {
                     true => "its new clone is made,",
                     false if tv.t.held() => {
-                        "you've looked at its branch and pressed Enter, its worktree is made and"
+                        "you've looked at its branch and pressed y, its worktree is made and"
                     }
                     false => "its worktree is made,",
                 };
@@ -621,9 +606,9 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
 }
 
 /// The pane of ticket `tv`, which waits for the user to say yes to what a sandboxed session
-/// committed on the branches it starts from (`Ticket::held`): what would run, and what Enter does.
+/// committed on the branches it starts from (`Ticket::held`): what would run, and what `y` does.
 fn draw_held(f: &mut Frame, app: &App, tv: &TicketView, area: Rect) {
-    // On screen, not under a dialog: its Enter is the yes.
+    // On screen, not under a dialog: its `y` is the yes.
     if matches!(app.mode, Mode::Normal) {
         tv.review_shown.set(true);
     }
@@ -664,7 +649,7 @@ fn draw_held(f: &mut Frame, app: &App, tv: &TicketView, area: Rect) {
         Some(_) => "make its worktree and start it",
         None => "start it",
     };
-    text.push(Line::from(format!("Once you've looked, press Enter to {starts}.")));
+    text.push(Line::from(format!("Once you've looked, press y to {starts}.")));
     let mut or = close_hint(tv);
     if tv.t.agent.is_none() && tv.t.cli.is_default() {
         or = format!("{} S to run it sandboxed, or {or}", prefix());

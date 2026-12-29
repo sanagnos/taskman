@@ -4,8 +4,7 @@ use super::sidebar::{Mark, more_line, scroll_to_show, shown_rows};
 use super::{accent, asleep, badge, dim, selection_bg, spinner, yellow};
 use crate::app::add_form::resume_choice;
 use crate::app::{
-    AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, ask::Waits,
-    toasts,
+    AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, toasts,
 };
 use crate::events_log::{Entry, Message, Turn};
 use crate::keys::prefix;
@@ -290,14 +289,8 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
         (false, false) => &[("y", "make and keep"), ("Esc", "neither")],
         (true, _) => &[("Enter", "make them"), ("Esc", "not now")],
     };
-    // A key that waits says for what, as the approval dialogs' do.
-    let waits;
-    let keys = match (offer.guard.waits(), keys) {
-        (Some(Waits::Line), [_, esc]) => &[("Enter", "first, as you were typing"), *esc],
-        (Some(Waits::Quiet), [(key, does), esc]) => {
-            waits = format!("{does}, after a pause");
-            &[(*key, waits.as_str()), *esc]
-        }
+    let keys = match keys {
+        [_, esc] if offer.guard.typed() => &[("Enter", "first, as you were typing"), *esc],
         _ => keys,
     };
     let width = usize::from(ask_width(f, keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
@@ -1108,9 +1101,8 @@ fn quoted(text: &str, width: usize) -> Vec<Line<'static>> {
 }
 
 /// A dialog for what a session asks for (`draw_ask`), `keys` being Enter's and Esc's. Enter
-/// approves only once all of `body` has been on screen and nothing typed for a session is left to
-/// end (`AgentAsk::seen`, `Guard`), and its hint says what it waits for. `all`: how many requests
-/// ctrl+x declines, when it's offered.
+/// approves unless some of `body` can't be drawn (`Shown`) or it ends something typed for a session
+/// (`Guard`), and its hint says so. `all`: how many requests ctrl+x declines, when it's offered.
 fn draw_request(
     f: &mut Frame,
     question: &str,
@@ -1126,39 +1118,25 @@ fn draw_request(
         1 => "decline it and any more".to_string(),
         n => format!("decline all {n}"),
     });
-    let draw = |f: &mut Frame, waits: &str, view: &mut Scroll| {
-        let does = format!("{does}{waits}");
-        let all = all.as_deref().map(|all| ("ctrl+x", all));
-        let keys: Vec<_> = [(enter, does.as_str()), esc].into_iter().chain(all).collect();
-        draw_ask_at(f, w, question, body.to_vec(), note, &keys, view)
+    let width = w.saturating_sub(2 + DIALOG_PAD_W);
+    let waits = match ask
+        .shown
+        .hides(width, body.len(), || !body.iter().all(|line| drawn_whole(line, width)))
+    {
+        true => HIDDEN,
+        false if ask.guard.typed() => TYPED,
+        false => "",
     };
-    // Drawn again below, perhaps smaller.
-    let under = f.buffer_mut().clone();
-    // What counts as seen is what the frame with the longest hint shows: the others, with no more
-    // rows of hints, show at least as much.
-    let drawn = draw(f, UNSEEN, &mut ask.view);
-    ask.seen.drew(drawn.width, drawn.rows.clone(), drawn.total, drawn.height);
-    // A row of the body for each on screen, as it's wrapped already.
-    let rows = body.get(drawn.rows).filter(|_| drawn.total == body.len()).unwrap_or(body);
-    if !rows.iter().all(|l| drawn_whole(l, drawn.width)) {
-        ask.seen.hid();
-    }
-    if ask.seen.short() {
+    let does = format!("{does}{waits}");
+    let all = all.as_deref().map(|all| ("ctrl+x", all));
+    let keys: Vec<_> = [(enter, does.as_str()), esc].into_iter().chain(all).collect();
+    let drawn = draw_ask_at(f, w, question, body.to_vec(), note, &keys, &mut ask.view);
+    ask.shown.short = drawn.width == 0 || drawn.height < 3 && drawn.height < drawn.total;
+    if ask.shown.short {
         let area = f.area();
         f.render_widget(Clear, area);
         let says = format!("{TOO_SMALL} {} {}.", esc.0, esc.1);
         f.render_widget(Paragraph::new(says).wrap(Wrap { trim: true }), area);
-    } else if ask.seen.hidden() {
-        *f.buffer_mut() = under;
-        draw(f, HIDDEN, &mut ask.view);
-    } else if ask.seen.all() {
-        let waits = match ask.guard.waits() {
-            Some(Waits::Line) => TYPED,
-            Some(Waits::Quiet) => ", after a pause",
-            None => "",
-        };
-        *f.buffer_mut() = under;
-        draw(f, waits, &mut ask.view);
     }
 }
 
@@ -1174,9 +1152,8 @@ fn drawn_whole(line: &Line, width: u16) -> bool {
     cells.filter(seen).eq(text.filter(seen))
 }
 
-/// What Enter waits for, after what it does. The longest of them.
-const UNSEEN: &str = ", once all of it has been on screen";
-const TYPED: &str = ": press it, pause, press it again";
+/// Why Enter doesn't approve yet, or at all, after what it does.
+const TYPED: &str = ": press it twice";
 const HIDDEN: &str = ": can't, as some of it won't show";
 /// Instead of a dialog with no room for its text.
 const TOO_SMALL: &str = "A session asks for something. Make the terminal larger to read it.";
@@ -1716,6 +1693,10 @@ struct Focus {
 
 /// What `draw_scrolled` drew of a body: its `rows` of `total`, at `width`, in a view `height` tall.
 struct Drawn {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only the Linux offer reads it")
+    )]
     rows: std::ops::Range<usize>,
     total: usize,
     width: u16,

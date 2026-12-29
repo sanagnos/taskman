@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::{ASK_ARMS, welcome::Found};
+use crate::app::welcome::Found;
 use crate::store::{Cli, Layout};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use std::path::{Path, PathBuf};
@@ -133,45 +133,22 @@ fn the_first_repeat_of_a_held_enter_adds_nothing() {
     assert!(nothing_added(&app));
 }
 
-/// What's typed, pasted, wheeled or clicked on the heels of the Enter stays out of the session,
-/// whose first question may be whether to trust the folder.
+/// What's typed or pasted after the Enter goes to the session it started, and adds nothing more; a
+/// drag across the welcome screen ends with it.
 #[test]
-fn nothing_after_the_enter_reaches_the_session_at_once() {
+fn what_follows_the_enter_goes_to_the_session() {
     let mut app = waiting();
-    // A drag across the welcome screen, still held.
     let c = app.areas.claude;
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), c.x, c.y);
     mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), c.x + 5, c.y);
     enter(&mut app);
     assert!(app.selection.is_none());
-    // A CLI that asked for the mouse, so the wheel would be typed into it.
-    let to_session =
-        attach(&mut app, "home-main", "\x1b[?1000h\x1b[?1006h> Yes, I trust this folder");
-    let hits = |app: &mut App| {
-        enter(app);
-        app.on_paste("y\n");
-        for kind in [
-            MouseEventKind::ScrollUp,
-            MouseEventKind::ScrollDown,
-            MouseEventKind::Down(MouseButton::Left),
-            MouseEventKind::Up(MouseButton::Left),
-        ] {
-            mouse(app, kind, c.x + 5, c.y);
-        }
-    };
-    hits(&mut app);
-    draw(&mut app, 80, 24);
-    hits(&mut app);
-    assert_eq!(sent(&to_session), "");
-    assert_eq!((app.projects.len(), app.tickets.len()), (1, 1), "added twice");
-    assert!(matches!(app.mode, Mode::Normal));
-    assert_eq!(selected(&app), "home-main");
-    // Longer than a held key takes to repeat, which is most of a second on some desktops.
-    assert!(app.tiles.hold.ends_in().unwrap() > Duration::from_millis(1000));
-    assert_eq!(ASK_ARMS, Duration::from_millis(1500));
-    app.tiles.hold.end_at(Instant::now());
+    let to_session = attach(&mut app, "home-main", "");
     enter(&mut app);
-    assert_eq!(sent(&to_session), "\r");
+    app.on_paste("y");
+    assert_eq!(sent(&to_session), "\ry");
+    assert_eq!((app.projects.len(), app.tickets.len()), (1, 1), "added twice");
+    assert_eq!(selected(&app), "home-main");
 }
 
 #[test]
@@ -284,71 +261,6 @@ fn a_home_folder_in_a_repository() {
     assert_eq!(app.projects[0].repo, outer);
 }
 
-/// Keys wait for the session to show something, however long it takes to: one typed at an empty
-/// pane would sit in its terminal and answer the first question it asks.
-#[test]
-fn an_enter_before_the_session_shows_anything_is_dropped() {
-    let mut app = waiting();
-    enter(&mut app);
-    let to_session = attach(&mut app, "home-main", "");
-    let quiet = |app: &mut App| {
-        draw(app, 80, 24);
-        app.tiles.hold.end_at(Instant::now());
-    };
-    quiet(&mut app);
-    enter(&mut app);
-    assert_eq!(toast(&app), Some("Keys ignored: the session is still starting"));
-    // It has asked the terminal something and turned on the mouse, but shows nothing yet.
-    let output = |app: &App, bytes: &[u8]| {
-        app.tickets[app.sel].session.as_ref().unwrap().output(bytes);
-    };
-    output(&app, b"\x1b[?1000h\x1b[?1006h\x1b[2J");
-    quiet(&mut app);
-    enter(&mut app);
-    app.on_paste("y\n");
-    let c = app.areas.claude;
-    mouse(&mut app, MouseEventKind::ScrollDown, c.x + 5, c.y);
-    // Out of it and back in, in Tiles, changes nothing.
-    app.set_layout(Layout::Tiles);
-    prefix(&mut app, KeyCode::Esc);
-    enter(&mut app);
-    quiet(&mut app);
-    enter(&mut app);
-    assert_eq!(sent(&to_session), "");
-    // On screen, a quiet moment starts: as long as for any question that comes by itself.
-    output(&app, b"> Yes, I trust this folder");
-    enter(&mut app);
-    draw(&mut app, 80, 24);
-    assert!(app.tiles.hold.ends_in().unwrap() > Duration::from_millis(1000));
-    enter(&mut app);
-    assert_eq!(sent(&to_session), "");
-    app.tiles.hold.end_at(Instant::now());
-    enter(&mut app);
-    assert_eq!(sent(&to_session), "\r");
-}
-
-/// A session that never shows anything, or ends before it does, isn't out of reach for good.
-#[test]
-fn a_silent_session_takes_keys_after_a_while() {
-    let mut app = waiting();
-    enter(&mut app);
-    let to_session = attach(&mut app, "home-main", "");
-    draw(&mut app, 80, 24);
-    assert!(app.awaits_output());
-    app.tiles.starting.as_mut().unwrap().1 = Instant::now();
-    draw(&mut app, 80, 24);
-    app.tiles.hold.end_at(Instant::now());
-    enter(&mut app);
-    assert_eq!(sent(&to_session), "\r");
-
-    let mut app = waiting();
-    enter(&mut app);
-    attach(&mut app, "home-main", "");
-    assert!(app.awaits_output());
-    app.tickets[app.sel].session.as_mut().unwrap().exit(1);
-    assert!(!app.awaits_output());
-}
-
 /// The background service's taskman has shown the screen since it started: an Enter typed ahead of
 /// an attach, which brings the focus or a new size, isn't meant for it.
 #[test]
@@ -365,58 +277,6 @@ fn an_enter_as_a_terminal_attaches_adds_nothing() {
         enter(&mut app);
         assert_eq!(app.projects.len(), 1);
     }
-}
-
-/// Another session, added from a shell meanwhile, isn't held up by the first one's start: in the
-/// needs-you view its question shows, and selected, its keys reach it at once. Back at the first,
-/// the wait goes on.
-#[test]
-fn another_session_is_not_held_while_the_first_starts() {
-    let mut app = waiting();
-    enter(&mut app);
-    let first = attach(&mut app, "home-main", "");
-    assert!(draw(&mut app, 80, 24).contains("Starting Claude"));
-    app.add_agent_as(0, "tester", Cli::Claude, None, false, false, None).unwrap();
-    let to_other = attach(&mut app, "home-tester", "Do you want to proceed?");
-    let other = app.tickets.iter().position(|tv| tv.t.key == "home-tester").unwrap();
-    app.tickets[other].status.state = AgentState::Needs;
-    prefix(&mut app, KeyCode::Char('W'));
-    let screen = draw(&mut app, 80, 24);
-    assert!(screen.contains("Do you want to proceed?") && !screen.contains("Starting"), "{screen}");
-    app.mode = Mode::Normal;
-    app.select(other);
-    app.on_key(key(KeyCode::Char('a')));
-    draw(&mut app, 80, 24);
-    app.on_key(key(KeyCode::Char('b')));
-    assert_eq!(sent(&to_other), "ab");
-    let i = app.tickets.iter().position(|tv| tv.t.key == "home-main").unwrap();
-    app.select(i);
-    enter(&mut app);
-    assert!(draw(&mut app, 80, 24).contains("Starting Claude"));
-    enter(&mut app);
-    assert_eq!(sent(&first), "");
-}
-
-/// A selection holds the pane as it was: made before the session shows anything, it would hide
-/// its question while the wait ran out.
-#[test]
-fn a_drag_in_a_starting_session_selects_nothing() {
-    let mut app = waiting();
-    enter(&mut app);
-    attach(&mut app, "home-main", "");
-    draw(&mut app, 80, 24);
-    let c = app.areas.claude;
-    let drag = |app: &mut App| {
-        mouse(app, MouseEventKind::Down(MouseButton::Left), c.x, c.y);
-        mouse(app, MouseEventKind::Drag(MouseButton::Left), c.x + 5, c.y);
-        mouse(app, MouseEventKind::Up(MouseButton::Left), c.x + 5, c.y);
-    };
-    drag(&mut app);
-    assert!(app.selection.is_none());
-    app.tickets[0].session.as_ref().unwrap().output(b"> Yes, I trust this folder");
-    assert!(draw(&mut app, 80, 24).contains("Yes, I trust this folder"));
-    drag(&mut app);
-    assert!(app.selection.is_some());
 }
 
 /// Each Enter that comes too soon says so for as long as the first did.

@@ -274,22 +274,15 @@ impl App {
                 if key.code == KeyCode::Enter {
                     self.line = None;
                 }
-                if !ask.guard.lets(&key, &mut ask.view, None) {
+                if !ask.guard.lets(&key, &mut ask.view, None) || !ask.shown.drawn() {
                     return;
                 }
-                let seen = ask.seen.all();
+                let approves = ask.shown.approves();
                 let all = key.modifiers == KeyModifiers::CONTROL
                     && key.code == DECLINE_ALL
                     && self.declines_all().is_some();
                 let yes = key.code == KeyCode::Enter && key.modifiers.is_empty();
-                // What's approved is what was read, so not before all of it has shown.
-                if !(all || key.code == KeyCode::Esc || yes && seen) {
-                    let Mode::ConfirmAgent(ask) = &mut self.mode else { return };
-                    // It shows what's left instead, and never approves in the same go.
-                    if yes && !ask.seen.hidden() {
-                        ask.seen.show_next(&mut ask.view);
-                    }
-                    ask.guard.missed();
+                if !(all || key.code == KeyCode::Esc || yes && approves) {
                     return;
                 }
                 let Mode::ConfirmAgent(ask) = std::mem::replace(&mut self.mode, Mode::Normal)
@@ -329,7 +322,7 @@ impl App {
             }
             #[cfg(target_os = "linux")]
             Mode::OfferConfig(offer) => {
-                if !offer.guard.lets(&key, &mut offer.view, Some('y')) {
+                if !offer.guard.lets(&key, &mut offer.view, Some('y')) || !offer.seen.drawn() {
                     return;
                 }
                 // Links, which may be a session's, are kept by a key nothing else takes, once
@@ -347,10 +340,7 @@ impl App {
                     }
                     KeyCode::Char('y') if links => true,
                     KeyCode::Enter if !links => true,
-                    _ => {
-                        offer.guard.missed();
-                        return;
-                    }
+                    _ => return,
                 };
                 let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)
                 else {
@@ -491,20 +481,26 @@ impl App {
         if self.scroll_key(&key) {
             return;
         }
-        if self.tiles_holds_key() {
-            return;
-        }
         // Enter where it starts a session that's down or brings one back asks for it (`ask_for`)
         // as each of those does so. Enter that does nothing, as on a session running in another
         // terminal, asks for nothing.
         if self.type_into(self.sel, &key) {
             return;
         }
+        // The yes to what a sandboxed session committed, once its pane has said it: the worktree is
+        // made, or the session starts. Not Enter, which opens a session from the tiles: pressed
+        // twice or held down, it would say yes to a page nobody has read.
+        if self.waits_for_look(&self.tickets[self.sel]) {
+            if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                self.restart_session(self.sel);
+            }
+            return;
+        }
         let tv = &mut self.tickets[self.sel];
         match &tv.session {
-            // Its yes to what a sandboxed session committed, once its pane has said it: the
-            // worktree is made, or the session starts.
+            // Held, with something else in its pane, such as its last screen: never the yes.
             _ if key.code == KeyCode::Enter && tv.t.held() && tv.away.is_none() => {
+                tv.review_shown.set(false);
                 self.restart_session(self.sel);
             }
             _ if key.code == KeyCode::Enter && tv.t.pending_worktree.is_some() => {
@@ -671,10 +667,6 @@ impl App {
             KeyCode::Tab => self.next_attention(),
             // `a` whatever the prefix, as in screen: the prefix's own letter may be a command.
             KeyCode::Char('a') => {
-                // The prefix's own key is typed into the session, held as any other.
-                if self.tiles_holds_key() {
-                    return;
-                }
                 if let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) {
                     // Like any key typed, it returns the view to the bottom.
                     s.reset_scroll();
@@ -848,13 +840,6 @@ impl App {
     /// so it gets the key.
     fn page_claude(&mut self, up: bool) {
         let page = self.page();
-        let wants_mouse = (self.tickets.get(self.sel))
-            .and_then(|tv| tv.session.as_ref())
-            .is_some_and(Session::wants_mouse);
-        // The key goes to such a CLI as input: held as any other while keys are.
-        if wants_mouse && self.tiles_holds_key() {
-            return;
-        }
         let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) else { return };
         if s.wants_mouse() {
             if !s.write(if up { b"\x1b[5~" } else { b"\x1b[6~" }) {
@@ -951,9 +936,6 @@ impl App {
     pub fn on_paste(&mut self, text: &str) {
         self.welcome_typed(false);
         let hidden = self.session_hidden();
-        // Asked only for a paste that would go to the session.
-        let held =
-            matches!(self.mode, Mode::Normal) && !hidden && !self.prefix && self.tiles_holds_key();
         match &mut self.mode {
             Mode::Form(form) if matches!(form.kind, FormKind::Ticket) => {
                 self.paste_into_add_form(text);
@@ -962,8 +944,6 @@ impl App {
             Mode::Settings(s) if s.editing => self.paste_into_form(text),
             // No session is shown on the tiles to take it.
             Mode::Normal if hidden => {}
-            // Pasted at the tiles, before the session opened.
-            Mode::Normal if held => {}
             Mode::Normal if !self.prefix => {
                 // Like a key, a paste ends the selection.
                 self.selection = None;

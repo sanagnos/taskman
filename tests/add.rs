@@ -6,7 +6,7 @@ mod common;
 
 use std::path::Path;
 use std::process::{Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn add(dir: &Path, repo: &Path, key: &str) -> Output {
     common::taskman(dir)
@@ -190,18 +190,11 @@ fn a_sessions_new_ticket_waits_for_the_user() {
     );
     let alive = dir.join("state/taskman/inbox/alive");
     tui.wait_until("taskman's inbox heartbeat", || alive.exists());
-    // The dialog ignores keys for its first 1.5 s, so a key sent sooner is lost.
-    let armed = |tui: &common::Tui, shown: Instant| {
-        tui.wait_until("the dialog to take keys", || shown.elapsed() > Duration::from_millis(1700));
-    };
-
     tui.step("declining a ticket");
     let declined = session_creates(&dir, &repo, "Build log");
     tui.wait_text("acme-lead asks to create a ticket in acme: Local files");
-    let shown = Instant::now();
     tui.wait_text("API_KEY=sk-mock-123");
     assert!(board(&repo).is_empty(), "created before the user answered: {:?}", board(&repo));
-    armed(&tui, shown);
     tui.send(b"\x1b");
     let out = declined.wait_with_output().unwrap();
     let said = |out: &Output| {
@@ -219,10 +212,8 @@ fn a_sessions_new_ticket_waits_for_the_user() {
     tui.step("approving one");
     let approved = session_creates(&dir, &repo, "Export to CSV");
     tui.wait_text("acme-lead asks to create a ticket in acme: Local files");
-    let shown = Instant::now();
     tui.wait_text("Export to CSV");
     assert!(board(&repo).is_empty(), "{:?}", board(&repo));
-    armed(&tui, shown);
     tui.send(b"\r");
     let out = approved.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -245,9 +236,7 @@ fn a_sessions_new_ticket_waits_for_the_user() {
         .spawn()
         .unwrap();
     tui.wait_text("an agent asks to create a ticket in acme: Local files");
-    let shown = Instant::now();
     tui.wait_text("Sort the list");
-    armed(&tui, shown);
     tui.send(b"\x1b");
     let out = asked.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));

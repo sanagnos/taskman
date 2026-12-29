@@ -1,12 +1,11 @@
-//! Keys held back from a session that has just come to be shown, until the keyboard has been
-//! quiet for a moment: the needs-you view's session (`answer::Answer::arming`) and one opened from
-//! the tiles (`tiles::Tiles::hold`). Each key or paste dropped meanwhile starts the wait again,
-//! so typing that began before the session showed, or a key held down, can't land in a prompt
-//! not seen yet however long it goes on.
+//! Keys held back from a session that has just come to be shown in the needs-you view, until the
+//! keyboard has been quiet for a moment (`answer::Answer::arming`). Each key or paste dropped
+//! meanwhile starts the wait again, so typing that began before the session showed can't land in a
+//! prompt not seen yet however long it goes on.
 
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct KeyHold {
     /// Until when keys are dropped: None once they go through.
     until: Option<Instant>,
@@ -41,13 +40,6 @@ impl KeyHold {
             self.until = None;
         }
         over
-    }
-
-    /// The session has just come into sight: the wait, if keys are held, counts from now.
-    pub fn restart(&mut self) {
-        if self.until.is_some() {
-            self.until = Some(Instant::now() + self.quiet);
-        }
     }
 
     /// A key or paste came: true when it's to be dropped, which starts the wait again.

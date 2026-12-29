@@ -1,10 +1,10 @@
 //! What every dialog that opens by itself, or asks about text someone else wrote, goes by before
-//! it takes an answer: keys typed for something else are kept from it (`Guard`), and a yes waits
-//! until all of its text has been on screen (`Seen`). Also the line of requests waiting for their
-//! dialogs (`App::ask_user`), which one session can't fill, and declining all of a session's.
+//! it takes an answer: the Enter that ends a line being typed isn't one (`Guard`), any answer needs
+//! a frame that showed the dialog, and a yes also a text a terminal draws all of (`Shown`). Also the
+//! line of requests waiting for their dialogs (`App::ask_user`), which one session can't fill, and
+//! declining all of a session's.
 
-use super::hold::KeyHold;
-use super::{ASK_ARMS, AgentAsk, App, Asking, Mode, Scroll};
+use super::{AgentAsk, App, Asking, Mode, Scroll};
 use crate::store::Ticket;
 use crate::{add, untrusted, util};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -24,42 +24,23 @@ const NO_MORE: Duration = Duration::from_secs(5 * 60);
 /// With ctrl, declines all that a session asks for: no letter alone, which text would hold.
 pub(super) const DECLINE_ALL: KeyCode = KeyCode::Char('x');
 
-/// Keeps keys typed for a session, or for the form before it, from answering a dialog that just
-/// opened. It takes no answer until the keyboard has been quiet for `ASK_ARMS`: every key starts
-/// that wait again, whatever it's for, except one that scrolls a dialog the keyboard has been
-/// quiet at before. That alone lets through the Enter that ends a sentence after a pause, so text
-/// typed at the dialog, or into a session just before it opened, makes the next Enter the end of
-/// that text and not an answer.
+/// Keeps the Enter that ends a line of text, typed at a dialog or into a session just before it
+/// opened, from answering it. Any other answers at once, one meant for something else included.
 #[derive(Clone, Copy, Debug)]
 pub struct Guard {
-    hold: KeyHold,
-    /// The keyboard has been quiet once since it opened: what scrolls it now is meant for it.
-    met: bool,
     /// Text was typed, and no Enter since.
     typed: bool,
-    /// A key was dropped, so the dialog says what it waits for.
-    dropped: bool,
-}
-
-/// Why Enter wouldn't answer a dialog now, for its hint.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Waits {
-    /// Text was typed: the next Enter ends it.
-    Line,
-    /// The keyboard hasn't been quiet long enough.
-    Quiet,
 }
 
 impl Guard {
     /// For a dialog that opens now; `typing`: a line typed elsewhere is unfinished.
     pub fn new(typing: bool) -> Guard {
-        Guard { hold: KeyHold::from_now(ASK_ARMS), met: false, typed: typing, dropped: false }
+        Guard { typed: typing }
     }
 
-    /// Whether `key` may answer the dialog: one that then doesn't is `missed`. One that scrolls
-    /// `view` never does, and nor does text, but for the letter `yes` where the dialog takes one.
+    /// Whether `key` may answer the dialog. One that scrolls `view` never does, and nor does text,
+    /// but for the letter `yes` where the dialog takes one.
     pub fn lets(&mut self, key: &KeyEvent, view: &mut Scroll, yes: Option<char>) -> bool {
-        self.settle();
         // Shift alone, as some terminals report it.
         if matches!(key.code, KeyCode::Modifier(_)) {
             return false;
@@ -70,73 +51,69 @@ impl Guard {
             KeyCode::Enter => !key.modifiers.is_empty(),
             _ => false,
         };
-        let was = view.top;
         // Reading can start at once. Letters are text, though `view` takes some.
         if !text && view.key(key.code) {
-            if !self.met || view.top == was {
-                self.missed();
-            }
             return false;
         }
-        if text
-            && !self.typed
-            && !self.hold.held()
-            && yes.is_some_and(|c| key.code == KeyCode::Char(c))
-        {
+        if text && !self.typed && yes.is_some_and(|c| key.code == KeyCode::Char(c)) {
             return true;
         }
         let ends = key.code == KeyCode::Enter && self.typed && !text;
-        // Or a key held down since before the dialog opened.
-        if text || ends || self.hold.held() || key.kind == KeyEventKind::Repeat {
+        // Or a key held down, where the terminal says so.
+        if text || ends || key.kind == KeyEventKind::Repeat {
             self.typed = text || self.typed && !ends;
-            self.missed();
             return false;
         }
         true
     }
 
-    /// A key came that did nothing here: the wait starts again.
-    pub fn missed(&mut self) {
-        self.hold = KeyHold::from_now(ASK_ARMS);
-        self.dropped = true;
-    }
-
-    /// Whether the wait ends now.
-    fn settle(&mut self) -> bool {
-        let over = self.hold.settle();
-        self.met |= over;
-        over
-    }
-
     /// Text was pasted at the dialog: typed, as far as the next Enter goes.
     pub fn pasted(&mut self) {
-        self.missed();
         self.typed = true;
     }
 
-    pub fn waits(&self) -> Option<Waits> {
-        match self {
-            _ if self.typed => Some(Waits::Line),
-            _ if self.dropped && self.hold.held() => Some(Waits::Quiet),
-            _ => None,
-        }
-    }
-
-    /// For tests: as if it had been quiet for most of the wait.
-    #[cfg(test)]
-    pub fn nearly_quiet(&mut self) {
-        self.hold.end_at(Instant::now() + ASK_ARMS / 2);
-    }
-
-    /// For tests: as if the keyboard had been quiet long enough.
-    #[cfg(test)]
-    pub fn quiet(&mut self) {
-        self.hold.end_at(Instant::now());
+    /// Whether the next Enter ends typed text, for the dialog's hint.
+    pub fn typed(&self) -> bool {
+        self.typed
     }
 }
 
-/// How much of a dialog's body has been drawn, whatever the keys scrolled past meanwhile: several
-/// can come between two frames, and End skips what's between.
+/// What the last frame showed of a request's dialog.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shown {
+    /// The body's width and rows, as `hidden` was found for; no rows before the first frame.
+    size: (u16, usize),
+    /// Some of the body, on screen or scrolled past, holds something a terminal doesn't draw.
+    hidden: bool,
+    /// The last frame had no room to show a row between its edge rows.
+    pub short: bool,
+}
+
+impl Shown {
+    /// Whether some of the body, `rows` rows of `width`, won't show: `find` looks, once for each
+    /// size, as wrapped otherwise its rows are others.
+    pub fn hides(&mut self, width: u16, rows: usize, find: impl FnOnce() -> bool) -> bool {
+        if self.size != (width, rows) {
+            (self.size, self.hidden) = ((width, rows), find());
+        }
+        self.hidden
+    }
+
+    /// Whether a frame has shown the dialog: until then no key is meant for it.
+    pub fn drawn(&self) -> bool {
+        self.size.1 > 0
+    }
+
+    /// Whether Enter approves: the dialog is on screen, with room for its text, and all of that
+    /// can be drawn. It needn't all have been scrolled to.
+    pub fn approves(&self) -> bool {
+        self.drawn() && !self.short && !self.hidden
+    }
+}
+
+/// How much of an offer's list of links has been drawn, whatever the keys scrolled past meanwhile:
+/// several can come between two frames, and End skips what's between.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Seen {
     /// The rows drawn so far, from the first with none left out, of `total`, at this width.
@@ -145,20 +122,10 @@ pub struct Seen {
     width: u16,
     /// The last frame had no room to show a row between its edge rows.
     short: bool,
-    /// A row, at this width, held something a terminal didn't draw.
-    hidden: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl Seen {
-    /// The last frame didn't draw all of a row's text (`dialogs::drawn_whole`).
-    pub fn hid(&mut self) {
-        self.hidden = true;
-    }
-
-    pub fn hidden(&self) -> bool {
-        self.hidden
-    }
-
     /// A frame `width` wide drew rows `drawn` of `total`, in a view `height` rows tall.
     pub fn drew(&mut self, width: u16, drawn: std::ops::Range<usize>, total: usize, height: usize) {
         // Wrapped otherwise, its rows are others.
@@ -171,14 +138,15 @@ impl Seen {
         }
     }
 
+    /// `Shown::drawn`.
+    pub fn drawn(&self) -> bool {
+        self.total > 0
+    }
+
     /// Whether every row has been drawn, and the screen still has room for some; false before the
     /// first frame.
     pub fn all(&self) -> bool {
-        self.total > 0 && self.rows >= self.total && !self.short && !self.hidden
-    }
-
-    pub fn short(&self) -> bool {
-        self.short
+        self.drawn() && self.rows >= self.total && !self.short
     }
 
     /// Scrolls `view` to the first row not drawn yet, under the edge row; false when the screen is
@@ -284,23 +252,6 @@ impl App {
         }
     }
 
-    /// How long until the dialog open now takes an answer, for the event loop's wait (`tick_in`):
-    /// its hint says so then.
-    pub(super) fn guard_ends_in(&self) -> Option<Duration> {
-        match &self.mode {
-            Mode::ConfirmAgent(ask) => ask.guard.hold.ends_in(),
-            #[cfg(target_os = "linux")]
-            Mode::OfferConfig(offer) => offer.guard.hold.ends_in(),
-            _ => None,
-        }
-    }
-
-    pub(super) fn follow_guard(&mut self) {
-        if self.guard().is_some_and(|g| g.settle()) {
-            self.dirty.store(true, Ordering::Relaxed);
-        }
-    }
-
     /// The session that made `req`, None from the user's own shell. A request for a project names
     /// its folder in place of the session's project, whose name comes after the session's
     /// (`project::asker`), so it's found by the two.
@@ -379,14 +330,6 @@ impl App {
         if self.typed_in.remove(&(t.repo.clone(), t.key.clone())) {
             let to = Asker(add::from(&t.key, Some(t)), Some(t.repo.clone()));
             self.refusing.retain(|(who, _)| *who != to);
-        }
-    }
-
-    /// The input read next was held back in the terminal: what's in it was typed before now,
-    /// perhaps before the dialog opened.
-    pub fn input_was_held(&mut self) {
-        if let Some(guard) = self.guard() {
-            guard.missed();
         }
     }
 

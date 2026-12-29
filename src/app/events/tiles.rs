@@ -25,13 +25,6 @@ fn cursor_to(app: &mut App, i: usize) {
     panic!("the cursor never reached card {i}: at {:?}", app.tile_card());
 }
 
-/// The session just opened is past its hold (`App::tiles_holds_key`): drawn, and quiet long
-/// enough, so keys go to it.
-fn armed(app: &mut App) {
-    draw(app, 160, 40);
-    app.tiles.hold.end_at(std::time::Instant::now());
-}
-
 /// The middle of the tile or card drawn for `hit`.
 fn click_on(app: &mut App, hit: Hit) {
     let (r, _) = *app.tiles.hits.iter().find(|(_, h)| *h == hit).expect("not drawn");
@@ -125,7 +118,6 @@ fn enter_opens_a_session_where_every_key_goes_to_it() {
     app.on_key(key(KeyCode::Enter));
     assert_eq!((app.zoom(), selected(&app)), (Some(Zoom::Session), "ENG-53"));
     let to_session = attach(&mut app, "ENG-53", SCREEN);
-    armed(&mut app);
     app.on_key(key(KeyCode::Char('y')));
     app.on_key(key(KeyCode::Esc));
     assert_eq!(sent(&to_session), "y\x1b");
@@ -503,40 +495,60 @@ fn a_session_hidden_by_the_tiles_is_not_in_view() {
     assert!(app.tickets[i].is_new_jira("c9"), "read while the tiles hid it");
 }
 
-/// Keys typed ahead at the tiles don't reach the session they open: Enter, Enter, Enter on the
-/// one that needs you would answer its prompt unseen. Each one held starts the quiet period
-/// again, so repeat can't outlast it; once the session's been drawn and no key has come for
-/// `PICK_ARMS`, keys and pastes go to it. The prefix's commands work meanwhile.
+/// Keys, pastes and the wheel go to a session as soon as it's opened from its card, or shown by
+/// `ctrl+a L`, and none to the session selected before.
 #[test]
-fn keys_typed_ahead_wait_for_the_session_to_show() {
+fn a_session_opened_from_the_tiles_takes_keys_at_once() {
     let mut app = tiled();
-    let to_session = attach(&mut app, "ENG-52", SCREEN);
-    for code in [KeyCode::Enter, KeyCode::Enter, KeyCode::Enter, KeyCode::Char('y')] {
+    let last = attach(&mut app, "ENG-52", SCREEN);
+    let opened = attach(&mut app, "ENG-53", SCREEN);
+    super::sessions::print(&app, "ENG-53", b"\x1b[?1000h");
+    for code in [KeyCode::Enter, KeyCode::Right, KeyCode::Enter, KeyCode::Char('y')] {
         app.on_key(key(code));
     }
     app.on_paste("pasted");
-    assert_eq!((app.zoom(), selected(&app)), (Some(Zoom::Session), "ENG-52"));
-    assert_eq!(sent(&to_session), "", "typed ahead, it reached the session");
-    assert!(toast(&app).is_some_and(|t| t.contains("held a moment")), "{:?}", toast(&app));
-    // Drawn, but keys keep coming: each starts the quiet period again.
-    draw(&mut app, 160, 40);
-    app.tiles.hold.end_at(std::time::Instant::now() + std::time::Duration::from_millis(10));
-    app.on_key(key(KeyCode::Char('y')));
-    assert_eq!(sent(&to_session), "");
-    let restarted = app.tiles.hold.ends_in().unwrap() > std::time::Duration::from_millis(400);
-    assert!(restarted, "a key held didn't start the quiet period again");
-    // The prefix's commands don't wait.
-    prefix(&mut app, KeyCode::Esc);
-    assert_eq!(app.zoom(), Some(Zoom::Project));
+    prefix(&mut app, KeyCode::PageUp);
+    assert_eq!((selected(&app), sent(&opened)), ("ENG-53", "ypasted\x1b[5~".into()));
+    lay_out(&mut app, 160, 40);
+    let area = app.areas.claude;
+    mouse(&mut app, MouseEventKind::ScrollUp, area.x + 2, area.y + 2);
+    assert!(sent(&opened).len() > "ypasted\x1b[5~".len(), "the wheel didn't reach it");
+    assert_eq!(sent(&last), "");
+
+    let mut app = tiled();
+    let shown = attach(&mut app, "ENG-52", SCREEN);
+    prefix(&mut app, KeyCode::Char('L'));
     app.on_key(key(KeyCode::Enter));
-    // Quiet long enough, but not drawn since: still waiting.
-    app.tiles.hold.end_at(std::time::Instant::now());
+    assert_eq!(sent(&shown), "\r");
+}
+
+/// Opened from the tiles with Enter, a ticket held for a look stays held at a second Enter, which
+/// would be said to a page nobody has read: only `y` is the yes, once a frame has shown the page.
+#[test]
+fn a_second_enter_from_the_tiles_is_no_yes() {
+    let mut app = tiled();
+    let i = index(&app, "ENG-61");
+    let t = &mut app.tickets[i].t;
+    (t.cwd, t.branch, t.created_worktree) = (t.repo.clone(), None, false);
+    t.pending_worktree = Some(crate::store::PendingWorktree { review: true, ..Default::default() });
+    app.on_key(key(KeyCode::Enter));
+    cursor_to(&mut app, i);
+    for _ in 0..3 {
+        app.on_key(key(KeyCode::Enter));
+        draw(&mut app, 120, 40);
+        app.resume_worktrees();
+        assert!(app.tickets[i].t.held() && !app.tickets[i].creating, "Enter said yes");
+    }
+    let screen = draw(&mut app, 120, 40);
+    assert!(
+        app.sel == i
+            && app.zoom() == Some(Zoom::Session)
+            && screen.contains("press y to make its worktree"),
+        "{screen}"
+    );
     app.on_key(key(KeyCode::Char('y')));
-    assert_eq!(sent(&to_session), "");
-    armed(&mut app);
-    app.on_key(key(KeyCode::Char('y')));
-    app.on_paste("pasted");
-    assert_eq!(sent(&to_session), "ypasted");
+    app.resume_worktrees();
+    assert!(!app.tickets[i].t.held() && app.tickets[i].creating, "the yes made nothing");
 }
 
 /// A click in the same batch as a zoom finds none of the last level's tiles: they were drawn for
@@ -605,97 +617,4 @@ fn the_needs_you_view_stays_in_the_sidebar_layout() {
     prefix(&mut app, KeyCode::Char('L'));
     assert!(matches!(app.mode, Mode::Normal), "the view stayed open over the tiles");
     assert_eq!((app.zoom(), app.in_view()), (Some(Zoom::All), None));
-}
-
-/// `ctrl+a L` from the tiles shows the selected session in the sidebar layout: keys typed on are
-/// held as when opening it from a card, until it's been drawn and the keyboard quiet. A hold
-/// under way when the layout switches goes on.
-#[test]
-fn switching_to_the_sidebar_holds_keys_for_the_session_it_shows() {
-    let mut app = tiled();
-    let to_session = attach(&mut app, "ENG-52", SCREEN);
-    let i = index(&app, "ENG-52");
-    app.tickets[i].status.state = AgentState::Needs;
-    prefix(&mut app, KeyCode::Char('L'));
-    assert_eq!(app.zoom(), None);
-    app.on_key(key(KeyCode::Enter));
-    assert_eq!(sent(&to_session), "", "typed on at the switch, it reached the prompt");
-    armed(&mut app);
-    app.on_key(key(KeyCode::Enter));
-    assert_eq!(sent(&to_session), "\r");
-
-    // Opened from a card and held, then switched: still held.
-    let mut app = tiled();
-    let to_session = attach(&mut app, "ENG-52", SCREEN);
-    app.on_key(key(KeyCode::Enter));
-    app.on_key(key(KeyCode::Enter));
-    assert_eq!(app.zoom(), Some(Zoom::Session));
-    prefix(&mut app, KeyCode::Char('L'));
-    app.on_key(key(KeyCode::Char('y')));
-    assert_eq!(sent(&to_session), "", "the switch dropped the hold");
-}
-
-/// While keys are held, the wheel doesn't reach a session that asked for the mouse, whose CLI
-/// would read it as input, and `prefix a` doesn't type the prefix's key: as in the needs-you view.
-#[test]
-fn the_wheel_and_prefix_a_wait_for_the_hold_too() {
-    let mut app = tiled();
-    let to_session = attach(&mut app, "ENG-52", SCREEN);
-    app.on_key(key(KeyCode::Enter));
-    app.on_key(key(KeyCode::Enter));
-    super::sessions::print(&app, "ENG-52", b"\x1b[?1000h");
-    draw(&mut app, 160, 40);
-    let area = app.areas.claude;
-    let (x, y) = (area.x + 2, area.y + 2);
-    mouse(&mut app, MouseEventKind::ScrollUp, x, y);
-    prefix(&mut app, KeyCode::Char('a'));
-    // Such a CLI keeps its history itself, so `prefix PgUp` goes to it as a key: held too.
-    prefix(&mut app, KeyCode::PageUp);
-    assert_eq!(sent(&to_session), "");
-    armed(&mut app);
-    prefix(&mut app, KeyCode::Char('a'));
-    assert_eq!(sent(&to_session), "\u{1}");
-    mouse(&mut app, MouseEventKind::ScrollUp, x, y);
-    assert!(sent(&to_session).len() > 1, "the wheel didn't reach it once armed");
-    prefix(&mut app, KeyCode::PageUp);
-    assert!(sent(&to_session).ends_with("\x1b[5~"), "{:?}", sent(&to_session));
-}
-
-/// A frame drawn under a dialog or the prefix's menu doesn't count as the session shown: the
-/// menu sits over the pane's foot, where a prompt is. However long they stay up after a switch
-/// to the sidebar, keys wait for a frame with nothing over the session, then a quiet moment.
-#[test]
-fn the_hold_counts_from_a_frame_with_nothing_over_the_session() {
-    // The prefix's menu, Settings (which switches the layout too) and Help.
-    for over in ["menu", "settings", "help"] {
-        let mut app = tiled();
-        let to_session = attach(&mut app, "ENG-52", SCREEN);
-        let i = index(&app, "ENG-52");
-        app.tickets[i].status.state = AgentState::Needs;
-        match over {
-            "menu" => {
-                prefix(&mut app, KeyCode::Char('L'));
-                app.on_key(ctrl('a'));
-            }
-            "settings" => {
-                prefix(&mut app, KeyCode::Char(','));
-                assert!(matches!(app.mode, Mode::Settings(_)));
-                // As its Layout row does.
-                app.set_layout(Layout::Sidebar);
-            }
-            _ => {
-                prefix(&mut app, KeyCode::Char('L'));
-                prefix(&mut app, KeyCode::Char('?'));
-                assert!(matches!(app.mode, Mode::Help(_)));
-            }
-        }
-        draw(&mut app, 160, 40);
-        // Long enough over it that the quiet moment would be over.
-        app.tiles.hold.end_at(std::time::Instant::now());
-        app.on_key(key(KeyCode::Esc));
-        assert!(matches!(app.mode, Mode::Normal) && !app.prefix, "{over} still up");
-        draw(&mut app, 160, 40);
-        app.on_key(key(KeyCode::Enter));
-        assert_eq!(sent(&to_session), "", "{over}: the Enter reached the prompt");
-    }
 }

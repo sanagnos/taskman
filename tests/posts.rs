@@ -7,7 +7,7 @@ mod common;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Project acme with ENG-1 and the lead agent, its message board `on`. Returns the repo.
 fn acme(dir: &Path, on: bool) -> PathBuf {
@@ -279,12 +279,9 @@ fn a_sessions_decision_waits_for_the_user() {
     tui.wait_until("taskman's inbox heartbeat", || alive.exists());
     let propose =
         |text| command(&dir, &repo, Some("acme-lead"), &["add", "decision", text]).spawn().unwrap();
-    // The dialog ignores keys for its first 1.5 s, so a key sent sooner is lost.
     let asked = |tui: &common::Tui, text: &str| {
         tui.wait_text("asks to post a decision on acme's");
         tui.wait_text(text);
-        let shown = Instant::now();
-        tui.wait_until("the dialog to take keys", || shown.elapsed() > Duration::from_millis(1700));
         assert!(!posts(&dir, &repo, None, &[]).1.contains(text), "{text} is posted already");
     };
 
@@ -310,13 +307,12 @@ fn a_sessions_decision_waits_for_the_user() {
     let (_, list) = posts(&dir, &repo, Some("ENG-1"), &[]);
     assert!(list.contains("1  decision  approved by the user  just now  Use JSON"), "{list}");
 
-    tui.step("a sentence typed at one, its Enter after a pause");
+    tui.step("a sentence typed at one, with its Enter");
     let typed = propose("Use tabs");
     asked(&tui, "Use tabs");
     tui.send(b"fix the login test");
-    tui.wait_text("press it, pause, press it again");
+    tui.wait_text("press it twice");
     tui.send(b"\r");
-    tui.wait_text("Enter post, after a pause");
     tui.wait_text("Enter post   Esc decline");
     assert!(!posts(&dir, &repo, None, &[]).1.contains("Use tabs"));
     tui.send(b"\x1b");

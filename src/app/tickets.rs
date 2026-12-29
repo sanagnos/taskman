@@ -522,7 +522,7 @@ impl App {
     }
 
     /// Whether `tv` waits for the user to look at what a sandboxed session committed, all of it on
-    /// its branch by now: its pane says so, and Enter is the yes (`looked`).
+    /// its branch by now: its pane says so, and `y` is the yes (`looked`).
     pub fn waits_for_look(&self, tv: &TicketView) -> bool {
         // Its clone's last fetch brings commits still: its worktree waits for that first.
         #[cfg(target_os = "linux")]
