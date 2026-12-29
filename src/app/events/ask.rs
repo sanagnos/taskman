@@ -61,10 +61,14 @@ fn type_text(app: &mut App, text: &str) {
     text.chars().for_each(|c| app.on_key(key(KeyCode::Char(c))));
 }
 
-/// Presses Enter, and waits for the thread that posts a decision it approved: one still writing as
-/// the test ends could leave its folder behind.
 fn enter(app: &mut App) {
-    app.on_key(key(KeyCode::Enter));
+    answer(app, KeyCode::Enter);
+}
+
+/// Presses `code`, and waits for the thread that posts a decision it approved: one still writing as
+/// the test ends could leave its folder behind.
+fn answer(app: &mut App, code: KeyCode) {
+    app.on_key(key(code));
     for posting in app.posting.drain(..) {
         posting.join().unwrap();
     }
@@ -208,8 +212,8 @@ fn a_held_enter_answers_nothing() {
 }
 
 /// `board_app` with a request of each kind, and `more` decisions, waiting, and the first's dialog
-/// open and answered with `answer`: the next is up to `ask_next`.
-fn answered_one(more: usize, answer: KeyCode) -> App {
+/// open and answered with `with`: the next is up to `ask_next`.
+fn answered_one(more: usize, with: KeyCode) -> App {
     let mut app = board_app();
     let decisions = (0..more).map(|n| decision("ENG-61", &format!("Rule {n}")));
     for (n, item) in decisions.chain(each_kind("Use JSON")).enumerate() {
@@ -219,7 +223,7 @@ fn answered_one(more: usize, answer: KeyCode) -> App {
     app.ask_next();
     assert_eq!(wait_left(&app), ASK_ARMS, "nothing was answered before it");
     armed(&mut app);
-    app.on_key(key(answer));
+    answer(&mut app, with);
     assert!(!open(&app));
     app
 }
@@ -236,8 +240,8 @@ fn wait_left(app: &App) -> Duration {
 /// short wait, which an answer pressed too early starts again.
 #[test]
 fn dialogs_in_a_run_take_a_shorter_wait() {
-    for answer in [KeyCode::Enter, KeyCode::Esc] {
-        let mut app = answered_one(2, answer);
+    for with in [KeyCode::Enter, KeyCode::Esc] {
+        let mut app = answered_one(2, with);
         for left in (0..4).rev() {
             app.ask_next();
             assert_eq!(wait_left(&app), RUN_ARMS);
@@ -247,7 +251,7 @@ fn dialogs_in_a_run_take_a_shorter_wait() {
             assert!(open(&app), "a double press");
             assert_eq!(wait_left(&app), RUN_ARMS);
             quiet(&mut app);
-            app.on_key(key(answer));
+            answer(&mut app, with);
             assert!(!open(&app));
             assert_eq!(app.requests_waiting(), left);
         }
