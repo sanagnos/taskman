@@ -156,8 +156,8 @@ Not reachable yet: no command or setting starts it. macOS only.
 
 | File | What it holds |
 |---|---|
-| `src/voice.rs` | the sound server a command will run (`Server`: `start`, `listen` on a private socket, `close`), a stand-in for PulseAudio that lends this computer's microphone and speakers to programs with its key; how many clients it takes |
-| `src/voice/server.rs` | PulseAudio's protocol, through the `pulseaudio` crate's types: the key check before anything else, the commands answered and refused, how long a message may be, the buffer a client gets (`play_attr`, `fragment`), and the timing sent early to ALSA's plugin (`early_timing`) |
+| `src/voice.rs` | the sound server a command will run (`Server`: `start`, `listen` on a private socket, `close`), a stand-in for PulseAudio that lends the user's computer's microphone and speakers to programs with its key; how many clients it takes |
+| `src/voice/server.rs` | PulseAudio's protocol, through the `pulseaudio` crate's types: the key check before anything else, the commands answered and refused, how long a message may be and whether a command is whole (`is_whole`), the buffer a client gets (`play_attr`, `fragment`), and the timing sent early to ALSA's plugin (`early_timing`) |
 | `src/voice/streams.rs` | the clients' streams (`Rec`, `Play`), what waits to be written to each client and its limit (`Out`), and the sound thread (`run`), which moves sound between streams and devices and has the devices opened and closed as streams come and go |
 | `src/voice/samples.rs` | sample formats, the resampler, and the limiter that turns down sound over full scale |
 | `src/voice/ring.rs` | the lock-free queue of samples between a device's callback and the sound thread |

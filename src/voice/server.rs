@@ -2,7 +2,7 @@
 //! the commands and their answers. Each client has a thread that reads and one that writes.
 
 use super::samples::{frame_len, span, supported};
-use super::streams::{Out, Play, Rec, Shared};
+use super::streams::{MOST_UNREAD_SOUND, Out, Play, Rec, Shared};
 use super::{KEY_LEN, Key};
 use pulseaudio::protocol::stream::BufferAttr;
 use pulseaudio::protocol::{self as pulse, Command, CommandReply, ProtocolError, PulseError};
@@ -12,7 +12,7 @@ use std::io::{BufReader, Cursor, Read};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The newest version it says it speaks. From 34 a microphone's description has a field that the
 /// crate leaves out.
@@ -22,8 +22,12 @@ const SPEAKERS: &CStr = c"taskman_speakers";
 /// How long the devices are said to take before they're open, in microseconds.
 const LATENCY: u64 = 10_000;
 
-/// The most streams a client may have at once; Claude Code and Codex have one a client.
+/// The most streams a client may have at once, and all of them together, which limits what they
+/// can hold in memory and how long mixing them takes. Claude Code and Codex have one a client.
 pub const MOST_STREAMS: usize = 8;
+pub const MOST_STREAMS_IN_ALL: usize = 16;
+/// How long a client has to show the key.
+const KEY_WITHIN: Duration = Duration::from_secs(10);
 /// The longest message before the key is checked, the longest command, and the longest sound.
 const FIRST: usize = 4 << 10;
 const COMMAND: usize = 64 << 10;
@@ -50,12 +54,53 @@ fn read_message(r: &mut impl Read, command: usize) -> Result<Option<Message>, St
     if flags > 0xff {
         return Err("used shared memory, which it was refused".into());
     }
-    // Grows as the bytes come: a length alone takes no memory.
+    // Grows as the bytes come: a length alone takes no memory. `is_whole` is the same for the
+    // lengths inside a command.
     let mut body = Vec::new();
     match r.take(len as u64).read_to_end(&mut body) {
         Ok(read) if read == len => Ok(Some((channel, body))),
         _ => Ok(None),
     }
+}
+
+/// Reads until a time, however slowly the bytes come: a timeout on the socket alone starts again
+/// with each byte.
+struct Until<'a>(&'a UnixStream, Instant);
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.1.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.0.set_read_timeout(Some(left))?;
+        self.0.read(buf)
+    }
+}
+
+/// Whether each value in a command is all there, looked at before the crate reads it: the crate
+/// takes the memory a value says it needs, up to 4 GB, before it finds the bytes missing. And
+/// whether each time is one, as the crate's sum overflows on others.
+fn is_whole(mut body: &[u8]) -> bool {
+    let word = |b: &[u8]| b.first_chunk().map(|b| u32::from_be_bytes(*b) as usize);
+    while let Some((tag, rest)) = body.split_first() {
+        let len = match tag {
+            b'N' | b'0' | b'1' | b'P' | b'f' => Some(0),
+            b'B' => Some(1),
+            b'L' | b'V' => Some(4),
+            b'a' => Some(6),
+            b'R' | b'r' | b'U' => Some(8),
+            b'T' => rest.get(4..).and_then(word).filter(|usecs| *usecs < 1_000_000).map(|_| 8),
+            b't' => rest.iter().position(|b| *b == 0).map(|end| end + 1),
+            b'x' => word(rest).map(|len| len.saturating_add(4)),
+            b'm' => rest.first().map(|n| 1 + usize::from(*n)),
+            b'v' => rest.first().map(|n| 1 + 4 * usize::from(*n)),
+            _ => None,
+        };
+        let Some(rest) = len.and_then(|len| rest.get(len..)) else { return false };
+        body = rest;
+    }
+    true
 }
 
 /// Compares every byte whatever differs, so the time taken says nothing about the key.
@@ -68,12 +113,11 @@ pub fn client(id: u32, sock: UnixStream, key: &Key, shared: &Arc<Shared>) -> Res
     let io = |e: std::io::Error| e.to_string();
     let mut direct = sock.try_clone().map_err(io)?;
     let out = sock.try_clone().map_err(io)?;
-    sock.set_read_timeout(Some(Duration::from_secs(10))).map_err(io)?;
-    let mut r = BufReader::new(sock);
 
     // Nothing else is answered, or read as anything but a first message, before the key.
-    let Some((None, first)) = read_message(&mut r, FIRST)? else {
-        return Err("refused: it said nothing, or sent sound before the key".into());
+    let first = read_message(&mut Until(&sock, Instant::now() + KEY_WITHIN), FIRST)?;
+    let Some((None, first)) = first.filter(|(_, body)| is_whole(body)) else {
+        return Err("refused: it showed no key, or not in time".into());
     };
     let (seq, version) =
         match Command::read_tag_prefixed(&mut Cursor::new(first), pulse::MIN_VERSION) {
@@ -88,7 +132,8 @@ pub fn client(id: u32, sock: UnixStream, key: &Key, shared: &Arc<Shared>) -> Res
             }
             Err(e) => return Err(format!("refused: {e}")),
         };
-    r.get_ref().set_read_timeout(None).map_err(io)?;
+    sock.set_read_timeout(None).map_err(io)?;
+    let mut r = BufReader::new(sock);
 
     let out = Arc::new(Out::new(out, version));
     let mut client = Client {
@@ -109,6 +154,9 @@ pub fn client(id: u32, sock: UnixStream, key: &Key, shared: &Arc<Shared>) -> Res
                 play.write(&body);
             }
             continue;
+        }
+        if !is_whole(&body) {
+            return Err("sent a command that isn't one".into());
         }
         match Command::read_tag_prefixed(&mut Cursor::new(body), version) {
             Ok((seq, command)) => client.command(seq, command),
@@ -367,7 +415,10 @@ impl Client {
             Command::FlushPlaybackStream(channel) => self.play_ack(seq, channel, Play::flush),
             Command::TriggerPlaybackStream(channel) => self.play_ack(seq, channel, Play::start),
             Command::PrebufPlaybackStream(channel) => {
-                self.play_ack(seq, channel, |p| p.playing = false);
+                self.play_ack(seq, channel, |p| {
+                    p.playing = false;
+                    p.start_if_full();
+                });
             }
             Command::DrainPlaybackStream(channel) => {
                 // Answered by the stream, once it has played.
@@ -389,13 +440,13 @@ impl Client {
                 self.play(seq, q.channel, |p| pulse::PlaybackLatency {
                     sink_usec: self.shared.played_after.load(Ordering::Relaxed),
                     source_usec: 0,
-                    playing: p.playing && !p.corked,
+                    playing: p.is_sounding() && !p.corked,
                     local_time: q.now,
                     remote_time: SystemTime::now(),
                     write_offset: signed(p.written),
                     read_offset: signed(p.read),
-                    underrun_for: if p.playing { 0 } else { p.dry_for },
-                    playing_for: if p.playing { p.playing_for } else { 0 },
+                    underrun_for: if p.is_sounding() { 0 } else { p.dry_for },
+                    playing_for: if p.is_sounding() { p.playing_for } else { 0 },
                 });
             }
             Command::SetRecordStreamBufferAttr(q) => self.rec(seq, q.index, |r| {
@@ -414,6 +465,7 @@ impl Client {
                     }
                 });
                 if let Some(play) = self.shared.streams().play.get_mut(&(self.id, q.index)) {
+                    play.start_if_full();
                     play.request();
                 }
             }
@@ -440,7 +492,7 @@ impl Client {
             Some(PulseError::NoEntity)
         } else if !supported(spec) || channels != spec.channels {
             Some(PulseError::NotSupported)
-        } else if streams.of(self.id) >= MOST_STREAMS {
+        } else if streams.of(self.id) >= MOST_STREAMS || streams.count() >= MOST_STREAMS_IN_ALL {
             Some(PulseError::TooLarge)
         } else {
             streams.closing.then_some(PulseError::ConnectionTerminated)
@@ -576,7 +628,8 @@ fn fragment(asked: u32, spec: &SampleSpec) -> usize {
         return span(40, spec);
     }
     let len = frame_len(spec);
-    (asked as usize / len * len).clamp(span(5, spec), span(2000, spec))
+    let most = span(2000, spec).min(MOST_UNREAD_SOUND / 2 / len * len);
+    (asked as usize / len * len).clamp(span(5, spec), most)
 }
 
 fn rec_attr(fragment: usize) -> BufferAttr {
@@ -634,6 +687,34 @@ mod tests {
         assert_eq!(fragment(u32::MAX, &spec), 15_360);
     }
 
+    #[test]
+    fn a_length_or_a_time_that_cant_be_is_no_whole_command() {
+        assert!(is_whole(b"x\0\0\0\x02ab") && is_whole(b"PN") && is_whole(b"tname\0L\0\0\0\x01"));
+        for body in [&b"x\xff\xff\xff\xffab"[..], b"x\0\0", b"tname", b"L\0", b"m\x02\x01", b"?"] {
+            assert!(!is_whole(body), "{body:?}");
+        }
+        assert!(is_whole(b"T\0\0\0\x05\0\0\0\x05"));
+        assert!(!is_whole(b"T\0\0\0\x05\xff\xff\xff\xff"));
+    }
+
+    #[test]
+    fn a_first_message_sent_a_byte_at_a_time_has_one_time_limit() {
+        use std::io::Write;
+        let (mut slow, sock) = UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            let head = [100, u32::MAX, 0, 0, 0].map(u32::to_be_bytes).concat();
+            slow.write_all(&head).unwrap();
+            while slow.write_all(&[0]).is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        // The hundred bytes would take two seconds, each of them well in time.
+        let until = Instant::now() + Duration::from_millis(300);
+        assert_eq!(read_message(&mut Until(&sock, until), FIRST), Ok(None));
+        drop(sock);
+        sender.join().unwrap();
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -660,12 +741,31 @@ mod tests {
             }
             let piece = fragment(piece, &spec);
             prop_assert!(piece > 0 && piece.is_multiple_of(frame_len(&spec)));
+            prop_assert!(piece <= MOST_UNREAD_SOUND, "none would ever be sent");
         }
 
         #[test]
         fn any_bytes_are_read_as_a_message_or_refused(bytes: Vec<u8>) {
             if let Ok(Some((_, body))) = read_message(&mut bytes.as_slice(), COMMAND) {
                 prop_assert!(body.len() + pulse::DESCRIPTOR_SIZE <= bytes.len());
+            }
+        }
+
+        /// The crate may refuse it still, but neither panics nor takes more memory than it has.
+        #[test]
+        fn a_whole_command_can_be_given_to_the_crate(
+            command in 0u32..110,
+            values in prop::collection::vec(
+                (prop::sample::select(b"tNLBRrax10TUmvPVf".as_slice()), any::<[u8; 9]>()), 0..12,
+            ),
+        ) {
+            let mut body = [&b"L"[..], &command.to_be_bytes(), b"L\0\0\0\x01"].concat();
+            for (tag, value) in values {
+                body.push(tag);
+                body.extend(value);
+                if is_whole(&body) {
+                    let _ = Command::read_tag_prefixed(&mut Cursor::new(&body), VERSION);
+                }
             }
         }
     }

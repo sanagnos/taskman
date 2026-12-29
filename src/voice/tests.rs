@@ -33,8 +33,13 @@ struct Made {
     opened: AtomicUsize,
     /// The next microphone doesn't open.
     refuse: AtomicBool,
-    /// The open microphone goes away.
+    /// The open microphone goes away, once; or every one does, as soon as it opens.
     go: AtomicBool,
+    brief: AtomicBool,
+    /// How many samples of the tone a microphone hears before silence; 0 is no end.
+    only: AtomicUsize,
+    /// The speakers take nothing for now.
+    held: AtomicBool,
 }
 
 /// Sample `n` of a 440 Hz tone at half of full scale.
@@ -43,7 +48,9 @@ fn tone(n: usize, rate: u32) -> f32 {
     (n as f32 * 440.0 / rate as f32 * std::f32::consts::TAU).sin() * 0.5
 }
 
-/// Calls `f` every 10 ms, as a device calls its callback, until it's dropped.
+/// Calls `f` every 10 ms, as a device calls its callback, until it's dropped. On a busy machine it
+/// may be late and then catch up, and so may the server: a test can go by which samples came and
+/// in what order, never by when they did or the silence between them.
 struct Ticking(Arc<AtomicBool>, Option<JoinHandle<()>>, Arc<Made>, fn(&Made) -> &AtomicUsize);
 
 impl Ticking {
@@ -89,11 +96,13 @@ impl Devices for Fake {
             |m| &m.mics,
             move || {
                 said.called(Duration::from_millis(10));
-                if made.go.swap(false, Ordering::SeqCst) {
+                if made.go.swap(false, Ordering::SeqCst) || made.brief.load(Ordering::SeqCst) {
                     said.gone.store(true, Ordering::SeqCst);
                 }
-                for _ in 0..480 {
-                    to.push(tone(n, 48_000));
+                let only = made.only.load(Ordering::SeqCst);
+                // No more than there's room for: nothing is lost if the server is late.
+                for _ in 0..to.room().min(480) {
+                    to.push(if only == 0 || n < only { tone(n, 48_000) } else { 0.0 });
                     n += 1;
                 }
             },
@@ -111,6 +120,9 @@ impl Devices for Fake {
             |m| &m.speakers,
             move || {
                 said.called(Duration::from_millis(10));
+                if made.held.load(Ordering::SeqCst) {
+                    return;
+                }
                 let mut played = made.played.lock().unwrap();
                 for _ in 0..480 {
                     played.extend(from.pop_frame().unwrap_or_default());
@@ -375,6 +387,11 @@ fn nothing_is_answered_before_the_key() {
     let mut client = setup.connect();
     assert_eq!(client.record(VOICE).unwrap_err(), PulseError::AccessDenied);
     assert!(client.is_hung_up());
+    // A key said to be longer than what's there, which would take that much memory to read.
+    let mut client = setup.connect();
+    let auth = [&b"L\0\0\0\x08L\0\0\0\x01L\0\0\0\x20x\xff\xff\xff\xff"[..], &KEY].concat();
+    pulse::write_memblock(&mut client.sock, u32::MAX, &auth, 0).unwrap();
+    assert!(client.is_hung_up());
     // Sound, and bytes that are no command.
     for (channel, bytes) in [(0, [0; 8]), (u32::MAX, [0xff; 8])] {
         let mut client = setup.connect();
@@ -404,6 +421,8 @@ fn an_overlong_message_is_hung_up_on_before_it_comes() {
 #[test]
 fn the_microphone_is_heard_and_closes_after() {
     let setup = Setup::new();
+    // Less than a client may leave unread, so none of it is lost however late this one reads.
+    setup.fake.0.only.store(60_000, Ordering::SeqCst);
     let mut client = setup.client();
     let channel = client.record(VOICE).unwrap();
     let sound = client.hear(32_000);
@@ -432,16 +451,29 @@ fn a_corked_stream_leaves_the_microphone_closed() {
     client.hear(1);
 }
 
+/// Frame `n` of a sound with no two frames alike and none silent, so that one lost, repeated or
+/// out of place shows, and the silence of a late machine can be told from it.
+#[expect(clippy::cast_precision_loss, reason = "a second of frames")]
+fn numbered(n: usize) -> [f32; 2] {
+    let v = 0.1 + n as f32 / 100_000.0;
+    [v, -v]
+}
+
 #[test]
 fn sound_is_played_whole_and_a_drain_waits_for_it() {
+    // Sent as it's asked for, then the last of it while the speakers take nothing.
+    const ASKED: usize = 36_000;
+    const LAST: usize = 9_600;
     let setup = Setup::new();
     let mut client = setup.client();
     let made = client.play(CALL).unwrap();
-    let sound: Vec<u8> =
-        (0..24_000).flat_map(|n| [tone(n, 48_000); 2]).flat_map(f32::to_le_bytes).collect();
+    let bytes = |frames: std::ops::Range<usize>| -> Vec<u8> {
+        frames.flat_map(numbered).flat_map(f32::to_le_bytes).collect()
+    };
+    let sound = bytes(0..ASKED);
     let mut asked = made.requested_bytes as usize;
+    assert!(asked < sound.len(), "it has to ask for the rest");
     let mut left = sound.as_slice();
-    let start = Instant::now();
     while !left.is_empty() {
         let (now, later) = left.split_at(asked.min(left.len()));
         pulse::write_memblock(&mut client.sock, made.channel, now, 0).unwrap();
@@ -453,18 +485,37 @@ fn sound_is_played_whole_and_a_drain_waits_for_it() {
             }
         }
     }
-    client.ack(&Command::DrainPlaybackStream(made.channel)).unwrap();
-    assert!(start.elapsed() > Duration::from_millis(400), "it was all still to be played");
-    until("the last of it", || {
+
+    setup.fake.0.held.store(true, Ordering::SeqCst);
+    pulse::write_memblock(&mut client.sock, made.channel, &bytes(ASKED..ASKED + LAST), 0).unwrap();
+    let drain = client.send(&Command::DrainPlaybackStream(made.channel));
+    let ask = pulse::LatencyParams { channel: made.channel, now: SystemTime::now() };
+    let ask = Command::GetPlaybackLatency(ask);
+    let asked = client.send(&ask);
+    let (first, body) = loop {
+        if let Some(answer) = client.read().expect("the server hung up") {
+            break answer;
+        }
+    };
+    assert_eq!(first, asked, "the drain is answered only once everything has played");
+    let mut body = Cursor::new(body.unwrap());
+    let at: pulse::PlaybackLatency = TagStructReader::new(&mut body, VERSION).read().unwrap();
+    assert!(at.read_offset < at.write_offset, "{} of {}", at.read_offset, at.write_offset);
+
+    setup.fake.0.held.store(false, Ordering::SeqCst);
+    assert!(client.answer(drain).unwrap().is_empty());
+    let at: pulse::PlaybackLatency = client.ask(&ask).unwrap();
+    assert_eq!(at.read_offset, at.write_offset);
+    let played = || -> Vec<[f32; 2]> {
         let played = setup.fake.0.played.lock().unwrap();
-        played.iter().filter(|v| **v != 0.0).count() > 47_800
-    });
-    let played = setup.fake.0.played.lock().unwrap().clone();
-    let first = played.iter().position(|v| *v != 0.0).unwrap() / 2 * 2;
-    let left: Vec<_> = played[first..].iter().step_by(2).copied().take(23_900).collect();
-    let (pitch, loudest) = heard(&left, 48_000.0);
-    assert!((pitch - 440.0).abs() < 1.0, "{pitch} Hz: a gap or a repeat would change it");
-    assert!((loudest - 0.5).abs() < 0.001, "{loudest}");
+        played.as_chunks().0.iter().copied().filter(|frame| *frame != [0.0; 2]).collect()
+    };
+    until("the last of it", || played().len() >= ASKED + LAST);
+    let played = played();
+    assert_eq!(played.len(), ASKED + LAST);
+    for (n, frame) in played.into_iter().enumerate() {
+        assert_eq!(frame, numbered(n), "frame {n}: none lost, repeated or out of place");
+    }
 }
 
 #[test]
@@ -539,6 +590,34 @@ fn a_client_has_a_few_streams_at_most() {
 }
 
 #[test]
+fn clients_share_a_few_streams_at_most() {
+    let setup = Setup::new();
+    let mut clients: Vec<_> = (0..3).map(|_| setup.client()).collect();
+    for n in 0..super::server::MOST_STREAMS_IN_ALL {
+        let made = clients[n % 2]
+            .ask::<pulse::CreatePlaybackStreamReply>(&Client::play_command(CALL, true));
+        made.unwrap();
+    }
+    assert_eq!(clients[2].record(CALL).unwrap_err(), PulseError::TooLarge);
+    drop(clients.remove(0));
+    until("one leaves", || setup.shared().streams().count() < super::server::MOST_STREAMS_IN_ALL);
+    clients[1].record(CALL).unwrap();
+}
+
+#[test]
+fn one_streams_impossible_sound_leaves_the_others_heard() {
+    let setup = Setup::new();
+    let (mut bad, mut good) = (setup.client(), setup.client());
+    for (client, v) in [(&mut bad, f32::NAN), (&mut good, 0.25)] {
+        let made = client.play(CALL).unwrap();
+        let sound = v.to_le_bytes().repeat(made.requested_bytes as usize / 4);
+        pulse::write_memblock(&mut client.sock, made.channel, &sound, 0).unwrap();
+    }
+    let heard = || setup.fake.0.played.lock().unwrap().iter().filter(|v| **v == 0.25).count();
+    until("the good one", || heard() == 48_000);
+}
+
+#[test]
 fn clients_past_the_most_are_turned_away() {
     let setup = Setup::new();
     let mut clients: Vec<_> = (0..super::MOST_CLIENTS).map(|_| setup.client()).collect();
@@ -592,7 +671,7 @@ fn a_microphone_that_cant_be_opened_ends_the_stream_but_not_the_client() {
     client.record(VOICE).unwrap();
     client.hear(1);
     // One that goes as soon as it opens isn't tried for ever.
-    setup.fake.0.go.store(true, Ordering::SeqCst);
+    setup.fake.0.brief.store(true, Ordering::SeqCst);
     assert!(matches!(client.event(), Command::RecordStreamKilled(_)));
 }
 

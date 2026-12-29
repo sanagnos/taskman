@@ -1,6 +1,7 @@
-//! Voice on a remote box: a small stand-in for a PulseAudio server that lends this computer's
-//! microphone and speakers to the programs on the box, which reach its socket over ssh. It offers
-//! one microphone and one speaker and nothing else, to clients that have the key.
+//! Voice on a remote box: a small stand-in for a PulseAudio server that runs on the
+//! user's computer and lends its microphone and speakers to the programs on the box, which reach
+//! its socket over ssh. It offers one microphone and one speaker and nothing else, to clients that
+//! have the key.
 //!
 //! The process that runs it holds the microphone. It's to be a command of its own, never the
 //! TUI: then the microphone closes when that process ends, however it ends, and a fault here
@@ -95,7 +96,8 @@ impl Server {
         !self.sound.is_finished()
     }
 
-    /// Ends every stream and closes the devices. True once they're closed, which a device that
+    /// Ends every stream and closes the devices, for a process that's about to end: clients aren't
+    /// told, and the socket and its file stay. True once the devices are closed, which one that
     /// hangs may not be in time: then only the end of the process closes it.
     pub fn close(&self, within: Duration) -> bool {
         self.inner.shared.close();

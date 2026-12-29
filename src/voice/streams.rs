@@ -28,7 +28,7 @@ const LINGER: Duration = Duration::from_secs(2);
 /// The most a client may leave unread. Recorded sound stops at less (`Rec::unread_limit`), so
 /// only a client that asks and asks without reading the answers gets here, and it's cut off.
 const MOST_UNREAD: usize = 5 << 20;
-const MOST_UNREAD_SOUND: usize = 4 << 20;
+pub const MOST_UNREAD_SOUND: usize = 4 << 20;
 
 /// Takes a lock whether or not a thread panicked with it: a stream left half changed sounds wrong
 /// at worst, and the streams must still be there to be taken away.
@@ -212,6 +212,8 @@ pub struct Play {
     asked: usize,
     waiting: VecDeque<u8>,
     rate: Rate,
+    /// It ran dry and nothing has been written since.
+    dry: bool,
     ran_dry: u32,
 }
 
@@ -239,6 +241,7 @@ impl Play {
             asked: attr.target_length as usize,
             waiting: VecDeque::new(),
             rate: Rate::default(),
+            dry: false,
             ran_dry: 0,
         }
     }
@@ -256,9 +259,24 @@ impl Play {
         let over = over.next_multiple_of(frame_len(&self.spec)).min(self.waiting.len());
         self.waiting.drain(..over);
         self.read += over as u64;
+        if self.dry && !self.is_empty() {
+            self.dry = false;
+            self.playing_for = 0;
+        }
+        self.start_if_full();
+    }
+
+    /// Also for a command that stops it or changes how much is enough: with the buffer full the
+    /// client writes nothing more to start it.
+    pub fn start_if_full(&mut self) {
         if self.waiting.len() >= self.attr.pre_buffering as usize {
             self.start();
         }
+    }
+
+    /// Whether there's sound to play. With no `pre_buffering` it goes on playing while it's dry.
+    pub fn is_sounding(&self) -> bool {
+        self.playing && !self.dry
     }
 
     pub fn start(&mut self) {
@@ -272,7 +290,6 @@ impl Play {
     pub fn flush(&mut self) {
         self.waiting.clear();
         self.read = self.written;
-        self.asked = 0;
         self.rate = Rate::default();
         self.playing = false;
         self.drained();
@@ -310,7 +327,7 @@ impl Play {
     /// Adds its sound to `mix`.
     fn mix(&mut self, mix: &mut [Frame], rate: u32) {
         let len = frame_len(&self.spec) as u64;
-        if self.corked || !self.playing {
+        if self.corked || !self.is_sounding() {
             self.dry_for += mix.len() as u64 * len;
             return;
         }
@@ -334,6 +351,7 @@ impl Play {
             if self.drain.is_some() {
                 self.drained();
             } else {
+                self.dry = true;
                 self.ran_dry += 1;
                 self.dry_for = 0;
                 self.playing = self.attr.pre_buffering == 0;
@@ -368,6 +386,10 @@ impl Streams {
 
     pub fn of(&self, client: u32) -> usize {
         self.rec.keys().chain(self.play.keys()).filter(|k| k.0 == client).count()
+    }
+
+    pub fn count(&self) -> usize {
+        self.rec.len() + self.play.len()
     }
 }
 
@@ -499,5 +521,107 @@ pub fn run<D: Devices>(shared: &Shared, devices: &Arc<D>) {
             (shared.log)(&format!("the speakers ran short {short} times"));
         }
         std::thread::sleep(TURN);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pulseaudio::protocol::SampleFormat;
+
+    const SPEC: SampleSpec =
+        SampleSpec { format: SampleFormat::Float32Le, channels: 2, sample_rate: 48_000 };
+
+    /// What a client was sent, with nobody writing it to the client.
+    fn sent(out: &Out) -> Vec<Command> {
+        let messages = std::mem::take(&mut lock(&out.queue).messages);
+        let command = |m: Vec<u8>| {
+            let mut body = std::io::Cursor::new(&m[pulse::DESCRIPTOR_SIZE..]);
+            Command::read_tag_prefixed(&mut body, 32).unwrap().1
+        };
+        messages.into_iter().map(command).collect()
+    }
+
+    fn out() -> Arc<Out> {
+        Arc::new(Out::new(UnixStream::pair().unwrap().0, 32))
+    }
+
+    /// A stream with a buffer of a hundred frames.
+    fn play(pre_buffering: u32) -> Play {
+        let attr = BufferAttr {
+            max_length: 1600,
+            target_length: 800,
+            pre_buffering,
+            minimum_request_length: 80,
+            fragment_size: 0,
+        };
+        Play::new(out(), 0, SPEC, attr, false)
+    }
+
+    fn turn(play: &mut Play, frames: usize) -> usize {
+        let mut mix = vec![[0.0; 2]; frames];
+        play.mix(&mut mix, 48_000);
+        mix.iter().filter(|frame| frame[0] != 0.0).count()
+    }
+
+    fn sound(frames: usize) -> Vec<u8> {
+        [0.5f32.to_le_bytes(); 2].concat().repeat(frames)
+    }
+
+    fn underflows(play: &Play) -> usize {
+        sent(&play.out).iter().filter(|c| matches!(c, Command::Underflow(_))).count()
+    }
+
+    #[test]
+    fn running_dry_is_said_once_until_more_comes() {
+        for before in [0, 800] {
+            let mut play = play(before);
+            for _ in 0..2 {
+                play.write(&sound(100));
+                assert!(play.is_sounding());
+                assert_eq!((0..9).map(|_| turn(&mut play, 30)).sum::<usize>(), 100);
+                assert_eq!(underflows(&play), 1);
+                assert!(!play.is_sounding() && play.dry_for > 0);
+            }
+            assert_eq!(play.ran_dry, 2);
+        }
+    }
+
+    #[test]
+    fn a_full_buffer_plays_when_what_is_enough_changes() {
+        let mut play = play(800);
+        play.write(&sound(100));
+        play.playing = false;
+        play.start_if_full();
+        assert_eq!(turn(&mut play, 10), 10);
+        play.playing = false;
+        play.start_if_full();
+        assert_eq!(turn(&mut play, 10), 0, "90 frames aren't enough");
+        play.attr.pre_buffering = 0;
+        play.start_if_full();
+        assert_eq!(turn(&mut play, 10), 10);
+    }
+
+    #[test]
+    fn a_flush_asks_for_no_more_than_the_target() {
+        let mut play = play(800);
+        play.write(&sound(60));
+        play.flush();
+        let asked: Vec<_> = sent(&play.out);
+        let request = Command::Request(pulse::Request { channel: 0, length: 480 });
+        assert_eq!(asked, [request], "the other 40 frames were asked for already");
+    }
+
+    #[test]
+    fn a_client_that_reads_no_sound_loses_what_is_past_three_seconds() {
+        let out = out();
+        let mut rec = Rec::new(out.clone(), SPEC, false, 3840);
+        for _ in 0..1000 {
+            rec.feed(0, &[0.5; 480], 48_000);
+        }
+        let second = 48_000 * 8;
+        assert!(out.unread() <= 3 * second && rec.sent > 2 * second as u64, "{}", rec.sent);
+        assert_eq!(rec.sent + rec.dropped, 10 * second as u64);
+        assert!(!lock(&out.queue).closed, "it's late, and no more than that");
     }
 }

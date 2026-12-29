@@ -77,7 +77,12 @@ fn sample(format: SampleFormat, b: &[u8]) -> f32 {
         SampleFormat::S32Le => {
             i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0
         }
-        SampleFormat::Float32Le => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        // A client's floats can be anything, and one stream's mustn't silence the others it's
+        // mixed with.
+        SampleFormat::Float32Le => match f32::from_le_bytes([b[0], b[1], b[2], b[3]]) {
+            v if v.is_finite() => v.clamp(-4.0, 4.0),
+            _ => 0.0,
+        },
         _ => 0.0,
     }
 }
@@ -99,7 +104,7 @@ pub fn encode(spec: &SampleSpec, v: f32, out: &mut Vec<u8>) {
 }
 
 /// Turns the sound down while it's over full scale, and slowly up again, rather than cut the tops
-/// off its waves, which crackles. A MacBook's microphone has been seen at twice full scale.
+/// off its waves, which crackles. A microphone can go over full scale.
 pub struct Limiter {
     gain: f32,
     /// The loudest sample so far, before turning it down.
