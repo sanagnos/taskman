@@ -1,10 +1,9 @@
 //! What every dialog that opens by itself, or asks about text someone else wrote, goes by before
-//! it takes an answer: keys typed for something else are kept from it (`Guard`), and a yes waits
+//! it takes an answer: the Enter that ends a line being typed isn't one (`Guard`), and a yes waits
 //! until all of its text has been on screen (`Seen`). Also the line of requests waiting for their
 //! dialogs (`App::ask_user`), which one session can't fill, and declining all of a session's.
 
-use super::hold::KeyHold;
-use super::{ASK_ARMS, AgentAsk, App, Asking, Mode, Scroll};
+use super::{AgentAsk, App, Asking, Mode, Scroll};
 use crate::store::Ticket;
 use crate::{add, untrusted, util};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -15,14 +14,6 @@ use std::time::{Duration, Instant};
 /// How long after the last key of a line typed into a session a dialog that opens still takes
 /// that line for unfinished.
 const LINE: Duration = Duration::from_secs(30);
-/// The wait of a dialog in a run (`App::in_a_run`), in place of `ASK_ARMS`. No terminal tells
-/// taskman a key's repeat from a press, so this is what keeps an Enter held down on one dialog from
-/// answering the next: it must outlast the wait before a key's first repeat, 0.5 s to 0.66 s unless
-/// the user made it longer. On a keyboard set to over 1.1 s it doesn't, nor `ASK_ARMS` over 1.5 s.
-pub(super) const RUN_ARMS: Duration = Duration::from_millis(1100);
-/// How long after an answer the next dialog still opens straight after it: it takes one pass of the
-/// loop, unless something held it up, and then it opens by itself.
-const RUN: Duration = Duration::from_secs(1);
 /// How many letters make a line: fewer answer a CLI's own menu or prompt, which takes no Enter.
 const LETTERS: usize = 3;
 /// The most requests of one session that wait for the user at a time.
@@ -32,54 +23,23 @@ const NO_MORE: Duration = Duration::from_secs(5 * 60);
 /// With ctrl, declines all that a session asks for: no letter alone, which text would hold.
 pub(super) const DECLINE_ALL: KeyCode = KeyCode::Char('x');
 
-/// Keeps keys typed for a session, or for the form before it, from answering a dialog that just
-/// opened. It takes no answer until the keyboard has been quiet for `ASK_ARMS`: every key starts
-/// that wait again, whatever it's for, except one that scrolls a dialog the keyboard has been
-/// quiet at before. That alone lets through the Enter that ends a sentence after a pause, so text
-/// typed at the dialog, or into a session just before it opened, makes the next Enter the end of
-/// that text and not an answer. In a run of dialogs the wait is `RUN_ARMS`, until a key comes that
-/// answers and scrolls nothing here.
+/// Keeps the Enter that ends a line of text, typed at a dialog or into a session just before it
+/// opened, from answering it. Any other answers at once, one meant for something else included.
 #[derive(Clone, Copy, Debug)]
 pub struct Guard {
-    hold: KeyHold,
-    /// How long the keyboard must be quiet: `ASK_ARMS`, or `RUN_ARMS`.
-    wait: Duration,
-    /// The keyboard has been quiet once since it opened: what scrolls it now is meant for it.
-    met: bool,
     /// Text was typed, and no Enter since.
     typed: bool,
-    /// A key was dropped, so the dialog says what it waits for.
-    dropped: bool,
-}
-
-/// Why Enter wouldn't answer a dialog now, for its hint.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Waits {
-    /// Text was typed: the next Enter ends it.
-    Line,
-    /// The keyboard hasn't been quiet long enough.
-    Quiet,
 }
 
 impl Guard {
     /// For a dialog that opens now; `typing`: a line typed elsewhere is unfinished.
     pub fn new(typing: bool) -> Guard {
-        Guard::waiting(ASK_ARMS, typing)
+        Guard { typed: typing }
     }
 
-    /// For a dialog that opens straight after the user answered another.
-    pub(super) fn in_a_run(typing: bool) -> Guard {
-        Guard::waiting(if typing { ASK_ARMS } else { RUN_ARMS }, typing)
-    }
-
-    fn waiting(wait: Duration, typed: bool) -> Guard {
-        Guard { hold: KeyHold::from_now(wait), wait, met: false, typed, dropped: false }
-    }
-
-    /// Whether `key` may answer the dialog: one that then doesn't is `missed`. One that scrolls
-    /// `view` never does, and nor does text, but for the letter `yes` where the dialog takes one.
+    /// Whether `key` may answer the dialog. One that scrolls `view` never does, and nor does text, but
+    /// for the letter `yes` where the dialog takes one.
     pub fn lets(&mut self, key: &KeyEvent, view: &mut Scroll, yes: Option<char>) -> bool {
-        self.settle();
         // Shift alone, as some terminals report it.
         if matches!(key.code, KeyCode::Modifier(_)) {
             return false;
@@ -90,73 +50,30 @@ impl Guard {
             KeyCode::Enter => !key.modifiers.is_empty(),
             _ => false,
         };
-        let was = view.top;
         // Reading can start at once. Letters are text, though `view` takes some.
         if !text && view.key(key.code) {
-            if !self.met || view.top == was {
-                self.missed();
-            }
             return false;
         }
-        // Meant for something else, so the user isn't just answering one dialog after another.
-        if text || !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
-            self.wait = ASK_ARMS;
-        }
-        if text
-            && !self.typed
-            && !self.hold.held()
-            && yes.is_some_and(|c| key.code == KeyCode::Char(c))
-        {
+        if text && !self.typed && yes.is_some_and(|c| key.code == KeyCode::Char(c)) {
             return true;
         }
         let ends = key.code == KeyCode::Enter && self.typed && !text;
-        // Or a key held down since before the dialog opened.
-        if text || ends || self.hold.held() || key.kind == KeyEventKind::Repeat {
+        // Or a key held down, where the terminal says so.
+        if text || ends || key.kind == KeyEventKind::Repeat {
             self.typed = text || self.typed && !ends;
-            self.missed();
             return false;
         }
         true
     }
 
-    /// A key came that did nothing here: the wait starts again.
-    pub fn missed(&mut self) {
-        self.hold = KeyHold::from_now(self.wait);
-        self.dropped = true;
-    }
-
-    /// Whether the wait ends now.
-    fn settle(&mut self) -> bool {
-        let over = self.hold.settle();
-        self.met |= over;
-        over
-    }
-
     /// Text was pasted at the dialog: typed, as far as the next Enter goes.
     pub fn pasted(&mut self) {
-        self.wait = ASK_ARMS;
-        self.missed();
         self.typed = true;
     }
 
-    pub fn waits(&self) -> Option<Waits> {
-        match self {
-            _ if self.typed => Some(Waits::Line),
-            _ if self.dropped && self.hold.held() => Some(Waits::Quiet),
-            _ => None,
-        }
-    }
-
-    /// For tests: as if it had been quiet for most of the wait.
-    #[cfg(test)]
-    pub fn nearly_quiet(&mut self) {
-        self.hold.end_at(Instant::now() + ASK_ARMS / 2);
-    }
-
-    /// For tests: as if the keyboard had been quiet long enough.
-    #[cfg(test)]
-    pub fn quiet(&mut self) {
-        self.hold.end_at(Instant::now());
+    /// Whether the next Enter ends typed text, for the dialog's hint.
+    pub fn typed(&self) -> bool {
+        self.typed
     }
 }
 
@@ -299,18 +216,6 @@ impl App {
         self.line.is_some_and(|l| l.letters >= LETTERS && l.at.elapsed() < LINE)
     }
 
-    /// Notes that the user answered a dialog, for the next one if it's waiting already. One that
-    /// comes later opens by itself, however soon: nothing told the user to expect it.
-    pub(super) fn answered_ask(&mut self) {
-        self.answered = (!self.asking.is_empty()).then(Instant::now);
-    }
-
-    /// Whether a dialog that opens now does so straight after the user answered another, with no
-    /// key or paste since (`on_key` and `on_paste` clear it).
-    pub(super) fn in_a_run(&mut self) -> bool {
-        self.answered.take().is_some_and(|at| at.elapsed() < RUN)
-    }
-
     /// The guard of the dialog open now, if it has one.
     pub(crate) fn guard(&mut self) -> Option<&mut Guard> {
         match &mut self.mode {
@@ -318,23 +223,6 @@ impl App {
             #[cfg(target_os = "linux")]
             Mode::OfferConfig(offer) => Some(&mut offer.guard),
             _ => None,
-        }
-    }
-
-    /// How long until the dialog open now takes an answer, for the event loop's wait (`tick_in`):
-    /// its hint says so then.
-    pub(super) fn guard_ends_in(&self) -> Option<Duration> {
-        match &self.mode {
-            Mode::ConfirmAgent(ask) => ask.guard.hold.ends_in(),
-            #[cfg(target_os = "linux")]
-            Mode::OfferConfig(offer) => offer.guard.hold.ends_in(),
-            _ => None,
-        }
-    }
-
-    pub(super) fn follow_guard(&mut self) {
-        if self.guard().is_some_and(|g| g.settle()) {
-            self.dirty.store(true, Ordering::Relaxed);
         }
     }
 
@@ -416,14 +304,6 @@ impl App {
         if self.typed_in.remove(&(t.repo.clone(), t.key.clone())) {
             let to = Asker(add::from(&t.key, Some(t)), Some(t.repo.clone()));
             self.refusing.retain(|(who, _)| *who != to);
-        }
-    }
-
-    /// The input read next was held back in the terminal: what's in it was typed before now,
-    /// perhaps before the dialog opened.
-    pub fn input_was_held(&mut self) {
-        if let Some(guard) = self.guard() {
-            guard.missed();
         }
     }
 

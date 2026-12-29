@@ -4,21 +4,21 @@
 //! the choices it offers. The selection stays where it was, which is where `prefix W` returns to.
 //!
 //! A session that comes to be shown takes no keys until the keyboard has been quiet for a moment
-//! (`ASK_ARMS`, or `PICK_ARMS` for one the user picked): each key or paste dropped meanwhile starts
-//! the wait again. So what was typed for the last one, or right after `prefix W`, can't land in a
-//! prompt not seen yet, however long the typing goes on. Once the shown one stops waiting
-//! (answered here or in its own pane, moved on, ended or closed), the next one takes its place.
+//! (`ARMS`): each key or paste dropped meanwhile starts the wait again. So what was typed for the
+//! last one, or right after `prefix W`, can't land in a prompt not seen yet, however long the typing
+//! goes on. Once the shown one stops waiting (answered here or in its own pane, moved on, ended or
+//! closed), the next one takes its place.
 
 use super::hold::KeyHold;
-use super::{ASK_ARMS, App, Id, Mode};
+use super::{App, Id, Mode};
 use crate::keys;
 use crossterm::event::{KeyCode, KeyEvent};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// How long a session the user picked (`prefix ↑/↓`, a click) takes no keys: shorter than
-/// `ASK_ARMS`, since the user chose it, but enough that a key typed with the pick lands nowhere.
-pub const PICK_ARMS: Duration = Duration::from_millis(500);
+/// How long the keyboard must be quiet before a session that has just come to be shown takes keys:
+/// enough that a key typed for the last one, or with the pick, lands nowhere.
+const ARMS: Duration = Duration::from_millis(500);
 
 /// The view while it's open; its rows are worked out from the sessions each time, so they follow
 /// the hooks as they arrive.
@@ -28,7 +28,7 @@ pub struct Answer {
     pub shown: Option<Id>,
     /// Its row when last seen there, where the next one is taken from once it leaves.
     pub at: usize,
-    /// Keys dropped until the keyboard has been quiet for `ASK_ARMS`, or `PICK_ARMS`.
+    /// Keys dropped until the keyboard has been quiet for `ARMS`.
     pub arming: KeyHold,
     /// The user chose the session shown: picked it (`prefix ↑/↓`, a click) or sent it a key or a
     /// paste. One that showed by itself may not set the clipboard (`sync_clipboard_owner`), and
@@ -41,9 +41,9 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// The view showing `shown`, row `at`, taking keys `arms` from now.
-    fn showing(shown: Option<Id>, at: usize, arms: Duration) -> Answer {
-        let arming = if shown.is_some() { KeyHold::from_now(arms) } else { KeyHold::off(arms) };
+    /// The view showing `shown`, row `at`, taking keys `ARMS` from now.
+    fn showing(shown: Option<Id>, at: usize) -> Answer {
+        let arming = if shown.is_some() { KeyHold::from_now(ARMS) } else { KeyHold::off(ARMS) };
         Answer { shown, at, arming, chosen: false, top: 0, scrolled_to: None }
     }
 }
@@ -87,7 +87,7 @@ impl App {
         };
         // Armed as one that shows by itself: `prefix W 1` typed in one go answers nothing unseen.
         let shown = self.id_of(rows[row]);
-        self.mode = Mode::Answer(Box::new(Answer::showing(Some(shown), row, ASK_ARMS)));
+        self.mode = Mode::Answer(Box::new(Answer::showing(Some(shown), row)));
         self.selection = None;
         self.to_live(rows[row]);
     }
@@ -136,7 +136,7 @@ impl App {
         let next = match (at, here) {
             (Some(_), Some(row)) => {
                 self.to_live(rows[row]);
-                Some(Answer::showing(Some(self.id_of(rows[row])), row, ASK_ARMS))
+                Some(Answer::showing(Some(self.id_of(rows[row])), row))
             }
             (Some(at), None) => (at != q.at).then(|| Answer { at, ..(**q).clone() }),
             // Gone from the list: the next one shows, or none once none waits.
@@ -146,10 +146,7 @@ impl App {
                 if let Some(r) = row {
                     self.to_live(rows[r]);
                 }
-                Some(Answer {
-                    scrolled_to: None,
-                    ..Answer::showing(id, row.unwrap_or(0), ASK_ARMS)
-                })
+                Some(Answer { scrolled_to: None, ..Answer::showing(id, row.unwrap_or(0)) })
             }
             (None, _) => None,
         };
@@ -177,7 +174,7 @@ impl App {
         let id = self.id_of(i);
         if let Mode::Answer(q) = &mut self.mode {
             let top = q.top;
-            **q = Answer { top, chosen: true, ..Answer::showing(Some(id), row, PICK_ARMS) };
+            **q = Answer { top, chosen: true, ..Answer::showing(Some(id), row) };
         }
         self.to_live(i);
     }

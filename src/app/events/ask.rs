@@ -2,12 +2,11 @@
 //! one: `app/ask.rs`.
 
 use super::*;
-use crate::app::ASK_ARMS;
-use crate::app::ask::{Line, MAX_WAITING, RUN_ARMS, Waits};
+use crate::app::ask::{Line, MAX_WAITING};
 use crate::app::test_support::{cells, notifications};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use proptest::prelude::*;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 fn board_app() -> App {
     let mut app = acme_app();
@@ -52,59 +51,34 @@ fn open(app: &App) -> bool {
     matches!(app.mode, Mode::ConfirmAgent(_))
 }
 
-/// The keyboard has been quiet for long enough.
-fn quiet(app: &mut App) {
-    app.guard().unwrap().quiet();
-}
-
 fn type_text(app: &mut App, text: &str) {
     text.chars().for_each(|c| app.on_key(key(KeyCode::Char(c))));
 }
 
-fn enter(app: &mut App) {
-    answer(app, KeyCode::Enter);
-}
-
-/// Presses `code`, and waits for the thread that posts a decision it approved: one still writing as
+/// Presses Enter, and waits for the thread that posts a decision it approved: one still writing as
 /// the test ends could leave its folder behind.
-fn answer(app: &mut App, code: KeyCode) {
-    app.on_key(key(code));
+fn enter(app: &mut App) {
+    app.on_key(key(KeyCode::Enter));
     for posting in app.posting.drain(..) {
         posting.join().unwrap();
     }
 }
 
-/// A sentence typed through the dialog as it opens, a pause in it or before its Enter: that Enter
-/// ends the sentence in every dialog, and the next one, after a pause, answers.
+/// A sentence typed through the dialog as it opens: its Enter ends it in every dialog, and the next
+/// one answers.
 #[test]
 fn the_enter_that_ends_a_typed_line_approves_nothing() {
     for item in each_kind("Use JSON") {
-        // The sentence typed in one go, however long: each key starts the wait again.
-        let mut app = opened(&item);
-        draw(&mut app, 120, 60);
-        for c in "please fix the login test".chars() {
-            app.guard().unwrap().nearly_quiet();
-            app.on_key(key(KeyCode::Char(c)));
-            assert!(app.guard_ends_in().unwrap() > Duration::from_millis(1400));
-        }
-        enter(&mut app);
-        assert!(open(&app), "typed ahead: {item}");
-
-        // A pause before the Enter, and one in the middle, with letters that scroll or say yes.
-        for (before, after) in [("fix it", ""), ("", "yes just skip it"), ("fix", " it")] {
+        // With letters that scroll or say yes too.
+        for text in ["fix it", "yes just skip it"] {
             let mut app = opened(&item);
             draw(&mut app, 120, 60);
-            type_text(&mut app, before);
-            quiet(&mut app);
-            type_text(&mut app, after);
+            type_text(&mut app, text);
             let screen = draw(&mut app, 120, 60);
-            assert!(screen.contains("press it, pause, press it again"), "{screen}");
+            assert!(screen.contains("press it twice"), "{screen}");
             enter(&mut app);
-            assert!(open(&app), "{before:?} {after:?}: {item}");
-            enter(&mut app);
-            assert!(open(&app), "a second Enter straight after it: {item}");
-            assert!(draw(&mut app, 120, 60).contains(", after a pause"));
-            quiet(&mut app);
+            assert!(open(&app), "{text:?}: {item}");
+            assert!(!draw(&mut app, 120, 60).contains("press it twice"));
             enter(&mut app);
             assert!(!open(&app), "never answered: {item}");
         }
@@ -122,7 +96,7 @@ fn a_line_begun_before_the_dialog_opened_is_ended_by_its_enter() {
         asks("0001", "ENG-61", &decision("ENG-61", "Use JSON"));
         app.take_inbox();
         app.ask_next();
-        armed(&mut app);
+        show(&mut app);
         enter(&mut app);
         open(&app)
     };
@@ -186,185 +160,35 @@ fn a_typed_line_ends_once_for_the_dialogs_in_a_row() {
         app.ask_next();
         for _ in 0..presses {
             assert!(open(&app));
-            armed(&mut app);
+            show(&mut app);
             enter(&mut app);
         }
         assert!(!open(&app), "it took more than {presses}");
     }
 }
 
-/// An Enter held down since before the dialog opened never answers it, nor the next one.
+/// Enter answers a dialog as soon as it's on screen, and the next as soon as that is: one press
+/// each, with no wait. A repeat the terminal reports as one answers none.
 #[test]
-fn a_held_enter_answers_nothing() {
-    let mut app = opened(&decision("ENG-61", "Use JSON"));
-    draw(&mut app, 120, 60);
-    for _ in 0..100 {
-        app.guard().unwrap().nearly_quiet();
-        enter(&mut app);
-        assert!(app.guard_ends_in().unwrap() > Duration::from_millis(1400));
-    }
-    quiet(&mut app);
-    app.on_key(KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat));
-    assert!(open(&app));
-    quiet(&mut app);
-    enter(&mut app);
-    assert!(!open(&app));
-}
-
-/// `board_app` with a request of each kind, and `more` decisions, waiting, and the first's dialog
-/// open and answered with `with`: the next is up to `ask_next`.
-fn answered_one(more: usize, with: KeyCode) -> App {
+fn an_enter_answers_each_dialog_as_it_opens() {
     let mut app = board_app();
-    let decisions = (0..more).map(|n| decision("ENG-61", &format!("Rule {n}")));
-    for (n, item) in decisions.chain(each_kind("Use JSON")).enumerate() {
-        asks(&format!("{n:04}"), "ENG-61", &item);
+    for (n, item) in each_kind("Use JSON").iter().enumerate() {
+        asks(&format!("{n:04}"), "ENG-61", item);
     }
     app.take_inbox();
-    app.ask_next();
-    assert_eq!(wait_left(&app), ASK_ARMS, "nothing was answered before it");
-    armed(&mut app);
-    answer(&mut app, with);
-    assert!(!open(&app));
-    app
-}
-
-/// Which wait the dialog open now has just started.
-fn wait_left(app: &App) -> Duration {
-    let left = app.guard_ends_in().expect("no wait");
-    let wait = if left > RUN_ARMS { ASK_ARMS } else { RUN_ARMS };
-    assert!(left + Duration::from_millis(300) > wait, "{left:?}");
-    wait
-}
-
-/// Each dialog that was waiting as the user answered the one before, of whatever kind, takes the
-/// short wait, which an answer pressed too early starts again.
-#[test]
-fn dialogs_in_a_run_take_a_shorter_wait() {
-    for with in [KeyCode::Enter, KeyCode::Esc] {
-        let mut app = answered_one(2, with);
-        for left in (0..4).rev() {
-            app.ask_next();
-            assert_eq!(wait_left(&app), RUN_ARMS);
-            draw(&mut app, 120, 60);
-            app.guard().unwrap().nearly_quiet();
-            enter(&mut app);
-            assert!(open(&app), "a double press");
-            assert_eq!(wait_left(&app), RUN_ARMS);
-            quiet(&mut app);
-            answer(&mut app, with);
-            assert!(!open(&app));
-            assert_eq!(app.requests_waiting(), left);
-        }
-        // The run is over: the next opens by itself, however soon it comes.
-        asks("0009", "ENG-61", &decision("ENG-61", "Use TOML"));
-        app.take_inbox();
+    for left in (0..3).rev() {
         app.ask_next();
-        assert_eq!(wait_left(&app), ASK_ARMS);
-        app.end_asks();
-    }
-}
-
-/// An Enter held down on one dialog, on a terminal that reports its repeats as presses: the wait
-/// outlasts the time before the first, unless that's set to over 1.1 s, and each starts it again.
-#[test]
-fn an_enter_held_in_a_run_answers_no_other() {
-    assert!(RUN_ARMS >= Duration::from_millis(1100));
-    let mut app = answered_one(0, KeyCode::Enter);
-    app.ask_next();
-    draw(&mut app, 120, 60);
-    for _ in 0..50 {
-        app.guard().unwrap().nearly_quiet();
         enter(&mut app);
-        assert!(open(&app));
-        assert_eq!(wait_left(&app), RUN_ARMS);
+        assert!(open(&app), "before a frame showed it");
+        draw(&mut app, 120, 60);
+        let held =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+        app.on_key(held);
+        assert!(open(&app), "a repeat");
+        enter(&mut app);
+        assert!(!open(&app));
+        assert_eq!(app.requests_waiting(), left);
     }
-}
-
-/// Someone who types in a run, or presses what answers nothing here, gets the full wait back.
-#[test]
-fn typing_in_a_run_brings_the_full_wait_back() {
-    let presses: [&dyn Fn(&mut App); 5] = [
-        &|app| type_text(app, "f"),
-        &|app| app.on_paste("fix it"),
-        &|app| app.on_key(key(KeyCode::Backspace)),
-        &|app| app.on_key(key(KeyCode::Down)),
-        &|app| app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
-    ];
-    for (n, press) in presses.iter().enumerate() {
-        for late in [false, true] {
-            let mut app = answered_one(0, KeyCode::Enter);
-            app.ask_next();
-            draw(&mut app, 120, 60);
-            if late {
-                quiet(&mut app);
-            }
-            press(&mut app);
-            assert_eq!(wait_left(&app), ASK_ARMS, "{n}");
-            enter(&mut app);
-            assert!(open(&app), "{n}");
-            assert_eq!(wait_left(&app), ASK_ARMS, "{n}: its Enter");
-        }
-        // Before the next one is open: it went to the session.
-        let mut app = answered_one(0, KeyCode::Enter);
-        press(&mut app);
-        app.ask_next();
-        assert_eq!(wait_left(&app), ASK_ARMS, "{n}");
-    }
-}
-
-/// Esc answers the first dialog and leaves the line begun in a session: the next waits in full, and
-/// so does one held up since the answer.
-#[test]
-fn a_line_left_unfinished_or_a_delay_ends_the_run() {
-    let mut app = answered_one(0, KeyCode::Esc);
-    app.line = ago(1.0).map(Line::typed_at);
-    app.ask_next();
-    assert_eq!(wait_left(&app), ASK_ARMS);
-    armed(&mut app);
-    enter(&mut app);
-    assert!(open(&app), "it ended the line");
-
-    let mut app = answered_one(0, KeyCode::Enter);
-    app.answered = ago(1.1);
-    app.ask_next();
-    assert_eq!(wait_left(&app), ASK_ARMS);
-}
-
-/// A request refused as its dialog would open ends the run: what comes after it wasn't waiting.
-#[test]
-fn a_request_refused_in_a_run_ends_it() {
-    let mut app = board_app();
-    for n in 0..2 {
-        asks(&format!("{n:04}"), "ENG-61", &decision("ENG-61", &format!("Rule {n}")));
-    }
-    app.take_inbox();
-    app.ask_next();
-    armed(&mut app);
-    app.on_key(key(KeyCode::Esc));
-    app.projects[0].message_board = false;
-    app.ask_next();
-    assert!(!open(&app) && !reply("0001")[0].ok);
-    let [_, _, new] = each_kind("Use JSON");
-    asks("0002", "ENG-61", &new);
-    app.take_inbox();
-    app.ask_next();
-    assert_eq!(wait_left(&app), ASK_ARMS);
-}
-
-/// The hint changes when the wait is over, so the loop wakes and draws for it.
-#[test]
-fn the_end_of_the_wait_is_drawn() {
-    let mut app = opened(&decision("ENG-61", "Use JSON"));
-    enter(&mut app);
-    draw(&mut app, 120, 60);
-    app.take_redraw();
-    quiet(&mut app);
-    assert_eq!(app.guard_ends_in(), Some(Duration::ZERO));
-    app.follow_guard();
-    assert!(app.dirty.load(std::sync::atomic::Ordering::Relaxed));
-    let screen = draw(&mut app, 120, 60);
-    assert!(screen.contains("Enter post   Esc"), "{screen}");
-    assert_eq!(app.guard().unwrap().waits(), None::<Waits>);
 }
 
 /// Enter waits until all of the text has been on screen, whichever dialog asks: not the end alone,
@@ -376,7 +200,6 @@ fn enter_waits_until_all_of_the_text_has_shown() {
         let mut app = opened(&item);
         let ready = |app: &mut App, w, h| {
             let screen = draw(app, w, h);
-            quiet(app);
             enter(app);
             (!open(app), screen)
         };
@@ -456,7 +279,7 @@ fn one_session_cant_fill_the_line() {
     asks("0070", "ENG-61", &decision("ENG-61", "One more"));
     app.take_inbox();
     assert!(!reply("0070")[0].ok, "the one in the dialog counts");
-    armed(&mut app);
+    show(&mut app);
     app.on_key(key(KeyCode::Esc));
     asks("0071", "ENG-61", &decision("ENG-61", "One more"));
     app.take_inbox();
@@ -498,14 +321,14 @@ fn the_same_request_is_asked_about_once() {
     for id in ["0001", "0002"] {
         assert_eq!(reply(id), [add::Line::ok(said)]);
     }
-    armed(&mut app);
+    show(&mut app);
     enter(&mut app);
     settle_until(&mut app, |app| toast(app) == Some("Posted 1, a decision from ENG-61"));
     assert_eq!(reply("0003"), [add::Line::ok("The user approved it. Posted 1, a decision.")]);
 }
 
 /// ctrl+x declines all of a session's requests, tells each command, and takes no more for a while;
-/// other sessions' stay. It's no answer while the dialog takes none.
+/// other sessions' stay.
 #[test]
 fn all_of_a_sessions_requests_can_be_declined_at_once() {
     let mut app = board_app();
@@ -515,9 +338,7 @@ fn all_of_a_sessions_requests_can_be_declined_at_once() {
     asks("0003", "ENG-52", &decision("ENG-52", "Mine"));
     app.take_inbox();
     app.ask_next();
-    app.on_key(ctrl('x'));
-    assert!(open(&app), "typed ahead");
-    armed(&mut app);
+    show(&mut app);
     let screen = draw(&mut app, 120, 60);
     assert!(screen.contains("ctrl+x decline all 3"), "{screen}");
     app.on_key(ctrl('x'));
@@ -546,65 +367,15 @@ fn all_of_a_sessions_requests_can_be_declined_at_once() {
 #[test]
 fn a_session_that_keeps_asking_can_be_declined_for_a_while() {
     let mut app = opened(&decision("ENG-61", "Rule 1"));
-    armed(&mut app);
+    show(&mut app);
     assert!(!draw(&mut app, 120, 60).contains("ctrl+x"));
     app.on_key(key(KeyCode::Esc));
     asks("0002", "ENG-61", &decision("ENG-61", "Rule 2"));
     app.take_inbox();
     app.ask_next();
-    armed(&mut app);
+    show(&mut app);
     let screen = draw(&mut app, 120, 60);
     assert!(screen.contains("ctrl+x decline it and any more"), "{screen}");
-}
-
-/// Every key starts the wait again, not only text: an Enter straight after one that does nothing
-/// here was meant for a session, as were arrows pressed since the dialog opened.
-#[test]
-fn an_enter_straight_after_another_key_approves_nothing() {
-    let long = decision("ENG-61", &"Use JSON.\n".repeat(60));
-    let other = [
-        key(KeyCode::Backspace),
-        ctrl('w'),
-        key(KeyCode::Down),
-        key(KeyCode::Left),
-        key(KeyCode::Tab),
-        KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
-    ];
-    for k in other {
-        let mut app = opened(&decision("ENG-61", "Use JSON"));
-        armed(&mut app);
-        app.on_key(k);
-        enter(&mut app);
-        assert!(open(&app), "{k:?}, then Enter");
-        assert!(draw(&mut app, 120, 60).contains("Enter post, after a pause"));
-        quiet(&mut app);
-        enter(&mut app);
-        assert!(!open(&app), "{k:?}, a pause, then Enter");
-    }
-    // Scrolling: nothing starts again once the dialog has been let alone, but at an end does.
-    let mut app = opened(&long);
-    draw(&mut app, 80, 40);
-    app.guard().unwrap().nearly_quiet();
-    app.on_key(key(KeyCode::Down));
-    assert!(app.guard_ends_in().unwrap() > Duration::from_millis(1400), "not since it opened");
-    draw(&mut app, 80, 40);
-    quiet(&mut app);
-    for _ in 0..10 {
-        app.on_key(key(KeyCode::PageDown));
-        draw(&mut app, 80, 40);
-    }
-    enter(&mut app);
-    assert!(open(&app), "the last PageDown scrolled nothing");
-    quiet(&mut app);
-    app.on_key(key(KeyCode::PageUp));
-    enter(&mut app);
-    assert!(!open(&app), "scrolling at will held it up");
-    // An Enter before all of it has shown starts it too.
-    let mut app = opened(&long);
-    draw(&mut app, 80, 24);
-    quiet(&mut app);
-    enter(&mut app);
-    assert!(app.guard_ends_in().unwrap() > Duration::from_millis(1400));
 }
 
 /// ctrl+x is a shell's and an editor's too, so it declines all only where the dialog says so, and
@@ -612,21 +383,19 @@ fn an_enter_straight_after_another_key_approves_nothing() {
 #[test]
 fn ctrl_x_declines_only_when_its_offered() {
     let mut app = opened(&decision("ENG-61", "Rule 0"));
-    armed(&mut app);
+    show(&mut app);
     app.on_key(ctrl('x'));
     assert!(open(&app) && app.refusing.is_empty(), "it wasn't offered");
     asks("0002", "ENG-61", &decision("ENG-61", "Rule 1"));
     app.take_inbox();
-    armed(&mut app);
+    show(&mut app);
     assert!(draw(&mut app, 120, 60).contains("ctrl+x decline all 2"));
     type_text(&mut app, "hey");
-    quiet(&mut app);
     assert!(!draw(&mut app, 120, 60).contains("ctrl+x"));
     app.on_key(ctrl('x'));
     app.on_key(ctrl('e'));
     assert!(open(&app) && app.refusing.is_empty(), "in the middle of a line");
     for _ in 0..2 {
-        quiet(&mut app);
         assert!(open(&app));
         app.on_key(if app.declines_all().is_some() { ctrl('x') } else { key(KeyCode::Enter) });
     }
@@ -666,19 +435,6 @@ fn writing_to_another_session_lifts_nothing() {
         enter(&mut app);
         assert!(app.refusing.is_empty(), "{last:?}");
     }
-}
-
-/// Input the terminal held back, as with a resize, may have been typed before the dialog opened.
-#[test]
-fn an_enter_held_back_since_before_answers_nothing() {
-    let mut app = opened(&decision("ENG-61", "Use JSON"));
-    armed(&mut app);
-    app.input_was_held();
-    enter(&mut app);
-    assert!(open(&app));
-    quiet(&mut app);
-    enter(&mut app);
-    assert!(!open(&app));
 }
 
 /// A project renamed while a request of its session's waits: it's still that session's.
@@ -739,7 +495,7 @@ fn declining_all_covers_projects_and_ends_when_the_user_writes() {
     }
     app.take_inbox();
     app.ask_next();
-    armed(&mut app);
+    show(&mut app);
     app.on_key(ctrl('x'));
     assert_eq!(app.refusing.len(), 1);
     attach(&mut app, "ENG-52", SCREEN);
@@ -789,12 +545,11 @@ fn a_text_that_isnt_drawn_whole_cant_be_approved() {
     let wide = format!("Review PRs.\na{}\nb", "\u{93e}".repeat(90));
     for item in &each_kind(&wide)[1..] {
         let mut app = opened(item);
-        armed(&mut app);
+        show(&mut app);
         let screen = draw(&mut app, 120, 60);
         assert!(screen.contains("can't, as some of it won't show"), "{screen}");
         enter(&mut app);
         assert!(open(&app), "{item}");
-        quiet(&mut app);
         app.on_key(key(KeyCode::Esc));
         assert!(!open(&app));
     }
@@ -804,21 +559,10 @@ fn a_text_that_isnt_drawn_whole_cant_be_approved() {
 #[test]
 fn a_paste_at_the_dialog_makes_the_next_enter_its_end() {
     let mut app = opened(&decision("ENG-61", "Use JSON"));
-    armed(&mut app);
+    show(&mut app);
     app.on_paste("fix it");
-    quiet(&mut app);
     enter(&mut app);
     assert!(open(&app));
-}
-
-/// The loop wakes for the end of the wait, not only for the next status poll.
-#[test]
-fn the_loop_wakes_as_the_wait_ends() {
-    let mut app = opened(&decision("ENG-61", "Use JSON"));
-    app.last_status_poll = Instant::now();
-    assert!(app.tick_in() > Duration::from_millis(100));
-    quiet(&mut app);
-    assert_eq!(app.tick_in(), Duration::ZERO);
 }
 
 /// The wheel scrolls, and Enter goes to the first row not seen instead of approving: pressed again
@@ -836,7 +580,6 @@ fn the_wheel_scrolls_and_enter_shows_what_was_skipped() {
     let mut seen = String::new();
     let mut presses = 0;
     while open(&app) {
-        quiet(&mut app);
         enter(&mut app);
         if open(&app) {
             enter(&mut app);
@@ -861,7 +604,7 @@ fn a_renamed_agent_keeps_what_it_asked_for() {
     app.rename_agent(i, "boss").unwrap();
     assert!(app.asking.iter().all(|a| a.req.from.as_deref() == Some("✦ boss")));
     app.ask_next();
-    armed(&mut app);
+    show(&mut app);
     app.on_key(ctrl('x'));
     let i = app.tickets.iter().position(|tv| tv.t.agent.as_deref() == Some("boss")).unwrap();
     app.rename_agent(i, "chief").unwrap();
@@ -933,7 +676,7 @@ fn an_agents_role_is_the_one_shown() {
     let mut app =
         opened(&serde_json::json!({ "kind": "agent", "name": "tester", "role": hiding() }));
     let drawn = quoted_cells(&mut app);
-    armed(&mut app);
+    show(&mut app);
     enter(&mut app);
     let role = app.tickets[index(&app, "acme-tester")].t.role.clone().unwrap();
     assert_eq!(letters(&role), drawn);

@@ -18,7 +18,7 @@ fn ask(app: &mut App, req: add::Request) {
         folder: None,
     });
     app.ask_next();
-    armed(app);
+    show(app);
 }
 
 #[test]
@@ -51,13 +51,12 @@ fn an_agent_waits_for_the_users_approval() {
     app.on_key(key(KeyCode::Esc));
     app.ask_next();
     assert!(matches!(app.mode, Mode::ConfirmAgent(_)));
-    // An Enter typed for the session just as the dialog opens doesn't answer it.
+    // An Enter before a frame has shown it doesn't answer it.
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::ConfirmAgent(_)));
-    armed(&mut app);
+    show(&mut app);
     app.on_key(key(KeyCode::Tab));
     assert!(matches!(app.mode, Mode::ConfirmAgent(_)), "only Enter and Esc answer it");
-    app.guard().unwrap().quiet();
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::Normal));
     let tv = &app.tickets[index(&app, "acme-tester")];
@@ -175,7 +174,7 @@ fn an_agent_queued_while_taskman_was_closed_says_so_when_approved() {
     );
     app.take_inbox();
     app.ask_next();
-    armed(&mut app);
+    show(&mut app);
     app.on_key(key(KeyCode::Enter));
     assert_eq!(toast(&app), Some("✦ lead added ✦ tester while taskman was closed"));
 }
@@ -550,13 +549,13 @@ fn linear(app: &mut App) -> crate::replay::Server {
     server
 }
 
-/// The dialog for the request taken from the inbox, as if it had been open a while.
+/// The dialog for the request taken from the inbox, drawn whole.
 fn asked_to_create(app: &mut App) {
     app.take_inbox();
     app.ask_next();
     let Mode::ConfirmAgent(ask) = &app.mode else { panic!("no dialog") };
     assert_eq!(ask.req.new_tickets(), [("Build log", "API_KEY=sk-mock-123")]);
-    armed(app);
+    show(app);
 }
 
 #[test]
@@ -616,7 +615,7 @@ fn a_new_ticket_is_created_with_the_text_shown() {
     );
     app.take_inbox();
     app.ask_next();
-    armed(&mut app);
+    show(&mut app);
     let drawn: Vec<String> = crate::app::test_support::cells(&mut app, 120, 60)
         .iter()
         .filter_map(|r| Some(r.split_once("│  │")?.1.split_once('│')?.0.trim().to_string()))

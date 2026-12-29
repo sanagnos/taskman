@@ -395,21 +395,6 @@ pub(super) fn draw_claude(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    // Started by the welcome screen's Enter: keys wait for it to show something, so the pane says
-    // it's on its way rather than sit empty.
-    if tv.session.is_some() && app.awaits_output() {
-        let text = vec![
-            Line::from(""),
-            Line::from(format!("{} Starting {}…", spinner(), tv.t.cli.label()).bold()),
-            Line::from(""),
-            Line::from(Span::styled("Keys pressed before it's on screen are ignored.", dim())),
-        ];
-        f.render_widget(
-            Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }),
-            margins(area),
-        );
-        return;
-    }
     if let Some(parser) = tv.screen() {
         draw_session(f, app, tv, parser, area);
         return;

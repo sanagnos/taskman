@@ -131,9 +131,6 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
-        if key.kind != KeyEventKind::Release {
-            self.answered = None;
-        }
         if self.tiled() {
             self.follow_cursor();
         }
@@ -292,7 +289,6 @@ impl App {
                     if yes && !ask.seen.hidden() {
                         ask.seen.show_next(&mut ask.view);
                     }
-                    ask.guard.missed();
                     return;
                 }
                 let Mode::ConfirmAgent(ask) = std::mem::replace(&mut self.mode, Mode::Normal)
@@ -304,7 +300,6 @@ impl App {
                 } else {
                     self.answer_ask(*ask, yes);
                 }
-                self.answered_ask();
                 return;
             }
             Mode::Links(_) => {
@@ -351,10 +346,7 @@ impl App {
                     }
                     KeyCode::Char('y') if links => true,
                     KeyCode::Enter if !links => true,
-                    _ => {
-                        offer.guard.missed();
-                        return;
-                    }
+                    _ => return,
                 };
                 let Mode::OfferConfig(offer) = std::mem::replace(&mut self.mode, Mode::Normal)
                 else {
@@ -493,9 +485,6 @@ impl App {
             return;
         }
         if self.scroll_key(&key) {
-            return;
-        }
-        if self.tiles_holds_key() {
             return;
         }
         // Enter where it starts a session that's down or brings one back asks for it (`ask_for`)
@@ -675,10 +664,6 @@ impl App {
             KeyCode::Tab => self.next_attention(),
             // `a` whatever the prefix, as in screen: the prefix's own letter may be a command.
             KeyCode::Char('a') => {
-                // The prefix's own key is typed into the session, held as any other.
-                if self.tiles_holds_key() {
-                    return;
-                }
                 if let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) {
                     // Like any key typed, it returns the view to the bottom.
                     s.reset_scroll();
@@ -852,13 +837,6 @@ impl App {
     /// so it gets the key.
     fn page_claude(&mut self, up: bool) {
         let page = self.page();
-        let wants_mouse = (self.tickets.get(self.sel))
-            .and_then(|tv| tv.session.as_ref())
-            .is_some_and(Session::wants_mouse);
-        // The key goes to such a CLI as input: held as any other while keys are.
-        if wants_mouse && self.tiles_holds_key() {
-            return;
-        }
         let Some(s) = self.tickets.get(self.sel).and_then(|tv| tv.session.as_ref()) else { return };
         if s.wants_mouse() {
             if !s.write(if up { b"\x1b[5~" } else { b"\x1b[6~" }) {
@@ -953,12 +931,8 @@ impl App {
     }
 
     pub fn on_paste(&mut self, text: &str) {
-        self.answered = None;
         self.welcome_typed(false);
         let hidden = self.session_hidden();
-        // Asked only for a paste that would go to the session.
-        let held =
-            matches!(self.mode, Mode::Normal) && !hidden && !self.prefix && self.tiles_holds_key();
         match &mut self.mode {
             Mode::Form(form) if matches!(form.kind, FormKind::Ticket) => {
                 self.paste_into_add_form(text);
@@ -967,8 +941,6 @@ impl App {
             Mode::Settings(s) if s.editing => self.paste_into_form(text),
             // No session is shown on the tiles to take it.
             Mode::Normal if hidden => {}
-            // Pasted at the tiles, before the session opened.
-            Mode::Normal if held => {}
             Mode::Normal if !self.prefix => {
                 // Like a key, a paste ends the selection.
                 self.selection = None;

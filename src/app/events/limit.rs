@@ -688,7 +688,7 @@ fn what_the_user_adds_at_the_limit_starts() {
         folder: None,
     });
     app.ask_next();
-    armed(&mut app);
+    show(&mut app);
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(started(&mut app, "acme-tester"), (true, true));

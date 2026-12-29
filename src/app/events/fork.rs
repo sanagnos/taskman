@@ -448,7 +448,7 @@ fn a_sessions_fork_waits_for_the_users_approval() {
         )]
     );
     app.ask_next();
-    armed(&mut app);
+    show(&mut app);
     let screen = draw(&mut app, 100, 30);
     assert!(screen.contains("✦ lead asks to fork ENG-52 into agent ✦ deep-dive"), "{screen}");
     assert!(screen.contains("conversation as of then"), "{screen}");
@@ -471,7 +471,7 @@ fn a_declined_fork_adds_nothing() {
     fork_request("0011", "ENG-52");
     app.take_inbox();
     app.ask_next();
-    armed(&mut app);
+    show(&mut app);
     app.on_key(key(KeyCode::Esc));
     assert_eq!(app.tickets.len(), before);
     assert_eq!(toast(&app), Some("Declined ✦ deep-dive from ✦ lead"));

@@ -466,14 +466,14 @@ fn typing_across_a_move_to_the_next_session_waits_for_a_pause() {
         }
         app.on_key(key(KeyCode::Char(c)));
         assert_eq!(shown(&app), Some("ENG-53"));
-        assert!(held_for(&app) > std::time::Duration::from_millis(1400), "{c}: not restarted");
+        assert!(held_for(&app) > std::time::Duration::from_millis(400), "{c}: not restarted");
     }
     app.on_key(key(KeyCode::Enter));
     assert_eq!(sent(&at_53), "", "a key reached the next session in the middle of typing");
     assert_eq!(app.tickets[index(&app, "ENG-53")].status.state, AgentState::Needs);
     // A paste dropped while held starts it again too.
     app.on_paste("y");
-    assert!(held_for(&app) > std::time::Duration::from_millis(1400));
+    assert!(held_for(&app) > std::time::Duration::from_millis(400));
     // Once the keyboard has been quiet for the hold, the next key goes through.
     armed(&mut app);
     app.on_key(key(KeyCode::Esc));

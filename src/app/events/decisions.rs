@@ -24,11 +24,11 @@ fn propose(id: &str, by: &str, text: &str, reply_by: i64) {
     );
 }
 
-/// Takes the inbox and opens the dialog, as if it had been open a while.
+/// Takes the inbox and opens the dialog, drawn whole.
 fn asked(app: &mut App) {
     app.take_inbox();
     app.ask_next();
-    armed(app);
+    show(app);
 }
 
 /// The posts in acme's folder, as their files hold them.
@@ -50,11 +50,10 @@ fn a_decision_is_posted_only_once_approved_and_as_shown() {
     proposed("0001", "API errors  are always JSON,\u{202e} never HTML.\r\n\n\n\n  See   ENG-52. ");
     app.take_inbox();
     app.ask_next();
-    // Keys meant for a session, just as the dialog opens, don't answer it.
+    // Nothing approves it before a frame has shown it.
     app.on_key(key(KeyCode::Enter));
-    app.on_key(key(KeyCode::Esc));
     assert!(matches!(app.mode, Mode::ConfirmAgent(_)));
-    armed(&mut app);
+    show(&mut app);
     for c in ['y', 'n', ' '] {
         app.on_key(key(KeyCode::Char(c)));
     }
@@ -67,7 +66,7 @@ fn a_decision_is_posted_only_once_approved_and_as_shown() {
     assert_eq!(ask.req.from.as_deref(), Some("ENG-61"), "it names who the post is kept under");
     assert!(posts().is_empty() && !replied("0001"));
 
-    armed(&mut app);
+    show(&mut app);
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::Normal));
     settle_until(&mut app, |app| toast(app) == Some("Posted 1, a decision from ENG-61"));
@@ -100,7 +99,7 @@ fn a_late_approval_still_posts() {
     app.take_inbox();
     app.asking[0].req.reply_by = 0;
     app.ask_next();
-    armed(&mut app);
+    show(&mut app);
     app.on_key(key(KeyCode::Enter));
     settle_until(&mut app, |app| toast(app) == Some("Posted 1, a decision from ENG-61"));
     assert!(!replied("0001"));
@@ -251,7 +250,7 @@ fn a_renamed_agent_keeps_its_posts_and_its_waiting_decision() {
     app.rename_agent(i, "chief").unwrap();
     // The next is asked under the new name.
     app.ask_next();
-    armed(&mut app);
+    show(&mut app);
     let Mode::ConfirmAgent(ask) = &app.mode else { panic!("no dialog") };
     assert_eq!(ask.req.decision(), Some(("acme-chief", "Use tabs")));
     assert_eq!(ask.req.from.as_deref(), Some("✦ chief"));

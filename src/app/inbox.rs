@@ -421,8 +421,6 @@ impl App {
             return;
         }
         let Some(Asking { id, req, closed, folder }) = self.asking.pop_front() else { return };
-        // Taken before it can be refused: what comes after that wasn't waiting at the answer.
-        let in_a_run = self.in_a_run();
         // Checked again, as what was added since it came (the same project, asked for twice, say)
         // can rule it out, or change the name it gets.
         let project = match folder.map(|at| self.project_asked(&req, &at)).transpose() {
@@ -442,8 +440,7 @@ impl App {
         let open = self.agent_open(&req);
         self.selection = None;
         // Its Enter ends that line, whichever dialog is open by then.
-        let typing = self.typing();
-        let guard = if in_a_run { Guard::in_a_run(typing) } else { Guard::new(typing) };
+        let guard = Guard::new(self.typing());
         self.mode = Mode::ConfirmAgent(Box::new(AgentAsk {
             id,
             req,

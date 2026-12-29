@@ -178,7 +178,7 @@ pub struct ConfigOffer {
     pub links: Vec<(std::ffi::OsString, PathBuf)>,
     /// Made for a session, not from the project's settings, which show again after it.
     pub first: bool,
-    /// Keeps an Enter held or typed ahead on the form that opened it from making anything unseen.
+    /// Keeps the Enter that ends typed text from answering it.
     pub guard: ask::Guard,
     /// The list, scrolled when it doesn't fit between the question and the keys.
     pub view: Scroll,
@@ -233,8 +233,7 @@ pub struct AgentAsk {
     pub req: add::Request,
     /// Whether the agent is open already, so the request only changes its role.
     pub open: bool,
-    /// Keeps typing meant for a session, an Enter above all, from answering a dialog that just
-    /// appeared.
+    /// Keeps the Enter that ends a line being typed from answering it.
     pub guard: ask::Guard,
     /// Whether the request was queued while taskman was closed: decided as it was taken, since by
     /// the time the user answers, the command has usually stopped waiting either way.
@@ -298,10 +297,6 @@ fn detach_reply(step: Step, ok: bool) -> Option<Msg> {
     (step == Step::Detach && !ok)
         .then(|| Msg::Toast(Level::Warn, "Couldn't detach: press tmux's prefix, then d".into()))
 }
-
-/// How long the keyboard must be quiet before a dialog that opened by itself takes an answer
-/// (`ask::Guard`; `ask::RUN_ARMS` for the next in a run).
-pub const ASK_ARMS: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
@@ -507,8 +502,6 @@ pub struct App {
     typed_in: std::collections::HashSet<Id>,
     /// Whose request the user declined last.
     declined: Option<ask::Asker>,
-    /// When the user answered a dialog with another waiting, until that opens or a key comes.
-    answered: Option<Instant>,
     /// The line being typed into a session, until an Enter ends it.
     line: Option<ask::Line>,
     /// Looks at the folders `taskman project add` requests name (`project_ask`).
@@ -750,7 +743,6 @@ impl App {
             refusing: Vec::new(),
             typed_in: std::collections::HashSet::new(),
             declined: None,
-            answered: None,
             line: None,
             looks: Default::default(),
             posting: Vec::new(),
@@ -1278,16 +1270,10 @@ impl App {
     /// the threads' replies (`sync::Sender`) and the sessions' output do wake it.
     pub fn tick_in(&self) -> Duration {
         let again = self.asking_again.as_ref().and_then(|a| a.next_in(Instant::now()));
-        [
-            self.selection_scrolls_in(),
-            self.drag_scrolls_in(),
-            again,
-            self.answer_arms_in(),
-            self.guard_ends_in(),
-        ]
-        .into_iter()
-        .flatten()
-        .fold(due_in(Some(self.last_status_poll), STATUS_EVERY), Duration::min)
+        [self.selection_scrolls_in(), self.drag_scrolls_in(), again, self.answer_arms_in()]
+            .into_iter()
+            .flatten()
+            .fold(due_in(Some(self.last_status_poll), STATUS_EVERY), Duration::min)
     }
 
     pub fn tick(&mut self, screen: Rect) {
@@ -1315,7 +1301,6 @@ impl App {
         self.sleep_tick(Instant::now());
         self.ask_colours_again(Instant::now());
         self.follow_answer();
-        self.follow_guard();
         self.take_clipboards();
         self.mark_in_view_seen();
         self.expire_toast();

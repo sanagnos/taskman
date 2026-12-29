@@ -303,11 +303,10 @@ const BACKGROUND: &str = "That session is running in the background (a1b2c3d4). 
 
 // ---- `taskman add` through the inbox -------------------------------------------------------
 
-/// The approval dialog as if it had been open a while: all of it on screen, the keyboard quiet.
-fn armed(app: &mut App) {
+/// Draws the approval dialog with room for all of it, so Enter answers it.
+fn show(app: &mut App) {
     draw(app, 120, 60);
-    let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog") };
-    ask.guard.quiet();
+    assert!(matches!(app.mode, Mode::ConfirmAgent(_)), "no dialog");
 }
 
 /// Leaves a request in the inbox as `taskman add` does.

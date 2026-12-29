@@ -38,14 +38,13 @@ fn approve(app: &mut App) {
     settle_until(app, |app| app.looks.done());
 }
 
-/// The dialog for the next project asked for, drawn, as if it had been open a while; its screen.
+/// The dialog for the next project asked for, drawn; its screen.
 fn asked(app: &mut App) -> String {
     take(app);
     app.ask_next();
     let screen = draw(app, 100, 40);
-    let Mode::ConfirmAgent(ask) = &mut app.mode else { panic!("no dialog: {screen}") };
+    let Mode::ConfirmAgent(ask) = &app.mode else { panic!("no dialog: {screen}") };
     assert!(ask.project.is_some());
-    ask.guard.quiet();
     screen
 }
 
@@ -260,7 +259,8 @@ fn a_request_the_command_would_refuse_is_refused() {
     assert!(app.asking.is_empty() && !is_project(&app, &web));
 }
 
-/// Enter typed ahead, and Enter before the whole of a long path has been on screen, add nothing.
+/// Enter before the dialog is drawn, or before the whole of a long path has been on screen, adds
+/// nothing.
 #[test]
 fn enter_waits_for_the_dialog_and_for_the_whole_folder() {
     let mut app = acme_app();
@@ -268,15 +268,8 @@ fn enter_waits_for_the_dialog_and_for_the_whole_folder() {
     wanted("0001", &deep, serde_json::json!({}));
     take(&mut app);
     app.ask_next();
-    draw(&mut app, 100, 60);
     app.on_key(key(KeyCode::Enter));
-    assert!(matches!(app.mode, Mode::ConfirmAgent(_)), "typed ahead");
-    app.on_key(key(KeyCode::Esc));
-    assert!(matches!(app.mode, Mode::ConfirmAgent(_)), "typed ahead");
-
-    let Mode::ConfirmAgent(ask) = &mut app.mode else { unreachable!() };
-    ask.guard.quiet();
-    // Drawn above on a screen it fits: on one it doesn't, it's read again.
+    assert!(matches!(app.mode, Mode::ConfirmAgent(_)), "added before it was drawn");
     let screen = draw(&mut app, 60, 20);
     assert!(screen.contains("once all of it"), "{screen}");
     app.on_key(key(KeyCode::Enter));
@@ -293,7 +286,6 @@ fn enter_waits_for_the_dialog_and_for_the_whole_folder() {
         screen = draw(&mut app, 60, 20);
     }
     assert!(screen.contains("Enter add") && !screen.contains("once all"), "{screen}");
-    app.guard().unwrap().quiet();
     approve(&mut app);
     assert!(is_project(&app, &deep));
 }
@@ -539,7 +531,6 @@ fn a_long_role_scrolls_to_its_end() {
         app.on_key(key(KeyCode::PageDown));
     }
     draw(&mut app, 100, 40);
-    app.guard().unwrap().quiet();
     approve(&mut app);
     let tv = &app.tickets[index(&app, "web-lead")];
     assert_eq!((tv.t.cli, tv.t.role.as_deref()), (store::Cli::Codex, Some(role.as_str())));

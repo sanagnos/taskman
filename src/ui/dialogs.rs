@@ -4,8 +4,7 @@ use super::sidebar::{Mark, more_line, scroll_to_show, shown_rows};
 use super::{accent, asleep, badge, dim, selection_bg, spinner, yellow};
 use crate::app::add_form::resume_choice;
 use crate::app::{
-    AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, ask::Waits,
-    toasts,
+    AgentAsk, AgentState, App, Form, Level, Mode, Scroll, Settings, SettingsItem, toasts,
 };
 use crate::events_log::{Entry, Message, Turn};
 use crate::keys::prefix;
@@ -290,14 +289,8 @@ fn draw_config_offer(f: &mut Frame, app: &mut App) {
         (false, false) => &[("y", "make and keep"), ("Esc", "neither")],
         (true, _) => &[("Enter", "make them"), ("Esc", "not now")],
     };
-    // A key that waits says for what, as the approval dialogs' do.
-    let waits;
-    let keys = match (offer.guard.waits(), keys) {
-        (Some(Waits::Line), [_, esc]) => &[("Enter", "first, as you were typing"), *esc],
-        (Some(Waits::Quiet), [(key, does), esc]) => {
-            waits = format!("{does}, after a pause");
-            &[(*key, waits.as_str()), *esc]
-        }
+    let keys = match keys {
+        [_, esc] if offer.guard.typed() => &[("Enter", "first, as you were typing"), *esc],
         _ => keys,
     };
     let width = usize::from(ask_width(f, keys).saturating_sub(2 + DIALOG_PAD_W)).max(1);
@@ -1152,11 +1145,7 @@ fn draw_request(
         *f.buffer_mut() = under;
         draw(f, HIDDEN, &mut ask.view);
     } else if ask.seen.all() {
-        let waits = match ask.guard.waits() {
-            Some(Waits::Line) => TYPED,
-            Some(Waits::Quiet) => ", after a pause",
-            None => "",
-        };
+        let waits = if ask.guard.typed() { TYPED } else { "" };
         *f.buffer_mut() = under;
         draw(f, waits, &mut ask.view);
     }
@@ -1176,7 +1165,7 @@ fn drawn_whole(line: &Line, width: u16) -> bool {
 
 /// What Enter waits for, after what it does. The longest of them.
 const UNSEEN: &str = ", once all of it has been on screen";
-const TYPED: &str = ": press it, pause, press it again";
+const TYPED: &str = ": press it twice";
 const HIDDEN: &str = ": can't, as some of it won't show";
 /// Instead of a dialog with no room for its text.
 const TOO_SMALL: &str = "A session asks for something. Make the terminal larger to read it.";
