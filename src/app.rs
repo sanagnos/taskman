@@ -300,7 +300,7 @@ fn detach_reply(step: Step, ok: bool) -> Option<Msg> {
 }
 
 /// How long the keyboard must be quiet before a dialog that opened by itself takes an answer
-/// (`ask::Guard`).
+/// (`ask::Guard`; `ask::RUN_ARMS` for the next in a run).
 pub const ASK_ARMS: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -507,6 +507,8 @@ pub struct App {
     typed_in: std::collections::HashSet<Id>,
     /// Whose request the user declined last.
     declined: Option<ask::Asker>,
+    /// When the user answered a dialog with another waiting, until that opens or a key comes.
+    answered: Option<Instant>,
     /// The line being typed into a session, until an Enter ends it.
     line: Option<ask::Line>,
     /// Looks at the folders `taskman project add` requests name (`project_ask`).
@@ -748,6 +750,7 @@ impl App {
             refusing: Vec::new(),
             typed_in: std::collections::HashSet::new(),
             declined: None,
+            answered: None,
             line: None,
             looks: Default::default(),
             posting: Vec::new(),

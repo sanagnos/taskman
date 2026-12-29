@@ -15,6 +15,14 @@ use std::time::{Duration, Instant};
 /// How long after the last key of a line typed into a session a dialog that opens still takes
 /// that line for unfinished.
 const LINE: Duration = Duration::from_secs(30);
+/// The wait of a dialog in a run (`App::in_a_run`), in place of `ASK_ARMS`. No terminal tells
+/// taskman a key's repeat from a press, so this is what keeps an Enter held down on one dialog from
+/// answering the next: it must outlast the wait before a key's first repeat, 0.5 s to 0.66 s unless
+/// the user made it longer. On a keyboard set to over 1.1 s it doesn't, nor `ASK_ARMS` over 1.5 s.
+pub(super) const RUN_ARMS: Duration = Duration::from_millis(1100);
+/// How long after an answer the next dialog still opens straight after it: it takes one pass of the
+/// loop, unless something held it up, and then it opens by itself.
+const RUN: Duration = Duration::from_secs(1);
 /// How many letters make a line: fewer answer a CLI's own menu or prompt, which takes no Enter.
 const LETTERS: usize = 3;
 /// The most requests of one session that wait for the user at a time.
@@ -29,10 +37,13 @@ pub(super) const DECLINE_ALL: KeyCode = KeyCode::Char('x');
 /// that wait again, whatever it's for, except one that scrolls a dialog the keyboard has been
 /// quiet at before. That alone lets through the Enter that ends a sentence after a pause, so text
 /// typed at the dialog, or into a session just before it opened, makes the next Enter the end of
-/// that text and not an answer.
+/// that text and not an answer. In a run of dialogs the wait is `RUN_ARMS`, until a key comes that
+/// answers and scrolls nothing here.
 #[derive(Clone, Copy, Debug)]
 pub struct Guard {
     hold: KeyHold,
+    /// How long the keyboard must be quiet: `ASK_ARMS`, or `RUN_ARMS`.
+    wait: Duration,
     /// The keyboard has been quiet once since it opened: what scrolls it now is meant for it.
     met: bool,
     /// Text was typed, and no Enter since.
@@ -53,7 +64,16 @@ pub enum Waits {
 impl Guard {
     /// For a dialog that opens now; `typing`: a line typed elsewhere is unfinished.
     pub fn new(typing: bool) -> Guard {
-        Guard { hold: KeyHold::from_now(ASK_ARMS), met: false, typed: typing, dropped: false }
+        Guard::waiting(ASK_ARMS, typing)
+    }
+
+    /// For a dialog that opens straight after the user answered another.
+    pub(super) fn in_a_run(typing: bool) -> Guard {
+        Guard::waiting(if typing { ASK_ARMS } else { RUN_ARMS }, typing)
+    }
+
+    fn waiting(wait: Duration, typed: bool) -> Guard {
+        Guard { hold: KeyHold::from_now(wait), wait, met: false, typed, dropped: false }
     }
 
     /// Whether `key` may answer the dialog: one that then doesn't is `missed`. One that scrolls
@@ -78,6 +98,10 @@ impl Guard {
             }
             return false;
         }
+        // Meant for something else, so the user isn't just answering one dialog after another.
+        if text || !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+            self.wait = ASK_ARMS;
+        }
         if text
             && !self.typed
             && !self.hold.held()
@@ -97,7 +121,7 @@ impl Guard {
 
     /// A key came that did nothing here: the wait starts again.
     pub fn missed(&mut self) {
-        self.hold = KeyHold::from_now(ASK_ARMS);
+        self.hold = KeyHold::from_now(self.wait);
         self.dropped = true;
     }
 
@@ -110,6 +134,7 @@ impl Guard {
 
     /// Text was pasted at the dialog: typed, as far as the next Enter goes.
     pub fn pasted(&mut self) {
+        self.wait = ASK_ARMS;
         self.missed();
         self.typed = true;
     }
@@ -272,6 +297,18 @@ impl App {
     /// Enter that ends it for that.
     pub(super) fn typing(&self) -> bool {
         self.line.is_some_and(|l| l.letters >= LETTERS && l.at.elapsed() < LINE)
+    }
+
+    /// Notes that the user answered a dialog, for the next one if it's waiting already. One that
+    /// comes later opens by itself, however soon: nothing told the user to expect it.
+    pub(super) fn answered_ask(&mut self) {
+        self.answered = (!self.asking.is_empty()).then(Instant::now);
+    }
+
+    /// Whether a dialog that opens now does so straight after the user answered another, with no
+    /// key or paste since (`on_key` and `on_paste` clear it).
+    pub(super) fn in_a_run(&mut self) -> bool {
+        self.answered.take().is_some_and(|at| at.elapsed() < RUN)
     }
 
     /// The guard of the dialog open now, if it has one.

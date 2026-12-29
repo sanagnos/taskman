@@ -1,0 +1,1 @@
+- Answering several requests in a row is quicker: when the next one was already waiting as you answered, its dialog takes an answer after 1.1 seconds instead of 1.5, and an Enter pressed too early starts only that shorter wait again. Typing brings the full wait back, and a dialog that opens by itself waits as before.

@@ -131,6 +131,9 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Release {
+            self.answered = None;
+        }
         if self.tiled() {
             self.follow_cursor();
         }
@@ -301,6 +304,7 @@ impl App {
                 } else {
                     self.answer_ask(*ask, yes);
                 }
+                self.answered_ask();
                 return;
             }
             Mode::Links(_) => {
@@ -949,6 +953,7 @@ impl App {
     }
 
     pub fn on_paste(&mut self, text: &str) {
+        self.answered = None;
         self.welcome_typed(false);
         let hidden = self.session_hidden();
         // Asked only for a paste that would go to the session.
