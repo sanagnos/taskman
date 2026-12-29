@@ -243,8 +243,7 @@ pub struct AgentAsk {
     /// How far the body (a role, or a new ticket's title and description) is scrolled, when the
     /// dialog doesn't fit it.
     pub view: Scroll,
-    /// How much of the body has been on screen: Enter approves nothing until all of it has.
-    pub seen: ask::Seen,
+    pub shown: ask::Shown,
 }
 
 /// A view scrolled by `top` rows: the notices, an approval dialog's body, and a form taller than

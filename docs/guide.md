@@ -835,12 +835,9 @@ Agents' startup instructions mention it, and Claude sessions run it without aski
 
 ### When a dialog takes your answer
 
-A dialog for what a session asks for (an agent, a new ticket, a project, a decision for the message board) opens by itself, perhaps while you type. Enter and Esc answer it as soon as it's on screen, so one you press for something else just as it opens, or hold down, can answer it, and the next one too. Two things keep Enter from approving:
+A dialog for what a session asks for (an agent, a new ticket, a project, a decision for the message board) opens by itself, perhaps while you type. Enter and Esc answer it as soon as it's on screen, so one you press for something else just as it opens, or hold down, can answer it, and the next one too. Enter approves a text longer than the screen without waiting for you to scroll: a row such as `↓ 12 more lines` says how much is hidden, and ↑/↓, PageUp/PageDown or the mouse wheel show it. In a terminal too small to show any of the text, the dialog asks you to make it larger.
 
-- **Not with the Enter that ends a sentence.** If you typed text at the dialog, or left a line unfinished in a session in the 30 seconds before it opened, the first Enter counts as the end of that text, and a second one approves. The dialog says so: `press it twice`. A letter or two that answered a CLI's own prompt doesn't count, nor does a line you deleted whole, or cleared with ctrl+u, ctrl+c or Esc twice.
-- **Once all of it has been on screen.** Scroll a long one with ↑/↓, PageUp/PageDown or the mouse wheel; a jump to the end skips what's between. Until you've seen it all, Enter goes to the first part you haven't, and approves nothing. If you make the terminal narrower or wider, it starts over, and in one too small to show the text it asks you to make it larger.
-
-Esc declines at once, with no need to read it all.
+The Enter that ends a sentence doesn't approve. If you typed text at the dialog, or left a line unfinished in a session in the 30 seconds before it opened, the first Enter counts as the end of that text, and a second one approves. The dialog says so: `press it twice`. A letter or two that answered a CLI's own prompt doesn't count, nor does a line you deleted whole, or cleared with ctrl+u, ctrl+c or Esc twice.
 
 What you approve is what's used: anything in a role, a title or a description that no terminal draws, such as characters that hide text, is taken out before you're asked, and never reaches the tracker or the agent. Only a line's indent isn't shown as it is.
 

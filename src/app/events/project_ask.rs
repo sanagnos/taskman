@@ -259,10 +259,10 @@ fn a_request_the_command_would_refuse_is_refused() {
     assert!(app.asking.is_empty() && !is_project(&app, &web));
 }
 
-/// Enter before the dialog is drawn, or before the whole of a long path has been on screen, adds
-/// nothing.
+/// Enter before the dialog is drawn adds nothing; after, it adds a folder whose path is too long
+/// for the screen too.
 #[test]
-fn enter_waits_for_the_dialog_and_for_the_whole_folder() {
+fn enter_waits_for_the_dialog_not_for_the_whole_folder() {
     let mut app = acme_app();
     let deep = folder(&["a-long-folder-name-of-forty-characters-xx"; 12].join("/"));
     wanted("0001", &deep, serde_json::json!({}));
@@ -271,21 +271,7 @@ fn enter_waits_for_the_dialog_and_for_the_whole_folder() {
     app.on_key(key(KeyCode::Enter));
     assert!(matches!(app.mode, Mode::ConfirmAgent(_)), "added before it was drawn");
     let screen = draw(&mut app, 60, 20);
-    assert!(screen.contains("once all of it"), "{screen}");
-    app.on_key(key(KeyCode::Enter));
-    assert!(matches!(app.mode, Mode::ConfirmAgent(_)), "added before the folder was read");
-    // The end alone isn't the whole of it.
-    app.on_key(key(KeyCode::End));
-    let screen = draw(&mut app, 60, 20);
-    assert!(screen.contains("once all of it"), "{screen}");
-    app.on_key(key(KeyCode::Home));
-    draw(&mut app, 60, 20);
-    let mut screen = String::new();
-    for _ in 0..20 {
-        app.on_key(key(KeyCode::PageDown));
-        screen = draw(&mut app, 60, 20);
-    }
-    assert!(screen.contains("Enter add") && !screen.contains("once all"), "{screen}");
+    assert!(screen.contains("more line"), "{screen}");
     approve(&mut app);
     assert!(is_project(&app, &deep));
 }
@@ -522,15 +508,6 @@ fn a_long_role_scrolls_to_its_end() {
     app.on_key(key(KeyCode::End));
     let screen = draw(&mut app, 100, 40);
     assert!(screen.contains("The very end"), "{screen}");
-    // The end alone isn't all of it.
-    app.on_key(key(KeyCode::Enter));
-    assert!(matches!(app.mode, Mode::ConfirmAgent(_)));
-    app.on_key(key(KeyCode::Home));
-    for _ in 0..20 {
-        draw(&mut app, 100, 40);
-        app.on_key(key(KeyCode::PageDown));
-    }
-    draw(&mut app, 100, 40);
     approve(&mut app);
     let tv = &app.tickets[index(&app, "web-lead")];
     assert_eq!((tv.t.cli, tv.t.role.as_deref()), (store::Cli::Codex, Some(role.as_str())));

@@ -277,18 +277,12 @@ impl App {
                 if !ask.guard.lets(&key, &mut ask.view, None) {
                     return;
                 }
-                let seen = ask.seen.all();
+                let approves = ask.shown.approves();
                 let all = key.modifiers == KeyModifiers::CONTROL
                     && key.code == DECLINE_ALL
                     && self.declines_all().is_some();
                 let yes = key.code == KeyCode::Enter && key.modifiers.is_empty();
-                // What's approved is what was read, so not before all of it has shown.
-                if !(all || key.code == KeyCode::Esc || yes && seen) {
-                    let Mode::ConfirmAgent(ask) = &mut self.mode else { return };
-                    // It shows what's left instead, and never approves in the same go.
-                    if yes && !ask.seen.hidden() {
-                        ask.seen.show_next(&mut ask.view);
-                    }
+                if !(all || key.code == KeyCode::Esc || yes && approves) {
                     return;
                 }
                 let Mode::ConfirmAgent(ask) = std::mem::replace(&mut self.mode, Mode::Normal)

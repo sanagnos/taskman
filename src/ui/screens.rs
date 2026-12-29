@@ -1164,7 +1164,7 @@ fn ask(app: &mut crate::app::App, from: &str, items: &serde_json::Value) {
         closed: false,
         project: None,
         view: Default::default(),
-        seen: Default::default(),
+        shown: Default::default(),
     };
     app.mode = Mode::ConfirmAgent(Box::new(ask));
 }

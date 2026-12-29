@@ -1,7 +1,8 @@
 //! What every dialog that opens by itself, or asks about text someone else wrote, goes by before
-//! it takes an answer: the Enter that ends a line being typed isn't one (`Guard`), and a yes waits
-//! until all of its text has been on screen (`Seen`). Also the line of requests waiting for their
-//! dialogs (`App::ask_user`), which one session can't fill, and declining all of a session's.
+//! it takes an answer: the Enter that ends a line being typed isn't one (`Guard`), and a yes needs
+//! a frame that showed the dialog, with nothing in its text a terminal doesn't draw (`Shown`). Also
+//! the line of requests waiting for their dialogs (`App::ask_user`), which one session can't fill,
+//! and declining all of a session's.
 
 use super::{AgentAsk, App, Asking, Mode, Scroll};
 use crate::store::Ticket;
@@ -77,8 +78,37 @@ impl Guard {
     }
 }
 
-/// How much of a dialog's body has been drawn, whatever the keys scrolled past meanwhile: several
-/// can come between two frames, and End skips what's between.
+/// What the last frame showed of a request's dialog.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shown {
+    /// The body's width and rows, as `hidden` was found for; no rows before the first frame.
+    size: (u16, usize),
+    /// Some of the body, on screen or scrolled past, holds something a terminal doesn't draw.
+    hidden: bool,
+    /// The last frame had no room to show a row between its edge rows.
+    pub short: bool,
+}
+
+impl Shown {
+    /// Whether some of the body, `rows` rows of `width`, won't show: `find` looks, once for each
+    /// size, as wrapped otherwise its rows are others.
+    pub fn hides(&mut self, width: u16, rows: usize, find: impl FnOnce() -> bool) -> bool {
+        if self.size != (width, rows) {
+            (self.size, self.hidden) = ((width, rows), find());
+        }
+        self.hidden
+    }
+
+    /// Whether Enter approves: the dialog is on screen, with room for its text, and all of that
+    /// can be drawn. It needn't all have been scrolled to.
+    pub fn approves(&self) -> bool {
+        self.size.1 > 0 && !self.short && !self.hidden
+    }
+}
+
+/// How much of an offer's list of links has been drawn, whatever the keys scrolled past meanwhile:
+/// several can come between two frames, and End skips what's between.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Seen {
     /// The rows drawn so far, from the first with none left out, of `total`, at this width.
@@ -87,20 +117,10 @@ pub struct Seen {
     width: u16,
     /// The last frame had no room to show a row between its edge rows.
     short: bool,
-    /// A row, at this width, held something a terminal didn't draw.
-    hidden: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl Seen {
-    /// The last frame didn't draw all of a row's text (`dialogs::drawn_whole`).
-    pub fn hid(&mut self) {
-        self.hidden = true;
-    }
-
-    pub fn hidden(&self) -> bool {
-        self.hidden
-    }
-
     /// A frame `width` wide drew rows `drawn` of `total`, in a view `height` rows tall.
     pub fn drew(&mut self, width: u16, drawn: std::ops::Range<usize>, total: usize, height: usize) {
         // Wrapped otherwise, its rows are others.
@@ -116,11 +136,7 @@ impl Seen {
     /// Whether every row has been drawn, and the screen still has room for some; false before the
     /// first frame.
     pub fn all(&self) -> bool {
-        self.total > 0 && self.rows >= self.total && !self.short && !self.hidden
-    }
-
-    pub fn short(&self) -> bool {
-        self.short
+        self.total > 0 && self.rows >= self.total && !self.short
     }
 
     /// Scrolls `view` to the first row not drawn yet, under the edge row; false when the screen is

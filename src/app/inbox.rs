@@ -4,7 +4,7 @@
 //! approval, closes waiting until nothing refers to a ticket by its place in the list, and the
 //! replies (see `add.rs`, `close.rs` and `title.rs` for the commands).
 
-use super::ask::{Guard, Seen};
+use super::ask::{Guard, Shown};
 use super::sync::Msg;
 use super::ticket::{Added, merged_head, own_worktree};
 use super::tickets::Closed;
@@ -449,7 +449,7 @@ impl App {
             closed,
             project,
             view: Scroll::default(),
-            seen: Seen::default(),
+            shown: Shown::default(),
         }));
         self.dirty.store(true, Ordering::Relaxed);
     }

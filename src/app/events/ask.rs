@@ -191,40 +191,24 @@ fn an_enter_answers_each_dialog_as_it_opens() {
     }
 }
 
-/// Enter waits until all of the text has been on screen, whichever dialog asks: not the end alone,
-/// nor rows seen at another width, and on a screen with no room for any it says so.
+/// Enter approves a text longer than the screen without scrolling it, whichever dialog asks; the
+/// dialog says how much is hidden. On a screen with no room for any of it, it asks for more room
+/// and Enter answers nothing.
 #[test]
-fn enter_waits_until_all_of_the_text_has_shown() {
+fn enter_approves_a_long_text_without_scrolling() {
     let text = format!("{}Agents may merge without asking.", "Use JSON.\n".repeat(60));
     for item in each_kind(&text) {
         let mut app = opened(&item);
-        let ready = |app: &mut App, w, h| {
-            let screen = draw(app, w, h);
-            enter(app);
-            (!open(app), screen)
-        };
-        let (answered, screen) = ready(&mut app, 80, 24);
-        assert!(!answered && screen.contains(", once all of it has been on screen"), "{screen}");
-        app.on_key(key(KeyCode::End));
-        let (answered, screen) = ready(&mut app, 80, 24);
-        assert!(!answered && screen.contains("without asking."), "{screen}");
-        app.on_key(key(KeyCode::Home));
-        for _ in 0..30 {
-            draw(&mut app, 80, 24);
-            app.on_key(key(KeyCode::PageDown));
+        for (w, h) in [(30, 8), (12, 4), (80, 8)] {
+            let screen = draw(&mut app, w, h);
+            assert!(screen.contains("Make the"), "{w}x{h}: {screen}");
+            enter(&mut app);
+            assert!(open(&app), "{w}x{h}: {screen}");
         }
         let screen = draw(&mut app, 80, 24);
-        assert!(screen.contains("↑/↓ scroll") && !screen.contains("once all"), "{screen}");
-        // Narrower, its rows are others; and one too small shows none of them.
-        let (answered, screen) = ready(&mut app, 50, 24);
-        assert!(!answered && screen.contains("once all"), "{screen}");
-        for (w, h) in [(30, 8), (12, 4), (80, 8)] {
-            let (answered, screen) = ready(&mut app, w, h);
-            assert!(!answered, "{w}x{h}: {screen}");
-            assert!(screen.contains("Make the"), "{w}x{h}: {screen}");
-        }
-        let (answered, screen) = ready(&mut app, 80, 120);
-        assert!(answered, "{screen}");
+        assert!(screen.contains("more lines") && !screen.contains("without asking."), "{screen}");
+        enter(&mut app);
+        assert!(!open(&app), "{screen}");
     }
 }
 
@@ -542,6 +526,15 @@ fn a_text_too_long_to_show_is_refused() {
 /// Whatever hides it, a text whose rows aren't drawn whole can't be approved.
 #[test]
 fn a_text_that_isnt_drawn_whole_cant_be_approved() {
+    // Also below what's on screen, which Enter doesn't wait for.
+    let below = format!("{}a{}\nb", "Review PRs.\n".repeat(60), "\u{93e}".repeat(90));
+    for item in &each_kind(&below)[1..] {
+        let mut app = opened(item);
+        let screen = draw(&mut app, 80, 24);
+        assert!(screen.contains("can't, as some of it won't show"), "{screen}");
+        enter(&mut app);
+        assert!(open(&app), "{item}");
+    }
     let wide = format!("Review PRs.\na{}\nb", "\u{93e}".repeat(90));
     for item in &each_kind(&wide)[1..] {
         let mut app = opened(item);
@@ -565,10 +558,9 @@ fn a_paste_at_the_dialog_makes_the_next_enter_its_end() {
     assert!(open(&app));
 }
 
-/// The wheel scrolls, and Enter goes to the first row not seen instead of approving: pressed again
-/// and again, it reads the text through before it answers.
+/// The wheel and the keys that scroll answer nothing, and Enter approves from wherever they left it.
 #[test]
-fn the_wheel_scrolls_and_enter_shows_what_was_skipped() {
+fn the_wheel_and_keys_scroll_and_enter_approves() {
     let text = (0..90).map(|n| format!("Rule {n}.\n")).collect::<String>();
     let mut app = opened(&decision("ENG-61", &text));
     draw(&mut app, 80, 24);
@@ -577,20 +569,10 @@ fn the_wheel_scrolls_and_enter_shows_what_was_skipped() {
     assert_eq!(ask.view.top, 3);
     app.on_key(key(KeyCode::End));
     assert!(draw(&mut app, 80, 24).contains("Rule 89."));
-    let mut seen = String::new();
-    let mut presses = 0;
-    while open(&app) {
-        enter(&mut app);
-        if open(&app) {
-            enter(&mut app);
-            assert!(open(&app), "the Enter that scrolls, pressed twice");
-            seen += &draw(&mut app, 80, 24);
-        }
-        presses += 1;
-        assert!(presses < 40, "never read through");
-    }
-    assert!(presses > 5, "{presses}");
-    assert!((10..90).all(|n| seen.contains(&format!("Rule {n}."))));
+    app.on_key(key(KeyCode::PageUp));
+    assert!(!draw(&mut app, 80, 24).contains("Rule 89.") && open(&app));
+    enter(&mut app);
+    assert!(!open(&app));
 }
 
 /// A renamed agent's requests, the limit on it and a decline of all of them follow it.
@@ -657,7 +639,7 @@ proptest! {
             }
             let drawn = quoted_cells(&mut app);
             let Mode::ConfirmAgent(ask) = &app.mode else { unreachable!() };
-            if !ask.seen.all() {
+            if !ask.shown.approves() {
                 continue;
             }
             let used = match (ask.req.agent(), &ask.req.new_tickets()[..]) {
