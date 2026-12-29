@@ -88,6 +88,10 @@ mod uninstall;
 mod untrusted;
 mod update;
 mod util;
+// macOS only so far: the devices are reached through Core Audio.
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(test), expect(dead_code, reason = "the command that opens it comes next"))]
+mod voice;
 mod wake;
 mod worktree;
 

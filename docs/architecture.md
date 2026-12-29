@@ -150,6 +150,21 @@ One thread draws the screen and feeds every session's terminal; everything slow 
 | `src/worktree.rs` | creating a ticket's worktree: branch and folder names from the project's formats, fetch, `git worktree add` (and removing one it left half-made, or letting go of one removed by hand), the start point of a stacked ticket, whether taskman made it (`Created::made`: git now, or a try a quit cut short, which `PendingWorktree::making` marks before git runs); checking and removing one (`removal_check`, `remove`): uncommitted, untracked and ignored files, caches tagged with `CACHEDIR.TAG` (`tagged_cache`) and the OS's folder metadata (`OS_METADATA`) aside, files in the folder of a submodule never checked out, a rebase or merge stopped part-way (`stopped`), and unpushed commits; the removing git sharing the owner lock |
 | `src/stack.rs` | stacked tickets: where a ticket stands against its base (open, merged, PR still on the base's branch), the hints and the brief's text |
 
+### Voice on a remote box
+
+Not reachable yet: no command or setting starts it. macOS only.
+
+| File | What it holds |
+|---|---|
+| `src/voice.rs` | the sound server a command will run (`Server`: `start`, `listen` on a private socket, `close`), a stand-in for PulseAudio that lends this computer's microphone and speakers to programs with its key; how many clients it takes |
+| `src/voice/server.rs` | PulseAudio's protocol, through the `pulseaudio` crate's types: the key check before anything else, the commands answered and refused, how long a message may be, the buffer a client gets (`play_attr`, `fragment`), and the timing sent early to ALSA's plugin (`early_timing`) |
+| `src/voice/streams.rs` | the clients' streams (`Rec`, `Play`), what waits to be written to each client and its limit (`Out`), and the sound thread (`run`), which moves sound between streams and devices and has the devices opened and closed as streams come and go |
+| `src/voice/samples.rs` | sample formats, the resampler, and the limiter that turns down sound over full scale |
+| `src/voice/ring.rs` | the lock-free queue of samples between a device's callback and the sound thread |
+| `src/voice/device.rs` | what a microphone and speakers are to the server (`Devices`), and one of them as it opens, closes and goes away (`Port`) |
+| `src/voice/mac.rs` | the Mac's default devices, through cpal |
+| `src/voice/tests.rs` | tests: the whole server with made-up devices and a client that speaks the protocol; `by_hand` (ignored) serves the made-up devices to real programs, in a container say |
+
 ### Shared
 
 | File | What it holds |
@@ -295,6 +310,7 @@ What must stay true whatever changes. Each has a section in [design.md](design.m
 - **Sessions change the TUI's state only through the inbox.** `taskman add`, `taskman close` and `taskman title` leave requests for the running TUI instead of editing `tickets.json`; a changed request gets a new `add::INBOX_FORMAT`.
 - **Provider differences live in `tracker.rs`,** as methods on `Provider` or `Tracker`, not as matches on the provider elsewhere; **CLI differences live in `coding_cli.rs`,** as methods on `Cli`.
 - **A session's decision on the message board is posted only after the user's yes.** `Board::approve`, called from `app/decisions.rs` alone, is the one thing that writes `approved`, and it posts the text the dialog showed (`posts::decision_text` is the only form of it, and refuses a character `untrusted::undrawn` finds), and only when a terminal can draw all of it (`ask::Shown`); `Board::add` refuses a decision with an author. Any change to what a post's file holds raises `posts::FORMAT`, as an older taskman would drop a field it doesn't know when it saves a reply.
+- **A sound device's callback never waits.** It only fills or empties its ring and sets atomics: no lock, no allocation, no log. No test opens a real device.
 
 ## Cross-cutting concerns
 

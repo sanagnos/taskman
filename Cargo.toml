@@ -53,6 +53,12 @@ rustls-native-certs = "0.8.5"
 webpki-root-certs = "1.0.11"
 webpki-roots = "1.0.11"
 
+# Voice on a remote box (src/voice.rs): PulseAudio's protocol, and the Mac's microphone and
+# speakers.
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal = "0.18.2"
+pulseaudio = "0.3.2"
+
 [lints.clippy]
 cast_possible_truncation = "warn"
 cast_possible_wrap = "warn"
