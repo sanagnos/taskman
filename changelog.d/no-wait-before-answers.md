@@ -1,4 +1,4 @@
 - Enter and Esc answer an approval dialog (a new ticket, an agent, a project, a decision) as soon as it's on screen, so several in a row take one press each. They used to wait until you'd pressed no key for 1.5 seconds. An Enter pressed for something else just as a dialog opens, or held down, can now approve it. The Enter that ends a line you're typing still doesn't.
 - Enter in an approval dialog approves a text longer than the screen, instead of scrolling to the part you haven't seen. The dialog says how many lines are hidden, and the arrows, PageUp/PageDown and the wheel show them.
-- A session opened from the tiles, or by Enter on the welcome screen, takes keys at once, rather than after a pause. A second Enter can now answer its first question, such as whether to trust the folder.
+- A session opened from the tiles, or by Enter on the welcome screen, takes keys as soon as its CLI is running, rather than after a pause. A second Enter can now answer its first question, such as whether to trust the folder.
 - In the needs-you view (`ctrl+a W`), a session that shows by itself takes keys once you've stopped typing for half a second, not 1.5 seconds.

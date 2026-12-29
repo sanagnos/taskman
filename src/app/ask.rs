@@ -99,10 +99,15 @@ impl Shown {
         self.hidden
     }
 
+    /// Whether a frame has shown the dialog: until then no key is meant for it.
+    pub fn drawn(&self) -> bool {
+        self.size.1 > 0
+    }
+
     /// Whether Enter approves: the dialog is on screen, with room for its text, and all of that
     /// can be drawn. It needn't all have been scrolled to.
     pub fn approves(&self) -> bool {
-        self.size.1 > 0 && !self.short && !self.hidden
+        self.drawn() && !self.short && !self.hidden
     }
 }
 
@@ -133,10 +138,15 @@ impl Seen {
         }
     }
 
+    /// `Shown::drawn`.
+    pub fn drawn(&self) -> bool {
+        self.total > 0
+    }
+
     /// Whether every row has been drawn, and the screen still has room for some; false before the
     /// first frame.
     pub fn all(&self) -> bool {
-        self.total > 0 && self.rows >= self.total && !self.short
+        self.drawn() && self.rows >= self.total && !self.short
     }
 
     /// Scrolls `view` to the first row not drawn yet, under the edge row; false when the screen is

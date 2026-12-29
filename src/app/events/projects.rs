@@ -688,9 +688,11 @@ fn turning_the_sandbox_on_offers_to_make_what_claudes_folder_lacks() {
     turn(&mut app, "On");
     let Mode::OfferConfig(offer) = &mut app.mode else { panic!("no offer: {:?}", toast(&app)) };
     assert_eq!(offer.absent, absent);
-    // An Enter over links, before a frame or after, answers nothing.
-    app.on_key(key(KeyCode::Enter));
-    assert!(matches!(app.mode, Mode::OfferConfig(_)), "answered as it opened");
+    // Before a frame has shown it, nothing answers it; an Enter over links doesn't after, either.
+    for code in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Esc] {
+        app.on_key(key(code));
+        assert!(matches!(app.mode, Mode::OfferConfig(_)), "answered before it was drawn");
+    }
     draw(&mut app, 120, 40);
     // Nor does another key: keeping them has one of its own.
     for code in [KeyCode::Char('x'), KeyCode::Enter] {
@@ -1044,6 +1046,9 @@ fn a_session_waiting_for_the_offer_holds_up_no_other() {
     let offer =
         crate::app::ConfigOffer { repo, cfg, absent, links, first: true, guard, view, seen };
     app.mode = Mode::OfferConfig(Box::new(offer));
+    // With no links Enter is its yes, but not before a frame has shown it.
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::OfferConfig(_)), "answered before it was drawn");
     app.ensure_selected_session();
     let tv = &app.tickets[held];
     assert!(tv.status.state == AgentState::NotStarted && tv.end.is_none(), "started unanswered");

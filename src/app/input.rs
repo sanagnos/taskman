@@ -274,7 +274,7 @@ impl App {
                 if key.code == KeyCode::Enter {
                     self.line = None;
                 }
-                if !ask.guard.lets(&key, &mut ask.view, None) {
+                if !ask.guard.lets(&key, &mut ask.view, None) || !ask.shown.drawn() {
                     return;
                 }
                 let approves = ask.shown.approves();
@@ -322,7 +322,7 @@ impl App {
             }
             #[cfg(target_os = "linux")]
             Mode::OfferConfig(offer) => {
-                if !offer.guard.lets(&key, &mut offer.view, Some('y')) {
+                if !offer.guard.lets(&key, &mut offer.view, Some('y')) || !offer.seen.drawn() {
                     return;
                 }
                 // Links, which may be a session's, are kept by a key nothing else takes, once

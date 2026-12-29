@@ -179,6 +179,9 @@ fn an_enter_answers_each_dialog_as_it_opens() {
     for left in (0..3).rev() {
         app.ask_next();
         enter(&mut app);
+        for unmeant in [key(KeyCode::Esc), ctrl('x')] {
+            app.on_key(unmeant);
+        }
         assert!(open(&app), "before a frame showed it");
         draw(&mut app, 120, 60);
         let held =
