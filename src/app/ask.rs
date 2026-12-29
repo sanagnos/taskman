@@ -1,8 +1,8 @@
 //! What every dialog that opens by itself, or asks about text someone else wrote, goes by before
-//! it takes an answer: the Enter that ends a line being typed isn't one (`Guard`), and a yes needs
-//! a frame that showed the dialog, with nothing in its text a terminal doesn't draw (`Shown`). Also
-//! the line of requests waiting for their dialogs (`App::ask_user`), which one session can't fill,
-//! and declining all of a session's.
+//! it takes an answer: the Enter that ends a line being typed isn't one (`Guard`), any answer needs
+//! a frame that showed the dialog, and a yes also a text a terminal draws all of (`Shown`). Also the
+//! line of requests waiting for their dialogs (`App::ask_user`), which one session can't fill, and
+//! declining all of a session's.
 
 use super::{AgentAsk, App, Asking, Mode, Scroll};
 use crate::store::Ticket;
@@ -38,8 +38,8 @@ impl Guard {
         Guard { typed: typing }
     }
 
-    /// Whether `key` may answer the dialog. One that scrolls `view` never does, and nor does text, but
-    /// for the letter `yes` where the dialog takes one.
+    /// Whether `key` may answer the dialog. One that scrolls `view` never does, and nor does text,
+    /// but for the letter `yes` where the dialog takes one.
     pub fn lets(&mut self, key: &KeyEvent, view: &mut Scroll, yes: Option<char>) -> bool {
         // Shift alone, as some terminals report it.
         if matches!(key.code, KeyCode::Modifier(_)) {

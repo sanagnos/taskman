@@ -96,7 +96,7 @@ pub struct TicketView {
     /// `prefix S` is moving it out of its worktree (`App::leave_worktree`): no session starts,
     /// and it can't close, until that's done.
     pub switching: bool,
-    /// Its pane has drawn why it waits (`Ticket::held`), set by the drawing itself: Enter then
+    /// Its pane has drawn why it waits (`Ticket::held`), set by the drawing itself: `y` then
     /// clears the hold (`App::looked`), as the user has seen it, and not before, whether the start
     /// was refused in the background or a key came ahead of the frame.
     pub review_shown: std::cell::Cell<bool>,

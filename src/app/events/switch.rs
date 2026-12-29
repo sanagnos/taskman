@@ -344,10 +344,7 @@ fn a_ticket_whose_clones_record_is_gone_keeps_its_branch() {
     assert_eq!(pending.branch.as_deref(), Some("eng-52-work"));
     assert!(pending.review && !pending.adopt);
     let said = toast(&app).unwrap_or_default();
-    assert!(
-        said.contains("/c/ENG-52 stays as it is") && said.contains("waits for Enter"),
-        "{said}"
-    );
+    assert!(said.contains("/c/ENG-52 stays as it is") && said.contains("waits for y"), "{said}");
 }
 
 /// A ticket whose worktree wasn't made yet restarts sandboxed on the branch it was to have,
@@ -399,7 +396,7 @@ fn a_switch_dialog_takes_only_its_own_check() {
 }
 
 /// A ticket restarted normally out of its clone doesn't start until the user asks: not when
-/// selected, nor after taskman restarts, as the hold is saved; Enter clears it.
+/// selected, nor after taskman restarts, as the hold is saved; `y` clears it.
 #[test]
 fn a_ticket_out_of_its_clone_waits_for_the_user_to_start_it() {
     let mut app = acme_app();
@@ -417,7 +414,7 @@ fn a_ticket_out_of_its_clone_waits_for_the_user_to_start_it() {
     assert_eq!(app.tickets[i].status.state, AgentState::Exited);
     app.restart_session(i);
     assert!(app.tickets[i].t.review, "cleared unseen");
-    // Refused again in the background, then selected: an Enter ahead of the frame doesn't clear
+    // Refused again in the background, then selected: a yes ahead of the frame doesn't clear
     // it; once the pane has drawn why, one does.
     app.tickets[i].start = true;
     app.ensure_selected_session();
@@ -430,19 +427,21 @@ fn a_ticket_out_of_its_clone_waits_for_the_user_to_start_it() {
     assert!(!app.tickets[i].t.review, "the reason was on screen");
     app.tickets[i].t.review = true;
     app.tickets[i].status.state = AgentState::NotStarted;
-    // Nor an Enter before its pane said why at all.
+    // Nor a yes before its pane said why at all.
     app.restart_session(i);
     assert!(app.tickets[i].t.review);
     app.ensure_selected_session();
     let tv = &app.tickets[i];
     assert!(tv.session.is_none() && tv.status.state == AgentState::Exited);
-    // It reads as a wait, not as a failure: what would run, and that Enter starts it.
+    // It reads as a wait, not as a failure: what would run, and that `y` starts it.
     let screen = draw(&mut app, 120, 40);
     assert!(screen.contains("waits for you to look at"), "{screen}");
     assert!(screen.contains("sandboxed session committed"), "{screen}");
-    assert!(screen.contains("press Enter to start it"), "{screen}");
+    assert!(screen.contains("press y to start it"), "{screen}");
     assert!(!screen.contains("didn't start"), "{screen}");
-    app.restart_session(i);
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.tickets[i].t.review, "Enter said yes");
+    app.on_key(key(KeyCode::Char('y')));
     assert!(!app.tickets[i].t.review);
     assert!(saved().tickets.iter().any(|t| t.key == "ENG-61" && !t.review));
 }
@@ -550,11 +549,11 @@ fn what_a_sandboxed_session_committed_holds_every_ticket_on_it() {
     assert!(held("ENG-90") && held("ENG-91") && held("ENG-92"));
     // ENG-91's pane names the branch it starts from, and what a yes does.
     app.select(index(&app, "ENG-91"));
-    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Char('y')));
     assert!(held("ENG-91"), "cleared before its pane said why");
     let screen = draw(&mut app, 120, 40);
     assert!(screen.contains("ENG-91 waits for you to look at eng-52-work"), "{screen}");
-    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Char('y')));
     assert!(!held("ENG-91") && held("ENG-90") && held("ENG-92"));
     // Looked at: nothing else waits for that branch, and the other still holds.
     assert_eq!(saved().worked, [worked("ENG-90", "eng-90-work")]);
@@ -604,7 +603,7 @@ fn a_worktree_tried_again_waits_for_a_look() {
     };
     app.on_key(key(KeyCode::Enter));
     waits(&mut app);
-    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Char('y')));
     app.resume_worktrees();
     assert!(app.tickets[i].creating, "the yes made nothing");
     // That try came to nothing, and the clone may have committed more since.
@@ -616,7 +615,7 @@ fn a_worktree_tried_again_waits_for_a_look() {
     prefix(&mut app, KeyCode::Char('M'));
     let t = &app.tickets[i].t;
     assert!(t.pending_worktree.is_none() && t.review, "its session starts there unasked");
-    assert!(toast(&app).unwrap_or_default().contains("it waits for Enter"), "{:?}", toast(&app));
+    assert!(toast(&app).unwrap_or_default().contains("it waits for y"), "{:?}", toast(&app));
     let screen = draw(&mut app, 120, 40);
     assert!(screen.contains("waits for you to look at what's checked out"), "{screen}");
 }

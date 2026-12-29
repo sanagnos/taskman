@@ -522,6 +522,35 @@ fn a_session_opened_from_the_tiles_takes_keys_at_once() {
     assert_eq!(sent(&shown), "\r");
 }
 
+/// Opened from the tiles with Enter, a ticket held for a look stays held at a second Enter, which
+/// would be said to a page nobody has read: only `y` is the yes, once a frame has shown the page.
+#[test]
+fn a_second_enter_from_the_tiles_is_no_yes() {
+    let mut app = tiled();
+    let i = index(&app, "ENG-61");
+    let t = &mut app.tickets[i].t;
+    (t.cwd, t.branch, t.created_worktree) = (t.repo.clone(), None, false);
+    t.pending_worktree = Some(crate::store::PendingWorktree { review: true, ..Default::default() });
+    app.on_key(key(KeyCode::Enter));
+    cursor_to(&mut app, i);
+    for _ in 0..3 {
+        app.on_key(key(KeyCode::Enter));
+        draw(&mut app, 120, 40);
+        app.resume_worktrees();
+        assert!(app.tickets[i].t.held() && !app.tickets[i].creating, "Enter said yes");
+    }
+    let screen = draw(&mut app, 120, 40);
+    assert!(
+        app.sel == i
+            && app.zoom() == Some(Zoom::Session)
+            && screen.contains("press y to make its worktree"),
+        "{screen}"
+    );
+    app.on_key(key(KeyCode::Char('y')));
+    app.resume_worktrees();
+    assert!(!app.tickets[i].t.held() && app.tickets[i].creating, "the yes made nothing");
+}
+
 /// A click in the same batch as a zoom finds none of the last level's tiles: they were drawn for
 /// another view.
 #[test]

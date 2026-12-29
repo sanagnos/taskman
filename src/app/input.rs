@@ -487,11 +487,20 @@ impl App {
         if self.type_into(self.sel, &key) {
             return;
         }
+        // The yes to what a sandboxed session committed, once its pane has said it: the worktree is
+        // made, or the session starts. Not Enter, which opens a session from the tiles: pressed
+        // twice or held down, it would say yes to a page nobody has read.
+        if self.waits_for_look(&self.tickets[self.sel]) {
+            if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                self.restart_session(self.sel);
+            }
+            return;
+        }
         let tv = &mut self.tickets[self.sel];
         match &tv.session {
-            // Its yes to what a sandboxed session committed, once its pane has said it: the
-            // worktree is made, or the session starts.
+            // Held, with something else in its pane, such as its last screen: never the yes.
             _ if key.code == KeyCode::Enter && tv.t.held() && tv.away.is_none() => {
+                tv.review_shown.set(false);
                 self.restart_session(self.sel);
             }
             _ if key.code == KeyCode::Enter && tv.t.pending_worktree.is_some() => {

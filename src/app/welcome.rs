@@ -5,8 +5,8 @@
 //!
 //! It's never done without the key, and only for one meant for it: a plain press, once the screen
 //! has been in view and the keyboard quiet for `QUIET`. An Enter that closed a dialog, one held
-//! down or one typed ahead isn't. What follows it goes to the session, whose first
-//! question may be whether to trust the folder.
+//! down or one typed ahead isn't. What follows it goes to the session, whose first question may be
+//! whether to trust the folder.
 
 use super::projects::FirstAgent;
 use super::sync::Msg;

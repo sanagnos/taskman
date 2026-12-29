@@ -2589,7 +2589,7 @@ fn a_ticket_switches_from_its_clone_to_a_worktree_and_back() {
     app.resume_worktrees();
     assert!(!app.tickets[i].creating, "made before the clone's work came");
     let screen = draw(&mut app, 200, 40);
-    assert!(screen.contains("pressed Enter, its worktree is made and the Claude"), "{screen}");
+    assert!(screen.contains("pressed y, its worktree is made and the Claude"), "{screen}");
     for _ in 0..20 {
         app.advance_closes();
         if record(&app, &r.id).is_some_and(|r| r.stage == Stage::Kept && r.sealed) {
@@ -2600,25 +2600,23 @@ fn a_ticket_switches_from_its_clone_to_a_worktree_and_back() {
     assert_eq!(record(&app, &r.id).unwrap().stage, Stage::Kept);
     assert_eq!(at(&repo, &r.branch), work);
     assert!(
-        app.toast_log
-            .iter()
-            .any(|l| l.msg.contains("kept at") && l.msg.contains("waits for Enter")),
+        app.toast_log.iter().any(|l| l.msg.contains("kept at") && l.msg.contains("waits for y")),
         "{:?}",
         toast(&app)
     );
-    // Nor made before the user has said yes, which their pane asks for: not at an Enter ahead of
+    // Nor made before the user has said yes, which their pane asks for: not at a `y` ahead of
     // it, nor after a restart of taskman, as the hold is saved.
     app.resume_worktrees();
-    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Char('y')));
     app.resume_worktrees();
     assert!(!app.tickets[i].creating && !ran.exists(), "made before the user said yes");
     assert!(saved().tickets[0].pending_worktree.as_ref().unwrap().review);
     let screen = draw(&mut app, 120, 40);
     assert!(screen.contains(&format!("waits for you to look at {}", r.branch)), "{screen}");
     assert!(screen.contains("outside the sandbox"), "{screen}");
-    assert!(screen.contains("press Enter to make its worktree and start it"), "{screen}");
+    assert!(screen.contains("press y to make its worktree and start it"), "{screen}");
     assert!(!app.tickets[i].creating && !ran.exists());
-    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Char('y')));
     app.resume_worktrees();
     assert!(app.tickets[i].creating);
     settle_until(&mut app, |app| !app.tickets[i].creating);
