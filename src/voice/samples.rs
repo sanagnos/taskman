@@ -197,6 +197,16 @@ mod tests {
     }
 
     #[test]
+    fn impossible_floats_are_silence_and_huge_ones_are_cut() {
+        for (given, got) in
+            [(f32::NAN, 0.0), (f32::INFINITY, 0.0), (1e30, 4.0), (-1e30, -4.0), (1.5, 1.5)]
+        {
+            let mut bytes = given.to_le_bytes().into();
+            assert_eq!(decode(&spec(SampleFormat::Float32Le, 1), &mut bytes), Some([got; 2]));
+        }
+    }
+
+    #[test]
     fn every_format_carries_a_sample_there_and_back() {
         use SampleFormat::{Float32Le, S16Le, S24In32Le, S24Le, S32Le, U8};
         for format in [U8, S16Le, S24Le, S24In32Le, S32Le, Float32Le] {

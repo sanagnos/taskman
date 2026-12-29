@@ -2,7 +2,7 @@
 //! the commands and their answers. Each client has a thread that reads and one that writes.
 
 use super::samples::{frame_len, span, supported};
-use super::streams::{MOST_UNREAD_SOUND, Out, Play, Rec, Shared};
+use super::streams::{MOST_UNREAD_SOUND, Out, Play, Rec, Shared, Streams, signed};
 use super::{KEY_LEN, Key};
 use pulseaudio::protocol::stream::BufferAttr;
 use pulseaudio::protocol::{self as pulse, Command, CommandReply, ProtocolError, PulseError};
@@ -415,10 +415,7 @@ impl Client {
             Command::FlushPlaybackStream(channel) => self.play_ack(seq, channel, Play::flush),
             Command::TriggerPlaybackStream(channel) => self.play_ack(seq, channel, Play::start),
             Command::PrebufPlaybackStream(channel) => {
-                self.play_ack(seq, channel, |p| {
-                    p.playing = false;
-                    p.start_if_full();
-                });
+                self.play_ack(seq, channel, Play::stop);
             }
             Command::DrainPlaybackStream(channel) => {
                 // Answered by the stream, once it has played.
@@ -458,14 +455,13 @@ impl Client {
             }),
             Command::SetPlaybackStreamBufferAttr(q) => {
                 self.play(seq, q.index, |p| {
-                    p.attr = play_attr(&q.buffer_attr, &p.spec);
+                    p.set_attr(play_attr(&q.buffer_attr, &p.spec));
                     pulse::SetPlaybackStreamBufferAttrReply {
                         buffer_attr: p.attr,
                         configured_sink_latency: LATENCY,
                     }
                 });
                 if let Some(play) = self.shared.streams().play.get_mut(&(self.id, q.index)) {
-                    play.start_if_full();
                     play.request();
                 }
             }
@@ -486,8 +482,13 @@ impl Client {
     }
 
     /// Why a stream can't be made, if it can't.
-    fn no_stream(&self, ours: bool, spec: &SampleSpec, channels: u8) -> Option<PulseError> {
-        let streams = self.shared.streams();
+    fn no_stream(
+        &self,
+        streams: &Streams,
+        ours: bool,
+        spec: &SampleSpec,
+        channels: u8,
+    ) -> Option<PulseError> {
         if !ours {
             Some(PulseError::NoEntity)
         } else if !supported(spec) || channels != spec.channels {
@@ -507,7 +508,12 @@ impl Client {
 
     fn create_rec(&mut self, seq: u32, q: &pulse::RecordStreamParams) {
         let ours = is_microphone(q.source_index, q.source_name.as_ref());
-        if let Some(e) = self.no_stream(ours, &q.sample_spec, q.channel_map.num_channels()) {
+        // Held until the stream is in it, or clients could pass the most together.
+        let shared = self.shared.clone();
+        let mut streams = shared.streams();
+        if let Some(e) =
+            self.no_stream(&streams, ours, &q.sample_spec, q.channel_map.num_channels())
+        {
             return self.error(seq, e);
         }
         let channel = self.channel();
@@ -531,13 +537,18 @@ impl Client {
         let (rate, piece) = (q.sample_spec.sample_rate, millis(fragment, &q.sample_spec));
         (self.shared.log)(&format!("{} records at {rate} Hz, {piece} ms at once", self.who));
         let rec = Rec::new(self.out.clone(), q.sample_spec, q.flags.start_corked, fragment);
-        self.shared.streams().rec.insert((self.id, channel), rec);
+        streams.rec.insert((self.id, channel), rec);
+        drop(streams);
         self.shared.changed();
     }
 
     fn create_play(&mut self, seq: u32, q: &pulse::PlaybackStreamParams) {
         let ours = is_speakers(q.sink_index, q.sink_name.as_ref());
-        if let Some(e) = self.no_stream(ours, &q.sample_spec, q.channel_map.num_channels()) {
+        let shared = self.shared.clone();
+        let mut streams = shared.streams();
+        if let Some(e) =
+            self.no_stream(&streams, ours, &q.sample_spec, q.channel_map.num_channels())
+        {
             return self.error(seq, e);
         }
         let channel = self.channel();
@@ -572,7 +583,8 @@ impl Client {
         ));
         let corked = q.flags.start_corked;
         let play = Play::new(self.out.clone(), channel, q.sample_spec, attr, corked);
-        self.shared.streams().play.insert((self.id, channel), play);
+        streams.play.insert((self.id, channel), play);
+        drop(streams);
         self.shared.changed();
     }
 
@@ -612,10 +624,6 @@ impl Client {
 
 fn millis(bytes: usize, spec: &SampleSpec) -> usize {
     bytes / frame_len(spec) * 1000 / spec.sample_rate as usize
-}
-
-fn signed(n: u64) -> i64 {
-    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 fn attr_len(n: usize) -> u32 {
@@ -701,6 +709,8 @@ mod tests {
     fn a_first_message_sent_a_byte_at_a_time_has_one_time_limit() {
         use std::io::Write;
         let (mut slow, sock) = UnixStream::pair().unwrap();
+        // The hundred bytes take two seconds, each of them well in time.
+        let until = Instant::now() + Duration::from_millis(300);
         let sender = std::thread::spawn(move || {
             let head = [100, u32::MAX, 0, 0, 0].map(u32::to_be_bytes).concat();
             slow.write_all(&head).unwrap();
@@ -708,8 +718,6 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        // The hundred bytes would take two seconds, each of them well in time.
-        let until = Instant::now() + Duration::from_millis(300);
         assert_eq!(read_message(&mut Until(&sock, until), FIRST), Ok(None));
         drop(sock);
         sender.join().unwrap();

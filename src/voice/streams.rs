@@ -30,6 +30,10 @@ const LINGER: Duration = Duration::from_secs(2);
 const MOST_UNREAD: usize = 5 << 20;
 pub const MOST_UNREAD_SOUND: usize = 4 << 20;
 
+pub fn signed(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
 /// Takes a lock whether or not a thread panicked with it: a stream left half changed sounds wrong
 /// at worst, and the streams must still be there to be taken away.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -208,8 +212,9 @@ pub struct Play {
     pub dry_for: u64,
     /// A `Drain` to answer once everything has played.
     drain: Option<u32>,
-    /// What the client was asked for and hasn't sent yet.
-    asked: usize,
+    /// What the client was asked for and hasn't sent yet; below nothing when it sent more, which
+    /// it counts against what it's asked for next, as libpulse does.
+    asked: i64,
     waiting: VecDeque<u8>,
     rate: Rate,
     /// It ran dry and nothing has been written since.
@@ -238,7 +243,7 @@ impl Play {
             dry_for: 0,
             drain: None,
             // The answer to its creation asks for this much.
-            asked: attr.target_length as usize,
+            asked: attr.target_length.into(),
             waiting: VecDeque::new(),
             rate: Rate::default(),
             dry: false,
@@ -252,7 +257,7 @@ impl Play {
 
     pub fn write(&mut self, data: &[u8]) {
         self.written += data.len() as u64;
-        self.asked = self.asked.saturating_sub(data.len());
+        self.asked -= signed(data.len() as u64);
         self.waiting.extend(data);
         // More than it was told fits: the oldest goes, in whole frames.
         let over = self.waiting.len().saturating_sub(self.attr.max_length as usize);
@@ -262,13 +267,31 @@ impl Play {
         if self.dry && !self.is_empty() {
             self.dry = false;
             self.playing_for = 0;
+            // As PulseAudio does; `start` says it for a stream that had stopped.
+            if self.playing {
+                self.out.command(&Command::Started(self.channel));
+            }
         }
         self.start_if_full();
     }
 
-    /// Also for a command that stops it or changes how much is enough: with the buffer full the
-    /// client writes nothing more to start it.
-    pub fn start_if_full(&mut self) {
+    /// Stops until there's enough again, which there may be: with the buffer full the client
+    /// writes nothing more to start it.
+    pub fn stop(&mut self) {
+        self.playing = false;
+        self.start_if_full();
+    }
+
+    /// Changes the buffer, and with it how much is enough to start.
+    pub fn set_attr(&mut self, attr: BufferAttr) {
+        self.attr = attr;
+        if self.dry && attr.pre_buffering > 0 {
+            self.playing = false;
+        }
+        self.start_if_full();
+    }
+
+    fn start_if_full(&mut self) {
         if self.waiting.len() >= self.attr.pre_buffering as usize {
             self.start();
         }
@@ -315,11 +338,11 @@ impl Play {
 
     /// Asks for what's missing up to the target, but for no less than the client's least.
     pub fn request(&mut self) {
-        let have = self.waiting.len() + self.asked;
-        let missing = (self.attr.target_length as usize).saturating_sub(have);
-        if missing > 0 && missing >= self.attr.minimum_request_length as usize {
-            self.asked += missing;
+        let have = signed(self.waiting.len() as u64) + self.asked;
+        let missing = i64::from(self.attr.target_length) - have;
+        if missing > 0 && missing >= self.attr.minimum_request_length.into() {
             let length = u32::try_from(missing).unwrap_or(u32::MAX);
+            self.asked += i64::from(length);
             self.out.command(&Command::Request(pulse::Request { channel: self.channel, length }));
         }
     }
@@ -355,7 +378,7 @@ impl Play {
                 self.ran_dry += 1;
                 self.dry_for = 0;
                 self.playing = self.attr.pre_buffering == 0;
-                let offset = i64::try_from(self.read).unwrap_or(i64::MAX);
+                let offset = signed(self.read);
                 let channel = self.channel;
                 self.out.command(&Command::Underflow(pulse::Underflow { channel, offset }));
             }
@@ -568,10 +591,6 @@ mod tests {
         [0.5f32.to_le_bytes(); 2].concat().repeat(frames)
     }
 
-    fn underflows(play: &Play) -> usize {
-        sent(&play.out).iter().filter(|c| matches!(c, Command::Underflow(_))).count()
-    }
-
     #[test]
     fn running_dry_is_said_once_until_more_comes() {
         for before in [0, 800] {
@@ -580,7 +599,11 @@ mod tests {
                 play.write(&sound(100));
                 assert!(play.is_sounding());
                 assert_eq!((0..9).map(|_| turn(&mut play, 30)).sum::<usize>(), 100);
-                assert_eq!(underflows(&play), 1);
+                let sent = sent(&play.out);
+                let count = |what: &Command| sent.iter().filter(|c| c.tag() == what.tag()).count();
+                assert_eq!(count(&Command::Started(0)), 1);
+                let underflow = Command::Underflow(pulse::Underflow { channel: 0, offset: 0 });
+                assert_eq!(count(&underflow), 1);
                 assert!(!play.is_sounding() && play.dry_for > 0);
             }
             assert_eq!(play.ran_dry, 2);
@@ -591,15 +614,36 @@ mod tests {
     fn a_full_buffer_plays_when_what_is_enough_changes() {
         let mut play = play(800);
         play.write(&sound(100));
-        play.playing = false;
-        play.start_if_full();
+        play.stop();
         assert_eq!(turn(&mut play, 10), 10);
-        play.playing = false;
-        play.start_if_full();
+        play.stop();
         assert_eq!(turn(&mut play, 10), 0, "90 frames aren't enough");
-        play.attr.pre_buffering = 0;
-        play.start_if_full();
+        play.set_attr(BufferAttr { pre_buffering: 0, ..play.attr });
+        assert_eq!(turn(&mut play, 100), 90);
+        // Dry, and now it waits for enough.
+        play.set_attr(BufferAttr { pre_buffering: 800, ..play.attr });
+        play.write(&sound(50));
+        assert_eq!(turn(&mut play, 10), 0);
+        play.write(&sound(50));
         assert_eq!(turn(&mut play, 10), 10);
+    }
+
+    #[test]
+    fn a_client_that_sends_more_than_asked_gets_its_whole_buffer_back() {
+        let mut play = play(800);
+        // As libpulse counts: what it was asked for less what it sent.
+        let mut may_send = 800;
+        for _ in 0..5 {
+            play.write(&sound(200));
+            may_send -= 1600;
+            while turn(&mut play, 10) > 0 {}
+            for command in sent(&play.out) {
+                if let Command::Request(asked) = command {
+                    may_send += i64::from(asked.length);
+                }
+            }
+            assert_eq!(may_send, 800);
+        }
     }
 
     #[test]

@@ -314,9 +314,19 @@ impl Client {
         }
     }
 
+    /// Whether the server hangs up, and well before it would on a client that shows no key.
     fn is_hung_up(&mut self) -> bool {
-        while self.read().is_some() {}
-        true
+        // macOS takes no timeout for a socket whose other end has closed.
+        if self.sock.set_read_timeout(Some(Duration::from_secs(5))).is_err() {
+            return true;
+        }
+        loop {
+            match self.sock.read(&mut [0; 4096]) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e) => return e.kind() == std::io::ErrorKind::ConnectionReset,
+            }
+        }
     }
 }
 
@@ -392,6 +402,13 @@ fn nothing_is_answered_before_the_key() {
     let auth = [&b"L\0\0\0\x08L\0\0\0\x01L\0\0\0\x20x\xff\xff\xff\xff"[..], &KEY].concat();
     pulse::write_memblock(&mut client.sock, u32::MAX, &auth, 0).unwrap();
     assert!(client.is_hung_up());
+    until("the log", || setup.logged("showed no key"));
+    // And after the key, in a list of properties.
+    let mut client = setup.client();
+    let name = b"L\0\0\0\x09L\0\0\0\x02Pt\x61\0L\0\0\0\x01x\xff\xff\xff\xff";
+    pulse::write_memblock(&mut client.sock, u32::MAX, name, 0).unwrap();
+    assert!(client.is_hung_up());
+    until("the log", || setup.logged("a command that isn't one"));
     // Sound, and bytes that are no command.
     for (channel, bytes) in [(0, [0; 8]), (u32::MAX, [0xff; 8])] {
         let mut client = setup.connect();
@@ -590,29 +607,67 @@ fn a_client_has_a_few_streams_at_most() {
 }
 
 #[test]
-fn clients_share_a_few_streams_at_most() {
+fn clients_share_a_few_streams_at_most_even_all_at_once() {
     let setup = Setup::new();
-    let mut clients: Vec<_> = (0..3).map(|_| setup.client()).collect();
-    for n in 0..super::server::MOST_STREAMS_IN_ALL {
-        let made = clients[n % 2]
-            .ask::<pulse::CreatePlaybackStreamReply>(&Client::play_command(CALL, true));
-        made.unwrap();
-    }
-    assert_eq!(clients[2].record(CALL).unwrap_err(), PulseError::TooLarge);
-    drop(clients.remove(0));
-    until("one leaves", || setup.shared().streams().count() < super::server::MOST_STREAMS_IN_ALL);
-    clients[1].record(CALL).unwrap();
+    let most = super::server::MOST_STREAMS_IN_ALL;
+    let mut clients: Vec<_> = (0..most + 8).map(|_| setup.client()).collect();
+    let made: Vec<_> = std::thread::scope(|scope| {
+        let asked: Vec<_> = clients
+            .iter_mut()
+            .map(|client| {
+                let ask = Client::play_command(CALL, true);
+                scope.spawn(move || client.ask::<pulse::CreatePlaybackStreamReply>(&ask))
+            })
+            .collect();
+        asked.into_iter().map(|thread| thread.join().unwrap()).collect()
+    });
+    assert_eq!(made.iter().filter(|made| made.is_ok()).count(), most);
+    let refused = made.iter().position(Result::is_err).unwrap();
+    assert_eq!(made[refused], Err(PulseError::TooLarge));
+    let mut refused = clients.remove(refused);
+    drop(clients);
+    until("the others leave", || setup.shared().streams().count() == 0);
+    refused.record(CALL).unwrap();
+}
+
+#[test]
+fn a_full_buffer_starts_when_a_command_changes_what_is_enough() {
+    let setup = Setup::new();
+    let mut client = setup.client();
+    let made: pulse::CreatePlaybackStreamReply =
+        client.ask(&Client::play_command(CALL, true)).unwrap();
+    let channel = made.channel;
+    let started = Command::Started(channel);
+    let half = vec![0; made.requested_bytes as usize / 2];
+    pulse::write_memblock(&mut client.sock, channel, &half, 0).unwrap();
+    let buffer_attr = BufferAttr { pre_buffering: 0, ..open() };
+    let set = pulse::SetPlaybackStreamBufferAttrParams {
+        index: channel,
+        buffer_attr,
+        adjust_latency: false,
+        early_requests: false,
+    };
+    client
+        .ask::<pulse::SetPlaybackStreamBufferAttrReply>(&Command::SetPlaybackStreamBufferAttr(set))
+        .unwrap();
+    assert_eq!(client.event(), started);
+    client.ack(&Command::PrebufPlaybackStream(channel)).unwrap();
+    assert_eq!(client.event(), started, "again, as it still has enough");
 }
 
 #[test]
 fn one_streams_impossible_sound_leaves_the_others_heard() {
     let setup = Setup::new();
     let (mut bad, mut good) = (setup.client(), setup.client());
+    // Until both are there to be mixed.
+    setup.fake.0.held.store(true, Ordering::SeqCst);
     for (client, v) in [(&mut bad, f32::NAN), (&mut good, 0.25)] {
         let made = client.play(CALL).unwrap();
         let sound = v.to_le_bytes().repeat(made.requested_bytes as usize / 4);
         pulse::write_memblock(&mut client.sock, made.channel, &sound, 0).unwrap();
+        assert!(matches!(client.event(), Command::Started(_)));
     }
+    setup.fake.0.held.store(false, Ordering::SeqCst);
     let heard = || setup.fake.0.played.lock().unwrap().iter().filter(|v| **v == 0.25).count();
     until("the good one", || heard() == 48_000);
 }
