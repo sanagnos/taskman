@@ -2093,7 +2093,7 @@ fn a_branch_the_user_moved_between_switches_stays_theirs() {
     let mine = at(&repo, b);
     assert_ne!(mine, at(&repo, &set));
     draw(&mut app, 120, 40);
-    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Char('y')));
     app.resume_worktrees();
     settle_until(&mut app, |app| !app.tickets[i].creating);
     let t = &app.tickets[i].t;
