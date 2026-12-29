@@ -1,1 +1,0 @@
-- When a ticket waits for you to look at what a sandboxed session committed, `y` in its pane is the yes, not Enter, so opening the ticket with Enter pressed twice or held down can't start it outside the sandbox.

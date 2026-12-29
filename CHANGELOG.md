@@ -2,6 +2,14 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.74 - 2026-12-29
+
+- Enter and Esc answer an approval dialog (a new ticket, an agent, a project, a decision) as soon as it's on screen, so several in a row take one press each. They used to wait until you'd pressed no key for 1.5 seconds. An Enter pressed for something else just as a dialog opens, or held down, can now approve it. The Enter that ends a line you're typing still doesn't.
+- Enter in an approval dialog approves a text longer than the screen, instead of scrolling to the part you haven't seen. The dialog says how many lines are hidden, and the arrows, PageUp/PageDown and the wheel show them.
+- A session opened from the tiles, or by Enter on the welcome screen, takes keys as soon as its CLI is running, rather than after a pause. A second Enter can now answer its first question, such as whether to trust the folder.
+- In the needs-you view (`ctrl+a W`), a session that shows by itself takes keys once you've stopped typing for half a second, not 1.5 seconds.
+- When a ticket waits for you to look at what a sandboxed session committed, `y` in its pane is the yes, not Enter, so opening the ticket with Enter pressed twice or held down can't start it outside the sandbox.
+
 ## 0.1.73 - 2026-12-28
 
 - Adding an agent under a closed one's name starts a new session, in Claude or Codex, instead of bringing the old conversation back or being refused. When that name has an old chat, the Add form shows a Chat row: "Start new", or ←/→ to resume the chat, with its CLI and role. `taskman add --agent` starts new too.
