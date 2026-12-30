@@ -1,0 +1,1 @@
+- **Voice on a remote box, from a Mac (experimental):** `taskman voice` lends a box you reach with ssh your microphone and speakers, for `/voice` in Claude Code and Codex there. It's off by default: turn it on in Settings, General. While it's open, any program running as you on the box can listen. See "Voice on a server" in the guide.

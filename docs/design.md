@@ -944,7 +944,7 @@ Tiles (`app/tiles.rs`) replaces the sidebar with three zoom levels: every projec
 
 ## Voice on a remote box: a small sound server
 
-Claude Code and Codex record on the machine they run on, so on a server `/voice` finds no microphone. `src/voice.rs` is a stand-in for a PulseAudio server that runs on the user's computer and lends the box its microphone and speakers over ssh. It's the server only so far: nothing starts it, and it's for a Mac.
+Claude Code and Codex record on the machine they run on, so on a server `/voice` finds no microphone. `src/voice.rs` is a stand-in for a PulseAudio server that runs on the user's computer and lends the box its microphone and speakers over ssh. `taskman voice open` runs it, on a Mac.
 
 - **Our own server, not PulseAudio's.** Nothing extra is installed on the Mac, and the box is offered one microphone and one speaker and nothing else: no modules to load, no other devices, no volumes. PulseAudio's own server offers all of those to whoever has the key.
 - **A process of its own holds the microphone, never the TUI.** It closes when that process ends, however it ends, and a fault in the server can't take the TUI down.
@@ -954,6 +954,16 @@ Claude Code and Codex record on the machine they run on, so on a server `/voice`
 - **A device is open only while a stream runs,** so the system's microphone mark is lit only then. One that goes away is opened again, on the new default; one that doesn't open, or goes within a second, ends its streams.
 - **Loud sound is turned down, not cut.** A microphone can go over full scale, and cutting the tops off its waves crackles.
 - **Protocol version 32.** From 34 a microphone's description has a field the `pulseaudio` crate leaves out.
+
+The commands:
+
+- **One ssh connection for everything,** so there's one login, and no second connection that could fail while the first is open. Its command on the box first says what's there, then takes the key and waits for its input to close. The rest goes through ssh's own sharing of a connection (`ControlMaster`), the socket included (`-O forward`), as its place on the box is known only once the box has said where the home folder is. That folder must be a plain path: ssh would put this computer's variables in for `${NAME}`.
+- **The box deletes the key itself** when the connection ends, whatever ended it, as nothing can be sent there by then. It leaves one that a newer opening has put there. A box that's switched off meanwhile keeps the key, which opens nothing: each opening makes its own.
+- **Settings files, not variables,** so that every login and service on the box finds them. A copy of each beside the key says whether the one in use is still as setup wrote it. One that isn't is the user's: setup and open stop, and remove leaves it.
+- **Tried before it says it's open.** A refused microphone gives zeros rather than an error, so it waits for a sample that isn't one. On the box, a recording with a wrong key must fail and then one with the right key work: a failure alone could be anything.
+- **Closing waits for nobody.** The microphone goes first, then ssh, by force after 3 seconds. The terminal is written from a thread of its own, since one stopped with ctrl+s would otherwise keep the microphone open past its limit, and the server's log goes through a queue that drops lines when it's full, since the server calls it with locks held.
+- **Sleep is noticed on waking,** by comparing a clock that goes on during sleep with one that doesn't. Nothing is heard while the computer sleeps.
+- **An agent can't open it,** by the environment its CLI sets. That stops a mistake, not an agent that means to.
 
 **Timing sent before it's asked for.** ALSA's PulseAudio plugin takes "no timing yet" for a fatal error ([alsa-plugins issue 65](https://github.com/alsa-project/alsa-plugins/issues/65)), which Codex's voice has been reported to stop on. It can happen from when a playing stream opens until the first answer about its timing is back, a round trip later. So the server sends that answer along with the stream (`early_timing`). This narrows a race; it doesn't end it. It relies on two things that nothing promises: that the plugin names itself `ALSA plug-in…`, and that its library's next request, with the next number, is the one for timing. If either changes, the error comes back as it was. The fix that lasts is a plugin with the correction.
 

@@ -1,6 +1,8 @@
 //! The whole server with made-up devices, driven by a client that speaks the protocol to it over
 //! a pair of sockets. No test opens a real device.
 
+mod commands;
+
 use super::device::{Device, Devices, Signs};
 use super::ring::{Reader, Writer, ring};
 use super::streams::Shared;

@@ -3,26 +3,28 @@
 //! its socket over ssh. It offers one microphone and one speaker and nothing else, to clients that
 //! have the key.
 //!
-//! The process that runs it holds the microphone. It's to be a command of its own, never the
+//! The process that runs it holds the microphone. It's a command of its own (`command`), never the
 //! TUI: then the microphone closes when that process ends, however it ends, and a fault here
 //! can't reach the TUI.
 //!
 //! `server` speaks the protocol, `streams` has the clients' streams and the thread that moves
 //! their sound, `device` is what a microphone and speakers are to it, and `mac` the Mac's.
+//! `setup` writes what a box needs, and `open` runs the server and carries it there over `link`.
 
+mod command;
 mod device;
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "no test may open a real microphone; they use made-up devices")
-)]
+mod link;
 mod mac;
+mod open;
 mod ring;
 mod samples;
 mod server;
+mod setup;
 mod streams;
 #[cfg(test)]
 mod tests;
 
+pub use command::run;
 use device::Devices;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
