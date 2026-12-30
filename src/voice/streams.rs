@@ -291,8 +291,9 @@ impl Play {
         self.start_if_full();
     }
 
+    /// What's there is enough for a client that waits for it to be played: it sends no more.
     fn start_if_full(&mut self) {
-        if self.waiting.len() >= self.attr.pre_buffering as usize {
+        if self.drain.is_some() || self.waiting.len() >= self.attr.pre_buffering as usize {
             self.start();
         }
     }
@@ -626,6 +627,17 @@ mod tests {
         assert_eq!(turn(&mut play, 10), 0);
         play.write(&sound(50));
         assert_eq!(turn(&mut play, 10), 10);
+    }
+
+    #[test]
+    fn a_drain_is_answered_though_the_client_then_asks_to_wait_for_more() {
+        let mut play = play(800);
+        play.write(&sound(50));
+        play.drain(7);
+        play.stop();
+        assert_eq!((0..9).map(|_| turn(&mut play, 10)).sum::<usize>(), 50);
+        assert_eq!(play.drain, None);
+        assert!(!play.playing);
     }
 
     #[test]

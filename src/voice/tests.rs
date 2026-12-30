@@ -611,23 +611,55 @@ fn clients_share_a_few_streams_at_most_even_all_at_once() {
     let setup = Setup::new();
     let most = super::server::MOST_STREAMS_IN_ALL;
     let mut clients: Vec<_> = (0..most + 8).map(|_| setup.client()).collect();
-    let made: Vec<_> = std::thread::scope(|scope| {
-        let asked: Vec<_> = clients
-            .iter_mut()
-            .map(|client| {
-                let ask = Client::play_command(CALL, true);
-                scope.spawn(move || client.ask::<pulse::CreatePlaybackStreamReply>(&ask))
-            })
-            .collect();
-        asked.into_iter().map(|thread| thread.join().unwrap()).collect()
-    });
-    assert_eq!(made.iter().filter(|made| made.is_ok()).count(), most);
-    let refused = made.iter().position(Result::is_err).unwrap();
-    assert_eq!(made[refused], Err(PulseError::TooLarge));
-    let mut refused = clients.remove(refused);
-    drop(clients);
-    until("the others leave", || setup.shared().streams().count() == 0);
-    refused.record(CALL).unwrap();
+    // Several times, as clients that pass the most together do so only now and then.
+    for _ in 0..20 {
+        let made: Vec<_> = std::thread::scope(|scope| {
+            let asked: Vec<_> = clients
+                .iter_mut()
+                .enumerate()
+                .map(|(n, client)| {
+                    scope.spawn(move || {
+                        if n % 2 == 0 {
+                            return client.record(CALL).map(Command::DeleteRecordStream);
+                        }
+                        let ask = Client::play_command(CALL, true);
+                        let made = client.ask::<pulse::CreatePlaybackStreamReply>(&ask)?;
+                        Ok(Command::DeletePlaybackStream(made.channel))
+                    })
+                })
+                .collect();
+            asked.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        assert_eq!(made.iter().filter(|made| made.is_ok()).count(), most);
+        for (client, made) in clients.iter_mut().zip(made) {
+            match made {
+                Ok(delete) => client.ack(&delete).unwrap(),
+                Err(e) => assert_eq!(e, PulseError::TooLarge),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_client_that_makes_its_buffer_longer_is_asked_to_fill_it() {
+    let setup = Setup::new();
+    let mut client = setup.client();
+    // Corked, so nothing is played that would be asked for again.
+    let made: pulse::CreatePlaybackStreamReply =
+        client.ask(&Client::play_command(CALL, true)).unwrap();
+    let channel = made.channel;
+    let target_length = made.requested_bytes * 2;
+    let set = pulse::SetPlaybackStreamBufferAttrParams {
+        index: channel,
+        buffer_attr: BufferAttr { target_length, ..open() },
+        adjust_latency: false,
+        early_requests: false,
+    };
+    client
+        .ask::<pulse::SetPlaybackStreamBufferAttrReply>(&Command::SetPlaybackStreamBufferAttr(set))
+        .unwrap();
+    let length = made.requested_bytes;
+    assert_eq!(client.event(), Command::Request(pulse::Request { channel, length }));
 }
 
 #[test]
