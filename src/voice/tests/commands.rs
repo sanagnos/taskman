@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The master and the commands through it run what they're given; `-O forward` links the sockets.
-/// The plugin is looked for in `lib`, as a Mac has none.
+/// The plugin, the sound cards and apt are looked for in ROOT, not on the computer that runs the
+/// test.
 const SSH: &str = r#"#!/bin/sh
 HOME=ROOT/home PATH=ROOT/bin:$PATH
 export HOME PATH
 for last; do :; done
-last=$(printf %s "$last" | sed "s|/usr/lib\*/alsa-lib|ROOT/lib|")
+last=$(printf %s "$last" | sed "s|/usr/lib\*/alsa-lib /usr/lib/\*/alsa-lib|ROOT/lib|
+s|/proc/asound/cards|ROOT/cards|
+s|command -v apt|[ -x ROOT/bin/apt ]|")
 case " $* " in *" -M "*) ;; *) echo "$1 $2 $*" | head -1 >> ROOT/through ;; esac
 case " $* " in
     *" -M "*) echo $$ > ROOT/pid; echo "Welcome"; sh -c "$last" ;;
