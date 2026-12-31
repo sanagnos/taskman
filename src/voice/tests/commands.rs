@@ -16,6 +16,7 @@ const SSH: &str = r#"#!/bin/sh
 HOME=ROOT/home PATH=ROOT/bin:$PATH
 export HOME PATH
 for last; do :; done
+case " $* " in *" -M "*) ;; *) echo "$1 $2 $*" | head -1 >> ROOT/through ;; esac
 case " $* " in
     *" -M "*) echo $$ > ROOT/pid; echo "Welcome"; sh -c "$last" | sed -l /libasound2/d ;;
     *" forward "*) while [ "$1" != -R ]; do shift; done; ln -s "${2#*:}" "${2%%:*}" ;;
@@ -75,8 +76,12 @@ impl Box {
     }
 
     fn setup(&self, yes: bool) -> Result<i32, String> {
+        self.setup_asking(&mut |_| yes)
+    }
+
+    fn setup_asking(&self, agrees: &mut dyn FnMut(&str) -> bool) -> Result<i32, String> {
         let (link, look) = self.connect(&self.place())?;
-        setup::setup(&link, &look, &mut |_| yes)
+        setup::setup(&link, &look, agrees)
     }
 
     fn remove(&self) {
@@ -113,6 +118,9 @@ fn setup_asks_then_writes_and_remove_takes_it_all_away() {
     assert!(read(".config/pulse/client.conf").contains(&socket));
     assert_eq!(folder.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(it.setup(false), Ok(0), "set up already: nothing to ask");
+    // The user's own ssh settings are for the first connection only.
+    let through = std::fs::read_to_string(it.root.0.join("through")).unwrap();
+    assert!(through.lines().all(|l| l.starts_with("-F none ") && !l.contains("acme")), "{through}");
     it.remove();
     assert!(!it.home(".asoundrc").exists() && !it.home(".config/pulse").exists());
     assert!(!folder.exists());
@@ -125,6 +133,11 @@ fn a_settings_file_that_isnt_taskmans_stops_it_and_stays() {
     let why = it.setup(true).unwrap_err();
     assert!(why.starts_with("~/.asoundrc on the box isn't"), "{why}");
     assert_eq!(std::fs::read_dir(it.home("")).unwrap().count(), 1);
+    std::fs::remove_file(it.home(".asoundrc")).unwrap();
+    // One made while it asks.
+    let made = it.setup_asking(&mut |_| std::fs::write(it.home(".asoundrc"), "mine").is_ok());
+    assert!(made.unwrap_err().starts_with("couldn't write ~/.asoundrc"));
+    assert_eq!(std::fs::read_to_string(it.home(".asoundrc")).unwrap(), "mine");
     std::fs::remove_file(it.home(".asoundrc")).unwrap();
     // One changed since setup is the user's too.
     it.setup(true).unwrap();
@@ -179,8 +192,11 @@ fn a_box_that_isnt_ready_or_lets_a_wrong_key_in_isnt_opened() {
     it.setup(true).unwrap();
     it.script("bin/arecord", "#!/bin/sh\n");
     why("got in with a wrong key");
-    it.script("bin/arecord", "#!/bin/sh\necho 'no such device'; exit 1\n");
-    why("can't record: no such device");
+    // On one line, whatever it holds.
+    it.script("bin/arecord", "#!/bin/sh\nprintf 'no such device\\nClosed.'; exit 1\n");
+    why("can't record: no such device Closed.");
+    it.script("bin/arecord", "#!/bin/sh\nyes | head -c 1000000; exit 1\n");
+    why("couldn't try it from the box");
 }
 
 #[test]

@@ -2,10 +2,10 @@
 //! does. Everything is tried before it says it's open, and it says it's closed only once it is.
 
 use super::device::Devices;
-use super::link::{Link, Look, State};
+use super::link::{Link, Look, State, said_there};
 use super::{KEY_LEN, Key, Log, Server};
 use crate::cli::out;
-use crate::{proc, store, untrusted, util};
+use crate::{proc, store, util};
 use pulseaudio::protocol::{self as pulse, Command, ProtocolError, PulseError};
 use std::fs::File;
 use std::io::{BufReader, Write};
@@ -14,7 +14,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
 /// How long the microphone may give nothing: macOS's question may be waiting for an answer.
@@ -42,6 +42,8 @@ pub enum End {
     Asked,
     Time,
     Slept,
+    /// Nothing can show that it's open: its terminal is gone.
+    Unseen,
     Dropped,
     Fault,
 }
@@ -82,14 +84,20 @@ pub fn open<D: Devices>(
     drop(link);
     // For the log's last lines.
     std::thread::sleep(Duration::from_millis(50));
-    let (end, held) = end?;
     if !closed {
-        return Err("a sound device didn't close in time. It closes as this command ends".into());
+        // Only the end of the process closes it, so a stopped terminal mustn't hold that up.
+        std::thread::spawn(|| {
+            out!("\r\x1b[KA sound device didn't close, so taskman ends to close it.");
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        std::process::exit(1);
     }
+    let (end, held) = end?;
     let why = match end {
         End::Asked => String::new(),
         End::Time => format!(": its {} hours are up", limit.as_secs() / 3600),
         End::Slept => ": the computer slept".into(),
+        End::Unseen => ": its window is gone".into(),
         End::Dropped => ": the connection to the box ended".into(),
         End::Fault => format!(": the sound server failed. Its log is {}", store::tilde(&log)),
     };
@@ -114,10 +122,13 @@ fn carry(
     out!("Trying it from the box.");
     link.carry(key, home, socket)?;
     let tried = link.run(TRY, "").map_err(|e| format!("couldn't try it from the box: {e}"))?;
-    match tried.trim() {
-        "heard" => Ok(()),
-        t if t.starts_with("let-in") => Err("the box got in with a wrong key".into()),
-        why => Err(format!("the box can't record: {}", untrusted::clean(why))),
+    // A login may print before it.
+    if tried.lines().any(|l| l == "let-in") {
+        Err("the box got in with a wrong key".into())
+    } else if tried.lines().last() == Some("heard") {
+        Ok(())
+    } else {
+        Err(format!("the box can't record: {}", said_there(&tried)))
     }
 }
 
@@ -126,26 +137,36 @@ fn carry(
 fn watch(server: &Server, link: &mut Link, limit: Duration, asked: &AtomicBool) -> End {
     let (show, shown) = sync_channel::<String>(1);
     let _ = show.try_send(OPEN.into());
+    let ended = Arc::new(AtomicBool::new(false));
+    let over = ended.clone();
     std::thread::spawn(move || {
         for line in shown {
             let mut to = std::io::stdout().lock();
-            let _ = write!(to, "\r\x1b[K{line}").and_then(|()| to.flush());
+            // One that waited for a stopped terminal would come after "Closed".
+            if over.load(Ordering::SeqCst)
+                || write!(to, "\r\x1b[K{line}").and_then(|()| to.flush()).is_err()
+            {
+                return;
+            }
         }
     });
     let (awake, all) = (Instant::now(), with_sleep());
     loop {
         let open = with_sleep().saturating_sub(all);
+        let shown = show.try_send(status(limit.saturating_sub(open)));
         let end = if asked.load(Ordering::SeqCst) {
             Some(End::Asked)
+        } else if matches!(shown, Err(TrySendError::Disconnected(_))) {
+            Some(End::Unseen)
         } else {
             why_end(open, awake.elapsed(), limit)
                 .or_else(|| (!server.is_running()).then_some(End::Fault))
                 .or_else(|| (!link.is_up()).then_some(End::Dropped))
         };
         if let Some(end) = end {
+            ended.store(true, Ordering::SeqCst);
             return end;
         }
-        let _ = show.try_send(status(limit.saturating_sub(open)));
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -165,11 +186,12 @@ pub fn why_end(open: Duration, awake: Duration, limit: Duration) -> Option<End> 
     }
 }
 
-/// A clock that goes on while the computer sleeps, which `Instant` on a Mac doesn't.
+/// A clock that goes on while the computer sleeps, which `Instant` on a Mac doesn't. Not
+/// `CLOCK_MONOTONIC`, which there follows corrections of the time too.
 fn with_sleep() -> Duration {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: clock_gettime writes only the timespec it's given, which is ours.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &raw mut now) };
     Duration::new(now.tv_sec.unsigned_abs(), u32::try_from(now.tv_nsec).unwrap_or(0))
 }
 

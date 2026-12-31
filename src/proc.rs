@@ -25,7 +25,6 @@ pub fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
 }
 
 /// How much of its stderr [`run_bounded`] keeps: git's own errors are a few lines.
-#[cfg(target_os = "linux")]
 pub const STDERR_KEPT: usize = 16 << 10;
 
 /// [`run`] for a program whose output another chooses (a sandboxed session's clone, so Linux
@@ -51,6 +50,19 @@ struct Bounds {
 /// program that never reads it is stopped at the limit like any other.
 pub fn run_with_input(cmd: &mut Command, input: Vec<u8>, timeout: Duration) -> io::Result<Output> {
     unless_interrupted(run_inner(cmd, Some(input), timeout, true, Bounds::default()))
+}
+
+/// [`run_with_input`] for a program whose output another machine chooses: bounded as
+/// [`run_bounded`]'s is.
+#[cfg(target_os = "macos")]
+pub fn run_with_input_bounded(
+    cmd: &mut Command,
+    input: Vec<u8>,
+    timeout: Duration,
+    cap: usize,
+) -> io::Result<Output> {
+    let bounds = Bounds { stdout: Some(cap), stderr: Some(STDERR_KEPT) };
+    unless_interrupted(run_inner(cmd, Some(input), timeout, true, bounds))
 }
 
 /// [`run`] for a git that changes worktrees (`worktree add`, `worktree remove`), which the quit

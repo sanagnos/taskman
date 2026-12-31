@@ -28,7 +28,7 @@ if cmp -s .asoundrc $d/asoundrc; then rm -f .asoundrc; fi
 if cmp -s .config/pulse/client.conf $d/client.conf; then rm -f .config/pulse/client.conf; fi
 rm -f $d/asoundrc $d/client.conf $d/cookie $d/wrong $d/pulse.sock
 rmdir $d .config/pulse 2> /dev/null
-[ ! -e $d ]"#;
+if [ -e $d ]; then echo "~/.taskman-voice has other files in it" >&2; exit 1; fi"#;
 
 pub fn setup(
     link: &Link,
@@ -57,10 +57,14 @@ pub fn setup(
             return Err("nothing was written".into());
         }
         for (name, file, text) in &files {
+            // Not over a file made since it asked, and not a text cut off with the connection.
             let script = format!(
                 r#"umask 077
 cd "$HOME" && mkdir -p .taskman-voice .config/pulse && chmod 700 .taskman-voice &&
-cat > .taskman-voice/{name} && cp .taskman-voice/{name} {file}"#
+{{ cmp -s {file} .taskman-voice/{name} || {{ [ ! -e {file} ] && [ ! -L {file} ]; }}; }} &&
+cat > .taskman-voice/{name} && [ "$(wc -c < .taskman-voice/{name})" -eq {} ] &&
+cp .taskman-voice/{name} {file}"#,
+                text.len()
             );
             link.run(&script, text).map_err(|e| format!("couldn't write ~/{file}: {e}"))?;
         }

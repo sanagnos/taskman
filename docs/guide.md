@@ -525,7 +525,7 @@ Claude Code and Codex record on the machine they run on, so `/voice` on a server
 
 - **Set the box up, once:** `taskman voice setup acme-box`, where `acme-box` is whatever you'd type after `ssh`, options included. It shows the two settings files it writes there, `~/.asoundrc` and `~/.config/pulse/client.conf`, and asks first. If the box has either already, it stops and names it. It then prints the `apt install` line for the packages the box lacks, for you to run there; it never runs `sudo` itself.
 - **Open it:** `taskman voice open acme-box`, in a terminal window of its own. Allow the microphone if macOS asks. Once it says `OPEN`, use `/voice` in Claude Code or Codex on the box, in another window. The window shows the time left.
-- **Close it:** press ctrl+c there and wait for `Closed`. It also closes by itself after 8 hours, when the connection drops, and when the Mac sleeps. It never opens by itself, and one box can be open at a time.
+- **Close it:** press ctrl+c there and wait for `Closed`. It also closes by itself after 8 hours, when the connection drops, when its window is gone, and once the Mac has slept. It never opens by itself, and one box can be open at a time.
 - **Remove it:** `taskman voice remove acme-box` deletes what setup wrote, except a file changed since. The packages stay.
 
 **Who can listen.** While it's open, any program running as you on the box can use your microphone and speakers, agents included, and so can the box's administrators. Other users there can't. Open it only for a box you trust, and close it when you're done. The Mac's own microphone mark is lit only while a program is recording.

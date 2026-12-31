@@ -127,7 +127,6 @@ pub fn plain(path: &str) -> bool {
 
 pub struct Link {
     program: PathBuf,
-    words: Vec<String>,
     control: PathBuf,
     ssh: Child,
     /// Closing it ends the command on the box, and so the connection.
@@ -166,11 +165,11 @@ impl Link {
         // Marked as ssh's, as the box can write here too: it can't pass for taskman's own word.
         std::thread::spawn(move || {
             for line in BufReader::new(said.take(MOST)).lines().map_while(Result::ok) {
-                crate::cli::out!("\r\x1b[Kssh: {}", untrusted::line(&line));
+                crate::cli::out!("\r\x1b[Kssh: {}", said_there(&line));
             }
         });
         let from = BufReader::new(from.take(MOST));
-        let mut link = Self { program, words: words.to_vec(), control, ssh, to: Some(to), from };
+        let mut link = Self { program, control, ssh, to: Some(to), from };
         let lines = link.answer()?;
         // A login may print before it.
         let start = lines.iter().position(|l| l == "taskman-voice").unwrap_or(lines.len());
@@ -178,7 +177,8 @@ impl Link {
         Ok((link, look))
     }
 
-    /// The box's lines up to `end`. A box that stops answering ends ssh, and so this.
+    /// The box's lines up to `end`. A connection that's cut ends ssh, and so this. A box that's up
+    /// and says nothing is waited for: it can't hear anything yet, and ctrl+c works.
     fn answer(&mut self) -> Result<Vec<String>, String> {
         let mut lines = Vec::new();
         for line in self.from.by_ref().lines().map_while(Result::ok) {
@@ -216,13 +216,18 @@ impl Link {
         input: Vec<u8>,
     ) -> Result<String, String> {
         let mut ssh = Command::new(&self.program);
-        ssh.arg("-S").arg(&self.control).args(["-T", "-o", "BatchMode=yes"]);
-        ssh.args(options).args(&self.words).args(command);
-        let out = proc::run_with_input(&mut ssh, input, PATIENCE).map_err(|e| e.to_string())?;
+        // Without the user's settings for the box, which would be applied a second time, forwards
+        // and all. The control socket is enough, so the name means nothing, and the proxy that
+        // fails keeps it from connecting anew if that's gone.
+        ssh.args(["-F", "none", "-o", "ProxyCommand=false", "-T", "-S"]).arg(&self.control);
+        ssh.args(options).arg("box").args(command);
+        let most = usize::try_from(MOST).unwrap_or(usize::MAX);
+        let out = proc::run_with_input_bounded(&mut ssh, input, PATIENCE, most)
+            .map_err(|e| e.to_string())?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+            Err(said_there(&String::from_utf8_lossy(&out.stderr)))
         }
     }
 
@@ -231,7 +236,12 @@ impl Link {
     }
 }
 
-/// The most read of what the box prints in all.
+/// What the box or ssh said, as one short line: on lines of its own it could pass for taskman's.
+pub fn said_there(text: &str) -> String {
+    untrusted::line(text.trim()).chars().take(300).collect()
+}
+
+/// The most read of what the box prints: on the connection in all, and by one command.
 const MOST: u64 = 64 << 10;
 
 /// Ends the connection, by force if the box doesn't answer.
