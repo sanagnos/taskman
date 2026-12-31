@@ -1,5 +1,5 @@
-//! `taskman voice`: sets a box up, opens this computer's microphone and speakers to it, and takes
-//! the setup away. What each does is in `setup` and `open`; here are the arguments and who may.
+//! `taskman voice`: sets a box up, opens the user's microphone and speakers to it, and takes the
+//! setup away. What each does is in `setup` and `open`; here are the arguments and who may.
 
 use super::link::{Link, plain};
 use super::mac::Mac;
@@ -60,6 +60,8 @@ fn voice(command: &str, words: &[String]) -> Result<i32, String> {
             setup::remove(&link, &look)
         }
         _ => {
+            // For once it's open: until then a signal ends the command at once, and the
+            // microphone with it (`proc::stop_on_signals`).
             let asked = Arc::new(AtomicBool::new(false));
             for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                 signal_hook::flag::register(signal, asked.clone()).map_err(|e| e.to_string())?;

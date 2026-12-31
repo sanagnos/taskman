@@ -83,7 +83,7 @@ impl Look {
                 _ => {}
             }
         }
-        // It goes into ssh's -R, where ${NAME} would be a variable of this computer's.
+        // It goes into ssh's -R, where ${NAME} would be a variable of the user's computer.
         if plain(&look.home) {
             Ok(look)
         } else {
