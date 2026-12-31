@@ -763,6 +763,8 @@ mod tests {
                 prop_assert!(all.iter().all(|v| v % len == 0), "{:?}", got);
                 prop_assert!(got.max_length as usize <= pulse::MAX_MEMBLOCKQ_LENGTH);
                 prop_assert!(got.target_length <= got.max_length);
+                let least = attr_len(span(LEAST_AHEAD, &spec)).min(got.max_length);
+                prop_assert!(got.target_length >= least);
                 prop_assert!(got.pre_buffering <= got.target_length, "it could never start");
                 prop_assert!(got.minimum_request_length >= len);
                 prop_assert!(got.minimum_request_length * 2 <= got.target_length);
