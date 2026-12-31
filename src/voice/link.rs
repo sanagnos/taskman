@@ -1,6 +1,6 @@
 //! The connection to the box: one ssh for everything, so there's one login. Its command on the box
-//! looks around (`LOOK`), then waits for the connection to end and deletes the key (`HOLD`). Other commands
-//! and the socket go through it (ssh's ControlMaster).
+//! looks around (`LOOK`), then waits for the connection to end and deletes the key (`HOLD`). Other
+//! commands and the socket go through it (ssh's ControlMaster).
 
 use super::Key;
 use crate::{proc, untrusted};

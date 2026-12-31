@@ -53,7 +53,12 @@ fn voice(command: &str, words: &[String]) -> Result<i32, String> {
     match command {
         "setup" => {
             let (link, look) = Link::open("ssh", words, &place.dir)?;
-            let agrees = &mut |question: &str| remote::ask(question) == Some(true);
+            let agrees = &mut |question: &str| {
+                // What was typed before the question isn't an answer to it: one runs sudo.
+                // SAFETY: tcflush takes no memory, and stdin is a terminal (above).
+                unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+                remote::ask(question) == Some(true)
+            };
             setup::setup(&link, &look, words, agrees)
         }
         "remove" => {
