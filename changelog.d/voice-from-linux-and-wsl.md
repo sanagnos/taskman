@@ -1,1 +1,0 @@
-- **Voice on a remote box, from Linux and WSL too (experimental):** `taskman voice` now works from Linux and from WSL on Windows, with the microphone and speakers of the sound server that runs there (PulseAudio, PipeWire or WSL's own). It isn't tried on a real Windows PC yet. See "Voice on a server" in the guide.
