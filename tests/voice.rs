@@ -1,6 +1,5 @@
 //! `taskman voice` refusing before it reaches a box: while the setting is off, with no terminal,
 //! and when an agent would open the microphone. Nothing here opens a device or runs ssh.
-#![cfg(target_os = "macos")]
 
 mod common;
 

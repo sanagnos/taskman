@@ -53,7 +53,7 @@ pub fn setup(
             out!("~/{file}\n{}", text.lines().map(|l| format!("  {l}\n")).collect::<String>());
         }
         out!(
-            "Your programs there then send all their sound to your Mac, or nowhere while it's closed."
+            "Your programs there then send all their sound to your computer, or nowhere while it's closed."
         );
         if !agrees("Write them? [y/N] ") {
             return Err("nothing was written".into());

@@ -548,15 +548,12 @@ impl App {
                 }
             }
         }
-        // The unit tests draw it on every system, for one set of snapshots.
-        if cfg!(any(target_os = "macos", test)) {
-            fields.push(Field::choice(
-                VOICE,
-                vec![OFF.into(), ON.into()],
-                if self.config.voice { ON } else { OFF },
-                "experimental: allows `taskman voice`. While it's open, any program running as you on the box can listen, and so can its administrators",
-            ));
-        }
+        fields.push(Field::choice(
+            VOICE,
+            vec![OFF.into(), ON.into()],
+            if self.config.voice { ON } else { OFF },
+            "experimental: allows `taskman voice`. While it's open, any program running as you on the box can listen, and so can its administrators",
+        ));
         let mut form = Form::new(FormKind::General, "General", fields);
         form.note = Some(self.updater.describe());
         form.spent = Some(spent);

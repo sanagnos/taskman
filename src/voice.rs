@@ -8,14 +8,19 @@
 //! can't reach the TUI.
 //!
 //! `server` speaks the protocol, `streams` has the clients' streams and the thread that moves
-//! their sound, `device` is what a microphone and speakers are to it, and `mac` the Mac's.
+//! their sound, `device` is what a microphone and speakers are to it, `mac` the Mac's, and `pulse`
+//! those of Linux and WSL.
 //! `setup` writes what a box needs, and `open` runs the server and carries it there over `link`.
 
 mod command;
 mod device;
 mod link;
+#[cfg(target_os = "macos")]
 mod mac;
 mod open;
+// The unit tests cover it on every system.
+#[cfg(any(not(target_os = "macos"), test))]
+mod pulse;
 mod ring;
 mod samples;
 mod server;

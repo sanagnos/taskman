@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The newest version it says it speaks. From 34 a microphone's description has a field that the
 /// crate leaves out.
-const VERSION: u16 = 32;
+pub const VERSION: u16 = 32;
 const MICROPHONE: &CStr = c"taskman_microphone";
 const SPEAKERS: &CStr = c"taskman_speakers";
 /// How long the devices are said to take before they're open, in microseconds.
@@ -34,7 +34,7 @@ const LEAST_AHEAD: usize = 300;
 const KEY_WITHIN: Duration = Duration::from_secs(10);
 /// The longest message before the key is checked, the longest command, and the longest sound.
 const FIRST: usize = 4 << 10;
-const COMMAND: usize = 64 << 10;
+pub const COMMAND: usize = 64 << 10;
 const SOUND: usize = pulse::MAX_MEMBLOCKQ_LENGTH;
 
 /// A message: the stream its sound is for, or None for a command.
@@ -43,7 +43,7 @@ type Message = (Option<u32>, Vec<u8>);
 /// None at the end of the connection. The header is read by hand: the crate's `read_descriptor`
 /// drops flags it doesn't know, shared memory's among them. How sound says where in the stream it
 /// goes isn't looked at: no program seen says anything but "next".
-fn read_message(r: &mut impl Read, command: usize) -> Result<Option<Message>, String> {
+pub fn read_message(r: &mut impl Read, command: usize) -> Result<Option<Message>, String> {
     let mut head = [0; pulse::DESCRIPTOR_SIZE];
     if r.read_exact(&mut head).is_err() {
         return Ok(None);
@@ -69,7 +69,7 @@ fn read_message(r: &mut impl Read, command: usize) -> Result<Option<Message>, St
 
 /// Reads until a time, however slowly the bytes come: a timeout on the socket alone starts again
 /// with each byte.
-struct Until<'a>(&'a UnixStream, Instant);
+pub struct Until<'a>(pub &'a UnixStream, pub Instant);
 
 impl Read for Until<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -85,7 +85,7 @@ impl Read for Until<'_> {
 /// Whether each value in a command is all there, looked at before the crate reads it: the crate
 /// takes the memory a value says it needs, up to 4 GB, before it finds the bytes missing. And
 /// whether each time is one, as the crate's sum overflows on others.
-fn is_whole(mut body: &[u8]) -> bool {
+pub fn is_whole(mut body: &[u8]) -> bool {
     let word = |b: &[u8]| b.first_chunk().map(|b| u32::from_be_bytes(*b) as usize);
     while let Some((tag, rest)) = body.split_first() {
         let len = match tag {
