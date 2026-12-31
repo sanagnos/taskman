@@ -925,7 +925,7 @@ fn by_hand(devices: impl Devices) {
     let server = Server::start(KEY, devices, log);
     std::fs::write(folder.join("cookie"), KEY).unwrap();
     server.listen(&folder.join("s")).unwrap();
-    while start.elapsed() < Duration::from_mins(10) && !folder.join("stop").exists() {
+    while start.elapsed() < Duration::from_secs(600) && !folder.join("stop").exists() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(server.close(LONG));

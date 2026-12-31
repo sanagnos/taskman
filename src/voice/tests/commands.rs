@@ -324,6 +324,6 @@ fn open_by_hand() {
     signal_hook::flag::register(libc::SIGINT, asked.clone()).unwrap();
     let connect = || Link::open("ssh", &words, &place.dir);
     println!("log: {}/log", place.dir.display());
-    let ended = open::open(it.fake.clone(), connect, &place.dir, Duration::from_mins(2), &asked);
+    let ended = open::open(it.fake.clone(), connect, &place.dir, Duration::from_secs(120), &asked);
     assert_eq!(ended, Ok(0));
 }
