@@ -25,7 +25,6 @@ use crate::{store, untrusted};
 use std::path::{Path, PathBuf};
 
 pub use auth::{Found, PurgeItem, anothers_files, has_item, look_for};
-#[cfg(target_os = "macos")]
 pub use run::by_agent;
 
 /// What `taskman uninstall --purge` removes of the client: its folder, and what to do about the
