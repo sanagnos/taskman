@@ -884,14 +884,14 @@ fn a_sound_servers_devices_hear_and_play() {
     for n in 0..4800 {
         assert!(speakers.sound.push(tone(n, 48_000)) && speakers.sound.push(0.25));
     }
-    let played = |frame: usize| {
+    // Without the silence it plays when a request comes before the sound for it.
+    let played = || {
         let played = setup.fake.0.played.lock().unwrap();
-        let start = played.as_chunks::<2>().0.iter().position(|f| f[1] != 0.0)?;
-        played.as_chunks::<2>().0.get(start + frame).copied()
+        let sound = played.as_chunks::<2>().0.iter().filter(|frame| frame[1] != 0.0);
+        sound.copied().collect::<Vec<_>>()
     };
-    until("it plays it all", || played(4799).is_some());
-    for n in 0..4800 {
-        let [left, right] = played(n).unwrap();
+    until("it plays it all", || played().len() >= 4800);
+    for (n, [left, right]) in played().into_iter().enumerate() {
         assert!((left - tone(n, 48_000)).abs() < 0.01 && right == 0.25, "frame {n}");
     }
     assert_eq!(setup.mics(), 1);

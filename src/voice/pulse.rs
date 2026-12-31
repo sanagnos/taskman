@@ -54,8 +54,8 @@ fn connect() -> Result<UnixStream, String> {
         .map_err(|e| format!("the sound server at {} can't be reached: {e}", path.display()))
 }
 
-/// Where the sound server's socket is, looked for as PulseAudio's own programs do, and then where
-/// WSL has it, for a login without WSL's variables.
+/// Where the sound server's socket is, looked for where PulseAudio's own programs mostly look
+/// (not in their settings files), and then where WSL has it, for a login without WSL's variables.
 fn server(
     var: impl Fn(&str) -> Option<OsString>,
     exists: impl Fn(&Path) -> bool,
@@ -118,11 +118,15 @@ pub fn microphone(sock: UnixStream, key: &Key) -> Result<Device<Reader>, String>
             sample_spec: spec,
             channel_map: ChannelMap::mono(),
             // By name, and never moved, or it would go on with a monitor when it's unplugged.
-            source_name: Some(name),
+            source_name: Some(name.clone()),
             buffer_attr: BufferAttr { fragment_size: bytes(span(PIECE, &spec)), ..open() },
             flags: StreamFlags { no_move: true, adjust_latency: true, ..Default::default() },
             ..Default::default()
         }))?;
+    // The crate calls the source a sink here.
+    if made.sink_name.as_ref() != Some(&name) {
+        return Err("the sound server gave another source than the microphone".into());
+    }
     let latency = Duration::from_micros(made.stream_latency) + millis(PIECE);
     let (mut to, sound) = ring(ROOM);
     let signs = Arc::new(Signs::default());
@@ -138,7 +142,9 @@ pub fn microphone(sock: UnixStream, key: &Key) -> Result<Device<Reader>, String>
             }
             true
         }
-        Message::Command(Command::RecordStreamKilled(_) | Command::RecordStreamMoved(_)) => false,
+        // One that can't be read may say that it was moved.
+        Message::Command(Command::RecordStreamKilled(_) | Command::RecordStreamMoved(_))
+        | Message::Unread => false,
         _ => true,
     })?;
     Ok(Device { rate: RATE, sound, signs, _open: Box::new(open) })
@@ -160,8 +166,11 @@ pub fn speakers(sock: UnixStream, key: &Key) -> Result<Device<Writer>, String> {
             ..Default::default()
         }))?;
     let channel = made.channel;
-    let ready = made.buffer_attr.target_length as usize / FRAME;
-    let latency = Duration::from_micros(made.stream_latency.saturating_add(micros(ready, RATE)));
+    let holds = |attr: &BufferAttr, device: u64| {
+        let ready = attr.target_length as usize / FRAME;
+        (ready, Duration::from_micros(device.saturating_add(micros(ready, RATE))))
+    };
+    let (mut ready, mut latency) = holds(&made.buffer_attr, made.stream_latency);
     let (sound, mut from) = ring(ROOM);
     let signs = Arc::new(Signs::default());
     let said = signs.clone();
@@ -184,6 +193,15 @@ pub fn speakers(sock: UnixStream, key: &Key) -> Result<Device<Writer>, String> {
                 frame[4..].copy_from_slice(&right.to_le_bytes());
             }
             give(sock, channel, &out).is_ok()
+        }
+        // Other speakers, or the same ones, may take more at once than was known at first.
+        Message::Command(Command::PlaybackStreamMoved(now)) => {
+            (ready, latency) = holds(&now.buffer_attr, now.configured_sink_latency);
+            true
+        }
+        Message::Command(Command::PlaybackBufferAttrChanged(now)) => {
+            (ready, latency) = holds(&now.buffer_attr, now.sink_input_latency);
+            true
         }
         Message::Command(Command::PlaybackStreamKilled(_)) => false,
         _ => true,
@@ -228,6 +246,8 @@ enum Message<'a> {
     /// Recorded sound, and its stream.
     Sound(u32, &'a [u8]),
     Command(&'a Command),
+    /// A command that can't be read.
+    Unread,
 }
 
 /// A connection to the sound server, while a device is opened.
@@ -300,14 +320,15 @@ impl Wire {
             while let Ok(Some((channel, body))) = read_message(&mut from, COMMAND) {
                 let goes_on = if let Some(channel) = channel {
                     hear(from.get_ref(), Message::Sound(channel, &body))
-                } else if is_whole(&body)
-                    && let Ok((_, command)) =
-                        Command::read_tag_prefixed(&mut Cursor::new(&body), version)
-                {
-                    hear(from.get_ref(), Message::Command(&command))
+                } else if is_whole(&body) {
+                    match Command::read_tag_prefixed(&mut Cursor::new(&body), version) {
+                        Ok((_, command)) => hear(from.get_ref(), Message::Command(&command)),
+                        // One the crate knows and leaves out: none about a stream like these.
+                        Err(ProtocolError::Unimplemented(..)) => true,
+                        Err(_) => hear(from.get_ref(), Message::Unread),
+                    }
                 } else {
-                    // One it can't read is about something it didn't ask for.
-                    true
+                    hear(from.get_ref(), Message::Unread)
                 };
                 if !goes_on {
                     break;
@@ -340,11 +361,21 @@ mod tests {
     struct Has {
         source: Option<&'static CStr>,
         monitor: bool,
+        /// The source a recording gets.
+        gives: &'static CStr,
         sink: Option<&'static CStr>,
         then: Option<Command>,
+        more: Option<Command>,
     }
 
-    const ALL: Has = Has { source: Some(c"mic"), monitor: false, sink: Some(c"out"), then: None };
+    const ALL: Has = Has {
+        source: Some(c"mic"),
+        monitor: false,
+        gives: c"mic",
+        sink: Some(c"out"),
+        then: None,
+        more: None,
+    };
 
     fn reply(mut sock: &UnixStream, seq: u32, reply: &impl CommandReply) {
         pulse::write_reply_message(&mut sock, seq, reply, VERSION).unwrap();
@@ -391,7 +422,11 @@ mod tests {
                     reply(
                         sock,
                         seq,
-                        &pulse::CreateRecordStreamReply { channel: 3, ..Default::default() },
+                        &pulse::CreateRecordStreamReply {
+                            channel: 3,
+                            sink_name: Some(has.gives.into()),
+                            ..Default::default()
+                        },
                     );
                     opened = true;
                 }
@@ -405,7 +440,7 @@ mod tests {
                 }
                 other => panic!("asked for {other:?}"),
             }
-            if let Some(then) = has.then.as_ref().filter(|_| opened) {
+            for then in has.then.iter().chain(&has.more).filter(|_| opened) {
                 pulse::write_command_message(&mut sock, u32::MAX, then, VERSION).unwrap();
             }
             heard.push(command);
@@ -456,6 +491,31 @@ mod tests {
         let Some(Command::CreateRecordStream(params)) = asked.last() else { panic!("{asked:?}") };
         assert_eq!(params.source_name.as_deref(), Some(c"mic"));
         assert!(params.flags.no_move);
+    }
+
+    #[test]
+    fn a_recording_of_another_source_is_refused() {
+        let (why, _) = with(&Has { gives: c"out.monitor", ..ALL }, microphone, |_| {});
+        assert!(why.unwrap().contains("another source"));
+    }
+
+    #[test]
+    fn speakers_that_take_more_at_once_get_it() {
+        let attr = BufferAttr { target_length: 9600 * 8, ..open() };
+        let then = Some(Command::PlaybackBufferAttrChanged(pulse::PlaybackBufferAttrChanged {
+            stream_index: 3,
+            buffer_attr: attr,
+            sink_input_latency: 0,
+        }));
+        let more = Some(Command::Request(pulse::Request { channel: 3, length: 4096 * 8 }));
+        let (why, _) = with(&Has { then, more, ..ALL }, speakers, |device| {
+            let start = Instant::now();
+            while device.signs.most.load(Ordering::Relaxed) != 4096 {
+                assert!(start.elapsed() < Duration::from_secs(20), "it isn't asked for more");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        assert_eq!(why, None);
     }
 
     #[test]
