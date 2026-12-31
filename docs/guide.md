@@ -532,6 +532,8 @@ Claude Code and Codex record on the machine they run on, so `/voice` on a server
 
 If it says that the microphone gives only silence, turn your terminal on in System Settings, Privacy & Security, Microphone. If the box's ssh server doesn't take the socket, it doesn't allow forwarding (`AllowStreamLocalForwarding`, `DisableForwarding`). The last opening's log is `~/.local/state/taskman/voice/log`.
 
+**Delay and gaps.** About 0.3 seconds of sound is kept ready, so that short pauses in the connection aren't heard; you hear Claude or Codex that much later. On a slow or uneven connection, such as weak Wi-Fi, longer pauses still make the voice choppy: move closer to the router or use a cable. If Claude or Codex hears its own voice, use headphones.
+
 `voice.sh` in [contrib/remote-voice](../contrib/remote-voice/README.md) does the same with PulseAudio, apart from taskman.
 
 ## Worktrees

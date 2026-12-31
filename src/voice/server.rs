@@ -26,6 +26,10 @@ const LATENCY: u64 = 10_000;
 /// can hold in memory and how long mixing them takes. Claude Code and Codex have one a client.
 pub const MOST_STREAMS: usize = 8;
 pub const MOST_STREAMS_IN_ALL: usize = 16;
+/// The least a playing stream keeps ready, in milliseconds, however little its client asks for: a
+/// connection often pauses for longer than the 100 ms Claude Code asks for, and a client sends
+/// more only when it's asked. docs/design.md has what was measured.
+const LEAST_AHEAD: usize = 300;
 /// How long a client has to show the key.
 const KEY_WITHIN: Duration = Duration::from_secs(10);
 /// The longest message before the key is checked, the longest command, and the longest sound.
@@ -646,7 +650,9 @@ fn rec_attr(fragment: usize) -> BufferAttr {
 }
 
 /// What a playing client asks for, in whole frames and within limits, with PulseAudio's rules
-/// for what it leaves open, except that the buffer is half a second then, not two.
+/// for what it leaves open, except that the buffer is half a second then, not two. One under
+/// `LEAST_AHEAD` is raised to it last, so that the sound still starts, and more is asked for, by
+/// what the client asked for.
 fn play_attr(asked: &BufferAttr, spec: &SampleSpec) -> BufferAttr {
     let len = frame_len(spec);
     let most = pulse::MAX_MEMBLOCKQ_LENGTH / len * len;
@@ -659,6 +665,7 @@ fn play_attr(asked: &BufferAttr, spec: &SampleSpec) -> BufferAttr {
     let target = target.max(least * 2);
     let full = target + len - least;
     let before = or(asked.pre_buffering, full).min(full);
+    let target = target.max(span(LEAST_AHEAD, spec).min(max));
     BufferAttr {
         max_length: attr_len(max),
         target_length: attr_len(target),
@@ -685,14 +692,27 @@ mod tests {
 
     #[test]
     fn a_client_gets_the_buffer_it_asks_for() {
-        // Claude Code's: 100 ms, starting at 75, asked for by 25.
         let spec = device_spec(2);
-        let got = play_attr(&attr(4 << 20, 38_400, 28_800, 9_600), &spec);
-        assert_eq!(got, attr(4 << 20, 38_400, 28_800, 9_600));
+        let long = attr(4 << 20, 153_600, 28_800, 9_600);
+        assert_eq!(play_attr(&long, &spec), long, "400 ms is kept");
         let open = play_attr(&attr(u32::MAX, u32::MAX, u32::MAX, u32::MAX), &spec);
         assert_eq!(open, attr(4 << 20, 192_000, 192_008 - 7_680, 7_680));
         assert_eq!(fragment(9_600, &spec), 9_600);
         assert_eq!(fragment(u32::MAX, &spec), 15_360);
+    }
+
+    #[test]
+    fn a_short_buffer_is_made_longer_and_starts_as_soon() {
+        // Claude Code's: 100 ms, starting at 75, asked for by 25.
+        let spec = device_spec(2);
+        let got = play_attr(&attr(4 << 20, 38_400, 28_800, 9_600), &spec);
+        assert_eq!(got, attr(4 << 20, 115_200, 28_800, 9_600));
+        // One that leaves the start open means its own buffer, full.
+        let got = play_attr(&attr(4 << 20, 38_400, u32::MAX, 9_600), &spec);
+        assert_eq!(got, attr(4 << 20, 115_200, 38_408 - 9_600, 9_600));
+        // Never past the most the client says the stream may hold.
+        let got = play_attr(&attr(76_800, 38_400, 28_800, 9_600), &spec);
+        assert_eq!(got, attr(76_800, 76_800, 28_800, 9_600));
     }
 
     #[test]
