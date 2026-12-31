@@ -641,6 +641,40 @@ fn clients_share_a_few_streams_at_most_even_all_at_once() {
 }
 
 #[test]
+fn a_client_with_a_short_buffer_is_told_of_and_asked_for_a_longer_one() {
+    let setup = Setup::new();
+    let mut client = setup.client();
+    let millis = |ms: u32| ms * 48 * 8;
+    let mut ask = Client::play_command(CALL, true);
+    if let Command::CreatePlaybackStream(ask) = &mut ask {
+        ask.buffer_attr = BufferAttr {
+            target_length: millis(100),
+            pre_buffering: millis(75),
+            minimum_request_length: millis(25),
+            ..open()
+        };
+    }
+    let made: pulse::CreatePlaybackStreamReply = client.ask(&ask).unwrap();
+    let channel = made.channel;
+    assert_eq!(made.requested_bytes, millis(300));
+    assert_eq!(made.buffer_attr.target_length, millis(300));
+    assert_eq!(made.buffer_attr.pre_buffering, millis(75));
+
+    // It starts at 75 ms and not before: each answer comes after what the sound before it did.
+    for (ms, events) in [(74, vec![]), (1, vec![Command::Started(channel)])] {
+        let sound = vec![0; millis(ms) as usize];
+        pulse::write_memblock(&mut client.sock, channel, &sound, 0).unwrap();
+        client.ask::<pulse::ServerInfo>(&Command::GetServerInfo).unwrap();
+        assert_eq!(client.events, events);
+    }
+    client.events.clear();
+    // With that gone, it's asked for again on top of the 225 ms still to come.
+    client.ack(&Command::FlushPlaybackStream(channel)).unwrap();
+    let length = millis(75);
+    assert_eq!(client.event(), Command::Request(pulse::Request { channel, length }));
+}
+
+#[test]
 fn a_client_that_makes_its_buffer_longer_is_asked_to_fill_it() {
     let setup = Setup::new();
     let mut client = setup.client();
