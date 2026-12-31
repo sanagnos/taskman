@@ -521,7 +521,20 @@ On a Mac, `taskman service install` sets taskman up as a LaunchAgent, `~/Library
 
 ### Voice on a server
 
-Claude Code and Codex record on the machine they run on, so `/voice` on a server finds no microphone. `voice.sh` in [contrib/remote-voice](../contrib/remote-voice/README.md), run on your Mac, lends a server your Mac's microphone and speakers over ssh for as long as you keep it open. It's a stopgap, apart from taskman, and hasn't been tried with taskman's sessions yet, the background service's included.
+Claude Code and Codex record on the machine they run on, so `/voice` on a server finds no microphone. From a Mac, `taskman voice` lends a server ("box" below) your microphone and speakers over ssh for as long as you keep it open. It's experimental and off by default: turn on "Voice on remote boxes" in Settings, General, on the Mac. It works with any Linux box you reach with ssh that has no sound card of its own; taskman needn't be installed there.
+
+- **Set the box up, once:** `taskman voice setup acme-box`, where `acme-box` is whatever you'd type after `ssh`, options included. It shows the two settings files it writes there, `~/.asoundrc` and `~/.config/pulse/client.conf`, and asks first. If the box has either already, it stops and names it. If the box lacks packages, it shows the `sudo apt` command that installs them and asks before running it there; you type the box's password and answer apt as in any login. If you say no, or the box has no apt, run it yourself.
+- **Open it:** `taskman voice open acme-box`, in a terminal window of its own. Allow the microphone if macOS asks. Once it says `OPEN`, use `/voice` in Claude Code or Codex on the box, in another window. The window shows the time left.
+- **Close it:** press ctrl+c there and wait for `Closed`. It also closes by itself after 8 hours, when the connection drops, when its window is gone, and once the Mac has slept. It never opens by itself, and one box can be open at a time.
+- **Remove it:** `taskman voice remove acme-box` deletes what setup wrote, except a file changed since. The packages stay.
+
+**Who can listen.** While it's open, any program running as you on the box can use your microphone and speakers, agents included, and so can the box's administrators. Other users there can't. Open it only for a box you trust, and close it when you're done. The Mac's own microphone mark is lit only while a program is recording.
+
+If it says that the microphone gives only silence, turn your terminal on in System Settings, Privacy & Security, Microphone. If the box's ssh server doesn't take the socket, it doesn't allow forwarding (`AllowStreamLocalForwarding`, `DisableForwarding`). The last opening's log is `~/.local/state/taskman/voice/log`.
+
+**Delay and gaps.** About 0.3 seconds of sound is kept ready, so that most short pauses in the connection aren't heard; you hear Claude or Codex that much later. On a slow or uneven connection, longer pauses still make the voice choppy: if it's weak Wi-Fi, move closer to the router or use a cable. A box that's far away can have gaps too. If Claude or Codex hears its own voice, try headphones.
+
+`voice.sh` in [contrib/remote-voice](../contrib/remote-voice/README.md) does the same with PulseAudio, apart from taskman.
 
 ## Worktrees
 

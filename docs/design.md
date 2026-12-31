@@ -944,7 +944,7 @@ Tiles (`app/tiles.rs`) replaces the sidebar with three zoom levels: every projec
 
 ## Voice on a remote box: a small sound server
 
-Claude Code and Codex record on the machine they run on, so on a server `/voice` finds no microphone. `src/voice.rs` is a stand-in for a PulseAudio server that runs on the user's computer and lends the box its microphone and speakers over ssh. It's the server only so far: nothing starts it, and it's for a Mac.
+Claude Code and Codex record on the machine they run on, so on a server `/voice` finds no microphone. `src/voice.rs` is a stand-in for a PulseAudio server that runs on the user's computer and lends the box its microphone and speakers over ssh. `taskman voice open` runs it, on a Mac.
 
 - **Our own server, not PulseAudio's.** Nothing extra is installed on the Mac, and the box is offered one microphone and one speaker and nothing else: no modules to load, no other devices, no volumes. PulseAudio's own server offers all of those to whoever has the key.
 - **A process of its own holds the microphone, never the TUI.** It closes when that process ends, however it ends, and a fault in the server can't take the TUI down.
@@ -956,9 +956,20 @@ Claude Code and Codex record on the machine they run on, so on a server `/voice`
 - **Loud sound is turned down, not cut.** A microphone can go over full scale, and cutting the tops off its waves crackles.
 - **Protocol version 32.** From 34 a microphone's description has a field the `pulseaudio` crate leaves out.
 
+The commands:
+
+- **One ssh connection for everything,** so there's one login, and no second connection that could fail while the first is open. Its command on the box first says what's there, then takes the key and waits for its input to close. The rest goes through ssh's own sharing of a connection (`ControlMaster`), the socket included (`-O forward`), as its place on the box is known only once the box has said where the home folder is. Those run without the user's ssh settings, which would otherwise apply twice: a host's `RemoteCommand` or forwards would fail them. That folder must be a plain path: ssh would put variables of the user's computer in for `${NAME}`.
+- **The box deletes the key itself** when the connection ends, whatever ended it, as nothing can be sent there by then. It leaves one that a newer opening has put there. A box that's switched off meanwhile keeps the key, which opens nothing: each opening makes its own.
+- **Settings files, not variables,** so that every login and service on the box finds them. A copy of each beside the key says whether the one in use is still as setup wrote it. One that isn't is the user's: setup and open stop, and remove leaves it.
+- **Setup installs packages only when told to.** It shows the one `sudo apt` command, asks, and runs it on the box with the user's terminal, through the same connection, so sudo and apt ask their own questions. What the box prints meanwhile isn't cleaned, as in any login. Whether it worked is read from the box afterwards, not from apt, which also ends well with nothing installed. `open` and `remove` never do this, and `remove` leaves the packages, as other programs may use them by then.
+- **Tried before it says it's open.** A refused microphone gives zeros rather than an error, so it waits for a sample that isn't one. On the box, a recording with a wrong key must fail and then one with the right key work: a failure alone could be anything.
+- **Closing waits for nobody.** The microphone goes first, then ssh, by force after 3 seconds. The terminal is written from a thread of its own, since one stopped with ctrl+s would otherwise keep the microphone open past its limit, and the server's log goes through a queue that drops lines when it's full, since the server calls it with locks held.
+- **Sleep is noticed on waking,** by comparing a clock that goes on during sleep with one that doesn't. Nothing is heard while the computer sleeps.
+- **An agent can't open it,** by the environment its CLI sets. That stops a mistake, not an agent that means to.
+
 **Timing sent before it's asked for.** ALSA's PulseAudio plugin takes "no timing yet" for a fatal error ([alsa-plugins issue 65](https://github.com/alsa-project/alsa-plugins/issues/65)), which Codex's voice has been reported to stop on. It can happen from when a playing stream opens until the first answer about its timing is back, a round trip later. So the server sends that answer along with the stream (`early_timing`). This narrows a race; it doesn't end it. It relies on two things that nothing promises: that the plugin names itself `ALSA plug-in…`, and that its library's next request, with the next number, is the one for timing. If either changes, the error comes back as it was. The fix that lasts is a plugin with the correction.
 
-Measured with Ubuntu 24.04's own plugin (1.2.7.1-1ubuntu5, arm64) in a container and made-up devices, with a cpal 0.18.2 program set up as the reports on Codex describe: at 0, 15 and 60 ms added each way, 41 of 41 playing streams failed without it and none with it. On x86_64 (emulated, 15 ms) none of 41 failed with it; without it wasn't run there. A C program that asks the moment the stream is ready failed 40 of 40 times without it and 4 of 40 with it, at 15 ms. Not tried with real Codex.
+Measured with Ubuntu 24.04's own plugin (1.2.7.1-1ubuntu5, arm64) in a container and made-up devices, with a cpal 0.18.2 program set up as the reports on Codex describe: at 0, 15 and 60 ms added each way, 41 of 41 playing streams failed without it and none with it. On x86_64 (emulated, 15 ms) none of 41 failed with it; without it wasn't run there. A C program that asks the moment the stream is ready failed 40 of 40 times without it and 4 of 40 with it, at 15 ms. With real Codex it's been tried in one call, which didn't stop: too little to show that the error is gone.
 
 ## UI choices worth keeping
 

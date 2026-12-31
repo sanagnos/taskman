@@ -1900,6 +1900,9 @@ pub struct Config {
     /// which asks for it, or by hand. The TUI only keeps the file's (`App::save_config`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
+    /// `taskman voice` may be used: on a Mac only so far, and off unless turned on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -1942,6 +1945,7 @@ impl Default for Config {
             claude_cap_usd: None,
             claude_cap_day: None,
             remote_url: None,
+            voice: false,
             extra: Extra::new(),
         }
     }

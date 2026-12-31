@@ -152,11 +152,15 @@ One thread draws the screen and feeds every session's terminal; everything slow 
 
 ### Voice on a remote box
 
-Not reachable yet: no command or setting starts it. macOS only.
+`taskman voice`, macOS only, once Settings turns it on (`Config::voice`). Outside `src/voice` there's only that setting, its row in `app/settings.rs` and the command in `main.rs`.
 
 | File | What it holds |
 |---|---|
-| `src/voice.rs` | the sound server a command will run (`Server`: `start`, `listen` on a private socket, `close`), a stand-in for PulseAudio that lends the user's computer's microphone and speakers to programs with its key; how many clients it takes |
+| `src/voice.rs` | the sound server `taskman voice open` runs (`Server`: `start`, `listen` on a private socket, `close`), a stand-in for PulseAudio that lends the user's computer's microphone and speakers to programs with its key; how many clients it takes |
+| `src/voice/command.rs` | the arguments, who may run what (the setting, a terminal, no agent for `open`), and the folder for the sockets and the log, one command at a time (`Place`) |
+| `src/voice/link.rs` | the one ssh connection to a box (`Link`): its command there says what's on the box (`LOOK`, read into `Look`), then holds the key until the connection ends (`HOLD`); other commands and the socket go through it |
+| `src/voice/setup.rs` | the two settings files on the box: `setup` shows, asks and writes, then offers to install the packages the box lacks, `remove` deletes those still as written |
+| `src/voice/open.rs` | `taskman voice open`: tries the microphone, the key from both ends and a recording on the box, then shows that it's open until ctrl+c, the limit, sleep, a lost connection or a fault (`watch`), and closes; the server's log |
 | `src/voice/server.rs` | PulseAudio's protocol, through the `pulseaudio` crate's types: the key check before anything else, the commands answered and refused, how long a message may be and whether a command is whole (`is_whole`), the buffer a client gets (`play_attr`, `fragment`), and the timing sent early to ALSA's plugin (`early_timing`) |
 | `src/voice/streams.rs` | the clients' streams (`Rec`, `Play`), what waits to be written to each client and its limit (`Out`), and the sound thread (`run`), which moves sound between streams and devices and has the devices opened and closed as streams come and go |
 | `src/voice/samples.rs` | sample formats, the resampler, and the limiter that turns down sound over full scale |
@@ -164,6 +168,7 @@ Not reachable yet: no command or setting starts it. macOS only.
 | `src/voice/device.rs` | what a microphone and speakers are to the server (`Devices`), and one of them as it opens, closes and goes away (`Port`) |
 | `src/voice/mac.rs` | the Mac's default devices, through cpal |
 | `src/voice/tests.rs` | tests: the whole server with made-up devices and a client that speaks the protocol; `by_hand` (ignored) serves the made-up devices to real programs, in a container say |
+| `src/voice/tests/commands.rs` | tests: setup, open and remove against a stand-in for ssh that runs the box's side here; `open_by_hand` (ignored) opens a real box or a container with made-up devices |
 
 ### Shared
 
@@ -211,6 +216,7 @@ Not reachable yet: no command or setting starts it. macOS only.
 | `tests/sleep.rs` | an idle unselected session stopped after the time set and started again as a new process when selected, and a stub CLI's background child, found through a stub `ps`, keeping it awake until it ends |
 | `tests/lifecycle.rs` | SIGTERM and SIGHUP quit as `prefix q`, waiting for a worktree still being removed, which a second signal cuts short; ctrl+z never reaches a session; a panic in one session's reader (`TASKMAN_TEST_PANIC`, debug builds) ends it alone, and its pane says so and still draws after a resize; a second taskman (its lock file removed or not) and an unreadable tickets.json are refused; one started straight after a kill -9 starts and says the last one didn't quit cleanly, even after starts in between that failed before taking the terminal (no terminal, an unreadable tickets.json, a terminal it opened but couldn't take: its output to a pipe no one reads) |
 | `tests/licenses.rs` | `taskman --licenses` prints `LICENSE-THIRD-PARTY` from the binary, and `--help` names it |
+| `tests/voice.rs` | `taskman voice` refusing before it reaches a box: off, no terminal, an agent (macOS) |
 | `tests/uninstall.rs` | `taskman uninstall` on a scratch home with a stub keychain and a copy of the binary where the install script puts it: the program alone by default, the data and tokens too with `--purge` or a second yes in a pty, and the refusals (taskman running, no terminal without `--yes`, `--purge` through a link); links in the state folder and token files it didn't write are left alone; a scratch folder reached through a link, as macOS's temporary folders are |
 | `tests/launch.rs` | what a session's CLI is started with, recorded by a stub CLI: run as if inside Claude Code and tmux, none of their variables reach it; `prefix t` hands it off (the command copied, a tmux window offered through a stub `tmux`), `taskman resume` starts it the same, and Enter brings it back the same; a relative `TASKMAN_CONFIG` or `CLAUDE_CONFIG_DIR` reaches it as the full path taskman reads, in the pane and through `taskman resume`, an empty `CODEX_HOME` as empty; a CLI that isn't installed says so in its pane, and Enter starts it once it is; a session that's back starts at one Enter with a CLI slow to say its version |
 | `tests/pr.rs` | the PR panel through a stub gh answering from `tests/fixtures/github/`: hidden while gh is logged out, shown with the ticket's PR after logging in and `prefix r` |

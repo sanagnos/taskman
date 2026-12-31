@@ -77,6 +77,20 @@ fn settings_save_the_scrollback() {
     assert_eq!(app.config.scrollback, 5_000);
 }
 
+#[test]
+fn settings_turn_voice_on_and_say_who_can_listen() {
+    const VOICE: &str = "Voice on remote boxes";
+    let mut app = acme_app();
+    app.open_settings(SettingsItem::General, false);
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(field(&app, VOICE), "Off");
+    assert!(hint(&app, VOICE).contains("any program running as you on the box can listen"));
+    app.on_key(key(KeyCode::Up));
+    app.on_key(key(KeyCode::Right));
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.config.voice && store::load_config().unwrap().voice);
+}
+
 /// Whether the Settings form has a row `label`.
 fn has_row(app: &App, label: &str) -> bool {
     settings_form(app).field(label).is_some()

@@ -131,6 +131,10 @@ pub(super) fn dollars_text(micros: u64) -> String {
 const AUTO_INSTALL: &str = "Install automatically";
 const NOTIFY_ONLY: &str = "Only notify";
 
+const VOICE: &str = "Voice on remote boxes";
+const ON: &str = "On";
+const OFF: &str = "Off";
+
 /// The scrollback setting's presets, in rows.
 const SCROLLBACK: [usize; 6] = [1_000, 2_000, 5_000, 10_000, 20_000, 50_000];
 
@@ -544,6 +548,15 @@ impl App {
                 }
             }
         }
+        // The unit tests draw it on every system, for one set of snapshots.
+        if cfg!(any(target_os = "macos", test)) {
+            fields.push(Field::choice(
+                VOICE,
+                vec![OFF.into(), ON.into()],
+                if self.config.voice { ON } else { OFF },
+                "experimental: allows `taskman voice`. While it's open, any program running as you on the box can listen, and so can its administrators",
+            ));
+        }
         let mut form = Form::new(FormKind::General, "General", fields);
         form.note = Some(self.updater.describe());
         form.spent = Some(spent);
@@ -628,6 +641,9 @@ impl App {
             None
         };
         self.config.auto_update = form.value("Updates") == AUTO_INSTALL;
+        if form.field(VOICE).is_some() {
+            self.config.voice = form.value(VOICE) == ON;
+        }
         let pick = |label| form.value(label);
         let after = after_choices(self.config.sleep_after);
         if let Some(a) =

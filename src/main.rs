@@ -90,7 +90,6 @@ mod update;
 mod util;
 // macOS only so far: the devices are reached through Core Audio.
 #[cfg(target_os = "macos")]
-#[cfg_attr(not(test), expect(dead_code, reason = "the command that opens it comes next"))]
 mod voice;
 mod wake;
 mod worktree;
@@ -449,6 +448,8 @@ fn taskman() -> anyhow::Result<()> {
         Some("service") if args.get(2).is_none_or(|a| a != "run") => Some(service::run),
         Some("attach") => Some(service::attach),
         Some("remote") => Some(remote::run),
+        #[cfg(target_os = "macos")]
+        Some("voice") => Some(voice::run),
         _ => None,
     };
     if let Some(run) = command {
@@ -613,6 +614,11 @@ fn taskman() -> anyhow::Result<()> {
             );
             cli::out!(
                 "                            park, delete, status, login, logout, ssh-config (--help for more)"
+            );
+            #[cfg(target_os = "macos")]
+            cli::out!(
+                "       taskman voice CMD BOX  lend a remote box your microphone for /voice: setup, open,\n\
+                 \u{20}                           remove (experimental, --help for more)"
             );
             cli::out!("       taskman --version    print the version");
             cli::out!(

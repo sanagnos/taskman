@@ -25,6 +25,8 @@ use crate::{store, untrusted};
 use std::path::{Path, PathBuf};
 
 pub use auth::{Found, PurgeItem, anothers_files, has_item, look_for};
+#[cfg(target_os = "macos")]
+pub use run::by_agent;
 
 /// What `taskman uninstall --purge` removes of the client: its folder, and what to do about the
 /// keychain item its login keeps its tokens in, if it may.
@@ -348,12 +350,12 @@ fn usage(message: String) -> Failure {
 
 /// Asks `question` on the terminal: whether the answer was yes. None when there's no terminal to
 /// ask on, as for a script.
-fn ask(question: &str) -> Option<bool> {
+pub fn ask(question: &str) -> Option<bool> {
     ask_line(question).map(|answer| says_yes(&answer))
 }
 
 /// Whether there's a terminal to ask on (`ask_line`).
-fn terminal() -> bool {
+pub fn terminal() -> bool {
     use std::io::IsTerminal;
     !cfg!(test) && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
