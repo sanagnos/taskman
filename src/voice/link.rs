@@ -1,5 +1,5 @@
 //! The connection to the box: one ssh for everything, so there's one login. Its command on the box
-//! (`HOLD`) looks around, then waits for the connection to end and deletes the key. Other commands
+//! looks around (`LOOK`), then waits for the connection to end and deletes the key (`HOLD`). Other commands
 //! and the socket go through it (ssh's ControlMaster).
 
 use super::Key;
@@ -9,10 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
-/// Says what's on the box, up to `end`. Then, told to go on, takes the key and keeps it until the
-/// connection ends, however it does, unless a newer opening's is there by then. In `sh -c '...'`,
-/// so with no single quote.
-const HOLD: &str = r#"umask 077
+/// Says what's on the box, up to `end`. In `sh -c '...'`, as `HOLD` is, so with no single quote.
+const LOOK: &str = r#"umask 077
 cd "$HOME" || exit 1
 state() {
     if cmp -s "$2" ".taskman-voice/$1"; then echo "$1 ours"
@@ -24,6 +22,7 @@ echo "home $HOME"
 state asoundrc .asoundrc
 state client.conf .config/pulse/client.conf
 if grep -Eq "^ *[0-9]+ \[" /proc/asound/cards 2> /dev/null; then echo "card yes"; fi
+if command -v apt > /dev/null; then echo "apt yes"; fi
 command -v arecord > /dev/null || echo "missing alsa-utils"
 plugin=
 for f in /usr/lib*/alsa-lib /usr/lib/*/alsa-lib; do
@@ -31,7 +30,11 @@ for f in /usr/lib*/alsa-lib /usr/lib/*/alsa-lib; do
 done
 [ -n "$plugin" ] || echo "missing libasound2-plugins"
 echo end
-read -r go || exit 0
+"#;
+
+/// Told to go on, takes the key and keeps it until the connection ends, however it does, unless a
+/// newer opening's is there by then.
+const HOLD: &str = r#"read -r go || exit 0
 cd .taskman-voice || exit 1
 rm -f pulse.sock
 head -c 256 > cookie
@@ -60,6 +63,8 @@ pub struct Look {
     pub client: State,
     /// It has a sound card of its own.
     pub card: bool,
+    /// It has apt to install packages with.
+    pub apt: bool,
     /// The packages it lacks.
     pub missing: Vec<&'static str>,
 }
@@ -67,17 +72,20 @@ pub struct Look {
 impl Look {
     pub fn read(lines: &[String]) -> Result<Self, String> {
         let mut look = Self::default();
+        // A login may print before it.
+        let start = lines.iter().position(|l| l == "taskman-voice").unwrap_or(lines.len());
         let state = |word: &str| match word {
             "ours" => State::Ours,
             "none" => State::None,
             _ => State::Other,
         };
-        for line in lines {
+        for line in &lines[start..] {
             match line.split_once(' ').unwrap_or((line, "")) {
                 ("home", home) => look.home = home.into(),
                 ("asoundrc", word) => look.asoundrc = state(word),
                 ("client.conf", word) => look.client = state(word),
                 ("card", _) => look.card = true,
+                ("apt", _) => look.apt = true,
                 ("missing", "alsa-utils") => look.missing.push("alsa-utils"),
                 ("missing", _) => look.missing.push("libasound2-plugins"),
                 _ => {}
@@ -104,13 +112,18 @@ impl Look {
         Ok(())
     }
 
-    /// The command for the packages the box lacks, if any.
-    pub fn packages(&self) -> Option<String> {
+    /// The command that installs the packages the box lacks, if any.
+    pub fn install(&self) -> Option<String> {
         let names = self.missing.join(" ");
-        (!names.is_empty()).then(|| {
+        (!names.is_empty())
+            .then(|| format!("sudo apt update && sudo apt install --no-install-recommends {names}"))
+    }
+
+    /// What to say when it lacks some.
+    pub fn packages(&self) -> Option<String> {
+        self.install().map(|install| {
             format!(
-                "The box needs these packages. On Debian or Ubuntu, run there:\n\n  sudo apt \
-                 update && sudo apt install --no-install-recommends {names}\n"
+                "The box needs these packages. On Debian or Ubuntu, run there:\n\n  {install}\n"
             )
         })
     }
@@ -151,7 +164,7 @@ impl Link {
             .args(["-o", "ForwardX11=no", "-o", "ConnectTimeout=15"])
             .args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"])
             .args(words)
-            .arg(format!("sh -c '{HOLD}'"))
+            .arg(format!("sh -c '{LOOK}{HOLD}'"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -170,10 +183,7 @@ impl Link {
         });
         let from = BufReader::new(from.take(MOST));
         let mut link = Self { program, control, ssh, to: Some(to), from };
-        let lines = link.answer()?;
-        // A login may print before it.
-        let start = lines.iter().position(|l| l == "taskman-voice").unwrap_or(lines.len());
-        let look = Look::read(&lines[start..])?;
+        let look = Look::read(&link.answer()?)?;
         Ok((link, look))
     }
 
@@ -199,14 +209,37 @@ impl Link {
             .map_err(|e| format!("couldn't send the box the key: {e}"))?;
         self.answer()?;
         let ends = format!("{home}/.taskman-voice/pulse.sock:{}", socket.display());
-        self.through(&["-O", "forward", "-R", &ends], None, Vec::new())
+        self.through(&["-T", "-O", "forward", "-R", &ends], None, Vec::new())
             .map(drop)
             .map_err(|e| format!("the box's ssh server didn't take the socket: {e}"))
     }
 
     /// Runs a script on the box, with no single quote in it, and gives what it printed.
     pub fn run(&self, script: &str, input: &str) -> Result<String, String> {
-        self.through(&[], Some(format!("sh -c '{script}'")), input.into())
+        self.through(&["-T"], Some(format!("sh -c '{script}'")), input.into())
+    }
+
+    /// What's on the box by now.
+    pub fn look(&self) -> Result<Look, String> {
+        Look::read(&self.run(LOOK, "")?.lines().map(String::from).collect::<Vec<_>>())
+    }
+
+    /// Runs a command on the box with the user's terminal, as if they'd logged in there: whether
+    /// it succeeded. It takes as long as it takes.
+    pub fn run_on_terminal(&self, command: &str) -> bool {
+        // Quiet, or ssh ends with a line about a connection to "box".
+        let ran = self.ssh(&["-q", "-tt"], Some(format!("sh -c '{command}'"))).status();
+        ran.is_ok_and(|status| status.success())
+    }
+
+    fn ssh(&self, options: &[&str], command: Option<String>) -> Command {
+        let mut ssh = Command::new(&self.program);
+        // Without the user's settings for the box, which would be applied a second time, forwards
+        // and all. The control socket is enough, so the name means nothing, and the proxy that
+        // fails keeps it from connecting anew if that's gone.
+        ssh.args(["-F", "none", "-o", "ProxyCommand=false", "-S"]).arg(&self.control);
+        ssh.args(options).arg("box").args(command);
+        ssh
     }
 
     fn through(
@@ -215,12 +248,7 @@ impl Link {
         command: Option<String>,
         input: Vec<u8>,
     ) -> Result<String, String> {
-        let mut ssh = Command::new(&self.program);
-        // Without the user's settings for the box, which would be applied a second time, forwards
-        // and all. The control socket is enough, so the name means nothing, and the proxy that
-        // fails keeps it from connecting anew if that's gone.
-        ssh.args(["-F", "none", "-o", "ProxyCommand=false", "-T", "-S"]).arg(&self.control);
-        ssh.args(options).arg("box").args(command);
+        let mut ssh = self.ssh(options, command);
         let most = usize::try_from(MOST).unwrap_or(usize::MAX);
         let out = proc::run_with_input_bounded(&mut ssh, input, PATIENCE, most)
             .map_err(|e| e.to_string())?;

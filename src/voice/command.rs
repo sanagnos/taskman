@@ -19,8 +19,8 @@ Experimental: lends a remote box your Mac's microphone and speakers over ssh, fo
 Code or Codex there. BOX is what you'd type after `ssh`, options included. Turn it on first in
 Settings, General.
 
-  setup BOX   show what it writes on the box, ask, and write it. It never runs sudo there: it prints
-              the command for the packages the box needs
+  setup BOX   show what it writes on the box, ask, and write it. If the box lacks packages, show the
+              command that installs them there, with sudo, and ask before running it
   open BOX    open the microphone and speakers to the box, until you press ctrl+c, 8 hours pass, the
               connection drops or the computer sleeps. While it's open, any program running as you
               on the box can listen, and so can the box's administrators. An agent can't run it
@@ -53,7 +53,8 @@ fn voice(command: &str, words: &[String]) -> Result<i32, String> {
     match command {
         "setup" => {
             let (link, look) = Link::open("ssh", words, &place.dir)?;
-            setup::setup(&link, &look, &mut |question| remote::ask(question) == Some(true))
+            let agrees = &mut |question: &str| remote::ask(question) == Some(true);
+            setup::setup(&link, &look, words, agrees)
         }
         "remove" => {
             let (link, look) = Link::open("ssh", words, &place.dir)?;

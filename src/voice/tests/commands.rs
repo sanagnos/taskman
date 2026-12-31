@@ -11,14 +11,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The master and the commands through it run what they're given; `-O forward` links the sockets.
-/// The plugin is said to be there, as a Mac has none.
+/// The plugin is looked for in `lib`, as a Mac has none.
 const SSH: &str = r#"#!/bin/sh
 HOME=ROOT/home PATH=ROOT/bin:$PATH
 export HOME PATH
 for last; do :; done
+last=$(printf %s "$last" | sed "s|/usr/lib\*/alsa-lib|ROOT/lib|")
 case " $* " in *" -M "*) ;; *) echo "$1 $2 $*" | head -1 >> ROOT/through ;; esac
 case " $* " in
-    *" -M "*) echo $$ > ROOT/pid; echo "Welcome"; sh -c "$last" | sed -l /libasound2/d ;;
+    *" -M "*) echo $$ > ROOT/pid; echo "Welcome"; sh -c "$last" ;;
     *" forward "*) while [ "$1" != -R ]; do shift; done; ln -s "${2#*:}" "${2%%:*}" ;;
     *) sh -c "$last" ;;
 esac
@@ -43,9 +44,13 @@ impl Box {
         let root = PathBuf::from(format!("/tmp/taskman-voice-box-{}-{n}", std::process::id()));
         std::fs::create_dir_all(root.join("home")).unwrap();
         std::fs::create_dir(root.join("bin")).unwrap();
+        std::fs::create_dir(root.join("lib")).unwrap();
         let it = Self { root: Short(root), fake: Fake::default() };
         it.script("ssh", SSH);
         it.script("bin/arecord", ARECORD);
+        it.script("lib/libasound_module_pcm_pulse.so", "");
+        // Before the real one in the path, so no test ever runs that.
+        it.script("bin/sudo", "#!/bin/sh\nexit 1\n");
         it.script("bin/timeout", "#!/bin/sh\nshift; exec \"$@\"\n");
         it
     }
@@ -81,7 +86,7 @@ impl Box {
 
     fn setup_asking(&self, agrees: &mut dyn FnMut(&str) -> bool) -> Result<i32, String> {
         let (link, look) = self.connect(&self.place())?;
-        setup::setup(&link, &look, agrees)
+        setup::setup(&link, &look, &["acme".into()], agrees)
     }
 
     fn remove(&self) {
@@ -124,6 +129,53 @@ fn setup_asks_then_writes_and_remove_takes_it_all_away() {
     it.remove();
     assert!(!it.home(".asoundrc").exists() && !it.home(".config/pulse").exists());
     assert!(!folder.exists());
+}
+
+#[test]
+fn setup_installs_what_the_box_lacks_only_once_told_to() {
+    let it = Box::new();
+    let plugin = it.root.0.join("lib/libasound_module_pcm_pulse.so");
+    std::fs::remove_file(&plugin).unwrap();
+    let sudo = |then: &str| {
+        it.script("bin/sudo", &format!("#!/bin/sh\necho \"$*\" >> ROOT/ran\n{then}\n"));
+    };
+    sudo("exit 1");
+    let ran = || std::fs::read_to_string(it.root.0.join("ran")).unwrap_or_default();
+    it.setup(true).unwrap();
+    assert_eq!(ran(), "", "no apt there, so it only says how");
+
+    it.script("bin/apt", "#!/bin/sh\n");
+    let mut asked = Vec::new();
+    let no = it.setup_asking(&mut |question| {
+        asked.push(question.to_owned());
+        false
+    });
+    assert_eq!((no, ran().as_str()), (Ok(0), ""));
+    assert_eq!(asked, ["Install them now, with that command? [y/N] "]);
+
+    let command = "sudo apt update && sudo apt install --no-install-recommends libasound2-plugins";
+    let failed = it.setup(true).unwrap_err();
+    assert!(failed.contains("weren't all installed") && failed.ends_with(command), "{failed}");
+    assert_eq!(ran(), "apt update\n");
+    // Told no by the user, say.
+    sudo("exit 0");
+    assert!(it.setup(true).unwrap_err().contains("weren't all installed"));
+
+    std::fs::remove_file(it.root.0.join("ran")).unwrap();
+    sudo("[ $2 = update ] || touch ROOT/lib/libasound_module_pcm_pulse.so");
+    assert_eq!(it.setup(true), Ok(0));
+    assert_eq!(ran(), "apt update\napt install --no-install-recommends libasound2-plugins\n");
+}
+
+#[test]
+fn the_box_is_shown_as_typed_only_if_it_can_be_pasted() {
+    let typed =
+        |words: &[&str]| setup::typed(&words.iter().map(|w| (*w).into()).collect::<Vec<String>>());
+    let words = ["-i", "/k/acme.pem", "-oPort=22", "me@203.0.113.7"];
+    assert_eq!(typed(&words), "-i /k/acme.pem -oPort=22 me@203.0.113.7");
+    for word in ["a b", "$(id)", "a;b", "~/k", "a\nb", "\u{1b}[2J", "=a", ""] {
+        assert_eq!(typed(&["-i", word, "acme"]), "BOX", "{word:?}");
+    }
 }
 
 #[test]
@@ -239,8 +291,11 @@ fn it_closes_at_the_limit_and_once_the_computer_has_slept() {
 
 #[test]
 fn what_the_box_says_is_read_and_a_home_that_isnt_plain_refused() {
-    let read = |lines: &[&str]| Look::read(&lines.iter().map(|l| (*l).into()).collect::<Vec<_>>());
-    let look = read(&["taskman-voice", "home /home/dev", "asoundrc ours", "client.conf other"]);
+    let read = |lines: &[&str]| {
+        let lines = ["card yes", "taskman-voice"].iter().chain(lines);
+        Look::read(&lines.map(|l| (*l).into()).collect::<Vec<_>>())
+    };
+    let look = read(&["home /home/dev", "asoundrc ours", "client.conf other"]);
     let look = look.unwrap();
     assert_eq!((&look.asoundrc, &look.client, look.card), (&State::Ours, &State::Other, false));
     assert_eq!(look.packages(), None);

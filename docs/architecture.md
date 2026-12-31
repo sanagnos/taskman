@@ -158,8 +158,8 @@ One thread draws the screen and feeds every session's terminal; everything slow 
 |---|---|
 | `src/voice.rs` | the sound server `taskman voice open` runs (`Server`: `start`, `listen` on a private socket, `close`), a stand-in for PulseAudio that lends the user's computer's microphone and speakers to programs with its key; how many clients it takes |
 | `src/voice/command.rs` | the arguments, who may run what (the setting, a terminal, no agent for `open`), and the folder for the sockets and the log, one command at a time (`Place`) |
-| `src/voice/link.rs` | the one ssh connection to a box (`Link`): its command there says what's on the box (`Look`), then holds the key until the connection ends (`HOLD`); other commands and the socket go through it |
-| `src/voice/setup.rs` | the two settings files on the box: `setup` shows, asks and writes, `remove` deletes those still as written |
+| `src/voice/link.rs` | the one ssh connection to a box (`Link`): its command there says what's on the box (`LOOK`, read into `Look`), then holds the key until the connection ends (`HOLD`); other commands and the socket go through it |
+| `src/voice/setup.rs` | the two settings files on the box: `setup` shows, asks and writes, then offers to install the packages the box lacks, `remove` deletes those still as written |
 | `src/voice/open.rs` | `taskman voice open`: tries the microphone, the key from both ends and a recording on the box, then shows that it's open until ctrl+c, the limit, sleep, a lost connection or a fault (`watch`), and closes; the server's log |
 | `src/voice/server.rs` | PulseAudio's protocol, through the `pulseaudio` crate's types: the key check before anything else, the commands answered and refused, how long a message may be and whether a command is whole (`is_whole`), the buffer a client gets (`play_attr`, `fragment`), and the timing sent early to ALSA's plugin (`early_timing`) |
 | `src/voice/streams.rs` | the clients' streams (`Rec`, `Play`), what waits to be written to each client and its limit (`Out`), and the sound thread (`run`), which moves sound between streams and devices and has the devices opened and closed as streams come and go |

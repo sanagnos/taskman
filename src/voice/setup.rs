@@ -30,9 +30,11 @@ rm -f $d/asoundrc $d/client.conf $d/cookie $d/wrong $d/pulse.sock
 rmdir $d .config/pulse 2> /dev/null
 if [ -e $d ]; then echo "~/.taskman-voice has other files in it" >&2; exit 1; fi"#;
 
+/// `words` are what the user typed for the box.
 pub fn setup(
     link: &Link,
     look: &Look,
+    words: &[String],
     agrees: &mut dyn FnMut(&str) -> bool,
 ) -> Result<i32, String> {
     look.others()?;
@@ -42,7 +44,7 @@ pub fn setup(
             .into());
     }
     if look.asoundrc == State::Ours && look.client == State::Ours {
-        out!("The box is set up already.");
+        out!("The box has taskman's voice settings already.");
     } else {
         let files =
             [("asoundrc", ASOUNDRC, SOUND.to_owned()), ("client.conf", CLIENT, client(&look.home))];
@@ -70,11 +72,34 @@ cp .taskman-voice/{name} {file}"#,
         }
         out!("Written.");
     }
-    match look.packages() {
-        Some(packages) => out!("{packages}\nThen open it: taskman voice open BOX"),
-        None => out!("Open it with: taskman voice open BOX"),
+    let open = format!("taskman voice open {}", typed(words));
+    if let (Some(packages), Some(install)) = (look.packages(), look.install()) {
+        out!("{packages}");
+        if !look.apt || !agrees("Install them now, with that command? [y/N] ") {
+            out!("Once the box has them, open it with: {open}");
+            return Ok(0);
+        }
+        let ran = link.run_on_terminal(&install);
+        // apt may end well without them, as when it's told no.
+        if !ran || !link.look().is_ok_and(|look| look.missing.is_empty()) {
+            return Err(format!(
+                "the packages weren't all installed. Run setup again, or this on the box:\n\n  {install}"
+            ));
+        }
+        out!("The packages are installed.");
     }
+    out!("The box is ready. Open it with: {open}");
     Ok(0)
+}
+
+/// The box as the user typed it, to paste again: only if no shell would read it as more.
+pub fn typed(words: &[String]) -> String {
+    let fine = |b: u8| b.is_ascii_alphanumeric() || b"/._+@:,-=".contains(&b);
+    if words.iter().all(|w| !w.is_empty() && !w.starts_with('=') && w.bytes().all(fine)) {
+        words.join(" ")
+    } else {
+        "BOX".into()
+    }
 }
 
 pub fn remove(link: &Link, look: &Look) -> Result<i32, String> {
