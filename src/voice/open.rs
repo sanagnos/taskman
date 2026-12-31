@@ -20,6 +20,20 @@ use std::time::{Duration, Instant};
 /// How long the microphone may give nothing: macOS's question may be waiting for an answer.
 const LISTEN: Duration = Duration::from_secs(30);
 
+const CHECKING: &str = if cfg!(target_os = "macos") {
+    "Checking the microphone. If macOS asks, allow it."
+} else {
+    "Checking the microphone. This can take half a minute."
+};
+const SILENT: &str = if cfg!(target_os = "macos") {
+    "the microphone gives only silence. Allow it for your terminal in System Settings, Privacy & \
+     Security, Microphone, and check that it isn't muted"
+} else {
+    "the microphone gives only silence. Check in the sound settings that it isn't muted and is the \
+     one you use. On WSL, check that in Windows, and let desktop apps use the microphone in \
+     Settings, Privacy & security, Microphone"
+};
+
 /// Records on the box with a wrong key, then with the right one: only then does the first's
 /// failure mean that the key was refused.
 const TRY: &str = r#"umask 077
@@ -55,11 +69,9 @@ pub fn open<D: Devices>(
     limit: Duration,
     asked: &AtomicBool,
 ) -> Result<i32, String> {
-    out!("Checking the microphone. If macOS asks, allow it.");
+    out!("{CHECKING}");
     if !hears(&devices, LISTEN)? {
-        return Err("the microphone gives only silence. Allow it for your terminal in System \
-                    Settings, Privacy & Security, Microphone, and check that it isn't muted"
-            .into());
+        return Err(SILENT.into());
     }
     out!("Connecting to the box.");
     let (mut link, look) = connect()?;
@@ -186,16 +198,20 @@ pub fn why_end(open: Duration, awake: Duration, limit: Duration) -> Option<End> 
     }
 }
 
-/// A clock that goes on while the computer sleeps, which `Instant` on a Mac doesn't. Not
+/// A clock that goes on while the computer sleeps, which `Instant` doesn't. On a Mac not
 /// `CLOCK_MONOTONIC`, which there follows corrections of the time too.
 fn with_sleep() -> Duration {
+    #[cfg(target_os = "macos")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: clock_gettime writes only the timespec it's given, which is ours.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &raw mut now) };
+    unsafe { libc::clock_gettime(CLOCK, &raw mut now) };
     Duration::new(now.tv_sec.unsigned_abs(), u32::try_from(now.tv_nsec).unwrap_or(0))
 }
 
-/// Whether the microphone gives anything but zeros, which is all it gives when macOS refuses it.
+/// Whether the microphone gives anything but zeros, which is all it gives when the system refuses it.
 pub fn hears(devices: &impl Devices, patience: Duration) -> Result<bool, String> {
     let mut mic = devices.microphone().map_err(|e| format!("the microphone didn't open: {e}"))?;
     let start = Instant::now();

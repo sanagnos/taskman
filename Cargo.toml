@@ -31,6 +31,8 @@ crossterm = "0.29"
 filedescriptor = "0.8.3"
 libc = "0.2.190"
 portable-pty = "0.9"
+# PulseAudio's protocol, for voice on a remote box: src/voice.rs.
+pulseaudio = "0.3.2"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
@@ -53,11 +55,9 @@ rustls-native-certs = "0.8.5"
 webpki-root-certs = "1.0.11"
 webpki-roots = "1.0.11"
 
-# Voice on a remote box (src/voice.rs): PulseAudio's protocol, and the Mac's microphone and
-# speakers.
+# Voice on a remote box (src/voice.rs): the Mac's microphone and speakers.
 [target.'cfg(target_os = "macos")'.dependencies]
 cpal = "0.18.2"
-pulseaudio = "0.3.2"
 
 [lints.clippy]
 cast_possible_truncation = "warn"

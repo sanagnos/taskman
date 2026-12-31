@@ -6,7 +6,7 @@ mod commands;
 use super::device::{Device, Devices, Signs};
 use super::ring::{Reader, Writer, ring};
 use super::streams::Shared;
-use super::{Inner, KEY_LEN, Key, Log, Server};
+use super::{Inner, KEY_LEN, Key, Log, Server, pulse as local};
 use pulseaudio::protocol::stream::{BufferAttr, StreamFlags};
 use pulseaudio::protocol::{self as pulse, Command, CommandReply, CommandTag, PulseError};
 use pulseaudio::protocol::{SampleFormat, SampleSpec, TagStructReader};
@@ -862,20 +862,70 @@ fn the_socket_is_the_users_alone() {
     client.auth(&KEY).unwrap();
 }
 
+/// The devices of Linux and WSL, with this server in the local one's place.
+#[test]
+fn a_sound_servers_devices_hear_and_play() {
+    let setup = Setup::new();
+    let connect = || {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        Inner::serve(&setup.server.inner, theirs);
+        ours
+    };
+    let mut mic = local::microphone(connect(), &KEY).unwrap();
+    let mut heard = Vec::new();
+    until("it hears the tone", || {
+        heard.extend(std::iter::from_fn(|| mic.sound.pop()));
+        heard.len() > 9600
+    });
+    for (n, v) in heard.iter().enumerate() {
+        assert!((v - tone(n, 48_000)).abs() < 0.01, "sample {n}");
+    }
+    let mut speakers = local::speakers(connect(), &KEY).unwrap();
+    for n in 0..4800 {
+        assert!(speakers.sound.push(tone(n, 48_000)) && speakers.sound.push(0.25));
+    }
+    // Without the silence it plays when a request comes before the sound for it.
+    let played = || {
+        let played = setup.fake.0.played.lock().unwrap();
+        let sound = played.as_chunks::<2>().0.iter().filter(|frame| frame[1] != 0.0);
+        sound.copied().collect::<Vec<_>>()
+    };
+    until("it plays it all", || played().len() >= 4800);
+    for (n, [left, right]) in played().into_iter().enumerate() {
+        assert!((left - tone(n, 48_000)).abs() < 0.01 && right == 0.25, "frame {n}");
+    }
+    assert_eq!(setup.mics(), 1);
+    drop((mic, speakers));
+    until("the microphone closes", || setup.mics() == 0);
+    let why = local::microphone(connect(), &[0; KEY_LEN]).err().unwrap();
+    assert!(why.contains("didn't let taskman in"), "{why}");
+}
+
 /// Serves the made-up devices to real programs, in a container say, for ten minutes or until
-/// `stop` is made: `TASKMAN_VOICE_BY_HAND=FOLDER cargo test by_hand -- --ignored --nocapture`. The
-/// folder, the user's alone, gets the socket, `s`, and the key, `cookie`.
+/// `stop` is made: `TASKMAN_VOICE_BY_HAND=FOLDER cargo test by_hand_made_up -- --ignored
+/// --nocapture`. The folder, the user's alone, gets the socket, `s`, and the key, `cookie`.
 #[test]
 #[ignore = "a server to try programs against by hand"]
-fn by_hand() {
+fn by_hand_made_up() {
+    by_hand(Fake::default());
+}
+
+/// The same with the devices of the PulseAudio or PipeWire that runs here: `by_hand_pulse`.
+#[test]
+#[ignore = "a server to try programs against by hand"]
+fn by_hand_pulse() {
+    by_hand(local::Pulse);
+}
+
+fn by_hand(devices: impl Devices) {
     let folder = std::env::var_os("TASKMAN_VOICE_BY_HAND").expect("TASKMAN_VOICE_BY_HAND");
     let folder = std::path::Path::new(&folder);
     let start = Instant::now();
     let log: Log = Arc::new(move |line| println!("{:8.3} {line}", start.elapsed().as_secs_f64()));
-    let server = Server::start(KEY, Fake::default(), log);
+    let server = Server::start(KEY, devices, log);
     std::fs::write(folder.join("cookie"), KEY).unwrap();
     server.listen(&folder.join("s")).unwrap();
-    while start.elapsed() < Duration::from_mins(10) && !folder.join("stop").exists() {
+    while start.elapsed() < Duration::from_secs(600) && !folder.join("stop").exists() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(server.close(LONG));

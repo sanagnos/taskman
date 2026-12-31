@@ -54,7 +54,6 @@ pub fn run_with_input(cmd: &mut Command, input: Vec<u8>, timeout: Duration) -> i
 
 /// [`run_with_input`] for a program whose output another machine chooses: bounded as
 /// [`run_bounded`]'s is.
-#[cfg(target_os = "macos")]
 pub fn run_with_input_bounded(
     cmd: &mut Command,
     input: Vec<u8>,

@@ -521,16 +521,22 @@ On a Mac, `taskman service install` sets taskman up as a LaunchAgent, `~/Library
 
 ### Voice on a server
 
-Claude Code and Codex record on the machine they run on, so `/voice` on a server finds no microphone. From a Mac, `taskman voice` lends a server ("box" below) your microphone and speakers over ssh for as long as you keep it open. It's experimental and off by default: turn on "Voice on remote boxes" in Settings, General, on the Mac. It works with any Linux box you reach with ssh that has no sound card of its own; taskman needn't be installed there.
+Claude Code and Codex record on the machine they run on, so `/voice` on a server finds no microphone. From a Mac, Linux or WSL on Windows, `taskman voice` lends a server ("box" below) your microphone and speakers over ssh for as long as you keep it open. It's experimental and off by default: turn on "Voice on remote boxes" in Settings, General, on your computer. It works with any Linux box you reach with ssh that has no sound card of its own; taskman needn't be installed there.
 
 - **Set the box up, once:** `taskman voice setup acme-box`, where `acme-box` is whatever you'd type after `ssh`, options included. It shows the two settings files it writes there, `~/.asoundrc` and `~/.config/pulse/client.conf`, and asks first. If the box has either already, it stops and names it. If the box lacks packages, it shows the `sudo apt` command that installs them and asks before running it there; you type the box's password and answer apt as in any login. If you say no, or the box has no apt, run it yourself.
-- **Open it:** `taskman voice open acme-box`, in a terminal window of its own. Allow the microphone if macOS asks. Once it says `OPEN`, use `/voice` in Claude Code or Codex on the box, in another window. The window shows the time left.
-- **Close it:** press ctrl+c there and wait for `Closed`. It also closes by itself after 8 hours, when the connection drops, when its window is gone, and once the Mac has slept. It never opens by itself, and one box can be open at a time.
+- **Open it:** `taskman voice open acme-box`, in a terminal window of its own. Allow the microphone if macOS asks. On Linux and WSL it uses the default microphone and speakers of the sound server that runs there: PulseAudio, PipeWire (with `pipewire-pulse`) or WSL's own. Once it says `OPEN`, use `/voice` in Claude Code or Codex on the box, in another window. The window shows the time left.
+- **Close it:** press ctrl+c there and wait for `Closed`. It also closes by itself after 8 hours, when the connection drops, when its window is gone, and once your computer has slept. It never opens by itself, and one box can be open at a time.
 - **Remove it:** `taskman voice remove acme-box` deletes what setup wrote, except a file changed since. The packages stay.
 
-**Who can listen.** While it's open, any program running as you on the box can use your microphone and speakers, agents included, and so can the box's administrators. Other users there can't. Open it only for a box you trust, and close it when you're done. The Mac's own microphone mark is lit only while a program is recording.
+**Who can listen.** While it's open, any program running as you on the box can use your microphone and speakers, agents included, and so can the box's administrators. Other users there can't. Open it only for a box you trust, and close it when you're done. The microphone itself is open only while a program is recording, and so is the Mac's own mark for it.
 
-If it says that the microphone gives only silence, turn your terminal on in System Settings, Privacy & Security, Microphone. If the box's ssh server doesn't take the socket, it doesn't allow forwarding (`AllowStreamLocalForwarding`, `DisableForwarding`). The last opening's log is `~/.local/state/taskman/voice/log`.
+If it says that the microphone gives only silence:
+
+- **On a Mac,** turn your terminal on in System Settings, Privacy & Security, Microphone.
+- **On Linux,** check in the sound settings that the microphone isn't muted and is the one you use.
+- **On WSL,** check the same in Windows, and let desktop apps use the microphone in Settings, Privacy & security, Microphone.
+
+If it finds no sound server on WSL, run `wsl --update` and then `wsl --shutdown` in Windows, which stops everything running in WSL, and open WSL again. If the box's ssh server doesn't take the socket, it doesn't allow forwarding (`AllowStreamLocalForwarding`, `DisableForwarding`). The last opening's log is `~/.local/state/taskman/voice/log`.
 
 **Delay and gaps.** About 0.3 seconds of sound is kept ready, so that most short pauses in the connection aren't heard; you hear Claude or Codex that much later. On a slow or uneven connection, longer pauses still make the voice choppy: if it's weak Wi-Fi, move closer to the router or use a cable. A box that's far away can have gaps too. If Claude or Codex hears its own voice, try headphones.
 

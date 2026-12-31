@@ -2,7 +2,10 @@
 //! setup away. What each does is in `setup` and `open`; here are the arguments and who may.
 
 use super::link::{Link, plain};
-use super::mac::Mac;
+#[cfg(target_os = "macos")]
+use super::mac::Mac as Here;
+#[cfg(not(target_os = "macos"))]
+use super::pulse::Pulse as Here;
 use super::{open, setup};
 use crate::{cli, events, remote, store};
 use std::fs::File;
@@ -15,7 +18,7 @@ use std::time::Duration;
 
 const USAGE: &str = "Usage: taskman voice COMMAND BOX
 
-Experimental: lends a remote box your Mac's microphone and speakers over ssh, for /voice in Claude
+Experimental: lends a remote box your computer's microphone and speakers over ssh, for /voice in Claude
 Code or Codex there. BOX is what you'd type after `ssh`, options included. Turn it on first in
 Settings, General.
 
@@ -73,7 +76,7 @@ fn voice(command: &str, words: &[String]) -> Result<i32, String> {
                 signal_hook::flag::register(signal, asked.clone()).map_err(|e| e.to_string())?;
             }
             let connect = || Link::open("ssh", words, &place.dir);
-            open::open(Mac, connect, &place.dir, OPEN_FOR, &asked)
+            open::open(Here, connect, &place.dir, OPEN_FOR, &asked)
         }
     }
 }
