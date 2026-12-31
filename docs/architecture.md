@@ -152,7 +152,7 @@ One thread draws the screen and feeds every session's terminal; everything slow 
 
 ### Voice on a remote box
 
-`taskman voice`, macOS only, once Settings turns it on (`Config::voice`). Outside `src/voice` there's only that setting, its row in `app/settings.rs` and the command in `main.rs`.
+`taskman voice`, once Settings turns it on (`Config::voice`). Outside `src/voice` there's only that setting, its row in `app/settings.rs` and the command in `main.rs`.
 
 | File | What it holds |
 |---|---|
@@ -167,7 +167,8 @@ One thread draws the screen and feeds every session's terminal; everything slow 
 | `src/voice/ring.rs` | the lock-free queue of samples between a device's callback and the sound thread |
 | `src/voice/device.rs` | what a microphone and speakers are to the server (`Devices`), and one of them as it opens, closes and goes away (`Port`) |
 | `src/voice/mac.rs` | the Mac's default devices, through cpal |
-| `src/voice/tests.rs` | tests: the whole server with made-up devices and a client that speaks the protocol; `by_hand` (ignored) serves the made-up devices to real programs, in a container say |
+| `src/voice/pulse.rs` | the default devices on Linux and WSL, as a client of the PulseAudio, PipeWire or WSL sound server there: where its socket is (`server`), and a connection and a thread for each open device |
+| `src/voice/tests.rs` | tests: the whole server with made-up devices and a client that speaks the protocol; `by_hand_made_up` (ignored) serves the made-up devices to real programs, in a container say, and `by_hand_pulse` those of the sound server there |
 | `src/voice/tests/commands.rs` | tests: setup, open and remove against a stand-in for ssh that runs the box's side here; `open_by_hand` (ignored) opens a real box or a container with made-up devices |
 
 ### Shared

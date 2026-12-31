@@ -1,4 +1,5 @@
-//! The microphone and the speakers, behind a trait: the Mac's (`mac`), and the tests' made-up ones.
+//! The microphone and the speakers, behind a trait: the Mac's (`mac`), those of Linux and WSL
+//! (`pulse`), and the tests' made-up ones.
 //! A device is open only while a stream runs, so the system's microphone mark is lit only then.
 
 use super::ring::{Reader, Writer};
