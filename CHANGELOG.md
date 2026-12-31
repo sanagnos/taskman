@@ -2,6 +2,10 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.75 - 2026-12-31
+
+- **Voice on a remote box (experimental):** `taskman voice` lends a box you reach with ssh your computer's microphone and speakers, for `/voice` in Claude Code and Codex there. It works from a Mac, from Linux and from WSL on Windows; on Linux and WSL it uses the sound server that runs there (PulseAudio, PipeWire or WSL's own). It's off by default: turn it on in Settings, General. While it's open, any program running as you on the box can listen, and so can the box's administrators. See "Voice on a server" in the guide.
+
 ## 0.1.74 - 2026-12-29
 
 - Enter and Esc answer an approval dialog (a new ticket, an agent, a project, a decision) as soon as it's on screen, so several in a row take one press each. They used to wait until you'd pressed no key for 1.5 seconds. An Enter pressed for something else just as a dialog opens, or held down, can now approve it. The Enter that ends a line you're typing still doesn't.
