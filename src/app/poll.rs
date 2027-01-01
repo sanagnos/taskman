@@ -111,8 +111,8 @@ pub struct Status {
     /// How many "Interrupted" lines the screen showed at that key or at Esc, so an old one
     /// doesn't count.
     interrupted_lines: usize,
-    /// When a Codex approval request's hook was read: shown as working until Codex asks the user
-    /// (`hold`).
+    /// When a Codex approval request's hook was read: held until it's answered or the turn ends,
+    /// and the user's while Codex asks them (`hold`).
     review: Option<Instant>,
     /// Whether the session waits on its CLI's question about trusting its folder, which comes
     /// before any hook (`trust`).
@@ -156,6 +156,7 @@ impl Status {
             match prompt_key(cli, key, self.amending) {
                 // Approved or declined; a decline shows as an interrupt (`inferred_state`).
                 PromptKey::Answers => {
+                    self.review = None;
                     self.state = AgentState::Working;
                     self.answered_at = Some(Instant::now());
                     self.esc_at = None;
@@ -241,18 +242,25 @@ impl Status {
         self.review = None;
     }
 
+    /// Whether an approval request is held (`hold`): what it asks stays as its hook said.
+    pub(super) fn held(&self) -> bool {
+        self.review.is_some()
+    }
+
     /// For a held approval request (`hold`) in a working session: whether it's the user's, the
     /// session now waiting on them. `asks` reads whether the CLI asks them (`Cli::asks_approval`);
     /// None for a session with no screen here. `selected` says whether the user is looking at it.
     fn review(&mut self, asks: Option<impl FnOnce() -> bool>, selected: bool) -> bool {
-        if self.state != AgentState::Working {
+        if !matches!(self.state, AgentState::Working | AgentState::Needs) {
             self.review = None;
         }
-        let Some(since) = self.review else { return false };
+        // Once asked, it stays the user's until a key or a hook says otherwise (`hook_reported`).
+        let Some(since) = self.review.filter(|_| self.state == AgentState::Working) else {
+            return false;
+        };
         if !is_the_users(asks.map(|asks| asks()), since.elapsed()) {
             return false;
         }
-        self.review = None;
         self.state = AgentState::Needs;
         self.waiting_since = Some(crate::util::now());
         self.seen &= selected;
@@ -639,14 +647,12 @@ impl App {
                     self.limits.fold(&reading, now);
                 }
             }
-            // Whether Codex asks the user about an approval request, from its screen and title. Read
-            // only while one is held. A session running outside has no screen here.
+            // Whether Codex asks the user about an approval request, from its screen. Read only while
+            // one is held and not asked yet. A session running outside has no screen here.
             let cli = tv.t.cli;
             if tv.status.review.is_some()
                 && tv.status.review(
-                    tv.session
-                        .as_ref()
-                        .map(|s| move || cli.asks_approval(&s.screen_text(), &s.title())),
+                    tv.session.as_ref().map(|s| move || cli.asks_approval(&s.screen_text())),
                     in_view,
                 )
             {
@@ -1173,10 +1179,12 @@ mod tests {
         for selected in [false, true] {
             let mut s = held(9.0);
             assert!(s.review(Some(|| true), selected));
-            assert_eq!((s.state, s.seen, s.review.is_none()), (AgentState::Needs, selected, true));
+            assert_eq!((s.state, s.seen), (AgentState::Needs, selected));
             assert!(s.waiting_since.is_some());
-            // Not watched any more, the screen isn't read.
-            assert!(!s.review(Some(|| unreachable!("no review")), false));
+            // Asked once: it doesn't ring again, and a key that answers it ends it.
+            assert!(!s.review(Some(|| unreachable!("asked")), false));
+            s.key(Cli::Codex, &key(KeyCode::Char('y')), || 0);
+            assert_eq!((s.state, s.held()), (AgentState::Working, false));
         }
         // Stopped meanwhile (the session ended, say): no longer held.
         let mut s = Status { state: AgentState::Exited, ..held(1.5) };

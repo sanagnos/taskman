@@ -318,14 +318,15 @@ impl Cli {
     }
 
     /// Whether the CLI asks the user about an approval request its PermissionRequest hook reported
-    /// (`Status::review`), on its `screen` or in its terminal `title`. Every question Codex can
+    /// (`Status::review`), on its `screen`. Every question Codex can
     /// put to the user after that hook (design.md's "Codex's reviewer deciding an approval" lists
     /// them) is told by:
-    /// - the title, "[ ! ] Action Required" (the mark blinks), unless `tui.terminal_title` leaves
-    ///   its activity out;
     /// - its footer, at the bottom of the screen, where a narrow window wraps it;
     /// - a line saying another of its threads waits, which Codex shows instead of the question.
-    pub fn asks_approval(self, screen: &str, title: &str) -> bool {
+    ///
+    /// Its terminal title doesn't tell: "Action Required" also stands for an optional question,
+    /// which Codex carries on beside.
+    pub fn asks_approval(self, screen: &str) -> bool {
         match self {
             Cli::Claude => false,
             Cli::Codex => {
@@ -339,9 +340,8 @@ impl Cli {
                         || (l.starts_with("Side from ")
                             && (l.contains(" needs approval") || l.contains(" needs input")))
                 };
-                title.contains("] Action Required")
-                    || (footer.contains(" to cancel")
-                        && (footer.contains(" to confirm or ") || footer.contains(" to submit")))
+                (footer.contains(" to cancel")
+                    && (footer.contains(" to confirm or ") || footer.contains(" to submit")))
                     || footer.contains(" to submit answer")
                     || footer.contains(" to submit all")
                     || lines().any(thread_waits)
@@ -959,8 +959,8 @@ mod tests {
 
     #[test]
     fn codex_shows_when_it_asks_for_an_approval() {
-        let codex = |screen: &str| Cli::Codex.asks_approval(screen, "acme");
-        // As Codex 0.180.0 draws each question, without its title.
+        let codex = |screen: &str| Cli::Codex.asks_approval(screen);
+        // As Codex 0.180.0 draws each question.
         for screen in [
             // A command, an edit, network access or input for a running command.
             "  Would you like to run the following command?\n\n  $ cargo test\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n\n\n",
@@ -984,17 +984,14 @@ mod tests {
             "› Ask Codex to do anything\n\n  Side from main thread · main needs input · ⌃/ to switch\n",
         ] {
             assert!(codex(screen), "{screen}");
-            assert!(!Cli::Claude.asks_approval(screen, "[ ! ] Action Required"));
+            assert!(!Cli::Claude.asks_approval(screen));
         }
-        // Its title tells each of them too, where the window is too short for the footer.
-        for title in ["[ ! ] Action Required | acme", "● [ . ] Action Required"] {
-            assert!(Cli::Codex.asks_approval("› 1. Yes, proceed (y)\n", title), "{title}");
-        }
-        // Working, its reviewer deciding, its other lists, and the same words further up.
+        // Working, an optional question, its reviewer deciding, its other lists, and the same words further up.
         for screen in [
             "• Working (3s • esc to interrupt)\n",
             "• Reviewing approval request (4s • esc to interrupt)\n  └ cargo test\n",
             "• Reviewing 2 approval requests (1s • esc to interrupt)\n  • cargo test\n",
+            "  Second\n\n  › 1. Option 1\n\n  enter submit   ⌃] skip   ⇧→ main prompt\n",
             "  Select Model\n  Press enter to confirm or esc to go back\n",
             "✗ Request denied for codex to run cargo test\n",
             "  Side from main thread · ⌃/ to switch · ⌃c to close\n",
