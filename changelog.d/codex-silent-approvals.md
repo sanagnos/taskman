@@ -1,2 +1,0 @@
-- A Codex session no longer says it needs you, with a bell and a notification, for an approval Codex gives by itself without showing it, such as a subagent's. It needs you only once Codex asks you, however late the question comes; an MCP server's tool, a subagent's request and a narrow window are recognised too.
-- A Codex session keeps saying it needs you while Codex's question is open, also when another of its tools or agents finishes something meanwhile.

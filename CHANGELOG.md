@@ -2,6 +2,11 @@
 
 What changed in each release; a release's notes on GitHub are its section here. What's merged but not released yet is in [changelog.d/](changelog.d/), a file for each change, which the release moves in here. Versions follow Cargo's rule for 0.x: the patch number (0.1.1) for anything compatible, fixes and new features alike, and the minor (0.2.0) for breaking changes, such as changed keys, config or saved-state format, or a removed command.
 
+## 0.1.76 - 2027-01-01
+
+- A Codex session no longer says it needs you, with a bell and a notification, for an approval Codex gives by itself without showing it, such as a subagent's. It needs you only once Codex asks you, however late the question comes; an MCP server's tool, a subagent's request and a narrow window are recognised too.
+- A Codex session keeps saying it needs you while Codex's question is open, also when another of its tools or agents finishes something meanwhile.
+
 ## 0.1.75 - 2026-12-31
 
 - **Voice on a remote box (experimental):** `taskman voice` lends a box you reach with ssh your computer's microphone and speakers, for `/voice` in Claude Code and Codex there. It works from a Mac, from Linux and from WSL on Windows; on Linux and WSL it uses the sound server that runs there (PulseAudio, PipeWire or WSL's own). It's off by default: turn it on in Settings, General. While it's open, any program running as you on the box can listen, and so can the box's administrators. See "Voice on a server" in the guide.
