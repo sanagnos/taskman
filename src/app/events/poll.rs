@@ -186,6 +186,50 @@ fn an_approval_codexs_reviewer_decides_neither_rings_nor_notifies() {
 }
 
 #[test]
+fn an_approval_codex_gives_without_a_sign_neither_rings_nor_notifies() {
+    let mut app = acme_app();
+    let shown = notifications(&mut app);
+    app.focused = Some(false);
+    lay_out(&mut app, 160, 40);
+    // Approved at once, or a subagent's: no reviewer's line, and the command runs on.
+    attach(&mut app, "ENG-61", "• Working (5s • esc to interrupt)\n");
+    asks_approval(&mut app, "ENG-61");
+    let i = index(&app, "ENG-61");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    app.poll_status();
+    assert_eq!(app.tickets[i].status.state, AgentState::Working);
+    assert!(!app.bell && shown.lock().unwrap().is_empty() && app.notify_out.is_empty());
+}
+
+#[test]
+fn a_question_codex_asks_late_rings_whatever_came_before_it() {
+    let form = "  Field 1/1\n  Allow this request?\n  › 1. Allow\n\n  enter to submit | esc to\n  cancel\n";
+    let thread = "  ! Approval needed in Robie\n    /subagents to review requests\n\n› Ask\n";
+    let titled = "\x1b]2;[ ! ] Action Required | acme\x07› 1. Yes, proceed (y)\n";
+    for question in [CODEX_PROMPT, form, thread, titled] {
+        let mut app = acme_app();
+        lay_out(&mut app, 160, 40);
+        attach(&mut app, "ENG-61", REVIEWING);
+        asks_approval(&mut app, "ENG-61");
+        // Another tool ends while the request is under review.
+        let working = crate::status_file::HookState::Working;
+        let rec = crate::hook::status_record(working, Some("sid-1"), None, "", 2);
+        let path = store::status_file("/src/acme".as_ref(), "ENG-61");
+        std::fs::write(&path, rec.to_string()).unwrap();
+        let i = index(&app, "ENG-61");
+        app.tickets[i].status.mtime = None;
+        shows(&app, "ENG-61", "• Working (9s • esc to interrupt)\n");
+        app.poll_status();
+        assert_eq!(app.tickets[i].status.state, AgentState::Working);
+        assert!(!app.bell);
+        shows(&app, "ENG-61", question);
+        app.poll_status();
+        assert_eq!(app.tickets[i].status.state, AgentState::Needs, "{question}");
+        assert!(app.bell);
+    }
+}
+
+#[test]
 fn an_approval_codex_asks_you_rings_and_notifies() {
     let mut app = acme_app();
     let shown = notifications(&mut app);
@@ -220,7 +264,7 @@ fn an_approval_codex_asks_you_rings_and_notifies() {
 }
 
 #[test]
-fn an_outside_codex_approval_needs_you_once_no_reviewer_shows() {
+fn an_outside_codex_approval_needs_you_after_a_moment() {
     let mut app = acme_app();
     lay_out(&mut app, 80, 24);
     let i = index(&app, "ENG-61");

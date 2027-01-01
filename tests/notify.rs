@@ -96,7 +96,8 @@ fn without_a_desktop_command_the_terminal_shows_it() {
 }
 
 /// A Codex whose approvals are typed: `review N` fires the PermissionRequest hook and draws
-/// Codex's reviewer's status line for 3 s, as its reviewer deciding does; `ran N` fires
+/// Codex's reviewer's status line for 3 s, as its reviewer deciding does; `quiet N` fires it and
+/// works on for 3 s, as an approval that shows nothing does; `ran N` fires
 /// PostToolUse, as the approved command ending does; `ask N` fires the hook and draws Codex's
 /// prompt. Each then prints `done: <line>`.
 fn reviewing_codex(dir: &Path) -> PathBuf {
@@ -112,6 +113,12 @@ while IFS= read -r line; do
         sleep 0.2; printf '\r• Reviewing approval request (%ds • esc to interrupt)' $((i / 5)); i=$((i + 1))
       done
       printf '\r\033[K• Working (3s • esc to interrupt)\n';;
+    quiet*)
+      hook PermissionRequest needs
+      i=1; while [ $i -le 15 ]; do
+        sleep 0.2; printf '\r• Working (%ds • esc to interrupt)' $((i / 5)); i=$((i + 1))
+      done
+      printf '\n';;
     ran*) hook PostToolUse working;;
     ask*) hook PermissionRequest needs; printf '  Press enter to confirm or esc to cancel\n';;
   esac
@@ -152,6 +159,16 @@ fn an_approval_codexs_reviewer_decides_never_notifies() {
     });
     assert!(tui.text().contains("working"), "{}", tui.text());
     type_line(&mut tui, "ran 1");
+    assert_eq!(notified(&dir), "");
+
+    // Nor for one approved without the reviewer's line, while its command runs.
+    tui.send(b"quiet 1\r");
+    tui.wait_until("the quiet approval's end", || {
+        let screen = tui.text();
+        assert!(!screen.contains("needs you"), "{screen}");
+        screen.contains("done: quiet 1")
+    });
+    type_line(&mut tui, "ran 2");
     assert_eq!(notified(&dir), "");
 
     // Codex's prompt for the user: needs you, and the notification.

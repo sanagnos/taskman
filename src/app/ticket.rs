@@ -351,8 +351,8 @@ impl TicketView {
     }
 
     /// Notes what it shows for `taskman status` (`status_file::shown`) while its hooks' record at
-    /// `path` still says it waits on a permission prompt: a key answered it, or Codex's reviewer
-    /// has it. Removed once the two agree, and written again for each record, as one older than
+    /// `path` still says it waits on a permission prompt: a key answered it, or Codex hasn't
+    /// asked the user. Removed once the two agree, and written again for each record, as one older than
     /// the record says nothing of it.
     pub(super) fn note_shown(&mut self, path: &std::path::Path) {
         let shown = match self.status.state {
@@ -552,8 +552,13 @@ impl TicketView {
         {
             state = beside.into();
         }
+        // A held approval request outlasts a hook that says working: another tool's or a subagent's
+        // can come before Codex asks the user. With no screen here only time tells, so it doesn't.
+        if state != AgentState::Working || self.session.is_none() {
+            self.status.drop_review();
+        }
         // Codex runs the hook before its reviewer, which may answer the request instead of the
-        // user: working until the screen shows whose it is (`Status::review`).
+        // user: working until Codex asks the user (`Status::review`).
         if state == AgentState::Needs && rec.permission() && self.t.cli.reviews_approvals() {
             state = AgentState::Working;
             self.status.hold();
