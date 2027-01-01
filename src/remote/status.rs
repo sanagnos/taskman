@@ -327,7 +327,7 @@ pub fn report(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
     }
     if let Terms::Plan { included, left } = terms {
         line("Plan", hours(included, left));
-    } else {
+    } else if terms != Terms::PlanNeeded {
         line("This month", s.usage.as_ref().map_or(UNREAD.into(), month));
     }
     if terms == Terms::PlanNeeded {
@@ -345,8 +345,8 @@ pub fn report(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
 /// The warning for what limits the month's use: a plan's hours, or the cap.
 fn limit_warning(s: &Standing, terms: &Terms) -> Option<String> {
     match terms {
-        Terms::Plan { .. } => terms.warning(),
-        _ => s.usage.as_ref().ok().and_then(cap_warning),
+        Terms::Plan { .. } | Terms::PlanNeeded => terms.warning(),
+        Terms::Hourly | Terms::Unread => s.usage.as_ref().ok().and_then(cap_warning),
     }
 }
 
@@ -360,6 +360,7 @@ enum Step {
 pub fn next(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
     let terms = s.account.as_ref().map_or(Terms::Unread, Terms::of);
     let on_plan = matches!(terms, Terms::Plan { .. });
+    let by_plan = on_plan || terms == Terms::PlanNeeded;
     let pay = s.account.as_ref().is_ok_and(|a| a.payment_needed);
     // What `up` says to do, for a start that's refused until it's done.
     let what_to_do = if terms == Terms::PlanNeeded {
@@ -438,7 +439,7 @@ pub fn next(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
         Step::Up(_) if terms.used_up() && !pay => "wait for your plan's hours to renew",
         // At the cap, `up` would be refused: what helps is the cap. It's raised on the
         // service, as no command here does it.
-        Step::Up(_) if !on_plan && usage.is_some_and(cap_reached) => {
+        Step::Up(_) if !by_plan && usage.is_some_and(cap_reached) => {
             if usage.is_some_and(|u| u.cap_cents == 0) {
                 "raise this month's cap on the service"
             } else {
@@ -475,7 +476,7 @@ fn how_far(op: &Operation) -> String {
 }
 
 /// A parked box's copy: when it was made, its size and its price, each said to be unknown when the
-/// service didn't say; a price left out on a plan is part of the plan's.
+/// service didn't say; on a plan, or with one needed, nothing is said of a price it doesn't give.
 fn copied(c: &ParkedCopy, terms: &Terms, now: i64, clock: Clock) -> String {
     let made = c.created_at.as_deref().and_then(util::parse_ts).map(|t| at(t, now, clock));
     let made = made.filter(|t| !t.is_empty()).map(|t| format!("made {t}"));
@@ -609,8 +610,10 @@ pub(super) fn state_word(state: &str) -> String {
 fn reason(reason: &str, terms: &Terms) -> String {
     match reason {
         "cap" if matches!(terms, Terms::Plan { .. }) => "your plan's hours were used".into(),
-        // The account wasn't read, so which of the two isn't known.
-        "cap" if *terms == Terms::Unread => "this month's limit was reached".into(),
+        // Which of the two it was isn't known.
+        "cap" if matches!(terms, Terms::PlanNeeded | Terms::Unread) => {
+            "this month's limit was reached".into()
+        }
         "requested" => "stopped on request".into(),
         "deadline" => "its deadline came".into(),
         "cap" => "this month's cap was reached".into(),
@@ -1055,7 +1058,7 @@ Logins      1 new in the last 7 days: desk pc from Place A, 2 Dec 09:30"
             "box_types": [free()]})
     }
 
-    /// A type as a service with plans sends it.
+    /// A type with a rate of 0.
     fn free() -> Value {
         serde_json::json!({"id": "type_a", "vcpus": 2, "memory_gib": 4,
             "rate": {"per_hour": "0", "currency": "XXX"}})
@@ -1093,7 +1096,7 @@ Logins      none new in the last 7 days"
         let none = "Box         none yet; `taskman remote up` creates it: type_a (2 vCPU, 4 GiB)\n";
         assert!(lines.contains(none), "{lines}");
         assert_eq!(next[1], "Next: `taskman remote up` asks, then creates it and attaches.");
-        // Its copy's price is the plan's too.
+        // Nothing is said of a price the service doesn't give for its copy.
         let mut b = stopped();
         b["state"] = "parked".into();
         b["parked_copy"] = serde_json::json!({"size_bytes": 1_073_741_824});
@@ -1150,8 +1153,15 @@ Logins      none new in the last 7 days"
             "box_types": [free()]});
         let mut old = stopped();
         old["type"] = free();
-        for b in [Value::Null, old] {
-            let (lines, next) = shown(b, usage(0, 2000), account.clone());
+        old["last_stop"]["reason"] = "cap".into();
+        // At the cap too, what's needed is the plan.
+        for (b, charge) in [(Value::Null, 0), (old.clone(), 0), (Value::Null, 2000), (old, 2000)] {
+            let stopped = !b.is_null();
+            let (lines, next) = shown(b, usage(charge, 2000), account.clone());
+            assert!(!lines.contains("This month") && !lines.contains("cap"), "{lines}");
+            let limit = "yesterday 14:20: this month's limit was reached\n";
+            assert_eq!(lines.contains(limit), stopped, "{lines}");
+            assert_eq!(next.len(), 2, "{next:?}");
             assert!(lines.contains("type_a (2 vCPU, 4 GiB)\n"), "{lines}");
             let plan =
                 "Plan        needed before the next start: `taskman remote up` says what to do";

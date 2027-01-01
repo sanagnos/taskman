@@ -306,8 +306,8 @@ fn known(session: &Session, terms: &mut Option<Terms>, by: Instant) -> Terms {
 }
 
 /// What `up` says before it brings back the parked box `b`: that its drives cost again, and how
-/// much by the `account`'s types, as a parked box's own type leaves that out. Where a plan pays, a
-/// price the service leaves out is part of the plan's.
+/// much by the `account`'s types, as a parked box's own type leaves that out. On a
+/// plan, or with one needed, nothing is said of a price the service doesn't give.
 fn brings_back(b: &RemoteBox, account: Result<&Account, &Failure>) -> String {
     let terms = account.map_or(Terms::Unread, Terms::of);
     let own = b.box_type.as_ref().and_then(|own| {
@@ -485,13 +485,6 @@ fn start(session: &Session, b: &RemoteBox, s: &mut Start) -> Result<Round, Failu
             if creating { "being created" } else { "starting" }
         );
     }
-    let the_type = b.box_type.as_ref().filter(|t| type_id.is_none_or(|id| id == t.id));
-    if let Some(rate) = the_type.and_then(status::rate) {
-        match known(session, s.terms, s.by) {
-            Terms::Hourly => eprintln!("Your box runs at {rate}."),
-            terms => terms.said().iter().for_each(|said| eprintln!("{said}")),
-        }
-    }
     let line = match (creating, joined) {
         (true, _) => "Your box is being created, which can take a few minutes",
         (false, true) if restoring => {
@@ -503,14 +496,27 @@ fn start(session: &Session, b: &RemoteBox, s: &mut Start) -> Result<Round, Failu
         (false, true) => "Your box is starting",
         (false, false) => "Starting your box",
     };
+    eprintln!("{}:", operation::waiting(line, what(&op)));
+    let own = b.box_type.as_ref().filter(|t| type_id.is_none_or(|id| id == t.id));
+    if let Some(said) = runs_on(own, &known(session, s.terms, s.by)) {
+        eprintln!("{said}");
+    }
     // A stop asked for since the box was read stays queued behind the start this one joined.
     let by = s.by.min(Instant::now() + client::BRIEF);
     let now = the_box(session, Some(by)).ok().flatten();
     if now.is_some_and(|now| now.id == b.id && now.queued_operation_id.is_some()) {
         eprintln!("Your box was asked to stop meanwhile, so it stops again once it's up.");
     }
-    eprintln!("{}:", operation::waiting(line, what(&op)));
     wait(session, op, s)
+}
+
+/// What a box that starts runs on: the plan, whatever its type, or else the rate of `own`, its own
+/// type, none when it starts on another.
+fn runs_on(own: Option<&BoxType>, terms: &Terms) -> Option<String> {
+    terms.said().or_else(|| {
+        let rate = terms.at_rate(own?);
+        rate.strip_prefix(", ").map(|rate| format!("Your box runs {rate}."))
+    })
 }
 
 /// Waits on the create or start `op`: the box runs once it's done. How long goes by the
@@ -865,10 +871,10 @@ mod tests {
             vec![
                 boxes("stopped"),
                 op(202, "start", "running", &none),
+                hourly(),
                 under_way(),
                 no_room(&type_b()),
                 boxes("stopped"),
-                hourly(),
             ],
             vec![
                 since("parked", 1),
@@ -1200,6 +1206,7 @@ mod tests {
             let answers = vec![
                 boxes(state),
                 op(202, kind, "running", &json!(null)),
+                hourly(),
                 under_way(),
                 op(200, kind, "done", &json!(null)),
             ];
@@ -1321,6 +1328,7 @@ mod tests {
             op(200, "stop", "done", &json!(null)),
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            hourly(),
             under_way(),
             op(200, "start", "done", &json!(null)),
         ];
@@ -1379,6 +1387,7 @@ mod tests {
             let answers = vec![
                 boxes("stopped"),
                 op(202, "start", "running", &json!(null)),
+                hourly(),
                 under_way(),
                 no_room(&offered),
             ];
@@ -1395,6 +1404,7 @@ mod tests {
         let answers = vec![
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            hourly(),
             under_way(),
             no_room(&odd),
         ];
@@ -1417,8 +1427,8 @@ mod tests {
                 boxes("stopped"),
             ]);
         }
-        // How the account pays, read for the first question only.
-        answers.insert(5, hourly());
+        // How the account pays, read at the first start only.
+        answers.insert(2, hourly());
         // The last is no question, so the box isn't read for one.
         answers.pop();
         let ran = run(answers, &dir, only_start(None), operation::LIMIT, true);
@@ -1470,6 +1480,7 @@ mod tests {
             op(200, "stop", "done", &json!(null)),
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            hourly(),
             under_way(),
             op(200, "start", "done", &json!(null)),
         ];
@@ -1596,9 +1607,9 @@ mod tests {
         let server = replay::serve_answers(vec![
             boxes("creating"),
             op(202, "create", "running", &json!(null)),
+            hourly(),
             under_way(),
             op(200, "create", "failed", &full),
-            hourly(),
         ]);
         let client = Client::without_waits(&server.url);
         let offer = &mut |_: &BoxType, _: &str| panic!("asked");
@@ -1614,6 +1625,28 @@ mod tests {
             e.message
         );
         assert_eq!(server.requests().len(), 5);
+    }
+
+    #[test]
+    fn says_what_a_box_that_starts_runs_on() {
+        let t: BoxType = serde_json::from_value(type_b()).unwrap();
+        let mut unrated = t.clone();
+        unrated.rate = None;
+        let plan = Terms::Plan { included: Seconds::Of(360_000), left: Seconds::Of(316_800) };
+        let hours = "Your plan: 100 hours a month, 88 left.";
+        let first = "You need a plan first: without one, the service refuses, and says what to do.";
+        let unread = "Your box runs at a price taskman couldn't read.";
+        for (terms, rated, other) in [
+            (Terms::Hourly, "Your box runs at 2 XXX an hour.", None),
+            (Terms::Unread, unread, None),
+            (plan, hours, Some(hours)),
+            (Terms::PlanNeeded, first, Some(first)),
+        ] {
+            assert_eq!(runs_on(Some(&t), &terms).as_deref(), Some(rated));
+            // With no rate, and on a type other than its own.
+            assert_eq!(runs_on(Some(&unrated), &terms).as_deref(), other);
+            assert_eq!(runs_on(None, &terms).as_deref(), other);
+        }
     }
 
     #[test]
@@ -1682,6 +1715,7 @@ mod tests {
         let answers = vec![
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            hourly(),
             under_way(),
             op(200, "start", "failed", &error),
         ];
@@ -1696,6 +1730,7 @@ mod tests {
         let answers = vec![
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            hourly(),
             under_way(),
             Answer::new(replay::HANG, ""),
         ];
@@ -1713,7 +1748,7 @@ mod tests {
         let slow = || create(200, "done").after(Duration::from_secs(4));
         for (answers, calls) in [
             (vec![no_box(), account(&json!([type_a()])), create(202, "running"), slow()], 4),
-            (vec![boxes("creating"), create(202, "running"), under_way(), slow()], 4),
+            (vec![boxes("creating"), create(202, "running"), hourly(), under_way(), slow()], 5),
         ] {
             let ran = run(answers, &dir, only_start(None), Duration::from_secs(3), false);
             assert_eq!(ran.result.unwrap(), 0);
@@ -1724,6 +1759,7 @@ mod tests {
         let answers = vec![
             boxes("creating"),
             create(202, "running"),
+            hourly(),
             under_way(),
             cancelled,
             boxes("stopped"),
@@ -1769,6 +1805,7 @@ mod tests {
         let server = replay::serve_answers(vec![
             boxes("creating"),
             running,
+            hourly(),
             under_way(),
             Answer::new(replay::HANG, ""),
         ]);
@@ -1786,6 +1823,7 @@ mod tests {
         let answers = vec![
             boxes("creating"),
             Answer::new(202, failing.to_string()),
+            hourly(),
             under_way(),
             Answer::new(replay::HANG, ""),
         ];
