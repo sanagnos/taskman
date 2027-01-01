@@ -523,6 +523,9 @@ fn session_state_in(dir: &Path, t: &Ticket, saved: &Saved) -> Option<SessionStat
             Some(HookState::Ended)
         } else if s.record.state == HookState::Needs && s.record.permission() {
             status_file::shown_instead(&path)
+        } else if s.record.state == HookState::Working {
+            // Another tool's hook, while a question of the CLI's is still open.
+            status_file::shown_instead(&path).filter(|state| *state == HookState::Needs)
         } else {
             None
         };
@@ -2299,6 +2302,12 @@ mod tests {
         assert_eq!(says(&record).0, "needs you");
         record.state = HookState::Done;
         assert_eq!(says(&record).0, "your turn");
+        // A hook that says working, while the sidebar says a question is still open.
+        record.state = HookState::Working;
+        status_file::write(&file, &record).unwrap();
+        std::fs::write(status_file::shown(&file), "needs").unwrap();
+        let v = session_json(session_state_in(&dir, t, &s).as_ref());
+        assert_eq!(v["state"], "needs you");
     }
 
     /// A session put to sleep says so, whatever the stopped CLI's last hook wrote, and its name is

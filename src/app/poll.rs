@@ -6,7 +6,6 @@ use super::sessions::HAND_OFF_WAIT;
 use super::sync::Msg;
 use super::{App, Away, Blocked};
 use crate::background;
-use crate::coding_cli::Approver;
 use crate::events_log;
 use crate::limits;
 use crate::session::Session;
@@ -32,9 +31,8 @@ const ESC_WINDOW: Duration = Duration::from_secs(5);
 /// so after a key that interrupts or answers a prompt, this much quiet means it isn't working.
 const QUIET_AFTER_KEY: Duration = Duration::from_secs(2);
 
-/// How long a Codex approval request is held from "needs you" for its reviewer's status line to
-/// show, and how long after that line goes the screen is still watched for Codex's prompt (see
-/// "Inferred states" in docs/design.md).
+/// How long a Codex approval request is held from "needs you" in a session running outside, whose
+/// screen can't say whether Codex asks the user (see "Inferred states" in docs/design.md).
 const REVIEW_WAIT: Duration = Duration::from_secs(1);
 
 /// What a session waiting on its CLI's folder-trust question (`Status::trust`) says it needs.
@@ -113,20 +111,12 @@ pub struct Status {
     /// How many "Interrupted" lines the screen showed at that key or at Esc, so an old one
     /// doesn't count.
     interrupted_lines: usize,
-    /// A Codex approval request its hook reported, shown as working until the screen says
-    /// whether its reviewer or the user answers it (`hold`).
-    review: Option<Review>,
+    /// When a Codex approval request's hook was read: held until it's answered or the turn ends,
+    /// and the user's while Codex asks them (`hold`).
+    review: Option<Instant>,
     /// Whether the session waits on its CLI's question about trusting its folder, which comes
     /// before any hook (`trust`).
     trusting: bool,
-}
-
-#[derive(Debug)]
-struct Review {
-    /// When the hook was read, then when the reviewer's status line last showed.
-    since: Instant,
-    /// Whether the reviewer's status line has shown.
-    by_reviewer: bool,
 }
 
 impl Status {
@@ -166,6 +156,7 @@ impl Status {
             match prompt_key(cli, key, self.amending) {
                 // Approved or declined; a decline shows as an interrupt (`inferred_state`).
                 PromptKey::Answers => {
+                    self.review = None;
                     self.state = AgentState::Working;
                     self.answered_at = Some(Instant::now());
                     self.esc_at = None;
@@ -229,13 +220,13 @@ impl Status {
         self.may_be_stopped() || self.answered_at.is_some()
     }
 
-    /// A hook wrote the status file: whatever a key or the screen suggested is settled by it.
+    /// A hook wrote the status file: whatever a key or the screen suggested is settled by it. A
+    /// held approval request isn't by every hook (`drop_review`).
     fn hook_fired(&mut self) {
         self.last_event = Some(Instant::now());
         self.esc_at = None;
         self.answered_at = None;
         self.amending = false;
-        self.review = None;
         self.trusting = false;
     }
 
@@ -243,35 +234,37 @@ impl Status {
     /// session stays working, with no bell or notification, until `review` finds it's the
     /// user's.
     pub(super) fn hold(&mut self) {
-        self.review = Some(Review { since: Instant::now(), by_reviewer: false });
+        self.review = Some(Instant::now());
     }
 
-    /// For a held approval request (`hold`) in a working session: who the screen shows answering
-    /// it, read by `approver`, applied. Returns whether it's the user's, the session now waiting
-    /// on them; `selected` says whether the user is looking at it.
-    fn review(&mut self, approver: impl FnOnce() -> Option<Approver>, selected: bool) -> bool {
-        if self.state != AgentState::Working {
+    /// No approval request is held any more: the turn ended, say.
+    pub(super) fn drop_review(&mut self) {
+        self.review = None;
+    }
+
+    /// Whether an approval request is held (`hold`): what it asks stays as its hook said.
+    pub(super) fn held(&self) -> bool {
+        self.review.is_some()
+    }
+
+    /// For a held approval request (`hold`) in a working session: whether it's the user's, the
+    /// session now waiting on them. `asks` reads whether the CLI asks them (`Cli::asks_approval`);
+    /// None for a session with no screen here. `selected` says whether the user is looking at it.
+    fn review(&mut self, asks: Option<impl FnOnce() -> bool>, selected: bool) -> bool {
+        if !matches!(self.state, AgentState::Working | AgentState::Needs) {
             self.review = None;
         }
-        let Some(r) = self.review.as_mut() else { return false };
-        match review_step(r.by_reviewer, r.since.elapsed(), approver()) {
-            Step::Hold => false,
-            Step::Reviewer => {
-                (r.since, r.by_reviewer) = (Instant::now(), true);
-                false
-            }
-            Step::Decided => {
-                self.review = None;
-                false
-            }
-            Step::User => {
-                self.review = None;
-                self.state = AgentState::Needs;
-                self.waiting_since = Some(crate::util::now());
-                self.seen &= selected;
-                true
-            }
+        // Once asked, it stays the user's until a key or a hook says otherwise (`hook_reported`).
+        let Some(since) = self.review.filter(|_| self.state == AgentState::Working) else {
+            return false;
+        };
+        if !is_the_users(asks.map(|asks| asks()), since.elapsed()) {
+            return false;
         }
+        self.state = AgentState::Needs;
+        self.waiting_since = Some(crate::util::now());
+        self.seen &= selected;
+        true
     }
 
     /// For a session no hook has reported since it started: whether its CLI asks to trust the
@@ -324,30 +317,11 @@ impl Status {
     }
 }
 
-/// Where a held approval request stands (`Status::review`).
-#[derive(Debug, PartialEq)]
-enum Step {
-    /// Too soon to tell.
-    Hold,
-    /// The reviewer's status line shows: working.
-    Reviewer,
-    /// The reviewer's line went without Codex's prompt showing: the reviewer approved it, and
-    /// the command runs, or declined it, and Codex goes on. Working, and no longer watched.
-    Decided,
-    /// Codex's prompt shows, or no reviewer took the request: it needs the user.
-    User,
-}
-
-/// The step for a held approval request whose reviewer's line has shown or not (`by_reviewer`),
-/// `since` the hook was read or that line last showed, given who the screen shows answering it.
-fn review_step(by_reviewer: bool, since: Duration, approver: Option<Approver>) -> Step {
-    match approver {
-        Some(Approver::User) => Step::User,
-        Some(Approver::Reviewer) => Step::Reviewer,
-        None if since < REVIEW_WAIT => Step::Hold,
-        None if by_reviewer => Step::Decided,
-        None => Step::User,
-    }
+/// Whether an approval request whose hook was read `since` ago is the user's: once the CLI `asks`
+/// them, however late, and never before, as its reviewer can approve without showing anything. With
+/// no screen to tell (None), once `REVIEW_WAIT` is up.
+fn is_the_users(asks: Option<bool>, since: Duration) -> bool {
+    asks.unwrap_or(since >= REVIEW_WAIT)
 }
 
 /// What a key does to a permission prompt the session waits on (see "Inferred states" in
@@ -673,13 +647,12 @@ impl App {
                     self.limits.fold(&reading, now);
                 }
             }
-            // Whether Codex's reviewer or the user answers an approval request, from the screen.
-            // Read only while one is held. A session running outside has no screen here, so no
-            // reviewer shows: the request is the user's once `REVIEW_WAIT` is up.
+            // Whether Codex asks the user about an approval request, from its screen. Read only while
+            // one is held and not asked yet. A session running outside has no screen here.
             let cli = tv.t.cli;
             if tv.status.review.is_some()
                 && tv.status.review(
-                    || tv.session.as_ref().and_then(|s| cli.approver(&s.screen_text())),
+                    tv.session.as_ref().map(|s| move || cli.asks_approval(&s.screen_text())),
                     in_view,
                 )
             {
@@ -1179,70 +1152,43 @@ mod tests {
     }
 
     #[test]
-    fn an_approval_needs_you_only_once_it_is_the_users() {
-        let (user, reviewer) = (Some(Approver::User), Some(Approver::Reviewer));
-        for by_reviewer in [false, true] {
-            // Codex's prompt is the user's at once, and the reviewer's line keeps it working.
-            for since in [0.1, 5.0] {
-                assert_eq!(review_step(by_reviewer, secs(since).unwrap(), user), Step::User);
-                assert_eq!(
-                    review_step(by_reviewer, secs(since).unwrap(), reviewer),
-                    Step::Reviewer
-                );
-            }
-            // Neither shows yet: Codex draws the reviewer's line once the hook has run.
-            assert_eq!(review_step(by_reviewer, secs(0.3).unwrap(), None), Step::Hold);
+    fn an_approval_is_the_users_only_once_it_is_asked() {
+        // However late it's asked, and never for a request its reviewer approves without a sign.
+        for since in [0.1, 5.0, 90.0] {
+            assert!(is_the_users(Some(true), secs(since).unwrap()));
+            assert!(!is_the_users(Some(false), secs(since).unwrap()));
         }
-        // No reviewer took it: the prompt is the user's, though not read off the screen.
-        assert_eq!(review_step(false, REVIEW_WAIT, None), Step::User);
-        // The reviewer's line went with no prompt after it: approved or declined, working.
-        assert_eq!(review_step(true, REVIEW_WAIT, None), Step::Decided);
+        // No screen to tell.
+        assert!(!is_the_users(None, secs(0.3).unwrap()));
+        assert!(is_the_users(None, REVIEW_WAIT));
     }
 
     #[test]
     fn a_held_approval_rings_only_when_it_needs_you() {
-        let held = |since: f32, by_reviewer: bool| Status {
+        let held = |since: f32| Status {
             state: AgentState::Working,
             permission: true,
-            review: Some(Review { since: ago(since).unwrap(), by_reviewer }),
+            review: ago(since),
             ..Status::new()
         };
-        // Under review: working, watched until the reviewer's line goes.
-        let mut s = held(0.2, false);
-        assert!(!s.review(|| Some(Approver::Reviewer), false));
-        assert_eq!(s.state, AgentState::Working);
-        assert!(
-            s.review.as_ref().is_some_and(|r| r.by_reviewer && r.since.elapsed() < REVIEW_WAIT)
-        );
-        assert!(!s.review(|| None, false));
-        let mut s = held(1.5, true);
-        assert!(!s.review(|| None, false));
-        assert_eq!((s.state, s.review.is_none()), (AgentState::Working, true));
-        // Not watched any more, the screen isn't read.
-        assert!(!s.review(|| unreachable!("no review"), false));
+        // Nothing asked: working, and still watched, however long it has been.
+        let mut s = held(9.0);
+        assert!(!s.review(Some(|| false), false));
+        assert_eq!((s.state, s.review.is_some()), (AgentState::Working, true));
         // The user's: needs you, unseen while out of sight.
-        for (since, by_reviewer, approver) in [
-            (1.5, false, None),
-            (0.2, false, Some(Approver::User)),
-            (0.2, true, Some(Approver::User)),
-        ] {
-            for selected in [false, true] {
-                let mut s = held(since, by_reviewer);
-                assert!(s.review(|| approver, selected));
-                assert_eq!(
-                    (s.state, s.seen, s.review.is_none()),
-                    (AgentState::Needs, selected, true)
-                );
-                assert!(s.waiting_since.is_some());
-            }
+        for selected in [false, true] {
+            let mut s = held(9.0);
+            assert!(s.review(Some(|| true), selected));
+            assert_eq!((s.state, s.seen), (AgentState::Needs, selected));
+            assert!(s.waiting_since.is_some());
+            // Asked once: it doesn't ring again, and a key that answers it ends it.
+            assert!(!s.review(Some(|| unreachable!("asked")), false));
+            s.key(Cli::Codex, &key(KeyCode::Char('y')), || 0);
+            assert_eq!((s.state, s.held()), (AgentState::Working, false));
         }
         // Stopped meanwhile (the session ended, say): no longer held.
-        let mut s = Status { state: AgentState::Exited, ..held(1.5, false) };
-        assert!(!s.review(|| unreachable!("not working"), false));
-        assert!(s.review.is_none());
-        // A hook settles it, whatever it says.
-        let mut s = held(0.2, false);
-        s.hook_fired();
+        let mut s = Status { state: AgentState::Exited, ..held(1.5) };
+        assert!(!s.review(Some(|| unreachable!("not working")), false));
         assert!(s.review.is_none());
     }
 }

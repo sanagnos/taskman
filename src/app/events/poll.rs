@@ -186,6 +186,104 @@ fn an_approval_codexs_reviewer_decides_neither_rings_nor_notifies() {
 }
 
 #[test]
+fn an_approval_codex_gives_without_a_sign_neither_rings_nor_notifies() {
+    let mut app = acme_app();
+    let shown = notifications(&mut app);
+    app.focused = Some(false);
+    lay_out(&mut app, 160, 40);
+    // Approved at once, or a subagent's: no reviewer's line, and the command runs on.
+    attach(&mut app, "ENG-61", "• Working (5s • esc to interrupt)\n");
+    asks_approval(&mut app, "ENG-61");
+    let i = index(&app, "ENG-61");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    app.poll_status();
+    assert_eq!(app.tickets[i].status.state, AgentState::Working);
+    assert!(!app.bell && shown.lock().unwrap().is_empty() && app.notify_out.is_empty());
+}
+
+/// Writes the record another tool's hook writes as it ends, and polls it.
+fn another_tool_ends(app: &mut App, key: &str) {
+    let working = crate::status_file::HookState::Working;
+    let rec = crate::hook::status_record(working, Some("sid-1"), None, "", 2);
+    std::fs::write(store::status_file("/src/acme".as_ref(), key), rec.to_string()).unwrap();
+    let i = index(app, key);
+    app.tickets[i].status.mtime = None;
+    app.poll_status();
+}
+
+const CODEX_WORKING: &str = "• Working (9s • esc to interrupt)\n";
+
+#[test]
+fn a_question_codex_asks_late_is_a_permission_prompt_whatever_came_before_it() {
+    let form = "  Field 1/1\n  Allow this request?\n  › 1. Allow\n\n  enter to submit | esc to\n  cancel\n";
+    let thread = "  ! Approval needed in Robie\n    /subagents to review requests\n\n› Ask\n";
+    let path = store::status_file("/src/acme".as_ref(), "ENG-61");
+    for question in [CODEX_PROMPT, form, thread] {
+        let mut app = acme_app();
+        let shown = notifications(&mut app);
+        app.focused = Some(false);
+        lay_out(&mut app, 160, 40);
+        attach(&mut app, "ENG-61", REVIEWING);
+        asks_approval(&mut app, "ENG-61");
+        let i = index(&app, "ENG-61");
+        // Another tool ends while the request is under review.
+        shows(&app, "ENG-61", CODEX_WORKING);
+        another_tool_ends(&mut app, "ENG-61");
+        assert_eq!((app.tickets[i].status.state, app.bell), (AgentState::Working, false));
+        shows(&app, "ENG-61", question);
+        app.poll_status();
+        assert_eq!(app.tickets[i].status.state, AgentState::Needs, "{question}");
+        assert_eq!(app.tickets[i].status.message, "Run the tests");
+        settle(&mut app);
+        assert_eq!(*shown.lock().unwrap(), ["ENG-61 needs you: a permission prompt"]);
+        let says = || crate::status_file::shown_instead(&path);
+        assert_eq!(says(), Some(crate::status_file::HookState::Needs));
+        // The key that answers it does, though the last hook said working.
+        app.tickets[i].status.key(Cli::Codex, &key(KeyCode::Char('y')), || 0);
+        shows(&app, "ENG-61", CODEX_WORKING);
+        app.poll_status();
+        assert_eq!(app.tickets[i].status.state, AgentState::Working);
+        assert_eq!(says(), Some(crate::status_file::HookState::Working));
+    }
+}
+
+#[test]
+fn another_tools_hook_leaves_codexs_open_question_open() {
+    let mut app = acme_app();
+    let shown = notifications(&mut app);
+    app.focused = Some(false);
+    lay_out(&mut app, 160, 40);
+    attach(&mut app, "ENG-61", CODEX_PROMPT);
+    asks_approval(&mut app, "ENG-61");
+    settle(&mut app);
+    let i = index(&app, "ENG-61");
+    let since = app.tickets[i].status.waiting_since;
+    app.bell = false;
+    // Another tool ends, and another request comes, while the question waits: no news.
+    let path = store::status_file("/src/acme".as_ref(), "ENG-61");
+    for _ in 0..2 {
+        another_tool_ends(&mut app, "ENG-61");
+        let s = &app.tickets[i].status;
+        assert_eq!((s.state, s.permission, s.waiting_since), (AgentState::Needs, true, since));
+        let says = crate::status_file::shown_instead(&path);
+        assert_eq!(says, Some(crate::status_file::HookState::Needs));
+        asks_approval_at(&mut app, "ENG-61", 3, false);
+        assert_eq!(app.tickets[i].status.state, AgentState::Needs);
+    }
+    assert!(!app.bell);
+    assert_eq!(shown.lock().unwrap().len(), 1);
+    // Answered with a key taskman doesn't know: the question is gone, so the hook is believed.
+    shows(&app, "ENG-61", CODEX_WORKING);
+    another_tool_ends(&mut app, "ENG-61");
+    assert_eq!(app.tickets[i].status.state, AgentState::Working);
+    // The next question rings again.
+    asks_approval_at(&mut app, "ENG-61", 4, false);
+    shows(&app, "ENG-61", CODEX_PROMPT);
+    app.poll_status();
+    assert!(app.bell && app.tickets[i].status.state == AgentState::Needs);
+}
+
+#[test]
 fn an_approval_codex_asks_you_rings_and_notifies() {
     let mut app = acme_app();
     let shown = notifications(&mut app);
@@ -220,7 +318,7 @@ fn an_approval_codex_asks_you_rings_and_notifies() {
 }
 
 #[test]
-fn an_outside_codex_approval_needs_you_once_no_reviewer_shows() {
+fn an_outside_codex_approval_needs_you_after_a_moment() {
     let mut app = acme_app();
     lay_out(&mut app, 80, 24);
     let i = index(&app, "ENG-61");

@@ -351,13 +351,14 @@ impl TicketView {
     }
 
     /// Notes what it shows for `taskman status` (`status_file::shown`) while its hooks' record at
-    /// `path` still says it waits on a permission prompt: a key answered it, or Codex's reviewer
-    /// has it. Removed once the two agree, and written again for each record, as one older than
-    /// the record says nothing of it.
+    /// `path` can say otherwise: it waits on a permission prompt that a key answered or that Codex
+    /// hasn't asked the user, or it works, with Codex's question still open. Removed once the two
+    /// agree, and written again for each record, as one older than the record says nothing of it.
     pub(super) fn note_shown(&mut self, path: &std::path::Path) {
         let shown = match self.status.state {
             AgentState::Working if self.status.permission => Some("working"),
             AgentState::Done if self.status.permission => Some("done"),
+            AgentState::Needs if self.status.held() => Some("needs"),
             _ => None,
         };
         let shown = shown.map(|word| (word, self.status.mtime));
@@ -552,11 +553,26 @@ impl TicketView {
         {
             state = beside.into();
         }
-        // Codex runs the hook before its reviewer, which may answer the request instead of the
-        // user: working until the screen shows whose it is (`Status::review`).
-        if state == AgentState::Needs && rec.permission() && self.t.cli.reviews_approvals() {
+        // A held approval request outlasts a hook that says working, as another tool's or a
+        // subagent's can come before it's answered, and the screen says whether it's being asked.
+        // With no screen here only time tells, so there it doesn't.
+        let request =
+            state == AgentState::Needs && rec.permission() && self.t.cli.reviews_approvals();
+        let open = self.status.held() && (request || state == AgentState::Working);
+        let screen = self.session.as_ref().filter(|_| open).map(|s| s.screen_text());
+        let asked = self.status.state == AgentState::Needs
+            && screen.as_ref().is_some_and(|screen| self.t.cli.asks_approval(screen));
+        let keeps = asked || (screen.is_some() && !request);
+        if asked {
+            // The same question, still there: no news.
+            state = AgentState::Needs;
+        } else if request {
+            // Codex runs the hook before its reviewer, which may answer the request instead of the
+            // user: working until Codex asks the user (`Status::review`).
             state = AgentState::Working;
             self.status.hold();
+        } else if !keeps {
+            self.status.drop_review();
         }
         let mut waits = false;
         if state != self.status.state {
@@ -584,8 +600,6 @@ impl TicketView {
         // record repeats until a turn ends with none (`hook::background`): counted from the
         // last record that says so, so the time runs only once no hook comes.
         self.watch.background = rec.background.filter(|tasks| *tasks > 0).map(|_| Instant::now());
-        self.status.permission = rec.permission();
-        self.status.asked_at = rec.permission().then_some(rec.ts);
         self.status.stopped = if self.t.cli.told_by_hook() {
             // Until the user's next prompt, whatever runs in between: another session's message
             // starts a turn too. The record carries what the Interrupt hook said; what the screen
@@ -598,9 +612,13 @@ impl TicketView {
                 || self.status.stopped && state == AgentState::Exited
         };
         self.status.prompted = rec.prompted.or(self.status.prompted);
-        self.status.tool = rec.tool;
-        self.status.input = rec.input;
-        self.status.message = rec.message;
+        if !keeps {
+            self.status.permission = rec.permission();
+            self.status.asked_at = rec.permission().then_some(rec.ts);
+            self.status.tool = rec.tool;
+            self.status.input = rec.input;
+            self.status.message = rec.message;
+        }
         waits
     }
 

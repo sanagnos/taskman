@@ -35,13 +35,9 @@ pub struct ForkProbe {
     pub snapshot_off: bool,
 }
 
-/// Who the screen shows answering an approval request (`Cli::approver`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Approver {
-    /// Codex's automatic reviewer.
-    Reviewer,
-    User,
-}
+/// How many of the screen's last rows with text can hold the footer of Codex's question
+/// (`Cli::asks_approval`): its longest wraps to this many in a pane of 20 columns.
+const FOOTER_ROWS: usize = 4;
 
 /// What the CLI prints for `cmd`; None when it doesn't answer in time.
 fn said(cmd: &mut std::process::Command) -> Option<String> {
@@ -321,29 +317,34 @@ impl Cli {
         }
     }
 
-    /// Who answers the approval request on `screen` (`Status::review`): Codex's reviewer while
-    /// its status line reads "Reviewing approval request" (or "Reviewing 2 approval requests"),
-    /// the user while Codex's prompt shows, which goes first, as it waits on the user whatever
-    /// else is under review. None while neither shows.
-    pub fn approver(self, screen: &str) -> Option<Approver> {
+    /// Whether the CLI asks the user about an approval request its PermissionRequest hook reported
+    /// (`Status::review`), on its `screen`. Every question Codex can
+    /// put to the user after that hook (design.md's "Codex's reviewer deciding an approval" lists
+    /// them) is told by:
+    /// - its footer, at the bottom of the screen, where a narrow window wraps it;
+    /// - a line saying another of its threads waits, which Codex shows instead of the question.
+    ///
+    /// Its terminal title doesn't tell: "Action Required" also stands for an optional question,
+    /// which Codex carries on beside.
+    pub fn asks_approval(self, screen: &str) -> bool {
         match self {
-            Cli::Claude => None,
+            Cli::Claude => false,
             Cli::Codex => {
-                // The prompt's footer; Codex's other lists say "to go back".
-                let prompt = |l: &str| l.contains(" to confirm or ") && l.contains(" to cancel");
-                let reviewing = |l: &str| {
-                    l.split_once("Reviewing ").is_some_and(|(_, rest)| {
-                        let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-                        rest.trim_start().starts_with("approval request")
-                    })
+                let lines = || screen.lines().map(str::trim).filter(|l| !l.is_empty());
+                // Only the bottom: a command's output or a file can hold the same words.
+                let mut footer: Vec<&str> = lines().rev().take(FOOTER_ROWS).collect();
+                footer.reverse();
+                let footer = footer.join(" ");
+                let thread_waits = |l: &str| {
+                    l.starts_with("! Approval needed in ")
+                        || (l.starts_with("Side from ")
+                            && (l.contains(" needs approval") || l.contains(" needs input")))
                 };
-                if screen.lines().any(prompt) {
-                    Some(Approver::User)
-                } else if screen.lines().any(reviewing) {
-                    Some(Approver::Reviewer)
-                } else {
-                    None
-                }
+                (footer.contains(" to cancel")
+                    && (footer.contains(" to confirm or ") || footer.contains(" to submit")))
+                    || footer.contains(" to submit answer")
+                    || footer.contains(" to submit all")
+                    || lines().any(thread_waits)
             }
         }
     }
@@ -957,40 +958,49 @@ mod tests {
     }
 
     #[test]
-    fn codex_shows_who_answers_an_approval() {
-        let codex = |screen: &str| Cli::Codex.approver(screen);
-        // The status line as Codex draws it while its reviewer decides (the timer and hint
-        // after the header), for one request and for several.
-        assert_eq!(
-            codex(
-                "› Run the tests\n\n• Reviewing approval request (4s • esc to interrupt)\n  └ cargo test\n"
-            ),
-            Some(Approver::Reviewer)
-        );
-        assert_eq!(
-            codex("• Reviewing 2 approval requests (1s • esc to interrupt)\n  • cargo test\n"),
-            Some(Approver::Reviewer)
-        );
-        // Codex's prompt, which also goes first while another request is under review.
-        let prompt = "  Would you like to run the following command?\n\n  $ cargo test\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n";
-        assert_eq!(codex(prompt), Some(Approver::User));
-        assert_eq!(
-            codex(&format!("• Reviewing 2 approval requests (3s)\n{prompt}")),
-            Some(Approver::User)
-        );
-        // Neither: working, Codex's other lists, a review's outcome in the history.
+    fn codex_shows_when_it_asks_for_an_approval() {
+        let codex = |screen: &str| Cli::Codex.asks_approval(screen);
+        // As Codex 0.180.0 draws each question.
+        for screen in [
+            // A command, an edit, network access or input for a running command.
+            "  Would you like to run the following command?\n\n  $ cargo test\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n\n\n",
+            // With another key for cancelling.
+            "› 1. Yes, proceed (y)\n\n  Press enter to confirm or q to cancel\n",
+            // A subagent's, and as a narrow window wraps it.
+            "  Thread: Robie [explorer]\n\n  $ echo hi\n\n  Press enter to confirm or esc to cancel or o to open thread\n",
+            "  $ echo hi\n\n  Press enter to confirm or esc to\n  cancel\n",
+            "  $ echo hi\n\n  Press enter to\n  confirm or esc to\n  cancel or o to\n  open thread\n",
+            // An MCP server's tool, as a form: of one field, wrapped, and of several.
+            "  Field 1/1\n  Allow this request?\n  › 1. Allow   Run the tool and continue\n    2. Cancel  Cancel this tool call\n\n\n  enter to submit | esc to cancel\n",
+            "  Field 1/1\n  › 1. True\n\n  enter to submit | f6 to decline\n  esc to cancel\n",
+            "  Field 2/2\n\n  enter to submit all | ←/→ to navigate fields | esc to cancel\n",
+            // The same with `tool_call_mcp_elicitation` off, wrapped, and with notes open.
+            "  Question 1/1 (1 unanswered)\n  › 1. Allow\n\n  tab to add notes | enter to submit answer | esc to interrupt\n",
+            "  Question 1/1 (1 unanswered)\n\n  enter to submit answer\n  esc to interrupt\n",
+            "  › Add notes\n\n  tab or esc to clear notes | enter to submit answer\n",
+            // Another thread's, while this one is on screen.
+            "  ! Approval needed in Robie [explorer]\n    /subagents to review requests\n\n› Ask Codex to do anything\n\n  GPT · /src/acme\n  ← for agents\n  ? for shortcuts\n  2 warnings\n",
+            "› Ask Codex to do anything\n\n  Side from main thread · main needs approval · ⌃/ to switch\n",
+            "› Ask Codex to do anything\n\n  Side from main thread · main needs input · ⌃/ to switch\n",
+        ] {
+            assert!(codex(screen), "{screen}");
+            assert!(!Cli::Claude.asks_approval(screen));
+        }
+        // Working, an optional question, its reviewer deciding, its other lists, and the same words further up.
         for screen in [
             "• Working (3s • esc to interrupt)\n",
+            "• Reviewing approval request (4s • esc to interrupt)\n  └ cargo test\n",
+            "• Reviewing 2 approval requests (1s • esc to interrupt)\n  • cargo test\n",
+            "  Second\n\n  › 1. Option 1\n\n  enter submit   ⌃] skip   ⇧→ main prompt\n",
             "  Select Model\n  Press enter to confirm or esc to go back\n",
             "✗ Request denied for codex to run cargo test\n",
-            "• Reviewing the diff (2s • esc to interrupt)\n",
+            "  Side from main thread · ⌃/ to switch · ⌃c to close\n",
+            "  Press enter to confirm or esc to cancel\n\n• Working (3s)\n\n› Ask Codex\n\n  GPT · /src/acme\n  ? for shortcuts\n",
             "",
         ] {
-            assert_eq!(codex(screen), None, "{screen}");
+            assert!(!codex(screen), "{screen}");
         }
-        // Claude has no reviewer, and its prompts are told by its hooks.
         assert!(Cli::Codex.reviews_approvals() && !Cli::Claude.reviews_approvals());
-        assert_eq!(Cli::Claude.approver(prompt), None);
     }
 
     #[test]
