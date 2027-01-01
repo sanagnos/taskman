@@ -1,0 +1,1 @@
+- `taskman remote` works with services that sell plans: it shows your plan's hours, such as "100 hours a month, 88 left", and warns when 80% of them are used and when none are left. When you need a plan first, it says so.

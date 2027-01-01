@@ -5,12 +5,12 @@
 //! no room for the box's type, a faster type it offers can be taken for this one start, at the
 //! prompt or with `--type`.
 
-use super::api::{BoxType, BoxWithTimer, Operation, Problem, RemoteBox};
+use super::api::{Account, BoxType, BoxWithTimer, Operation, Problem, RemoteBox};
 use super::attach::{self, the_box};
 use super::auth::Session;
 use super::client::{self, Body, Client, Request};
 use super::login::Pause;
-use super::status::{self, session};
+use super::status::{self, Terms, session};
 use super::{Failure, exit, operation};
 use crate::{untrusted, util};
 use std::path::Path;
@@ -26,9 +26,9 @@ pub struct Up {
     pub create: bool,
 }
 
-/// Asked whether to start on the faster type the service offers, or with `true` to create the box
-/// on it: yes or no, no when there's nobody to ask.
-pub type Offer<'a> = &'a mut dyn FnMut(&BoxType, bool) -> bool;
+/// Asked whether to start or create the box on the faster type the service offers, in
+/// `offer_question`'s words: yes or no, no when there's nobody to ask.
+pub type Offer<'a> = &'a mut dyn FnMut(&BoxType, &str) -> bool;
 
 /// Asked whether to create the box, in `agree`'s words: yes or no, none when there's
 /// nobody to ask.
@@ -85,6 +85,7 @@ pub fn up(
     let mut seen = false;
     let mut read = None;
     let mut agreed = None;
+    let mut terms = None;
     for n in 0..ROUNDS {
         let mut start = Start {
             type_id: type_id.as_deref(),
@@ -94,6 +95,7 @@ pub fn up(
             read: &mut read,
             create: up.create,
             agreed: &mut agreed,
+            terms: &mut terms,
             by: began + limits.start,
             create_by: began + limits.create,
             restore: limits.restore,
@@ -121,15 +123,17 @@ pub fn up(
                     the_box(&session, by).ok().flatten().map(|b| Seen::of(&b))
                 };
                 let unread = !creating && left.is_none();
-                if joined_create || unread || !offer(&t, creating) {
+                let terms = known(&session, &mut terms, Instant::now() + client::BRIEF);
+                let question = offer_question(&t, creating, &terms);
+                if joined_create || unread || !offer(&t, &question) {
                     let id = untrusted::line(&t.id);
-                    let rate = status::rate(&t).map(|r| format!(", at {r}")).unwrap_or_default();
+                    let rate = terms.at_rate(&t);
                     let create = if up.create { " --create" } else { "" };
                     let how = if creating {
                         format!(
                             "`taskman remote up --type {id}{create}` creates it on the faster \
                              type {}",
-                            status::priced(&t)
+                            status::priced(&t, &terms)
                         )
                     } else {
                         format!(
@@ -187,6 +191,8 @@ struct Start<'a> {
     /// The type of the box the user agreed to create, none when the service names none: that very
     /// type is sent, and a create sent again isn't asked about again.
     agreed: &'a mut Option<Option<String>>,
+    /// How the account pays, once read (`known`).
+    terms: &'a mut Option<Terms>,
     /// When the start's time to wait runs out, every call in it counted.
     by: Instant,
     /// The same once what's waited on turns out to be a create, this `up`'s own or one it joins.
@@ -241,7 +247,9 @@ fn round(session: &Session, s: &mut Start) -> Result<Round, Failure> {
     let now = Seen::of(&b);
     if b.state == "parked" {
         if s.first {
-            eprintln!("{}", brings_back(&b, status::box_types(session).as_deref()));
+            let account = status::account(session, s.by);
+            *s.terms = account.as_ref().ok().map(Terms::of);
+            eprintln!("{}", brings_back(&b, account.as_ref()));
         // Unless its start found no room, and a faster type was taken.
         } else if s.read.as_ref() != Some(&now) {
             return Err(Failure::new(
@@ -288,18 +296,42 @@ fn changed(session: &Session, p: Problem, by: Instant) -> Failure {
     f
 }
 
+/// How the account pays, read unless `terms` has it: only for what's said of the price, so a
+/// failure is `Terms::Unread`, and read again the next time.
+fn known(session: &Session, terms: &mut Option<Terms>, by: Instant) -> Terms {
+    if terms.is_none() {
+        *terms = status::account(session, by).ok().as_ref().map(Terms::of);
+    }
+    terms.unwrap_or(Terms::Unread)
+}
+
 /// What `up` says before it brings back the parked box `b`: that its drives cost again, and how
-/// much by the account's `types`, as a parked box's own type leaves that out.
-fn brings_back(b: &RemoteBox, types: Result<&[Option<BoxType>], &Failure>) -> String {
+/// much by the `account`'s types, as a parked box's own type leaves that out. On a
+/// plan, or with one needed, nothing is said of a price the service doesn't give.
+fn brings_back(b: &RemoteBox, account: Result<&Account, &Failure>) -> String {
+    let terms = account.map_or(Terms::Unread, Terms::of);
     let own = b.box_type.as_ref().and_then(|own| {
-        types.ok()?.iter().flatten().find(|t| t.id == own.id).map(|t| t.storage_rate.as_ref())
+        account
+            .ok()?
+            .box_types
+            .iter()
+            .flatten()
+            .find(|t| t.id == own.id)
+            .map(|t| t.storage_rate.as_ref())
     });
+    let start = "This brings your parked box back from its copy.";
+    let by_plan = matches!(terms, Terms::Plan { .. } | Terms::PlanNeeded);
+    if by_plan && own.flatten().is_none() {
+        // A plan's hours are said as the box starts.
+        let needed = terms.said().filter(|_| terms == Terms::PlanNeeded);
+        return needed.map_or(start.into(), |said| format!("{start} {said}"));
+    }
     let drives = match own.map(|rate| rate.map(status::monthly)) {
         Some(None) => "The service gave no price for its drives".into(),
         Some(Some(Some(price))) => format!("Its drives are charged for again: {price}"),
         _ => "Its drives are charged for again, at a price taskman couldn't read".into(),
     };
-    format!("This brings your parked box back from its copy. {drives}.")
+    format!("{start} {drives}.")
 }
 
 /// Waits on the stop `id` under way, so the box can be asked to start once it has stopped: the
@@ -320,16 +352,22 @@ fn wait_out_stop(session: &Session, id: &str, s: &mut Start) -> Result<Round, Fa
 /// Settles which type the first box is of, and asks whether to create it, with its price: nothing
 /// is made, here or at the service, without a yes. Whether it asked.
 fn agree(session: &Session, s: &mut Start) -> Result<bool, Failure> {
-    let types = status::box_types(session)?;
-    let new = status::new_type(&types, s.type_id);
-    let said = match &new {
-        Some(t) => format!("This creates your box: {}.", status::priced(t)),
-        None => format!(
-            "This creates your box; {} its type or price: {}.",
-            if types.is_empty() { "the service didn't give" } else { "taskman couldn't read" },
-            status::CHARGED
-        ),
+    let account = status::account(session, s.by)?;
+    let terms = *s.terms.insert(Terms::of(&account));
+    let types = &account.box_types;
+    let new = status::new_type(types, s.type_id);
+    let unknown =
+        if types.is_empty() { "the service didn't give" } else { "taskman couldn't read" };
+    let mut said = match &new {
+        Some(t) => format!("This creates your box: {}.", status::priced(t, &terms)),
+        None if terms == Terms::Hourly => {
+            format!("This creates your box; {unknown} its type or price: {}.", status::CHARGED)
+        }
+        None => format!("This creates your box; {unknown} its type."),
     };
+    if let Some(plan) = terms.said() {
+        said = format!("{said} {plan}");
+    }
     let asks = !s.create;
     if asks {
         match (s.confirm)(&format!("{said} Create it? [y/N] ")) {
@@ -447,10 +485,6 @@ fn start(session: &Session, b: &RemoteBox, s: &mut Start) -> Result<Round, Failu
             if creating { "being created" } else { "starting" }
         );
     }
-    let the_type = b.box_type.as_ref().filter(|t| type_id.is_none_or(|id| id == t.id));
-    if let Some(rate) = the_type.and_then(status::rate) {
-        eprintln!("Your box runs at {rate}.");
-    }
     let line = match (creating, joined) {
         (true, _) => "Your box is being created, which can take a few minutes",
         (false, true) if restoring => {
@@ -462,14 +496,27 @@ fn start(session: &Session, b: &RemoteBox, s: &mut Start) -> Result<Round, Failu
         (false, true) => "Your box is starting",
         (false, false) => "Starting your box",
     };
+    eprintln!("{}:", operation::waiting(line, what(&op)));
+    let own = b.box_type.as_ref().filter(|t| type_id.is_none_or(|id| id == t.id));
+    if let Some(said) = runs_on(own, &known(session, s.terms, s.by)) {
+        eprintln!("{said}");
+    }
     // A stop asked for since the box was read stays queued behind the start this one joined.
     let by = s.by.min(Instant::now() + client::BRIEF);
     let now = the_box(session, Some(by)).ok().flatten();
     if now.is_some_and(|now| now.id == b.id && now.queued_operation_id.is_some()) {
         eprintln!("Your box was asked to stop meanwhile, so it stops again once it's up.");
     }
-    eprintln!("{}:", operation::waiting(line, what(&op)));
     wait(session, op, s)
+}
+
+/// What a box that starts runs on: the plan, whatever its type, or else the rate of `own`, its own
+/// type, none when it starts on another.
+fn runs_on(own: Option<&BoxType>, terms: &Terms) -> Option<String> {
+    terms.said().or_else(|| {
+        let rate = terms.at_rate(own?);
+        rate.strip_prefix(", ").map(|rate| format!("Your box runs {rate}."))
+    })
 }
 
 /// Waits on the create or start `op`: the box runs once it's done. How long goes by the
@@ -548,15 +595,15 @@ fn no_room(op: &Operation, asked: &[String]) -> Result<BoxType, Failure> {
 
 /// The question for the faster type `t`, as `up` asks it. For a first box, `creating`, it has the
 /// type's whole price, as the one agreed to was another's; a box there already has its drives.
-pub fn offer_question(t: &BoxType, creating: bool) -> String {
+fn offer_question(t: &BoxType, creating: bool, terms: &Terms) -> String {
     if creating {
         return format!(
             "The service has no room for your box's type now, but there may be for the faster type \
              {}. Create your box on it this once? [y/N] ",
-            status::priced(t)
+            status::priced(t, terms)
         );
     }
-    let rate = status::rate(t).map(|r| format!(", at {r}")).unwrap_or_default();
+    let rate = terms.at_rate(t);
     format!(
         "The service has no room for your box's type now. The faster type {}{rate} may have room: \
          start your box on it this once? [y/N] ",
@@ -612,6 +659,7 @@ fn then(client: &Client, dir: &Path, attach: bool, fresh: bool) -> Result<i32, F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::api::Seconds;
     use crate::remote::auth::{Kept, Login};
     use crate::remote::ssh;
     use crate::replay::{self, Answer};
@@ -732,8 +780,10 @@ mod tests {
         assert_eq!(ran.result, Ok(0));
         assert_eq!(requests(&ran), [LIST, "GET /v1/account", START, LIST, READ]);
         // With no price to be had, it's brought back all the same.
-        let mut answers = vec![since("parked", 1), Answer::new(400, "{}")];
-        answers.extend([restore(202, "running", &none), under_way(), restore(200, "done", &none)]);
+        let unread = || Answer::new(400, "{}");
+        let mut answers = vec![since("parked", 1), unread()];
+        answers.extend([restore(202, "running", &none), unread(), under_way()]);
+        answers.push(restore(200, "done", &none));
         let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
         assert_eq!(ran.result, Ok(0));
         // No room: the faster type is taken, for the same copy.
@@ -821,6 +871,7 @@ mod tests {
             vec![
                 boxes("stopped"),
                 op(202, "start", "running", &none),
+                hourly(),
                 under_way(),
                 no_room(&type_b()),
                 boxes("stopped"),
@@ -855,7 +906,7 @@ mod tests {
         // One begun at 09:30, joined at `at` by the service's clock.
         let waited = |at: &str, restore_limit: u64, answers: Vec<Answer>| {
             let first = restore(202, "running", &none).header("Date", at);
-            let mut all = vec![since("starting", 1), first, under_way()];
+            let mut all = vec![since("starting", 1), first, hourly(), under_way()];
             all.extend(answers);
             let server = replay::serve_answers(all);
             let limits = Limits {
@@ -865,7 +916,7 @@ mod tests {
             };
             let began = Instant::now();
             let client = Client::without_waits(&server.url);
-            let (offer, ask) = (&mut |_: &BoxType, _: bool| false, &mut never);
+            let (offer, ask) = (&mut |_: &BoxType, _: &str| false, &mut never);
             let r = up(&client, &dir, only_start(None), limits, &mut |_| {}, offer, ask);
             (r, began.elapsed(), server.requests())
         };
@@ -900,7 +951,7 @@ mod tests {
         let said = |types: serde_json::Value| {
             let types: crate::remote::api::Account =
                 serde_json::from_value(json!({ "box_types": types })).unwrap();
-            brings_back(&b, Ok(&types.box_types))
+            brings_back(&b, Ok(&types))
         };
         let start = "This brings your parked box back from its copy. ";
         let mut own = type_a();
@@ -939,7 +990,7 @@ mod tests {
     fn run(answers: Vec<Answer>, dir: &Path, up_: Up, limit: Duration, yes: bool) -> Ran {
         let server = replay::serve_answers(answers);
         let mut offered = Vec::new();
-        let offer = &mut |t: &BoxType, _: bool| {
+        let offer = &mut |t: &BoxType, _: &str| {
             offered.push(t.id.clone());
             yes
         };
@@ -993,6 +1044,11 @@ mod tests {
         ];
         let again = run(answers, &dir, only_start(None), operation::LIMIT, false);
         assert_ne!(again.got[2].header("idempotency-key").unwrap(), key);
+    }
+
+    /// The account of a service without plans.
+    fn hourly() -> Answer {
+        account(&json!([type_a()]))
     }
 
     /// The account, offering box types `types`.
@@ -1075,6 +1131,74 @@ mod tests {
     }
 
     #[test]
+    fn on_a_plan_the_question_has_its_hours() {
+        let dir = logged_in("up-ask-plan");
+        let plan = |included: serde_json::Value, left: serde_json::Value| json!({"plan": {"included_seconds": included}, "hours": {"left_seconds": left}});
+        let on = plan(json!(360_000), json!(316_800));
+        let mut failed = on.clone();
+        failed["payment_needed"] = true.into();
+        let needed = json!({"plan": null, "payment_needed": true});
+        let mut free = type_a();
+        free["rate"]["per_hour"] = "0".into();
+        let mut none = free.clone();
+        none.as_object_mut().unwrap().remove("rate");
+        let a = "box: type_a (2 vCPU, 4 GiB). ";
+        let hours = "Your plan: 100 hours a month, 88 left. ";
+        let first =
+            "You need a plan first: without one, the service refuses, and says what to do. ";
+        for (account, types, type_id, says) in [
+            (&on, json!([free]), None, format!("{a}{hours}")),
+            (&failed, json!([free]), None, format!("{a}{hours}")),
+            (&on, json!([none]), None, format!("{a}{hours}")),
+            (&on, json!([free]), Some("type_c"), format!("box: type_c. {hours}")),
+            (&on, json!([]), None, format!("box; the service didn't give its type. {hours}")),
+            (&on, json!([7]), None, format!("box; taskman couldn't read its type. {hours}")),
+            (
+                &plan(json!(null), json!(null)),
+                json!([free]),
+                None,
+                format!("{a}Your plan: no limit on its hours. "),
+            ),
+            (
+                &json!({"plan": "odd"}),
+                json!([free]),
+                None,
+                format!("{a}Your plan: its hours couldn't be read. "),
+            ),
+            (&needed, json!([free]), None, format!("{a}{first}")),
+            (&needed, json!([none]), None, format!("{a}{first}")),
+            (&needed, json!([]), None, format!("box; the service didn't give its type. {first}")),
+        ] {
+            let mut account = account.clone();
+            account["box_types"] = types;
+            let answers = vec![no_box(), Answer::new(200, account.to_string())];
+            let (result, _, questions) = asked(&dir, answers, type_id, Some(false));
+            assert_eq!(result.unwrap_err().code, exit::DECLINED);
+            assert_eq!(questions, [format!("This creates your {says}Create it? [y/N] ")]);
+        }
+    }
+
+    #[test]
+    fn brings_a_parked_box_back_on_a_plan() {
+        let b: RemoteBox = serde_json::from_value(
+            json!({"id": "box_a1", "state": "parked", "type": {"id": "type_a"}}),
+        )
+        .unwrap();
+        let said = |mut account: serde_json::Value, types: serde_json::Value| {
+            account["box_types"] = types;
+            brings_back(&b, Ok(&serde_json::from_value(account).unwrap()))
+        };
+        let start = "This brings your parked box back from its copy.";
+        let on = json!({"plan": {"included_seconds": 3600}});
+        for types in [json!([type_a()]), json!([]), json!("odd")] {
+            assert_eq!(said(on.clone(), types), start);
+        }
+        let needed = json!({"plan": null, "payment_needed": true});
+        let says = said(needed, json!([type_a()]));
+        assert!(says.starts_with(&format!("{start} You need a plan first")), "{says}");
+    }
+
+    #[test]
     fn only_a_create_is_asked_about() {
         let dir = logged_in("up-ask-start");
         for state in ["stopped", "creating"] {
@@ -1082,6 +1206,7 @@ mod tests {
             let answers = vec![
                 boxes(state),
                 op(202, kind, "running", &json!(null)),
+                hourly(),
                 under_way(),
                 op(200, kind, "done", &json!(null)),
             ];
@@ -1203,6 +1328,7 @@ mod tests {
             op(200, "stop", "done", &json!(null)),
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            hourly(),
             under_way(),
             op(200, "start", "done", &json!(null)),
         ];
@@ -1219,6 +1345,7 @@ mod tests {
             vec![
                 since("stopped", 1),
                 op(202, "start", "running", &json!(null)),
+                hourly(),
                 under_way(),
                 no_room(&type_b()),
                 since("stopped", 2),
@@ -1260,6 +1387,7 @@ mod tests {
             let answers = vec![
                 boxes("stopped"),
                 op(202, "start", "running", &json!(null)),
+                hourly(),
                 under_way(),
                 no_room(&offered),
             ];
@@ -1276,6 +1404,7 @@ mod tests {
         let answers = vec![
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            hourly(),
             under_way(),
             no_room(&odd),
         ];
@@ -1298,6 +1427,8 @@ mod tests {
                 boxes("stopped"),
             ]);
         }
+        // How the account pays, read at the first start only.
+        answers.insert(2, hourly());
         // The last is no question, so the box isn't read for one.
         answers.pop();
         let ran = run(answers, &dir, only_start(None), operation::LIMIT, true);
@@ -1349,6 +1480,7 @@ mod tests {
             op(200, "stop", "done", &json!(null)),
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            hourly(),
             under_way(),
             op(200, "start", "done", &json!(null)),
         ];
@@ -1367,7 +1499,7 @@ mod tests {
             Answer::new(409, body.to_string())
         };
         let start = || op(202, "start", "running", &null);
-        let done = || vec![start(), under_way(), op(200, "start", "done", &null)];
+        let done = || vec![start(), hourly(), under_way(), op(200, "start", "done", &null)];
         let mut queued = seen("starting", 1);
         queued["queued_operation_id"] = "op_b2".into();
         let queued = || Answer::new(200, json!({ "boxes": [queued.clone()] }).to_string());
@@ -1402,6 +1534,7 @@ mod tests {
                 vec![
                     since("stopped", 1),
                     start(),
+                    hourly(),
                     under_way(),
                     op(200, "start", "cancelled", &null),
                     since("stopped", 3),
@@ -1415,7 +1548,12 @@ mod tests {
                 2,
             ),
         ] {
+            // How the account pays is read once.
+            let read = answers.len() == 6;
             answers.extend(done());
+            if read {
+                answers.remove(7);
+            }
             let calls = answers.len();
             let ran = run(answers, &dir, only_start(None), operation::LIMIT, false);
             assert_eq!((&ran.result, ran.got.len()), (&Ok(0), calls), "{first}");
@@ -1423,7 +1561,7 @@ mod tests {
         }
         // A stop queued at the first look is named, and one queued since is only said.
         let ran = run(
-            vec![queued(), start(), queued(), op(200, "start", "done", &null)],
+            vec![queued(), start(), hourly(), queued(), op(200, "start", "done", &null)],
             &dir,
             only_start(None),
             operation::LIMIT,
@@ -1469,11 +1607,12 @@ mod tests {
         let server = replay::serve_answers(vec![
             boxes("creating"),
             op(202, "create", "running", &json!(null)),
+            hourly(),
             under_way(),
             op(200, "create", "failed", &full),
         ]);
         let client = Client::without_waits(&server.url);
-        let offer = &mut |_: &BoxType, _: bool| panic!("asked");
+        let offer = &mut |_: &BoxType, _: &str| panic!("asked");
         let e = up(&client, &dir, only_start(None), LIMITS, &mut |_| {}, offer, &mut never)
             .unwrap_err();
         assert_eq!(e.code, exit::NO_CAPACITY);
@@ -1485,21 +1624,54 @@ mod tests {
             "{}",
             e.message
         );
-        assert_eq!(server.requests().len(), 4);
+        assert_eq!(server.requests().len(), 5);
+    }
+
+    #[test]
+    fn says_what_a_box_that_starts_runs_on() {
+        let t: BoxType = serde_json::from_value(type_b()).unwrap();
+        let mut unrated = t.clone();
+        unrated.rate = None;
+        let plan = Terms::Plan { included: Seconds::Of(360_000), left: Seconds::Of(316_800) };
+        let hours = "Your plan: 100 hours a month, 88 left.";
+        let first = "You need a plan first: without one, the service refuses, and says what to do.";
+        let unread = "Your box runs at a price taskman couldn't read.";
+        for (terms, rated, other) in [
+            (Terms::Hourly, "Your box runs at 2 XXX an hour.", None),
+            (Terms::Unread, unread, None),
+            (plan, hours, Some(hours)),
+            (Terms::PlanNeeded, first, Some(first)),
+        ] {
+            assert_eq!(runs_on(Some(&t), &terms).as_deref(), Some(rated));
+            // With no rate, and on a type other than its own.
+            assert_eq!(runs_on(Some(&unrated), &terms).as_deref(), other);
+            assert_eq!(runs_on(None, &terms).as_deref(), other);
+        }
     }
 
     #[test]
     fn asks_with_the_type_and_its_rate() {
         let t: BoxType = serde_json::from_value(type_b()).unwrap();
-        let q = offer_question(&t, true);
+        let q = offer_question(&t, true, &Terms::Hourly);
         assert!(
             q.contains("type_b (4 vCPU, 8 GiB), at 2 XXX an hour while it runs. Create"),
             "{q}"
         );
         assert!(q.ends_with("[y/N] "), "{q}");
-        let q = offer_question(&t, false);
+        let q = offer_question(&t, false, &Terms::Hourly);
         assert!(q.contains("type_b (4 vCPU, 8 GiB), at 2 XXX an hour"), "{q}");
         assert!(q.ends_with("[y/N] "), "{q}");
+        // On a plan, with one needed, and with the account unread.
+        let on = Terms::Plan { included: Seconds::Of(360_000), left: Seconds::Of(316_800) };
+        for (creating, terms, says) in [
+            (true, on, "type_b (4 vCPU, 8 GiB). Create your"),
+            (false, on, "type_b (4 vCPU, 8 GiB) may have room"),
+            (true, Terms::PlanNeeded, "type_b (4 vCPU, 8 GiB). Create your"),
+            (false, Terms::Unread, "8 GiB), at a price taskman couldn't read may have room"),
+        ] {
+            let q = offer_question(&t, creating, &terms);
+            assert!(q.contains(says) && !q.contains("an hour"), "{q}");
+        }
         // A rate with no currency has no gap for one.
         let mut t = t;
         t.rate.as_mut().unwrap().currency = String::new();
@@ -1543,6 +1715,7 @@ mod tests {
         let answers = vec![
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            hourly(),
             under_way(),
             op(200, "start", "failed", &error),
         ];
@@ -1557,6 +1730,7 @@ mod tests {
         let answers = vec![
             boxes("stopped"),
             op(202, "start", "running", &json!(null)),
+            hourly(),
             under_way(),
             Answer::new(replay::HANG, ""),
         ];
@@ -1574,7 +1748,7 @@ mod tests {
         let slow = || create(200, "done").after(Duration::from_secs(4));
         for (answers, calls) in [
             (vec![no_box(), account(&json!([type_a()])), create(202, "running"), slow()], 4),
-            (vec![boxes("creating"), create(202, "running"), under_way(), slow()], 4),
+            (vec![boxes("creating"), create(202, "running"), hourly(), under_way(), slow()], 5),
         ] {
             let ran = run(answers, &dir, only_start(None), Duration::from_secs(3), false);
             assert_eq!(ran.result.unwrap(), 0);
@@ -1585,6 +1759,7 @@ mod tests {
         let answers = vec![
             boxes("creating"),
             create(202, "running"),
+            hourly(),
             under_way(),
             cancelled,
             boxes("stopped"),
@@ -1630,6 +1805,7 @@ mod tests {
         let server = replay::serve_answers(vec![
             boxes("creating"),
             running,
+            hourly(),
             under_way(),
             Answer::new(replay::HANG, ""),
         ]);
@@ -1647,6 +1823,7 @@ mod tests {
         let answers = vec![
             boxes("creating"),
             Answer::new(202, failing.to_string()),
+            hourly(),
             under_way(),
             Answer::new(replay::HANG, ""),
         ];

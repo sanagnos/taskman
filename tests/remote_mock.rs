@@ -87,9 +87,12 @@ fn status_reports_what_the_service_answers() {
     let out = remote(&dir, &["status"]);
     let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
     assert!(out.status.success(), "{stdout}{stderr}");
-    for label in ["Account", "Box", "State", "This month", "Logins"] {
+    for label in ["Account", "Box", "State", "Logins"] {
         assert!(stdout.lines().any(|l| l.starts_with(label)), "{label}:\n{stdout}");
     }
+    // The month's use, or the plan.
+    let month = stdout.lines().any(|l| l.starts_with("This month") || l.starts_with("Plan"));
+    assert!(month, "{stdout}");
     assert!(!stdout.contains("secret_"), "{stdout}");
 
     let out = remote(&dir, &["status", "--json"]);
