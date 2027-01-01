@@ -78,9 +78,9 @@ Drives your box on the hosting service set as remote_url in config.json. Alone, 
 stand and what to run next.
 
   up              create your box the first time, start it if it's stopped, bring it back if it's
-                  parked, then attach. Before it creates one, it shows the price and asks; --create
-                  creates it without asking. --type ID starts it on another type this once,
-                  --no-attach only starts it, --no-input never asks
+                  parked, then attach. Before it creates one, it shows the price, or your plan's
+                  hours, and asks; --create creates it without asking. --type ID starts it on
+                  another type this once, --no-attach only starts it, --no-input never asks
   attach          go into taskman on your running box, over ssh; never starts a stopped box
   run -- COMMAND  run one of taskman's commands on your running box, with its output and exit code
                   here: status, events, add, close or wake, such as
@@ -100,7 +100,8 @@ stand and what to run next.
                   An agent can't run it
   delete          delete the box and everything on it, a parked box's copy too, once you confirm in
                   a browser through the link it prints; this PC stays logged in
-  status          the box's state, its deadline, this month's use and new logins (--json)
+  status          the box's state, its deadline, this month's use or your plan's hours, and new
+                  logins (--json)
   login           sign this PC in, through a code you confirm in a browser (--name NAME). With no
                   remote_url set, it asks for the service's address first, or takes --url ADDRESS,
                   and saves it once you're logged in
@@ -110,9 +111,9 @@ stand and what to run next.
                   It moves the box's deadline as attach does, unless an agent runs it
 
 Exit codes: 0 done, 1 any other failure, 2 bad usage, 3 not logged in, 4 box stopped, parked
-or none, 5 cap reached or payment needed, 6 no room for the box's type, 7 gave up waiting, 8 client
-too old, 10 the create, the park or the delete was turned down, 11 nobody confirmed the park or the
-delete in time.
+or none, 5 cap or plan's hours reached, or a plan or payment needed, 6 no room for the box's type,
+7 gave up waiting, 8 client too old, 10 the create, the park or the delete was turned down, 11
+nobody confirmed the park or the delete in time.
 `run` exits with the command's own code, and with one of these for its own failures, 9 for any
 other, 127 with no taskman on the box's PATH, or 255 when the connection to the box failed or ended";
 
@@ -124,7 +125,8 @@ pub mod exit {
     pub const NOT_LOGGED_IN: i32 = 3;
     /// The box is stopped, parked or being parked, or there's none.
     pub const BOX_STOPPED: i32 = 4;
-    /// The month's cap is reached, or a start waits on a payment.
+    /// The month's cap is reached or the plan's hours are used, or a start waits on a plan or a
+    /// payment.
     pub const CAP_REACHED: i32 = 5;
     pub const NO_CAPACITY: i32 = 6;
     pub const TIMED_OUT: i32 = 7;
@@ -321,9 +323,8 @@ fn remote(args: &[String]) -> Result<i32, Failure> {
             }
             let service = base_url(&store::load_config()?)?;
             let pause = &mut |d| std::thread::sleep(d);
-            let offer = &mut |t: &api::BoxType, creating: bool| {
-                input && ask(&up::offer_question(t, creating)) == Some(true)
-            };
+            let offer =
+                &mut |_: &api::BoxType, question: &str| input && ask(question) == Some(true);
             let confirm = &mut |question: &str| if input { ask(question) } else { None };
             let client = client::Client::to(&service);
             up::up(&client, &auth::dir(), up, up::LIMITS, pause, offer, confirm)

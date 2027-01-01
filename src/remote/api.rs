@@ -293,6 +293,12 @@ pub struct DeviceList {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Account {
     #[serde(default)]
+    pub plan: Plan,
+    /// What's left of the plan's hours.
+    #[serde(default, rename = "hours", deserialize_with = "hours_left")]
+    pub hours_left: Seconds,
+    /// On a plan, that a payment failed.
+    #[serde(default, deserialize_with = "flag")]
     pub payment_needed: bool,
     #[serde(default)]
     pub github: Option<GitHub>,
@@ -300,6 +306,55 @@ pub struct Account {
     /// rather than a failure, and keeps its place: the first is the one a create makes.
     #[serde(default, deserialize_with = "box_types")]
     pub box_types: Vec<Option<BoxType>>,
+}
+
+/// The plan that has the box's running time in its price. Anything but null is one, however odd: an
+/// account on a plan pays by the plan, not by the hour.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Plan {
+    /// The service said nothing of plans, as one from before them.
+    #[default]
+    Unsaid,
+    None,
+    /// The running time it includes in a month.
+    Of(Seconds),
+}
+
+impl<'de> Deserialize<'de> for Plan {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(if v.is_null() { Self::None } else { Self::Of(Seconds::read(&v, "included_seconds")) })
+    }
+}
+
+/// An amount of running time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Seconds {
+    Of(u64),
+    NoLimit,
+    /// The service left it out, or sent it in a way taskman can't read.
+    #[default]
+    Unread,
+}
+
+impl Seconds {
+    /// Field `name` of `v`, null for no limit.
+    fn read(v: &serde_json::Value, name: &str) -> Self {
+        match v.get(name) {
+            Some(serde_json::Value::Null) => Self::NoLimit,
+            Some(n) => n.as_u64().map_or(Self::Unread, Self::Of),
+            None => Self::Unread,
+        }
+    }
+}
+
+fn hours_left<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Seconds, D::Error> {
+    serde_json::Value::deserialize(d).map(|v| Seconds::read(&v, "left_seconds"))
+}
+
+/// Whether it's true; anything else is false.
+fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    serde_json::Value::deserialize(d).map(|v| v == true)
 }
 
 fn box_types<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Option<BoxType>>, D::Error> {
@@ -484,6 +539,33 @@ mod tests {
         assert_eq!(b.box_type.unwrap().rate.unwrap().per_hour, "1");
         assert_eq!(b.deadline_rule.unwrap().summary, "The deadline rule.");
         assert_eq!(b.idle_rule.unwrap().summary, "The idle rule.");
+    }
+
+    #[test]
+    fn an_odd_plan_is_a_plan_and_loses_nothing_else() {
+        use serde_json::json;
+        let read = |mut v: serde_json::Value| {
+            v["github"] = json!({"login": "octo"});
+            let a: Account = serde_json::from_value(v).unwrap();
+            assert_eq!(a.github.unwrap().login, "octo");
+            (a.plan, a.hours_left, a.payment_needed)
+        };
+        let unread = Seconds::Unread;
+        assert_eq!(read(json!({})), (Plan::Unsaid, unread, false));
+        let none = json!({"plan": null, "hours": null, "payment_needed": true});
+        assert_eq!(read(none), (Plan::None, unread, true));
+        let on = json!({"plan": {"included_seconds": 7200}, "hours": {"left_seconds": 60}});
+        assert_eq!(read(on), (Plan::Of(Seconds::Of(7200)), Seconds::Of(60), false));
+        let no_limit = json!({"plan": {"included_seconds": null}, "hours": {"left_seconds": null}});
+        assert_eq!(read(no_limit), (Plan::Of(Seconds::NoLimit), Seconds::NoLimit, false));
+        for odd in [json!("plan_a"), json!(7), json!([]), json!({}), json!(false)] {
+            let v = json!({"plan": odd, "hours": odd, "payment_needed": "odd"});
+            assert_eq!(read(v), (Plan::Of(unread), unread, false), "{odd}");
+        }
+        for odd in [json!("7"), json!(-1), json!(1.5), json!({})] {
+            let v = json!({"plan": {"included_seconds": odd}, "hours": {"left_seconds": odd}});
+            assert_eq!(read(v), (Plan::Of(unread), unread, false), "{odd}");
+        }
     }
 
     #[test]

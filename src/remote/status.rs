@@ -6,8 +6,8 @@
 
 use super::Failure;
 use super::api::{
-    Account, BoxList, BoxType, Device, DeviceList, Operation, ParkedCopy, RemoteBox, StorageRate,
-    Usage, usable_id,
+    Account, BoxList, BoxType, Device, DeviceList, Operation, ParkedCopy, Plan, RemoteBox, Seconds,
+    StorageRate, Usage, usable_id,
 };
 use super::auth::{self, Login, Session};
 use super::client::{self, Client, Request};
@@ -38,11 +38,112 @@ pub type Clock = fn(i64) -> Option<(Date, u32, u32)>;
 /// How recent a login is new.
 const NEW_LOGIN_SECONDS: i64 = 7 * 86_400;
 
-/// At this share of the cap, in percent, status warns.
-const CAP_WARNING: u128 = 80;
+/// At this share of the cap, or of a plan's hours, in percent, status warns.
+const WARNING: u128 = 80;
 
 /// The width of status's labels.
 const LABEL: usize = 11;
+
+/// How the box's running time is paid for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Terms {
+    /// By the hour, up to a cap: a service without plans.
+    Hourly,
+    /// By a plan, with its hours and what's left of them.
+    Plan { included: Seconds, left: Seconds },
+    /// By a plan there isn't yet.
+    PlanNeeded,
+    /// Not known, as the account couldn't be read.
+    Unread,
+}
+
+impl Terms {
+    pub(super) fn of(a: &Account) -> Self {
+        match a.plan {
+            Plan::Of(included) => Self::Plan { included, left: a.hours_left },
+            Plan::None if a.payment_needed => Self::PlanNeeded,
+            Plan::None | Plan::Unsaid => Self::Hourly,
+        }
+    }
+
+    /// What to say of a plan beside a box type, as a sentence; none without plans.
+    pub(super) fn said(&self) -> Option<String> {
+        match self {
+            Self::Plan { included, left } => {
+                Some(format!("Your plan: {}.", hours(*included, *left)))
+            }
+            Self::PlanNeeded => Some(
+                "You need a plan first: without one, the service refuses, and says what to do."
+                    .into(),
+            ),
+            Self::Hourly | Self::Unread => None,
+        }
+    }
+
+    /// The rate of `t` to follow its name, as ", at 1 XXX an hour"; empty when there's none to
+    /// show.
+    pub(super) fn at_rate(&self, t: &BoxType) -> String {
+        match (self, rate(t)) {
+            (Self::Hourly, Some(rate)) => format!(", at {rate}"),
+            (Self::Unread, Some(_)) => ", at a price taskman couldn't read".into(),
+            _ => String::new(),
+        }
+    }
+
+    /// Whether the plan's hours are used up. A plan with none to use, as a parked box's can be,
+    /// isn't: what it waits on is for the service to say.
+    fn used_up(&self) -> bool {
+        matches!(self, Self::Plan { included, left: Seconds::Of(0) }
+            if !matches!(included, Seconds::Of(0) | Seconds::NoLimit))
+    }
+
+    /// A warning at `WARNING` percent of the plan's hours, and once they're used up.
+    fn warning(&self) -> Option<String> {
+        if self.used_up() {
+            return Some(
+                "Your plan's hours for this month are used: the box can't start until they renew."
+                    .into(),
+            );
+        }
+        let Self::Plan { included: Seconds::Of(included), left: Seconds::Of(left) } = *self else {
+            return None;
+        };
+        let used = u128::from(included.saturating_sub(left)) * 100;
+        let percent = used.checked_div(included.into())?;
+        (percent >= WARNING).then(|| {
+            format!(
+                "{percent}% of your plan's hours for this month are used: once they all are, the \
+                 box stops and can't start until they renew."
+            )
+        })
+    }
+}
+
+/// A plan's hours as "100 hours a month, 88 left".
+fn hours(included: Seconds, left: Seconds) -> String {
+    let all = |secs: u64| match (secs / 3600, secs % 3600) {
+        (1, 0) => "1 hour a month".into(),
+        (h, 0) => format!("{h} hours a month"),
+        (0, _) => format!("{} a month", duration(secs)),
+        (h, rest) => format!("{h} h {} min a month", rest / 60),
+    };
+    // Rounded down, so it never claims an hour that isn't there.
+    let rest = |secs: u64, unit: &str| match secs {
+        0 => "none left".into(),
+        1..3600 => format!("{} left", duration(secs)),
+        _ => format!("{}{unit} left", secs / 3600),
+    };
+    match (included, left) {
+        (Seconds::NoLimit, _) | (_, Seconds::NoLimit) => "no limit on its hours".into(),
+        (Seconds::Of(0), _) => "no hours to run a box".into(),
+        (Seconds::Of(n), Seconds::Of(left)) => format!("{}, {}", all(n), rest(left, "")),
+        (Seconds::Of(n), Seconds::Unread) => {
+            format!("{}; what's left of them couldn't be read", all(n))
+        }
+        (Seconds::Unread, Seconds::Of(left)) => format!("{} this month", rest(left, " h")),
+        (Seconds::Unread, Seconds::Unread) => "its hours couldn't be read".into(),
+    }
+}
 
 /// What a part that couldn't be read shows; why is on stderr.
 const UNREAD: &str = "couldn't be read";
@@ -163,6 +264,7 @@ fn failures(s: &Standing) -> Vec<(&'static str, &Failure)> {
 
 /// What status prints, a line each.
 pub fn report(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
+    let terms = s.account.as_ref().map_or(Terms::Unread, Terms::of);
     let mut lines = Vec::new();
     let mut line = |label: &str, text: String| lines.push(format!("{label:<LABEL$} {text}"));
     match &s.account {
@@ -176,7 +278,7 @@ pub fn report(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
     match &s.remote_box {
         None => {
             let new = s.account.as_ref().ok().and_then(|a| new_type(&a.box_types, None));
-            let new = new.map(|t| format!(": {}", priced(&t))).unwrap_or_default();
+            let new = new.map(|t| format!(": {}", priced(&t, &terms))).unwrap_or_default();
             line("Box", format!("none yet; `taskman remote up` creates it{new}"));
         }
         Some(b) => {
@@ -185,7 +287,7 @@ pub fn report(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
             line(
                 "Box",
                 match rated {
-                    Some(t) => format!("{}, {}", untrusted::line(&b.id), priced(t)),
+                    Some(t) => format!("{}, {}", untrusted::line(&b.id), priced(t, &terms)),
                     None => box_name(b),
                 },
             );
@@ -201,7 +303,7 @@ pub fn report(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
             }
             if b.state == "parked" {
                 let copy = b.parked_copy.as_ref();
-                line("Copy", copy.map_or(UNREAD.into(), |c| copied(c, now, clock)));
+                line("Copy", copy.map_or(UNREAD.into(), |c| copied(c, &terms, now, clock)));
             }
             if let Some(stop) = &b.last_stop
                 && (matches!(b.state.as_str(), "stopped" | "stopping")
@@ -209,7 +311,7 @@ pub fn report(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
             {
                 let when = stop.at.as_deref().and_then(util::parse_ts);
                 let when = when.map(|t| format!("{}: ", at(t, now, clock))).unwrap_or_default();
-                line("Last stop", format!("{when}{}", reason(&stop.reason)));
+                line("Last stop", format!("{when}{}", reason(&stop.reason, &terms)));
             }
             if runs(&b.state) {
                 if let Some(t) = b.deadline_at.as_deref().and_then(util::parse_ts) {
@@ -223,18 +325,32 @@ pub fn report(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
             }
         }
     }
-    line("This month", s.usage.as_ref().map_or(UNREAD.into(), month));
-    if s.account.as_ref().is_ok_and(|a| a.payment_needed) {
+    if let Terms::Plan { included, left } = terms {
+        line("Plan", hours(included, left));
+    } else {
+        line("This month", s.usage.as_ref().map_or(UNREAD.into(), month));
+    }
+    if terms == Terms::PlanNeeded {
+        line("Plan", "needed before the next start: `taskman remote up` says what to do".into());
+    } else if s.account.as_ref().is_ok_and(|a| a.payment_needed) {
         line("Payment", "needed before the next start: `taskman remote up` says what to do".into());
     }
     line("Logins", s.devices.as_ref().map_or(UNREAD.into(), |d| logins(d, now, clock)));
-    if let Some(warning) = s.usage.as_ref().ok().and_then(cap_warning) {
+    if let Some(warning) = limit_warning(s, &terms) {
         lines.push(format!("\n{warning}"));
     }
     lines
 }
 
-/// The command a state leads to: `up` (which the cap stops), or another.
+/// The warning for what limits the month's use: a plan's hours, or the cap.
+fn limit_warning(s: &Standing, terms: &Terms) -> Option<String> {
+    match terms {
+        Terms::Plan { .. } => terms.warning(),
+        _ => s.usage.as_ref().ok().and_then(cap_warning),
+    }
+}
+
+/// The command a state leads to: `up` (which the cap, or a plan's used hours, stop), or another.
 enum Step {
     Up(&'static str),
     Other(&'static str),
@@ -242,8 +358,23 @@ enum Step {
 
 /// Where the account stands, and the command to run next.
 pub fn next(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
+    let terms = s.account.as_ref().map_or(Terms::Unread, Terms::of);
+    let on_plan = matches!(terms, Terms::Plan { .. });
     let pay = s.account.as_ref().is_ok_and(|a| a.payment_needed);
+    // What `up` says to do, for a start that's refused until it's done.
+    let what_to_do = if terms == Terms::PlanNeeded {
+        "`taskman remote up`: you need a plan first, and it says what to do"
+    } else {
+        "`taskman remote up`, which says what to do about the payment"
+    };
     let (stand, step) = match &s.remote_box {
+        None if terms == Terms::PlanNeeded || on_plan && pay => {
+            ("You have no box yet.".to_string(), Step::Up(what_to_do))
+        }
+        None if on_plan => (
+            "You have no box yet.".to_string(),
+            Step::Up("`taskman remote up` asks, then creates it and attaches"),
+        ),
         None if pay => (
             "You have no box yet.".to_string(),
             Step::Up(
@@ -264,13 +395,10 @@ pub fn next(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
                 )
             }
             "stopped" => {
-                let why = b.last_stop.as_ref().map(|s| format!(": {}", reason(&s.reason)));
+                let why = b.last_stop.as_ref().map(|s| format!(": {}", reason(&s.reason, &terms)));
                 let stand = format!("Your box is stopped{}.", why.unwrap_or_default());
                 if pay {
-                    (
-                        stand,
-                        Step::Up("`taskman remote up`, which says what to do about the payment"),
-                    )
+                    (stand, Step::Up(what_to_do))
                 } else {
                     (stand, Step::Up("`taskman remote up` starts it and attaches"))
                 }
@@ -286,7 +414,7 @@ pub fn next(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
             "parked" => (
                 "Your box is parked.".to_string(),
                 Step::Up(if pay {
-                    "`taskman remote up`, which says what to do about the payment"
+                    what_to_do
                 } else {
                     "`taskman remote up` brings it back from its copy and attaches"
                 }),
@@ -306,9 +434,11 @@ pub fn next(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
     };
     let usage = s.usage.as_ref().ok();
     let next = match step {
+        // A payment that failed goes first: its plan's hours may not renew without it.
+        Step::Up(_) if terms.used_up() && !pay => "wait for your plan's hours to renew",
         // At the cap, `up` would be refused: what helps is the cap. It's raised on the
         // service, as no command here does it.
-        Step::Up(_) if usage.is_some_and(cap_reached) => {
+        Step::Up(_) if !on_plan && usage.is_some_and(cap_reached) => {
             if usage.is_some_and(|u| u.cap_cents == 0) {
                 "raise this month's cap on the service"
             } else {
@@ -318,7 +448,7 @@ pub fn next(s: &Standing, now: i64, clock: Clock) -> Vec<String> {
         Step::Up(next) | Step::Other(next) => next,
     };
     let mut lines = vec![stand];
-    if let Some(warning) = usage.and_then(cap_warning) {
+    if let Some(warning) = limit_warning(s, &terms) {
         lines.push(warning);
     }
     lines.push(format!("Next: {next}."));
@@ -345,16 +475,19 @@ fn how_far(op: &Operation) -> String {
 }
 
 /// A parked box's copy: when it was made, its size and its price, each said to be unknown when the
-/// service didn't say.
-fn copied(c: &ParkedCopy, now: i64, clock: Clock) -> String {
+/// service didn't say; a price left out on a plan is part of the plan's.
+fn copied(c: &ParkedCopy, terms: &Terms, now: i64, clock: Clock) -> String {
     let made = c.created_at.as_deref().and_then(util::parse_ts).map(|t| at(t, now, clock));
     let made = made.filter(|t| !t.is_empty()).map(|t| format!("made {t}"));
     let price = match &c.storage_rate {
-        Some(rate) => monthly(rate).unwrap_or_else(|| "at a price taskman couldn't read".into()),
-        None => "with no price given".into(),
+        Some(rate) => {
+            format!(", {}", monthly(rate).as_deref().unwrap_or("at a price taskman couldn't read"))
+        }
+        None if matches!(terms, Terms::Plan { .. } | Terms::PlanNeeded) => String::new(),
+        None => ", with no price given".into(),
     };
     format!(
-        "{}, {}, {price}",
+        "{}, {}{price}",
         made.unwrap_or_else(|| "made at a time not given".into()),
         c.size_bytes.map_or("of a size not given".into(), gib)
     )
@@ -426,13 +559,17 @@ pub(super) const CHARGED: &str = "its running time is charged";
 
 /// A box type with its price: the hour's while it runs, and its drives' when the service sends
 /// one, charged as well for as long as the box exists. With none, nothing is said of the drives, as
-/// something else the service charges may cover them.
-pub(super) fn priced(t: &BoxType) -> String {
+/// something else the service charges may cover them. The hour's is for an account that pays by
+/// the hour (`Terms`).
+pub(super) fn priced(t: &BoxType, terms: &Terms) -> String {
     let drives = match t.storage_rate.as_ref().map(monthly) {
         None => String::new(),
         Some(Some(price)) => format!(", plus {price} for its drives, running or stopped"),
         Some(None) => ", plus its drives, whose price taskman couldn't read".into(),
     };
+    if *terms != Terms::Hourly {
+        return format!("{}{}{drives}", type_name(t), terms.at_rate(t));
+    }
     let price = match rate(t) {
         Some(rate) => format!("at {rate} while it runs{drives}"),
         None if drives.is_empty() => {
@@ -443,9 +580,11 @@ pub(super) fn priced(t: &BoxType) -> String {
     format!("{}, {price}", type_name(t))
 }
 
-/// The types this account's box can be (`new_type`).
-pub(super) fn box_types(session: &Session) -> Result<Vec<Option<BoxType>>, Failure> {
-    get::<Account>(session, "/v1/account").map(|(_, account)| account.box_types)
+/// The account, read by `by` at the latest: the types its box can be (`new_type`), and how it pays
+/// (`Terms`).
+pub(super) fn account(session: &Session, by: Instant) -> Result<Account, Failure> {
+    let by = Some(by.min(Instant::now() + client::BRIEF));
+    session.call(&Request { by, ..Request::repeatable("GET", "/v1/account") })?.read()
 }
 
 /// A box's state in words; one this taskman doesn't know, as the service said it.
@@ -467,8 +606,11 @@ pub(super) fn state_word(state: &str) -> String {
 }
 
 /// Why a box stopped, in words; a reason this taskman doesn't know, as the service said it.
-fn reason(reason: &str) -> String {
+fn reason(reason: &str, terms: &Terms) -> String {
     match reason {
+        "cap" if matches!(terms, Terms::Plan { .. }) => "your plan's hours were used".into(),
+        // The account wasn't read, so which of the two isn't known.
+        "cap" if *terms == Terms::Unread => "this month's limit was reached".into(),
         "requested" => "stopped on request".into(),
         "deadline" => "its deadline came".into(),
         "cap" => "this month's cap was reached".into(),
@@ -506,7 +648,7 @@ fn cap_reached(u: &Usage) -> bool {
     u.charge_cents >= u.cap_cents
 }
 
-/// A warning at `CAP_WARNING` percent of the cap, and at the cap.
+/// A warning at `WARNING` percent of the cap, and at the cap.
 fn cap_warning(u: &Usage) -> Option<String> {
     if u.cap_cents == 0 {
         return Some("This month's cap is 0: the box can't start until the cap is raised.".into());
@@ -519,7 +661,7 @@ fn cap_warning(u: &Usage) -> Option<String> {
         );
     }
     let percent = u128::from(u.charge_cents) * 100 / u128::from(u.cap_cents);
-    (percent >= CAP_WARNING).then(|| {
+    (percent >= WARNING).then(|| {
         format!(
             "{percent}% of this month's cap is used: at the cap, the box stops and can't start \
              until the cap is raised or the month ends."
@@ -568,7 +710,7 @@ pub(super) fn stopped_why(b: &RemoteBox) -> String {
     let stop = b.last_stop.as_ref();
     let when = stop.and_then(|s| s.at.as_deref()).or(b.state_changed_at.as_deref());
     let when = when.and_then(util::parse_ts).map(local_at).filter(|t| !t.is_empty());
-    let why = stop.map(|s| reason(&s.reason)).filter(|r| !r.trim().is_empty());
+    let why = stop.map(|s| reason(&s.reason, &Terms::Unread)).filter(|r| !r.trim().is_empty());
     format!(
         "{}{}",
         when.map(|t| format!(" at {t}")).unwrap_or_default(),
@@ -904,6 +1046,177 @@ Logins      1 new in the last 7 days: desk pc from Place A, 2 Dec 09:30"
                 "Next: `taskman remote up`, which shows the price, then says what to do about the payment."
             ]
         );
+    }
+
+    /// An account on a plan of `included` seconds a month, `left` of them left.
+    fn on_plan(included: u64, left: u64) -> Value {
+        serde_json::json!({"github": {"login": "octo"}, "payment_needed": false,
+            "plan": {"included_seconds": included}, "hours": {"left_seconds": left},
+            "box_types": [free()]})
+    }
+
+    /// A type as a service with plans sends it.
+    fn free() -> Value {
+        serde_json::json!({"id": "type_a", "vcpus": 2, "memory_gib": 4,
+            "rate": {"per_hour": "0", "currency": "XXX"}})
+    }
+
+    /// What `status` and the bare command say to an account that pays by a plan.
+    fn shown(b: Value, usage: Value, account: Value) -> (String, Vec<String>) {
+        let s = standing(b, usage, Value::Array(vec![]), account);
+        let shown = (report(&s, now(), utc).join("\n"), next(&s, now(), utc));
+        let all = format!("{}{:?}", shown.0, shown.1);
+        assert!(!all.contains("an hour") && !all.contains(CHARGED), "{all}");
+        shown
+    }
+
+    #[test]
+    fn on_a_plan_shows_its_hours() {
+        let mut b = running();
+        b["type"] = free();
+        // The plan's hours are the limit, whatever the cap.
+        let full = || usage(2000, 2000);
+        let account = on_plan(360_000, 316_800);
+        let (lines, next) = shown(b, full(), account.clone());
+        assert_eq!(
+            lines,
+            "Account     @octo
+Box         box_a1, type_a (2 vCPU, 4 GiB)
+State       running since 12:40 (2 h 20 min)
+Deadline    tomorrow 03:20 (the deadline rule)
+Idle stop   the idle rule
+Plan        100 hours a month, 88 left
+Logins      none new in the last 7 days"
+        );
+        assert_eq!(next[1], "Next: `taskman remote attach`.");
+        let (lines, next) = shown(Value::Null, full(), account.clone());
+        let none = "Box         none yet; `taskman remote up` creates it: type_a (2 vCPU, 4 GiB)\n";
+        assert!(lines.contains(none), "{lines}");
+        assert_eq!(next[1], "Next: `taskman remote up` asks, then creates it and attaches.");
+        // Its copy's price is the plan's too.
+        let mut b = stopped();
+        b["state"] = "parked".into();
+        b["parked_copy"] = serde_json::json!({"size_bytes": 1_073_741_824});
+        let (lines, _) = shown(b, full(), account);
+        assert!(lines.contains("Copy        made at a time not given, 1.0 GiB\n"), "{lines}");
+    }
+
+    #[test]
+    fn warns_by_the_plans_hours() {
+        let show = |left: u64| shown(stopped(), usage(0, 2000), on_plan(360_000, left));
+        assert!(!show(72_001).0.contains('%'));
+        let (lines, next) = show(72_000);
+        let warning = "80% of your plan's hours for this month are used: once they all are, the \
+                       box stops and can't start until they renew.";
+        assert!(lines.ends_with(&format!("\n\n{warning}")), "{lines}");
+        assert_eq!(next[1..], [warning, "Next: `taskman remote up` starts it and attaches."]);
+        // None left: `up` would be refused.
+        let mut b = stopped();
+        b["last_stop"]["reason"] = "cap".into();
+        let account = on_plan(360_000, 0);
+        let (lines, next) = shown(b.clone(), usage(0, 2000), account.clone());
+        assert!(lines.contains("Plan        100 hours a month, none left\n"), "{lines}");
+        assert!(lines.contains("yesterday 14:20: your plan's hours were used\n"), "{lines}");
+        let used = "Your plan's hours for this month are used: the box can't start until they \
+                    renew.";
+        assert!(lines.ends_with(used), "{lines}");
+        assert_eq!(next[1..], [used, "Next: wait for your plan's hours to renew."]);
+        // A failed payment goes first.
+        let mut failed = account;
+        failed["payment_needed"] = true.into();
+        let (_, next) = shown(b, usage(0, 2000), failed);
+        let pay = "Next: `taskman remote up`, which says what to do about the payment.";
+        assert_eq!(next[2], pay);
+    }
+
+    #[test]
+    fn a_failed_payment_on_a_plan_is_a_payment() {
+        let mut account = on_plan(360_000, 360_000);
+        account["payment_needed"] = true.into();
+        for b in [stopped(), Value::Null] {
+            let (lines, next) = shown(b, usage(0, 2000), account.clone());
+            assert!(lines.contains("Plan        100 hours a month, 100 left\n"), "{lines}");
+            let pay =
+                "Payment     needed before the next start: `taskman remote up` says what to do";
+            assert!(lines.contains(pay), "{lines}");
+            let pay = "Next: `taskman remote up`, which says what to do about the payment.";
+            assert_eq!(next.last().unwrap(), pay);
+        }
+    }
+
+    #[test]
+    fn with_no_plan_yet_says_one_is_needed() {
+        let account = serde_json::json!({"plan": null, "payment_needed": true,
+            "box_types": [free()]});
+        let mut old = stopped();
+        old["type"] = free();
+        for b in [Value::Null, old] {
+            let (lines, next) = shown(b, usage(0, 2000), account.clone());
+            assert!(lines.contains("type_a (2 vCPU, 4 GiB)\n"), "{lines}");
+            let plan =
+                "Plan        needed before the next start: `taskman remote up` says what to do";
+            assert!(lines.contains(plan) && !lines.contains("Payment"), "{lines}");
+            let up = "Next: `taskman remote up`: you need a plan first, and it says what to do.";
+            assert_eq!(next.last().unwrap(), up);
+        }
+    }
+
+    #[test]
+    fn a_service_without_plans_shows_its_price() {
+        let mut b = stopped();
+        b["type"] = free();
+        b["type"]["rate"]["per_hour"] = "1".into();
+        let box_line = |account: Result<Value, Failure>| {
+            let mut s = standing(b.clone(), usage(0, 2000), Value::Array(vec![]), paid());
+            s.account = account.map(|a| serde_json::from_value(a).unwrap());
+            let lines = report(&s, now(), utc);
+            assert!(lines.iter().any(|l| l.contains("of a 20.00 XXX cap")), "{lines:?}");
+            lines.into_iter().find(|l| l.starts_with("Box ")).unwrap()
+        };
+        let name = "Box         box_a1, type_a (2 vCPU, 4 GiB)";
+        for account in [
+            serde_json::json!({"plan": null, "payment_needed": false}),
+            // From before plans.
+            serde_json::json!({"payment_needed": true}),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(box_line(Ok(account)), format!("{name}, at 1 XXX an hour while it runs"));
+        }
+        // Which one it is isn't known, so neither is whether that's the price.
+        let unread = box_line(Err(Failure::from("Oops.")));
+        assert_eq!(unread, format!("{name}, at a price taskman couldn't read"));
+    }
+
+    #[test]
+    fn says_a_plans_hours_plainly() {
+        use Seconds::{NoLimit, Of, Unread};
+        for (included, left, says) in [
+            (Of(360_000), Of(316_800), "100 hours a month, 88 left"),
+            // Never an hour that isn't whole.
+            (Of(360_000), Of(359_999), "100 hours a month, 99 left"),
+            (Of(3600), Of(3599), "1 hour a month, 59 min left"),
+            (Of(5400), Of(45), "1 h 30 min a month, 45 s left"),
+            (Of(360_000), Of(0), "100 hours a month, none left"),
+            (Of(0), Of(0), "no hours to run a box"),
+            (NoLimit, NoLimit, "no limit on its hours"),
+            (NoLimit, Of(0), "no limit on its hours"),
+            (Of(3600), NoLimit, "no limit on its hours"),
+            (Of(7200), Unread, "2 hours a month; what's left of them couldn't be read"),
+            (Unread, Of(7200), "2 h left this month"),
+            (Unread, Unread, "its hours couldn't be read"),
+        ] {
+            assert_eq!(hours(included, left), says);
+            let warns = Terms::Plan { included, left }.warning().is_some();
+            assert_eq!(
+                warns,
+                matches!((included, left), (Of(5400 | 360_000), Of(0 | 45))),
+                "{says}"
+            );
+        }
+        // More left than it includes, and the largest there can be.
+        assert_eq!(Terms::Plan { included: Of(1), left: Of(u64::MAX) }.warning(), None);
+        let all = Terms::Plan { included: Of(u64::MAX), left: Of(1) }.warning().unwrap();
+        assert!(all.starts_with("99% "), "{all}");
     }
 
     #[test]
